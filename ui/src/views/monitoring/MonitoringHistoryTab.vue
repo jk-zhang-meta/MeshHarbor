@@ -445,6 +445,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
   fetchMonitoringHistory,
@@ -460,6 +461,7 @@ import {
   type PartyAttribution,
   type SshGrantActivityItem,
 } from '@/api/monitoring'
+import { useAuthStore } from '@/stores/auth'
 import PartyAttributionCell from './PartyAttributionCell.vue'
 
 const props = defineProps<{
@@ -467,6 +469,20 @@ const props = defineProps<{
 }>()
 
 const { t, locale } = useI18n()
+const route = useRoute()
+const auth = useAuthStore()
+
+const scopeUserId = computed<string | undefined>(() => {
+  if (route.query.account_scope === 'guest_only' || route.query.user_id === '__guest__') {
+    return '__guest__'
+  }
+  const raw = route.query.user_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+})
+const scopeAgentId = computed<string | undefined>(() => {
+  const raw = route.query.agent_id ?? route.query.device_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+})
 
 const items = ref<HistoryMonitoringItem[]>([])
 const total = ref(0)
@@ -614,6 +630,9 @@ async function loadHistory(showSpinner = false) {
       kind: kindFilter.value,
       status: statusFilter.value,
       q: searchQuery.value,
+      ...(auth.isSuperAdminWorkspace ? { scope: 'all' as const } : {}),
+      ...(scopeUserId.value ? { user_id: scopeUserId.value } : {}),
+      ...(scopeAgentId.value ? { agent_id: scopeAgentId.value } : {}),
       date_from: dateFrom.value || undefined,
       date_to: dateTo.value || undefined,
       min_duration_secs: toDurationSecs(minDuration.value),
@@ -683,6 +702,14 @@ watch(
     timelineItems.value = []
     timelineError.value = ''
     timelineLoading.value = false
+    void loadHistory(true)
+  },
+)
+
+watch(
+  [scopeUserId, scopeAgentId, () => auth.isSuperAdminWorkspace],
+  () => {
+    page.value = 1
     void loadHistory(true)
   },
 )

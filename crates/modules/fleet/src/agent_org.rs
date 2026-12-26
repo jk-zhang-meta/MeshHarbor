@@ -357,18 +357,36 @@ pub async fn join_targets(
     .await?;
     // LIVE: the picker offers what a join will work for, and a removed device
     // joins nothing.
-    let agent = state
-        .agents
-        .find_live_in_tenant(tid, aid)
-        .await
-        .map_err(|_| ApiError::NotFound("Device not found in this organization".into()))?;
+    let (agent, is_superadmin) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await
+    .map_err(|_| ApiError::NotFound("Device not found in this organization".into()))?;
+    let effective_tid = agent.tenant_id;
 
-    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+    grants::require(&state.core, effective_tid, auth.user_id, aid, Capability::Manage).await?;
+
+    let candidate_tenants = if is_superadmin {
+        let all_ids: Vec<ObjectId> = sqlx::query_scalar(
+            "SELECT id FROM tenants WHERE deleted_at IS NULL AND NOT is_archived ORDER BY created_at ASC",
+        )
+        .fetch_all(state.core.db.pool())
+        .await
+        .map_err(meshharbor_services::dao::base::map_pg_err)?;
+        state.tenants.find_by_ids(&all_ids).await?
+    } else {
+        state.tenants.find_user_tenants(auth.user_id).await?
+    };
 
     let mut items = Vec::new();
-    for membership in state.tenants.find_user_tenants(auth.user_id).await? {
+    for membership in candidate_tenants {
         let Some(other) = membership.id else { continue };
-        if other == tid {
+        if other == effective_tid {
             continue;
         }
         // An archived org takes no devices (`routes::tenant::archive`), so
@@ -378,15 +396,16 @@ pub async fn join_targets(
         }
         // Silently skip orgs where this caller can't manage devices — the
         // picker only ever offers what will actually work.
-        if require_permission(
-            &state,
-            other,
-            auth.user_id,
-            permissions::MANAGE_AGENTS,
-            "MANAGE_AGENTS",
-        )
-        .await
-        .is_err()
+        if !is_superadmin
+            && require_permission(
+                &state,
+                other,
+                auth.user_id,
+                permissions::MANAGE_AGENTS,
+                "MANAGE_AGENTS",
+            )
+            .await
+            .is_err()
         {
             continue;
         }

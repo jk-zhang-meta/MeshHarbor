@@ -47,7 +47,7 @@
         @click="emit('action', 'ssh-policy')"
       />
       <v-list-item
-        v-if="networkMounted && canOpenVpnPanel && !row.is_guest && !row.ephemeral"
+        v-if="networkMounted && canOpenVpnPanel"
         prepend-icon="mdi-shield-lock-outline"
         :title="t('mh.devMenu.vpnPanel')"
         data-testid="menu-vpn-panel"
@@ -98,6 +98,37 @@
         data-testid="menu-gpu-server"
         @click="emit('action', 'toggle-gpu-server')"
       />
+      <template v-if="canPowerControl">
+        <v-divider class="my-1" />
+        <v-list-item
+          v-if="!row.is_online"
+          prepend-icon="mdi-power-plug-outline"
+          :title="trOr('mh.power.wolWake', 'Wake on LAN', '局域网唤醒 (WoL)')"
+          data-testid="menu-device-wol"
+          @click="emit('action', 'wol')"
+        />
+        <template v-else>
+          <v-list-item
+            prepend-icon="mdi-lock-outline"
+            :title="trOr('mh.power.lock', 'Lock screen', '锁定屏幕')"
+            data-testid="menu-device-power-lock"
+            @click="emit('action', 'power-lock')"
+          />
+          <v-list-item
+            prepend-icon="mdi-power-sleep"
+            :title="trOr('mh.power.sleep', 'Sleep', '睡眠')"
+            data-testid="menu-device-power-sleep"
+            @click="emit('action', 'power-sleep')"
+          />
+          <v-list-item
+            prepend-icon="mdi-restart"
+            :title="trOr('mh.power.reboot', 'Reboot', '重启设备')"
+            base-color="warning"
+            data-testid="menu-device-power-reboot"
+            @click="emit('action', 'power-reboot')"
+          />
+        </template>
+      </template>
       <v-divider class="my-1" />
       <v-list-item
         prepend-icon="mdi-delete"
@@ -165,6 +196,10 @@ export type DeviceAction =
   | 'crashes'
   | 'update'
   | 'toggle-gpu-server'
+  | 'wol'
+  | 'power-lock'
+  | 'power-sleep'
+  | 'power-reboot'
   | 'delete'
   | 'evict'
   | 'delete-tunnel'
@@ -184,6 +219,8 @@ const props = withDefaults(
     canManageAgents?: boolean
     /** Caller is permitted to open this device's built-in VPN panel (owner or trusted Super-Admin). */
     canOpenVpnPanel?: boolean
+    /** Caller is permitted to issue WoL / safe power control (strictly Owner or Super-Admin). */
+    canPowerControl?: boolean
     /** FR-69 P9 — hide network-module items (SSH policy) when `network` is not mounted. */
     networkMounted?: boolean
     updateBusy?: boolean
@@ -193,6 +230,7 @@ const props = withDefaults(
   {
     canManageAgents: true,
     canOpenVpnPanel: false,
+    canPowerControl: false,
     networkMounted: true,
   },
 )

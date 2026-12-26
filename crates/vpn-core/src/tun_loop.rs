@@ -3756,6 +3756,7 @@ mod tests {
         handle.stop().await;
     }
 
+    #[cfg(feature = "ingress-servers")]
     #[tokio::test]
     async fn numeric_udp_load_balance_advances_cursor_once_and_defers_lease_p2_1_p2_2() {
         use anyhow::anyhow;

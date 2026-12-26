@@ -1594,7 +1594,41 @@ async fn handle_http_request(
         );
     }
 
-    // 5. Delegate all `/api/local-vpn/*` REST calls through the shared fail-closed dispatcher.
+    // 5. Route MeshHarbor 8.0.0 `/api/local/*` endpoints strictly for authenticated loopback peers.
+    if path.starts_with("/api/local/") {
+        if !is_loopback_peer(peer_ip) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "endpoint is restricted to loopback local host access",
+            );
+        }
+        let Some(hub) = crate::local_http_api::primary_hub() else {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local services hub not initialized",
+            );
+        };
+        let max_body = if path == "/api/local/clipboard/push" {
+            8 * 1024 * 1024
+        } else {
+            MAX_PROFILE_DOC_BODY_BYTES
+        };
+        let body_bytes = match read_bounded_bytes(req, max_body).await {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let (status, val) = crate::local_http_api::dispatch_local_api(
+            &hub,
+            &method,
+            &path,
+            query.as_deref(),
+            &body_bytes,
+        )
+        .await;
+        return json_response(status, &val);
+    }
+
+    // 6. Delegate all `/api/local-vpn/*` REST calls through the shared fail-closed dispatcher.
     if !path.starts_with("/api/local-vpn/") {
         return json_error(StatusCode::NOT_FOUND, "endpoint not found");
     }
@@ -1836,8 +1870,7 @@ mod tests {
         assert!(!is_allowed_lan_peer("8.8.8.8".parse().unwrap()));
         let _ = ctx_wan;
 
-        let client = reqwest::Client::builder()
-            .no_proxy()
+        let client = meshharbor_node_core::http_client::builder()
             .cookie_store(true)
             .build()
             .unwrap();
@@ -2109,7 +2142,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = meshharbor_node_core::http_client::builder().build().unwrap();
         let resp = client
             .get(format!("http://{addr}/api/local-vpn/status"))
             .header("connection", "close")

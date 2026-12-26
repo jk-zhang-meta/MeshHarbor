@@ -24,8 +24,10 @@ import fans.itachi.meshharbor.R
 import fans.itachi.meshharbor.core.EngineStatus
 import fans.itachi.meshharbor.core.Ipv6Policy
 import fans.itachi.meshharbor.core.PerAppVpnMode
+import fans.itachi.meshharbor.core.PerAppVpnRoutingPlan
 import fans.itachi.meshharbor.core.RouteMode
 import fans.itachi.meshharbor.core.VpnConfig
+import fans.itachi.meshharbor.core.evaluatePerAppVpnRouting
 import fans.itachi.meshharbor.core.formatFriendlyOutboundDisplay
 import fans.itachi.meshharbor.core.formatRate
 import kotlinx.coroutines.CoroutineScope
@@ -105,6 +107,7 @@ class MeshHarborVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var notifJob: Job? = null
+    private var clipboardSyncJob: Job? = null
     private var overlayIpWatchJob: Job? = null
     private var overlayIpWatchGen: Long = 0L
     private var rebindDebounceJob: Job? = null
@@ -295,8 +298,10 @@ class MeshHarborVpnService : VpnService() {
 
         registerNetworkCallback()
         startNotificationUpdater()
+        startClipboardSyncCollector()
         startOverlayIpWatcher(expectedGen)
         QuickSettingsTileService.requestUpdate(this)
+        ClipboardSyncTileService.requestUpdate(this)
         return true
     }
 
@@ -348,36 +353,49 @@ class MeshHarborVpnService : VpnService() {
         selectedPackages: Set<String>,
     ) {
         val selfPkg = packageName
-        when (mode) {
-            PerAppVpnMode.ALL -> {
-                safeDisallow(builder, selfPkg)
-            }
-            PerAppVpnMode.BYPASS_SELECTED -> {
-                safeDisallow(builder, selfPkg)
-                for (pkg in selectedPackages) {
-                    if (pkg != selfPkg) {
-                        safeDisallow(builder, pkg)
-                    }
+        val plan = evaluatePerAppVpnRouting(
+            mode = mode,
+            selfPackage = selfPkg,
+            selectedPackages = selectedPackages,
+            isPackageInstalled = { pkg ->
+                runCatching {
+                    packageManager.getApplicationInfo(pkg, 0)
+                    true
+                }.getOrDefault(false)
+            },
+        )
+        when (plan) {
+            is PerAppVpnRoutingPlan.DisallowList -> {
+                for (pkg in plan.disallowedPackages) {
+                    safeDisallow(builder, pkg)
                 }
             }
-            PerAppVpnMode.ONLY_SELECTED -> {
-                val allowed = selectedPackages.filter { it != selfPkg }
-                if (allowed.isEmpty()) {
-                    safeDisallow(builder, selfPkg)
-                } else {
-                    var addedAny = false
-                    for (pkg in allowed) {
-                        try {
-                            builder.addAllowedApplication(pkg)
-                            addedAny = true
-                        } catch (_: PackageManager.NameNotFoundException) {
-                            // Ignore uninstalled packages
-                        }
-                    }
-                    if (!addedAny) {
-                        safeDisallow(builder, selfPkg)
+            is PerAppVpnRoutingPlan.AllowList -> {
+                var addedAny = false
+                for (pkg in plan.allowedPackages) {
+                    try {
+                        builder.addAllowedApplication(pkg)
+                        addedAny = true
+                    } catch (_: PackageManager.NameNotFoundException) {
+                        // Package uninstalled between check and addAllowedApplication
                     }
                 }
+                if (!addedAny) {
+                    // Fail closed (P1-03): NEVER fall back to routing ALL apps when ONLY_SELECTED has no eligible app!
+                    val isZh = core.preferences.value.language.wire == "zh"
+                    core.emitToast(
+                        if (isZh) "「仅代理选中应用」无可用已安装应用，已拒绝启动 VPN" else "Only-Selected VPN refused: no selected apps are installed",
+                    )
+                    throw IllegalStateException("None of the selected per-app VPN applications are currently installed")
+                }
+            }
+            is PerAppVpnRoutingPlan.RefuseEmptyAllowList -> {
+                // Fail closed (P1-03): NEVER fall back to addDisallowedApplication(self) alone!
+                val isZh = core.preferences.value.language.wire == "zh"
+                core.emitToast(
+                    if (isZh) "「仅代理选中应用」至少需要选择一个已安装应用，已拒绝启动 VPN" else plan.reason,
+                )
+                throw IllegalStateException(plan.reason)
             }
         }
     }
@@ -587,9 +605,27 @@ class MeshHarborVpnService : VpnService() {
         }
     }
 
+    /**
+     * PC -> Android Universal Clipboard listener (K-04):
+     * While `MeshHarborVpnService` is active in the foreground, automatically writes incoming
+     * non-concealed `clipboard_synced` text from `mobile-core` into Android `ClipboardManager`,
+     * guarded by single-toggle config and SHA-256 loop-guard.
+     */
+    private fun startClipboardSyncCollector() {
+        clipboardSyncJob?.cancel()
+        clipboardSyncJob = serviceScope.launch {
+            core.clipboardEvents.collect { event ->
+                if (stopping || !core.isVpnActive()) return@collect
+                core.applyRemoteClipboardToAndroid(this@MeshHarborVpnService, event)
+            }
+        }
+    }
+
     private fun cancelBackgroundJobs() {
         notifJob?.cancel()
         notifJob = null
+        clipboardSyncJob?.cancel()
+        clipboardSyncJob = null
         overlayIpWatchJob?.cancel()
         overlayIpWatchJob = null
         overlayIpWatchGen = 0L
@@ -634,6 +670,7 @@ class MeshHarborVpnService : VpnService() {
         tearDownTunOnly(disconnectIdleOverlay = true)
         core.registerVpnProtector(active = false, protector = null)
         QuickSettingsTileService.requestUpdate(this)
+        ClipboardSyncTileService.requestUpdate(this)
     }
 
     private fun stopVpnAndSelf() {

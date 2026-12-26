@@ -11,6 +11,16 @@
       </div>
     </div>
 
+    <!-- Super-Admin 3-Axis Scope Bar (`workspace-web` ONLY) -->
+    <component
+      :is="SuperAdminScopeBar"
+      v-if="showSuperAdminScopeBar"
+      :user-id="scopeUserId"
+      :agent-id="scopeAgentId"
+      @update:user-id="onScopeUserUpdate"
+      @update:agent-id="onScopeAgentUpdate"
+    />
+
     <v-tabs
       :model-value="activeTab"
       color="primary"
@@ -46,8 +56,12 @@
 
     <TemporaryDevicesSection
       v-if="activeTab === 'invitations' && showInvitationsTab && tenantId"
-      :key="`${auth.user?.id}:${tenantId}`"
+      :key="`${auth.user?.id}:${tenantId}:${showSuperAdminScopeBar ? `${scopeAccountMode}:${scopedConcreteUserId ?? ''}:${scopeAgentId ?? ''}` : 'std'}`"
       :tenant-id="tenantId"
+      :super-admin="showSuperAdminScopeBar"
+      :user-id="showSuperAdminScopeBar ? scopedConcreteUserId : null"
+      :account-scope="showSuperAdminScopeBar ? scopeAccountMode : 'all'"
+      :agent-id="showSuperAdminScopeBar ? scopeAgentId : null"
       @updated="onTemporaryUpdated"
     />
     <DeviceSharesView v-else embedded />
@@ -55,12 +69,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import TemporaryDevicesSection from '@/components/admin/TemporaryDevicesSection.vue'
 import DeviceSharesView from '@/views/account/DeviceSharesView.vue'
 import { ApiError, api } from '@/api/client'
+import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import { useTenantStore } from '@/stores/tenant'
@@ -72,6 +87,63 @@ const router = useRouter()
 const auth = useAuthStore()
 const tenantStore = useTenantStore()
 const caps = useCapabilitiesStore()
+
+const showSuperAdminScopeBar = computed(
+  () => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace,
+)
+const SuperAdminScopeBar = isSuperAdminBuildEnabled()
+  ? defineAsyncComponent(() => import('@/components/workspace/SuperAdminScopeBar.vue'))
+  : null
+
+function resolveScopeUserFromQuery(q: Record<string, unknown>): string | null {
+  if (q.account_scope === 'guest_only' || q.user_id === '__guest__') return '__guest__'
+  const raw = q.user_id ?? q.user
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+function resolveScopeAgentFromQuery(q: Record<string, unknown>): string | null {
+  const raw = q.agent_id ?? q.device_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+const scopeUserId = ref<string | null>(
+  resolveScopeUserFromQuery(route.query as Record<string, unknown>),
+)
+const scopeAgentId = ref<string | null>(
+  resolveScopeAgentFromQuery(route.query as Record<string, unknown>),
+)
+
+watch(
+  () => [
+    route.query.account_scope,
+    route.query.user_id,
+    route.query.user,
+    route.query.agent_id,
+    route.query.device_id,
+  ],
+  () => {
+    scopeUserId.value = resolveScopeUserFromQuery(route.query as Record<string, unknown>)
+    scopeAgentId.value = resolveScopeAgentFromQuery(route.query as Record<string, unknown>)
+  },
+)
+
+const scopeAccountMode = computed<'all' | 'guest_only' | 'account'>(() => {
+  if (scopeUserId.value === '__guest__') return 'guest_only'
+  if (scopeUserId.value && scopeUserId.value.trim()) return 'account'
+  return 'all'
+})
+
+const scopedConcreteUserId = computed<string | null>(() =>
+  scopeAccountMode.value === 'account' ? scopeUserId.value : null,
+)
+
+function onScopeUserUpdate(val: string | null) {
+  scopeUserId.value = val && val.trim() ? val.trim() : null
+}
+
+function onScopeAgentUpdate(val: string | null) {
+  scopeAgentId.value = val && val.trim() ? val.trim() : null
+}
 
 const tenantId = computed(() => String(route.params.tenantId || tenantStore.current?.id || ''))
 const canManageTemp = computed(
@@ -121,26 +193,87 @@ function onTemporaryUpdated(count: number) {
   activeTempCount.value = count
 }
 
+interface ScopedInviteProbeItem {
+  state: string
+  inviter_user_id?: string | null
+  owner_user_id?: string | null
+  agent_id?: string | null
+  staged_agent_id?: string | null
+  converted?: boolean
+  is_guest?: boolean
+}
+
+function matchesInviteScope(
+  item: ScopedInviteProbeItem,
+  accountScope: 'all' | 'guest_only' | 'account',
+  userId: string | null,
+  agentId: string | null,
+): boolean {
+  if (agentId) {
+    const matchedAgent = item.agent_id === agentId || item.staged_agent_id === agentId
+    if (!matchedAgent) return false
+  }
+  if (accountScope === 'account' && userId) {
+    const owner = (item.owner_user_id || '').trim()
+    const inviter = (item.inviter_user_id || '').trim()
+    if (inviter !== userId && owner !== userId) return false
+  } else if (accountScope === 'guest_only') {
+    if (item.is_guest === false) return false
+    if (item.is_guest !== true && item.converted === true) return false
+  }
+  return true
+}
+
 let probeSeq = 0
 async function probeTemporaryCount(tid: string) {
   const seq = ++probeSeq
+  const capturedSuperAdmin = showSuperAdminScopeBar.value
+  const capturedScope = capturedSuperAdmin ? scopeAccountMode.value : 'all'
+  const capturedUserId = capturedSuperAdmin ? scopedConcreteUserId.value : null
+  const capturedAgentId = capturedSuperAdmin ? scopeAgentId.value : null
+  const isNarrowScoped = capturedSuperAdmin && (capturedScope !== 'all' || Boolean(capturedAgentId))
+
   if (!tid || !canManageTemp.value) {
     tempAvailable.value = null
     activeTempCount.value = 0
     return
   }
   try {
-    const r = await api.get<{ items: Array<{ state: string }>; active_count?: number }>(
-      `/tenant/${tid}/device-invite`,
+    // R3-P1-11: Never unconditionally query `scope=all` when a specific account,
+    // guest scope, or device is selected in Super-Admin mode!
+    const qs = new URLSearchParams()
+    if (capturedSuperAdmin) {
+      if (isNarrowScoped) {
+        if (capturedScope === 'guest_only') {
+          qs.set('account_scope', 'guest_only')
+        } else if (capturedScope === 'account' && capturedUserId) {
+          qs.set('user_id', capturedUserId)
+        }
+        if (capturedAgentId) {
+          qs.set('agent_id', capturedAgentId)
+        }
+      } else {
+        qs.set('scope', 'all')
+      }
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    const r = await api.get<{ items: ScopedInviteProbeItem[]; active_count?: number }>(
+      `/tenant/${tid}/device-invite${suffix}`,
     )
     if (seq !== probeSeq) return
     tempAvailable.value = true
-    activeTempCount.value =
-      typeof r.active_count === 'number'
-        ? r.active_count
-        : Array.isArray(r.items)
-          ? r.items.filter((item) => item.state !== 'ended').length
-          : 0
+    const rawItems = Array.isArray(r.items) ? r.items : []
+    if (isNarrowScoped) {
+      const filtered = rawItems.filter((item) =>
+        matchesInviteScope(item, capturedScope, capturedUserId, capturedAgentId),
+      )
+      activeTempCount.value = filtered.filter((item) => item.state !== 'ended').length
+    } else {
+      activeTempCount.value =
+        typeof r.active_count === 'number'
+          ? r.active_count
+          : rawItems.filter((item) => item.state !== 'ended').length
+    }
   } catch (e) {
     if (seq !== probeSeq) return
     const status = e instanceof ApiError ? e.status : 0
@@ -154,8 +287,17 @@ async function probeTemporaryCount(tid: string) {
 }
 
 watch(
-  [tenantId, canManageTemp] as const,
+  [
+    tenantId,
+    canManageTemp,
+    showSuperAdminScopeBar,
+    scopeAccountMode,
+    scopedConcreteUserId,
+    scopeAgentId,
+  ] as const,
   ([tid]) => {
+    // R4-P1-10: Reset tab badge count immediately on scope change BEFORE awaiting probe!
+    activeTempCount.value = 0
     void probeTemporaryCount(tid)
   },
   { immediate: true },

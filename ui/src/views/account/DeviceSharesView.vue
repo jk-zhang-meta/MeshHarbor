@@ -134,11 +134,25 @@ import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useVisibleClock } from '@/composables/useVisibleClock'
+import { isSuperAdminBuildEnabled } from '@/platform'
+import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
 import { appOrigin } from '@/utils/deployment'
 import { sharedRemotePermissions, shareLive, shareRecordState, shareLifetime, sharePermanent, SHARE_UNITS, type DeviceShare, type ShareUnit } from '@/utils/deviceShare'
 defineProps<{ embedded?: boolean }>()
 const auth = useAuthStore(), route = useRoute(), { t, te, locale } = useI18n()
+const isSuperAdmin = computed(() => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace)
+const scopeUserId = computed<string | null>(() => {
+  if (route.query.account_scope === 'guest_only' || route.query.user_id === '__guest__') {
+    return '__guest__'
+  }
+  const raw = route.query.user_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+})
+const scopeAgentId = computed<string | null>(() => {
+  const raw = route.query.agent_id ?? route.query.device_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+})
 function fmtTs(ms: number) { return new Date(ms).toLocaleString(String(locale.value)) }
 function shareDeviceTitle(share: DeviceShare) {
   return deviceLabel({ display_name: share.device_display_name, name: share.device_name }) || share.device_id
@@ -224,6 +238,23 @@ async function loadOwned() {
   const user = auth.user?.id; if (!user) return
   const identity = identityGeneration; ownedLoading.value = true
   try {
+    if (isSuperAdmin.value) {
+      try {
+        const agentStore = useAgentStore()
+        if (agentStore.agents.length > 0) {
+          owned.value = agentStore.agents.map((a) => ({
+            id: a.id,
+            name: a.name,
+            display_name: a.display_name,
+            status: a.status,
+            os: a.os as OwnedDevice['os'],
+          }))
+          return
+        }
+      } catch {
+        /* Pinia may be mocked out in unit tests */
+      }
+    }
     const all: OwnedDevice[] = []
     // The directory pages by 25; four pages is far beyond a personal fleet.
     for (let p = 1; p <= 4; p++) {
@@ -263,7 +294,19 @@ async function load() {
   const attempt = ++generation; const user = auth.user?.id
   if (!user) { clearIdentity(); return }
   loading.value = true; error.value = ''; items.value = []
-  try { const result = await api.get<{ items: DeviceShare[]; total: number }>(`/device-shares?direction=${direction.value}&page=${page.value}&per_page=20`)
+  try {
+    let url = `/device-shares?direction=${direction.value}&page=${page.value}&per_page=20`
+    if (isSuperAdmin.value) {
+      const qs = new URLSearchParams({
+        direction: direction.value,
+        page: String(page.value),
+        per_page: '20',
+      })
+      if (scopeUserId.value) qs.set('user_id', scopeUserId.value)
+      if (scopeAgentId.value) qs.set('agent_id', scopeAgentId.value)
+      url = `/platform/shares?${qs.toString()}`
+    }
+    const result = await api.get<{ items: DeviceShare[]; total: number }>(url)
     if (!alive || attempt !== generation || auth.user?.id !== user) return
     items.value = result.items; total.value = result.total
   } catch (e) { if (attempt === generation && alive) error.value = (e as Error).message }
@@ -284,7 +327,8 @@ async function create() {
   const user = auth.user.id, identity = identityGeneration, attempt = generation, requested = authorizeRecipient.value, trusted = trustedShare.value
   saving.value = true; error.value = ''; unconfirmed.value = false
   try {
-    const created = await api.post<DeviceShare>('/device-shares', {
+    const createEndpoint = isSuperAdmin.value ? '/platform/shares' : '/device-shares'
+    const created = await api.post<DeviceShare>(createEndpoint, {
       device_id: deviceId.value, recipient,
       permissions: { ssh: ssh.value, desktop_view: desktopView.value, desktop_control: desktopView.value && desktopControl.value, files_read: files.value, files_write: files.value },
       tcp_ports: [], ...lifetime, ...(withAccount ? { ssh_account: account } : {}),
@@ -333,6 +377,11 @@ watch(() => auth.user?.id, () => {
   clearIdentity(); owned.value = []; unconfirmed.value = false
   void load(); void loadOwned(); preselect()
 }, { immediate: true, flush: 'sync' })
+watch([scopeUserId, scopeAgentId, isSuperAdmin], () => {
+  page.value = 1
+  void load()
+  if (isSuperAdmin.value) void loadOwned()
+})
 watch(() => route.query.share_device, () => preselect())
 onBeforeUnmount(() => { alive = false; clearIdentity() })
 </script>

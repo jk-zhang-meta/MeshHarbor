@@ -237,7 +237,16 @@ pub async fn set_desired_config(
     // Tenant-scoped, so an agent id from another org is a 404 rather than a
     // cross-tenant read — and LIVE, so a removed device's tombstone cannot
     // keep taking configuration intents nothing will ever reconcile (#1821).
-    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    let (agent, _is_superadmin) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let effective_tid = agent.tenant_id;
 
     let requested = DesiredConfig {
         exec_enabled: body.exec_enabled,
@@ -263,7 +272,8 @@ pub async fn set_desired_config(
             None => Ok(()),
         }
     });
-    let grant = grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await;
+    let grant =
+        grants::require(&state.core, effective_tid, auth.user_id, aid, Capability::Manage).await;
     let denied = verdict
         .as_ref()
         .err()
@@ -271,7 +281,7 @@ pub async fn set_desired_config(
         .or_else(|| grant.is_err().then_some("management_grant_required"));
     if let Err(e) = state
         .config_audit
-        .record(tid, aid, auth.user_id, &requested, denied)
+        .record(effective_tid, aid, auth.user_id, &requested, denied)
         .await
     {
         // Best-effort, exactly like ssh_audit: an audit insert must never be
@@ -282,7 +292,7 @@ pub async fn set_desired_config(
     if let Err(reason) = verdict {
         if let ConfigDenyReason::DeviceOwnedSwitch(switch) = reason {
             tracing::warn!(
-                tenant = %tid, agent = %aid, admin = %auth.user_id,
+                tenant = %effective_tid, agent = %aid, admin = %auth.user_id,
                 "desired-config: {} was pushed — refused, it is the device's",
                 switch.key()
             );
@@ -300,7 +310,7 @@ pub async fn set_desired_config(
     .bind(aid)
     .bind(desired_json)
     .bind(now_ms_truncated())
-    .bind(tid)
+    .bind(effective_tid)
     .execute(state.core.db.pool())
     .await
     .map_err(|e| ApiError::Internal(format!("updating desired_config: {e}")))?;

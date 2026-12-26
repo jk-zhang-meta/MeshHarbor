@@ -45,6 +45,42 @@
       </div>
     </header>
 
+    <!-- Super-Admin 3-Axis Scope Bar (`workspace-web` ONLY) -->
+    <component
+      :is="SuperAdminScopeBar"
+      v-if="showSuperAdminScopeBar"
+      :user-id="scopeUserId"
+      :agent-id="scopeAgentId"
+      @update:user-id="(v: string | null) => (scopeUserId = v)"
+      @update:agent-id="(v: string | null) => (scopeAgentId = v)"
+    />
+
+    <!-- Unified Services & Tunnels 2-Tab Switch: Public Services + Private Forwards -->
+    <v-tabs
+      :model-value="serviceTab"
+      color="primary"
+      density="compact"
+      class="mb-4"
+      data-testid="ingress-surface-tabs"
+      @update:model-value="selectServiceTab"
+    >
+      <v-tab value="public" prepend-icon="mdi-web" data-testid="ingress-tab-public">
+        {{ t('mh.ingressTabs.publicServices') }}
+      </v-tab>
+      <v-tab
+        value="forwards"
+        prepend-icon="mdi-transit-connection-variant"
+        data-testid="ingress-tab-forwards"
+      >
+        {{ t('mh.ingressTabs.privateForwards') }}
+      </v-tab>
+    </v-tabs>
+
+    <div v-if="serviceTab === 'forwards'" data-testid="ingress-private-forwards-pane">
+      <ForwardsView />
+    </div>
+
+    <template v-else>
     <v-alert
       v-if="store.error"
       type="error"
@@ -1259,14 +1295,18 @@
         </v-card-actions>
       </v-card>
     </v-dialog>
+    </template>
   </v-container>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 import { useI18n } from 'vue-i18n'
+import ForwardsView from '@/views/network/ForwardsView.vue'
+import { isSuperAdminBuildEnabled } from '@/platform'
+import { useAgentStore } from '@/stores/agents'
 import {
   PLATFORM_EDGE_AGENT_ID,
   PUBLIC_INGRESS_EXPIRY_PRESETS,
@@ -1310,7 +1350,46 @@ const router = useRouter()
 const store = usePublicIngressStore()
 const authStore = useAuthStore()
 const tenantStore = useTenantStore()
+const agentStore = useAgentStore()
 const { showSuccess, showError } = useSnackbar()
+
+const showSuperAdminScopeBar = computed(
+  () => isSuperAdminBuildEnabled() && authStore.isSuperAdminWorkspace,
+)
+const SuperAdminScopeBar = isSuperAdminBuildEnabled()
+  ? defineAsyncComponent(() => import('@/components/workspace/SuperAdminScopeBar.vue'))
+  : null
+
+function ingressScopeUserFromQuery(q: Record<string, unknown>): string | null {
+  if (q.account_scope === 'guest_only' || q.user_id === '__guest__') return '__guest__'
+  return typeof q.user_id === 'string' && q.user_id.trim() ? q.user_id.trim() : null
+}
+function ingressScopeAgentFromQuery(q: Record<string, unknown>): string | null {
+  const raw = q.agent_id ?? q.device_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+const scopeUserId = ref<string | null>(ingressScopeUserFromQuery(route.query as Record<string, unknown>))
+const scopeAgentId = ref<string | null>(ingressScopeAgentFromQuery(route.query as Record<string, unknown>))
+
+watch(
+  () => route.query,
+  (q) => {
+    scopeUserId.value = ingressScopeUserFromQuery(q as Record<string, unknown>)
+    scopeAgentId.value = ingressScopeAgentFromQuery(q as Record<string, unknown>)
+  },
+)
+
+const serviceTab = computed<'public' | 'forwards'>(() =>
+  route.query.tab === 'forwards' ? 'forwards' : 'public',
+)
+
+function selectServiceTab(next: unknown) {
+  const query = { ...route.query }
+  if (next === 'forwards') query.tab = 'forwards'
+  else delete query.tab
+  void router.replace({ query })
+}
 
 const tenantId = computed(() =>
   String(route.params.tenantId || tenantStore.current?.id || ''),
@@ -1396,6 +1475,37 @@ const filterPills = computed(() => {
 const filteredRoutes = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return store.routes.filter((item) => {
+    if (scopeAgentId.value && item.target_agent_id !== scopeAgentId.value) return false
+    if (showSuperAdminScopeBar.value && scopeUserId.value) {
+      const targetAgent = agentStore.agents.find((a) => a.id === item.target_agent_id) as
+        | {
+            owner_user_id?: string | null
+            user_id?: string | null
+            is_guest?: boolean | null
+            guest_enrollment?: boolean | null
+            ephemeral?: boolean | null
+          }
+        | undefined
+      const rawItem = item as unknown as {
+        owner_user_id?: string | null
+        is_guest?: boolean | null
+        ephemeral?: boolean | null
+      }
+      const ownerId = (rawItem.owner_user_id || targetAgent?.owner_user_id || targetAgent?.user_id || '').trim()
+      const isGuest = Boolean(
+        rawItem.is_guest ||
+          rawItem.ephemeral ||
+          targetAgent?.is_guest ||
+          targetAgent?.guest_enrollment ||
+          targetAgent?.ephemeral ||
+          !ownerId,
+      )
+      if (scopeUserId.value === '__guest__') {
+        if (!isGuest) return false
+      } else if (isGuest || !ownerId || ownerId !== scopeUserId.value) {
+        return false
+      }
+    }
     if (statusFilter.value === 'active' && !isPublicIngressRouteRunning(item)) return false
     if (statusFilter.value === 'paused' && isPublicIngressRouteRunning(item)) return false
     if (statusFilter.value === 'custom_domain' && !item.custom_domain?.trim()) return false

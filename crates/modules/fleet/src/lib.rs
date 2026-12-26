@@ -63,6 +63,8 @@ pub mod agent_exec;
 pub mod agent_log;
 pub mod agent_org;
 pub mod agent_release;
+/// MeshHarbor 8.0.0 — Unified device/disk/VPN/GPU alerting rules & events.
+pub mod alerts;
 pub mod auth_agent;
 pub mod consent;
 pub mod consent_consumer;
@@ -100,6 +102,8 @@ pub mod socket;
 pub mod tenant_hooks;
 pub mod tunnel_release;
 pub mod two_factor;
+/// MeshHarbor 8.0.0 — Wake-on-LAN same-subnet relay & Safe Power Control.
+pub mod wol;
 
 pub use hub::Hub;
 
@@ -998,8 +1002,28 @@ impl Module for FleetState {
         // the release workflows on every published tag.
         let releases = Router::new().route("/refresh", post(releases::refresh));
 
+        // MeshHarbor 8.0.0 — Device tags (`PUT /agents/{aid}/tags`), batch upgrade
+        // (`POST /agents/batch/upgrade`), Wake-on-LAN (`POST /agents/{aid}/wol`),
+        // and safe power control (`POST /agents/{aid}/power`).
+        let agents_v8 = Router::new()
+            .route("/{agent_id}/tags", put(agent::set_agent_tags))
+            .route("/{agent_id}/wol", post(wol::wake_agent_wol))
+            .route("/{agent_id}/power", post(wol::power_control_agent))
+            .route("/batch/upgrade", post(agent::batch_upgrade_agents));
+
+        // MeshHarbor 8.0.0 — Unified Alerting Rules & Events.
+        let alerts_routes = Router::new()
+            .route("/rules", get(alerts::list_rules).post(alerts::create_rule))
+            .route(
+                "/rules/{id}",
+                axum::routing::patch(alerts::patch_rule).delete(alerts::delete_rule),
+            )
+            .route("/events", get(alerts::list_events));
+
         Router::new()
             .nest("/tenant/{tenant_id}/agent", agent)
+            .nest("/tenant/{tenant_id}/agents", agents_v8)
+            .nest("/tenant/{tenant_id}/alerts", alerts_routes)
             .nest("/tenant/{tenant_id}/gpu", gpu_routes)
             .nest("/tenant/{tenant_id}/exec-audit", exec_audit)
             .nest("/tenant/{tenant_id}/external-access", external_access)

@@ -27,6 +27,10 @@ pub struct ListTenantsQuery {
     /// meant to be out of the way, and the switcher is the main caller.
     #[serde(default)]
     pub include_archived: bool,
+    /// Optional `?scope=all`: strictly gated on `trusted_superadmin_home`
+    /// PersonalWeb `:57006` to return all organizations across accounts.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 pub async fn list(
@@ -34,7 +38,26 @@ pub async fn list(
     auth: AuthUser,
     axum::extract::Query(q): axum::extract::Query<ListTenantsQuery>,
 ) -> Result<Json<Vec<TenantResponse>>, ApiError> {
-    let tenants = state.tenants.find_user_tenants(auth.user_id).await?;
+    let want_all = q
+        .scope
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("all"));
+    let is_superadmin = want_all
+        && meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+
+    let tenants = if is_superadmin {
+        let all_ids: Vec<ObjectId> = sqlx::query_scalar(
+            "SELECT id FROM tenants WHERE deleted_at IS NULL ORDER BY created_at ASC",
+        )
+        .fetch_all(state.core.db.pool())
+        .await
+        .map_err(meshharbor_services::dao::base::map_pg_err)?;
+        state.tenants.find_by_ids(&all_ids).await?
+    } else {
+        state.tenants.find_user_tenants(auth.user_id).await?
+    };
 
     let response: Vec<TenantResponse> = tenants
         .into_iter()
@@ -147,10 +170,22 @@ pub async fn archive(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     let tenant = state.tenants.find_by_id(tid).await?;
-    if tenant.owner_id != auth.user_id {
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+    if tenant.owner_id != auth.user_id && !is_superadmin {
         return Err(ApiError::Forbidden(
             "Only the organization's owner can archive it".to_string(),
         ));
+    }
+    if is_superadmin && tenant.owner_id != auth.user_id {
+        tracing::info!(
+            operator = %auth.user_id,
+            tenant = %tid,
+            owner = %tenant.owner_id,
+            "platform superadmin: archiving cross-account organization"
+        );
     }
     if tenant.is_archived {
         return Err(ApiError::BadRequest(
@@ -215,10 +250,22 @@ pub async fn unarchive(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     let tenant = state.tenants.find_by_id(tid).await?;
-    if tenant.owner_id != auth.user_id {
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+    if tenant.owner_id != auth.user_id && !is_superadmin {
         return Err(ApiError::Forbidden(
             "Only the organization's owner can restore it".to_string(),
         ));
+    }
+    if is_superadmin && tenant.owner_id != auth.user_id {
+        tracing::info!(
+            operator = %auth.user_id,
+            tenant = %tid,
+            owner = %tenant.owner_id,
+            "platform superadmin: restoring cross-account organization"
+        );
     }
     let tenant = state.tenants.set_archived(tid, false).await?;
     state.control_cache.invalidate_tenant_security(tid);

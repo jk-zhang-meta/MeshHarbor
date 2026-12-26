@@ -9,7 +9,25 @@
           {{ t('mh.network.subtitle') }}
         </p>
       </div>
+      <v-select
+        v-if="showSuperAdminScopeBar && tenantChoices.length > 0"
+        :model-value="tenantId"
+        :items="tenantChoices"
+        item-title="title"
+        item-value="value"
+        density="compact"
+        variant="outlined"
+        hide-details
+        prepend-inner-icon="mdi-domain"
+        :label="t('mh.superAdminScope.accountLabel')"
+        style="min-width: 240px; max-width: 320px"
+        data-testid="network-superadmin-tenant-select"
+        @update:model-value="switchNetworkTenant"
+      />
     </div>
+
+    <!-- Super-Admin 3-Axis Scope Bar (`workspace-web` ONLY) -->
+    <component :is="SuperAdminScopeBar" v-if="showSuperAdminScopeBar" />
 
     <v-tabs
       :model-value="activeTab"
@@ -151,9 +169,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import ServerTopologySection from '@/components/admin/ServerTopologySection.vue'
@@ -178,6 +197,58 @@ const tenantId = computed(() => String(route.params.tenantId || tenantStore.curr
 const activeTab = computed(() => String(route.name || 'network-servers'))
 // Platform-infra sub-tabs (`Network Zones`, `Peer Relays`) are strictly Super-Admin only.
 const isAdmin = computed(() => authStore.isSuperAdminWorkspace)
+const showSuperAdminScopeBar = computed(
+  () => isSuperAdminBuildEnabled() && authStore.isSuperAdminWorkspace,
+)
+const SuperAdminScopeBar = isSuperAdminBuildEnabled()
+  ? defineAsyncComponent(() => import('@/components/workspace/SuperAdminScopeBar.vue'))
+  : null
+
+const accountTenants = ref<Array<{ value: string; title: string }>>([])
+
+const tenantChoices = computed(() => {
+  const byId = new Map<string, string>()
+  for (const tn of tenantStore.tenants) {
+    byId.set(tn.id, tn.name || tn.id)
+  }
+  for (const item of accountTenants.value) {
+    if (!byId.has(item.value)) byId.set(item.value, item.title)
+  }
+  return Array.from(byId.entries()).map(([value, title]) => ({ value, title }))
+})
+
+async function loadSuperAdminAccountTenants() {
+  if (!isSuperAdminBuildEnabled() || !authStore.isSuperAdminWorkspace) return
+  try {
+    const mod = await import('@/api/platformAccounts')
+    const res = await mod.platformAccountsApi.list()
+    accountTenants.value = (res.items ?? [])
+      .filter((a) => Boolean(a.personal_tenant_id))
+      .map((a) => ({
+        value: a.personal_tenant_id!,
+        title: `${a.display_name || a.username} (${a.email})`,
+      }))
+  } catch {
+    accountTenants.value = []
+  }
+}
+
+function switchNetworkTenant(nextTenantId: string | null) {
+  if (!nextTenantId || nextTenantId === tenantId.value) return
+  void router.push({
+    name: activeTab.value,
+    params: { tenantId: nextTenantId },
+    query: route.query,
+  })
+}
+
+watch(showSuperAdminScopeBar, (ok) => {
+  if (ok && accountTenants.value.length === 0) void loadSuperAdminAccountTenants()
+})
+
+onMounted(() => {
+  if (showSuperAdminScopeBar.value) void loadSuperAdminAccountTenants()
+})
 
 const topologySub = computed<TopologySub>(() => {
   if (!isAdmin.value) return 'topology'

@@ -365,6 +365,18 @@ impl ConfigStore {
         self.persist_snapshot(&snapshot)
     }
 
+    /// Clear the persisted compiled subscription profile (e.g., on account switch or sign-out)
+    /// so a replacement account can never inherit the previous account's routing profile (P1-18).
+    pub fn clear_compiled_vpn_profile(&self) -> Result<VpnStartConfig> {
+        let (cfg, snapshot) = {
+            let mut guard = self.state.write();
+            guard.vpn.compiled_profile_json = None;
+            (guard.vpn.clone(), guard.clone())
+        };
+        self.persist_snapshot(&snapshot)?;
+        Ok(cfg)
+    }
+
     fn persist_snapshot(&self, snapshot: &PersistedConfig) -> Result<()> {
         let encoded = serde_json::to_vec_pretty(snapshot)?;
         write_atomic_private(&self.config_path, &encoded)

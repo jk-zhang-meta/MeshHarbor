@@ -15,10 +15,43 @@ private final class FirstFrameGate: @unchecked Sendable {
     }
 }
 
+private final class ViewerSessionRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextGen: UInt64 = 0
+    private var activeGen: UInt64 = 0
+
+    func claimNextGen() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        nextGen &+= 1
+        activeGen = nextGen
+        return activeGen
+    }
+
+    func isActive(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return gen != 0 && activeGen == gen
+    }
+
+    func releaseIfActive(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard gen != 0, activeGen == gen else { return false }
+        activeGen = 0
+        return true
+    }
+}
+
 /// Persistent session controller owning `H264HardwareDecoder` across SwiftUI view redraws.
+/// Serializes ALL `rc.start_viewer`, `rc.stop_viewer`, and video-callback transitions onto
+/// `MobileCoreBridge.viewerControlQueue` using a monotonic `viewerSessionGen: UInt64` so start
+/// and stop can NEVER overlap and any superseded start immediately stops its orphaned native session (P1-18).
 @MainActor
 @Observable
 final class ScreenViewerController {
+    private static let sessionRegistry = ViewerSessionRegistry()
+
     let decoder = H264HardwareDecoder()
 
     var connectionPhase = "connecting"
@@ -27,6 +60,19 @@ final class ScreenViewerController {
     var hasFirstFrame = false
     var audioEnabled = false
     @ObservationIgnored private var isStopped = false
+    @ObservationIgnored private var viewerSessionGen: UInt64 = 0
+    @ObservationIgnored private var hasStoppedCurrentSession = false
+
+    private struct StartViewerEnvelope: Decodable {
+        let ok: Bool?
+        let started: Bool?
+        let error: String?
+    }
+
+    private enum SerialStartOutcome: Sendable {
+        case started
+        case supersededOrStopped
+    }
 
     func start(device: FleetDevice, appState: AppState) async {
         let l10n = L10n.shared
@@ -38,6 +84,11 @@ final class ScreenViewerController {
             return
         }
 
+        // Claim a monotonic global viewer generation token immediately so any prior
+        // Viewer A teardown or late start sees ownership changed atomically.
+        let gen = Self.sessionRegistry.claimNextGen()
+        viewerSessionGen = gen
+        hasStoppedCurrentSession = false
         isStopped = false
         errorMessage = nil
         connectionPhase = "connecting"
@@ -46,7 +97,8 @@ final class ScreenViewerController {
 
         decoder.onVideoSizeChanged = { [weak self] newSize in
             Task { @MainActor [weak self] in
-                if let self, self.videoSize != newSize {
+                guard let self, self.viewerSessionGen == gen, !self.isStopped else { return }
+                if self.videoSize != newSize {
                     self.videoSize = newSize
                 }
             }
@@ -55,7 +107,7 @@ final class ScreenViewerController {
         decoder.onFrameDecoded = { [weak self] in
             guard firstFrameGate.tryTrigger() else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.viewerSessionGen == gen, !self.isStopped else { return }
                 self.hasFirstFrame = true
                 if self.connectionPhase != "streaming" {
                     self.connectionPhase = "streaming"
@@ -66,43 +118,109 @@ final class ScreenViewerController {
             _ = bridge?.requestViewerKeyframe()
         }
 
-        let hwDecoder = decoder
-        bridge.setViewerVideoHandler { annexB, ptsUs, isKeyframe in
-            hwDecoder.enqueueAnnexBFrame(annexB, ptsUs: ptsUs, isKeyframeHint: isKeyframe)
-        }
-
         let viewerConfig = RcViewerConfig(
             serverURL: account.serverURL,
             userAccessToken: userToken,
             tenantID: account.tenantID ?? "",
             targetAgentID: device.id,
-            audioEnabled: false
+            audioEnabled: false,
+            shareGrantID: device.shareGrantID
         )
 
+        let configJSON: String
         do {
-            _ = try await bridge.invoke(method: "rc.start_viewer", params: viewerConfig)
-            if Task.isCancelled || isStopped {
+            let encoded = try JSONEncoder().encode(viewerConfig)
+            configJSON = String(data: encoded, encoding: .utf8) ?? "{}"
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+
+        let hwDecoder = decoder
+        let registry = Self.sessionRegistry
+
+        do {
+            // Execute video callback installation, `rc.start_viewer`, AND orphaned-session cleanup
+            // strictly on `MobileCoreBridge.viewerControlQueue` (serial FIFO) so start and stop
+            // can NEVER overlap across sessions!
+            let outcome: SerialStartOutcome = try await bridge.runOnViewerControlQueue { serialBridge in
+                guard registry.isActive(gen) else {
+                    return .supersededOrStopped
+                }
+                serialBridge.setViewerVideoHandler { annexB, ptsUs, isKeyframe in
+                    hwDecoder.enqueueAnnexBFrame(annexB, ptsUs: ptsUs, isKeyframeHint: isKeyframe)
+                }
+                let raw: String
+                do {
+                    raw = try serialBridge.invokeSync(method: "rc.start_viewer", paramsJSON: configJSON)
+                } catch {
+                    serialBridge.setViewerVideoHandler(nil)
+                    throw error
+                }
+                let parsed: StartViewerEnvelope
+                do {
+                    parsed = try MobileCoreBridge.decodeEnvelopeOrDirect(
+                        raw,
+                        method: "rc.start_viewer",
+                        as: StartViewerEnvelope.self
+                    )
+                } catch {
+                    serialBridge.setViewerVideoHandler(nil)
+                    _ = try? serialBridge.invokeSync(method: "rc.stop_viewer", paramsJSON: "{}")
+                    throw error
+                }
+                if parsed.ok == false {
+                    serialBridge.setViewerVideoHandler(nil)
+                    _ = try? serialBridge.invokeSync(method: "rc.stop_viewer", paramsJSON: "{}")
+                    throw MobileCoreError.rpcFailed(
+                        method: "rc.start_viewer",
+                        message: parsed.error ?? "Failed to start remote screen viewer"
+                    )
+                }
+
+                // If `viewerSessionGen` already changed (stopped or superseded by Viewer B) while
+                // `rc.start_viewer` was running, IMMEDIATELY issue `rc.stop_viewer` for this
+                // orphaned native session BEFORE returning so Viewer B's queued start runs cleanly!
+                if !registry.isActive(gen) {
+                    serialBridge.setViewerVideoHandler(nil)
+                    _ = try? serialBridge.invokeSync(method: "rc.stop_viewer", paramsJSON: "{}")
+                    return .supersededOrStopped
+                }
+                return .started
+            }
+
+            if outcome == .started,
+               (Task.isCancelled || isStopped || viewerSessionGen != gen || !Self.sessionRegistry.isActive(gen)) {
                 stop(appState: appState)
             }
         } catch {
-            if !Task.isCancelled && !isStopped {
+            if !Task.isCancelled && !isStopped && viewerSessionGen == gen && Self.sessionRegistry.isActive(gen) {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
     func stop(appState: AppState) {
+        guard !hasStoppedCurrentSession else { return }
+        hasStoppedCurrentSession = true
         isStopped = true
-        if let bridge = appState.coreBridge {
-            bridge.setViewerVideoHandler(nil)
-        }
+
         decoder.onVideoSizeChanged = nil
         decoder.onFrameDecoded = nil
         decoder.onKeyframeNeeded = nil
         decoder.reset()
+
+        let gen = viewerSessionGen
+        guard Self.sessionRegistry.releaseIfActive(gen) else {
+            // Another viewer session (Viewer B) has already taken ownership — its serial queue
+            // entry will clean up or own the native viewer without interference.
+            return
+        }
+
         if let bridge = appState.coreBridge {
-            Task.detached {
-                _ = try? await bridge.invoke(method: "rc.stop_viewer", paramsJSON: "{}")
+            bridge.enqueueOnViewerControlQueue { serialBridge in
+                serialBridge.setViewerVideoHandler(nil)
+                _ = try? serialBridge.invokeSync(method: "rc.stop_viewer", paramsJSON: "{}")
             }
         }
     }
@@ -282,6 +400,14 @@ struct ScreenViewerView: View {
                         .padding(.vertical, 2)
                         .background(Color.blue.opacity(0.85), in: Capsule())
                         .foregroundStyle(.white)
+                    if device.shareGrantID != nil {
+                        Text(l10n.t("共享", "SHARED"))
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.teal.opacity(0.85), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
                 }
                 Text("\(Int(controller.videoSize.width))×\(Int(controller.videoSize.height)) · \(String(format: "%.1fx", scale))")
                     .font(.caption2.monospacedDigit())

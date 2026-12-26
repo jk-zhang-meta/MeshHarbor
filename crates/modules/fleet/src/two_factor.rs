@@ -147,8 +147,17 @@ pub async fn two_factor(
     .await?;
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".into()))?;
-    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
-    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+    let (agent, _is_superadmin) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let effective_tid = agent.tenant_id;
+    grants::require(&state.core, effective_tid, auth.user_id, aid, Capability::Manage).await?;
     // The centre's switch stops new setups. It cannot switch off a device that has two-factor
     // on: only that device's own code (or its local reset) does.
     if !state.settings.app.device_two_factor && !matches!(body, TwoFactorBody::Disable { .. }) {
@@ -181,7 +190,7 @@ pub async fn two_factor(
         .rc_hub
         .send_to_agent_in_tenant(
             aid,
-            tid,
+            effective_tid,
             ServerMsg::TwoFactorSetup {
                 request_id: request_id.clone(),
                 op,

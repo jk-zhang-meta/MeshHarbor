@@ -235,7 +235,16 @@ pub async fn set_zone_assignment(
             "Missing MANAGE_AGENTS permission".to_string(),
         ));
     }
-    let agent = state.fleet.agents.find_live_in_tenant(tid, aid).await?;
+    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.fleet.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let target_tid = agent.tenant_id;
 
     let normalized_pin = match body.pinned_zone_id {
         None => None,
@@ -243,7 +252,7 @@ pub async fn set_zone_assignment(
             let slug = normalize_zone_slug(&raw).map_err(ApiError::BadRequest)?;
             let exists = state
                 .overlay_networks
-                .find_for_tenant(tid)
+                .find_for_tenant(target_tid)
                 .await?
                 .is_some_and(|net| net.zones.iter().any(|z| z.id == slug));
             if !exists {
@@ -255,32 +264,32 @@ pub async fn set_zone_assignment(
         }
     };
 
-    let _ = state.overlay_networks.get_or_create(tid).await?;
+    let _ = state.overlay_networks.get_or_create(target_tid).await?;
     let updated = state
         .fleet
         .agents
-        .update_pinned_zone_id(tid, aid, normalized_pin.as_deref())
+        .update_pinned_zone_id(target_tid, aid, normalized_pin.as_deref())
         .await?;
     if !updated {
         return Err(ApiError::NotFound("Agent not found".to_string()));
     }
-    let _ = state.overlay_networks.bump_zone_revision(tid).await?;
+    let _ = state.overlay_networks.bump_zone_revision(target_tid).await?;
 
     state.org_relay.bump_eligibility_generation();
-    crate::network_zones::invalidate_tenant_cache(&state, tid);
-    let snapshot = TenantZoneSnapshot::load_consistent(&state, tid).await;
-    snapshot.sync_hub_policy_for_agent(&state, tid, aid).await;
+    crate::network_zones::invalidate_tenant_cache(&state, target_tid);
+    let snapshot = TenantZoneSnapshot::load_consistent(&state, target_tid).await;
+    snapshot.sync_hub_policy_for_agent(&state, target_tid, aid).await;
     if agent.peer_relay_policy.serve {
         snapshot
-            .sync_relay_backbone_endpoints_at_current_revision(&state, tid, None)
+            .sync_relay_backbone_endpoints_at_current_revision(&state, target_tid, None)
             .await;
     }
     crate::org_relay::recheck_zones(&state, aid, "zone_assignment").await;
-    crate::overlay::on_agent_policy_changed(&state, tid, aid, "zone_policy").await;
+    crate::overlay::on_agent_policy_changed(&state, target_tid, aid, "zone_policy").await;
     // FR-134 — live push updated management path for the moved device (and tenant if gateway).
-    meshharbor_mod_fleet::management_path::sync_tenant_management_paths(&state.fleet, tid).await;
+    meshharbor_mod_fleet::management_path::sync_tenant_management_paths(&state.fleet, target_tid).await;
 
-    let fresh_agent = state.fleet.agents.find_live_in_tenant(tid, aid).await.ok();
+    let fresh_agent = state.fleet.agents.find_live_in_tenant(target_tid, aid).await.ok();
     let country_code = fresh_agent
         .as_ref()
         .and_then(|f| meshharbor_mod_fleet::socket::agent_effective_country(&state.fleet, f));
@@ -293,7 +302,7 @@ pub async fn set_zone_assignment(
             _ => (None, None, src),
         }
     } else if let (Ok(Some(net)), Some(fresh)) = (
-        state.overlay_networks.find_for_tenant(tid).await,
+        state.overlay_networks.find_for_tenant(target_tid).await,
         fresh_agent.as_ref(),
     ) {
         let (res, src) = meshharbor_mod_fleet::socket::resolve_agent_zone_with_source(
@@ -311,7 +320,7 @@ pub async fn set_zone_assignment(
     };
 
     info!(
-        tenant = %tid,
+        tenant = %target_tid,
         agent = %aid,
         actor = %auth.user_id,
         pinned_zone_id = ?normalized_pin,

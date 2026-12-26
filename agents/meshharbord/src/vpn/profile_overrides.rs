@@ -113,6 +113,16 @@ pub fn load_text_file_opt(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+/// Read an override/profile YAML file while distinguishing confirmed absence
+/// (`Ok(None)`) from real I/O or UTF-8 read errors (`Err(...)`).
+pub fn load_text_file_checked(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read YAML file {}", path.display())),
+    }
+}
+
 pub fn save_text_file_atomic(path: &Path, content: &str) -> Result<()> {
     if content.trim().is_empty() {
         if path.exists() {
@@ -448,6 +458,7 @@ fn is_valid_mihomo_rule_line(rule: &str) -> bool {
         | "IP-CIDR"
         | "IP-CIDR6"
         | "SRC-IP-CIDR"
+        | "SRC-MAC"
         | "IP-ASN"
         | "DST-PORT"
         | "SRC-PORT"

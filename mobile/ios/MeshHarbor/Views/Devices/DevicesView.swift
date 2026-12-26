@@ -15,8 +15,10 @@ struct DevicesView: View {
     @State private var selectedDeviceForSheet: FleetDevice?
     @State private var viewerDevice: FleetDevice?
     @State private var fileTransferDevice: FleetDevice?
+    @State private var quickDropDevice: FleetDevice?
     @State private var sshNavigationDevice: FleetDevice?
     @State private var safariServiceURL: URL?
+    @State private var showSharingView = false
 
     private struct FilterRefreshKey: Equatable {
         let filter: DeviceFilterState
@@ -46,6 +48,10 @@ struct DevicesView: View {
     var body: some View {
         NavigationStack {
             List {
+                if !appState.quickDropConfig.pendingRequests.isEmpty {
+                    pendingQuickDropSection
+                }
+
                 if !appState.pendingShares.isEmpty {
                     pendingSharesSection
                 }
@@ -69,11 +75,22 @@ struct DevicesView: View {
             .navigationDestination(item: $sshNavigationDevice) { device in
                 SshTerminalView(device: device)
             }
+            .navigationDestination(isPresented: $showSharingView) {
+                SharingInvitationsView()
+            }
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if appState.activeAccount?.hasUserIdentity == true && appState.activeAccount?.isInviteOnly == false {
+                        Button {
+                            showSharingView = true
+                        } label: {
+                            Image(systemName: "person.2")
+                        }
+                    }
                     Button {
                         Task {
                             await appState.refreshFleetAndServices()
+                            await appState.refreshQuickDropConfig()
                             if !filterState.isEmpty || !refreshKey.query.isEmpty {
                                 await appState.refreshDevices(filter: filterState, searchQuery: refreshKey.query)
                             }
@@ -120,11 +137,17 @@ struct DevicesView: View {
                     },
                     onOpenFileTransfer: { target in
                         fileTransferDevice = target
+                    },
+                    onOpenQuickDrop: { target in
+                        quickDropDevice = target
                     }
                 )
             }
             .sheet(item: $fileTransferDevice) { device in
                 FileTransferSheet(device: device)
+            }
+            .sheet(item: $quickDropDevice) { device in
+                QuickDropSheet(device: device)
             }
             .sheet(
                 isPresented: Binding(
@@ -178,114 +201,194 @@ struct DevicesView: View {
         }
     }
 
-    // MARK: - Two-Tier Filter Strip & More Filters Sheet
+    private var allCustomTags: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for dev in appState.devices {
+            for rawTag in dev.tags {
+                let t = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty && seen.insert(t.lowercased()).inserted {
+                    result.append(t)
+                }
+            }
+        }
+        return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    private func deviceClassTitle(_ cls: DeviceClassFilter) -> String {
+        switch cls {
+        case .desktop: return l10n.t("桌面", "Desktop")
+        case .server: return l10n.t("服务器", "Server")
+        case .router: return l10n.t("路由器", "Router")
+        case .gpu: return "GPU"
+        case .mobile: return l10n.t("移动", "Mobile")
+        }
+    }
+
+    private func deviceClassCount(_ cls: DeviceClassFilter) -> Int {
+        appState.devices.filter { $0.effectiveDeviceClass == cls }.count
+    }
+
+    // MARK: - Two-Tier Filter Strip, Device Class & Tag Chips
 
     private var filterStripSection: some View {
         Section {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    filterChip(
-                        title: l10n.t("全部", "All"),
-                        count: effectiveFacets.total,
-                        selected: filterState.isEmpty
-                    ) {
-                        filterState = DeviceFilterState()
-                    }
-
-                    filterChip(
-                        title: l10n.t("在线", "Online"),
-                        count: effectiveFacets.online,
-                        selected: filterState.presence == "online"
-                    ) {
-                        filterState.presence = (filterState.presence == "online") ? nil : "online"
-                    }
-
-                    filterChip(
-                        title: l10n.t("离线", "Offline"),
-                        count: effectiveFacets.offline,
-                        selected: filterState.presence == "offline"
-                    ) {
-                        filterState.presence = (filterState.presence == "offline") ? nil : "offline"
-                    }
-
-                    filterChip(
-                        title: l10n.t("自有", "Owned"),
-                        count: effectiveFacets.owned,
-                        selected: filterState.access == "owned"
-                    ) {
-                        filterState.access = (filterState.access == "owned") ? nil : "owned"
-                    }
-
-                    filterChip(
-                        title: l10n.t("受邀", "Invited"),
-                        count: effectiveFacets.invited,
-                        selected: filterState.access == "invited"
-                    ) {
-                        filterState.access = (filterState.access == "invited") ? nil : "invited"
-                    }
-
-                    if effectiveFacets.ephemeral > 0 || filterState.access == "ephemeral" {
+            VStack(alignment: .leading, spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
                         filterChip(
-                            title: l10n.t("临时", "Ephemeral"),
-                            count: effectiveFacets.ephemeral,
-                            selected: filterState.access == "ephemeral"
+                            title: l10n.t("全部", "All"),
+                            count: effectiveFacets.total,
+                            selected: filterState.isEmpty
                         ) {
-                            filterState.access = (filterState.access == "ephemeral") ? nil : "ephemeral"
-                        }
-                    }
-
-                    let advCount = filterState.activeAdvancedFilterCount
-                    Button {
-                        showMoreFiltersSheet = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "line.3.horizontal.decrease.circle")
-                                .font(.caption)
-                            Text(l10n.t("更多筛选", "More Filters"))
-                                .font(.caption.weight(.medium))
-                            if advCount > 0 {
-                                Text("\(advCount)")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.white.opacity(0.25), in: Capsule())
-                            }
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(
-                            advCount > 0 ? Color.accentColor : Color(.secondarySystemGroupedBackground),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(advCount > 0 ? Color.white : Color.primary)
-                        .overlay(
-                            Capsule().stroke(
-                                advCount > 0 ? Color.clear : Color.secondary.opacity(0.22),
-                                lineWidth: 1
-                            )
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    if !filterState.isEmpty {
-                        Button {
                             filterState = DeviceFilterState()
+                        }
+
+                        filterChip(
+                            title: l10n.t("在线", "Online"),
+                            count: effectiveFacets.online,
+                            selected: filterState.presence == "online"
+                        ) {
+                            filterState.presence = (filterState.presence == "online") ? nil : "online"
+                        }
+
+                        filterChip(
+                            title: l10n.t("离线", "Offline"),
+                            count: effectiveFacets.offline,
+                            selected: filterState.presence == "offline"
+                        ) {
+                            filterState.presence = (filterState.presence == "offline") ? nil : "offline"
+                        }
+
+                        filterChip(
+                            title: l10n.t("自有", "Owned"),
+                            count: effectiveFacets.owned,
+                            selected: filterState.access == "owned"
+                        ) {
+                            filterState.access = (filterState.access == "owned") ? nil : "owned"
+                        }
+
+                        filterChip(
+                            title: l10n.t("共享/受邀", "Shared"),
+                            count: effectiveFacets.invited,
+                            selected: filterState.access == "invited"
+                        ) {
+                            filterState.access = (filterState.access == "invited") ? nil : "invited"
+                        }
+
+                        let advCount = filterState.activeAdvancedFilterCount
+                        Button {
+                            showMoreFiltersSheet = true
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "xmark.circle.fill")
+                            HStack(spacing: 5) {
+                                Image(systemName: "line.3.horizontal.decrease.circle")
                                     .font(.caption)
-                                Text(l10n.t("重置", "Reset"))
+                                Text(l10n.t("更多筛选", "More Filters"))
                                     .font(.caption.weight(.medium))
+                                if advCount > 0 {
+                                    Text("\(advCount)")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.white.opacity(0.25), in: Capsule())
+                                }
                             }
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 6)
-                            .background(Color.secondary.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.secondary)
+                            .background(
+                                advCount > 0 ? Color.accentColor : Color(.secondarySystemGroupedBackground),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(advCount > 0 ? Color.white : Color.primary)
+                            .overlay(
+                                Capsule().stroke(
+                                    advCount > 0 ? Color.clear : Color.secondary.opacity(0.22),
+                                    lineWidth: 1
+                                )
+                            )
                         }
                         .buttonStyle(.plain)
+
+                        if !filterState.isEmpty {
+                            Button {
+                                filterState = DeviceFilterState()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                    Text(l10n.t("重置", "Reset"))
+                                        .font(.caption.weight(.medium))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
+
+                // Device Class Chips (Desktop / Server / Router / GPU / Mobile) + Custom Tag Chips
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(DeviceClassFilter.allCases) { cls in
+                            let selected = filterState.deviceClass == cls
+                            Button {
+                                filterState.deviceClass = selected ? nil : cls
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: cls.sfSymbolName)
+                                        .font(.caption2)
+                                    Text(deviceClassTitle(cls))
+                                        .font(.caption.weight(.medium))
+                                    Text("\(deviceClassCount(cls))")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(
+                                            selected ? Color.white.opacity(0.24) : Color.secondary.opacity(0.14),
+                                            in: Capsule()
+                                        )
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    selected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(selected ? Color.white : Color.primary)
+                                .overlay(
+                                    Capsule().stroke(
+                                        selected ? Color.clear : Color.secondary.opacity(0.22),
+                                        lineWidth: 1
+                                    )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        ForEach(allCustomTags, id: \.self) { tag in
+                            let selected = filterState.tag?.caseInsensitiveCompare(tag) == .orderedSame
+                            Button {
+                                filterState.tag = selected ? nil : tag
+                            } label: {
+                                Text("#\(tag)")
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        selected ? Color.indigo : Color.indigo.opacity(0.10),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(selected ? Color.white : Color.indigo)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
             }
             .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
             .listRowBackground(Color.clear)
@@ -461,6 +564,72 @@ struct DevicesView: View {
 
     // MARK: - Sections
 
+    private var pendingQuickDropSection: some View {
+        Section(l10n.t("待确认隔空快传", "Incoming Quick Drop Requests")) {
+            ForEach(appState.quickDropConfig.pendingRequests) { req in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Image(systemName: req.kind == "text" ? "text.bubble.fill" : "doc.fill")
+                            .foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(req.fileName ?? req.textPreview ?? l10n.t("快传内容", "Quick Drop Item"))
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                if req.isSharedDevice {
+                                    Text(l10n.t("共享设备", "Shared"))
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.teal.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.teal)
+                                }
+                            }
+                            Text("\(req.senderDeviceName) · \(ByteFormat.bytes(req.bytesTotal))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Task {
+                                await appState.respondQuickDrop(
+                                    transferID: req.transferID,
+                                    accept: true,
+                                    targetDeviceID: req.senderDeviceID,
+                                    kind: req.kind
+                                )
+                            }
+                        } label: {
+                            Text(l10n.t("接收", "Accept"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button(role: .destructive) {
+                            Task {
+                                await appState.respondQuickDrop(
+                                    transferID: req.transferID,
+                                    accept: false,
+                                    targetDeviceID: req.senderDeviceID,
+                                    kind: req.kind
+                                )
+                            }
+                        } label: {
+                            Text(l10n.t("拒绝", "Decline"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
     private var pendingSharesSection: some View {
         Section(l10n.t("待续传分享队列", "Pending Share Queue")) {
             ForEach(appState.pendingShares) { item in
@@ -552,8 +721,8 @@ struct DevicesView: View {
                                             .background(Color.purple.opacity(0.14), in: Capsule())
                                             .foregroundStyle(.purple)
                                     }
-                                    if device.isInvited {
-                                        Text(l10n.t("受邀", "Invited"))
+                                    if device.isSharedDevice {
+                                        Text(l10n.t("共享", "Shared"))
                                             .font(.caption2.weight(.semibold))
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
@@ -581,13 +750,37 @@ struct DevicesView: View {
                                             .lineLimit(1)
                                     }
                                 }
+
+                                if !device.tags.isEmpty {
+                                    HStack(spacing: 4) {
+                                        ForEach(device.tags.prefix(3), id: \.self) { tag in
+                                            Text("#\(tag)")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.indigo.opacity(0.10), in: Capsule())
+                                                .foregroundStyle(.indigo)
+                                        }
+                                    }
+                                }
                             }
 
                             Spacer()
 
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                            if !device.online && !device.isSelf && device.supportsWol {
+                                Button {
+                                    Task { await appState.wakeDevice(device) }
+                                } label: {
+                                    Label(l10n.t("唤醒", "Wake"), systemImage: "power.circle")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            } else {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                         .padding(.vertical, 2)
                     }

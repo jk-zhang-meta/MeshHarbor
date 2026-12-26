@@ -3,6 +3,7 @@
 //! rev-fenced [`NodeAuthTable`] and [`IngressRouter`].
 
 pub mod flow_server;
+pub mod game_relay;
 pub mod hysteria2;
 pub mod reality;
 pub mod ss2022;
@@ -313,6 +314,10 @@ impl IngressRouter {
 
     pub fn is_exit_only(&self) -> bool {
         matches!(self.role, IngressNodeRole::Exit { .. })
+    }
+
+    pub(crate) fn binder(&self) -> &SharedSocketBinder {
+        &self.binder
     }
 
     pub fn lookup_exit_endpoint(&self, exit_id: &str) -> Option<SocketAddr> {

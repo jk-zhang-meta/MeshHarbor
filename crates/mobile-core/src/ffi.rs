@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use base64::Engine as _;
 use meshharbor_remote_control::models::{
@@ -31,10 +31,17 @@ use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
 use crate::auth::AuthManager;
+use crate::clipboard::MobileClipboardStore;
 use crate::config::{ConfigStore, ensure_crypto_provider};
 use crate::control::{ControlPlane, DeviceListFilterParams};
 use crate::error::{MobileError, Result};
 use crate::overlay::{InboundPacketCb, OverlayEngine};
+use crate::quickdrop::{
+    AcceptIncomingOutcome, MobileQuickDropStore, PendingOutgoingChunkedTransfer,
+    QUICK_DROP_CHUNK_BYTES, QUICK_DROP_INLINE_MAX_BYTES, QUICK_DROP_MAX_TEXT_BYTES,
+    TransferCancelToken, decode_bounded_inline_b64, is_terminal_status, sanitize_drop_filename,
+    sha256_hex as qd_sha256_hex, validate_target_device_id, validate_transfer_id,
+};
 use crate::sftp::{SftpDownloadParams, SftpListDirParams, SftpUploadParams};
 use crate::ssh::{SshConnectParams, SshDataCallback, SshManager};
 use crate::types::{
@@ -43,7 +50,16 @@ use crate::types::{
     VpnStartConfig,
 };
 use crate::vpn::VpnEngine;
+use crate::vpn_v8::{
+    AUTO_SUBSCRIPTION_ID, CustomSubscriptionEntry, DEFAULT_SUB_INTERVAL_HOURS,
+    MAX_CUSTOM_SUBSCRIPTIONS, MAX_SUB_INTERVAL_HOURS, MobileGameBoostConfig, MobileGameBoostPatch,
+    MobileGameBoostStore, MobileSubscriptionStore, ServerAgentSubscriptionsDto,
+    SubscriptionsState, compile_auto_profile_to_json, normalize_custom_subscription_id,
+    validate_external_subscription_url, validate_subscription_name,
+};
 
+#[cfg(feature = "rc-webrtc")]
+use crate::rc::StopViewerOutcome;
 #[cfg(feature = "rc-webrtc")]
 use crate::types::{RcHostConfig, RcViewerConfig};
 
@@ -225,8 +241,57 @@ pub struct MhMobileHandle {
     vpn_lifecycle_epoch: Arc<AtomicU64>,
     native_apply_lock: Arc<tokio::sync::Mutex<()>>,
     vpn_profile_write_lock: Arc<tokio::sync::Mutex<()>>,
+    subscriptions: Arc<MobileSubscriptionStore>,
+    game_boost: Arc<MobileGameBoostStore>,
+    quickdrop: Arc<MobileQuickDropStore>,
+    clipboard: Arc<MobileClipboardStore>,
+    event_cb: Arc<dyn Fn(String) + Send + Sync>,
+    /// Monotonic `ControlPlane::control_generation()` recorded when RC host paused the
+    /// single-owner Agent WS (`0` = not paused / disarmed by explicit `overlay.disconnect`
+    /// or account transition) (P1-21).
     #[cfg(feature = "rc-webrtc")]
-    control_paused_for_rc_host: AtomicBool,
+    control_paused_for_rc_host_gen: AtomicU64,
+}
+
+// ─── Global Native Handle Table (P1-01) ──────────────────────────────────────
+//
+// Protects native handle lifetimes directly in Rust so concurrent `destroy` + FFI/JNI
+// calls can NEVER use-after-free and repeated `destroy` calls are idempotent no-ops.
+// Handle IDs are monotonic, non-zero, 8-byte aligned opaque tokens (never dereferenced).
+
+static HANDLE_TABLE: OnceLock<RwLock<HashMap<usize, Arc<MhMobileHandle>>>> = OnceLock::new();
+static NEXT_HANDLE_ID: AtomicUsize = AtomicUsize::new(0x1000);
+
+fn handle_table() -> &'static RwLock<HashMap<usize, Arc<MhMobileHandle>>> {
+    HANDLE_TABLE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub(crate) fn register_handle(handle: MhMobileHandle) -> usize {
+    let arc = Arc::new(handle);
+    let mut table = handle_table().write();
+    loop {
+        // Keep IDs non-zero, 8-byte aligned, and positive in signed 64-bit JNI `jlong`.
+        let raw = NEXT_HANDLE_ID.fetch_add(8, Ordering::Relaxed);
+        let id = raw & (isize::MAX as usize);
+        if id != 0 && !table.contains_key(&id) {
+            table.insert(id, arc);
+            return id;
+        }
+    }
+}
+
+pub(crate) fn lookup_handle(id: usize) -> Option<Arc<MhMobileHandle>> {
+    if id == 0 {
+        return None;
+    }
+    handle_table().read().get(&id).cloned()
+}
+
+pub(crate) fn unregister_handle(id: usize) -> Option<Arc<MhMobileHandle>> {
+    if id == 0 {
+        return None;
+    }
+    handle_table().write().remove(&id)
 }
 
 impl MhMobileHandle {
@@ -290,6 +355,157 @@ impl MhMobileHandle {
             Arc::new(tokio::sync::Mutex::new(()));
         let vpn_profile_write_lock: Arc<tokio::sync::Mutex<()>> =
             Arc::new(tokio::sync::Mutex::new(()));
+        let subscriptions = Arc::new(MobileSubscriptionStore::new(storage_dir_buf.clone()));
+        let game_boost = Arc::new(MobileGameBoostStore::open(&storage_dir_buf));
+        let quickdrop = Arc::new(MobileQuickDropStore::open(&storage_dir_buf));
+        let clipboard = Arc::new(MobileClipboardStore::open(&storage_dir_buf));
+
+        // Wire live `rc:account.clipboard_sync` pushes from the control WS into the bounded
+        // 20-item clipboard ring (SHA-256 dedup + loop guard) and emit `clipboard_synced`
+        // for Android `VpnService` / iOS `MeshHarborTunnel` App Group caching.
+        {
+            let store_c = Arc::clone(&store);
+            let clipboard_c = Arc::clone(&clipboard);
+            let event_cb_c = Arc::clone(&event_cb);
+            let acc_gen_c = Arc::clone(&account_generation);
+            let control_w = Arc::downgrade(&control);
+            control.set_clipboard_sync_callback(Some(Arc::new(
+                move |origin_account_id: String, origin_conn_gen: u64, item_wire: Value| {
+                    let Some(control_c) = control_w.upgrade() else {
+                        return;
+                    };
+                    let expected_acc_gen = acc_gen_c.load(Ordering::SeqCst);
+                    if !control_c.is_ws_session_current(&origin_account_id, origin_conn_gen) {
+                        return;
+                    }
+                    let Some(acc) = store_c.active_account() else {
+                        return;
+                    };
+                    if acc.id != origin_account_id || acc.is_invite_only {
+                        return;
+                    }
+                    let commit_still_valid = || {
+                        is_account_session_current_parts(
+                            &store_c,
+                            &acc_gen_c,
+                            &origin_account_id,
+                            expected_acc_gen,
+                        ) && control_c.is_ws_session_current(&origin_account_id, origin_conn_gen)
+                    };
+                    match clipboard_c.ingest_remote_wire_item_guarded(
+                        &item_wire,
+                        acc.agent_id.as_deref(),
+                        true,
+                        &commit_still_valid,
+                    ) {
+                        Ok(Some(ingested)) => {
+                            // Re-check account fence & skip_concealed right before emitting (P1-16, P1-17).
+                            if !commit_still_valid() {
+                                return;
+                            }
+                            if ingested.concealed && clipboard_c.config().skip_concealed {
+                                return;
+                            }
+                            if let Ok(text) = MobileClipboardStore::serialize_synced_event(&ingested) {
+                                (event_cb_c)(text);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!(%e, "clipboard_sync: rejected incoming WS clipboard item");
+                        }
+                    }
+                },
+            )));
+        }
+
+        // Wire live `rc:account.quick_drop` signals into the local Quick Drop receive state
+        // machine & outgoing chunked-resume trigger (P1-06, P1-07, P1-12).
+        {
+            let rt_handle = rt.handle().clone();
+            let store_c = Arc::clone(&store);
+            let quickdrop_c = Arc::clone(&quickdrop);
+            let event_cb_c = Arc::clone(&event_cb);
+            let acc_gen_c = Arc::clone(&account_generation);
+            let control_w = Arc::downgrade(&control);
+            control.set_quick_drop_signal_callback(Some(Arc::new(
+                move |origin_account_id: String, origin_conn_gen: u64, payload: Value| {
+                    let Some(control_c) = control_w.upgrade() else {
+                        return;
+                    };
+                    let expected_acc_gen = acc_gen_c.load(Ordering::SeqCst);
+                    if !control_c.is_ws_session_current(&origin_account_id, origin_conn_gen) {
+                        return;
+                    }
+                    let Some(acc) = store_c.active_account() else {
+                        return;
+                    };
+                    if acc.id != origin_account_id {
+                        return;
+                    }
+                    let outcome = quickdrop_c.ingest_signal(&payload);
+                    if !is_account_session_current_parts(
+                        &store_c,
+                        &acc_gen_c,
+                        &origin_account_id,
+                        expected_acc_gen,
+                    ) || !control_c.is_ws_session_current(&origin_account_id, origin_conn_gen)
+                    {
+                        return;
+                    }
+                    if let Some(ev) = outcome.event {
+                        emit_json_event_cb(&event_cb_c, ev);
+                    }
+                    if let Some(report) = outcome.relay_status {
+                        let control_bg = Arc::clone(&control_c);
+                        let store_bg = Arc::clone(&store_c);
+                        let acc_gen_bg = Arc::clone(&acc_gen_c);
+                        let acc_bg = acc.clone();
+                        rt_handle.spawn(async move {
+                            if !is_account_session_current_parts(
+                                &store_bg,
+                                &acc_gen_bg,
+                                &acc_bg.id,
+                                expected_acc_gen,
+                            ) {
+                                return;
+                            }
+                            if let Err(e) = control_bg
+                                .post_quick_drop_status(
+                                    &acc_bg,
+                                    &report.transfer_id,
+                                    acc_bg.agent_id.as_deref(),
+                                    &report.kind,
+                                    &report.status,
+                                    report.bytes_sent,
+                                    report.bytes_total,
+                                    report.error.as_deref(),
+                                )
+                                .await
+                            {
+                                warn!(
+                                    transfer_id = %report.transfer_id,
+                                    status = %report.status,
+                                    %e,
+                                    "quickdrop: failed posting incoming status back to relay"
+                                );
+                            }
+                        });
+                    }
+                    if let Some(resume_tid) = outcome.resume_outgoing_transfer_id {
+                        spawn_resume_outgoing_chunks(
+                            &rt_handle,
+                            Arc::clone(&control_c),
+                            Arc::clone(&quickdrop_c),
+                            Arc::clone(&store_c),
+                            Arc::clone(&acc_gen_c),
+                            Arc::clone(&event_cb_c),
+                            resume_tid,
+                        );
+                    }
+                },
+            )));
+        }
 
         // Automatically apply live `rc:vpn.topology` pushes from the control WS when running
         // in zero-subscription native mode (without overriding an imported external subscription).
@@ -550,8 +766,13 @@ impl MhMobileHandle {
             vpn_lifecycle_epoch,
             native_apply_lock,
             vpn_profile_write_lock,
+            subscriptions,
+            game_boost,
+            quickdrop,
+            clipboard,
+            event_cb,
             #[cfg(feature = "rc-webrtc")]
-            control_paused_for_rc_host: AtomicBool::new(false),
+            control_paused_for_rc_host_gen: AtomicU64::new(0),
         })
     }
 
@@ -705,11 +926,51 @@ impl MhMobileHandle {
         });
     }
 
+    fn is_account_session_current(&self, account_id: &str, expected_gen: u64) -> bool {
+        is_account_session_current_parts(
+            &self.store,
+            &self.account_generation,
+            account_id,
+            expected_gen,
+        )
+    }
+
+    /// Stop active RC host & viewer sessions and disarm RC-host control-WS auto-resume (P1-02).
+    async fn stop_active_rc_sessions(&self) {
+        #[cfg(feature = "rc-webrtc")]
+        {
+            self.control_paused_for_rc_host_gen
+                .store(0, Ordering::SeqCst);
+            self.rc.stop_host().await;
+            self.rc.stop_viewer().await;
+        }
+    }
+
     fn clear_native_vpn_caches(&self) {
         *self.native_vpn_state.write() = None;
         *self.native_selection_fence.write() = None;
         *self.last_applied_native_key.write() = None;
         self.vpn_template_cache.write().clear();
+        self.subscriptions.clear_in_memory();
+        self.clipboard.clear();
+        self.quickdrop.clear_ephemeral();
+        // P1-18: Never leave the previous account's persisted compiled subscription profile intact.
+        let _ = self.store.clear_compiled_vpn_profile();
+    }
+
+    /// Clear all per-account caches, persisted compiled subscription profile, AND running
+    /// VPN engine profile state (caller must hold `self.native_apply_lock`) (P1-18).
+    async fn clear_account_caches_and_vpn_profile_locked(&self) {
+        self.clear_native_vpn_caches();
+        let cleared_cfg = self
+            .store
+            .clear_compiled_vpn_profile()
+            .unwrap_or_else(|_| {
+                let mut c = self.store.vpn_config();
+                c.compiled_profile_json = None;
+                c
+            });
+        let _ = self.vpn.update_config(cleared_cfg).await;
     }
 
     fn highest_cached_profile_revision(&self, account_id: &str) -> u64 {
@@ -874,9 +1135,14 @@ impl MhMobileHandle {
                 let prev_active = self.store.active_account_id();
                 let res = self.auth.poll_device_login(key).await?;
                 if self.store.active_account_id() != prev_active {
+                    // P1-02, P1-18, P1-21: Tear down previous account's RC sessions, SSH,
+                    // control transport, caches, and persisted/running VPN profile cleanly.
+                    self.stop_active_rc_sessions().await;
+                    self.ssh.close_all();
                     let _apply_guard = self.native_apply_lock.lock().await;
+                    self.control.disconnect_agent();
                     self.account_generation.fetch_add(1, Ordering::SeqCst);
-                    self.clear_native_vpn_caches();
+                    self.clear_account_caches_and_vpn_profile_locked().await;
                 }
                 Ok(serde_json::to_value(res)?)
             }
@@ -895,12 +1161,13 @@ impl MhMobileHandle {
                 }
                 let p: P = serde_json::from_value(params)?;
                 let was_connected = self.control.is_ws_connected();
+                self.stop_active_rc_sessions().await;
                 self.ssh.close_all();
                 let summary = {
                     let _apply_guard = self.native_apply_lock.lock().await;
                     self.control.disconnect_agent();
                     self.account_generation.fetch_add(1, Ordering::SeqCst);
-                    self.clear_native_vpn_caches();
+                    self.clear_account_caches_and_vpn_profile_locked().await;
                     self.auth.switch_account(&p.account_id)?
                 };
                 if was_connected && let Some(acc) = self.store.active_account() {
@@ -915,20 +1182,22 @@ impl MhMobileHandle {
                     account_id: Option<String>,
                 }
                 let p: P = serde_json::from_value(params)?;
-                self.ssh.close_all();
                 let signing_out_active =
                     p.account_id.is_none() || p.account_id == self.store.active_account_id();
                 if signing_out_active {
+                    self.stop_active_rc_sessions().await;
+                    self.ssh.close_all();
                     let _apply_guard = self.native_apply_lock.lock().await;
                     self.control.disconnect_agent();
                     self.account_generation.fetch_add(1, Ordering::SeqCst);
-                    self.clear_native_vpn_caches();
+                    self.clear_account_caches_and_vpn_profile_locked().await;
                 }
                 let res = self.auth.sign_out(p.account_id.as_deref()).await?;
                 if signing_out_active {
+                    self.stop_active_rc_sessions().await;
                     let _apply_guard = self.native_apply_lock.lock().await;
                     self.account_generation.fetch_add(1, Ordering::SeqCst);
-                    self.clear_native_vpn_caches();
+                    self.clear_account_caches_and_vpn_profile_locked().await;
                 }
                 Ok(serde_json::to_value(res)?)
             }
@@ -969,9 +1238,13 @@ impl MhMobileHandle {
                     )
                     .await?;
                 if self.store.active_account_id() != prev_active {
+                    // P1-02, P1-18, P1-21: Tear down prior account's sessions & transport.
+                    self.stop_active_rc_sessions().await;
+                    self.ssh.close_all();
                     let _apply_guard = self.native_apply_lock.lock().await;
+                    self.control.disconnect_agent();
                     self.account_generation.fetch_add(1, Ordering::SeqCst);
-                    self.clear_native_vpn_caches();
+                    self.clear_account_caches_and_vpn_profile_locked().await;
                 }
                 Ok(serde_json::to_value(res)?)
             }
@@ -988,10 +1261,12 @@ impl MhMobileHandle {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
+                    self.stop_active_rc_sessions().await;
+                    self.ssh.close_all();
                     let _apply_guard = self.native_apply_lock.lock().await;
                     self.control.disconnect_agent();
                     self.account_generation.fetch_add(1, Ordering::SeqCst);
-                    self.clear_native_vpn_caches();
+                    self.clear_account_caches_and_vpn_profile_locked().await;
                 }
                 Ok(res)
             }
@@ -1019,10 +1294,17 @@ impl MhMobileHandle {
             }
             "overlay.connect" => {
                 let acc = self.require_active_account()?;
+                #[cfg(feature = "rc-webrtc")]
+                self.control_paused_for_rc_host_gen
+                    .store(0, Ordering::SeqCst);
                 self.control.connect_agent(&acc)?;
                 Ok(json!({ "started": true, "wg_public_key": self.overlay.public_key_b64() }))
             }
             "overlay.disconnect" => {
+                // P1-21: Disarm any pending RC-host control WS auto-reconnect on explicit disconnect.
+                #[cfg(feature = "rc-webrtc")]
+                self.control_paused_for_rc_host_gen
+                    .store(0, Ordering::SeqCst);
                 self.control.disconnect_agent();
                 Ok(json!({ "stopped": true }))
             }
@@ -1103,6 +1385,42 @@ impl MhMobileHandle {
             "vpn.gateway_get" => self.rpc_vpn_gateway_get(params).await,
             "vpn.gateway_update" => self.rpc_vpn_gateway_update(params).await,
             "vpn.gateway_probe" => self.rpc_vpn_gateway_probe(params).await,
+            "vpn.subscriptions_list" => self.rpc_vpn_subscriptions_list().await,
+            "vpn.subscriptions_sync" => self.rpc_vpn_subscriptions_sync(params).await,
+            "vpn.subscriptions_select" => self.rpc_vpn_subscriptions_select(params).await,
+            "vpn.subscriptions_upsert" => self.rpc_vpn_subscriptions_upsert(params).await,
+            "vpn.subscriptions_remove" => self.rpc_vpn_subscriptions_remove(params).await,
+            "vpn.game_boost_get" => self.rpc_vpn_game_boost_get().await,
+            "vpn.game_boost_set" => self.rpc_vpn_game_boost_set(params).await,
+
+            // ── Standalone Sharing & Invitations (M3) ─────────────────────
+            "shares.list" => self.rpc_shares_list(params).await,
+            "shares.create" => self.rpc_shares_create(params).await,
+            "shares.revoke" => self.rpc_shares_revoke(params).await,
+            "shares.invites_list" => self.rpc_shares_invites_list(params).await,
+            "shares.invites_create" => self.rpc_shares_invites_create(params).await,
+            "shares.invites_revoke" => self.rpc_shares_invites_revoke(params).await,
+
+            // ── Quick Drop (M9) ───────────────────────────────────────────
+            "quickdrop.config_get" => self.rpc_quickdrop_config_get().await,
+            "quickdrop.config_set" => self.rpc_quickdrop_config_set(params).await,
+            "quickdrop.send" => self.rpc_quickdrop_send(params).await,
+            "quickdrop.status" => self.rpc_quickdrop_status(params).await,
+            "quickdrop.respond" => self.rpc_quickdrop_respond(params).await,
+            "quickdrop.cancel" => self.rpc_quickdrop_cancel(params).await,
+            "quickdrop.resume_chunks" => self.rpc_quickdrop_resume_chunks(params).await,
+
+            // ── Universal Encrypted Clipboard (M15, single toggle) ────────
+            "clipboard.config_get" => self.rpc_clipboard_config_get().await,
+            "clipboard.config_set" => self.rpc_clipboard_config_set(params).await,
+            "clipboard.push" => self.rpc_clipboard_push(params).await,
+            "clipboard.history" => self.rpc_clipboard_history(params).await,
+            "clipboard.pull_latest" => self.rpc_clipboard_pull_latest().await,
+            "clipboard.clear" => self.rpc_clipboard_clear().await,
+
+            // ── Wake-on-LAN & Safe Power Control (M16) ────────────────────
+            "wol.wake" => self.rpc_wol_wake(params).await,
+            "devices.power" => self.rpc_devices_power(params).await,
             "vpn.import_subscription" => {
                 #[derive(Deserialize)]
                 struct P {
@@ -1237,7 +1555,7 @@ impl MhMobileHandle {
             "rc.start_host" => self.rpc_rc_start_host(params).await,
             "rc.stop_host" => self.rpc_rc_stop_host().await,
             "rc.start_viewer" => self.rpc_rc_start_viewer(params).await,
-            "rc.stop_viewer" => self.rpc_rc_stop_viewer().await,
+            "rc.stop_viewer" => self.rpc_rc_stop_viewer(params).await,
             "rc.viewer_request_keyframe" => self.rpc_rc_viewer_request_keyframe().await,
             "rc.respond_host_consent" => self.rpc_rc_respond_host_consent(params).await,
 
@@ -1293,10 +1611,10 @@ impl MhMobileHandle {
             .unwrap_or_else(|| "Mobile Device".into());
 
         // Enforce single-owner `role=agent` WS slot by yielding control WS while RC host runs.
-        let paused = self.control.pause_agent_ws_keep_overlay();
-        if paused {
-            self.control_paused_for_rc_host
-                .store(true, Ordering::SeqCst);
+        // Record the pause `control_gen` so an explicit `overlay.disconnect` disarms auto-resume (P1-21).
+        if let Some(paused_gen) = self.control.pause_agent_ws_keep_overlay_with_gen() {
+            self.control_paused_for_rc_host_gen
+                .store(paused_gen, Ordering::SeqCst);
         }
 
         // iOS MUST NEVER enable remote input regardless of caller input.
@@ -1312,9 +1630,9 @@ impl MhMobileHandle {
             .start_host(server_url, agent_token, tenant_id, device_name, cfg)
             .await
         {
-            if self
-                .control_paused_for_rc_host
-                .swap(false, Ordering::SeqCst)
+            let paused_gen = self.control_paused_for_rc_host_gen.swap(0, Ordering::SeqCst);
+            if paused_gen != 0
+                && self.control.control_generation() == paused_gen
                 && let Some(acc) = self.store.active_account()
             {
                 let _ = self.control.connect_agent(&acc);
@@ -1334,9 +1652,9 @@ impl MhMobileHandle {
     #[cfg(feature = "rc-webrtc")]
     async fn rpc_rc_stop_host(&self) -> Result<Value> {
         self.rc.stop_host().await;
-        if self
-            .control_paused_for_rc_host
-            .swap(false, Ordering::SeqCst)
+        let paused_gen = self.control_paused_for_rc_host_gen.swap(0, Ordering::SeqCst);
+        if paused_gen != 0
+            && self.control.control_generation() == paused_gen
             && let Some(acc) = self.store.active_account()
         {
             let _ = self.control.connect_agent(&acc);
@@ -1364,6 +1682,8 @@ impl MhMobileHandle {
             user_access_token: Option<String>,
             #[serde(default)]
             audio_enabled: bool,
+            #[serde(default)]
+            share_grant_id: Option<String>,
         }
         let p: P = serde_json::from_value(params)?;
         let active = self.store.active_account();
@@ -1388,6 +1708,10 @@ impl MhMobileHandle {
             tenant_id,
             target_agent_id: p.target_agent_id,
             audio_enabled: p.audio_enabled,
+            share_grant_id: p
+                .share_grant_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         };
         let session_id = self.rc.start_viewer(cfg).await?;
         Ok(json!({ "session_id": session_id }))
@@ -1401,13 +1725,41 @@ impl MhMobileHandle {
     }
 
     #[cfg(feature = "rc-webrtc")]
-    async fn rpc_rc_stop_viewer(&self) -> Result<Value> {
-        self.rc.stop_viewer().await;
-        Ok(json!({ "stopped": true }))
+    async fn rpc_rc_stop_viewer(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize, Default)]
+        struct P {
+            #[serde(default)]
+            session_id: Option<String>,
+        }
+        let p: P = if params.is_null() {
+            P::default()
+        } else {
+            serde_json::from_value(params)?
+        };
+        match self.rc.stop_viewer_session(p.session_id.as_deref()).await {
+            StopViewerOutcome::Stopped { session_id } => {
+                let mut out = json!({ "ok": true, "stopped": true });
+                if let Some(sid) = session_id {
+                    out["session_id"] = json!(sid);
+                }
+                Ok(out)
+            }
+            StopViewerOutcome::SessionMismatch { active_session_id } => Ok(json!({
+                "ok": true,
+                "stopped": false,
+                "reason": "session_mismatch",
+                "active_session_id": active_session_id,
+            })),
+            StopViewerOutcome::NotRunning => Ok(json!({
+                "ok": true,
+                "stopped": false,
+                "reason": "not_running",
+            })),
+        }
     }
 
     #[cfg(not(feature = "rc-webrtc"))]
-    async fn rpc_rc_stop_viewer(&self) -> Result<Value> {
+    async fn rpc_rc_stop_viewer(&self, _params: Value) -> Result<Value> {
         Err(MobileError::NotSupported(
             "rc-webrtc feature is not enabled in this build".into(),
         ))
@@ -2498,6 +2850,2623 @@ impl MhMobileHandle {
             .await
     }
 
+    // ─── MeshHarbor 8.0.0: VPN 1-Account-1-Sub & Independent Game Boost ─────
+
+    /// Apply the active subscription profile for `(acc_id, expected_acc_gen)` to `ConfigStore`
+    /// and the running `VpnEngine` under `native_apply_lock` (P1-18, P1-20).
+    ///
+    /// - Fenced by `(account_id, account_generation)` so delayed operations can NEVER overwrite
+    ///   a replacement account's routing profile.
+    /// - Filters out disabled custom profiles (`!c.enabled`).
+    /// - Never silently leaves a previous profile active when selecting an uncached/disabled
+    ///   custom profile or denied/empty `auto` profile — always clears `compiled_profile_json`!
+    async fn apply_active_subscription_to_engine(&self, acc_id: &str, expected_acc_gen: u64) {
+        let _apply_guard = self.native_apply_lock.lock().await;
+        if !self.is_account_session_current(acc_id, expected_acc_gen) {
+            return;
+        }
+        let state = self.subscriptions.snapshot(acc_id);
+        let compiled_opt = if state.active_subscription_id == AUTO_SUBSCRIPTION_ID {
+            state
+                .auto_profile
+                .as_ref()
+                .and_then(compile_auto_profile_to_json)
+        } else {
+            let is_enabled_custom = state
+                .custom_subscriptions
+                .iter()
+                .any(|c| c.id == state.active_subscription_id && c.enabled);
+            if is_enabled_custom {
+                state
+                    .compiled_custom_profiles
+                    .get(&state.active_subscription_id)
+                    .cloned()
+            } else {
+                None
+            }
+        };
+
+        let mut cfg = self.store.vpn_config();
+        if let Some(compiled) = compiled_opt {
+            cfg.compiled_profile_json = Some(compiled);
+            let _ = self.store.set_vpn_config(cfg.clone());
+            let _ = self.vpn.update_config(cfg).await;
+        } else {
+            // Unconditionally clear any previous compiled profile so neither disabled nor
+            // uncached custom selections nor denied auto profiles leave a stale route active!
+            let had_compiled = cfg.compiled_profile_json.is_some();
+            if had_compiled {
+                cfg.compiled_profile_json = None;
+                let _ = self.store.set_vpn_config(cfg.clone());
+                *self.last_applied_native_key.write() = None;
+                let _ = self.vpn.update_config(cfg).await;
+            }
+            if state.active_subscription_id == AUTO_SUBSCRIPTION_ID
+                && self.vpn_active.load(Ordering::SeqCst)
+            {
+                self.reapply_cached_native_topology_locked().await;
+            }
+        }
+    }
+
+    /// Execute a subscription mutation with optimistic concurrency (`expected_revision`) and
+    /// conflict re-fetch + delta re-application (P1-18, P1-20).
+    ///
+    /// On HTTP 409 conflict, fetches the latest server state + `prefs_revision`, merges it
+    /// locally, re-applies ONLY the user's delta closure, and resubmits WITH the refreshed
+    /// `expected_revision` so concurrent edits from other devices are never clobbered!
+    async fn mutate_subscriptions_with_cas<F>(
+        &self,
+        acc: &crate::types::AccountProfile,
+        expected_acc_gen: u64,
+        mut apply_delta: F,
+    ) -> Result<SubscriptionsState>
+    where
+        F: FnMut(&mut SubscriptionsState) -> Result<()>,
+    {
+        let mut server_state_merged = false;
+        let res: Result<SubscriptionsState> = async {
+            for attempt in 0..MAX_PROFILE_CAS_RETRIES {
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during subscription update".into(),
+                    ));
+                }
+                let mut candidate = self.subscriptions.snapshot(&acc.id);
+                apply_delta(&mut candidate)?;
+                let put_body = MobileSubscriptionStore::build_put_body(&candidate, true);
+                match self.control.put_vpn_subscriptions(acc, &put_body).await {
+                    Ok(raw) => {
+                        if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                            return Err(MobileError::Auth(
+                                "account session changed during subscription update".into(),
+                            ));
+                        }
+                        let parsed: ServerAgentSubscriptionsDto = serde_json::from_value(raw)
+                            .map_err(|e| {
+                                MobileError::Protocol(format!("invalid subscriptions JSON: {e}"))
+                            })?;
+                        let merged = self
+                            .subscriptions
+                            .merge_server_response(&acc.id, parsed, None)?;
+                        server_state_merged = true;
+                        return Ok(merged);
+                    }
+                    Err(err)
+                        if is_http_conflict_error(&err)
+                            && attempt + 1 < MAX_PROFILE_CAS_RETRIES =>
+                    {
+                        // Re-fetch authoritative server state + latest `prefs_revision`, merge it,
+                        // then re-apply the caller's delta with the updated `expected_revision` (P1-20).
+                        let latest_raw = self.control.fetch_vpn_subscriptions(acc).await?;
+                        if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                            return Err(MobileError::Auth(
+                                "account session changed during subscription conflict retry".into(),
+                            ));
+                        }
+                        let latest_parsed: ServerAgentSubscriptionsDto =
+                            serde_json::from_value(latest_raw).map_err(|e| {
+                                MobileError::Protocol(format!("invalid subscriptions JSON: {e}"))
+                            })?;
+                        let _ = self
+                            .subscriptions
+                            .merge_server_response(&acc.id, latest_parsed, None)?;
+                        server_state_merged = true;
+                        continue;
+                    }
+                    Err(err) if is_http_conflict_error(&err) => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                            return Err(MobileError::Auth(
+                                "account session changed during subscription update".into(),
+                            ));
+                        }
+                        candidate.last_sync_error = Some(err.to_string());
+                        let _ = self.subscriptions.save_state(&acc.id, candidate.clone())?;
+                        return Ok(candidate);
+                    }
+                }
+            }
+            Err(MobileError::Network(
+                "subscription update exceeded CAS conflict retry budget".into(),
+            ))
+        }
+        .await;
+
+        if res.is_err() && server_state_merged {
+            // P1-20: Reconcile `VpnEngine` on EVERY error path once authoritative server
+            // state has been merged into `self.subscriptions` during a 409 conflict refresh.
+            self.apply_active_subscription_to_engine(&acc.id, expected_acc_gen)
+                .await;
+        }
+        res
+    }
+
+    async fn fetch_and_compile_custom_feed_into_state(
+        &self,
+        acc_id: &str,
+        expected_acc_gen: u64,
+        cid: &str,
+        state: &mut SubscriptionsState,
+    ) -> Result<Option<String>> {
+        let Some(idx) = state.custom_subscriptions.iter().position(|c| c.id == cid) else {
+            return Ok(None);
+        };
+        if !state.custom_subscriptions[idx].enabled {
+            state.compiled_custom_profiles.remove(cid);
+            return Ok(None);
+        }
+        let feed_url = state.custom_subscriptions[idx].url.clone();
+        let allow_loopback = cfg!(test);
+        match self
+            .control
+            .fetch_external_subscription_feed(&feed_url, allow_loopback)
+            .await
+        {
+            Ok(raw_feed) => {
+                if !self.is_account_session_current(acc_id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during subscription feed fetch".into(),
+                    ));
+                }
+                match VpnEngine::parse_and_compile_subscription(&raw_feed) {
+                    Ok(compiled_json) => {
+                        let node_count = serde_json::from_str::<Value>(&compiled_json)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("outbounds")
+                                    .and_then(Value::as_array)
+                                    .map(Vec::len)
+                            })
+                            .unwrap_or(0);
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        state.custom_subscriptions[idx].last_synced_ms = Some(now_ms);
+                        state.custom_subscriptions[idx].node_count = node_count;
+                        state.custom_subscriptions[idx].last_error = None;
+                        state
+                            .compiled_custom_profiles
+                            .insert(cid.to_string(), compiled_json);
+                        Ok(None)
+                    }
+                    Err(e) => {
+                        let msg = format!("compile subscription failed: {e}");
+                        state.custom_subscriptions[idx].last_error = Some(msg.clone());
+                        state.compiled_custom_profiles.remove(cid);
+                        Ok(Some(msg))
+                    }
+                }
+            }
+            Err(e) => {
+                if !self.is_account_session_current(acc_id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during subscription feed fetch".into(),
+                    ));
+                }
+                let msg = e.to_string();
+                state.custom_subscriptions[idx].last_error = Some(msg.clone());
+                Ok(Some(msg))
+            }
+        }
+    }
+
+    async fn rpc_vpn_subscriptions_list(&self) -> Result<Value> {
+        let acc = self.require_active_account()?;
+        let view = self.subscriptions.view(&acc.id);
+        Ok(serde_json::to_value(view)?)
+    }
+
+    async fn rpc_vpn_subscriptions_sync(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize, Default)]
+        struct P {
+            #[serde(default)]
+            profile_id: Option<String>,
+        }
+        let p: P = serde_json::from_value(params).unwrap_or_default();
+        let acc = self.require_active_account()?;
+        let expected_acc_gen = self.account_generation.load(Ordering::SeqCst);
+        let mut sync_error: Option<String> = None;
+
+        // 1. Pull authoritative server subscription projection (auto_profile + custom_subscriptions).
+        let mut state = match self.control.fetch_vpn_subscriptions(&acc).await {
+            Ok(raw) => {
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during subscriptions sync".into(),
+                    ));
+                }
+                let parsed: ServerAgentSubscriptionsDto = serde_json::from_value(raw)
+                    .map_err(|e| MobileError::Protocol(format!("invalid subscriptions JSON: {e}")))?;
+                self.subscriptions.merge_server_response(&acc.id, parsed, None)?
+            }
+            Err(err) => {
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during subscriptions sync".into(),
+                    ));
+                }
+                sync_error = Some(err.to_string());
+                let mut cur = self.subscriptions.snapshot(&acc.id);
+                cur.last_sync_error = sync_error.clone();
+                let _ = self.subscriptions.save_state(&acc.id, cur.clone());
+                cur
+            }
+        };
+
+        // 2. Refresh matching external custom subscription feed(s) if requested or active.
+        let target_custom_id = p
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(AUTO_SUBSCRIPTION_ID))
+            .map(str::to_string)
+            .or_else(|| {
+                if state.active_subscription_id != AUTO_SUBSCRIPTION_ID {
+                    Some(state.active_subscription_id.clone())
+                } else {
+                    None
+                }
+            });
+
+        if let Some(cid) = target_custom_id {
+            if state.custom_subscriptions.iter().any(|c| c.id == cid) {
+                if let Some(feed_err) = self
+                    .fetch_and_compile_custom_feed_into_state(
+                        &acc.id,
+                        expected_acc_gen,
+                        &cid,
+                        &mut state,
+                    )
+                    .await?
+                {
+                    sync_error = Some(feed_err);
+                }
+            } else if p.profile_id.is_some() {
+                return Err(MobileError::InvalidArgument(format!(
+                    "custom subscription profile '{cid}' not found"
+                )));
+            }
+        }
+
+        if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+            return Err(MobileError::Auth(
+                "account session changed during subscriptions sync".into(),
+            ));
+        }
+        state.last_sync_error = sync_error;
+        let view = self.subscriptions.save_state(&acc.id, state)?;
+        self.apply_active_subscription_to_engine(&acc.id, expected_acc_gen)
+            .await;
+        Ok(serde_json::to_value(view)?)
+    }
+
+    async fn rpc_vpn_subscriptions_select(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            profile_id: String,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let target = p.profile_id.trim();
+        if target.is_empty() {
+            return Err(MobileError::InvalidArgument(
+                "profile_id cannot be empty".into(),
+            ));
+        }
+        let acc = self.require_active_account()?;
+        let expected_acc_gen = self.account_generation.load(Ordering::SeqCst);
+        let canonical_target = if target.eq_ignore_ascii_case(AUTO_SUBSCRIPTION_ID) {
+            AUTO_SUBSCRIPTION_ID.to_string()
+        } else {
+            target.to_string()
+        };
+
+        let target_for_delta = canonical_target.clone();
+        let mut merged = self
+            .mutate_subscriptions_with_cas(&acc, expected_acc_gen, move |state| {
+                if target_for_delta != AUTO_SUBSCRIPTION_ID {
+                    let Some(entry) = state
+                        .custom_subscriptions
+                        .iter()
+                        .find(|c| c.id == target_for_delta)
+                    else {
+                        return Err(MobileError::InvalidArgument(format!(
+                            "subscription profile '{target_for_delta}' does not exist"
+                        )));
+                    };
+                    // P1-20: Never allow selecting a disabled custom profile!
+                    if !entry.enabled {
+                        return Err(MobileError::InvalidArgument(format!(
+                            "subscription profile '{target_for_delta}' is disabled"
+                        )));
+                    }
+                }
+                state.active_subscription_id = target_for_delta.clone();
+                Ok(())
+            })
+            .await?;
+
+        // P1-20: If selecting an enabled custom profile whose compiled cache is absent,
+        // fetch & compile it immediately; if fetch/compile fails, record the error AND
+        // apply_active_subscription_to_engine will clear the previous profile (never leaving it active!).
+        if merged.active_subscription_id != AUTO_SUBSCRIPTION_ID
+            && !merged
+                .compiled_custom_profiles
+                .contains_key(&merged.active_subscription_id)
+        {
+            let active_cid = merged.active_subscription_id.clone();
+            if let Some(feed_err) = self
+                .fetch_and_compile_custom_feed_into_state(
+                    &acc.id,
+                    expected_acc_gen,
+                    &active_cid,
+                    &mut merged,
+                )
+                .await?
+            {
+                merged.last_sync_error = Some(feed_err);
+            }
+            if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                return Err(MobileError::Auth(
+                    "account session changed during subscription selection".into(),
+                ));
+            }
+            let _ = self.subscriptions.save_state(&acc.id, merged.clone())?;
+        }
+
+        self.apply_active_subscription_to_engine(&acc.id, expected_acc_gen)
+            .await;
+        let view = crate::vpn_v8::SubscriptionsView::from(&merged);
+        Ok(serde_json::to_value(view)?)
+    }
+
+    async fn rpc_vpn_subscriptions_upsert(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(default)]
+            id: Option<String>,
+            name: String,
+            url: String,
+            #[serde(default)]
+            enabled: Option<bool>,
+            #[serde(default)]
+            update_interval_hours: Option<u32>,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let acc = self.require_active_account()?;
+        let expected_acc_gen = self.account_generation.load(Ordering::SeqCst);
+        let id = normalize_custom_subscription_id(p.id.as_deref())?;
+        let name = validate_subscription_name(&p.name)?;
+        let url = validate_external_subscription_url(&p.url, cfg!(test))?;
+        let enabled = p.enabled.unwrap_or(true);
+        let interval = p
+            .update_interval_hours
+            .unwrap_or(DEFAULT_SUB_INTERVAL_HOURS)
+            .clamp(1, MAX_SUB_INTERVAL_HOURS);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        let id_c = id.clone();
+        let name_c = name.clone();
+        let url_c = url.clone();
+        let merged = self
+            .mutate_subscriptions_with_cas(&acc, expected_acc_gen, move |state| {
+                if let Some(existing) = state.custom_subscriptions.iter_mut().find(|c| c.id == id_c)
+                {
+                    let url_changed = existing.url != url_c;
+                    existing.name = name_c.clone();
+                    existing.url = url_c.clone();
+                    existing.enabled = enabled;
+                    existing.update_interval_hours = interval;
+                    existing.updated_at_ms = now_ms;
+                    if url_changed || !enabled {
+                        state.compiled_custom_profiles.remove(&id_c);
+                    }
+                    if url_changed {
+                        existing.last_synced_ms = None;
+                        existing.node_count = 0;
+                        existing.last_error = None;
+                    }
+                    if !enabled && state.active_subscription_id == id_c {
+                        state.active_subscription_id = AUTO_SUBSCRIPTION_ID.to_string();
+                    }
+                } else {
+                    if state.custom_subscriptions.len() >= MAX_CUSTOM_SUBSCRIPTIONS {
+                        return Err(MobileError::InvalidArgument(format!(
+                            "cannot exceed {MAX_CUSTOM_SUBSCRIPTIONS} custom subscriptions"
+                        )));
+                    }
+                    state.custom_subscriptions.push(CustomSubscriptionEntry {
+                        id: id_c.clone(),
+                        name: name_c.clone(),
+                        url: url_c.clone(),
+                        enabled,
+                        update_interval_hours: interval,
+                        updated_at_ms: now_ms,
+                        last_synced_ms: None,
+                        node_count: 0,
+                        last_error: None,
+                    });
+                }
+                Ok(())
+            })
+            .await?;
+
+        // P1-20: Always reconcile running VPN profile after upsert because a CAS 409
+        // conflict refresh or server response may have changed `active_subscription_id`
+        // or `auto_profile` even when the upserted custom profile is enabled and non-active.
+        self.apply_active_subscription_to_engine(&acc.id, expected_acc_gen)
+            .await;
+        let view = crate::vpn_v8::SubscriptionsView::from(&merged);
+        Ok(serde_json::to_value(view)?)
+    }
+
+    async fn rpc_vpn_subscriptions_remove(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            profile_id: String,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let target = p.profile_id.trim();
+        if target.is_empty() {
+            return Err(MobileError::InvalidArgument(
+                "profile_id cannot be empty".into(),
+            ));
+        }
+        if target.eq_ignore_ascii_case(AUTO_SUBSCRIPTION_ID) {
+            return Err(MobileError::InvalidArgument(
+                "cannot remove built-in 'auto' subscription".into(),
+            ));
+        }
+        let acc = self.require_active_account()?;
+        let expected_acc_gen = self.account_generation.load(Ordering::SeqCst);
+        let target_owned = target.to_string();
+
+        let merged = self
+            .mutate_subscriptions_with_cas(&acc, expected_acc_gen, move |state| {
+                let before = state.custom_subscriptions.len();
+                state.custom_subscriptions.retain(|c| c.id != target_owned);
+                if state.custom_subscriptions.len() == before {
+                    return Err(MobileError::InvalidArgument(format!(
+                        "custom subscription '{target_owned}' not found"
+                    )));
+                }
+                state.compiled_custom_profiles.remove(&target_owned);
+                if state.active_subscription_id == target_owned {
+                    state.active_subscription_id = AUTO_SUBSCRIPTION_ID.to_string();
+                }
+                Ok(())
+            })
+            .await?;
+
+        self.apply_active_subscription_to_engine(&acc.id, expected_acc_gen)
+            .await;
+        let view = crate::vpn_v8::SubscriptionsView::from(&merged);
+        Ok(serde_json::to_value(view)?)
+    }
+
+    fn enrich_game_boost_telemetry(&self, mut cfg: MobileGameBoostConfig) -> MobileGameBoostConfig {
+        let mut telemetry = crate::vpn_v8::MobileGameBoostTelemetry::default();
+        telemetry.active_fec_mode = if cfg.enabled {
+            cfg.fec_policy.clone()
+        } else {
+            "off".to_string()
+        };
+
+        let cached_topo = self.native_vpn_state.read().clone();
+        // Resolve independent Game Entry (completely decoupled from active VPN proxy/subscription).
+        if cfg.entry_mode == "manual" {
+            telemetry.active_entry_id = cfg.primary_entry_id.clone();
+            telemetry.active_backup_entry_id = cfg.backup_entry_id.clone();
+        } else if let Some(ref st) = cached_topo {
+            let mut online_entries = st
+                .payload
+                .entries
+                .iter()
+                .filter(|e| e.online)
+                .map(|e| e.node_id.clone());
+            telemetry.active_entry_id = online_entries.next();
+            telemetry.active_backup_entry_id = online_entries.next();
+        }
+
+        // Resolve independent Game Exit (completely decoupled from active VPN exit).
+        if let Some(ref explicit_exit) = cfg.exit_node_id {
+            telemetry.active_exit_id = Some(explicit_exit.clone());
+        } else if let Some(ref st) = cached_topo {
+            let want_region = match cfg.exit_region.as_str() {
+                "hk" => Some("HK"),
+                "jp" => Some("JP"),
+                "sg" => Some("SG"),
+                "us_west" => Some("US"),
+                "eu" => Some("EU"),
+                "kr" => Some("KR"),
+                "tw" => Some("TW"),
+                _ => None,
+            };
+            telemetry.active_exit_id = st
+                .payload
+                .exits
+                .iter()
+                .find(|ex| {
+                    ex.online
+                        && want_region.is_none_or(|r| {
+                            ex.region
+                                .as_deref()
+                                .is_some_and(|er| er.trim().eq_ignore_ascii_case(r))
+                        })
+                })
+                .map(|ex| ex.node_id.clone());
+        }
+
+        // Populate ONLY real observed overlay RTT if available (zero fake metrics!).
+        if let Some(ref exit_id) = telemetry.active_exit_id
+            && let Some(cand) = self.overlay.lookup_approved_exit(exit_id)
+            && let Some(rtt) = cand.rtt_ms
+        {
+            telemetry.rtt_ms = Some(rtt as f64);
+        }
+
+        cfg.telemetry = telemetry;
+        cfg
+    }
+
+    async fn rpc_vpn_game_boost_get(&self) -> Result<Value> {
+        let cfg = self.enrich_game_boost_telemetry(self.game_boost.get());
+        Ok(serde_json::to_value(cfg)?)
+    }
+
+    async fn rpc_vpn_game_boost_set(&self, params: Value) -> Result<Value> {
+        let patch: MobileGameBoostPatch = serde_json::from_value(params)?;
+        let updated = self.game_boost.set(patch)?;
+        let enriched = self.enrich_game_boost_telemetry(updated);
+        Ok(serde_json::to_value(enriched)?)
+    }
+
+    // ─── MeshHarbor 8.0.0: Standalone Sharing & Invitations (M3) ────────────
+
+    async fn rpc_shares_list(&self, _params: Value) -> Result<Value> {
+        let acc = self.require_active_account()?;
+        let (received, sent) = tokio::try_join!(
+            self.control.list_device_shares(&acc, "received"),
+            self.control.list_device_shares(&acc, "sent"),
+        )?;
+        let shared_with_me: Vec<Value> = received
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(normalize_share_view_for_mobile)
+            .collect();
+        let shared_by_me: Vec<Value> = sent
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(normalize_share_view_for_mobile)
+            .collect();
+        Ok(json!({
+            "shared_with_me": shared_with_me,
+            "shared_by_me": shared_by_me,
+        }))
+    }
+
+    async fn rpc_shares_create(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize, Default)]
+        struct PermInput {
+            #[serde(default)]
+            view: bool,
+            #[serde(default)]
+            control: bool,
+            #[serde(default)]
+            clipboard: bool,
+            #[serde(default)]
+            files: bool,
+            #[serde(default)]
+            ssh: bool,
+            #[serde(default)]
+            vpn: bool,
+            #[serde(default)]
+            desktop_view: bool,
+            #[serde(default)]
+            desktop_control: bool,
+            #[serde(default)]
+            files_read: bool,
+            #[serde(default)]
+            files_write: bool,
+        }
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(default)]
+            tenant_id: Option<String>,
+            #[serde(alias = "device_id")]
+            agent_id: String,
+            #[serde(default, alias = "recipient")]
+            target_email: Option<String>,
+            #[serde(default)]
+            recipient_user_id: Option<String>,
+            #[serde(default)]
+            permissions: PermInput,
+            #[serde(default)]
+            expires_at_ms: Option<u64>,
+            #[serde(default)]
+            expires_in_secs: Option<u64>,
+            #[serde(default)]
+            permanent: Option<bool>,
+            #[serde(default)]
+            tcp_ports: Vec<u16>,
+            #[serde(default)]
+            ssh_account: Option<String>,
+            #[serde(default)]
+            trusted_share: bool,
+            #[serde(default)]
+            authorize_ssh_recipient: bool,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let _ = p.tenant_id;
+        let acc = self.require_active_account()?;
+
+        let device_id = p.agent_id.trim();
+        if device_id.is_empty() {
+            return Err(MobileError::InvalidArgument(
+                "agent_id is required for shares.create".into(),
+            ));
+        }
+
+        let desktop_control = p.permissions.desktop_control || p.permissions.control;
+        let desktop_view = p.permissions.desktop_view || p.permissions.view || desktop_control;
+        let files_write = p.permissions.files_write || p.permissions.files;
+        let files_read = p.permissions.files_read || p.permissions.files || files_write;
+        let ssh = p.permissions.ssh;
+        let clipboard = p.permissions.clipboard;
+        let vpn = p.permissions.vpn;
+
+        let mut body = serde_json::Map::new();
+        body.insert("device_id".into(), json!(device_id));
+        if let Some(uid) = p
+            .recipient_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body.insert("recipient_user_id".into(), json!(uid));
+        } else if let Some(email) = p
+            .target_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body.insert("recipient".into(), json!(email));
+        } else {
+            return Err(MobileError::InvalidArgument(
+                "target_email or recipient_user_id is required".into(),
+            ));
+        }
+        body.insert(
+            "permissions".into(),
+            json!({
+                "ssh": ssh,
+                "desktop_view": desktop_view,
+                "desktop_control": desktop_control,
+                "files_read": files_read,
+                "files_write": files_write,
+                "clipboard": clipboard,
+                "vpn": vpn,
+            }),
+        );
+        if !p.tcp_ports.is_empty() {
+            body.insert("tcp_ports".into(), json!(p.tcp_ports));
+        }
+
+        // Server `CreateShare` requires strictly ONE of `expires_in_secs >= 1` OR `permanent: true`.
+        if let Some(secs) = p.expires_in_secs {
+            if secs == 0 {
+                return Err(MobileError::InvalidArgument(
+                    "expires_in_secs must be >= 1".into(),
+                ));
+            }
+            body.insert("expires_in_secs".into(), json!(secs));
+            body.insert("permanent".into(), json!(false));
+        } else if let Some(exp_ms) = p.expires_at_ms {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            if exp_ms <= now_ms {
+                return Err(MobileError::InvalidArgument(
+                    "expires_at_ms must be in the future".into(),
+                ));
+            }
+            let secs = exp_ms.saturating_sub(now_ms).div_ceil(1000).max(1);
+            body.insert("expires_in_secs".into(), json!(secs));
+            body.insert("permanent".into(), json!(false));
+        } else {
+            body.insert("permanent".into(), json!(p.permanent.unwrap_or(true)));
+        }
+
+        if let Some(ref acct) = p.ssh_account
+            && !acct.trim().is_empty()
+        {
+            body.insert("ssh_account".into(), json!(acct.trim()));
+        }
+        if p.trusted_share {
+            body.insert("trusted_share".into(), json!(true));
+        }
+        if p.authorize_ssh_recipient {
+            body.insert("authorize_ssh_recipient".into(), json!(true));
+        }
+
+        match self
+            .control
+            .create_device_share(&acc, &Value::Object(body.clone()))
+            .await
+        {
+            Ok(resp) => Ok(normalize_share_view_for_mobile(resp)),
+            // Graceful fallback for strict `deny_unknown_fields` servers ONLY when neither
+            // `clipboard` nor `vpn` was explicitly enabled (fail-closed if caller asked for them!).
+            Err(MobileError::Network(ref msg))
+                if !clipboard
+                    && !vpn
+                    && (msg.contains("(HTTP 400)") || msg.contains("(HTTP 422)"))
+                    && msg.to_ascii_lowercase().contains("unknown field") =>
+            {
+                body.insert(
+                    "permissions".into(),
+                    json!({
+                        "ssh": ssh,
+                        "desktop_view": desktop_view,
+                        "desktop_control": desktop_control,
+                        "files_read": files_read,
+                        "files_write": files_write,
+                    }),
+                );
+                let resp = self
+                    .control
+                    .create_device_share(&acc, &Value::Object(body))
+                    .await?;
+                Ok(normalize_share_view_for_mobile(resp))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn rpc_shares_revoke(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(default)]
+            tenant_id: Option<String>,
+            share_id: String,
+            #[serde(default)]
+            expected_revision: Option<u32>,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let _ = p.tenant_id;
+        let share_id = p.share_id.trim();
+        if share_id.is_empty() {
+            return Err(MobileError::InvalidArgument(
+                "share_id cannot be empty".into(),
+            ));
+        }
+        let acc = self.require_active_account()?;
+
+        let expected_rev = match p.expected_revision {
+            Some(r) => r,
+            None => {
+                // Server `RevokeShare` requires `expected_revision`; resolve from sent list.
+                let sent = self.control.list_device_shares(&acc, "sent").await.ok();
+                sent.and_then(|v| {
+                    v.get("items").and_then(Value::as_array).and_then(|arr| {
+                        arr.iter().find_map(|row| {
+                            let id = row.get("id").and_then(Value::as_str)?;
+                            if id.eq_ignore_ascii_case(share_id) {
+                                row.get("revision")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|r| u32::try_from(r).ok())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                })
+                .unwrap_or(0)
+            }
+        };
+
+        let revoked = self
+            .control
+            .revoke_device_share(&acc, share_id, expected_rev)
+            .await?;
+        Ok(json!({
+            "ok": true,
+            "share": revoked,
+        }))
+    }
+
+    async fn rpc_shares_invites_list(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize, Default)]
+        struct P {
+            #[serde(default)]
+            tenant_id: Option<String>,
+        }
+        let p: P = serde_json::from_value(params).unwrap_or_default();
+        let acc = self.require_active_account()?;
+        let raw = self
+            .control
+            .list_device_invites(&acc, p.tenant_id.as_deref())
+            .await?;
+        let invites = raw
+            .get("invites")
+            .or_else(|| raw.get("items"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        Ok(json!({
+            "invites": invites,
+            "active_count": raw.get("active_count").cloned().unwrap_or_else(|| json!(0)),
+            "server_now_ms": raw.get("server_now_ms").cloned().unwrap_or(Value::Null),
+        }))
+    }
+
+    async fn rpc_shares_invites_create(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize, Default)]
+        struct InvitePermInput {
+            #[serde(default)]
+            view: bool,
+            #[serde(default)]
+            control: bool,
+            #[serde(default)]
+            clipboard: bool,
+            #[serde(default)]
+            files: bool,
+        }
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(default)]
+            tenant_id: Option<String>,
+            #[serde(default)]
+            agent_id: Option<String>,
+            #[serde(default)]
+            label: Option<String>,
+            #[serde(default)]
+            permissions: Option<InvitePermInput>,
+            #[serde(alias = "duration_secs")]
+            expires_in_secs: u64,
+            #[serde(default)]
+            allow_role_ids: Vec<String>,
+            #[serde(default)]
+            gpu_server: bool,
+        }
+        let p: P = serde_json::from_value(params)?;
+        if p.expires_in_secs == 0 {
+            return Err(MobileError::InvalidArgument(
+                "expires_in_secs must be >= 1".into(),
+            ));
+        }
+        let acc = self.require_active_account()?;
+
+        // Forward `agent_id` and `permissions` (`view`, `control`, `clipboard`, `files`)
+        // verbatim to the backend invite creation endpoint (`P1-13`).
+        let mut body = serde_json::Map::new();
+        body.insert("duration_secs".into(), json!(p.expires_in_secs as i64));
+        if let Some(ref aid) = p.agent_id
+            && !aid.trim().is_empty()
+        {
+            body.insert("agent_id".into(), json!(aid.trim()));
+        }
+        if let Some(ref perms) = p.permissions {
+            body.insert(
+                "permissions".into(),
+                json!({
+                    "view": perms.view || perms.control,
+                    "control": perms.control,
+                    "clipboard": perms.clipboard,
+                    "files": perms.files,
+                }),
+            );
+        }
+        if let Some(ref lbl) = p.label
+            && !lbl.trim().is_empty()
+        {
+            body.insert("label".into(), json!(lbl.trim()));
+        }
+        if !p.allow_role_ids.is_empty() {
+            body.insert("allow_role_ids".into(), json!(p.allow_role_ids));
+        }
+        if p.gpu_server {
+            body.insert("gpu_server".into(), json!(true));
+        }
+
+        let created = self
+            .control
+            .create_device_invite(&acc, p.tenant_id.as_deref(), &Value::Object(body))
+            .await?;
+        let invite_id = created
+            .get("id")
+            .or_else(|| created.get("invite_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let code = created
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let expires_at_ms = created
+            .get("access_until_ms")
+            .or_else(|| created.get("expires_at_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let link = created
+            .get("link")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/join?code={}",
+                    acc.server_url.trim_end_matches('/'),
+                    urlencoding::encode(&code),
+                )
+            });
+        Ok(json!({
+            "invite_id": invite_id,
+            "code": code,
+            "link": link,
+            "expires_at_ms": expires_at_ms,
+            "join_command": created.get("join_command").cloned().unwrap_or(Value::Null),
+        }))
+    }
+
+    async fn rpc_shares_invites_revoke(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(default)]
+            tenant_id: Option<String>,
+            invite_id: String,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let acc = self.require_active_account()?;
+        let _ = self
+            .control
+            .revoke_device_invite(&acc, p.tenant_id.as_deref(), &p.invite_id)
+            .await?;
+        Ok(json!({ "ok": true }))
+    }
+
+    // ─── MeshHarbor 8.0.0: Quick Drop (M9) ──────────────────────────────────
+
+    async fn rpc_quickdrop_config_get(&self) -> Result<Value> {
+        Ok(serde_json::to_value(self.quickdrop.config_view())?)
+    }
+
+    async fn rpc_quickdrop_config_set(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize, Default)]
+        struct P {
+            #[serde(default)]
+            download_dir: Option<String>,
+            #[serde(default)]
+            auto_accept_own_devices: Option<bool>,
+            #[serde(default)]
+            max_file_bytes: Option<u64>,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let updated = self.quickdrop.update_config(
+            p.download_dir.as_deref(),
+            p.auto_accept_own_devices,
+            p.max_file_bytes,
+        )?;
+        Ok(serde_json::to_value(updated)?)
+    }
+
+    async fn rpc_quickdrop_send(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            target_device_id: String,
+            kind: String,
+            #[serde(default)]
+            transfer_id: Option<String>,
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            file_path: Option<String>,
+            #[serde(default, alias = "file_name")]
+            filename: Option<String>,
+            #[serde(default)]
+            inline_content_b64: Option<String>,
+            #[serde(default)]
+            sha256: Option<String>,
+            #[serde(default)]
+            size_bytes: Option<u64>,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let acc = self.require_active_account()?;
+        let expected_acc_gen = self.account_generation.load(Ordering::SeqCst);
+        let target_id = validate_target_device_id(&p.target_device_id)?;
+        let kind = p.kind.trim().to_ascii_lowercase();
+        if kind != "text" && kind != "file" {
+            return Err(MobileError::InvalidArgument(format!(
+                "invalid quick drop kind '{}' (expected 'text' or 'file')",
+                p.kind
+            )));
+        }
+
+        // Accept optional client-supplied `transfer_id` (validated strictly) or generate one,
+        // and register the transfer + cancellation token BEFORE hashing/streaming so mid-upload
+        // `quickdrop.cancel(transfer_id)` aborts immediately (P1-05).
+        let transfer_id = match p.transfer_id.as_deref() {
+            Some(raw) => validate_transfer_id(raw)?,
+            None => uuid::Uuid::new_v4().to_string(),
+        };
+        let initial_bytes_total = p.size_bytes.unwrap_or(0);
+        // P1-07: Reusing an already-terminal transfer ID (`completed`, `failed`, `rejected`,
+        // `cancelled`) in EITHER outgoing or incoming tracking MUST short-circuit BEFORE
+        // registering, hashing, or submitting any relay offer!
+        if let Some(snap) = self.quickdrop.get_terminal_transfer_any(&transfer_id) {
+            let mut out = json!({
+                "ok": snap.ok,
+                "transfer_id": transfer_id,
+                "status": snap.status,
+                "bytes_sent": snap.bytes_sent,
+                "bytes_total": snap.bytes_total,
+            });
+            if let Some(err) = snap.error {
+                out["error"] = json!(err);
+            }
+            return Ok(out);
+        }
+        let (mut cancel_token, terminal_token) = self.quickdrop.register_transfer_tokens(
+            &transfer_id,
+            &target_id,
+            &kind,
+            "queued",
+            0,
+            initial_bytes_total,
+            None,
+        );
+        if cancel_token.is_cancelled() {
+            let eff = self.quickdrop.update_transfer(
+                &transfer_id,
+                "cancelled",
+                0,
+                initial_bytes_total,
+                None,
+            );
+            let snap = self.quickdrop.get_terminal_transfer_any(&transfer_id);
+            let final_status = snap.as_ref().map(|s| s.status.as_str()).unwrap_or(&eff);
+            let final_ok = snap.as_ref().map(|s| s.ok).unwrap_or(final_status != "failed");
+            let final_sent = snap.as_ref().map(|s| s.bytes_sent).unwrap_or(0);
+            let final_total = snap
+                .as_ref()
+                .map(|s| s.bytes_total)
+                .unwrap_or(initial_bytes_total);
+            let final_err = snap.as_ref().and_then(|s| s.error.clone());
+            emit_json_event_cb(
+                &self.event_cb,
+                MobileQuickDropStore::build_status_event(
+                    &transfer_id,
+                    final_status,
+                    final_sent,
+                    final_total,
+                    snap.as_ref().and_then(|s| s.saved_path.clone()),
+                    snap.as_ref().and_then(|s| s.text.clone()),
+                    final_err.clone(),
+                ),
+            );
+            let mut out = json!({
+                "ok": final_ok,
+                "transfer_id": transfer_id,
+                "status": final_status,
+                "bytes_sent": final_sent,
+                "bytes_total": final_total,
+            });
+            if let Some(err) = final_err {
+                out["error"] = json!(err);
+            }
+            return Ok(out);
+        }
+        if let Some(snap) = self.quickdrop.get_terminal_transfer_any(&transfer_id) {
+            let mut out = json!({
+                "ok": snap.ok,
+                "transfer_id": transfer_id,
+                "status": snap.status,
+                "bytes_sent": snap.bytes_sent,
+                "bytes_total": snap.bytes_total,
+            });
+            if let Some(err) = snap.error {
+                out["error"] = json!(err);
+            }
+            return Ok(out);
+        }
+
+        let max_file_bytes = self.quickdrop.max_file_bytes();
+        let source_device_id = acc.agent_id.clone().unwrap_or_default();
+        let source_device_name = acc.device_name.clone();
+
+        struct PreparedSend {
+            file_name: Option<String>,
+            file_path: Option<PathBuf>,
+            text_preview: Option<String>,
+            bytes_total: u64,
+            sha256: String,
+            inline_b64: Option<String>,
+            chunked_file: Option<Arc<std::sync::Mutex<std::fs::File>>>,
+        }
+
+        let prepared = match kind.as_str() {
+            "text" => {
+                let (raw_bytes, b64) = if let Some(txt) = p.text.as_deref() {
+                    if txt.is_empty() {
+                        return Err(MobileError::InvalidArgument(
+                            "quickdrop text cannot be empty".into(),
+                        ));
+                    }
+                    if txt.len() > QUICK_DROP_MAX_TEXT_BYTES {
+                        return Err(MobileError::InvalidArgument(format!(
+                            "quickdrop text exceeds {QUICK_DROP_MAX_TEXT_BYTES} byte limit"
+                        )));
+                    }
+                    let raw = txt.as_bytes().to_vec();
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+                    (raw, encoded)
+                } else if let Some(b64) = p.inline_content_b64.as_deref() {
+                    let raw = decode_bounded_inline_b64(b64, QUICK_DROP_MAX_TEXT_BYTES)?;
+                    if raw.is_empty() || std::str::from_utf8(&raw).is_err() {
+                        return Err(MobileError::InvalidArgument(
+                            "quickdrop text inline_content_b64 must be non-empty UTF-8".into(),
+                        ));
+                    }
+                    (raw, b64.trim().to_string())
+                } else {
+                    return Err(MobileError::InvalidArgument(
+                        "quickdrop.send with kind='text' requires 'text' or 'inline_content_b64'"
+                            .into(),
+                    ));
+                };
+                let sha = qd_sha256_hex(&raw_bytes);
+                if let Some(exp) = p.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && !exp.eq_ignore_ascii_case(&sha)
+                {
+                    return Err(MobileError::InvalidArgument(
+                        "quickdrop sha256 mismatch".into(),
+                    ));
+                }
+                let text_str = String::from_utf8_lossy(&raw_bytes);
+                let preview: String = text_str.chars().take(160).collect();
+                PreparedSend {
+                    file_name: None,
+                    file_path: None,
+                    text_preview: Some(preview),
+                    bytes_total: raw_bytes.len() as u64,
+                    sha256: sha,
+                    inline_b64: Some(b64),
+                    chunked_file: None,
+                }
+            }
+            _ => {
+                if let Some(path_raw) = p
+                    .file_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let path = PathBuf::from(path_raw);
+                    let raw_name = p
+                        .filename
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| path.file_name().and_then(|n| n.to_str()))
+                        .ok_or_else(|| {
+                            MobileError::InvalidArgument(
+                                "could not determine filename for file_path".into(),
+                            )
+                        })?;
+                    let safe_name = sanitize_drop_filename(raw_name)?;
+                    let expected_sha = p.sha256.clone();
+                    let expected_size = p.size_bytes;
+                    let hash_path = path.clone();
+                    let hash_cancel = cancel_token.clone();
+                    let hash_terminal = terminal_token.clone();
+
+                    let (actual_bytes, sha, inline_b64, chunked_file) =
+                        tokio::task::spawn_blocking(move || -> Result<_> {
+                            use std::io::{Read, Seek, SeekFrom};
+                            let mut f = std::fs::File::open(&hash_path)?;
+                            let meta = f.metadata()?;
+                            if !meta.is_file() {
+                                return Err(MobileError::InvalidArgument(
+                                    "file_path must point to a regular file".into(),
+                                ));
+                            }
+                            let initial_len = meta.len();
+                            if initial_len > max_file_bytes {
+                                return Err(MobileError::InvalidArgument(format!(
+                                    "file size {initial_len} exceeds quick drop limit {max_file_bytes}"
+                                )));
+                            }
+                            let mut hasher = Sha256::new();
+                            let mut buf = [0u8; 64 * 1024];
+                            let mut total_read: u64 = 0;
+                            let mut inline_buf = if initial_len <= QUICK_DROP_INLINE_MAX_BYTES {
+                                Some(Vec::with_capacity(initial_len as usize))
+                            } else {
+                                None
+                            };
+                            loop {
+                                if hash_cancel.is_cancelled() || hash_terminal.is_cancelled() {
+                                    return Ok((0, String::new(), None, None));
+                                }
+                                let n = f.read(&mut buf)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                total_read = total_read.saturating_add(n as u64);
+                                if total_read > max_file_bytes {
+                                    return Err(MobileError::InvalidArgument(format!(
+                                        "file grew past quick drop limit {max_file_bytes}"
+                                    )));
+                                }
+                                hasher.update(&buf[..n]);
+                                if let Some(ib) = inline_buf.as_mut() {
+                                    if total_read > QUICK_DROP_INLINE_MAX_BYTES {
+                                        inline_buf = None;
+                                    } else {
+                                        ib.extend_from_slice(&buf[..n]);
+                                    }
+                                }
+                            }
+                            if hash_cancel.is_cancelled() || hash_terminal.is_cancelled() {
+                                return Ok((0, String::new(), None, None));
+                            }
+                            if total_read != initial_len {
+                                return Err(MobileError::Protocol(format!(
+                                    "source file changed while reading ({initial_len} -> {total_read})"
+                                )));
+                            }
+                            if let Some(exp_sz) = expected_size
+                                && exp_sz != total_read
+                            {
+                                return Err(MobileError::InvalidArgument(format!(
+                                    "size_bytes mismatch (expected {exp_sz}, actual {total_read})"
+                                )));
+                            }
+                            let sha = hex::encode(hasher.finalize());
+                            if let Some(exp) =
+                                expected_sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                && !exp.eq_ignore_ascii_case(&sha)
+                            {
+                                return Err(MobileError::InvalidArgument(
+                                    "quickdrop sha256 mismatch".into(),
+                                ));
+                            }
+                            if total_read <= QUICK_DROP_INLINE_MAX_BYTES {
+                                let b64 = inline_buf.map(|b| {
+                                    base64::engine::general_purpose::STANDARD.encode(&b)
+                                });
+                                Ok((total_read, sha, b64, None))
+                            } else {
+                                f.seek(SeekFrom::Start(0))?;
+                                Ok((
+                                    total_read,
+                                    sha,
+                                    None,
+                                    Some(Arc::new(std::sync::Mutex::new(f))),
+                                ))
+                            }
+                        })
+                        .await
+                        .map_err(|e| MobileError::Other(format!("file hash task failed: {e}")))??;
+
+                    PreparedSend {
+                        file_name: Some(safe_name),
+                        file_path: Some(path),
+                        text_preview: None,
+                        bytes_total: actual_bytes,
+                        sha256: sha,
+                        inline_b64,
+                        chunked_file,
+                    }
+                } else if let Some(b64) = p.inline_content_b64.as_deref() {
+                    let raw_name = p
+                        .filename
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            MobileError::InvalidArgument(
+                                "filename is required when sending inline file bytes".into(),
+                            )
+                        })?;
+                    let safe_name = sanitize_drop_filename(raw_name)?;
+                    let max_inline = (max_file_bytes.min(QUICK_DROP_INLINE_MAX_BYTES)) as usize;
+                    let raw = decode_bounded_inline_b64(b64, max_inline)?;
+                    if let Some(exp_sz) = p.size_bytes
+                        && exp_sz != raw.len() as u64
+                    {
+                        return Err(MobileError::InvalidArgument(format!(
+                            "size_bytes mismatch (expected {exp_sz}, actual {})",
+                            raw.len()
+                        )));
+                    }
+                    let sha = qd_sha256_hex(&raw);
+                    if let Some(exp) = p.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        && !exp.eq_ignore_ascii_case(&sha)
+                    {
+                        return Err(MobileError::InvalidArgument(
+                            "quickdrop sha256 mismatch".into(),
+                        ));
+                    }
+                    PreparedSend {
+                        file_name: Some(safe_name),
+                        file_path: None,
+                        text_preview: None,
+                        bytes_total: raw.len() as u64,
+                        sha256: sha,
+                        inline_b64: Some(b64.trim().to_string()),
+                        chunked_file: None,
+                    }
+                } else {
+                    return Err(MobileError::InvalidArgument(
+                        "quickdrop.send with kind='file' requires 'file_path' or 'inline_content_b64'"
+                            .into(),
+                    ));
+                }
+            }
+        };
+
+        let is_chunked = prepared.chunked_file.is_some();
+        let total_chunks = if is_chunked {
+            prepared
+                .bytes_total
+                .div_ceil(QUICK_DROP_CHUNK_BYTES as u64) as u32
+        } else {
+            0
+        };
+
+        // Re-check account ownership and cancellation right after file hashing before posting offer (P1-04, P1-12).
+        if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+            return Err(MobileError::Auth(
+                "account session changed during quickdrop.send".into(),
+            ));
+        }
+        if cancel_token.is_cancelled() {
+            let eff = self.quickdrop.update_transfer(
+                &transfer_id,
+                "cancelled",
+                0,
+                prepared.bytes_total,
+                None,
+            );
+            let snap = self.quickdrop.get_terminal_transfer_any(&transfer_id);
+            let final_status = snap.as_ref().map(|s| s.status.as_str()).unwrap_or(&eff);
+            let final_ok = snap.as_ref().map(|s| s.ok).unwrap_or(final_status != "failed");
+            let final_sent = snap.as_ref().map(|s| s.bytes_sent).unwrap_or(0);
+            let final_total = snap
+                .as_ref()
+                .map(|s| s.bytes_total)
+                .unwrap_or(prepared.bytes_total);
+            let final_err = snap.as_ref().and_then(|s| s.error.clone());
+            emit_json_event_cb(
+                &self.event_cb,
+                MobileQuickDropStore::build_status_event(
+                    &transfer_id,
+                    final_status,
+                    final_sent,
+                    final_total,
+                    snap.as_ref().and_then(|s| s.saved_path.clone()),
+                    snap.as_ref().and_then(|s| s.text.clone()),
+                    final_err.clone(),
+                ),
+            );
+            let mut out = json!({
+                "ok": final_ok,
+                "transfer_id": transfer_id,
+                "status": final_status,
+                "bytes_sent": final_sent,
+                "bytes_total": final_total,
+            });
+            if let Some(err) = final_err {
+                out["error"] = json!(err);
+            }
+            return Ok(out);
+        }
+        // P1-07: Re-check all terminal statuses (checking outgoing first so a nonterminal
+        // incoming record cannot mask a terminal outgoing record!) right before posting offer.
+        if let Some(snap) = self.quickdrop.get_terminal_transfer_any(&transfer_id) {
+            let mut out = json!({
+                "ok": snap.ok,
+                "transfer_id": transfer_id,
+                "status": snap.status,
+                "bytes_sent": snap.bytes_sent,
+                "bytes_total": snap.bytes_total,
+            });
+            if let Some(err) = snap.error {
+                out["error"] = json!(err);
+            }
+            return Ok(out);
+        }
+
+        let mut offer = json!({
+            "action": "offer",
+            "signal_type": "offer",
+            "transfer_id": transfer_id,
+            "source_device_id": source_device_id,
+            "source_device_name": source_device_name,
+            "target_device_id": target_id,
+            "kind": kind,
+            "file_name": prepared.file_name,
+            "text_preview": prepared.text_preview,
+            "bytes_total": prepared.bytes_total,
+            "sha256": prepared.sha256,
+            "inline_content_b64": prepared.inline_b64,
+        });
+        if is_chunked {
+            offer["chunked"] = json!(true);
+            offer["chunk_size"] = json!(QUICK_DROP_CHUNK_BYTES);
+            offer["total_chunks"] = json!(total_chunks);
+        }
+
+        let offer_resp = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during quickdrop.send".into(),
+                    ));
+                }
+                let eff = self.quickdrop.update_transfer(
+                    &transfer_id,
+                    "cancelled",
+                    0,
+                    prepared.bytes_total,
+                    None,
+                );
+                let snap = self.quickdrop.get_terminal_transfer_any(&transfer_id);
+                let final_status = snap.as_ref().map(|s| s.status.as_str()).unwrap_or(&eff);
+                let final_ok = snap.as_ref().map(|s| s.ok).unwrap_or(final_status != "failed");
+                let final_sent = snap.as_ref().map(|s| s.bytes_sent).unwrap_or(0);
+                let final_total = snap
+                    .as_ref()
+                    .map(|s| s.bytes_total)
+                    .unwrap_or(prepared.bytes_total);
+                let final_err = snap.as_ref().and_then(|s| s.error.clone());
+                emit_json_event_cb(
+                    &self.event_cb,
+                    MobileQuickDropStore::build_status_event(
+                        &transfer_id,
+                        final_status,
+                        final_sent,
+                        final_total,
+                        snap.as_ref().and_then(|s| s.saved_path.clone()),
+                        snap.as_ref().and_then(|s| s.text.clone()),
+                        final_err.clone(),
+                    ),
+                );
+                let mut out = json!({
+                    "ok": final_ok,
+                    "transfer_id": transfer_id,
+                    "status": final_status,
+                    "bytes_sent": final_sent,
+                    "bytes_total": final_total,
+                });
+                if let Some(err) = final_err {
+                    out["error"] = json!(err);
+                }
+                return Ok(out);
+            }
+            _ = terminal_token.cancelled() => {
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during quickdrop.send".into(),
+                    ));
+                }
+                if let Some(snap) = self.quickdrop.get_terminal_transfer_any(&transfer_id) {
+                    let mut out = json!({
+                        "ok": snap.ok,
+                        "transfer_id": transfer_id,
+                        "status": snap.status,
+                        "bytes_sent": snap.bytes_sent,
+                        "bytes_total": snap.bytes_total,
+                    });
+                    if let Some(err) = snap.error {
+                        out["error"] = json!(err);
+                    }
+                    return Ok(out);
+                }
+                return Ok(json!({
+                    "ok": false,
+                    "transfer_id": transfer_id,
+                    "status": "failed",
+                    "bytes_sent": 0,
+                    "bytes_total": prepared.bytes_total,
+                }));
+            }
+            res = self.control.post_quick_drop_relay(&acc, &offer) => res?,
+        };
+
+        // Post-await account boundary fence (P1-12).
+        if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+            return Err(MobileError::Auth(
+                "account session changed during quickdrop.send".into(),
+            ));
+        }
+
+        let effective_tid = offer_resp
+            .get("transfer_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&transfer_id)
+            .to_string();
+        let parsed_status_owned = offer_resp
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let parsed_status = parsed_status_owned.as_deref();
+        let requires_consent = offer_resp
+            .get("requires_receiver_consent")
+            .and_then(Value::as_bool)
+            .unwrap_or(parsed_status == Some("awaiting_accept"));
+        let delivered = offer_resp
+            .get("delivered")
+            .and_then(Value::as_bool)
+            .unwrap_or(matches!(
+                parsed_status,
+                Some("accepted") | Some("sending") | Some("completed")
+            ));
+        // P1-06: Explicit POSITIVE acceptance gate matching deferred resume.
+        let positively_accepted = !requires_consent
+            && delivered
+            && matches!(parsed_status, Some("accepted") | Some("sending"));
+        let raw_status = if requires_consent
+            && !matches!(
+                parsed_status,
+                Some("completed" | "failed" | "rejected" | "cancelled" | "canceled")
+            ) {
+            "awaiting_accept"
+        } else {
+            match parsed_status {
+                Some("queued") => "queued",
+                Some("awaiting_accept") => "awaiting_accept",
+                Some("accepted") | Some("sending") => {
+                    if delivered {
+                        "sending"
+                    } else {
+                        "queued"
+                    }
+                }
+                Some("completed") => "completed",
+                Some("failed") => "failed",
+                Some("rejected") => "rejected",
+                Some("cancelled") | Some("canceled") => "cancelled",
+                _ => "queued",
+            }
+        };
+        let mut bytes_sent = offer_resp
+            .get("bytes_sent")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                if raw_status == "completed" {
+                    prepared.bytes_total
+                } else {
+                    0
+                }
+            });
+
+        cancel_token = self.quickdrop.bind_transfer_alias(
+            &transfer_id,
+            &effective_tid,
+            &target_id,
+            &kind,
+            raw_status,
+            bytes_sent,
+            prepared.bytes_total,
+        );
+        let mut status = self.quickdrop.update_transfer(
+            &effective_tid,
+            raw_status,
+            bytes_sent,
+            prepared.bytes_total,
+            None,
+        );
+
+        // P1-07: Stop immediately (never stream chunks or queue pending_outgoing) whenever
+        // the effective stored status is already terminal (`completed`, `failed`, `rejected`,
+        // `cancelled`) or cancelled via token.
+        if is_terminal_status(&status) || cancel_token.is_cancelled() {
+            if !is_terminal_status(&status) {
+                status = self.quickdrop.update_transfer(
+                    &effective_tid,
+                    "cancelled",
+                    bytes_sent,
+                    prepared.bytes_total,
+                    None,
+                );
+            }
+            let snap = self
+                .quickdrop
+                .get_terminal_transfer_any(&effective_tid)
+                .or_else(|| self.quickdrop.get_transfer(&effective_tid));
+            let final_sent = snap.as_ref().map(|s| s.bytes_sent).unwrap_or(bytes_sent);
+            let final_total = snap
+                .as_ref()
+                .map(|s| s.bytes_total)
+                .unwrap_or(prepared.bytes_total);
+            let final_err = snap.as_ref().and_then(|s| s.error.clone());
+            emit_json_event_cb(
+                &self.event_cb,
+                MobileQuickDropStore::build_status_event(
+                    &effective_tid,
+                    &status,
+                    final_sent,
+                    final_total,
+                    snap.as_ref().and_then(|s| s.saved_path.clone()),
+                    snap.as_ref().and_then(|s| s.text.clone()),
+                    final_err.clone(),
+                ),
+            );
+            let mut out = json!({
+                "ok": status != "failed",
+                "transfer_id": effective_tid,
+                "status": status,
+                "bytes_sent": final_sent,
+                "bytes_total": final_total,
+            });
+            if let Some(err) = final_err {
+                out["error"] = json!(err);
+            }
+            return Ok(out);
+        }
+
+        // Stream 2 MiB chunks sequentially within the server's 8 MiB JSON body ceiling
+        // ONLY when the offer response explicitly confirms positive acceptance (`accepted`
+        // or `sending`) without requiring receiver consent (P1-06) AND the effective stored
+        // status is non-terminal (P1-07).
+        // For `awaiting_accept`, `queued`, unknown, or non-accepted non-terminal statuses,
+        // retain source metadata in `pending_outgoing` so incoming `accept`/`sending` WS
+        // signals, `quickdrop.status`, `quickdrop.resume_chunks`, or the background status
+        // watcher resume cleanly once positive acceptance arrives.
+        if let Some(file_arc) = prepared.chunked_file {
+            if positively_accepted && !is_terminal_status(&status) {
+                let path_ref = prepared.file_path.as_deref().unwrap_or_else(|| Path::new(""));
+                let (next_status, next_sent) = stream_outgoing_chunks_loop(
+                    &self.control,
+                    &self.quickdrop,
+                    &self.store,
+                    &self.account_generation,
+                    &self.event_cb,
+                    &acc,
+                    expected_acc_gen,
+                    &effective_tid,
+                    &target_id,
+                    &kind,
+                    path_ref,
+                    Some(file_arc),
+                    0,
+                    total_chunks,
+                    0,
+                    prepared.bytes_total,
+                    &prepared.sha256,
+                    &cancel_token,
+                )
+                .await?;
+                status = next_status;
+                bytes_sent = next_sent;
+            } else if !is_terminal_status(&status)
+                && let Some(src_path) = prepared.file_path
+            {
+                drop(file_arc);
+                let created_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                self.quickdrop.register_pending_outgoing(
+                    PendingOutgoingChunkedTransfer {
+                        transfer_id: effective_tid.clone(),
+                        file_path: src_path,
+                        target_device_id: target_id.clone(),
+                        kind: kind.clone(),
+                        total_chunks,
+                        bytes_total: prepared.bytes_total,
+                        sha256: prepared.sha256.clone(),
+                        account_id: acc.id.clone(),
+                        account_generation: expected_acc_gen,
+                        next_chunk_index: 0,
+                        bytes_sent: 0,
+                        receiver_accepted: false,
+                        streaming_active: false,
+                        created_at_ms,
+                    },
+                );
+                spawn_pending_outgoing_watcher(
+                    self.rt.handle(),
+                    Arc::clone(&self.control),
+                    Arc::clone(&self.quickdrop),
+                    Arc::clone(&self.store),
+                    Arc::clone(&self.account_generation),
+                    Arc::clone(&self.event_cb),
+                    acc.clone(),
+                    expected_acc_gen,
+                    effective_tid.clone(),
+                    cancel_token.clone(),
+                );
+            }
+        }
+
+        // Guard terminal cancellation one last time without overwriting an already-terminal status!
+        if !is_terminal_status(&status)
+            && (cancel_token.is_cancelled() || self.quickdrop.is_transfer_cancelled(&effective_tid))
+        {
+            status = self.quickdrop.update_transfer(
+                &effective_tid,
+                "cancelled",
+                bytes_sent,
+                prepared.bytes_total,
+                None,
+            );
+        }
+
+        Ok(json!({
+            "ok": status != "failed",
+            "transfer_id": effective_tid,
+            "status": status,
+            "bytes_sent": bytes_sent,
+            "bytes_total": prepared.bytes_total,
+        }))
+    }
+
+    async fn rpc_quickdrop_status(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            transfer_id: String,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let tid = p.transfer_id.trim();
+        if tid.is_empty() {
+            return Err(MobileError::InvalidArgument(
+                "transfer_id cannot be empty".into(),
+            ));
+        }
+        let acc = self.require_active_account()?;
+        let expected_acc_gen = self.account_generation.load(Ordering::SeqCst);
+        match self.control.get_quick_drop_status(&acc, tid).await {
+            Ok(resp) => {
+                // P1-12: Fence delayed status response against account switch / logout.
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during quickdrop.status".into(),
+                    ));
+                }
+                let server_status = resp
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queued")
+                    .to_string();
+                let bytes_sent = resp.get("bytes_sent").and_then(Value::as_u64).unwrap_or(0);
+                let bytes_total = resp.get("bytes_total").and_then(Value::as_u64).unwrap_or(0);
+                let error = resp
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let eff_status = self.quickdrop.update_transfer(
+                    tid,
+                    &server_status,
+                    bytes_sent,
+                    bytes_total,
+                    error.clone(),
+                );
+                if eff_status == "sending"
+                    && self.quickdrop.has_accepted_unclaimed_pending_outgoing(tid)
+                {
+                    spawn_resume_outgoing_chunks(
+                        self.rt.handle(),
+                        Arc::clone(&self.control),
+                        Arc::clone(&self.quickdrop),
+                        Arc::clone(&self.store),
+                        Arc::clone(&self.account_generation),
+                        Arc::clone(&self.event_cb),
+                        tid.to_string(),
+                    );
+                }
+                let local = self.quickdrop.get_transfer(tid);
+                // P1-09: Untracked transfers (neither a tracked outgoing transfer nor a
+                // locally materialized incoming transfer) MUST NEVER propagate relay `"completed"`!
+                let final_status = match local.as_ref() {
+                    Some(l) => l.status.clone(),
+                    None if eff_status == "completed" => "sending".to_string(),
+                    None => eff_status,
+                };
+                let final_sent = local
+                    .as_ref()
+                    .map(|l| l.bytes_sent)
+                    .unwrap_or(bytes_sent);
+                let final_total = local
+                    .as_ref()
+                    .map(|l| if l.bytes_total > 0 { l.bytes_total } else { bytes_total })
+                    .unwrap_or(bytes_total);
+                let mut out = json!({
+                    "ok": final_status != "failed",
+                    "transfer_id": tid,
+                    "status": final_status,
+                    "bytes_sent": final_sent,
+                    "bytes_total": final_total,
+                });
+                if let Some(sp) = local.as_ref().and_then(|l| l.saved_path.clone()) {
+                    out["saved_path"] = json!(sp);
+                }
+                if let Some(txt) = local.as_ref().and_then(|l| l.text.clone()) {
+                    out["text"] = json!(txt);
+                }
+                if let Some(err) = local.and_then(|l| l.error).or(error) {
+                    out["error"] = json!(err);
+                }
+                Ok(out)
+            }
+            Err(err) => {
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during quickdrop.status".into(),
+                    ));
+                }
+                if let Some(local) = self.quickdrop.get_transfer(tid) {
+                    Ok(serde_json::to_value(local)?)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn rpc_quickdrop_resume_chunks(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            transfer_id: String,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let tid = validate_transfer_id(&p.transfer_id)?;
+        let acc = self.require_active_account()?;
+        let cur_acc_gen = self.account_generation.load(Ordering::SeqCst);
+
+        // P1-06: Require an explicit positive acceptance state (`accepted` / `sending`)
+        // confirmed by receiver/relay before claiming/streaming a deferred > 4 MiB transfer!
+        if self.quickdrop.has_unclaimed_pending_outgoing(&tid)
+            && !self.quickdrop.has_accepted_unclaimed_pending_outgoing(&tid)
+        {
+            match self.control.get_quick_drop_status(&acc, &tid).await {
+                Ok(resp) => {
+                    if !self.is_account_session_current(&acc.id, cur_acc_gen) {
+                        return Err(MobileError::Auth(
+                            "account session changed during quickdrop.resume_chunks".into(),
+                        ));
+                    }
+                    let raw = resp
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    match raw.as_str() {
+                        "accepted" | "sending" => {
+                            let _ = self.quickdrop.mark_pending_outgoing_accepted(&tid);
+                        }
+                        "rejected" | "cancelled" | "canceled" | "failed" | "completed" => {
+                            let sent = resp.get("bytes_sent").and_then(Value::as_u64).unwrap_or(0);
+                            let total = resp.get("bytes_total").and_then(Value::as_u64).unwrap_or(0);
+                            let err = resp
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let _ = self.quickdrop.update_transfer(&tid, &raw, sent, total, err);
+                            self.quickdrop.finish_pending_outgoing(&tid);
+                            if let Some(local) = self.quickdrop.get_transfer(&tid) {
+                                return Ok(serde_json::to_value(local)?);
+                            }
+                        }
+                        _ => {
+                            // Still awaiting acceptance or unknown status: NEVER claim/stream yet!
+                            if let Some(local) = self.quickdrop.get_transfer(&tid) {
+                                return Ok(serde_json::to_value(local)?);
+                            }
+                            return Ok(json!({
+                                "ok": true,
+                                "transfer_id": tid,
+                                "status": "awaiting_accept",
+                                "bytes_sent": 0,
+                                "bytes_total": 0,
+                            }));
+                        }
+                    }
+                }
+                Err(_) => {
+                    if !self.is_account_session_current(&acc.id, cur_acc_gen) {
+                        return Err(MobileError::Auth(
+                            "account session changed during quickdrop.resume_chunks".into(),
+                        ));
+                    }
+                    if let Some(local) = self.quickdrop.get_transfer(&tid) {
+                        return Ok(serde_json::to_value(local)?);
+                    }
+                }
+            }
+        }
+
+        if let Some((pending, cancel_token)) = self.quickdrop.claim_pending_outgoing(&tid) {
+            if pending.account_id != acc.id || pending.account_generation != cur_acc_gen {
+                self.quickdrop.finish_pending_outgoing(&tid);
+                return Err(MobileError::Auth(
+                    "pending quick drop transfer belongs to a different account session".into(),
+                ));
+            }
+            let (status, bytes_sent) = stream_outgoing_chunks_loop(
+                &self.control,
+                &self.quickdrop,
+                &self.store,
+                &self.account_generation,
+                &self.event_cb,
+                &acc,
+                pending.account_generation,
+                &pending.transfer_id,
+                &pending.target_device_id,
+                &pending.kind,
+                &pending.file_path,
+                None,
+                pending.next_chunk_index,
+                pending.total_chunks,
+                pending.bytes_sent,
+                pending.bytes_total,
+                &pending.sha256,
+                &cancel_token,
+            )
+            .await?;
+            return Ok(json!({
+                "ok": status != "failed",
+                "transfer_id": tid,
+                "status": status,
+                "bytes_sent": bytes_sent,
+                "bytes_total": pending.bytes_total,
+            }));
+        }
+
+        if let Some(local) = self.quickdrop.get_transfer(&tid) {
+            return Ok(serde_json::to_value(local)?);
+        }
+        Err(MobileError::InvalidArgument(format!(
+            "no pending chunked transfer found for transfer_id '{tid}'"
+        )))
+    }
+
+    async fn rpc_quickdrop_respond(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            transfer_id: String,
+            accept: bool,
+            #[serde(default)]
+            target_device_id: Option<String>,
+            #[serde(default)]
+            kind: Option<String>,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let tid = p.transfer_id.trim();
+        if tid.is_empty() {
+            return Err(MobileError::InvalidArgument(
+                "transfer_id cannot be empty".into(),
+            ));
+        }
+        let acc = self.require_active_account()?;
+        let expected_acc_gen = self.account_generation.load(Ordering::SeqCst);
+        let (tracked_target, tracked_kind) = self.quickdrop.resolve_transfer_target_and_kind(tid);
+        let target_opt = p
+            .target_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(tracked_target)
+            .or_else(|| acc.agent_id.clone());
+        let kind_opt = p
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(tracked_kind);
+        let kind_str = kind_opt.as_deref().unwrap_or("file");
+
+        if !p.accept {
+            self.quickdrop.reject_incoming(tid);
+            let mut body = json!({
+                "action": "reject",
+                "signal_type": "reject",
+                "transfer_id": tid,
+                "accept": false,
+            });
+            if let Some(ref t) = target_opt {
+                body["target_device_id"] = json!(t);
+            }
+            if let Some(ref k) = kind_opt {
+                body["kind"] = json!(k);
+            }
+            let resp = self.control.post_quick_drop_relay(&acc, &body).await?;
+            if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                return Err(MobileError::Auth(
+                    "account session changed during quickdrop.respond".into(),
+                ));
+            }
+            let status = resp
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("rejected");
+            return Ok(json!({
+                "ok": true,
+                "transfer_id": tid,
+                "status": status,
+            }));
+        }
+
+        // Accepting: materialize buffered inline offers (verifying SHA-256 + size + atomic write)
+        // BEFORE reporting `"completed"`, or open `.part` staging for chunked offers (P1-07, P1-09, P1-12).
+        let tid_owned = tid.to_string();
+        let qd_clone = Arc::clone(&self.quickdrop);
+        let accept_outcome =
+            tokio::task::spawn_blocking(move || qd_clone.accept_incoming(&tid_owned))
+                .await
+                .map_err(|e| MobileError::Other(format!("quickdrop accept task failed: {e}")))?;
+
+        // P1-12: Fence post-materialization commit/emission against account switch!
+        if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+            return Err(MobileError::Auth(
+                "account session changed during quickdrop.respond".into(),
+            ));
+        }
+
+        let mut accept_body = json!({
+            "action": "accept",
+            "signal_type": "accept",
+            "transfer_id": tid,
+            "accept": true,
+        });
+        if let Some(ref t) = target_opt {
+            accept_body["target_device_id"] = json!(t);
+        }
+        if let Some(ref k) = kind_opt {
+            accept_body["kind"] = json!(k);
+        }
+
+        match accept_outcome {
+            AcceptIncomingOutcome::Materialized(snap) => {
+                if let Err(e) = self.control.post_quick_drop_relay(&acc, &accept_body).await {
+                    warn!(transfer_id = tid, %e, "quickdrop.respond: relay accept failed");
+                }
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during quickdrop.respond".into(),
+                    ));
+                }
+                if let Err(e) = self
+                    .control
+                    .post_quick_drop_status(
+                        &acc,
+                        tid,
+                        target_opt.as_deref(),
+                        kind_str,
+                        "completed",
+                        snap.bytes_sent,
+                        snap.bytes_total,
+                        None,
+                    )
+                    .await
+                {
+                    warn!(transfer_id = tid, %e, "quickdrop.respond: relay completed status failed");
+                }
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during quickdrop.respond".into(),
+                    ));
+                }
+                emit_json_event_cb(
+                    &self.event_cb,
+                    MobileQuickDropStore::build_status_event(
+                        tid,
+                        "completed",
+                        snap.bytes_sent,
+                        snap.bytes_total,
+                        snap.saved_path.clone(),
+                        snap.text.clone(),
+                        None,
+                    ),
+                );
+                let mut out = json!({
+                    "ok": true,
+                    "transfer_id": tid,
+                    "status": "completed",
+                    "bytes_sent": snap.bytes_sent,
+                    "bytes_total": snap.bytes_total,
+                });
+                if let Some(sp) = snap.saved_path {
+                    out["saved_path"] = json!(sp);
+                }
+                if let Some(txt) = snap.text {
+                    out["text"] = json!(txt);
+                }
+                Ok(out)
+            }
+            AcceptIncomingOutcome::Failed(snap) => {
+                let err_msg = snap
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "quick drop verification failed".to_string());
+                let _ = self
+                    .control
+                    .post_quick_drop_status(
+                        &acc,
+                        tid,
+                        target_opt.as_deref(),
+                        kind_str,
+                        "failed",
+                        0,
+                        snap.bytes_total,
+                        Some(&err_msg),
+                    )
+                    .await;
+                if self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    emit_json_event_cb(
+                        &self.event_cb,
+                        MobileQuickDropStore::build_status_event(
+                            tid,
+                            "failed",
+                            0,
+                            snap.bytes_total,
+                            None,
+                            None,
+                            Some(err_msg.clone()),
+                        ),
+                    );
+                }
+                Err(MobileError::Protocol(err_msg))
+            }
+            AcceptIncomingOutcome::AlreadyTerminal(snap) => Ok(serde_json::to_value(snap)?),
+            AcceptIncomingOutcome::AwaitingChunks(_) | AcceptIncomingOutcome::NotTracked => {
+                let resp = self.control.post_quick_drop_relay(&acc, &accept_body).await?;
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Err(MobileError::Auth(
+                        "account session changed during quickdrop.respond".into(),
+                    ));
+                }
+                // P1-09: Never report `"completed"` for an unmaterialized incoming transfer,
+                // even if the relay returns `"completed"` while we are still awaiting chunks!
+                let relay_status = resp
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "sending".to_string());
+                let safe_status = match relay_status.as_str() {
+                    "failed" | "cancelled" | "canceled" | "rejected" => {
+                        if relay_status == "canceled" {
+                            "cancelled"
+                        } else {
+                            relay_status.as_str()
+                        }
+                    }
+                    _ => "sending",
+                };
+                Ok(json!({
+                    "ok": safe_status != "failed",
+                    "transfer_id": tid,
+                    "status": safe_status,
+                }))
+            }
+        }
+    }
+
+    async fn rpc_quickdrop_cancel(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            transfer_id: String,
+            #[serde(default)]
+            target_device_id: Option<String>,
+            #[serde(default)]
+            kind: Option<String>,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let tid = p.transfer_id.trim();
+        if tid.is_empty() {
+            return Err(MobileError::InvalidArgument(
+                "transfer_id cannot be empty".into(),
+            ));
+        }
+        // Immediately trip local cancellation token + abort any active chunk upload loop
+        // BEFORE awaiting network I/O (P1-05).
+        self.quickdrop.mark_cancelled(tid);
+        if let Some(snap) = self.quickdrop.get_transfer(tid) {
+            emit_json_event_cb(
+                &self.event_cb,
+                MobileQuickDropStore::build_status_event(
+                    tid,
+                    &snap.status,
+                    snap.bytes_sent,
+                    snap.bytes_total,
+                    snap.saved_path.clone(),
+                    snap.text.clone(),
+                    snap.error.clone(),
+                ),
+            );
+        }
+
+        let acc = self.require_active_account()?;
+        let (tracked_target, tracked_kind) = self.quickdrop.resolve_transfer_target_and_kind(tid);
+        let mut body = json!({
+            "action": "cancel",
+            "signal_type": "cancel",
+            "transfer_id": tid,
+        });
+        if let Some(t) = p
+            .target_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(tracked_target)
+        {
+            body["target_device_id"] = json!(t);
+        }
+        if let Some(k) = p
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(tracked_kind)
+        {
+            body["kind"] = json!(k);
+        }
+
+        let resp = self.control.post_quick_drop_relay(&acc, &body).await?;
+        let status = resp
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("cancelled");
+        Ok(json!({
+            "ok": true,
+            "transfer_id": tid,
+            "status": status,
+        }))
+    }
+
+    // ─── MeshHarbor 8.0.0: Universal Encrypted Clipboard (M15) ──────────────
+
+    async fn rpc_clipboard_config_get(&self) -> Result<Value> {
+        Ok(serde_json::to_value(self.clipboard.config())?)
+    }
+
+    async fn rpc_clipboard_config_set(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            enabled: bool,
+            #[serde(default)]
+            skip_concealed: Option<bool>,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let updated = self.clipboard.update_config(p.enabled, p.skip_concealed)?;
+        Ok(serde_json::to_value(updated)?)
+    }
+
+    async fn rpc_clipboard_push(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            content_type: String,
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            inline_b64: Option<String>,
+            #[serde(default)]
+            sha256: Option<String>,
+            #[serde(default)]
+            concealed: bool,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let acc = self.require_active_account()?;
+        if acc.is_invite_only {
+            return Err(MobileError::Auth(
+                "temporary invite accounts cannot use Universal Clipboard".into(),
+            ));
+        }
+
+        let source_device_id = acc.agent_id.clone().unwrap_or_else(|| acc.id.clone());
+        let source_device_name = acc.device_name.clone();
+        let Some(prepared) = self.clipboard.prepare_push(
+            &p.content_type,
+            p.text.as_deref(),
+            p.inline_b64.as_deref(),
+            p.sha256.as_deref(),
+            p.concealed,
+            &source_device_id,
+            &source_device_name,
+        )?
+        else {
+            // Concealed / sensitive clipboard entry skipped cleanly without storage or I/O!
+            return Ok(json!({
+                "ok": true,
+                "item_id": "",
+                "sha256": "",
+                "skipped_concealed": true,
+            }));
+        };
+
+        // SHA-256 loop guard: suppress re-broadcasting items just received from another device.
+        if self.clipboard.is_loop_echo(&prepared.item.sha256) {
+            let existing_id = self
+                .clipboard
+                .find_by_sha256(&prepared.item.sha256)
+                .map(|i| i.id)
+                .unwrap_or_default();
+            return Ok(json!({
+                "ok": true,
+                "item_id": existing_id,
+                "sha256": prepared.item.sha256,
+                "loop_suppressed": true,
+            }));
+        }
+
+        let item_id = prepared.item.id.clone();
+        let sha256 = prepared.item.sha256.clone();
+        let wire_body = json!({
+            "id": item_id,
+            "source_device_id": source_device_id,
+            "source_device_name": source_device_name,
+            "kind": prepared.server_kind,
+            "content_b64": prepared.content_b64,
+            "sha256": sha256,
+            "concealed": p.concealed,
+        });
+
+        // P1-17: `record` re-checks `enabled` & `skip_concealed` under the store lock.
+        if !self.clipboard.record(prepared.item, prepared.raw_bytes) {
+            if p.concealed && self.clipboard.config().skip_concealed {
+                return Ok(json!({
+                    "ok": true,
+                    "item_id": "",
+                    "sha256": "",
+                    "skipped_concealed": true,
+                }));
+            }
+            return Err(MobileError::InvalidArgument(
+                "universal clipboard sync is disabled".into(),
+            ));
+        }
+        let _ = self.control.post_clipboard_push(&acc, &wire_body).await?;
+
+        Ok(json!({
+            "ok": true,
+            "item_id": item_id,
+            "sha256": sha256,
+        }))
+    }
+
+    async fn rpc_clipboard_history(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize, Default)]
+        struct P {
+            #[serde(default)]
+            limit: Option<u32>,
+        }
+        let p: P = serde_json::from_value(params).unwrap_or_default();
+        if let Some(acc) = self.store.active_account()
+            && !acc.is_invite_only
+        {
+            let expected_acc_gen = self.account_generation.load(Ordering::SeqCst);
+            if let Ok(resp) = self.control.get_clipboard_history(&acc).await
+                && self.is_account_session_current(&acc.id, expected_acc_gen)
+                && let Some(items) = resp.get("items").and_then(Value::as_array)
+            {
+                // P1-16: Fence REST history merge under store lock with (account_id, account_generation).
+                self.clipboard.merge_server_history_guarded(items, || {
+                    self.is_account_session_current(&acc.id, expected_acc_gen)
+                });
+            }
+        }
+        let items = self.clipboard.history(p.limit);
+        Ok(json!({ "items": items }))
+    }
+
+    async fn rpc_clipboard_pull_latest(&self) -> Result<Value> {
+        let mut self_agent_id: Option<String> = None;
+        if let Some(acc) = self.store.active_account()
+            && !acc.is_invite_only
+        {
+            let expected_acc_gen = self.account_generation.load(Ordering::SeqCst);
+            self_agent_id = acc.agent_id.clone();
+            if let Ok(resp) = self.control.get_clipboard_history(&acc).await {
+                if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                    return Ok(json!({ "item": null }));
+                }
+                if let Some(items) = resp.get("items").and_then(Value::as_array) {
+                    self.clipboard.merge_server_history_guarded(items, || {
+                        self.is_account_session_current(&acc.id, expected_acc_gen)
+                    });
+                }
+            }
+            if !self.is_account_session_current(&acc.id, expected_acc_gen) {
+                return Ok(json!({ "item": null }));
+            }
+        }
+        let latest = self.clipboard.latest();
+        if let Some(ref item) = latest {
+            let is_remote = self_agent_id
+                .as_deref()
+                .is_none_or(|sid| !sid.eq_ignore_ascii_case(&item.source_device_id));
+            if is_remote {
+                self.clipboard.stamp_applied(&item.sha256);
+            }
+        }
+        Ok(json!({ "item": latest }))
+    }
+
+    async fn rpc_clipboard_clear(&self) -> Result<Value> {
+        // Clear local ring + loop stamps and advance watermark so stale pre-clear
+        // rows cannot resurrect if a legacy server lacks DELETE /api/account/clipboard.
+        self.clipboard.clear_with_watermark(true);
+        let mut cloud_cleared = false;
+        if let Some(acc) = self.store.active_account()
+            && !acc.is_invite_only
+        {
+            match self.control.delete_clipboard_history(&acc).await {
+                Ok(_) => {
+                    cloud_cleared = true;
+                }
+                Err(MobileError::Network(msg))
+                    if msg.contains("(HTTP 404)") || msg.contains("(HTTP 405)") =>
+                {
+                    debug!("clipboard.clear: server does not expose DELETE /api/account/clipboard; local ring & watermark cleared");
+                }
+                Err(err) => {
+                    warn!(%err, "clipboard.clear: cloud delete failed (local ring cleared & watermarked)");
+                }
+            }
+        }
+        Ok(json!({ "ok": true, "cloud_cleared": cloud_cleared }))
+    }
+
+    // ─── MeshHarbor 8.0.0: Wake-on-LAN & Safe Power Control (M16) ───────────
+
+    async fn rpc_wol_wake(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(default)]
+            tenant_id: Option<String>,
+            agent_id: String,
+            #[serde(default)]
+            mac: Option<String>,
+            #[serde(default)]
+            broadcast_ip: Option<String>,
+            #[serde(default)]
+            subnet: Option<String>,
+            #[serde(default)]
+            relay_agent_id: Option<String>,
+            #[serde(default)]
+            port: Option<u16>,
+        }
+        let p: P = serde_json::from_value(params)?;
+        if let Some(port) = p.port
+            && port != 9
+            && port != 7
+        {
+            return Err(MobileError::InvalidArgument(format!(
+                "WoL UDP port must be 9 or 7, got {port}"
+            )));
+        }
+        let acc = self.require_active_account()?;
+        let mut body = serde_json::Map::new();
+        if let Some(ref mac) = p.mac
+            && !mac.trim().is_empty()
+        {
+            body.insert("mac".into(), json!(mac.trim()));
+        }
+        if let Some(port) = p.port {
+            body.insert("port".into(), json!(port));
+        }
+        if let Some(ref sub) = p.subnet
+            && !sub.trim().is_empty()
+        {
+            body.insert("subnet".into(), json!(sub.trim()));
+        }
+        if let Some(ref bip) = p.broadcast_ip
+            && !bip.trim().is_empty()
+        {
+            body.insert("broadcast_ip".into(), json!(bip.trim()));
+        }
+        if let Some(ref rid) = p.relay_agent_id
+            && !rid.trim().is_empty()
+        {
+            body.insert("relay_agent_id".into(), json!(rid.trim()));
+        }
+
+        let mut resp = self
+            .control
+            .wake_device_wol(&acc, p.tenant_id.as_deref(), &p.agent_id, &Value::Object(body))
+            .await?;
+        if let Some(obj) = resp.as_object_mut() {
+            obj.entry("ok".to_string()).or_insert(json!(true));
+            if !obj.contains_key("message") {
+                let relay_name = obj
+                    .get("relay_name")
+                    .and_then(Value::as_str)
+                    .or_else(|| obj.get("relay_agent_id").and_then(Value::as_str))
+                    .unwrap_or("same-subnet relay");
+                obj.insert(
+                    "message".to_string(),
+                    json!(format!("Wake-on-LAN packet dispatched via {relay_name}")),
+                );
+            }
+        }
+        Ok(resp)
+    }
+
+    async fn rpc_devices_power(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(default)]
+            tenant_id: Option<String>,
+            agent_id: String,
+            action: String,
+            #[serde(default)]
+            confirm: bool,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let action = match p.action.trim().to_ascii_lowercase().as_str() {
+            "lock" => "lock",
+            "sleep" => "sleep",
+            "reboot" => "reboot",
+            other => {
+                return Err(MobileError::InvalidArgument(format!(
+                    "invalid power action '{other}' (expected 'lock', 'sleep', or 'reboot')"
+                )));
+            }
+        };
+        if !p.confirm {
+            return Err(MobileError::InvalidArgument(
+                "explicit confirm=true is required for device power control".into(),
+            ));
+        }
+        let acc = self.require_active_account()?;
+        let body = json!({
+            "action": action,
+            "confirm": true,
+        });
+        let mut resp = self
+            .control
+            .control_device_power(&acc, p.tenant_id.as_deref(), &p.agent_id, &body)
+            .await?;
+        if let Some(obj) = resp.as_object_mut() {
+            obj.entry("ok".to_string()).or_insert(json!(true));
+            obj.entry("message".to_string())
+                .or_insert_with(|| json!(format!("Power command '{action}' dispatched")));
+        }
+        Ok(resp)
+    }
+
     /// Lightweight side-effect-free status enrichment for 1s `vpn.status` polling.
     /// Avoids serializing full `groups`/`outbounds` JSON trees or acquiring write locks.
     fn enrich_native_status_snapshot_fast(&self, snap: &mut EngineStatusSnapshot) {
@@ -2628,6 +5597,11 @@ impl MhMobileHandle {
 
     pub(crate) fn shutdown(&self) {
         self.control.set_vpn_topology_callback(None);
+        self.control.set_clipboard_sync_callback(None);
+        self.control.set_quick_drop_signal_callback(None);
+        self.clipboard.clear();
+        self.quickdrop.clear_ephemeral();
+        self.subscriptions.clear_in_memory();
         self.ssh.close_all();
         self.clear_overlay_tun_writer();
         self.control.disconnect_agent();
@@ -2641,6 +5615,898 @@ impl MhMobileHandle {
         });
         debug!(os = self.os.as_str(), profile = ?self.memory_profile, "mobile handle shut down cleanly");
     }
+}
+
+fn is_account_session_current_parts(
+    store: &ConfigStore,
+    account_generation: &AtomicU64,
+    account_id: &str,
+    expected_gen: u64,
+) -> bool {
+    account_generation.load(Ordering::SeqCst) == expected_gen
+        && store.active_account_id().as_deref() == Some(account_id)
+}
+
+/// RAII drop guard protecting pending-outgoing chunk resume ownership (P1-07).
+/// Automatically releases `streaming_active` on any early return (read error, join error,
+/// cancellation, panic) unless explicitly finished via [`Self::finish`].
+struct PendingOutgoingClaimGuard<'a> {
+    quickdrop: &'a MobileQuickDropStore,
+    transfer_id: &'a str,
+    disarmed: bool,
+}
+
+impl<'a> PendingOutgoingClaimGuard<'a> {
+    fn new(quickdrop: &'a MobileQuickDropStore, transfer_id: &'a str) -> Self {
+        Self {
+            quickdrop,
+            transfer_id,
+            disarmed: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.disarmed = true;
+        self.quickdrop.finish_pending_outgoing(self.transfer_id);
+    }
+}
+
+impl Drop for PendingOutgoingClaimGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.quickdrop.release_pending_outgoing_claim(self.transfer_id);
+        }
+    }
+}
+
+fn emit_json_event_cb(event_cb: &Arc<dyn Fn(String) + Send + Sync>, value: Value) {
+    if let Ok(text) = serde_json::to_string(&value) {
+        (event_cb)(text);
+    }
+}
+
+/// Shared bounded 2 MiB chunk streaming engine used by immediate `quickdrop.send`,
+/// deferred WS `accept`/`sending` resume, `quickdrop.status` resume, `quickdrop.resume_chunks`,
+/// and the background status watcher (P1-05, P1-06, P1-07, P1-12).
+#[allow(clippy::too_many_arguments)]
+async fn stream_outgoing_chunks_loop(
+    control: &Arc<ControlPlane>,
+    quickdrop: &Arc<MobileQuickDropStore>,
+    store: &Arc<ConfigStore>,
+    account_generation: &Arc<AtomicU64>,
+    event_cb: &Arc<dyn Fn(String) + Send + Sync>,
+    acc: &crate::types::AccountProfile,
+    expected_acc_gen: u64,
+    transfer_id: &str,
+    target_id: &str,
+    kind: &str,
+    file_path: &Path,
+    existing_file: Option<Arc<std::sync::Mutex<std::fs::File>>>,
+    start_chunk_index: u32,
+    total_chunks: u32,
+    start_offset: u64,
+    bytes_total: u64,
+    expected_sha256: &str,
+    cancel_token: &TransferCancelToken,
+) -> Result<(String, u64)> {
+    // RAII claim guard ensures I/O read errors / panics NEVER leak `streaming_active = true` (P1-07).
+    let claim_guard = PendingOutgoingClaimGuard::new(quickdrop, transfer_id);
+    let mut bytes_sent = start_offset;
+    let mut offset = start_offset;
+    let mut status = "sending".to_string();
+
+    if !is_account_session_current_parts(store, account_generation, &acc.id, expected_acc_gen) {
+        claim_guard.finish();
+        return Ok(("cancelled".to_string(), bytes_sent));
+    }
+
+    let terminal_token = quickdrop.terminal_token(transfer_id);
+
+    if let Some(snap) = quickdrop.get_terminal_transfer_any(transfer_id) {
+        claim_guard.finish();
+        return Ok((snap.status, snap.bytes_sent));
+    }
+
+    if cancel_token.is_cancelled() || quickdrop.is_transfer_cancelled(transfer_id) {
+        let eff = quickdrop.update_transfer(transfer_id, "cancelled", bytes_sent, bytes_total, None);
+        emit_json_event_cb(
+            event_cb,
+            MobileQuickDropStore::build_status_event(
+                transfer_id,
+                &eff,
+                bytes_sent,
+                bytes_total,
+                None,
+                None,
+                None,
+            ),
+        );
+        claim_guard.finish();
+        return Ok((eff, bytes_sent));
+    }
+
+    let file_arc = match existing_file {
+        Some(f) => f,
+        None => {
+            let p_owned = file_path.to_path_buf();
+            let expected_sha_owned = expected_sha256.to_string();
+            let cancel_for_hash = cancel_token.clone();
+            // P1-05: On deferred chunked resume, verify the reopened source file's FULL
+            // SHA-256 AND exact byte length BEFORE sending chunk 0!
+            let res = tokio::task::spawn_blocking(move || -> Result<Option<Arc<std::sync::Mutex<std::fs::File>>>> {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(&p_owned)?;
+                let meta = f.metadata()?;
+                if !meta.is_file() {
+                    return Err(MobileError::Protocol(
+                        "staged source file is no longer a regular file".into(),
+                    ));
+                }
+                if meta.len() != bytes_total {
+                    return Err(MobileError::Protocol(format!(
+                        "staged source file size changed before chunk resume ({bytes_total} -> {})",
+                        meta.len()
+                    )));
+                }
+                f.seek(SeekFrom::Start(0))?;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut hashed_total: u64 = 0;
+                loop {
+                    if cancel_for_hash.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let n = f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hashed_total = hashed_total.saturating_add(n as u64);
+                    if hashed_total > bytes_total {
+                        return Err(MobileError::Protocol(format!(
+                            "staged source file grew before chunk resume ({bytes_total} -> {hashed_total})"
+                        )));
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                if hashed_total != bytes_total {
+                    return Err(MobileError::Protocol(format!(
+                        "staged source file length changed before chunk resume (expected {bytes_total}, actual {hashed_total})"
+                    )));
+                }
+                if !expected_sha_owned.is_empty() {
+                    let actual_sha = hex::encode(hasher.finalize());
+                    if !actual_sha.eq_ignore_ascii_case(&expected_sha_owned) {
+                        return Err(MobileError::Protocol(format!(
+                            "staged source file sha256 changed before chunk resume (expected {expected_sha_owned}, actual {actual_sha})"
+                        )));
+                    }
+                }
+                f.seek(SeekFrom::Start(start_offset))?;
+                Ok(Some(Arc::new(std::sync::Mutex::new(f))))
+            })
+            .await
+            .map_err(|e| MobileError::Other(format!("reopen chunk source failed: {e}")))?;
+
+            if !is_account_session_current_parts(store, account_generation, &acc.id, expected_acc_gen)
+            {
+                return Ok(("cancelled".to_string(), bytes_sent));
+            }
+
+            match res {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    let eff = quickdrop.update_transfer(
+                        transfer_id,
+                        "cancelled",
+                        bytes_sent,
+                        bytes_total,
+                        None,
+                    );
+                    emit_json_event_cb(
+                        event_cb,
+                        MobileQuickDropStore::build_status_event(
+                            transfer_id,
+                            &eff,
+                            bytes_sent,
+                            bytes_total,
+                            None,
+                            None,
+                            None,
+                        ),
+                    );
+                    claim_guard.finish();
+                    return Ok((eff, bytes_sent));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let eff = quickdrop.update_transfer(
+                        transfer_id,
+                        "failed",
+                        bytes_sent,
+                        bytes_total,
+                        Some(msg.clone()),
+                    );
+                    emit_json_event_cb(
+                        event_cb,
+                        MobileQuickDropStore::build_status_event(
+                            transfer_id,
+                            &eff,
+                            bytes_sent,
+                            bytes_total,
+                            None,
+                            None,
+                            Some(msg),
+                        ),
+                    );
+                    claim_guard.finish();
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    let mut full_hasher = (start_chunk_index == 0).then(Sha256::new);
+    let mut terminated_early = false;
+
+    for chunk_index in start_chunk_index..total_chunks {
+        if !is_account_session_current_parts(store, account_generation, &acc.id, expected_acc_gen) {
+            terminated_early = true;
+            status = "cancelled".to_string();
+            break;
+        }
+        if let Some(snap) = quickdrop.get_terminal_transfer_any(transfer_id) {
+            terminated_early = true;
+            status = snap.status;
+            bytes_sent = snap.bytes_sent;
+            break;
+        }
+        if cancel_token.is_cancelled() || quickdrop.is_transfer_cancelled(transfer_id) {
+            terminated_early = true;
+            status =
+                quickdrop.update_transfer(transfer_id, "cancelled", bytes_sent, bytes_total, None);
+            emit_json_event_cb(
+                event_cb,
+                MobileQuickDropStore::build_status_event(
+                    transfer_id,
+                    &status,
+                    bytes_sent,
+                    bytes_total,
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            break;
+        }
+
+        let f_clone = Arc::clone(&file_arc);
+        // Any read/join error returns early and `claim_guard` automatically releases `streaming_active` (P1-07).
+        let chunk_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            use std::io::Read;
+            let mut guard = f_clone.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::with_capacity(QUICK_DROP_CHUNK_BYTES);
+            let mut limited = (&mut *guard).take(QUICK_DROP_CHUNK_BYTES as u64);
+            limited.read_to_end(&mut out)?;
+            Ok(out)
+        })
+        .await
+        .map_err(|e| MobileError::Other(format!("chunk read join failed: {e}")))??;
+
+        if !is_account_session_current_parts(store, account_generation, &acc.id, expected_acc_gen) {
+            terminated_early = true;
+            status = "cancelled".to_string();
+            break;
+        }
+        if let Some(snap) = quickdrop.get_terminal_transfer_any(transfer_id) {
+            terminated_early = true;
+            status = snap.status;
+            bytes_sent = snap.bytes_sent;
+            break;
+        }
+        if cancel_token.is_cancelled() || quickdrop.is_transfer_cancelled(transfer_id) {
+            terminated_early = true;
+            status =
+                quickdrop.update_transfer(transfer_id, "cancelled", bytes_sent, bytes_total, None);
+            emit_json_event_cb(
+                event_cb,
+                MobileQuickDropStore::build_status_event(
+                    transfer_id,
+                    &status,
+                    bytes_sent,
+                    bytes_total,
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            break;
+        }
+
+        // P1-07: Unexpected EOF before declared `bytes_total` is a terminal `failed` error!
+        let chunk_len = chunk_bytes.len() as u64;
+        let next_sent = offset.saturating_add(chunk_len);
+        let unexpected_eof = chunk_bytes.is_empty()
+            || next_sent > bytes_total
+            || (chunk_index + 1 == total_chunks && next_sent != bytes_total);
+        if unexpected_eof {
+            let msg = format!(
+                "unexpected EOF or size mismatch while reading source file at chunk {chunk_index}/{total_chunks} (offset={offset}, chunk_len={chunk_len}, expected_total={bytes_total})"
+            );
+            let eff = quickdrop.update_transfer(
+                transfer_id,
+                "failed",
+                bytes_sent,
+                bytes_total,
+                Some(msg.clone()),
+            );
+            emit_json_event_cb(
+                event_cb,
+                MobileQuickDropStore::build_status_event(
+                    transfer_id,
+                    &eff,
+                    bytes_sent,
+                    bytes_total,
+                    None,
+                    None,
+                    Some(msg.clone()),
+                ),
+            );
+            claim_guard.finish();
+            return Err(MobileError::Protocol(msg));
+        }
+
+        if let Some(h) = full_hasher.as_mut() {
+            h.update(&chunk_bytes);
+            if chunk_index + 1 == total_chunks && !expected_sha256.is_empty() {
+                let actual = hex::encode(h.clone().finalize());
+                if !actual.eq_ignore_ascii_case(expected_sha256) {
+                    let msg = format!(
+                        "staged source file changed during chunk streaming (expected {expected_sha256}, actual {actual})"
+                    );
+                    let eff = quickdrop.update_transfer(
+                        transfer_id,
+                        "failed",
+                        bytes_sent,
+                        bytes_total,
+                        Some(msg.clone()),
+                    );
+                    emit_json_event_cb(
+                        event_cb,
+                        MobileQuickDropStore::build_status_event(
+                            transfer_id,
+                            &eff,
+                            bytes_sent,
+                            bytes_total,
+                            None,
+                            None,
+                            Some(msg.clone()),
+                        ),
+                    );
+                    claim_guard.finish();
+                    return Err(MobileError::Protocol(msg));
+                }
+            }
+        }
+
+        let chunk_sha = qd_sha256_hex(&chunk_bytes);
+        let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(&chunk_bytes);
+        let chunk_body = json!({
+            "action": "chunk",
+            "signal_type": "chunk",
+            "transfer_id": transfer_id,
+            "target_device_id": target_id,
+            "kind": kind,
+            "chunk_index": chunk_index,
+            "total_chunks": total_chunks,
+            "offset": offset,
+            "chunk_bytes": chunk_len,
+            "chunk_sha256": chunk_sha,
+            "chunk_b64": chunk_b64,
+            "bytes_total": bytes_total,
+            "bytes_sent": next_sent,
+        });
+
+        let post_res = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                terminated_early = true;
+                if is_account_session_current_parts(store, account_generation, &acc.id, expected_acc_gen) {
+                    status = quickdrop.update_transfer(transfer_id, "cancelled", bytes_sent, bytes_total, None);
+                    emit_json_event_cb(
+                        event_cb,
+                        MobileQuickDropStore::build_status_event(
+                            transfer_id,
+                            &status,
+                            bytes_sent,
+                            bytes_total,
+                            None,
+                            None,
+                            None,
+                        ),
+                    );
+                } else {
+                    status = "cancelled".to_string();
+                }
+                break;
+            }
+            _ = terminal_token.cancelled() => {
+                terminated_early = true;
+                if let Some(snap) = quickdrop.get_terminal_transfer_any(transfer_id) {
+                    status = snap.status;
+                    bytes_sent = snap.bytes_sent;
+                } else {
+                    status = "failed".to_string();
+                }
+                break;
+            }
+            res = control.post_quick_drop_relay(acc, &chunk_body) => res,
+        };
+
+        // P1-12: Fence post-chunk-POST state updates against account switch / logout.
+        if !is_account_session_current_parts(store, account_generation, &acc.id, expected_acc_gen) {
+            terminated_early = true;
+            status = "cancelled".to_string();
+            break;
+        }
+
+        match post_res {
+            Ok(chunk_resp) => {
+                if cancel_token.is_cancelled() || quickdrop.is_transfer_cancelled(transfer_id) {
+                    terminated_early = true;
+                    status = quickdrop.update_transfer(
+                        transfer_id,
+                        "cancelled",
+                        bytes_sent,
+                        bytes_total,
+                        None,
+                    );
+                    emit_json_event_cb(
+                        event_cb,
+                        MobileQuickDropStore::build_status_event(
+                            transfer_id,
+                            &status,
+                            bytes_sent,
+                            bytes_total,
+                            None,
+                            None,
+                            None,
+                        ),
+                    );
+                    break;
+                }
+                offset = next_sent;
+                bytes_sent = chunk_resp
+                    .get("bytes_sent")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(next_sent);
+                let resp_status = chunk_resp
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if chunk_index + 1 >= total_chunks {
+                        "completed"
+                    } else {
+                        "sending"
+                    });
+                let eff_status = quickdrop.update_transfer(
+                    transfer_id,
+                    resp_status,
+                    bytes_sent,
+                    bytes_total,
+                    None,
+                );
+                quickdrop.advance_pending_outgoing(transfer_id, chunk_index + 1, bytes_sent);
+                status = eff_status.clone();
+                let snap = quickdrop.get_transfer(transfer_id);
+                let event_sent = snap.as_ref().map(|s| s.bytes_sent).unwrap_or(bytes_sent);
+                if is_terminal_status(&eff_status) {
+                    bytes_sent = event_sent;
+                }
+                // Emit live `quickdrop_status` progress event after EACH chunk (P1-05).
+                emit_json_event_cb(
+                    event_cb,
+                    MobileQuickDropStore::build_status_event(
+                        transfer_id,
+                        &eff_status,
+                        event_sent,
+                        bytes_total,
+                        None,
+                        None,
+                        snap.as_ref().and_then(|s| s.error.clone()),
+                    ),
+                );
+                // P1-07: Break immediately on ANY terminal status (including `"completed"`).
+                if is_terminal_status(&eff_status) {
+                    terminated_early = true;
+                    break;
+                }
+            }
+            Err(e) => {
+                if cancel_token.is_cancelled() || quickdrop.is_transfer_cancelled(transfer_id) {
+                    terminated_early = true;
+                    status = quickdrop.update_transfer(
+                        transfer_id,
+                        "cancelled",
+                        bytes_sent,
+                        bytes_total,
+                        None,
+                    );
+                    emit_json_event_cb(
+                        event_cb,
+                        MobileQuickDropStore::build_status_event(
+                            transfer_id,
+                            &status,
+                            bytes_sent,
+                            bytes_total,
+                            None,
+                            None,
+                            None,
+                        ),
+                    );
+                    break;
+                }
+                let msg = e.to_string();
+                let eff = quickdrop.update_transfer(
+                    transfer_id,
+                    "failed",
+                    bytes_sent,
+                    bytes_total,
+                    Some(msg.clone()),
+                );
+                emit_json_event_cb(
+                    event_cb,
+                    MobileQuickDropStore::build_status_event(
+                        transfer_id,
+                        &eff,
+                        bytes_sent,
+                        bytes_total,
+                        None,
+                        None,
+                        Some(msg),
+                    ),
+                );
+                claim_guard.finish();
+                return Err(e);
+            }
+        }
+    }
+
+    if !terminated_early
+        && offset != bytes_total
+        && is_account_session_current_parts(store, account_generation, &acc.id, expected_acc_gen)
+    {
+        let msg = format!(
+            "incomplete chunk upload: sent {offset} bytes != declared {bytes_total} bytes"
+        );
+        let eff = quickdrop.update_transfer(
+            transfer_id,
+            "failed",
+            bytes_sent,
+            bytes_total,
+            Some(msg.clone()),
+        );
+        emit_json_event_cb(
+            event_cb,
+            MobileQuickDropStore::build_status_event(
+                transfer_id,
+                &eff,
+                bytes_sent,
+                bytes_total,
+                None,
+                None,
+                Some(msg.clone()),
+            ),
+        );
+        claim_guard.finish();
+        return Err(MobileError::Protocol(msg));
+    }
+
+    if is_account_session_current_parts(store, account_generation, &acc.id, expected_acc_gen) {
+        claim_guard.finish();
+        if !is_terminal_status(&status)
+            && (cancel_token.is_cancelled() || quickdrop.is_transfer_cancelled(transfer_id))
+        {
+            status = "cancelled".to_string();
+        }
+    } else {
+        // Account switched: do not touch the replacement account's transfer table.
+        std::mem::forget(claim_guard);
+    }
+    Ok((status, bytes_sent))
+}
+
+fn spawn_resume_outgoing_chunks(
+    rt_handle: &tokio::runtime::Handle,
+    control: Arc<ControlPlane>,
+    quickdrop: Arc<MobileQuickDropStore>,
+    store: Arc<ConfigStore>,
+    account_generation: Arc<AtomicU64>,
+    event_cb: Arc<dyn Fn(String) + Send + Sync>,
+    transfer_id: String,
+) {
+    let Some((pending, cancel_token)) = quickdrop.claim_pending_outgoing(&transfer_id) else {
+        return;
+    };
+    rt_handle.spawn(async move {
+        if account_generation.load(Ordering::SeqCst) != pending.account_generation {
+            quickdrop.finish_pending_outgoing(&pending.transfer_id);
+            return;
+        }
+        let Some(acc) = store.active_account() else {
+            quickdrop.finish_pending_outgoing(&pending.transfer_id);
+            return;
+        };
+        if acc.id != pending.account_id {
+            quickdrop.finish_pending_outgoing(&pending.transfer_id);
+            return;
+        }
+        if let Err(e) = stream_outgoing_chunks_loop(
+            &control,
+            &quickdrop,
+            &store,
+            &account_generation,
+            &event_cb,
+            &acc,
+            pending.account_generation,
+            &pending.transfer_id,
+            &pending.target_device_id,
+            &pending.kind,
+            &pending.file_path,
+            None,
+            pending.next_chunk_index,
+            pending.total_chunks,
+            pending.bytes_sent,
+            pending.bytes_total,
+            &pending.sha256,
+            &cancel_token,
+        )
+        .await
+        {
+            warn!(
+                transfer_id = %pending.transfer_id,
+                %e,
+                "quickdrop: deferred chunked upload failed"
+            );
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_pending_outgoing_watcher(
+    rt_handle: &tokio::runtime::Handle,
+    control: Arc<ControlPlane>,
+    quickdrop: Arc<MobileQuickDropStore>,
+    store: Arc<ConfigStore>,
+    account_generation: Arc<AtomicU64>,
+    event_cb: Arc<dyn Fn(String) + Send + Sync>,
+    acc: crate::types::AccountProfile,
+    expected_acc_gen: u64,
+    transfer_id: String,
+    cancel_token: TransferCancelToken,
+) {
+    rt_handle.spawn(async move {
+        // Poll up to 15 minutes (1800 * 500ms) while transfer remains unclaimed in `awaiting_accept`.
+        // Exits immediately on cancel, account switch, shutdown, or once claimed by WS / status / resume_chunks.
+        for _ in 0..1800u32 {
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            }
+            if account_generation.load(Ordering::SeqCst) != expected_acc_gen
+                || store.active_account().map(|a| a.id).as_deref() != Some(acc.id.as_str())
+                || !quickdrop.has_unclaimed_pending_outgoing(&transfer_id)
+            {
+                return;
+            }
+            let poll = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return,
+                res = control.get_quick_drop_status(&acc, &transfer_id) => res,
+            };
+            // P1-12: Re-check account ownership AFTER status poll await before mutating store or emitting!
+            if !is_account_session_current_parts(
+                &store,
+                &account_generation,
+                &acc.id,
+                expected_acc_gen,
+            ) {
+                return;
+            }
+            if let Ok(resp) = poll {
+                let raw_status = resp
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("awaiting_accept")
+                    .trim()
+                    .to_ascii_lowercase();
+                match raw_status.as_str() {
+                    "accepted" | "sending" => {
+                        let _ = quickdrop.mark_pending_outgoing_accepted(&transfer_id);
+                        if let Some((pending, tok)) = quickdrop.claim_pending_outgoing(&transfer_id) {
+                            let _ = stream_outgoing_chunks_loop(
+                                &control,
+                                &quickdrop,
+                                &store,
+                                &account_generation,
+                                &event_cb,
+                                &acc,
+                                pending.account_generation,
+                                &pending.transfer_id,
+                                &pending.target_device_id,
+                                &pending.kind,
+                                &pending.file_path,
+                                None,
+                                pending.next_chunk_index,
+                                pending.total_chunks,
+                                pending.bytes_sent,
+                                pending.bytes_total,
+                                &pending.sha256,
+                                &tok,
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                    "rejected" | "cancelled" | "canceled" | "failed" | "completed" => {
+                        let bytes_sent = resp.get("bytes_sent").and_then(Value::as_u64).unwrap_or(0);
+                        let bytes_total = resp.get("bytes_total").and_then(Value::as_u64).unwrap_or(0);
+                        let err = resp.get("error").and_then(Value::as_str).map(str::to_string);
+                        let eff = quickdrop.update_transfer(
+                            &transfer_id,
+                            &raw_status,
+                            bytes_sent,
+                            bytes_total,
+                            err.clone(),
+                        );
+                        quickdrop.finish_pending_outgoing(&transfer_id);
+                        emit_json_event_cb(
+                            &event_cb,
+                            MobileQuickDropStore::build_status_event(
+                                &transfer_id,
+                                &eff,
+                                bytes_sent,
+                                bytes_total,
+                                None,
+                                None,
+                                err,
+                            ),
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+}
+
+fn normalize_share_view_for_mobile(mut val: Value) -> Value {
+    let Some(obj) = val.as_object_mut() else {
+        return val;
+    };
+    if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_string) {
+        obj.entry("share_id".to_string()).or_insert_with(|| json!(id));
+        obj.entry("share_grant_id".to_string())
+            .or_insert_with(|| json!(id));
+    }
+    if let Some(did) = obj
+        .get("device_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        obj.entry("agent_id".to_string())
+            .or_insert_with(|| json!(did));
+    } else if let Some(aid) = obj
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        obj.entry("device_id".to_string())
+            .or_insert_with(|| json!(aid));
+    }
+    let display_name = obj
+        .get("device_display_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            obj.get("device_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(str::to_string);
+    if let Some(name) = display_name {
+        obj.entry("agent_name".to_string())
+            .or_insert_with(|| json!(name));
+        obj.entry("device_name".to_string())
+            .or_insert_with(|| json!(name));
+    }
+    if !obj.contains_key("device_online")
+        && let Some(pres) = obj.get("device_presence").and_then(Value::as_str)
+    {
+        obj.insert(
+            "device_online".to_string(),
+            json!(pres.eq_ignore_ascii_case("online")),
+        );
+    }
+    if !obj.contains_key("owner_email")
+        && let Some(owner) = obj
+            .get("owner_username")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    {
+        obj.insert("owner_email".to_string(), json!(owner));
+    }
+    if !obj.contains_key("target_email")
+        && let Some(recip) = obj
+            .get("recipient_username")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    {
+        obj.insert("target_email".to_string(), json!(recip));
+    }
+    if !obj.contains_key("status") {
+        let is_revoked = obj.get("revoked_at_ms").is_some_and(|v| !v.is_null());
+        obj.insert(
+            "status".to_string(),
+            json!(if is_revoked { "revoked" } else { "active" }),
+        );
+    }
+    if let Some(perms) = obj.get_mut("permissions").and_then(Value::as_object_mut) {
+        let desktop_control = perms
+            .get("desktop_control")
+            .and_then(Value::as_bool)
+            .or_else(|| perms.get("control").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let desktop_view = perms
+            .get("desktop_view")
+            .and_then(Value::as_bool)
+            .or_else(|| perms.get("view").and_then(Value::as_bool))
+            .unwrap_or(false)
+            || desktop_control;
+        let files_write = perms
+            .get("files_write")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let files_read = perms
+            .get("files_read")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || files_write;
+        let files = perms
+            .get("files")
+            .and_then(Value::as_bool)
+            .unwrap_or(files_read || files_write);
+        let ssh = perms.get("ssh").and_then(Value::as_bool).unwrap_or(false);
+        let clipboard = perms
+            .get("clipboard")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let vpn = perms.get("vpn").and_then(Value::as_bool).unwrap_or(false);
+
+        perms.entry("view".to_string()).or_insert(json!(desktop_view));
+        perms
+            .entry("control".to_string())
+            .or_insert(json!(desktop_control));
+        perms
+            .entry("desktop_view".to_string())
+            .or_insert(json!(desktop_view));
+        perms
+            .entry("desktop_control".to_string())
+            .or_insert(json!(desktop_control));
+        perms.entry("files".to_string()).or_insert(json!(files));
+        perms
+            .entry("files_read".to_string())
+            .or_insert(json!(files_read || files));
+        perms
+            .entry("files_write".to_string())
+            .or_insert(json!(files_write || files));
+        perms.entry("ssh".to_string()).or_insert(json!(ssh));
+        perms
+            .entry("clipboard".to_string())
+            .or_insert(json!(clipboard));
+        perms.entry("vpn".to_string()).or_insert(json!(vpn));
+    }
+    val
 }
 
 fn default_vpn_user_profile_wire() -> VpnUserProfileWire {
@@ -3277,7 +7143,7 @@ pub extern "C" fn mh_mobile_create(
         match MhMobileHandle::new_with_rust_callbacks(dir, os, profile, protector, event_handler) {
             Ok(handle) => {
                 info!(os = os.as_str(), ?profile, "mh_mobile_create succeeded");
-                Box::into_raw(Box::new(handle))
+                register_handle(handle) as *mut MhMobileHandle
             }
             Err(e) => {
                 warn!(%e, "mh_mobile_create failed");
@@ -3295,9 +7161,10 @@ pub extern "C" fn mh_mobile_destroy(handle: *mut MhMobileHandle) {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let boxed = unsafe { Box::from_raw(handle) };
-        boxed.shutdown();
-        drop(boxed);
+        if let Some(h) = unregister_handle(handle as usize) {
+            h.shutdown();
+            drop(h);
+        }
     }));
 }
 
@@ -3318,14 +7185,13 @@ pub extern "C" fn mh_mobile_invoke_json(
     params_json: *const c_char,
 ) -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        let Some(h) = lookup_handle(handle as usize) else {
             return string_to_c_ptr(
-                MobileError::InvalidArgument("null handle".into())
+                MobileError::InvalidArgument("null or invalid handle".into())
                     .to_json_envelope()
                     .to_string(),
             );
-        }
-        let h = unsafe { &*handle };
+        };
         let Some(m) = (unsafe { cstr_to_str(method) }) else {
             return string_to_c_ptr(
                 MobileError::InvalidArgument("null or invalid UTF-8 method".into())
@@ -3366,10 +7232,9 @@ pub extern "C" fn mh_mobile_vpn_start_fd(
     vpn_config_json: *const c_char,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        let Some(h) = lookup_handle(handle as usize) else {
             return -1;
-        }
-        let h = unsafe { &*handle };
+        };
         let cfg = if vpn_config_json.is_null() {
             None
         } else {
@@ -3392,10 +7257,9 @@ pub extern "C" fn mh_mobile_vpn_start_fd(
 #[unsafe(no_mangle)]
 pub extern "C" fn mh_mobile_vpn_stop(handle: *mut MhMobileHandle) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        let Some(h) = lookup_handle(handle as usize) else {
             return -1;
-        }
-        let h = unsafe { &*handle };
+        };
         h.vpn_stop();
         0
     }))
@@ -3408,10 +7272,9 @@ pub extern "C" fn mh_mobile_vpn_rebind_network(
     low_power: bool,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        let Some(h) = lookup_handle(handle as usize) else {
             return -1;
-        }
-        let h = unsafe { &*handle };
+        };
         h.vpn_rebind_network(low_power);
         0
     }))
@@ -3425,10 +7288,12 @@ pub extern "C" fn mh_mobile_vpn_push_packet(
     len: usize,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() || packet.is_null() || len == 0 {
+        if packet.is_null() || len == 0 {
             return -1;
         }
-        let h = unsafe { &*handle };
+        let Some(h) = lookup_handle(handle as usize) else {
+            return -1;
+        };
         let slice = unsafe { std::slice::from_raw_parts(packet, len) };
         if h.vpn_push_packet(slice) { 0 } else { -2 }
     }))
@@ -3442,10 +7307,9 @@ pub extern "C" fn mh_mobile_vpn_set_write_callback(
     user_data: *mut c_void,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        let Some(h) = lookup_handle(handle as usize) else {
             return;
-        }
-        let h = unsafe { &*handle };
+        };
         let ud = SendUserData::from_ptr(user_data);
         let wrapped: Option<InboundPacketCb> = write_cb.map(|cb| {
             Arc::new(move |pkt: &[u8], ip_ver: u8| {
@@ -3463,10 +7327,9 @@ pub extern "C" fn mh_mobile_ssh_set_callback(
     user_data: *mut c_void,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        let Some(h) = lookup_handle(handle as usize) else {
             return;
-        }
-        let h = unsafe { &*handle };
+        };
         let ud = SendUserData::from_ptr(user_data);
         let wrapped: Option<SshDataCallback> = cb.map(|f| {
             Arc::new(move |sid: &str, data: &[u8]| {
@@ -3487,10 +7350,12 @@ pub extern "C" fn mh_mobile_ssh_write(
     len: usize,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() || session_id.is_null() || (data.is_null() && len > 0) {
+        if session_id.is_null() || (data.is_null() && len > 0) {
             return -1;
         }
-        let h = unsafe { &*handle };
+        let Some(h) = lookup_handle(handle as usize) else {
+            return -1;
+        };
         let Some(sid) = (unsafe { cstr_to_str(session_id) }) else {
             return -1;
         };
@@ -3515,10 +7380,12 @@ pub extern "C" fn mh_mobile_ssh_resize(
     rows: u16,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() || session_id.is_null() {
+        if session_id.is_null() {
             return -1;
         }
-        let h = unsafe { &*handle };
+        let Some(h) = lookup_handle(handle as usize) else {
+            return -1;
+        };
         let Some(sid) = (unsafe { cstr_to_str(session_id) }) else {
             return -1;
         };
@@ -3536,10 +7403,12 @@ pub extern "C" fn mh_mobile_ssh_close(
     session_id: *const c_char,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() || session_id.is_null() {
+        if session_id.is_null() {
             return -1;
         }
-        let h = unsafe { &*handle };
+        let Some(h) = lookup_handle(handle as usize) else {
+            return -1;
+        };
         let Some(sid) = (unsafe { cstr_to_str(session_id) }) else {
             return -1;
         };
@@ -3558,12 +7427,11 @@ pub extern "C" fn mh_mobile_rc_set_viewer_callback(
     user_data: *mut c_void,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        let Some(h) = lookup_handle(handle as usize) else {
             return;
-        }
+        };
         #[cfg(feature = "rc-webrtc")]
         {
-            let h = unsafe { &*handle };
             let ud = SendUserData::from_ptr(user_data);
             if let Some(f) = cb {
                 h.set_rc_viewer_cb(Arc::new(move |data: &[u8], pts_us: u64, key: bool| {
@@ -3573,7 +7441,7 @@ pub extern "C" fn mh_mobile_rc_set_viewer_callback(
         }
         #[cfg(not(feature = "rc-webrtc"))]
         {
-            let _ = (cb, user_data);
+            let _ = (h, cb, user_data);
         }
     }));
 }
@@ -3585,12 +7453,11 @@ pub extern "C" fn mh_mobile_rc_set_host_input_callback(
     user_data: *mut c_void,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        let Some(h) = lookup_handle(handle as usize) else {
             return;
-        }
+        };
         #[cfg(feature = "rc-webrtc")]
         {
-            let h = unsafe { &*handle };
             let ud = SendUserData::from_ptr(user_data);
             if let Some(f) = cb {
                 h.set_rc_host_input_cb(Arc::new(move |json: String| {
@@ -3602,7 +7469,7 @@ pub extern "C" fn mh_mobile_rc_set_host_input_callback(
         }
         #[cfg(not(feature = "rc-webrtc"))]
         {
-            let _ = (cb, user_data);
+            let _ = (h, cb, user_data);
         }
     }));
 }
@@ -3616,10 +7483,12 @@ pub extern "C" fn mh_mobile_rc_host_push_h264(
     is_keyframe: bool,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() || annexb_data.is_null() || len == 0 {
+        if annexb_data.is_null() || len == 0 {
             return -1;
         }
-        let h = unsafe { &*handle };
+        let Some(h) = lookup_handle(handle as usize) else {
+            return -1;
+        };
         let slice = unsafe { std::slice::from_raw_parts(annexb_data, len) };
         match h.rc_host_push_h264(slice, pts_us, is_keyframe) {
             Ok(true) => 0,
@@ -3637,10 +7506,12 @@ pub extern "C" fn mh_mobile_rc_viewer_annotate(
     annotate_json: *const c_char,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() || annotate_json.is_null() {
+        if annotate_json.is_null() {
             return -1;
         }
-        let h = unsafe { &*handle };
+        let Some(h) = lookup_handle(handle as usize) else {
+            return -1;
+        };
         let Some(raw) = (unsafe { cstr_to_str(annotate_json) }) else {
             return -1;
         };
@@ -3656,10 +7527,9 @@ pub extern "C" fn mh_mobile_rc_viewer_annotate(
 #[unsafe(no_mangle)]
 pub extern "C" fn mh_mobile_rc_viewer_request_keyframe(handle: *mut MhMobileHandle) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        let Some(h) = lookup_handle(handle as usize) else {
             return -1;
-        }
-        let h = unsafe { &*handle };
+        };
         match h.rc_viewer_request_keyframe() {
             Ok(true) => 0,
             Ok(false) => -2,
@@ -5644,5 +9514,4127 @@ proxy-groups:
         handle.shutdown();
         let _ = shutdown_tx.send(());
         let _ = server_thread.join();
+    }
+
+    // ─── MeshHarbor 8.0.0 Mobile Core Comprehensive Tests ───────────────────
+
+    /// Helper: start a lightweight loopback HTTP/1.1 test server that reads full
+    /// `Content-Length` bodies (supporting multi-megabyte chunked Quick Drop uploads).
+    fn spawn_http_mock_server<F>(
+        handler: F,
+    ) -> (
+        u16,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    )
+    where
+        F: Fn(&str, &str, &str, &[u8]) -> (u16, &'static str, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let handler = Arc::new(handler);
+
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let _ = port_tx.send(port);
+
+                loop {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(15)) => {}
+                        accepted = listener.accept() => {
+                            let Ok((mut sock, _)) = accepted else { break };
+                            let h = Arc::clone(&handler);
+                            tokio::spawn(async move {
+                                let mut raw = Vec::with_capacity(4096);
+                                let mut tmp = [0u8; 16384];
+                                let header_end;
+                                loop {
+                                    let Ok(n) = sock.read(&mut tmp).await else { return };
+                                    if n == 0 {
+                                        return;
+                                    }
+                                    raw.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        header_end = pos + 4;
+                                        break;
+                                    }
+                                }
+                                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                                let content_len: usize = header_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                while raw.len().saturating_sub(header_end) < content_len {
+                                    let Ok(n) = sock.read(&mut tmp).await else { return };
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    raw.extend_from_slice(&tmp[..n]);
+                                }
+                                let body_slice = &raw[header_end..(header_end + content_len).min(raw.len())];
+                                let first = header_str.lines().next().unwrap_or("");
+                                let mut parts = first.split_whitespace();
+                                let method = parts.next().unwrap_or("");
+                                let path = parts.next().unwrap_or("");
+                                let (code, content_type, resp_body) =
+                                    (h)(method, path, &header_str, body_slice);
+                                let reason = match code {
+                                    200 => "OK",
+                                    201 => "Created",
+                                    204 => "No Content",
+                                    400 => "Bad Request",
+                                    401 => "Unauthorized",
+                                    403 => "Forbidden",
+                                    404 => "Not Found",
+                                    409 => "Conflict",
+                                    _ => "Error",
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                    resp_body.len()
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            });
+                        }
+                    }
+                }
+            });
+        });
+        let port = port_rx.recv().unwrap();
+        (port, stop_tx, thread)
+    }
+
+    fn create_seeded_handle(
+        port: u16,
+        events: Arc<parking_lot::Mutex<Vec<Value>>>,
+    ) -> (TempDir, MhMobileHandle) {
+        let dir = TempDir::new().unwrap();
+        let store = ConfigStore::open(dir.path()).unwrap();
+        let acc = crate::types::AccountProfile {
+            id: "acc-v8".into(),
+            label: "alice@example.com".into(),
+            server_url: format!("http://127.0.0.1:{port}"),
+            email: Some("alice@example.com".into()),
+            user_id: Some("65f100000000000000000010".into()),
+            tenant_id: Some("65f100000000000000000001".into()),
+            user_access_token: Some("user-jwt-v8".into()),
+            user_refresh_token: Some("refresh-v8".into()),
+            agent_id: Some("65f100000000000000000020".into()),
+            agent_token: Some("agent-jwt-v8".into()),
+            machine_id: "m-v8".into(),
+            device_name: "Pixel 9 Pro".into(),
+            is_invite_only: false,
+            ..Default::default()
+        };
+        store.upsert_account(acc, true).unwrap();
+        drop(store);
+
+        let handle = MhMobileHandle::new_with_rust_callbacks(
+            dir.path().to_str().unwrap(),
+            MobileOs::Android,
+            MemoryProfile::Android,
+            Arc::new(NoopProtector),
+            Arc::new(move |ev| {
+                if let Ok(v) = serde_json::from_str::<Value>(&ev) {
+                    events.lock().push(v);
+                }
+            }),
+        )
+        .unwrap();
+        (dir, handle)
+    }
+
+    fn invoke_ok(handle: &MhMobileHandle, method: &str, params: Value) -> Value {
+        let raw = handle.invoke_json(method, &params.to_string());
+        let env: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(env["ok"], true, "{method} failed: {raw}");
+        env["result"].clone()
+    }
+
+    fn invoke_err(handle: &MhMobileHandle, method: &str, params: Value) -> Value {
+        let raw = handle.invoke_json(method, &params.to_string());
+        let env: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(env["ok"], false, "{method} unexpectedly succeeded: {raw}");
+        env["error"].clone()
+    }
+
+    #[test]
+    fn mobile_v8_fr135_proxy_guard_has_zero_raw_reqwest_violations() {
+        const FORBIDDEN: [&str; 8] = [
+            "reqwest::Client::builder(",
+            "reqwest::Client::new(",
+            "reqwest::Client::default(",
+            "reqwest::ClientBuilder::new(",
+            "reqwest::ClientBuilder::default(",
+            "reqwest::get(",
+            "reqwest::blocking::",
+            "use reqwest::get",
+        ];
+        const MARKER: &str = "fr-135: allowed";
+
+        fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk_rs(&src_root, &mut files);
+        assert!(!files.is_empty());
+
+        let mut violations = Vec::new();
+        let mut found_no_proxy_helper = false;
+        let expected_helper = concat!("reqwest::Client::", "builder().no_proxy()");
+        for f in files {
+            let content = std::fs::read_to_string(&f).unwrap();
+            if content.contains(expected_helper) {
+                found_no_proxy_helper = true;
+            }
+            let lines: Vec<&str> = content.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") || code.starts_with('"') {
+                    continue;
+                }
+                let bad = FORBIDDEN.iter().any(|pat| code.contains(pat))
+                    || (code.starts_with("use reqwest::") && code.contains("Client"));
+                let allowed =
+                    line.contains(MARKER) || (i > 0 && lines[i - 1].contains(MARKER));
+                if bad && !allowed {
+                    violations.push(format!("{}:{}: {}", f.display(), i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            found_no_proxy_helper,
+            "centralized mobile-core HTTP builder must enforce .no_proxy()"
+        );
+        assert!(
+            violations.is_empty(),
+            "FR-135 raw reqwest::Client violations in mobile-core:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn mobile_v8_rc_viewer_config_share_grant_id_serde() {
+        // Backward compatible without share_grant_id.
+        let legacy: crate::types::RcViewerConfig = serde_json::from_value(json!({
+            "server_url": "https://meshharbor.example.com",
+            "user_access_token": "tok",
+            "tenant_id": "65f100000000000000000001",
+            "target_agent_id": "65f100000000000000000022",
+            "audio_enabled": false
+        }))
+        .unwrap();
+        assert!(legacy.share_grant_id.is_none());
+        let legacy_val = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_val.get("share_grant_id").is_none());
+
+        // Forwarded when share_grant_id is set.
+        let shared: crate::types::RcViewerConfig = serde_json::from_value(json!({
+            "server_url": "https://meshharbor.example.com",
+            "user_access_token": "tok",
+            "tenant_id": "65f100000000000000000001",
+            "target_agent_id": "65f100000000000000000022",
+            "audio_enabled": false,
+            "share_grant_id": "65f100000000000000000099"
+        }))
+        .unwrap();
+        assert_eq!(
+            shared.share_grant_id.as_deref(),
+            Some("65f100000000000000000099")
+        );
+        let roundtrip: crate::types::RcViewerConfig =
+            serde_json::from_value(serde_json::to_value(&shared).unwrap()).unwrap();
+        assert_eq!(roundtrip.share_grant_id, shared.share_grant_id);
+    }
+
+    #[test]
+    fn mobile_v8_vpn_subscriptions_crud_sync_select_and_remove() {
+        let server_state = Arc::new(parking_lot::Mutex::new(json!({
+            "revision": 5,
+            "prefs_revision": 2,
+            "active_subscription_id": "auto",
+            "custom_subscriptions": [],
+            "auto_profile": {
+                "subscription_id": "65f100000000000000000077",
+                "label": "MeshHarbor Pro",
+                "revision": 3,
+                "allowed": true,
+                "userinfo": { "upload": 100, "download": 200, "total": 10000, "expire": 0 },
+                "confirmed_ip_groups": [{
+                    "group_name": "📍 Tokyo [1.2.3.4]",
+                    "verified_exit_ip": "1.2.3.4",
+                    "city": "Tokyo",
+                    "node_names": ["Tokyo(BGP)"]
+                }],
+                "nodes": [{
+                    "name": "Tokyo(BGP)",
+                    "server": "1.2.3.4",
+                    "port": 443,
+                    "city": "Tokyo",
+                    "country": "JP",
+                    "region": "JP",
+                    "line_name": "BGP",
+                    "exit_name": "tokyo-1",
+                    "verified_exit_ip": "1.2.3.4",
+                    "multiplier_ppm": 1000000,
+                    "protocol": {
+                        "kind": "ss2022",
+                        "cipher": "2022-blake3-aes-256-gcm",
+                        "server_psk_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                        "user_psk_b64": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+                    }
+                }]
+            }
+        })));
+        let st_clone = Arc::clone(&server_state);
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            match (method, path) {
+                ("GET", "/api/agent/self/vpn/subscriptions") => {
+                    let s = st_clone.lock().clone();
+                    (200, "application/json", s.to_string())
+                }
+                ("PUT", "/api/agent/self/vpn/subscriptions") => {
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    let mut g = st_clone.lock();
+                    g["active_subscription_id"] = req["active_subscription_id"].clone();
+                    g["custom_subscriptions"] = req["custom_subscriptions"].clone();
+                    let rev = g["prefs_revision"].as_u64().unwrap_or(0) + 1;
+                    g["prefs_revision"] = json!(rev);
+                    (200, "application/json", g.to_string())
+                }
+                ("GET", "/custom-feed.txt") => (
+                    200,
+                    "text/plain",
+                    "trojan://secretpass@198.51.100.10:443?sni=example.com#CustomTrojan\n"
+                        .to_string(),
+                ),
+                _ => (404, "application/json", json!({"error": "not found"}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+
+        // 1. Initial list defaults to `auto`.
+        let list0 = invoke_ok(&handle, "vpn.subscriptions_list", json!({}));
+        assert_eq!(list0["active_subscription_id"], "auto");
+
+        // 2. Sync pulls auto_profile with 1 canonical node.
+        let synced = invoke_ok(&handle, "vpn.subscriptions_sync", json!({}));
+        assert_eq!(synced["active_subscription_id"], "auto");
+        assert_eq!(synced["auto_profile"]["label"], "MeshHarbor Pro");
+        assert_eq!(synced["auto_profile"]["node_count"], 1);
+        assert!(synced["last_sync_error"].is_null());
+
+        // 3. Upsert a custom subscription.
+        let feed_url = format!("http://127.0.0.1:{port}/custom-feed.txt");
+        let upserted = invoke_ok(
+            &handle,
+            "vpn.subscriptions_upsert",
+            json!({
+                "id": "sub-custom-1",
+                "name": "My Feed",
+                "url": feed_url,
+                "enabled": true,
+                "update_interval_hours": 6
+            }),
+        );
+        assert_eq!(upserted["custom_subscriptions"].as_array().unwrap().len(), 1);
+        assert_eq!(upserted["custom_subscriptions"][0]["id"], "sub-custom-1");
+
+        // 4. Select custom subscription and sync its feed.
+        let selected = invoke_ok(
+            &handle,
+            "vpn.subscriptions_select",
+            json!({ "profile_id": "sub-custom-1" }),
+        );
+        assert_eq!(selected["active_subscription_id"], "sub-custom-1");
+
+        let synced_custom = invoke_ok(
+            &handle,
+            "vpn.subscriptions_sync",
+            json!({ "profile_id": "sub-custom-1" }),
+        );
+        assert_eq!(synced_custom["custom_subscriptions"][0]["node_count"], 1);
+        assert!(synced_custom["custom_subscriptions"][0]["last_synced_ms"].is_number());
+        assert!(
+            handle
+                .store
+                .vpn_config()
+                .compiled_profile_json
+                .as_deref()
+                .is_some_and(|s| s.contains("CustomTrojan"))
+        );
+
+        // 5. Removing built-in `auto` is rejected; removing custom falls back to `auto`.
+        let err_auto = invoke_err(
+            &handle,
+            "vpn.subscriptions_remove",
+            json!({ "profile_id": "auto" }),
+        );
+        assert_eq!(err_auto["code"], "invalid_argument");
+
+        let removed = invoke_ok(
+            &handle,
+            "vpn.subscriptions_remove",
+            json!({ "profile_id": "sub-custom-1" }),
+        );
+        assert_eq!(removed["active_subscription_id"], "auto");
+        assert!(removed["custom_subscriptions"].as_array().unwrap().is_empty());
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn mobile_v8_game_boost_independent_of_vpn_selection() {
+        let dir = TempDir::new().unwrap();
+        let handle = MhMobileHandle::new_with_rust_callbacks(
+            dir.path().to_str().unwrap(),
+            MobileOs::Ios,
+            MemoryProfile::IosExtension,
+            Arc::new(NoopProtector),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        let vpn_before = handle.store.vpn_config();
+        let initial = invoke_ok(&handle, "vpn.game_boost_get", json!({}));
+        assert_eq!(initial["enabled"], false);
+        assert_eq!(initial["entry_mode"], "auto");
+        assert_eq!(initial["exit_region"], "auto");
+        assert_eq!(initial["fec_policy"], "auto");
+        assert_eq!(initial["telemetry"]["nat_type"], "unknown");
+
+        let updated = invoke_ok(
+            &handle,
+            "vpn.game_boost_set",
+            json!({
+                "enabled": true,
+                "active_preset_id": "valorant",
+                "entry_mode": "manual",
+                "primary_entry_id": "entry-po0-gz",
+                "backup_entry_id": "entry-tencent-sh",
+                "exit_region": "jp",
+                "exit_node_id": "exit-hyonix-tokyo",
+                "fec_policy": "xor_4",
+                "udp_passthrough": true,
+                "bypass_fake_ip": true
+            }),
+        );
+        assert_eq!(updated["enabled"], true);
+        assert_eq!(updated["entry_mode"], "manual");
+        assert_eq!(updated["primary_entry_id"], "entry-po0-gz");
+        assert_eq!(updated["backup_entry_id"], "entry-tencent-sh");
+        assert_eq!(updated["exit_region"], "jp");
+        assert_eq!(updated["exit_node_id"], "exit-hyonix-tokyo");
+        assert_eq!(updated["fec_policy"], "xor_4");
+        assert_eq!(updated["telemetry"]["active_entry_id"], "entry-po0-gz");
+        assert_eq!(
+            updated["telemetry"]["active_backup_entry_id"],
+            "entry-tencent-sh"
+        );
+        assert_eq!(updated["telemetry"]["active_exit_id"], "exit-hyonix-tokyo");
+        assert_eq!(updated["telemetry"]["active_fec_mode"], "xor_4");
+        assert_eq!(updated["telemetry"]["nat_type"], "unknown");
+
+        // Main VPN config remains 100% decoupled and untouched!
+        let vpn_after = handle.store.vpn_config();
+        assert_eq!(vpn_before.route_mode, vpn_after.route_mode);
+        assert_eq!(vpn_before.active_group, vpn_after.active_group);
+        assert_eq!(vpn_before.active_outbound, vpn_after.active_outbound);
+
+        handle.shutdown();
+
+        // Reload handle from same storage_dir and verify persistence.
+        let reloaded = MhMobileHandle::new_with_rust_callbacks(
+            dir.path().to_str().unwrap(),
+            MobileOs::Ios,
+            MemoryProfile::IosExtension,
+            Arc::new(NoopProtector),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        let persisted = invoke_ok(&reloaded, "vpn.game_boost_get", json!({}));
+        assert_eq!(persisted["primary_entry_id"], "entry-po0-gz");
+        assert_eq!(persisted["exit_node_id"], "exit-hyonix-tokyo");
+        reloaded.shutdown();
+    }
+
+    #[test]
+    fn mobile_v8_shares_and_invites_all_six_rpcs() {
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::<(String, String, Value)>::new()));
+        let cap_clone = Arc::clone(&captured);
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            let body_val: Value = if body.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_slice(body).unwrap_or_else(|_| json!({}))
+            };
+            cap_clone
+                .lock()
+                .push((method.to_string(), path.to_string(), body_val.clone()));
+
+            match (method, path) {
+                ("GET", "/api/device-shares?direction=received&per_page=100") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "items": [{
+                            "id": "sh-rx-1",
+                            "device_id": "65f100000000000000000044",
+                            "device_name": "Lab Linux",
+                            "device_presence": "online",
+                            "owner_username": "carol",
+                            "permissions": {
+                                "desktop_view": true,
+                                "desktop_control": false,
+                                "files_read": true,
+                                "files_write": false,
+                                "ssh": false
+                            },
+                            "revision": 1
+                        }],
+                        "page": 1,
+                        "total": 1
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/api/device-shares?direction=sent&per_page=100") => (
+                    200,
+                    "application/json",
+                    json!({ "items": [{ "id": "sh-tx-1", "revision": 7 }], "page": 1, "total": 1 })
+                        .to_string(),
+                ),
+                ("POST", "/api/device-shares") => {
+                    // Verify CreateShare wire schema forwards desktop/files/ssh/clipboard/vpn/ssh_account.
+                    assert_eq!(body_val["device_id"], "65f100000000000000000055");
+                    assert_eq!(body_val["recipient"], "bob@example.com");
+                    assert_eq!(body_val["permissions"]["desktop_view"], true);
+                    assert_eq!(body_val["permissions"]["desktop_control"], true);
+                    assert_eq!(body_val["permissions"]["files_read"], true);
+                    assert_eq!(body_val["permissions"]["files_write"], true);
+                    assert_eq!(body_val["permissions"]["clipboard"], true);
+                    assert_eq!(body_val["permissions"]["vpn"], true);
+                    assert_eq!(body_val["ssh_account"], "alice");
+                    assert!(body_val.get("tenant_id").is_none());
+                    (
+                        200,
+                        "application/json",
+                        json!({ "id": "sh-created-1", "device_id": "65f100000000000000000055", "revision": 0 })
+                            .to_string(),
+                    )
+                }
+                ("POST", "/api/device-shares/sh-tx-1/revoke") => {
+                    assert_eq!(body_val["expected_revision"], 7);
+                    (
+                        200,
+                        "application/json",
+                        json!({ "id": "sh-tx-1", "revision": 8, "revoked_at_ms": 1735200000000u64 })
+                            .to_string(),
+                    )
+                }
+                ("GET", "/api/tenant/65f100000000000000000001/device-invite") => (
+                    200,
+                    "application/json",
+                    json!({ "items": [{ "id": "inv-1", "state": "open" }], "active_count": 1 })
+                        .to_string(),
+                ),
+                ("POST", "/api/tenant/65f100000000000000000001/device-invite") => {
+                    assert_eq!(body_val["duration_secs"], 3600);
+                    assert_eq!(body_val["agent_id"], "65f100000000000000000055");
+                    assert_eq!(body_val["permissions"]["view"], true);
+                    assert_eq!(body_val["permissions"]["control"], true);
+                    assert_eq!(body_val["permissions"]["clipboard"], true);
+                    assert_eq!(body_val["permissions"]["files"], false);
+                    (
+                        201,
+                        "application/json",
+                        json!({
+                            "id": "inv-created-1",
+                            "code": "1234-5678",
+                            "join_command": "mh join 1234-5678",
+                            "access_until_ms": 1735203600000u64
+                        })
+                        .to_string(),
+                    )
+                }
+                ("DELETE", "/api/tenant/65f100000000000000000001/device-invite/inv-created-1") => (
+                    200,
+                    "application/json",
+                    json!({ "ended": true, "device_removed": false }).to_string(),
+                ),
+                _ => (404, "application/json", json!({"error": "not found"}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+
+        let listed = invoke_ok(&handle, "shares.list", json!({}));
+        assert_eq!(listed["shared_with_me"][0]["id"], "sh-rx-1");
+        assert_eq!(listed["shared_with_me"][0]["share_grant_id"], "sh-rx-1");
+        assert_eq!(
+            listed["shared_with_me"][0]["agent_id"],
+            "65f100000000000000000044"
+        );
+        assert_eq!(listed["shared_with_me"][0]["permissions"]["view"], true);
+        assert_eq!(listed["shared_with_me"][0]["permissions"]["files"], true);
+        assert_eq!(listed["shared_with_me"][0]["device_online"], true);
+        assert_eq!(listed["shared_by_me"][0]["id"], "sh-tx-1");
+
+        let created = invoke_ok(
+            &handle,
+            "shares.create",
+            json!({
+                "agent_id": "65f100000000000000000055",
+                "target_email": "bob@example.com",
+                "ssh_account": "alice",
+                "permissions": {
+                    "view": true,
+                    "control": true,
+                    "clipboard": true,
+                    "files": true,
+                    "ssh": false,
+                    "vpn": true
+                }
+            }),
+        );
+        assert_eq!(created["id"], "sh-created-1");
+        assert_eq!(created["agent_id"], "65f100000000000000000055");
+        assert_eq!(created["share_grant_id"], "sh-created-1");
+
+        let revoked = invoke_ok(&handle, "shares.revoke", json!({ "share_id": "sh-tx-1" }));
+        assert_eq!(revoked["ok"], true);
+
+        let inv_list = invoke_ok(&handle, "shares.invites_list", json!({}));
+        assert_eq!(inv_list["invites"][0]["id"], "inv-1");
+
+        let inv_created = invoke_ok(
+            &handle,
+            "shares.invites_create",
+            json!({
+                "agent_id": "65f100000000000000000055",
+                "permissions": { "view": true, "control": true, "clipboard": true, "files": false },
+                "expires_in_secs": 3600
+            }),
+        );
+        assert_eq!(inv_created["invite_id"], "inv-created-1");
+        assert_eq!(inv_created["code"], "1234-5678");
+        assert!(inv_created["link"].as_str().unwrap().contains("1234-5678"));
+        assert_eq!(inv_created["expires_at_ms"], 1735203600000u64);
+
+        let inv_revoked = invoke_ok(
+            &handle,
+            "shares.invites_revoke",
+            json!({ "invite_id": "inv-created-1" }),
+        );
+        assert_eq!(inv_revoked["ok"], true);
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn mobile_v8_quickdrop_text_chunked_5mib_file_status_respond_and_cancel() {
+        let relay_log = Arc::new(parking_lot::Mutex::new(Vec::<(String, usize, Value)>::new()));
+        let tracked = Arc::new(parking_lot::Mutex::new(HashMap::<String, Value>::new()));
+        let log_c = Arc::clone(&relay_log);
+        let trk_c = Arc::clone(&tracked);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            match (method, path) {
+                ("POST", "/api/account/quick-drop/relay") => {
+                    // Strictly verify every JSON body fits well under server's 8 MiB ceiling!
+                    assert!(
+                        body.len() < 8 * 1024 * 1024,
+                        "Quick Drop JSON body {} exceeded 8 MiB limit!",
+                        body.len()
+                    );
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    let action = req["action"].as_str().unwrap_or("offer").to_string();
+                    let tid = req["transfer_id"].as_str().unwrap().to_string();
+                    log_c.lock().push((action.clone(), body.len(), req.clone()));
+
+                    let bytes_total = req["bytes_total"].as_u64().unwrap_or(0);
+                    let resp = match action.as_str() {
+                        "offer" => {
+                            let is_chunked = req["chunked"].as_bool().unwrap_or(false);
+                            let status = if is_chunked { "sending" } else { "completed" };
+                            let sent = if is_chunked { 0 } else { bytes_total };
+                            json!({
+                                "ok": true,
+                                "transfer_id": tid,
+                                "delivered": true,
+                                "requires_receiver_consent": false,
+                                "status": status,
+                                "bytes_sent": sent,
+                                "bytes_total": bytes_total
+                            })
+                        }
+                        "chunk" => {
+                            let idx = req["chunk_index"].as_u64().unwrap();
+                            let total = req["total_chunks"].as_u64().unwrap();
+                            let sent = req["bytes_sent"].as_u64().unwrap();
+                            let status = if idx + 1 >= total {
+                                "completed"
+                            } else {
+                                "sending"
+                            };
+                            json!({
+                                "ok": true,
+                                "transfer_id": tid,
+                                "delivered": true,
+                                "status": status,
+                                "bytes_sent": sent,
+                                "bytes_total": bytes_total
+                            })
+                        }
+                        "accept" => json!({ "ok": true, "transfer_id": tid, "status": "sending" }),
+                        "reject" => json!({ "ok": true, "transfer_id": tid, "status": "rejected" }),
+                        "cancel" => json!({ "ok": true, "transfer_id": tid, "status": "cancelled" }),
+                        _ => json!({ "ok": true, "transfer_id": tid, "status": "queued" }),
+                    };
+                    trk_c.lock().insert(tid, resp.clone());
+                    (200, "application/json", resp.to_string())
+                }
+                ("GET", p) if p.starts_with("/api/account/quick-drop/relay/") => {
+                    let tid = p.trim_start_matches("/api/account/quick-drop/relay/");
+                    if let Some(rec) = trk_c.lock().get(tid).cloned() {
+                        (200, "application/json", rec.to_string())
+                    } else {
+                        (404, "application/json", json!({"error": "not found"}).to_string())
+                    }
+                }
+                _ => (404, "application/json", json!({"error": "not found"}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        let target_dev = "65f100000000000000000088";
+
+        // 1. Config get/set
+        let cfg0 = invoke_ok(&handle, "quickdrop.config_get", json!({}));
+        assert_eq!(cfg0["auto_accept_own_devices"], true);
+        let cfg1 = invoke_ok(
+            &handle,
+            "quickdrop.config_set",
+            json!({ "auto_accept_own_devices": false, "max_file_bytes": 64 * 1024 * 1024 }),
+        );
+        assert_eq!(cfg1["auto_accept_own_devices"], false);
+
+        // 2. Text quickdrop.send
+        let text_res = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "kind": "text",
+                "text": "hello quick drop 8.0"
+            }),
+        );
+        assert_eq!(text_res["ok"], true);
+        assert_eq!(text_res["status"], "completed");
+        assert_eq!(text_res["bytes_sent"], 20);
+        assert_eq!(text_res["bytes_total"], 20);
+
+        // 3. Chunked 5 MiB + 123 B file quickdrop.send (streams 3 chunks of <= 2 MiB!)
+        let big_file = dir.path().join("sample_5mb.bin");
+        let file_size = 5 * 1024 * 1024 + 123;
+        let payload = vec![0xABu8; file_size];
+        std::fs::write(&big_file, &payload).unwrap();
+
+        let file_res = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "kind": "file",
+                "file_path": big_file.to_str().unwrap()
+            }),
+        );
+        assert_eq!(file_res["ok"], true);
+        assert_eq!(file_res["status"], "completed");
+        assert_eq!(file_res["bytes_sent"], file_size as u64);
+        assert_eq!(file_res["bytes_total"], file_size as u64);
+        let file_tid = file_res["transfer_id"].as_str().unwrap().to_string();
+
+        // Verify exact chunk framing: 1 chunked offer + 3 chunks, each <= 2 MiB raw.
+        {
+            let log = relay_log.lock();
+            let chunks: Vec<_> = log.iter().filter(|(a, _, _)| a == "chunk").collect();
+            assert_eq!(chunks.len(), 3, "5 MiB+123B file must split into 3x 2 MiB chunks");
+            assert_eq!(chunks[0].2["chunk_bytes"], 2 * 1024 * 1024);
+            assert_eq!(chunks[1].2["chunk_bytes"], 2 * 1024 * 1024);
+            assert_eq!(chunks[2].2["chunk_bytes"], 1024 * 1024 + 123);
+        }
+
+        // 4. Poll quickdrop.status (`GET /api/account/quick-drop/relay/{id}`)
+        let status_res = invoke_ok(
+            &handle,
+            "quickdrop.status",
+            json!({ "transfer_id": file_tid }),
+        );
+        assert_eq!(status_res["ok"], true);
+        assert_eq!(status_res["status"], "completed");
+        assert_eq!(status_res["bytes_sent"], file_size as u64);
+
+        // 5. Incoming WS QuickDrop signal -> pending_requests -> quickdrop.respond -> quickdrop.cancel
+        let ws_gen = handle.control.set_test_ws_session(Some("acc-v8"));
+        handle.control.dispatch_test_quick_drop_signal(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "action": "offer",
+                "transfer_id": "tx-incoming-1",
+                "source_device_id": target_dev,
+                "source_device_name": "Studio Mac",
+                "is_own_device": false,
+                "kind": "file",
+                "file_name": "deck.pdf",
+                "bytes_total": 4096
+            }),
+        );
+        assert_eq!(
+            invoke_ok(&handle, "quickdrop.config_get", json!({}))["pending_requests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            events.lock().iter().any(|e| e["type"] == "quickdrop_request"),
+            "expected quickdrop_request event on incoming offer"
+        );
+        let resp_ok = invoke_ok(
+            &handle,
+            "quickdrop.respond",
+            json!({ "transfer_id": "tx-incoming-1", "accept": true }),
+        );
+        assert_eq!(resp_ok["ok"], true);
+        assert_eq!(resp_ok["status"], "sending");
+
+        let cancel_ok = invoke_ok(
+            &handle,
+            "quickdrop.cancel",
+            json!({ "transfer_id": "tx-incoming-1" }),
+        );
+        assert_eq!(cancel_ok["ok"], true);
+        assert_eq!(cancel_ok["status"], "cancelled");
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn mobile_v8_clipboard_concealed_skip_5mib_loop_guard_ws_push_and_logout_clear() {
+        let push_count = Arc::new(AtomicU64::new(0));
+        let delete_count = Arc::new(AtomicU64::new(0));
+        let server_items = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let pc = Arc::clone(&push_count);
+        let dc = Arc::clone(&delete_count);
+        let si = Arc::clone(&server_items);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            match (method, path) {
+                ("POST", "/api/account/clipboard/push") => {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    si.lock().insert(0, req.clone());
+                    (
+                        200,
+                        "application/json",
+                        json!({ "item": req, "delivered_devices": 1 }).to_string(),
+                    )
+                }
+                ("GET", "/api/account/clipboard/history") => {
+                    let items = si.lock().clone();
+                    (200, "application/json", json!({ "items": items }).to_string())
+                }
+                ("DELETE", "/api/account/clipboard") => {
+                    dc.fetch_add(1, Ordering::SeqCst);
+                    si.lock().clear();
+                    (200, "application/json", json!({ "ok": true }).to_string())
+                }
+                ("POST", "/api/agent/self/unenroll") => {
+                    (200, "application/json", json!({ "ok": true }).to_string())
+                }
+                _ => (404, "application/json", json!({"error": "not found"}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+
+        // 1. Config get/set
+        let cfg = invoke_ok(&handle, "clipboard.config_get", json!({}));
+        assert_eq!(cfg["enabled"], true);
+        assert_eq!(cfg["skip_concealed"], true);
+        assert_eq!(cfg["max_item_bytes"], 5 * 1024 * 1024);
+
+        // 2. Concealed push MUST skip cleanly with 0 network calls!
+        let skipped = invoke_ok(
+            &handle,
+            "clipboard.push",
+            json!({
+                "content_type": "text/plain",
+                "text": "my-1password-secret",
+                "concealed": true
+            }),
+        );
+        assert_eq!(skipped["ok"], true);
+        assert_eq!(skipped["skipped_concealed"], true);
+        assert_eq!(push_count.load(Ordering::SeqCst), 0);
+
+        // 3. > 5 MiB payload rejected with 0 network calls!
+        let huge = "x".repeat(5 * 1024 * 1024 + 1);
+        let err_big = invoke_err(
+            &handle,
+            "clipboard.push",
+            json!({ "content_type": "text/plain", "text": huge }),
+        );
+        assert_eq!(err_big["code"], "invalid_argument");
+        assert_eq!(push_count.load(Ordering::SeqCst), 0);
+
+        // 4. Normal push reaches server and returns canonical sha256.
+        let pushed = invoke_ok(
+            &handle,
+            "clipboard.push",
+            json!({ "content_type": "text/plain", "text": "hello mobile clipboard" }),
+        );
+        assert_eq!(pushed["ok"], true);
+        assert!(!pushed["item_id"].as_str().unwrap().is_empty());
+        assert_eq!(push_count.load(Ordering::SeqCst), 1);
+
+        // 5. Incoming WS AccountClipboardSync updates ring, emits `clipboard_synced` event,
+        //    and arms SHA-256 loop guard so echoing it back produces 0 network pushes!
+        let remote_text = "copied from macbook pro";
+        let remote_b64 = base64::engine::general_purpose::STANDARD.encode(remote_text.as_bytes());
+        let remote_sha = crate::clipboard::sha256_hex(remote_text.as_bytes());
+        let remote_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 5_000;
+        let ws_gen = handle.control.set_test_ws_session(Some("acc-v8"));
+        handle.control.dispatch_test_clipboard_sync(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "id": "cb-remote-1",
+                "source_device_id": "65f100000000000000000099",
+                "source_device_name": "MacBook Pro",
+                "kind": "text",
+                "content_b64": remote_b64,
+                "size_bytes": remote_text.len(),
+                "sha256": remote_sha,
+                "created_at_ms": remote_ts
+            }),
+        );
+        let synced_ev = events
+            .lock()
+            .iter()
+            .find(|e| e["type"] == "clipboard_synced")
+            .cloned()
+            .expect("expected clipboard_synced event from WS push");
+        // P1-14: Payload lives ONCE inside `item` (never duplicated at root; no `inline_b64` on text).
+        assert!(synced_ev.get("text").is_none());
+        assert!(synced_ev.get("inline_b64").is_none());
+        assert_eq!(synced_ev["sha256"], remote_sha);
+        assert_eq!(synced_ev["item_id"], "cb-remote-1");
+        assert_eq!(synced_ev["item"]["text"], remote_text);
+        assert!(synced_ev["item"].get("inline_b64").is_none());
+        assert_eq!(synced_ev["item"]["sha256"], remote_sha);
+
+        // Echo push is suppressed by SHA-256 loop guard!
+        let echo = invoke_ok(
+            &handle,
+            "clipboard.push",
+            json!({ "content_type": "text/plain", "text": remote_text }),
+        );
+        assert_eq!(echo["ok"], true);
+        assert_eq!(echo["sha256"], remote_sha);
+        assert_eq!(push_count.load(Ordering::SeqCst), 1);
+
+        // 6. pull_latest & history return the remote item; clear empties the ring.
+        let latest = invoke_ok(&handle, "clipboard.pull_latest", json!({}));
+        assert_eq!(latest["item"]["sha256"], remote_sha);
+        let hist = invoke_ok(&handle, "clipboard.history", json!({ "limit": 10 }));
+        assert!(!hist["items"].as_array().unwrap().is_empty());
+
+        let cleared = invoke_ok(&handle, "clipboard.clear", json!({}));
+        assert_eq!(cleared["ok"], true);
+        assert_eq!(cleared["cloud_cleared"], true);
+        assert_eq!(delete_count.load(Ordering::SeqCst), 1);
+        assert!(handle.clipboard.history(None).is_empty());
+        // Verify subsequent history/pull_latest does NOT resurrect cleared cloud items!
+        let post_clear_hist = invoke_ok(&handle, "clipboard.history", json!({}));
+        assert!(post_clear_hist["items"].as_array().unwrap().is_empty());
+
+        // 7. Ring is also automatically wiped on `auth.sign_out`!
+        handle.control.dispatch_test_clipboard_sync(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "id": "cb-remote-2",
+                "source_device_id": "65f100000000000000000099",
+                "source_device_name": "MacBook Pro",
+                "kind": "text",
+                "content_b64": remote_b64,
+                "size_bytes": remote_text.len(),
+                "sha256": remote_sha,
+                "created_at_ms": 1735200002000u64
+            }),
+        );
+        assert_eq!(handle.clipboard.history(None).len(), 1);
+        let _ = invoke_ok(&handle, "auth.sign_out", json!({}));
+        assert!(
+            handle.clipboard.history(None).is_empty(),
+            "clipboard ring MUST be cleared on logout"
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn mobile_v8_wol_wake_and_devices_power_confirm_guard() {
+        let power_hits = Arc::new(AtomicU64::new(0));
+        let wol_hits = Arc::new(AtomicU64::new(0));
+        let ph = Arc::clone(&power_hits);
+        let wh = Arc::clone(&wol_hits);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            let req: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            match (method, path) {
+                ("POST", "/api/tenant/65f100000000000000000001/agents/65f100000000000000000055/wol") => {
+                    wh.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(req["mac"], "aa:bb:cc:dd:ee:ff");
+                    assert_eq!(req["port"], 9);
+                    (
+                        200,
+                        "application/json",
+                        json!({
+                            "ok": true,
+                            "request_id": "req-wol-1",
+                            "relay_agent_id": "65f100000000000000000077",
+                            "relay_name": "OpenWrt-Home",
+                            "mac": "aa:bb:cc:dd:ee:ff",
+                            "broadcast_ip": "192.168.1.255",
+                            "port": 9
+                        })
+                        .to_string(),
+                    )
+                }
+                ("POST", "/api/tenant/65f100000000000000000001/agents/65f100000000000000000055/power") => {
+                    ph.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(req["confirm"], true);
+                    assert_eq!(req["action"], "reboot");
+                    (
+                        200,
+                        "application/json",
+                        json!({
+                            "ok": true,
+                            "request_id": "req-pwr-1",
+                            "agent_id": "65f100000000000000000055",
+                            "action": "reboot"
+                        })
+                        .to_string(),
+                    )
+                }
+                _ => (404, "application/json", json!({"error": "not found"}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+        let aid = "65f100000000000000000055";
+
+        // 1. devices.power with confirm=false MUST be rejected locally with 0 HTTP hits!
+        let err_unconfirmed = invoke_err(
+            &handle,
+            "devices.power",
+            json!({ "agent_id": aid, "action": "reboot", "confirm": false }),
+        );
+        assert_eq!(err_unconfirmed["code"], "invalid_argument");
+        assert_eq!(power_hits.load(Ordering::SeqCst), 0);
+
+        // 2. devices.power with unsupported action MUST be rejected locally with 0 HTTP hits!
+        let err_action = invoke_err(
+            &handle,
+            "devices.power",
+            json!({ "agent_id": aid, "action": "shutdown", "confirm": true }),
+        );
+        assert_eq!(err_action["code"], "invalid_argument");
+        assert_eq!(power_hits.load(Ordering::SeqCst), 0);
+
+        // 3. devices.power with confirm=true and valid action succeeds!
+        let pwr_ok = invoke_ok(
+            &handle,
+            "devices.power",
+            json!({ "agent_id": aid, "action": "reboot", "confirm": true }),
+        );
+        assert_eq!(pwr_ok["ok"], true);
+        assert_eq!(power_hits.load(Ordering::SeqCst), 1);
+
+        // 4. wol.wake rejects non-standard port locally with 0 HTTP hits!
+        let err_port = invoke_err(
+            &handle,
+            "wol.wake",
+            json!({ "agent_id": aid, "mac": "aa:bb:cc:dd:ee:ff", "port": 80 }),
+        );
+        assert_eq!(err_port["code"], "invalid_argument");
+        assert_eq!(wol_hits.load(Ordering::SeqCst), 0);
+
+        // 5. wol.wake with valid params hits server and returns relay_agent_id + message!
+        let wol_ok = invoke_ok(
+            &handle,
+            "wol.wake",
+            json!({ "agent_id": aid, "mac": "aa:bb:cc:dd:ee:ff", "port": 9 }),
+        );
+        assert_eq!(wol_ok["ok"], true);
+        assert_eq!(wol_ok["relay_agent_id"], "65f100000000000000000077");
+        assert!(wol_ok["message"].as_str().unwrap().contains("OpenWrt-Home"));
+        assert_eq!(wol_hits.load(Ordering::SeqCst), 1);
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn mobile_v8_p1_05_quickdrop_client_transfer_id_per_chunk_progress_and_mid_upload_cancel() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let (chunk1_entered_tx, chunk1_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (chunk1_release_tx, chunk1_release_rx) = std::sync::mpsc::channel::<()>();
+        let chunk1_entered_tx = Arc::new(parking_lot::Mutex::new(Some(chunk1_entered_tx)));
+        let chunk1_release_rx = Arc::new(parking_lot::Mutex::new(Some(chunk1_release_rx)));
+        let chunks_seen = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let chunks_seen_s = Arc::clone(&chunks_seen);
+        let stop_s = Arc::clone(&stop_flag);
+        let entered_s = Arc::clone(&chunk1_entered_tx);
+        let release_s = Arc::clone(&chunk1_release_rx);
+        let srv_thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let chunks_w = Arc::clone(&chunks_seen_s);
+                        let entered_w = Arc::clone(&entered_s);
+                        let release_w = Arc::clone(&release_s);
+                        workers.push(std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let mut raw = Vec::with_capacity(4096);
+                            let mut buf = [0u8; 16384];
+                            let header_end;
+                            loop {
+                                let Ok(n) = stream.read(&mut buf) else { return };
+                                if n == 0 {
+                                    return;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = pos + 4;
+                                    break;
+                                }
+                            }
+                            let hdr = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                            let clen: usize = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            while raw.len().saturating_sub(header_end) < clen {
+                                let Ok(n) = stream.read(&mut buf) else { return };
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                            }
+                            let first = hdr.lines().next().unwrap_or("");
+                            let mut parts = first.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+                            let body = &raw[header_end..(header_end + clen).min(raw.len())];
+
+                            let resp_json = if method == "POST"
+                                && path == "/api/account/quick-drop/relay"
+                            {
+                                let req: Value = serde_json::from_slice(body).unwrap();
+                                let action = req["action"].as_str().unwrap_or("");
+                                let tid = req["transfer_id"].as_str().unwrap_or("");
+                                let total = req["bytes_total"].as_u64().unwrap_or(0);
+                                match action {
+                                    "offer" => json!({
+                                        "ok": true,
+                                        "transfer_id": tid,
+                                        "delivered": true,
+                                        "requires_receiver_consent": false,
+                                        "status": "sending",
+                                        "bytes_sent": 0,
+                                        "bytes_total": total,
+                                    }),
+                                    "chunk" => {
+                                        let idx = req["chunk_index"].as_u64().unwrap();
+                                        let sent = req["bytes_sent"].as_u64().unwrap();
+                                        chunks_w.lock().push(idx);
+                                        if idx == 1 {
+                                            if let Some(tx) = entered_w.lock().take() {
+                                                let _ = tx.send(());
+                                            }
+                                            if let Some(rx) = release_w.lock().take() {
+                                                let _ = rx.recv_timeout(
+                                                    std::time::Duration::from_secs(5),
+                                                );
+                                            }
+                                        }
+                                        // Even if server sends a late `"completed"`, Rust must
+                                        // NEVER overwrite local terminal `"cancelled"`!
+                                        json!({
+                                            "ok": true,
+                                            "transfer_id": tid,
+                                            "delivered": true,
+                                            "status": if idx >= 1 { "completed" } else { "sending" },
+                                            "bytes_sent": sent,
+                                            "bytes_total": total,
+                                        })
+                                    }
+                                    "cancel" => json!({
+                                        "ok": true,
+                                        "transfer_id": tid,
+                                        "status": "cancelled",
+                                    }),
+                                    _ => json!({ "ok": true, "transfer_id": tid, "status": "sending" }),
+                                }
+                            } else if method == "GET"
+                                && path.starts_with("/api/account/quick-drop/relay/")
+                            {
+                                // Simulate a stale server returning `"completed"` after local cancel.
+                                json!({
+                                    "ok": true,
+                                    "transfer_id": "client_tx_cancel_01",
+                                    "status": "completed",
+                                    "bytes_sent": 5 * 1024 * 1024 + 123,
+                                    "bytes_total": 5 * 1024 * 1024 + 123,
+                                })
+                            } else {
+                                json!({ "error": "not found" })
+                            };
+
+                            let body_str = resp_json.to_string();
+                            let http = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body_str.len(),
+                                body_str
+                            );
+                            let _ = stream.write_all(http.as_bytes());
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        let handle = Arc::new(handle);
+        let target_dev = "65f100000000000000000088";
+
+        // 1. Invalid client-supplied transfer_id rejected immediately.
+        let bad_tid = invoke_err(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "transfer_id": "../evil",
+                "kind": "text",
+                "text": "hi",
+            }),
+        );
+        assert_eq!(bad_tid["code"], "invalid_argument");
+
+        // 2. Client-supplied transfer_id streams 5 MiB + 123 B file and emits per-chunk progress.
+        let big_file = dir.path().join("cancel_me_5mb.bin");
+        let file_size = 5 * 1024 * 1024 + 123;
+        std::fs::write(&big_file, vec![0xCDu8; file_size]).unwrap();
+
+        let h_send = Arc::clone(&handle);
+        let path_str = big_file.to_str().unwrap().to_string();
+        let send_thread = std::thread::spawn(move || {
+            invoke_ok(
+                &h_send,
+                "quickdrop.send",
+                json!({
+                    "target_device_id": target_dev,
+                    "transfer_id": "client_tx_cancel_01",
+                    "kind": "file",
+                    "file_path": path_str,
+                }),
+            )
+        });
+
+        // Wait until chunk 1 enters the server (chunk 0 already succeeded and emitted progress!).
+        chunk1_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("chunk 1 should enter server");
+
+        // Verify live `quickdrop_status` event was ALREADY emitted after chunk 0!
+        assert!(
+            events.lock().iter().any(|e| {
+                e["type"] == "quickdrop_status"
+                    && e["transfer_id"] == "client_tx_cancel_01"
+                    && e["status"] == "sending"
+                    && e["bytes_sent"] == (2 * 1024 * 1024)
+                    && e["bytes_total"] == file_size
+            }),
+            "expected live per-chunk quickdrop_status event after chunk 0"
+        );
+
+        // Cancel mid-upload BEFORE releasing chunk 1 on the server!
+        let cancel_res = invoke_ok(
+            &handle,
+            "quickdrop.cancel",
+            json!({ "transfer_id": "client_tx_cancel_01" }),
+        );
+        assert_eq!(cancel_res["status"], "cancelled");
+
+        // `quickdrop.send` MUST abort immediately without waiting for chunk 1 to finish!
+        let send_res = send_thread.join().unwrap();
+        assert_eq!(send_res["transfer_id"], "client_tx_cancel_01");
+        assert_eq!(send_res["status"], "cancelled");
+
+        // Release the blocked server chunk 1 response (which returns stale `"completed"`).
+        let _ = chunk1_release_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Chunk 2 MUST NEVER have been sent!
+        assert!(
+            !chunks_seen.lock().contains(&2),
+            "chunk 2 must not be uploaded after mid-upload cancel"
+        );
+
+        // Even polling a stale server returning `"completed"` MUST NOT overwrite `"cancelled"`!
+        let st = invoke_ok(
+            &handle,
+            "quickdrop.status",
+            json!({ "transfer_id": "client_tx_cancel_01" }),
+        );
+        assert_eq!(st["status"], "cancelled");
+
+        handle.shutdown();
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn mobile_v8_p1_06_quickdrop_deferred_accept_resumes_chunked_transfer() {
+        let chunks_by_tid =
+            Arc::new(parking_lot::Mutex::new(HashMap::<String, Vec<u64>>::new()));
+        let status_by_tid = Arc::new(parking_lot::Mutex::new(HashMap::<String, Value>::new()));
+        let chunks_c = Arc::clone(&chunks_by_tid);
+        let status_c = Arc::clone(&status_by_tid);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            match (method, path) {
+                ("POST", "/api/account/quick-drop/relay") => {
+                    assert!(body.len() < 8 * 1024 * 1024);
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    let action = req["action"].as_str().unwrap_or("");
+                    let tid = req["transfer_id"].as_str().unwrap().to_string();
+                    let total = req["bytes_total"].as_u64().unwrap_or(0);
+                    let resp = match action {
+                        "offer" => json!({
+                            "ok": true,
+                            "transfer_id": tid,
+                            "delivered": true,
+                            "requires_receiver_consent": true,
+                            "status": "awaiting_accept",
+                            "bytes_sent": 0,
+                            "bytes_total": total,
+                        }),
+                        "chunk" => {
+                            let idx = req["chunk_index"].as_u64().unwrap();
+                            let tc = req["total_chunks"].as_u64().unwrap();
+                            let sent = req["bytes_sent"].as_u64().unwrap();
+                            chunks_c.lock().entry(tid.clone()).or_default().push(idx);
+                            let st = if idx + 1 >= tc { "completed" } else { "sending" };
+                            json!({
+                                "ok": true,
+                                "transfer_id": tid,
+                                "delivered": true,
+                                "status": st,
+                                "bytes_sent": sent,
+                                "bytes_total": total,
+                            })
+                        }
+                        _ => json!({ "ok": true, "transfer_id": tid, "status": "sending" }),
+                    };
+                    status_c.lock().insert(tid, resp.clone());
+                    (200, "application/json", resp.to_string())
+                }
+                ("GET", p) if p.starts_with("/api/account/quick-drop/relay/") => {
+                    let tid = p.trim_start_matches("/api/account/quick-drop/relay/");
+                    if let Some(rec) = status_c.lock().get(tid).cloned() {
+                        (200, "application/json", rec.to_string())
+                    } else {
+                        (404, "application/json", json!({"error": "not found"}).to_string())
+                    }
+                }
+                _ => (404, "application/json", json!({"error": "not found"}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        let target_dev = "65f100000000000000000088";
+        let file_size = 5 * 1024 * 1024 + 77;
+        let big_file = dir.path().join("deferred_5mb.bin");
+        std::fs::write(&big_file, vec![0x5Au8; file_size]).unwrap();
+
+        // Case A: Deferred offer returns `awaiting_accept` -> incoming WS `accept` resumes all 3 chunks!
+        let offer_a = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "transfer_id": "tx-defer-ws-01",
+                "kind": "file",
+                "file_path": big_file.to_str().unwrap(),
+            }),
+        );
+        assert_eq!(offer_a["status"], "awaiting_accept");
+        assert_eq!(offer_a["bytes_sent"], 0);
+        assert!(chunks_by_tid.lock().get("tx-defer-ws-01").is_none());
+
+        let ws_gen = handle.control.set_test_ws_session(Some("acc-v8"));
+        handle.control.dispatch_test_quick_drop_signal(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "action": "accept",
+                "transfer_id": "tx-defer-ws-01",
+                "bytes_total": file_size,
+            }),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if handle
+                .quickdrop
+                .get_transfer("tx-defer-ws-01")
+                .is_some_and(|s| s.status == "completed")
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let snap_a = handle.quickdrop.get_transfer("tx-defer-ws-01").unwrap();
+        assert_eq!(snap_a.status, "completed");
+        assert_eq!(snap_a.bytes_sent, file_size as u64);
+        assert_eq!(
+            chunks_by_tid.lock().get("tx-defer-ws-01").cloned(),
+            Some(vec![0, 1, 2])
+        );
+
+        // Case B: Deferred offer returns `awaiting_accept` -> explicit `quickdrop.resume_chunks`
+        // MUST refuse to stream while still `awaiting_accept` (P1-06), then resume cleanly once
+        // the relay/receiver confirms `accepted`!
+        let offer_b = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "transfer_id": "tx-defer-rpc-02",
+                "kind": "file",
+                "file_path": big_file.to_str().unwrap(),
+            }),
+        );
+        assert_eq!(offer_b["status"], "awaiting_accept");
+        let premature = invoke_ok(
+            &handle,
+            "quickdrop.resume_chunks",
+            json!({ "transfer_id": "tx-defer-rpc-02" }),
+        );
+        assert_eq!(premature["status"], "awaiting_accept");
+        assert!(chunks_by_tid.lock().get("tx-defer-rpc-02").is_none());
+
+        // Receiver accepts on server -> explicit `quickdrop.resume_chunks` confirms & streams!
+        status_by_tid.lock().insert(
+            "tx-defer-rpc-02".to_string(),
+            json!({
+                "ok": true,
+                "transfer_id": "tx-defer-rpc-02",
+                "status": "accepted",
+                "bytes_sent": 0,
+                "bytes_total": file_size,
+            }),
+        );
+        let resumed = invoke_ok(
+            &handle,
+            "quickdrop.resume_chunks",
+            json!({ "transfer_id": "tx-defer-rpc-02" }),
+        );
+        assert_eq!(resumed["ok"], true);
+        assert_eq!(resumed["status"], "completed");
+        assert_eq!(resumed["bytes_sent"], file_size as u64);
+        assert_eq!(
+            chunks_by_tid.lock().get("tx-defer-rpc-02").cloned(),
+            Some(vec![0, 1, 2])
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn mobile_v8_p1_07_quickdrop_incoming_inline_and_chunked_materialization_before_completed() {
+        let status_posts = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let sp_c = Arc::clone(&status_posts);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            if method == "POST" && path == "/api/account/quick-drop/relay" {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                if req["action"] == "status" {
+                    sp_c.lock().push(req.clone());
+                }
+                let tid = req["transfer_id"].as_str().unwrap_or("");
+                let st = req["status"].as_str().unwrap_or("sending");
+                (
+                    200,
+                    "application/json",
+                    json!({ "ok": true, "transfer_id": tid, "status": st }).to_string(),
+                )
+            } else {
+                (404, "application/json", json!({"error": "not found"}).to_string())
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        let dl_dir = dir.path().join("received-drops");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        // Pre-seed existing file to assert collision-safe non-overwriting promotion.
+        std::fs::write(dl_dir.join("report.txt"), b"original-report").unwrap();
+        let _ = invoke_ok(
+            &handle,
+            "quickdrop.config_set",
+            json!({
+                "download_dir": dl_dir.to_str().unwrap(),
+                "auto_accept_own_devices": true,
+            }),
+        );
+
+        let ws_gen = handle.control.set_test_ws_session(Some("acc-v8"));
+
+        // 1. Bare incoming auto-accepted offer metadata MUST NOT be marked `"completed"`!
+        handle.control.dispatch_test_quick_drop_signal(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "action": "offer",
+                "transfer_id": "tx-in-bare",
+                "source_device_id": "65f100000000000000000088",
+                "source_device_name": "Studio Mac",
+                "is_own_device": true,
+                "kind": "file",
+                "file_name": "bare.bin",
+                "bytes_total": 4096,
+            }),
+        );
+        assert_eq!(
+            handle.quickdrop.get_transfer("tx-in-bare").unwrap().status,
+            "sending"
+        );
+        assert!(!dl_dir.join("bare.bin").exists());
+
+        // 2. Auto-accepted inline file offer materializes atomically -> `report (1).txt`,
+        //    emits `quickdrop_status` with `saved_path`, and reports `"completed"` to relay!
+        let inline_bytes = b"verified-inline-report-payload";
+        let inline_sha = qd_sha256_hex(inline_bytes);
+        handle.control.dispatch_test_quick_drop_signal(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "action": "offer",
+                "transfer_id": "tx-in-inline",
+                "source_device_id": "65f100000000000000000088",
+                "source_device_name": "Studio Mac",
+                "is_own_device": true,
+                "kind": "file",
+                "file_name": "report.txt",
+                "bytes_total": inline_bytes.len(),
+                "sha256": inline_sha,
+                "inline_content_b64": base64::engine::general_purpose::STANDARD.encode(inline_bytes),
+            }),
+        );
+        let inline_snap = handle.quickdrop.get_transfer("tx-in-inline").unwrap();
+        assert_eq!(inline_snap.status, "completed");
+        let inline_path = PathBuf::from(inline_snap.saved_path.expect("saved_path"));
+        assert_eq!(inline_path.file_name().unwrap(), "report (1).txt");
+        assert_eq!(std::fs::read(&inline_path).unwrap(), inline_bytes);
+        assert_eq!(
+            std::fs::read(dl_dir.join("report.txt")).unwrap(),
+            b"original-report"
+        );
+        assert!(events.lock().iter().any(|e| {
+            e["type"] == "quickdrop_status"
+                && e["transfer_id"] == "tx-in-inline"
+                && e["status"] == "completed"
+                && e["saved_path"] == inline_path.to_str().unwrap()
+        }));
+
+        // 3. Consent-required inline offer waits until `quickdrop.respond(accept=true)` to write!
+        let consent_bytes = b"accepted-after-prompt";
+        let consent_sha = qd_sha256_hex(consent_bytes);
+        handle.control.dispatch_test_quick_drop_signal(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "action": "offer",
+                "transfer_id": "tx-in-consent",
+                "source_device_id": "65f100000000000000000088",
+                "source_device_name": "Colleague PC",
+                "is_own_device": false,
+                "kind": "file",
+                "file_name": "notes.txt",
+                "bytes_total": consent_bytes.len(),
+                "sha256": consent_sha,
+                "inline_content_b64": base64::engine::general_purpose::STANDARD.encode(consent_bytes),
+            }),
+        );
+        assert_eq!(
+            handle.quickdrop.get_transfer("tx-in-consent").unwrap().status,
+            "awaiting_accept"
+        );
+        assert!(!dl_dir.join("notes.txt").exists());
+        let accepted = invoke_ok(
+            &handle,
+            "quickdrop.respond",
+            json!({ "transfer_id": "tx-in-consent", "accept": true }),
+        );
+        assert_eq!(accepted["status"], "completed");
+        let notes_path = PathBuf::from(accepted["saved_path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&notes_path).unwrap(), consent_bytes);
+
+        // 4. Chunked incoming file (3 chunks) assembles `.part` -> verifies per-chunk & final
+        //    SHA-256 -> promotes atomically -> ONLY THEN marks `"completed"`!
+        let c0 = vec![0xA1u8; 2048];
+        let c1 = vec![0xB2u8; 2048];
+        let c2 = vec![0xC3u8; 512];
+        let mut full = Vec::new();
+        full.extend_from_slice(&c0);
+        full.extend_from_slice(&c1);
+        full.extend_from_slice(&c2);
+        let full_sha = qd_sha256_hex(&full);
+
+        handle.control.dispatch_test_quick_drop_signal(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "action": "offer",
+                "transfer_id": "tx-in-chunked",
+                "source_device_id": "65f100000000000000000088",
+                "source_device_name": "Studio Mac",
+                "is_own_device": true,
+                "kind": "file",
+                "file_name": "bundle.bin",
+                "bytes_total": full.len(),
+                "sha256": full_sha,
+                "chunked": true,
+                "total_chunks": 3,
+                "chunk_size": 2048,
+            }),
+        );
+        for (idx, (chunk, off)) in [(&c0, 0u64), (&c1, 2048u64), (&c2, 4096u64)]
+            .into_iter()
+            .enumerate()
+        {
+            handle.control.dispatch_test_quick_drop_signal(
+                "acc-v8",
+                ws_gen,
+                json!({
+                    "action": "chunk",
+                    "transfer_id": "tx-in-chunked",
+                    "chunk_index": idx,
+                    "total_chunks": 3,
+                    "offset": off,
+                    "chunk_bytes": chunk.len(),
+                    "chunk_sha256": qd_sha256_hex(chunk),
+                    "chunk_b64": base64::engine::general_purpose::STANDARD.encode(chunk),
+                    "bytes_total": full.len(),
+                }),
+            );
+            if idx < 2 {
+                assert_eq!(
+                    handle.quickdrop.get_transfer("tx-in-chunked").unwrap().status,
+                    "sending"
+                );
+                assert!(!dl_dir.join("bundle.bin").exists());
+            }
+        }
+        let chunked_snap = handle.quickdrop.get_transfer("tx-in-chunked").unwrap();
+        assert_eq!(chunked_snap.status, "completed");
+        let chunked_path = PathBuf::from(chunked_snap.saved_path.expect("saved_path"));
+        assert_eq!(std::fs::read(&chunked_path).unwrap(), full);
+
+        // Wait briefly for async relay status reports to reach mock server.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let posts = status_posts.lock();
+            let have_inline = posts
+                .iter()
+                .any(|p| p["transfer_id"] == "tx-in-inline" && p["status"] == "completed");
+            let have_consent = posts
+                .iter()
+                .any(|p| p["transfer_id"] == "tx-in-consent" && p["status"] == "completed");
+            let have_chunked = posts
+                .iter()
+                .any(|p| p["transfer_id"] == "tx-in-chunked" && p["status"] == "completed");
+            if have_inline && have_consent && have_chunked {
+                break;
+            }
+            drop(posts);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        {
+            let posts = status_posts.lock();
+            assert!(
+                posts
+                    .iter()
+                    .any(|p| p["transfer_id"] == "tx-in-inline" && p["status"] == "completed")
+            );
+            assert!(
+                posts
+                    .iter()
+                    .any(|p| p["transfer_id"] == "tx-in-consent" && p["status"] == "completed")
+            );
+            assert!(
+                posts
+                    .iter()
+                    .any(|p| p["transfer_id"] == "tx-in-chunked" && p["status"] == "completed")
+            );
+            assert!(
+                !posts.iter().any(|p| p["transfer_id"] == "tx-in-bare"),
+                "bare offer must never report completed to relay"
+            );
+        }
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn mobile_v8_p1_12_clipboard_incoming_concealed_skip_and_event_propagation() {
+        let server_pushed = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let sp_c = Arc::clone(&server_pushed);
+
+        let secret = "bank-otp-424242";
+        let secret_b64 = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
+        let secret_sha = crate::clipboard::sha256_hex(secret.as_bytes());
+        let hist_wire = json!({
+            "id": "cb-hist-secret",
+            "source_device_id": "65f100000000000000000099",
+            "source_device_name": "MacBook Pro",
+            "kind": "text",
+            "content_b64": secret_b64,
+            "size_bytes": secret.len(),
+            "sha256": secret_sha,
+            "created_at_ms": 1_735_300_000_000u64,
+            "concealed": true,
+        });
+        let hist_wire_srv = hist_wire.clone();
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            match (method, path) {
+                ("GET", "/api/account/clipboard/history") => (
+                    200,
+                    "application/json",
+                    json!({ "items": [hist_wire_srv] }).to_string(),
+                ),
+                ("POST", "/api/account/clipboard/push") => {
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    sp_c.lock().push(req.clone());
+                    (
+                        200,
+                        "application/json",
+                        json!({ "item": req, "delivered_devices": 1 }).to_string(),
+                    )
+                }
+                _ => (404, "application/json", json!({"error": "not found"}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        let ws_gen = handle.control.set_test_ws_session(Some("acc-v8"));
+
+        // 1. Default skip_concealed=true skips incoming WS `concealed: true` & REST history!
+        handle
+            .control
+            .dispatch_test_clipboard_sync("acc-v8", ws_gen, hist_wire.clone());
+        assert!(
+            !events.lock().iter().any(|e| e["type"] == "clipboard_synced"),
+            "concealed WS item must not emit clipboard_synced when skip_concealed=true"
+        );
+        let hist0 = invoke_ok(&handle, "clipboard.history", json!({}));
+        assert!(hist0["items"].as_array().unwrap().is_empty());
+
+        // 2. With skip_concealed=false, incoming WS `concealed: true` IS preserved and emitted
+        //    with `"concealed": true` (NEVER hardcoded `false`)!
+        let _ = invoke_ok(
+            &handle,
+            "clipboard.config_set",
+            json!({ "enabled": true, "skip_concealed": false }),
+        );
+        handle
+            .control
+            .dispatch_test_clipboard_sync("acc-v8", ws_gen, hist_wire);
+        let synced_ev = events
+            .lock()
+            .iter()
+            .find(|e| e["type"] == "clipboard_synced")
+            .cloned()
+            .expect("expected clipboard_synced when skip_concealed=false");
+        assert_eq!(synced_ev["concealed"], true);
+        assert_eq!(synced_ev["item"]["concealed"], true);
+        assert!(synced_ev.get("text").is_none());
+        assert_eq!(synced_ev["item"]["text"], secret);
+
+        // 3. Outbound push with concealed=true when skip_concealed=false preserves `concealed: true`.
+        let pushed = invoke_ok(
+            &handle,
+            "clipboard.push",
+            json!({
+                "content_type": "text/plain",
+                "text": "explicit-concealed-push",
+                "concealed": true,
+            }),
+        );
+        assert_eq!(pushed["ok"], true);
+        assert_eq!(server_pushed.lock()[0]["concealed"], true);
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[cfg(feature = "rc-webrtc")]
+    #[test]
+    fn mobile_v8_p1_16_rc_stop_viewer_session_scoped_preserves_newer_session() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let ws_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let _ = port_tx.send(port);
+
+                let seq = Arc::new(AtomicU64::new(0));
+                let mut stop_rx = stop_rx;
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((tcp, _)) = accepted else { break };
+                            let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            tokio::spawn(async move {
+                                let Ok(ws) = accept_async(tcp).await else { return };
+                                let (mut w, mut r) = ws.split();
+                                let sid = format!("65f10000000000000000000{n}");
+                                while let Some(Ok(Message::Text(txt))) = r.next().await {
+                                    let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) else {
+                                        continue;
+                                    };
+                                    if v["t"] == "rc:session.request" {
+                                        let created = json!({
+                                            "t": "rc:session.created",
+                                            "session_id": sid,
+                                            "agent_id": v["agent_id"],
+                                            "permissions": "VIEW",
+                                        });
+                                        let _ = w.send(Message::text(created.to_string())).await;
+                                    } else if v["t"] == "rc:terminate" {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        let port = port_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+
+        let target_agent = "65f100000000000000000088";
+        let s1 = invoke_ok(
+            &handle,
+            "rc.start_viewer",
+            json!({ "target_agent_id": target_agent }),
+        );
+        let sid1 = s1["session_id"].as_str().unwrap().to_string();
+
+        // Replace with a newer viewer session `sid2`.
+        let s2 = invoke_ok(
+            &handle,
+            "rc.start_viewer",
+            json!({ "target_agent_id": target_agent }),
+        );
+        let sid2 = s2["session_id"].as_str().unwrap().to_string();
+        assert_ne!(sid1, sid2);
+
+        // Delayed teardown for stale `sid1` MUST return `stopped: false, reason: "session_mismatch"`
+        // and leave `sid2` untouched!
+        let stale_stop = invoke_ok(
+            &handle,
+            "rc.stop_viewer",
+            json!({ "session_id": sid1 }),
+        );
+        assert_eq!(stale_stop["ok"], true);
+        assert_eq!(stale_stop["stopped"], false);
+        assert_eq!(stale_stop["reason"], "session_mismatch");
+        assert_eq!(stale_stop["active_session_id"], sid2);
+        assert_eq!(
+            handle.rt.block_on(handle.rc.active_viewer_session_id()).as_deref(),
+            Some(sid2.as_str())
+        );
+
+        // Stopping with matching `sid2` stops the active session cleanly.
+        let good_stop = invoke_ok(
+            &handle,
+            "rc.stop_viewer",
+            json!({ "session_id": sid2 }),
+        );
+        assert_eq!(good_stop["ok"], true);
+        assert_eq!(good_stop["stopped"], true);
+        assert_eq!(good_stop["session_id"], sid2);
+        assert_eq!(
+            handle.rt.block_on(handle.rc.active_viewer_session_id()),
+            None
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = ws_thread.join();
+    }
+
+    // ─── Phase-3A Mobile Core R3 Final Closure Regression Tests (P1-01..P1-21) ───
+
+    #[test]
+    fn r3_p1_01_handle_table_concurrent_destroy_and_double_destroy_safe() {
+        let tmp = TempDir::new().unwrap();
+        let dir = CString::new(tmp.path().to_str().unwrap()).unwrap();
+        let os = CString::new("ios").unwrap();
+        let profile = CString::new("ios_extension").unwrap();
+
+        let h = mh_mobile_create(
+            dir.as_ptr(),
+            os.as_ptr(),
+            profile.as_ptr(),
+            Some(test_protect_cb),
+            Some(test_event_cb),
+            std::ptr::null_mut(),
+        );
+        assert!(!h.is_null());
+        let handle_addr = h as usize;
+
+        // Hammer the handle concurrently with invoke_json, vpn_stop, and repeated destroy!
+        let mut threads = Vec::new();
+        for tid in 0..6usize {
+            threads.push(std::thread::spawn(move || {
+                let ptr = handle_addr as *mut MhMobileHandle;
+                for i in 0..25usize {
+                    if tid == 0 && i == 5 {
+                        mh_mobile_destroy(ptr);
+                    } else if tid == 1 && i == 6 {
+                        mh_mobile_destroy(ptr);
+                    } else {
+                        let m = CString::new("vpn.status").unwrap();
+                        let p = CString::new("{}").unwrap();
+                        let out = mh_mobile_invoke_json(ptr, m.as_ptr(), p.as_ptr());
+                        assert!(!out.is_null());
+                        mh_mobile_free_string(out);
+                        let _ = mh_mobile_vpn_stop(ptr);
+                    }
+                }
+            }));
+        }
+        for th in threads {
+            th.join().expect("concurrent FFI calls + destroy must never crash or UAF");
+        }
+
+        // Triple/quadruple destroy is strictly idempotent.
+        mh_mobile_destroy(h);
+        mh_mobile_destroy(h);
+
+        // Post-destroy calls fail cleanly via handle table lookup (never dereferencing freed memory).
+        let after = invoke_and_parse(h, "vpn.status", "{}");
+        assert_eq!(after["ok"], false);
+        assert_eq!(after["error"]["code"], "invalid_argument");
+        assert_eq!(mh_mobile_vpn_stop(h), -1);
+        assert_eq!(mh_mobile_rc_viewer_request_keyframe(h), -1);
+
+        // Unknown arbitrary handle token also fails cleanly.
+        let bogus = 0xDEAD_BEE8usize as *mut MhMobileHandle;
+        assert_eq!(mh_mobile_vpn_stop(bogus), -1);
+        mh_mobile_destroy(bogus);
+    }
+
+    #[cfg(feature = "rc-webrtc")]
+    #[test]
+    fn r3_p1_02_account_switch_and_sign_out_stop_active_rc_sessions() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let ws_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let _ = port_tx.send(port);
+                let seq = Arc::new(AtomicU64::new(0));
+                let mut stop_rx = stop_rx;
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((tcp, _)) = accepted else { break };
+                            let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            tokio::spawn(async move {
+                                let Ok(ws) = accept_async(tcp).await else { return };
+                                let (mut w, mut r) = ws.split();
+                                let sid = format!("65f10000000000000000010{n}");
+                                while let Some(Ok(Message::Text(txt))) = r.next().await {
+                                    let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) else {
+                                        continue;
+                                    };
+                                    if v["t"] == "rc:session.request" {
+                                        let created = json!({
+                                            "t": "rc:session.created",
+                                            "session_id": sid,
+                                            "agent_id": v["agent_id"],
+                                            "permissions": "VIEW",
+                                        });
+                                        let _ = w.send(Message::text(created.to_string())).await;
+                                    } else if v["t"] == "rc:terminate" {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        let port = port_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+        // Add second account `acc-b`.
+        handle
+            .store
+            .upsert_account(
+                crate::types::AccountProfile {
+                    id: "acc-b".into(),
+                    label: "Account B".into(),
+                    server_url: format!("http://127.0.0.1:{port}"),
+                    user_id: Some("uid-b".into()),
+                    tenant_id: Some("65f100000000000000000002".into()),
+                    user_access_token: Some("tok-b".into()),
+                    agent_id: Some("65f100000000000000000022".into()),
+                    agent_token: Some("atok-b".into()),
+                    machine_id: "m-b".into(),
+                    device_name: "PhoneB".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+
+        let target_agent = "65f100000000000000000088";
+        let _ = invoke_ok(
+            &handle,
+            "rc.start_viewer",
+            json!({ "target_agent_id": target_agent }),
+        );
+        assert!(handle.rt.block_on(handle.rc.active_viewer_session_id()).is_some());
+
+        // Switching account MUST automatically stop active RC viewer session!
+        let _ = invoke_ok(&handle, "auth.switch_account", json!({ "account_id": "acc-b" }));
+        assert_eq!(
+            handle.rt.block_on(handle.rc.active_viewer_session_id()),
+            None,
+            "active RC viewer must be stopped on auth.switch_account"
+        );
+
+        // Start viewer again under `acc-b`, then sign out -> MUST stop RC viewer session!
+        let _ = invoke_ok(
+            &handle,
+            "rc.start_viewer",
+            json!({ "target_agent_id": target_agent }),
+        );
+        assert!(handle.rt.block_on(handle.rc.active_viewer_session_id()).is_some());
+        let _ = invoke_ok(&handle, "auth.sign_out", json!({}));
+        assert_eq!(
+            handle.rt.block_on(handle.rc.active_viewer_session_id()),
+            None,
+            "active RC viewer must be stopped on auth.sign_out"
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = ws_thread.join();
+    }
+
+    #[test]
+    fn r3_p1_05_deferred_resume_verifies_full_sha256_before_sending_chunk_0() {
+        let chunks_received = Arc::new(AtomicU64::new(0));
+        let status_by_tid = Arc::new(parking_lot::Mutex::new(HashMap::<String, Value>::new()));
+        let cc = Arc::clone(&chunks_received);
+        let sc = Arc::clone(&status_by_tid);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            match (method, path) {
+                ("POST", "/api/account/quick-drop/relay") => {
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    let action = req["action"].as_str().unwrap_or("");
+                    let tid = req["transfer_id"].as_str().unwrap().to_string();
+                    let total = req["bytes_total"].as_u64().unwrap_or(0);
+                    let resp = match action {
+                        "offer" => json!({
+                            "ok": true,
+                            "transfer_id": tid,
+                            "delivered": true,
+                            "requires_receiver_consent": true,
+                            "status": "awaiting_accept",
+                            "bytes_sent": 0,
+                            "bytes_total": total,
+                        }),
+                        "chunk" => {
+                            cc.fetch_add(1, Ordering::SeqCst);
+                            json!({ "ok": true, "transfer_id": tid, "status": "sending" })
+                        }
+                        _ => json!({ "ok": true, "transfer_id": tid, "status": "sending" }),
+                    };
+                    sc.lock().insert(tid, resp.clone());
+                    (200, "application/json", resp.to_string())
+                }
+                ("GET", p) if p.starts_with("/api/account/quick-drop/relay/") => {
+                    let tid = p.trim_start_matches("/api/account/quick-drop/relay/");
+                    let rec = sc
+                        .lock()
+                        .get(tid)
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "status": "awaiting_accept" }));
+                    (200, "application/json", rec.to_string())
+                }
+                _ => (404, "application/json", json!({"error": "not found"}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(port, events);
+        let target_dev = "65f100000000000000000088";
+        let file_size = 5 * 1024 * 1024;
+        let big_file = dir.path().join("tamper_same_size.bin");
+        let mut orig = vec![0x33u8; file_size];
+        std::fs::write(&big_file, &orig).unwrap();
+
+        let offer = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "transfer_id": "tx-p1-05-tamper",
+                "kind": "file",
+                "file_path": big_file.to_str().unwrap(),
+            }),
+        );
+        assert_eq!(offer["status"], "awaiting_accept");
+
+        // Mutate the LAST byte only (same exact byte length!) before receiver accepts.
+        orig[file_size - 1] ^= 0xFF;
+        std::fs::write(&big_file, &orig).unwrap();
+
+        status_by_tid.lock().insert(
+            "tx-p1-05-tamper".to_string(),
+            json!({
+                "ok": true,
+                "transfer_id": "tx-p1-05-tamper",
+                "status": "accepted",
+                "bytes_sent": 0,
+                "bytes_total": file_size,
+            }),
+        );
+
+        let err = invoke_err(
+            &handle,
+            "quickdrop.resume_chunks",
+            json!({ "transfer_id": "tx-p1-05-tamper" }),
+        );
+        assert_eq!(err["code"], "protocol_error");
+        assert!(err["message"].as_str().unwrap().contains("sha256 changed"));
+        assert_eq!(
+            chunks_received.load(Ordering::SeqCst),
+            0,
+            "ZERO chunks (not even chunk 0) may be transmitted if reopened file SHA-256 changed!"
+        );
+        assert_eq!(
+            handle.quickdrop.get_transfer("tx-p1-05-tamper").unwrap().status,
+            "failed"
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r3_p1_07_read_error_releases_claim_and_unexpected_eof_fails_terminally() {
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            if method == "POST" && path == "/api/account/quick-drop/relay" {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                let tid = req["transfer_id"].as_str().unwrap_or("");
+                (
+                    200,
+                    "application/json",
+                    json!({ "ok": true, "transfer_id": tid, "status": "sending" }).to_string(),
+                )
+            } else {
+                (404, "application/json", json!({}).to_string())
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        let acc = handle.store.active_account().unwrap();
+        let acc_gen = handle.account_generation.load(Ordering::SeqCst);
+
+        // Part A: RAII claim guard releases `streaming_active` on early drop!
+        let tid_guard = "tx-p1-07-guard";
+        handle.quickdrop.register_transfer(
+            tid_guard,
+            "65f100000000000000000088",
+            "file",
+            "sending",
+            0,
+            1024,
+            None,
+        );
+        handle.quickdrop.register_pending_outgoing(PendingOutgoingChunkedTransfer {
+            transfer_id: tid_guard.into(),
+            file_path: dir.path().join("x.bin"),
+            target_device_id: "65f100000000000000000088".into(),
+            kind: "file".into(),
+            total_chunks: 1,
+            bytes_total: 1024,
+            sha256: "b".repeat(64),
+            account_id: acc.id.clone(),
+            account_generation: acc_gen,
+            next_chunk_index: 0,
+            bytes_sent: 0,
+            receiver_accepted: true,
+            streaming_active: false,
+            created_at_ms: 1,
+        });
+        assert!(handle.quickdrop.claim_pending_outgoing(tid_guard).is_some());
+        assert!(!handle.quickdrop.has_accepted_unclaimed_pending_outgoing(tid_guard));
+        {
+            let _guard = PendingOutgoingClaimGuard::new(&handle.quickdrop, tid_guard);
+            // Drop without finish() simulates I/O read error early exit!
+        }
+        assert!(
+            handle.quickdrop.has_accepted_unclaimed_pending_outgoing(tid_guard),
+            "RAII drop guard must release streaming_active claim on early exit"
+        );
+
+        // Part B: Unexpected EOF before declared `bytes_total` fails terminally (NEVER returns Ok("sending"))!
+        let eof_file = dir.path().join("short.bin");
+        std::fs::write(&eof_file, vec![0x77u8; 512]).unwrap();
+        let opened = Arc::new(std::sync::Mutex::new(std::fs::File::open(&eof_file).unwrap()));
+        let tid_eof = "tx-p1-07-eof";
+        let tok = handle.quickdrop.register_transfer(
+            tid_eof,
+            "65f100000000000000000088",
+            "file",
+            "sending",
+            0,
+            4096,
+            None,
+        );
+        let res = handle.rt.block_on(stream_outgoing_chunks_loop(
+            &handle.control,
+            &handle.quickdrop,
+            &handle.store,
+            &handle.account_generation,
+            &handle.event_cb,
+            &acc,
+            acc_gen,
+            tid_eof,
+            "65f100000000000000000088",
+            "file",
+            &eof_file,
+            Some(opened),
+            0,
+            2,
+            0,
+            4096,
+            &"c".repeat(64),
+            &tok,
+        ));
+        assert!(res.is_err(), "unexpected EOF must return Err, not nonterminal Ok");
+        assert_eq!(handle.quickdrop.get_transfer(tid_eof).unwrap().status, "failed");
+        assert!(
+            events
+                .lock()
+                .iter()
+                .any(|e| e["type"] == "quickdrop_status" && e["transfer_id"] == tid_eof && e["status"] == "failed")
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r3_p1_09_respond_awaiting_chunks_never_reports_completed_from_relay() {
+        // Relay lies and returns `status: "completed"` on `action: "accept"` for a chunked offer.
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            if method == "POST" && path == "/api/account/quick-drop/relay" {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                let tid = req["transfer_id"].as_str().unwrap_or("");
+                (
+                    200,
+                    "application/json",
+                    json!({ "ok": true, "transfer_id": tid, "status": "completed" }).to_string(),
+                )
+            } else {
+                (404, "application/json", json!({}).to_string())
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+        handle.quickdrop.update_config(None, Some(false), None).unwrap();
+        let ws_gen = handle.control.set_test_ws_session(Some("acc-v8"));
+        handle.control.dispatch_test_quick_drop_signal(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "action": "offer",
+                "transfer_id": "tx-p1-09-chunked",
+                "is_own_device": false,
+                "kind": "file",
+                "file_name": "big.bin",
+                "bytes_total": 4096,
+                "sha256": "d".repeat(64),
+                "chunked": true,
+                "total_chunks": 2,
+                "chunk_size": 2048,
+            }),
+        );
+
+        let resp = invoke_ok(
+            &handle,
+            "quickdrop.respond",
+            json!({ "transfer_id": "tx-p1-09-chunked", "accept": true }),
+        );
+        assert_eq!(
+            resp["status"], "sending",
+            "quickdrop.respond awaiting chunks MUST NOT report completed even if relay says completed"
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r3_p1_12_quickdrop_async_status_and_respond_fenced_by_account_generation() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let ent_c = Arc::clone(&entered);
+        let rel_c = Arc::clone(&release);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, _body| {
+            if method == "GET" && path == "/api/account/quick-drop/relay/tx-shared-id" {
+                ent_c.store(true, Ordering::SeqCst);
+                while !rel_c.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                (
+                    200,
+                    "application/json",
+                    json!({
+                        "ok": true,
+                        "transfer_id": "tx-shared-id",
+                        "status": "completed",
+                        "bytes_sent": 100,
+                        "bytes_total": 100,
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "application/json", json!({}).to_string())
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        handle
+            .store
+            .upsert_account(
+                crate::types::AccountProfile {
+                    id: "acc-b".into(),
+                    label: "Account B".into(),
+                    server_url: format!("http://127.0.0.1:{port}"),
+                    user_id: Some("uid-b".into()),
+                    tenant_id: Some("65f100000000000000000002".into()),
+                    user_access_token: Some("tok-b".into()),
+                    agent_id: Some("65f100000000000000000022".into()),
+                    agent_token: Some("atok-b".into()),
+                    machine_id: "m-b".into(),
+                    device_name: "PhoneB".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        let handle = Arc::new(handle);
+
+        let h_bg = Arc::clone(&handle);
+        let poll_thread = std::thread::spawn(move || {
+            h_bg.invoke_json(
+                "quickdrop.status",
+                &json!({ "transfer_id": "tx-shared-id" }).to_string(),
+            )
+        });
+
+        // Wait until Account A's HTTP status poll is in flight.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(entered.load(Ordering::SeqCst));
+
+        // Switch to Account B and register a same-ID transfer under Account B!
+        let _ = invoke_ok(&handle, "auth.switch_account", json!({ "account_id": "acc-b" }));
+        handle.quickdrop.register_transfer(
+            "tx-shared-id",
+            "65f100000000000000000088",
+            "file",
+            "awaiting_accept",
+            0,
+            2048,
+            None,
+        );
+
+        // Release Account A's delayed status response.
+        release.store(true, Ordering::SeqCst);
+        let raw_res = poll_thread.join().unwrap();
+        let env: Value = serde_json::from_str(&raw_res).unwrap();
+        assert_eq!(env["ok"], false, "stale cross-account quickdrop.status must fail");
+        assert_eq!(env["error"]["code"], "auth_error");
+        // Account B's transfer with the same ID MUST remain completely untouched!
+        let snap_b = handle.quickdrop.get_transfer("tx-shared-id").unwrap();
+        assert_eq!(snap_b.status, "awaiting_accept");
+        assert_eq!(snap_b.bytes_total, 2048);
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r3_p1_16_clipboard_rest_history_and_ws_commit_fenced_across_account_switch() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let ent_c = Arc::clone(&entered);
+        let rel_c = Arc::clone(&release);
+
+        let secret_a = "account-A-private-clipboard";
+        let secret_a_b64 = base64::engine::general_purpose::STANDARD.encode(secret_a.as_bytes());
+        let secret_a_sha = crate::clipboard::sha256_hex(secret_a.as_bytes());
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, _body| {
+            if method == "GET" && path == "/api/account/clipboard/history" {
+                ent_c.store(true, Ordering::SeqCst);
+                while !rel_c.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                (
+                    200,
+                    "application/json",
+                    json!({
+                        "items": [{
+                            "id": "cb-from-a",
+                            "source_device_id": "65f100000000000000000099",
+                            "source_device_name": "MacA",
+                            "kind": "text",
+                            "content_b64": secret_a_b64,
+                            "size_bytes": secret_a.len(),
+                            "sha256": secret_a_sha,
+                            "created_at_ms": 1_735_700_000_000u64
+                        }]
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "application/json", json!({}).to_string())
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+        handle
+            .store
+            .upsert_account(
+                crate::types::AccountProfile {
+                    id: "acc-b".into(),
+                    label: "Account B".into(),
+                    server_url: format!("http://127.0.0.1:{port}"),
+                    user_id: Some("uid-b".into()),
+                    tenant_id: Some("65f100000000000000000002".into()),
+                    user_access_token: Some("tok-b".into()),
+                    agent_id: Some("65f100000000000000000022".into()),
+                    agent_token: Some("atok-b".into()),
+                    machine_id: "m-b".into(),
+                    device_name: "PhoneB".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        let handle = Arc::new(handle);
+
+        let h_bg = Arc::clone(&handle);
+        let hist_thread = std::thread::spawn(move || {
+            h_bg.invoke_json("clipboard.pull_latest", "{}")
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(entered.load(Ordering::SeqCst));
+
+        // Switch to Account B while Account A's REST history fetch is in flight.
+        let _ = invoke_ok(&handle, "auth.switch_account", json!({ "account_id": "acc-b" }));
+        release.store(true, Ordering::SeqCst);
+
+        let pull_raw = hist_thread.join().unwrap();
+        let pull_env: Value = serde_json::from_str(&pull_raw).unwrap();
+        assert_eq!(pull_env["ok"], true);
+        assert!(
+            pull_env["result"]["item"].is_null(),
+            "stale Account A pull_latest MUST return null after account switch"
+        );
+        assert!(
+            handle.clipboard.history(None).is_empty(),
+            "Account B's clipboard ring MUST remain empty after Account A's delayed history response"
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r3_p1_18_account_switch_and_sign_out_clear_vpn_profile_and_fence_delayed_apply() {
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(1, events);
+        handle
+            .store
+            .upsert_account(
+                crate::types::AccountProfile {
+                    id: "acc-b".into(),
+                    label: "Account B".into(),
+                    server_url: "http://127.0.0.1:1".into(),
+                    user_id: Some("uid-b".into()),
+                    tenant_id: Some("65f100000000000000000002".into()),
+                    user_access_token: Some("tok-b".into()),
+                    agent_id: Some("65f100000000000000000022".into()),
+                    agent_token: Some("atok-b".into()),
+                    machine_id: "m-b".into(),
+                    device_name: "PhoneB".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+
+        let compiled_a = VpnEngine::parse_and_compile_subscription(
+            "trojan://passA@198.51.100.11:443?sni=a.example.com#NodeAccA\n",
+        )
+        .unwrap();
+        let mut st_a = SubscriptionsState::default();
+        st_a.active_subscription_id = "sub-a".into();
+        st_a.custom_subscriptions.push(CustomSubscriptionEntry {
+            id: "sub-a".into(),
+            name: "Sub A".into(),
+            url: "https://a.example.com/sub".into(),
+            enabled: true,
+            update_interval_hours: 12,
+            updated_at_ms: 1,
+            last_synced_ms: Some(1),
+            node_count: 1,
+            last_error: None,
+        });
+        st_a.compiled_custom_profiles
+            .insert("sub-a".into(), compiled_a.clone());
+        handle.subscriptions.save_state("acc-v8", st_a).unwrap();
+
+        let gen_a = handle.account_generation.load(Ordering::SeqCst);
+        handle
+            .rt
+            .block_on(handle.apply_active_subscription_to_engine("acc-v8", gen_a));
+        assert!(handle
+            .store
+            .vpn_config()
+            .compiled_profile_json
+            .as_deref()
+            .is_some_and(|s| s.contains("NodeAccA")));
+        assert!(
+            handle
+                .vpn
+                .list_groups_and_outbounds()
+                .to_string()
+                .contains("NodeAccA")
+        );
+
+        // 1. Switching to Account B clears persisted AND running VPN profile!
+        let _ = invoke_ok(&handle, "auth.switch_account", json!({ "account_id": "acc-b" }));
+        assert!(
+            handle.store.vpn_config().compiled_profile_json.is_none(),
+            "persisted compiled_profile_json MUST be cleared on account switch"
+        );
+        let reloaded = ConfigStore::open(dir.path()).unwrap();
+        assert!(reloaded.vpn_config().compiled_profile_json.is_none());
+        assert!(
+            !handle
+                .vpn
+                .list_groups_and_outbounds()
+                .to_string()
+                .contains("NodeAccA"),
+            "running VpnEngine MUST drop Account A's profile on account switch"
+        );
+
+        // 2. Delayed `apply_active_subscription_to_engine` from Account A's stale generation
+        //    MUST NOT reinstall Account A's profile onto Account B!
+        handle
+            .rt
+            .block_on(handle.apply_active_subscription_to_engine("acc-v8", gen_a));
+        assert!(handle.store.vpn_config().compiled_profile_json.is_none());
+        assert!(
+            !handle
+                .vpn
+                .list_groups_and_outbounds()
+                .to_string()
+                .contains("NodeAccA")
+        );
+
+        // 3. Sign-out also clears persisted & running VPN profile.
+        let mut cfg_b = handle.store.vpn_config();
+        cfg_b.compiled_profile_json = Some(compiled_a);
+        handle.store.set_vpn_config(cfg_b).unwrap();
+        let _ = invoke_ok(&handle, "auth.sign_out", json!({}));
+        assert!(handle.store.vpn_config().compiled_profile_json.is_none());
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn r3_p1_20_subscription_uncached_disabled_and_409_cas_delta_retry() {
+        let put_revs_seen = Arc::new(parking_lot::Mutex::new(Vec::<Option<u64>>::new()));
+        let conflict_once = Arc::new(AtomicBool::new(true));
+        let server_state = Arc::new(parking_lot::Mutex::new(json!({
+            "revision": 5,
+            "prefs_revision": 2,
+            "active_subscription_id": "auto",
+            "custom_subscriptions": [],
+            "auto_profile": {
+                "subscription_id": "65f100000000000000000077",
+                "label": "MeshHarbor Pro",
+                "revision": 3,
+                "allowed": true,
+                "userinfo": { "upload": 0, "download": 0, "total": 10000, "expire": 0 },
+                "confirmed_ip_groups": [],
+                "nodes": [{
+                    "name": "AutoTokyo",
+                    "server": "1.2.3.4",
+                    "port": 443,
+                    "protocol": {
+                        "kind": "ss2022",
+                        "cipher": "2022-blake3-aes-256-gcm",
+                        "server_psk_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                        "user_psk_b64": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+                    }
+                }]
+            }
+        })));
+        let st_c = Arc::clone(&server_state);
+        let revs_c = Arc::clone(&put_revs_seen);
+        let conf_c = Arc::clone(&conflict_once);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            match (method, path) {
+                ("GET", "/api/agent/self/vpn/subscriptions") => {
+                    (200, "application/json", st_c.lock().clone().to_string())
+                }
+                ("PUT", "/api/agent/self/vpn/subscriptions") => {
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    let exp_rev = req.get("expected_revision").and_then(Value::as_u64);
+                    revs_c.lock().push(exp_rev);
+                    let mut g = st_c.lock();
+                    let cur_rev = g["prefs_revision"].as_u64().unwrap_or(0);
+                    // On the first upsert of `sub-local`, simulate an intervening edit (`sub-remote`)
+                    // by another device that bumped `prefs_revision` from 2 -> 3 and returns 409!
+                    let has_local = req["custom_subscriptions"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|c| c["id"] == "sub-local"));
+                    if has_local && conf_c.swap(false, Ordering::SeqCst) {
+                        g["custom_subscriptions"].as_array_mut().unwrap().push(json!({
+                            "id": "sub-remote",
+                            "name": "From Desktop",
+                            "url": "https://remote.example.com/sub.yaml",
+                            "enabled": true,
+                            "update_interval_hours": 12,
+                            "updated_at_ms": 999
+                        }));
+                        g["prefs_revision"] = json!(cur_rev + 1);
+                        return (
+                            409,
+                            "application/json",
+                            json!({ "error": "revision conflict" }).to_string(),
+                        );
+                    }
+                    if let Some(er) = exp_rev
+                        && er != cur_rev
+                    {
+                        return (
+                            409,
+                            "application/json",
+                            json!({ "error": "stale expected_revision" }).to_string(),
+                        );
+                    }
+                    g["active_subscription_id"] = req["active_subscription_id"].clone();
+                    g["custom_subscriptions"] = req["custom_subscriptions"].clone();
+                    g["prefs_revision"] = json!(cur_rev + 1);
+                    (200, "application/json", g.to_string())
+                }
+                ("GET", "/broken-feed") => (500, "text/plain", "upstream error".to_string()),
+                _ => (404, "application/json", json!({}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+
+        // 1. Sync `auto` -> `AutoTokyo` is now active in compiled_profile_json.
+        let _ = invoke_ok(&handle, "vpn.subscriptions_sync", json!({}));
+        assert!(handle
+            .store
+            .vpn_config()
+            .compiled_profile_json
+            .as_deref()
+            .is_some_and(|s| s.contains("AutoTokyo")));
+
+        // 2. Upsert disabled custom profile -> selecting it MUST fail closed!
+        let _ = invoke_ok(
+            &handle,
+            "vpn.subscriptions_upsert",
+            json!({
+                "id": "sub-disabled",
+                "name": "Disabled Sub",
+                "url": format!("http://127.0.0.1:{port}/broken-feed"),
+                "enabled": false
+            }),
+        );
+        let sel_disabled = invoke_err(
+            &handle,
+            "vpn.subscriptions_select",
+            json!({ "profile_id": "sub-disabled" }),
+        );
+        assert_eq!(sel_disabled["code"], "invalid_argument");
+
+        // 3. Upsert enabled custom profile with unreachable feed -> selecting it MUST clear
+        //    previous `AutoTokyo` profile rather than silently leaving `AutoTokyo` active!
+        let _ = invoke_ok(
+            &handle,
+            "vpn.subscriptions_upsert",
+            json!({
+                "id": "sub-uncached",
+                "name": "Uncached Broken",
+                "url": format!("http://127.0.0.1:{port}/broken-feed"),
+                "enabled": true
+            }),
+        );
+        let sel_uncached = invoke_ok(
+            &handle,
+            "vpn.subscriptions_select",
+            json!({ "profile_id": "sub-uncached" }),
+        );
+        assert_eq!(sel_uncached["active_subscription_id"], "sub-uncached");
+        assert!(
+            handle.store.vpn_config().compiled_profile_json.is_none(),
+            "selecting uncached custom profile MUST NOT silently leave previous auto profile active"
+        );
+
+        // 4. HTTP 409 CAS conflict retry MUST re-fetch, merge intervening `sub-remote`, and
+        //    resubmit WITH the refreshed `expected_revision` (preserving BOTH subscriptions)!
+        put_revs_seen.lock().clear();
+        let upserted = invoke_ok(
+            &handle,
+            "vpn.subscriptions_upsert",
+            json!({
+                "id": "sub-local",
+                "name": "Local Mobile",
+                "url": "https://local.example.com/sub.yaml",
+                "enabled": true
+            }),
+        );
+        let ids: Vec<String> = upserted["custom_subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            ids.contains(&"sub-remote".to_string()),
+            "intervening remote edit must be preserved on 409 retry; got {ids:?}"
+        );
+        assert!(
+            ids.contains(&"sub-local".to_string()),
+            "local delta must be applied on 409 retry; got {ids:?}"
+        );
+        let revs = put_revs_seen.lock().clone();
+        assert_eq!(revs.len(), 2, "expected initial PUT + 1 CAS retry PUT");
+        assert!(
+            revs[0].is_some() && revs[1].is_some() && revs[1].unwrap() == revs[0].unwrap() + 1,
+            "409 retry MUST send incremented expected_revision, got {revs:?}"
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r3_p1_21_overlay_disconnect_disarms_rc_resume_and_login_disconnects_prior_control() {
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, _body| {
+            match (method, path) {
+                ("POST", "/api/native/device-login") => (
+                    201,
+                    "application/json",
+                    json!({
+                        "device_code": "1234567890123456789012345678901234567890123",
+                        "user_code": "ABCD-EFGH",
+                        "verification_uri": "http://127.0.0.1/device-login",
+                        "verification_uri_complete": "http://127.0.0.1/device-login?code=ABCD-EFGH",
+                        "expires_in": 300,
+                        "interval": 1
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/native/device-login/exchange") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "enrollment_token": "enroll-tok-new",
+                        "expires_in": 600,
+                        "tenant_id": "65f100000000000000000099",
+                        "native_session": {
+                            "access_token": "new-user-tok",
+                            "refresh_token": "new-ref-tok",
+                            "expires_in": 604800,
+                            "user": {
+                                "id": "65f1000000000000000000aa",
+                                "email": "new@example.com",
+                                "email_verified": true
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/agent/enroll") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "agent_id": "65f100000000000000000088",
+                        "tenant_id": "65f100000000000000000099",
+                        "agent_token": "new-agent-tok",
+                        "ephemeral": false,
+                        "personal_device": true
+                    })
+                    .to_string(),
+                ),
+                _ => (404, "application/json", json!({}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+
+        // Part A: Explicit `overlay.disconnect` during RC-host pause disarms auto-reconnect!
+        #[cfg(feature = "rc-webrtc")]
+        {
+            let paused_gen = handle.control.control_generation().wrapping_add(1);
+            handle
+                .control_paused_for_rc_host_gen
+                .store(paused_gen, Ordering::SeqCst);
+            let _ = invoke_ok(&handle, "overlay.disconnect", json!({}));
+            assert_eq!(
+                handle
+                    .control_paused_for_rc_host_gen
+                    .load(Ordering::SeqCst),
+                0,
+                "overlay.disconnect MUST disarm RC-host control WS auto-resume"
+            );
+            let _ = invoke_ok(&handle, "rc.stop_host", json!({}));
+            assert!(
+                !handle.control.is_ws_connected(),
+                "rc.stop_host MUST NOT reconnect control WS after explicit overlay.disconnect"
+            );
+        }
+
+        // Part B: Login that changes the active account disconnects the previous control session!
+        let old_gen = handle.control.set_test_ws_session(Some("acc-v8"));
+        assert!(handle.control.is_ws_session_current("acc-v8", old_gen));
+        let start = invoke_ok(
+            &handle,
+            "auth.start_device_login",
+            json!({ "server_url": format!("http://127.0.0.1:{port}"), "device_name": "PhoneNew" }),
+        );
+        let device_code = start["device_code"].as_str().unwrap().to_string();
+        let _polled = invoke_ok(
+            &handle,
+            "auth.poll_device_login",
+            json!({ "device_code": device_code }),
+        );
+        assert!(
+            !handle.control.is_ws_session_current("acc-v8", old_gen),
+            "account-changing device login MUST disconnect the previous account's control transport"
+        );
+        assert_ne!(handle.store.active_account_id().as_deref(), Some("acc-v8"));
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    // ─── Phase-3A Mobile Core R4 Final Closure Regression Tests ─────────────
+
+    #[test]
+    fn r4_p1_06_initial_chunk_streaming_requires_positive_acceptance_gate() {
+        let chunks_by_tid =
+            Arc::new(parking_lot::Mutex::new(HashMap::<String, Vec<u64>>::new()));
+        let status_by_tid = Arc::new(parking_lot::Mutex::new(HashMap::<String, Value>::new()));
+        let cc = Arc::clone(&chunks_by_tid);
+        let sc = Arc::clone(&status_by_tid);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            match (method, path) {
+                ("POST", "/api/account/quick-drop/relay") => {
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    let action = req["action"].as_str().unwrap_or("");
+                    let tid = req["transfer_id"].as_str().unwrap().to_string();
+                    let total = req["bytes_total"].as_u64().unwrap_or(0);
+                    let resp = match action {
+                        "offer" => match tid.as_str() {
+                            "tx-r4-p1-06-queued" => json!({
+                                "ok": true,
+                                "transfer_id": tid,
+                                "delivered": true,
+                                "requires_receiver_consent": false,
+                                "status": "queued",
+                                "bytes_sent": 0,
+                                "bytes_total": total,
+                            }),
+                            "tx-r4-p1-06-unknown" => json!({
+                                "ok": true,
+                                "transfer_id": tid,
+                                "delivered": true,
+                                "requires_receiver_consent": false,
+                                "status": "mystery_state",
+                                "bytes_sent": 0,
+                                "bytes_total": total,
+                            }),
+                            "tx-r4-p1-06-consent" => json!({
+                                "ok": true,
+                                "transfer_id": tid,
+                                "delivered": true,
+                                "requires_receiver_consent": true,
+                                "status": "sending",
+                                "bytes_sent": 0,
+                                "bytes_total": total,
+                            }),
+                            _ => json!({
+                                "ok": true,
+                                "transfer_id": tid,
+                                "requires_receiver_consent": false,
+                                "status": "accepted",
+                                "bytes_sent": 0,
+                                "bytes_total": total,
+                            }),
+                        },
+                        "chunk" => {
+                            let idx = req["chunk_index"].as_u64().unwrap();
+                            let tc = req["total_chunks"].as_u64().unwrap();
+                            let sent = req["bytes_sent"].as_u64().unwrap();
+                            cc.lock().entry(tid.clone()).or_default().push(idx);
+                            let st = if idx + 1 >= tc { "completed" } else { "sending" };
+                            json!({
+                                "ok": true,
+                                "transfer_id": tid,
+                                "status": st,
+                                "bytes_sent": sent,
+                                "bytes_total": total,
+                            })
+                        }
+                        _ => json!({ "ok": true, "transfer_id": tid, "status": "queued" }),
+                    };
+                    sc.lock().insert(tid, resp.clone());
+                    (200, "application/json", resp.to_string())
+                }
+                ("GET", p) if p.starts_with("/api/account/quick-drop/relay/") => {
+                    let tid = p.trim_start_matches("/api/account/quick-drop/relay/");
+                    let rec = sc
+                        .lock()
+                        .get(tid)
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "status": "queued" }));
+                    (200, "application/json", rec.to_string())
+                }
+                _ => (404, "application/json", json!({}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(port, events);
+        let target_dev = "65f100000000000000000088";
+        let file_size = 5 * 1024 * 1024;
+        let big_file = dir.path().join("r4_p1_06.bin");
+        std::fs::write(&big_file, vec![0x4Au8; file_size]).unwrap();
+
+        // 1. Non-accepted (`queued`), unknown (`mystery_state`), and `requires_receiver_consent: true`
+        //    offers MUST NOT stream chunks immediately and MUST retain pending outgoing!
+        for tid in [
+            "tx-r4-p1-06-queued",
+            "tx-r4-p1-06-unknown",
+            "tx-r4-p1-06-consent",
+        ] {
+            let res = invoke_ok(
+                &handle,
+                "quickdrop.send",
+                json!({
+                    "target_device_id": target_dev,
+                    "transfer_id": tid,
+                    "kind": "file",
+                    "file_path": big_file.to_str().unwrap(),
+                }),
+            );
+            assert_ne!(res["status"], "completed");
+            assert!(
+                chunks_by_tid.lock().get(tid).is_none(),
+                "{tid} MUST NOT stream chunks without explicit positive acceptance"
+            );
+            assert!(
+                handle.quickdrop.has_unclaimed_pending_outgoing(tid),
+                "{tid} MUST be retained in pending_outgoing until positively accepted"
+            );
+        }
+
+        // 2. Once server confirms explicit `accepted` on `tx-r4-p1-06-unknown`, resume streams all 3 chunks!
+        status_by_tid.lock().insert(
+            "tx-r4-p1-06-unknown".to_string(),
+            json!({
+                "ok": true,
+                "transfer_id": "tx-r4-p1-06-unknown",
+                "status": "accepted",
+                "bytes_sent": 0,
+                "bytes_total": file_size,
+            }),
+        );
+        let resumed = invoke_ok(
+            &handle,
+            "quickdrop.resume_chunks",
+            json!({ "transfer_id": "tx-r4-p1-06-unknown" }),
+        );
+        assert_eq!(resumed["status"], "completed");
+        assert_eq!(
+            chunks_by_tid.lock().get("tx-r4-p1-06-unknown").cloned(),
+            Some(vec![0, 1, 2])
+        );
+
+        // 3. Explicit positive `accepted` with `requires_receiver_consent: false` streams immediately!
+        let immediate = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "transfer_id": "tx-r4-p1-06-accepted",
+                "kind": "file",
+                "file_path": big_file.to_str().unwrap(),
+            }),
+        );
+        assert_eq!(immediate["status"], "completed");
+        assert_eq!(
+            chunks_by_tid.lock().get("tx-r4-p1-06-accepted").cloned(),
+            Some(vec![0, 1, 2])
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r4_p1_07_unexpected_eof_terminal_failed_immutable_across_status_poll_and_ws() {
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            if method == "POST" && path == "/api/account/quick-drop/relay" {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                let tid = req["transfer_id"].as_str().unwrap_or("");
+                let sent = req["bytes_sent"].as_u64().unwrap_or(0);
+                (
+                    200,
+                    "application/json",
+                    json!({
+                        "ok": true,
+                        "transfer_id": tid,
+                        "status": "sending",
+                        "bytes_sent": sent,
+                    })
+                    .to_string(),
+                )
+            } else if method == "GET" && path == "/api/account/quick-drop/relay/tx-r4-eof-imm" {
+                // Stale relay falsely claims `completed` after local unexpected EOF failure.
+                (
+                    200,
+                    "application/json",
+                    json!({
+                        "ok": true,
+                        "transfer_id": "tx-r4-eof-imm",
+                        "status": "completed",
+                        "bytes_sent": 4096,
+                        "bytes_total": 4096,
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "application/json", json!({}).to_string())
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        let acc = handle.store.active_account().unwrap();
+        let acc_gen = handle.account_generation.load(Ordering::SeqCst);
+
+        let short_file = dir.path().join("r4_short.bin");
+        std::fs::write(&short_file, vec![0x99u8; 512]).unwrap();
+        let opened = Arc::new(std::sync::Mutex::new(std::fs::File::open(&short_file).unwrap()));
+        let tid = "tx-r4-eof-imm";
+        let tok = handle.quickdrop.register_transfer(
+            tid,
+            "65f100000000000000000088",
+            "file",
+            "sending",
+            0,
+            4096,
+            None,
+        );
+
+        // Trigger unexpected EOF on chunk 1 -> terminal `failed` at bytes_sent=512.
+        let err = handle.rt.block_on(stream_outgoing_chunks_loop(
+            &handle.control,
+            &handle.quickdrop,
+            &handle.store,
+            &handle.account_generation,
+            &handle.event_cb,
+            &acc,
+            acc_gen,
+            tid,
+            "65f100000000000000000088",
+            "file",
+            &short_file,
+            Some(opened),
+            0,
+            2,
+            0,
+            4096,
+            &"f".repeat(64),
+            &tok,
+        ));
+        assert!(err.is_err());
+        assert_eq!(handle.quickdrop.get_transfer(tid).unwrap().status, "failed");
+
+        // Status poll returning `completed` MUST NOT overwrite terminal `failed` or inflate bytes_sent!
+        let polled = invoke_ok(&handle, "quickdrop.status", json!({ "transfer_id": tid }));
+        assert_eq!(polled["ok"], false);
+        assert_eq!(polled["status"], "failed");
+        assert_eq!(polled["bytes_sent"], 512);
+        assert!(polled["error"].as_str().unwrap().contains("unexpected EOF"));
+
+        // WS `completed` / `sending` / `cancel` signals MUST NOT overwrite terminal `failed`!
+        let ws_gen = handle.control.set_test_ws_session(Some("acc-v8"));
+        for sig in [
+            json!({ "action": "status", "transfer_id": tid, "status": "completed", "bytes_sent": 4096, "bytes_total": 4096 }),
+            json!({ "action": "status", "transfer_id": tid, "status": "sending", "bytes_sent": 1024, "bytes_total": 4096 }),
+            json!({ "action": "cancel", "transfer_id": tid }),
+        ] {
+            handle.control.dispatch_test_quick_drop_signal("acc-v8", ws_gen, sig);
+        }
+        let final_snap = handle.quickdrop.get_transfer(tid).unwrap();
+        assert_eq!(final_snap.status, "failed");
+        assert!(final_snap.error.as_deref().unwrap().contains("unexpected EOF"));
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r4_p1_09_untracked_transfer_status_poll_and_ws_never_propagate_relay_completed() {
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, _body| {
+            if method == "GET" && path.starts_with("/api/account/quick-drop/relay/") {
+                let tid = path.trim_start_matches("/api/account/quick-drop/relay/");
+                (
+                    200,
+                    "application/json",
+                    json!({
+                        "ok": true,
+                        "transfer_id": tid,
+                        "status": "completed",
+                        "bytes_sent": 4096,
+                        "bytes_total": 4096,
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "application/json", json!({}).to_string())
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+
+        // 1. Untracked transfer: `quickdrop.status` MUST clamp relay `completed` -> `sending`!
+        let untracked_poll = invoke_ok(
+            &handle,
+            "quickdrop.status",
+            json!({ "transfer_id": "tx-r4-untracked" }),
+        );
+        assert_eq!(untracked_poll["status"], "sending");
+
+        // 2. Untracked transfer: WS `status: completed` MUST emit ZERO completed events!
+        let ws_gen = handle.control.set_test_ws_session(Some("acc-v8"));
+        handle.control.dispatch_test_quick_drop_signal(
+            "acc-v8",
+            ws_gen,
+            json!({
+                "action": "status",
+                "transfer_id": "tx-r4-untracked",
+                "status": "completed",
+                "bytes_sent": 4096,
+                "bytes_total": 4096,
+            }),
+        );
+        assert!(
+            !events
+                .lock()
+                .iter()
+                .any(|e| e["transfer_id"] == "tx-r4-untracked" && e["status"] == "completed"),
+            "untracked transfer MUST NOT emit completed event via WS"
+        );
+
+        // 3. Tracked outgoing transfer STILL propagates relay `completed` via `quickdrop.status`!
+        handle.quickdrop.register_transfer(
+            "tx-r4-tracked-out",
+            "65f100000000000000000088",
+            "file",
+            "sending",
+            0,
+            4096,
+            None,
+        );
+        let tracked_poll = invoke_ok(
+            &handle,
+            "quickdrop.status",
+            json!({ "transfer_id": "tx-r4-tracked-out" }),
+        );
+        assert_eq!(tracked_poll["status"], "completed");
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r4_p1_20_upsert_409_conflict_changing_active_subscription_reconciles_vpn_engine() {
+        let conflict_phase = Arc::new(AtomicU64::new(0));
+        let server_state = Arc::new(parking_lot::Mutex::new(json!({
+            "revision": 5,
+            "prefs_revision": 2,
+            "active_subscription_id": "auto",
+            "custom_subscriptions": [],
+            "auto_profile": {
+                "subscription_id": "65f100000000000000000077",
+                "label": "MeshHarbor Pro",
+                "revision": 3,
+                "allowed": true,
+                "userinfo": { "upload": 0, "download": 0, "total": 10000, "expire": 0 },
+                "confirmed_ip_groups": [],
+                "nodes": [{
+                    "name": "AutoTokyo",
+                    "server": "1.2.3.4",
+                    "port": 443,
+                    "protocol": {
+                        "kind": "ss2022",
+                        "cipher": "2022-blake3-aes-256-gcm",
+                        "server_psk_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                        "user_psk_b64": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+                    }
+                }]
+            }
+        })));
+        let st_c = Arc::clone(&server_state);
+        let phase_c = Arc::clone(&conflict_phase);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            match (method, path) {
+                ("GET", "/api/agent/self/vpn/subscriptions") => {
+                    (200, "application/json", st_c.lock().clone().to_string())
+                }
+                ("PUT", "/api/agent/self/vpn/subscriptions") => {
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    let exp_rev = req.get("expected_revision").and_then(Value::as_u64);
+                    let mut g = st_c.lock();
+                    let cur_rev = g["prefs_revision"].as_u64().unwrap_or(0);
+                    let phase = phase_c.load(Ordering::SeqCst);
+
+                    // Phase 1: Intervening remote device adds `sub-remote` AND switches
+                    // `active_subscription_id` from `auto` -> `sub-remote` (returns 409).
+                    if phase == 1 {
+                        phase_c.store(2, Ordering::SeqCst);
+                        g["custom_subscriptions"].as_array_mut().unwrap().push(json!({
+                            "id": "sub-remote",
+                            "name": "Remote Custom",
+                            "url": "https://remote.example.com/sub.yaml",
+                            "enabled": true,
+                            "update_interval_hours": 12,
+                            "updated_at_ms": 999
+                        }));
+                        g["active_subscription_id"] = json!("sub-remote");
+                        g["prefs_revision"] = json!(cur_rev + 1);
+                        return (
+                            409,
+                            "application/json",
+                            json!({ "error": "conflict: active changed to sub-remote" }).to_string(),
+                        );
+                    }
+                    // Phase 3: Intervening remote device switches `active_subscription_id` back
+                    // to `auto` with updated node `AutoOsaka` (returns 409).
+                    if phase == 3 {
+                        phase_c.store(4, Ordering::SeqCst);
+                        g["active_subscription_id"] = json!("auto");
+                        g["auto_profile"]["nodes"][0]["name"] = json!("AutoOsaka");
+                        g["prefs_revision"] = json!(cur_rev + 1);
+                        return (
+                            409,
+                            "application/json",
+                            json!({ "error": "conflict: active changed to AutoOsaka" }).to_string(),
+                        );
+                    }
+                    if let Some(er) = exp_rev
+                        && er != cur_rev
+                    {
+                        return (
+                            409,
+                            "application/json",
+                            json!({ "error": "stale expected_revision" }).to_string(),
+                        );
+                    }
+                    g["active_subscription_id"] = req["active_subscription_id"].clone();
+                    g["custom_subscriptions"] = req["custom_subscriptions"].clone();
+                    g["prefs_revision"] = json!(cur_rev + 1);
+                    (200, "application/json", g.to_string())
+                }
+                _ => (404, "application/json", json!({}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+
+        // 1. Initial sync loads `AutoTokyo` into ConfigStore & VpnEngine.
+        let _ = invoke_ok(&handle, "vpn.subscriptions_sync", json!({}));
+        assert!(handle
+            .store
+            .vpn_config()
+            .compiled_profile_json
+            .as_deref()
+            .is_some_and(|s| s.contains("AutoTokyo")));
+        assert!(handle
+            .vpn
+            .list_groups_and_outbounds()
+            .to_string()
+            .contains("AutoTokyo"));
+
+        // 2. Upsert enabled non-active `sub-local-1` -> hits 409 that changes active -> `sub-remote`
+        //    (uncached!). Unconditional reconciliation MUST clear stale `AutoTokyo` from store & engine!
+        conflict_phase.store(1, Ordering::SeqCst);
+        let up1 = invoke_ok(
+            &handle,
+            "vpn.subscriptions_upsert",
+            json!({
+                "id": "sub-local-1",
+                "name": "Local One",
+                "url": "https://local1.example.com/sub.yaml",
+                "enabled": true
+            }),
+        );
+        assert_eq!(up1["active_subscription_id"], "sub-remote");
+        assert!(
+            handle.store.vpn_config().compiled_profile_json.is_none(),
+            "stale AutoTokyo profile MUST be cleared after 409 switches active to uncached sub-remote"
+        );
+        assert!(
+            !handle
+                .vpn
+                .list_groups_and_outbounds()
+                .to_string()
+                .contains("AutoTokyo"),
+            "running VpnEngine MUST reconcile away stale AutoTokyo profile after 409 upsert"
+        );
+
+        // 3. Upsert enabled non-active `sub-local-2` -> hits 409 that switches active back -> `auto`
+        //    with new node `AutoOsaka`! Unconditional reconciliation MUST apply `AutoOsaka`!
+        conflict_phase.store(3, Ordering::SeqCst);
+        let up2 = invoke_ok(
+            &handle,
+            "vpn.subscriptions_upsert",
+            json!({
+                "id": "sub-local-2",
+                "name": "Local Two",
+                "url": "https://local2.example.com/sub.yaml",
+                "enabled": true
+            }),
+        );
+        assert_eq!(up2["active_subscription_id"], "auto");
+        assert!(
+            handle
+                .store
+                .vpn_config()
+                .compiled_profile_json
+                .as_deref()
+                .is_some_and(|s| s.contains("AutoOsaka")),
+            "ConfigStore MUST reflect AutoOsaka reconciled from 409 upsert"
+        );
+        assert!(
+            handle
+                .vpn
+                .list_groups_and_outbounds()
+                .to_string()
+                .contains("AutoOsaka"),
+            "running VpnEngine MUST reflect AutoOsaka reconciled from 409 upsert"
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    // ─── Phase-3A Mobile Core R5 Final Closure Regression Tests ─────────────
+
+    #[test]
+    fn r5_p1_07_send_stops_on_terminal_alias_and_chunk_loop_breaks_on_completed() {
+        let chunks_by_tid =
+            Arc::new(parking_lot::Mutex::new(HashMap::<String, Vec<u64>>::new()));
+        let cc = Arc::clone(&chunks_by_tid);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            if method == "POST" && path == "/api/account/quick-drop/relay" {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                let action = req["action"].as_str().unwrap_or("");
+                let tid = req["transfer_id"].as_str().unwrap_or("").to_string();
+                let total = req["bytes_total"].as_u64().unwrap_or(0);
+                let resp = match action {
+                    "offer" => {
+                        // Map temporary client IDs onto pre-existing terminal alias IDs while
+                        // returning `positively_accepted == true` (`accepted`, `delivered: true`,
+                        // `requires_receiver_consent: false`)!
+                        let aliased = match tid.as_str() {
+                            "tx-r5-tmp-failed" => "tx-r5-term-failed",
+                            "tx-r5-tmp-completed" => "tx-r5-term-completed",
+                            "tx-r5-tmp-rejected" => "tx-r5-term-rejected",
+                            other => other,
+                        };
+                        json!({
+                            "ok": true,
+                            "transfer_id": aliased,
+                            "delivered": true,
+                            "requires_receiver_consent": false,
+                            "status": "accepted",
+                            "bytes_sent": 0,
+                            "bytes_total": total,
+                        })
+                    }
+                    "chunk" => {
+                        let idx = req["chunk_index"].as_u64().unwrap();
+                        let sent = req["bytes_sent"].as_u64().unwrap();
+                        cc.lock().entry(tid.clone()).or_default().push(idx);
+                        // For `tx-r5-early-complete`, server returns `"completed"` on chunk 0!
+                        let st = if tid == "tx-r5-early-complete" {
+                            "completed"
+                        } else {
+                            "sending"
+                        };
+                        json!({
+                            "ok": true,
+                            "transfer_id": tid,
+                            "status": st,
+                            "bytes_sent": sent,
+                            "bytes_total": total,
+                        })
+                    }
+                    _ => json!({ "ok": true, "transfer_id": tid, "status": "queued" }),
+                };
+                (200, "application/json", resp.to_string())
+            } else {
+                (404, "application/json", json!({}).to_string())
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        let target_dev = "65f100000000000000000088";
+        let file_size = 5 * 1024 * 1024;
+        let big_file = dir.path().join("r5_p1_07.bin");
+        std::fs::write(&big_file, vec![0x55u8; file_size]).unwrap();
+
+        // Pre-seed terminal records at the alias IDs (including unexpected-EOF `failed`).
+        handle.quickdrop.register_transfer(
+            "tx-r5-term-failed",
+            target_dev,
+            "file",
+            "failed",
+            512,
+            4096,
+            Some("unexpected EOF".into()),
+        );
+        handle.quickdrop.register_transfer(
+            "tx-r5-term-completed",
+            target_dev,
+            "file",
+            "completed",
+            4096,
+            4096,
+            None,
+        );
+        handle.quickdrop.register_transfer(
+            "tx-r5-term-rejected",
+            target_dev,
+            "file",
+            "rejected",
+            0,
+            4096,
+            None,
+        );
+
+        // Part A: `quickdrop.send` aliasing onto ANY already-terminal ID MUST stop immediately,
+        // stream ZERO chunks, register NO pending_outgoing, and preserve stored terminal state!
+        for (tmp_tid, alias_tid, expected_status, expected_ok, expected_sent) in [
+            ("tx-r5-tmp-failed", "tx-r5-term-failed", "failed", false, 512u64),
+            ("tx-r5-tmp-completed", "tx-r5-term-completed", "completed", true, 4096u64),
+            ("tx-r5-tmp-rejected", "tx-r5-term-rejected", "rejected", true, 0u64),
+        ] {
+            let res = invoke_ok(
+                &handle,
+                "quickdrop.send",
+                json!({
+                    "target_device_id": target_dev,
+                    "transfer_id": tmp_tid,
+                    "kind": "file",
+                    "file_path": big_file.to_str().unwrap(),
+                }),
+            );
+            assert_eq!(res["transfer_id"], alias_tid);
+            assert_eq!(res["status"], expected_status);
+            assert_eq!(res["ok"], expected_ok);
+            assert_eq!(res["bytes_sent"], expected_sent);
+            if expected_status == "failed" {
+                assert_eq!(res["error"], "unexpected EOF");
+            }
+            assert!(
+                chunks_by_tid.lock().get(alias_tid).is_none(),
+                "{alias_tid}: MUST NOT stream chunks for already-terminal transfer"
+            );
+            assert!(
+                !handle.quickdrop.has_unclaimed_pending_outgoing(alias_tid),
+                "{alias_tid}: MUST NOT register pending_outgoing for already-terminal transfer"
+            );
+            let snap = handle.quickdrop.get_transfer(alias_tid).unwrap();
+            assert_eq!(snap.status, expected_status);
+            assert_eq!(snap.bytes_sent, expected_sent);
+        }
+
+        // Part B: Chunk loop MUST break immediately when `eff_status == "completed"` (ffi.rs:5928),
+        // never sending subsequent chunks 1..2!
+        let early = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "transfer_id": "tx-r5-early-complete",
+                "kind": "file",
+                "file_path": big_file.to_str().unwrap(),
+            }),
+        );
+        assert_eq!(early["ok"], true);
+        assert_eq!(early["status"], "completed");
+        assert_eq!(
+            chunks_by_tid.lock().get("tx-r5-early-complete").cloned(),
+            Some(vec![0]),
+            "chunk loop MUST break immediately on terminal `completed` after chunk 0"
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r5_p1_20_cas_409_reconciles_vpn_engine_on_every_subsequent_error_path() {
+        // Scenario codes:
+        // 0 = normal sync/PUT
+        // 1 = PUT #1 -> 409 (active -> uncached `sub-remote`), GET -> valid JSON,
+        //     PUT #2 -> 200 with malformed JSON (`serde_json::from_value` fails via `?`)
+        // 2 = PUT #1 -> 409 (active -> uncached `sub-remote`), GET #1 -> valid JSON,
+        //     PUT #2 -> 409, GET #2 -> HTTP 500 (`fetch_vpn_subscriptions` fails via `?`)
+        // 3 = PUT #1 -> 409 (active -> `auto` with `AutoOsaka`), GET #1 -> valid JSON,
+        //     PUT #2 -> 409, GET #2 -> 200 with malformed JSON (`serde_json::from_value` fails via `?`)
+        let scenario = Arc::new(AtomicU64::new(0));
+        let put_count = Arc::new(AtomicU64::new(0));
+        let get_count = Arc::new(AtomicU64::new(0));
+
+        let base_state = |node_name: &str, active: &str, rev: u64, custom: Value| {
+            json!({
+                "revision": rev,
+                "prefs_revision": rev,
+                "active_subscription_id": active,
+                "custom_subscriptions": custom,
+                "auto_profile": {
+                    "subscription_id": "65f100000000000000000077",
+                    "label": "MeshHarbor Pro",
+                    "revision": rev,
+                    "allowed": true,
+                    "userinfo": { "upload": 0, "download": 0, "total": 10000, "expire": 0 },
+                    "confirmed_ip_groups": [],
+                    "nodes": [{
+                        "name": node_name,
+                        "server": "1.2.3.4",
+                        "port": 443,
+                        "protocol": {
+                            "kind": "ss2022",
+                            "cipher": "2022-blake3-aes-256-gcm",
+                            "server_psk_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                            "user_psk_b64": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+                        }
+                    }]
+                }
+            })
+        };
+
+        let server_state = Arc::new(parking_lot::Mutex::new(base_state(
+            "AutoTokyo",
+            "auto",
+            2,
+            json!([]),
+        )));
+        let st_c = Arc::clone(&server_state);
+        let sc_c = Arc::clone(&scenario);
+        let pc_c = Arc::clone(&put_count);
+        let gc_c = Arc::clone(&get_count);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, _body| {
+            match (method, path) {
+                ("GET", "/api/agent/self/vpn/subscriptions") => {
+                    let sc = sc_c.load(Ordering::SeqCst);
+                    let g_idx = gc_c.fetch_add(1, Ordering::SeqCst);
+                    if sc == 2 && g_idx >= 1 {
+                        return (
+                            500,
+                            "application/json",
+                            json!({ "error": "upstream 500 on second 409 refresh" }).to_string(),
+                        );
+                    }
+                    if sc == 3 && g_idx >= 1 {
+                        return (
+                            200,
+                            "application/json",
+                            json!({ "revision": "not-a-u64" }).to_string(),
+                        );
+                    }
+                    (200, "application/json", st_c.lock().clone().to_string())
+                }
+                ("PUT", "/api/agent/self/vpn/subscriptions") => {
+                    let sc = sc_c.load(Ordering::SeqCst);
+                    let p_idx = pc_c.fetch_add(1, Ordering::SeqCst);
+                    match (sc, p_idx) {
+                        (1, 0) => {
+                            *st_c.lock() = base_state(
+                                "AutoTokyo",
+                                "sub-remote",
+                                3,
+                                json!([{
+                                    "id": "sub-remote",
+                                    "name": "Remote Custom",
+                                    "url": "https://remote.example.com/sub.yaml",
+                                    "enabled": true,
+                                    "update_interval_hours": 12,
+                                    "updated_at_ms": 999
+                                }]),
+                            );
+                            (409, "application/json", json!({ "error": "conflict 1" }).to_string())
+                        }
+                        (1, _) => (
+                            200,
+                            "application/json",
+                            json!({ "revision": "malformed-put-resp" }).to_string(),
+                        ),
+                        (2, 0) => {
+                            *st_c.lock() = base_state(
+                                "AutoTokyo",
+                                "sub-remote-2",
+                                4,
+                                json!([{
+                                    "id": "sub-remote-2",
+                                    "name": "Remote Custom 2",
+                                    "url": "https://remote2.example.com/sub.yaml",
+                                    "enabled": true,
+                                    "update_interval_hours": 12,
+                                    "updated_at_ms": 1000
+                                }]),
+                            );
+                            (409, "application/json", json!({ "error": "conflict 2a" }).to_string())
+                        }
+                        (2, _) => {
+                            (409, "application/json", json!({ "error": "conflict 2b" }).to_string())
+                        }
+                        (3, 0) => {
+                            *st_c.lock() = base_state("AutoOsaka", "auto", 5, json!([]));
+                            (409, "application/json", json!({ "error": "conflict 3a" }).to_string())
+                        }
+                        (3, _) => {
+                            (409, "application/json", json!({ "error": "conflict 3b" }).to_string())
+                        }
+                        _ => (200, "application/json", st_c.lock().clone().to_string()),
+                    }
+                }
+                _ => (404, "application/json", json!({}).to_string()),
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, events);
+
+        // Helper: sync AutoTokyo into store & VpnEngine.
+        let sync_tokyo = |rev: u64| {
+            scenario.store(0, Ordering::SeqCst);
+            *server_state.lock() = base_state("AutoTokyo", "auto", rev, json!([]));
+            let _ = invoke_ok(&handle, "vpn.subscriptions_sync", json!({}));
+            assert!(handle
+                .store
+                .vpn_config()
+                .compiled_profile_json
+                .as_deref()
+                .is_some_and(|s| s.contains("AutoTokyo")));
+            assert!(handle
+                .vpn
+                .list_groups_and_outbounds()
+                .to_string()
+                .contains("AutoTokyo"));
+        };
+
+        // Case 1: 409 merges `active=sub-remote` (uncached) -> retry PUT returns malformed JSON (`?` error).
+        sync_tokyo(2);
+        put_count.store(0, Ordering::SeqCst);
+        get_count.store(0, Ordering::SeqCst);
+        scenario.store(1, Ordering::SeqCst);
+        let err1 = invoke_err(
+            &handle,
+            "vpn.subscriptions_upsert",
+            json!({
+                "id": "sub-local-err1",
+                "name": "Local Err1",
+                "url": "https://local1.example.com/sub.yaml",
+                "enabled": true
+            }),
+        );
+        assert_eq!(err1["code"], "protocol_error");
+        assert!(
+            handle.store.vpn_config().compiled_profile_json.is_none(),
+            "Case 1: ConfigStore MUST clear stale AutoTokyo even when retry PUT deserialization fails"
+        );
+        assert!(
+            !handle
+                .vpn
+                .list_groups_and_outbounds()
+                .to_string()
+                .contains("AutoTokyo"),
+            "Case 1: VpnEngine MUST reconcile away stale AutoTokyo on retry PUT deserialization error"
+        );
+
+        // Case 2: 409 #1 merges `active=sub-remote-2` (uncached) -> 409 #2 GET returns HTTP 500 (`?` error).
+        sync_tokyo(10);
+        put_count.store(0, Ordering::SeqCst);
+        get_count.store(0, Ordering::SeqCst);
+        scenario.store(2, Ordering::SeqCst);
+        let err2 = invoke_err(
+            &handle,
+            "vpn.subscriptions_upsert",
+            json!({
+                "id": "sub-local-err2",
+                "name": "Local Err2",
+                "url": "https://local2.example.com/sub.yaml",
+                "enabled": true
+            }),
+        );
+        assert!(!err2["message"].as_str().unwrap_or("").is_empty());
+        assert!(
+            handle.store.vpn_config().compiled_profile_json.is_none(),
+            "Case 2: ConfigStore MUST clear stale AutoTokyo when second 409 fetch fails"
+        );
+        assert!(
+            !handle
+                .vpn
+                .list_groups_and_outbounds()
+                .to_string()
+                .contains("AutoTokyo"),
+            "Case 2: VpnEngine MUST reconcile away stale AutoTokyo when second 409 fetch fails"
+        );
+
+        // Case 3: 409 #1 merges `active=auto` with updated `AutoOsaka` -> 409 #2 GET returns malformed JSON (`?` error).
+        sync_tokyo(20);
+        put_count.store(0, Ordering::SeqCst);
+        get_count.store(0, Ordering::SeqCst);
+        scenario.store(3, Ordering::SeqCst);
+        let err3 = invoke_err(
+            &handle,
+            "vpn.subscriptions_upsert",
+            json!({
+                "id": "sub-local-err3",
+                "name": "Local Err3",
+                "url": "https://local3.example.com/sub.yaml",
+                "enabled": true
+            }),
+        );
+        assert_eq!(err3["code"], "protocol_error");
+        assert!(
+            handle
+                .store
+                .vpn_config()
+                .compiled_profile_json
+                .as_deref()
+                .is_some_and(|s| s.contains("AutoOsaka")),
+            "Case 3: ConfigStore MUST reconcile AutoOsaka even when second 409 GET deserialization fails"
+        );
+        assert!(
+            handle
+                .vpn
+                .list_groups_and_outbounds()
+                .to_string()
+                .contains("AutoOsaka"),
+            "Case 3: VpnEngine MUST reconcile AutoOsaka even when second 409 GET deserialization fails"
+        );
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn r6_p1_07_nonterminal_incoming_never_masks_terminal_outgoing_and_terminal_token_aborts_offer_race()
+    {
+        let offer_posts = Arc::new(AtomicU64::new(0));
+        let slow_offer_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let offer_posts_srv = Arc::clone(&offer_posts);
+        let slow_entered_srv = Arc::clone(&slow_offer_entered);
+
+        let (port, stop_tx, srv_thread) = spawn_http_mock_server(move |method, path, _hdr, body| {
+            if method == "POST" && path == "/api/account/quick-drop/relay" {
+                let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let tid = v
+                    .get("transfer_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if v.get("action").and_then(Value::as_str) == Some("offer") {
+                    offer_posts_srv.fetch_add(1, Ordering::SeqCst);
+                    if tid == "tx-r6-race-offer" || tid == "tx-r7-race-cancel-verbatim" {
+                        slow_entered_srv.store(true, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                    }
+                }
+                (
+                    200,
+                    "application/json",
+                    json!({ "ok": true, "transfer_id": tid, "status": "queued" }).to_string(),
+                )
+            } else {
+                (404, "application/json", json!({}).to_string())
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_dir, handle) = create_seeded_handle(port, Arc::clone(&events));
+        let target_dev = "65f100000000000000000099";
+
+        // Part A: A non-terminal incoming record (`awaiting_accept`) sharing the exact same ID
+        // with a terminal outgoing record (`completed`, `failed`, `rejected`) MUST NOT mask the
+        // terminal outgoing record; `quickdrop.send` MUST submit ZERO relay offers!
+        for (tid, term_status, expected_ok, err_opt) in [
+            ("tx-r6-mask-completed", "completed", true, None),
+            (
+                "tx-r6-mask-failed",
+                "failed",
+                false,
+                Some("disk read failed".to_string()),
+            ),
+            ("tx-r6-mask-rejected", "rejected", true, None),
+        ] {
+            handle.quickdrop.ingest_signal(&json!({
+                "action": "offer",
+                "transfer_id": tid,
+                "is_own_device": false,
+                "kind": "text",
+                "text_preview": "incoming awaiting consent",
+                "bytes_total": 10,
+                "sha256": qd_sha256_hex(b"0123456789"),
+                "inline_content_b64": base64::engine::general_purpose::STANDARD.encode(b"0123456789"),
+            }));
+            assert_eq!(
+                handle.quickdrop.get_transfer(tid).unwrap().status,
+                "awaiting_accept",
+                "precondition: incoming record is non-terminal and shadows get_transfer()"
+            );
+            handle.quickdrop.register_transfer(
+                tid,
+                target_dev,
+                "text",
+                term_status,
+                10,
+                10,
+                err_opt.clone(),
+            );
+
+            let res = invoke_ok(
+                &handle,
+                "quickdrop.send",
+                json!({
+                    "target_device_id": target_dev,
+                    "transfer_id": tid,
+                    "kind": "text",
+                    "text": "should never submit offer",
+                }),
+            );
+            assert_eq!(res["status"], term_status);
+            assert_eq!(res["ok"], expected_ok);
+            assert_eq!(
+                offer_posts.load(Ordering::SeqCst),
+                0,
+                "non-terminal incoming record MUST NEVER mask terminal outgoing `{term_status}`"
+            );
+        }
+
+        // Part B: Concurrent terminal transition (`rejected`) while `post_quick_drop_relay` is
+        // in-flight wakes `terminal_token` immediately, aborts the offer wait, and preserves
+        // `"rejected"` verbatim (never mutating it into `"cancelled"`).
+        let qd = Arc::clone(&handle.quickdrop);
+        let entered = Arc::clone(&slow_offer_entered);
+        let waiter = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            qd.update_transfer(
+                "tx-r6-race-offer",
+                "rejected",
+                0,
+                12,
+                Some("receiver declined".to_string()),
+            );
+        });
+
+        let started = std::time::Instant::now();
+        let race_res = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "transfer_id": "tx-r6-race-offer",
+                "kind": "text",
+                "text": "hello world!",
+            }),
+        );
+        waiter.join().unwrap();
+        assert_eq!(race_res["status"], "rejected");
+        assert_eq!(race_res["ok"], true);
+        assert_eq!(race_res["error"], "receiver declined");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(450),
+            "terminal_token MUST abort the 600ms slow relay offer immediately (elapsed={:?})",
+            started.elapsed()
+        );
+        assert_eq!(
+            handle
+                .quickdrop
+                .get_terminal_transfer_any("tx-r6-race-offer")
+                .unwrap()
+                .status,
+            "rejected"
+        );
+
+        // Part C: Concurrent cancellation with non-zero stored `bytes_sent` and `error`
+        // (when both `cancel_token` and `terminal_token` fire simultaneously) MUST return
+        // the stored terminal snapshot verbatim rather than zeroed `bytes_sent` / missing `error`.
+        slow_offer_entered.store(false, Ordering::SeqCst);
+        let qd_c = Arc::clone(&handle.quickdrop);
+        let entered_c = Arc::clone(&slow_offer_entered);
+        let waiter_c = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !entered_c.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            qd_c.update_transfer(
+                "tx-r7-race-cancel-verbatim",
+                "cancelled",
+                7,
+                12,
+                Some("user cancelled mid-flight".to_string()),
+            );
+        });
+        let cancel_res = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "transfer_id": "tx-r7-race-cancel-verbatim",
+                "kind": "text",
+                "text": "hello world!",
+            }),
+        );
+        waiter_c.join().unwrap();
+        assert_eq!(cancel_res["status"], "cancelled");
+        assert_eq!(cancel_res["ok"], true);
+        assert_eq!(cancel_res["bytes_sent"], 7);
+        assert_eq!(cancel_res["bytes_total"], 12);
+        assert_eq!(cancel_res["error"], "user cancelled mid-flight");
+
+        // Part D: Cancelled transfer with stored `bytes_total == 0` MUST return `bytes_total == 0`
+        // verbatim rather than substituting `initial_bytes_total` or `prepared.bytes_total` (P1-07.2-A).
+        handle.quickdrop.register_transfer(
+            "tx-r8-zero-total-cancelled",
+            target_dev,
+            "text",
+            "cancelled",
+            0,
+            0,
+            Some("cancelled with zero total".to_string()),
+        );
+        let zero_res = invoke_ok(
+            &handle,
+            "quickdrop.send",
+            json!({
+                "target_device_id": target_dev,
+                "transfer_id": "tx-r8-zero-total-cancelled",
+                "kind": "text",
+                "text": "non-empty payload",
+                "size_bytes": 17,
+            }),
+        );
+        assert_eq!(zero_res["status"], "cancelled");
+        assert_eq!(zero_res["bytes_total"], 0);
+        assert_eq!(zero_res["error"], "cancelled with zero total");
+
+        handle.shutdown();
+        let _ = stop_tx.send(());
+        let _ = srv_thread.join();
     }
 }

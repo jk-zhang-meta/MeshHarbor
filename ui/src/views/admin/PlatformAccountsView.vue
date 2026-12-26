@@ -201,11 +201,83 @@
                   :to="{
                     name: 'vpn',
                     params: { tenantId: vpnTenantId },
-                    query: { admin: 'subscriptions', user: acc.user_id },
+                    query: { admin: 'subscriptions', user: acc.user_id, user_id: acc.user_id },
                   }"
                 >
                   {{ t('mh.accounts.action.vpnSub') }}
                 </v-btn>
+                <!-- 3-Axis By-Account Quick Jump across all features (?user_id=...) -->
+                <v-menu v-if="vpnTenantId">
+                  <template #activator="{ props: jumpProps }">
+                    <v-btn
+                      v-bind="jumpProps"
+                      size="x-small"
+                      variant="outlined"
+                      prepend-icon="mdi-open-in-new"
+                      :data-testid="`account-jump-menu-${acc.user_id}`"
+                    >
+                      {{ t('mh.accounts.action.inspectAccount') }}
+                    </v-btn>
+                  </template>
+                  <v-list density="compact" min-width="210">
+                    <v-list-item
+                      prepend-icon="mdi-monitor-multiple"
+                      :title="t('mh.nav.devices')"
+                      :to="{ path: `/tenant/${vpnTenantId}/devices`, query: { user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-shield-lock-outline"
+                      :title="t('nav.vpn')"
+                      :to="{ path: `/tenant/${vpnTenantId}/vpn`, query: { admin: 'subscriptions', user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-router-wireless"
+                      :title="t('mh.vpn.superAdmin.tabs.devicePanels')"
+                      :data-testid="`account-jump-vpn-devices-${acc.user_id}`"
+                      :to="{ path: `/tenant/${vpnTenantId}/vpn`, query: { admin: 'devices', user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-expansion-card"
+                      :title="t('nav.gpuServers')"
+                      :to="{ path: `/tenant/${vpnTenantId}/gpu`, query: { user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-radar"
+                      :title="t('mh.monitoring.title')"
+                      :to="{ path: `/tenant/${vpnTenantId}/monitoring/live`, query: { user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-web"
+                      :title="t('mh.nav.publicIngress')"
+                      :to="{ path: `/tenant/${vpnTenantId}/public-ingress`, query: { user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-share-variant-outline"
+                      :title="t('mh.nav.sharing')"
+                      :to="{ path: `/tenant/${vpnTenantId}/sharing`, query: { user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-transit-connection-variant"
+                      :title="t('mh.forwards.title')"
+                      :to="{ path: `/tenant/${vpnTenantId}/public-ingress`, query: { tab: 'forwards', user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-send-circle-outline"
+                      :title="t('mh.quickDrop.title')"
+                      :to="{ path: `/tenant/${vpnTenantId}/quickdrop`, query: { user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-clipboard-text-multiple-outline"
+                      :title="t('mh.clipboard.title')"
+                      :to="{ path: `/tenant/${vpnTenantId}/clipboard`, query: { user_id: acc.user_id } }"
+                    />
+                    <v-list-item
+                      prepend-icon="mdi-bell-alert-outline"
+                      :title="t('mh.alerts.title')"
+                      :to="{ path: `/tenant/${vpnTenantId}/monitoring/alerts`, query: { user_id: acc.user_id } }"
+                    />
+                  </v-list>
+                </v-menu>
                 <v-menu v-if="canManageAccount(acc)">
                   <template #activator="{ props: menuProps }">
                     <v-btn

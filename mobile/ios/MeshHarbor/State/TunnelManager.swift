@@ -10,15 +10,22 @@ public final class TunnelManager {
     public var vpnStatus: NEVPNStatus = .disconnected
     public var liveStatus = EngineStatusSnapshot()
     public var lastError: String?
+    public private(set) var lastLoadError: String?
+    public private(set) var hasLoadedManagers = false
     public var isBusy = false
 
     private var manager: NETunnelProviderManager?
     @ObservationIgnored nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var pollingTask: Task<Void, Never>?
     @ObservationIgnored private var pollingEnabled = false
+    @ObservationIgnored private var disconnectWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
     public var isConnected: Bool { vpnStatus == .connected }
     public var isTransitioning: Bool { vpnStatus == .connecting || vpnStatus == .disconnecting || vpnStatus == .reasserting }
+    /// True when the tunnel is active, transitioning, or preferences have not loaded cleanly yet.
+    public var requiresConfirmedDisconnect: Bool {
+        isConnected || isTransitioning || !hasLoadedManagers || lastLoadError != nil
+    }
 
     public init() {
         statusObserver = NotificationCenter.default.addObserver(
@@ -44,9 +51,12 @@ public final class TunnelManager {
 
     // MARK: - Load & Configure Manager
 
-    public func loadOrPrepareManager() async {
+    @discardableResult
+    public func loadOrPrepareManager() async -> Bool {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            self.hasLoadedManagers = true
+            self.lastLoadError = nil
             if let existing = managers.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == AppGroupConstants.tunnelBundleID
             }) {
@@ -56,8 +66,12 @@ public final class TunnelManager {
                 self.manager = nil
                 self.vpnStatus = .disconnected
             }
+            return true
         } catch {
+            self.hasLoadedManagers = false
+            self.lastLoadError = error.localizedDescription
             self.lastError = error.localizedDescription
+            return false
         }
     }
 
@@ -83,8 +97,12 @@ public final class TunnelManager {
         if let mgr = manager {
             if disableOnDemandTemporarily && mgr.isOnDemandEnabled {
                 mgr.isOnDemandEnabled = false
-                try? await mgr.saveToPreferences()
-                try? await mgr.loadFromPreferences()
+                do {
+                    try await mgr.saveToPreferences()
+                    try await mgr.loadFromPreferences()
+                } catch {
+                    lastError = error.localizedDescription
+                }
             }
             mgr.connection.stopVPNTunnel()
             handleVPNStatusChange(mgr.connection.status)
@@ -95,6 +113,77 @@ public final class TunnelManager {
         liveStatus.phase = "disconnected"
         liveStatus.txBps = 0
         liveStatus.rxBps = 0
+    }
+
+    /// Stops the VPN tunnel and awaits actual `NEVPNStatus.disconnected` (bounded timeout)
+    /// so account switching or logout NEVER wipes App Group state while the prior tunnel
+    /// provider is still processing WebSocket/clipboard events.
+    /// Strictly fail-closed (P1-06a): if preferences failed to load or remain unknown, returns `false`.
+    public func disconnectAndWait(
+        disableOnDemandTemporarily: Bool = true,
+        timeoutSeconds: TimeInterval = 5.0
+    ) async -> Bool {
+        if manager == nil || !hasLoadedManagers || lastLoadError != nil {
+            let loaded = await loadOrPrepareManager()
+            guard loaded, hasLoadedManagers, lastLoadError == nil else {
+                lastError = lastLoadError ?? "Failed to load VPN tunnel preferences; cannot confirm disconnection"
+                return false
+            }
+        }
+        guard let mgr = manager else {
+            // Preferences loaded cleanly and no MeshHarbor tunnel profile is installed.
+            await disconnect(disableOnDemandTemporarily: disableOnDemandTemporarily)
+            return true
+        }
+        await disconnect(disableOnDemandTemporarily: disableOnDemandTemporarily)
+
+        let conn = mgr.connection
+        if conn.status == .disconnected || conn.status == .invalid {
+            handleVPNStatusChange(conn.status)
+            return true
+        }
+
+        let waiterID = UUID()
+        let clampedTimeout = max(timeoutSeconds, 0.25)
+        let disconnected: Bool = await withCheckedContinuation { continuation in
+            if conn.status == .disconnected || conn.status == .invalid {
+                handleVPNStatusChange(conn.status)
+                continuation.resume(returning: true)
+                return
+            }
+            disconnectWaiters[waiterID] = continuation
+
+            Task { @MainActor [weak self] in
+                let deadline = Date().addingTimeInterval(clampedTimeout)
+                while Date() < deadline {
+                    guard let self else { return }
+                    if self.disconnectWaiters[waiterID] == nil { return }
+                    if let status = self.manager?.connection.status,
+                       status == .disconnected || status == .invalid {
+                        self.handleVPNStatusChange(status)
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                guard let self, let pending = self.disconnectWaiters.removeValue(forKey: waiterID) else {
+                    return
+                }
+                guard let finalStatus = self.manager?.connection.status else {
+                    pending.resume(returning: false)
+                    return
+                }
+                if finalStatus == .disconnected || finalStatus == .invalid {
+                    self.handleVPNStatusChange(finalStatus)
+                    pending.resume(returning: true)
+                } else {
+                    pending.resume(returning: false)
+                }
+            }
+        }
+        if !disconnected {
+            lastError = "VPN tunnel did not disconnect within \(Int(clampedTimeout.rounded()))s"
+        }
+        return disconnected
     }
 
     public func toggle(onDemand: OnDemandConfig) async {
@@ -169,6 +258,8 @@ public final class TunnelManager {
         try await mgr.saveToPreferences()
         try await mgr.loadFromPreferences()
         self.manager = mgr
+        self.hasLoadedManagers = true
+        self.lastLoadError = nil
         return mgr
     }
 
@@ -197,16 +288,22 @@ public final class TunnelManager {
         }
     }
 
-    public func notifySnapshotReload() async {
+    public func notifySnapshotReload() async throws {
         guard isConnected else { return }
-        if let resp = await sendIPC(TunnelIPCRequest(action: .reloadSnapshot)) {
-            if let status = resp.status {
-                liveStatus = status
-            }
-            if !resp.ok, let err = resp.error {
-                lastError = err
-            }
+        guard let resp = await sendIPC(TunnelIPCRequest(action: .reloadSnapshot)) else {
+            let msg = "VPN tunnel did not respond to snapshot reload request"
+            lastError = msg
+            throw MobileCoreError.rpcFailed(method: "tunnel.reloadSnapshot", message: msg)
         }
+        if let status = resp.status {
+            liveStatus = status
+        }
+        if !resp.ok {
+            let msg = resp.error ?? "VPN tunnel rejected snapshot reload"
+            lastError = msg
+            throw MobileCoreError.rpcFailed(method: "tunnel.reloadSnapshot", message: msg)
+        }
+        lastError = nil
     }
 
     public func setRouteModeLive(_ mode: RouteMode) async {
@@ -275,6 +372,72 @@ public final class TunnelManager {
         return resp?.diagnostics
     }
 
+    public func syncClipboardConfig(enabled: Bool) async {
+        UniversalClipboardCache.shared.isEnabled = enabled
+        guard isConnected else { return }
+        _ = await sendIPC(TunnelIPCRequest(action: .syncClipboardConfig, clipboardEnabled: enabled))
+    }
+
+    public func clearClipboardLive() async throws {
+        if vpnStatus == .disconnected || vpnStatus == .invalid {
+            return
+        }
+        guard let resp = await sendIPC(TunnelIPCRequest(action: .clearClipboard)) else {
+            let msg = "VPN tunnel did not respond to clipboard clear request"
+            lastError = msg
+            throw MobileCoreError.rpcFailed(method: "tunnel.clearClipboard", message: msg)
+        }
+        if let status = resp.status {
+            liveStatus = status
+        }
+        if !resp.ok {
+            let msg = resp.error ?? "VPN tunnel failed to clear clipboard ring"
+            lastError = msg
+            throw MobileCoreError.rpcFailed(method: "tunnel.clearClipboard", message: msg)
+        }
+    }
+
+    /// Forwards Quick Drop accept/reject directly to `MeshHarborTunnel` where the active
+    /// `role=agent` WebSocket and buffered incoming offer reside, verifying the materialized result.
+    public func respondQuickDropLive(
+        transferID: String,
+        accept: Bool,
+        accountID: String?,
+        targetDeviceID: String? = nil,
+        kind: String? = nil
+    ) async throws -> QuickDropTransferResult {
+        guard isConnected else {
+            throw MobileCoreError.rpcFailed(
+                method: "tunnel.respondQuickDrop",
+                message: "VPN tunnel is not connected"
+            )
+        }
+        guard let resp = await sendIPC(
+            TunnelIPCRequest(
+                action: .respondQuickDrop,
+                accountID: accountID,
+                transferID: transferID,
+                acceptQuickDrop: accept,
+                quickDropKind: kind,
+                targetDeviceID: targetDeviceID
+            )
+        ) else {
+            let msg = "VPN tunnel did not respond to Quick Drop action"
+            lastError = msg
+            throw MobileCoreError.rpcFailed(method: "tunnel.respondQuickDrop", message: msg)
+        }
+        if let status = resp.status {
+            liveStatus = status
+        }
+        guard resp.ok, let result = resp.quickDropResult else {
+            let msg = resp.error ?? "VPN tunnel rejected Quick Drop action"
+            lastError = msg
+            throw MobileCoreError.rpcFailed(method: "tunnel.respondQuickDrop", message: msg)
+        }
+        lastError = nil
+        return result
+    }
+
     /// Performs a one-shot status reconciliation with `MeshHarborTunnel` so `liveStatus`
     /// reflects the active tunnel's authoritative state even when dashboard polling is inactive.
     public func refreshStatus() async {
@@ -325,6 +488,16 @@ public final class TunnelManager {
             liveStatus.phase = "disconnected"
             liveStatus.txBps = 0
             liveStatus.rxBps = 0
+            SharedSnapshotStore.shared.mutateTunnelRuntimeState { state in
+                state.tunnelActive = false
+                state.agentWsPausedForBroadcast = false
+                state.pausedForLeaseID = nil
+            }
+            let waiters = disconnectWaiters
+            disconnectWaiters.removeAll()
+            for (_, cont) in waiters {
+                cont.resume(returning: true)
+            }
         @unknown default:
             break
         }

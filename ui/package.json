@@ -7,6 +7,10 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build && bun docs/build.ts",
+    "build:personal": "VITE_BUILD_TARGET=personal-web vite build --outDir dist-personal",
+    "build:workspace": "VITE_BUILD_TARGET=workspace-web vite build --outDir dist-workspace",
+    "build:desktop": "VITE_BUILD_TARGET=desktop vite build --outDir dist-desktop && bun scripts/verify-desktop-bundle.mjs dist-desktop",
+    "verify:desktop-bundle": "bun scripts/verify-desktop-bundle.mjs dist-desktop",
     "docs:build": "bun docs/build.ts",
     "preview": "vite preview",
     "test:unit": "vitest run",

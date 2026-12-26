@@ -61,6 +61,12 @@ fn main() {
     write_if_missing(Path::new("icons/icon.ico"), PLACEHOLDER_ICO);
     write_if_missing(Path::new("icons/icon.png"), PLACEHOLDER_PNG);
     write_if_missing(Path::new("icons/tray.png"), PLACEHOLDER_PNG);
+    // Ensure `../../ui/dist-desktop` exists even when running standalone Rust
+    // `cargo check` / `cargo test` before `bun run build:desktop` runs in CI.
+    write_if_missing(
+        Path::new("../../ui/dist-desktop/index.html"),
+        b"<!doctype html><html><head><meta charset=\"utf-8\"><title>MeshHarbor</title></head><body><div id=\"app\"></div></body></html>",
+    );
     // FR-85 — the tray's two icons are embedded by `tauri::include_image!`
     // (tray.rs), which cargo cannot see as inputs: without these a
     // regenerated icon ships its old pixels on an incremental build.
@@ -68,5 +74,6 @@ fn main() {
     // to the list.)
     println!("cargo:rerun-if-changed=icons/tray.png");
     println!("cargo:rerun-if-changed=icons/tray-recording.png");
+    println!("cargo:rerun-if-changed=../../ui/dist-desktop/index.html");
     tauri_build::build()
 }

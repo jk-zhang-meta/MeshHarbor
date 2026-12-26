@@ -13,6 +13,7 @@ struct SubscriptionEditorSheet: View {
     @State private var format = "clash_yaml"
     @State private var sourceURL = ""
     @State private var rawContent = ""
+    @State private var updateIntervalHours: UInt32 = 24
     @State private var isImporting = false
     @State private var errorMessage: String?
 
@@ -32,13 +33,22 @@ struct SubscriptionEditorSheet: View {
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+
+                    if !sourceURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Picker(l10n.t("自动更新间隔", "Auto-Update Interval"), selection: $updateIntervalHours) {
+                            Text(l10n.t("每 6 小时", "Every 6 Hours")).tag(UInt32(6))
+                            Text(l10n.t("每 12 小时", "Every 12 Hours")).tag(UInt32(12))
+                            Text(l10n.t("每 24 小时", "Every 24 Hours")).tag(UInt32(24))
+                            Text(l10n.t("每 72 小时", "Every 72 Hours")).tag(UInt32(72))
+                        }
+                    }
                 } header: {
-                    Text(l10n.t("订阅链接（可选）", "Subscription URL (Optional)"))
+                    Text(l10n.t("外部 Clash 订阅链接（可选）", "External Clash URL (Optional)"))
                 } footer: {
                     Text(
                         l10n.t(
-                            "支持 Clash YAML、ss://、trojan://、vless://、hysteria2:// 与 Base64 订阅列表。解析与编译仅在主应用中执行，扩展进程零解析开销。",
-                            "Supports Clash YAML, ss://, trojan://, vless://, hysteria2://, and Base64 URI lists. Parsing runs strictly in the main app."
+                            "支持外部 Clash YAML 订阅 URL、ss://、trojan://、vless://、hysteria2:// 与 Base64 列表。解析与编译仅在主应用中执行，扩展进程零解析开销。",
+                            "Supports custom Clash YAML URLs, ss://, trojan://, vless://, hysteria2://, and Base64 URI lists. Parsing runs strictly in the main app."
                         )
                     )
                 }
@@ -96,13 +106,25 @@ struct SubscriptionEditorSheet: View {
             ? (URL(string: sourceURL)?.host ?? "Subscription \(appState.snapshot.subscriptions.count + 1)")
             : name.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let trimmedURL = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+
         do {
-            try await appState.importSubscription(
-                name: resolvedName,
-                sourceURL: sourceURL.isEmpty ? nil : sourceURL,
-                rawContent: rawContent.isEmpty ? nil : rawContent,
-                format: format
-            )
+            if !trimmedURL.isEmpty && trimmedBody.isEmpty && format == "clash_yaml" {
+                try await appState.upsertCustomSubscription(
+                    name: resolvedName,
+                    url: trimmedURL,
+                    enabled: true,
+                    updateIntervalHours: updateIntervalHours
+                )
+            } else {
+                try await appState.importSubscription(
+                    name: resolvedName,
+                    sourceURL: trimmedURL.isEmpty ? nil : trimmedURL,
+                    rawContent: trimmedBody.isEmpty ? nil : trimmedBody,
+                    format: format
+                )
+            }
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

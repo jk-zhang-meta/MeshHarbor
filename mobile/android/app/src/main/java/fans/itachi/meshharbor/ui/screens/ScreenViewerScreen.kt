@@ -41,6 +41,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -134,6 +135,7 @@ fun ScreenViewerScreen(
     core: MeshHarborCore,
     agentId: String,
     deviceName: String,
+    shareGrantId: String? = null,
     onClose: () -> Unit,
 ) {
     val strings = LocalStrings.current
@@ -165,6 +167,7 @@ fun ScreenViewerScreen(
             onVideoMetrics = { w, h, fps -> core.updateRemoteViewerVideoMeta(w, h, fps) },
             onError = { err -> core.appendLog("WARN", "ViewerDecoder", err) },
             onKeyframeNeeded = { core.rcViewerRequestKeyframe() },
+            onDecoderModeChanged = { isSw -> core.updateRemoteViewerDecoderMode(isSw) },
         )
     }
 
@@ -193,20 +196,31 @@ fun ScreenViewerScreen(
         }
     }
 
-    // Start viewer session & attach native H.264 frame listener
-    DisposableEffect(agentId) {
-        core.setVideoFrameListener { annexB, ptsUs, isKeyframe ->
+    // Start viewer session & attach owner-scoped native H.264 frame listener (P1-16).
+    // Captures `sessionId` + `ownerToken` so delayed teardown of Viewer A NEVER kills Viewer B!
+    DisposableEffect(agentId, shareGrantId) {
+        val ownerToken = core.allocateViewerOwnerToken()
+        val sessionIdRef = AtomicReference<String?>(null)
+        core.setVideoFrameListenerForOwner(ownerToken) { annexB, ptsUs, isKeyframe ->
             decoder.submitFrame(annexB, ptsUs, isKeyframe)
         }
-        scope.launch {
-            core.startRemoteViewer(agentId, deviceName, audioEnabled = false)
-        }
+        core.launchRemoteViewerStart(
+            ownerToken = ownerToken,
+            targetAgentId = agentId,
+            targetName = deviceName,
+            audioEnabled = false,
+            shareGrantId = shareGrantId,
+            onSessionStarted = { sid -> sessionIdRef.set(sid) },
+        )
         onDispose {
-            core.setVideoFrameListener(null)
+            core.setVideoFrameListenerForOwner(ownerToken, null)
             decoder.release()
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            // Use app-scoped NonCancellable teardown — composition `scope` is already cancelled in onDispose!
-            core.stopRemoteViewerAsync()
+            // Serialized & session-scoped NonCancellable teardown (P1-16).
+            core.stopRemoteViewerAsync(
+                sessionId = sessionIdRef.get(),
+                ownerToken = ownerToken,
+            )
         }
     }
 
@@ -226,6 +240,22 @@ fun ScreenViewerScreen(
             videoWidth = viewerState.videoWidth,
             videoHeight = viewerState.videoHeight,
         )
+    }
+
+    // Re-clamp pan offsets cleanly whenever orientation or remote resolution changes (K-05).
+    LaunchedEffect(viewportSize, videoRect) {
+        if (viewportSize.width > 0 && viewportSize.height > 0) {
+            val (clampedX, clampedY) = ViewportTransform.clampPan(
+                panX = panX,
+                panY = panY,
+                scale = scale,
+                viewportWidth = viewportSize.width.toFloat(),
+                viewportHeight = viewportSize.height.toFloat(),
+                videoRect = videoRect,
+            )
+            panX = clampedX
+            panY = clampedY
+        }
     }
 
     Box(
@@ -277,7 +307,10 @@ fun ScreenViewerScreen(
                                 decoder.attachSurface(surf)
                             }
 
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                // Rotation / viewport resize: ask for a clean IDR so surface scaling snaps crisply.
+                                decoder.requestKeyframeRecovery()
+                            }
 
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                 decoder.detachSurface()
@@ -546,6 +579,9 @@ fun ScreenViewerScreen(
                                 }
                                 if (viewerState.fps > 0) {
                                     append(" · ${viewerState.fps}fps")
+                                }
+                                if (viewerState.usingSoftwareDecoder) {
+                                    append(" · ${strings.decoderSoftwareBadge}")
                                 }
                                 if (scale > 1.05f) {
                                     append(" · ${String.format("%.1fx", scale)}")

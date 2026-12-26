@@ -849,6 +849,43 @@ data class InviteStatus(
     val features: List<String>,
 )
 
+enum class DeviceClass(val wire: String) {
+    DESKTOP("desktop"),
+    SERVER("server"),
+    ROUTER("router"),
+    GPU("gpu"),
+    MOBILE("mobile");
+
+    companion object {
+        fun fromWire(value: String?): DeviceClass? = when (value?.trim()?.lowercase()) {
+            "desktop", "workstation", "laptop", "pc" -> DESKTOP
+            "server", "vps", "host" -> SERVER
+            "router", "gateway", "openwrt" -> ROUTER
+            "gpu", "gpu_server", "ai" -> GPU
+            "mobile", "phone", "tablet", "android", "ios" -> MOBILE
+            else -> null
+        }
+
+        fun infer(
+            rawClass: String?,
+            os: String,
+            gpuServer: Boolean,
+            vpnRole: String?,
+            capabilities: List<String>,
+        ): DeviceClass {
+            fromWire(rawClass)?.let { return it }
+            if (gpuServer) return GPU
+            val osKey = normalizeOsFilterKey(os)
+            if (osKey == "android" || osKey == "ios") return MOBILE
+            val capsLower = capabilities.map { it.lowercase() }
+            if (capsLower.any { it.contains("router") || it.contains("gateway") }) return ROUTER
+            if (osKey == "linux" && (!vpnRole.isNullOrBlank() || capsLower.any { it.contains("server") })) return SERVER
+            if (osKey == "windows" || osKey == "macos") return DESKTOP
+            return SERVER
+        }
+    }
+}
+
 data class FleetDevice(
     val agentId: String,
     val name: String,
@@ -873,8 +910,11 @@ data class FleetDevice(
     val tenantName: String? = null,
     val version: String? = null,
     val tags: List<String> = emptyList(),
+    val deviceClass: DeviceClass = DeviceClass.infer(null, os, gpuServer, vpnRole, capabilities),
+    val macAddress: String? = null,
+    val shareGrantId: String? = null,
 ) {
-    val isOwned: Boolean get() = !isInvited && !ephemeral
+    val isOwned: Boolean get() = !isInvited && !ephemeral && shareGrantId.isNullOrBlank()
     val isVpnNode: Boolean get() = isExitNode || !vpnRole.isNullOrBlank()
     val ownerLabel: String?
         get() = ownerDisplayName?.takeIf { it.isNotBlank() }
@@ -1011,12 +1051,15 @@ data class DeviceFilterState(
     val os: String? = null, // "linux" | "windows" | "macos" | "android" | "ios"
     val role: String? = null, // "vpn" | "gpu" | "relay"
     val ownerUserId: String? = null,
+    val deviceClass: DeviceClass? = null,
+    val tag: String? = null,
 ) {
     val isEmpty: Boolean
-        get() = presence == null && access == null && os == null && role == null && ownerUserId == null
+        get() = presence == null && access == null && os == null && role == null &&
+            ownerUserId == null && deviceClass == null && tag == null
 
     val activeAdvancedFilterCount: Int
-        get() = listOfNotNull(os, role, ownerUserId).size
+        get() = listOfNotNull(os, role, ownerUserId, deviceClass, tag).size
 
     fun toRpcParams(searchQuery: String = ""): JSONObject = JSONObject().apply {
         presence?.let { put("presence", it) }
@@ -1024,6 +1067,8 @@ data class DeviceFilterState(
         os?.let { put("os", it) }
         role?.let { put("role", it) }
         ownerUserId?.let { put("owner_user_id", it) }
+        deviceClass?.let { put("device_class", it.wire) }
+        tag?.trim()?.takeIf { it.isNotEmpty() }?.let { put("tag", it) }
         val q = searchQuery.trim()
         if (q.isNotEmpty()) put("q", q)
     }
@@ -1034,6 +1079,7 @@ data class DeviceFilterState(
             val hit = device.name.lowercase().contains(q) ||
                 (device.overlayIp ?: "").lowercase().contains(q) ||
                 device.os.lowercase().contains(q) ||
+                device.deviceClass.wire.contains(q) ||
                 (device.ownerEmail ?: "").lowercase().contains(q) ||
                 (device.ownerDisplayName ?: "").lowercase().contains(q) ||
                 device.tags.any { it.lowercase().contains(q) }
@@ -1060,6 +1106,12 @@ data class DeviceFilterState(
             "relay" -> if (!device.isRelay) return false
         }
         if (ownerUserId != null && device.ownerUserId != ownerUserId) {
+            return false
+        }
+        if (deviceClass != null && device.deviceClass != deviceClass) {
+            return false
+        }
+        if (!tag.isNullOrBlank() && device.tags.none { it.equals(tag.trim(), ignoreCase = true) }) {
             return false
         }
         return true
@@ -1181,13 +1233,16 @@ data class RemoteHostState(
 
 data class RemoteViewerState(
     val active: Boolean = false,
+    val sessionId: String? = null,
     val targetAgentId: String? = null,
     val targetName: String? = null,
+    val shareGrantId: String? = null,
     val phase: String = "idle",
     val audioEnabled: Boolean = false,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val fps: Int = 0,
+    val usingSoftwareDecoder: Boolean = false,
     val lastError: String? = null,
 )
 
@@ -1245,6 +1300,15 @@ fun JSONObject.optNullableString(key: String): String? {
     return value.ifEmpty { null }
 }
 
+/**
+ * Returns the exact string value when [key] is present and non-null (preserving empty strings `""`),
+ * or `null` when absent or JSON `null`.
+ */
+fun JSONObject.optPresentString(key: String): String? {
+    if (!has(key) || isNull(key)) return null
+    return optString(key, "")
+}
+
 fun JSONObject.optStringList(key: String): List<String> {
     val arr = optJSONArray(key) ?: return emptyList()
     val out = ArrayList<String>(arr.length())
@@ -1266,3 +1330,1036 @@ fun formatBytes(bytes: Long): String {
 }
 
 fun formatRate(bytesPerSec: Long): String = "${formatBytes(bytesPerSec)}/s"
+
+// -----------------------------------------------------------------------------
+// MeshHarbor 8.0.0 Mobile RPC Contract Models (K-01..K-05)
+// -----------------------------------------------------------------------------
+
+/**
+ * Pure fail-closed socket protector evaluator shared by `MeshHarborCore.protectFd` and JVM tests.
+ */
+fun evaluateProtectFd(
+    vpnActive: Boolean,
+    protector: ((Int) -> Boolean)?,
+    fd: Int,
+): Boolean {
+    if (vpnActive) {
+        if (protector == null) return false
+        return runCatching { protector.invoke(fd) }.getOrDefault(false)
+    }
+    return protector?.let { runCatching { it.invoke(fd) }.getOrDefault(false) } ?: true
+}
+
+const val OFFICIAL_AUTO_SUBSCRIPTION_ID = "auto"
+
+/**
+ * Normalizes official subscription identifiers to the canonical Rust RPC ID `"auto"` (P1-01).
+ * Any empty/blank value, `"official"`, `"auto"`, or the official profile's server metadata UUID
+ * (`officialServerSubscriptionId`) ALWAYS maps to `"auto"`.
+ */
+fun normalizeSubscriptionProfileId(
+    raw: String?,
+    officialServerSubscriptionId: String? = null,
+): String {
+    val trimmed = raw?.trim().orEmpty()
+    if (
+        trimmed.isEmpty() ||
+        trimmed.equals("official", ignoreCase = true) ||
+        trimmed.equals(OFFICIAL_AUTO_SUBSCRIPTION_ID, ignoreCase = true)
+    ) {
+        return OFFICIAL_AUTO_SUBSCRIPTION_ID
+    }
+    val serverId = officialServerSubscriptionId?.trim()?.takeIf { it.isNotEmpty() }
+    if (serverId != null && trimmed.equals(serverId, ignoreCase = true)) {
+        return OFFICIAL_AUTO_SUBSCRIPTION_ID
+    }
+    return trimmed
+}
+
+/**
+ * Pure per-app VPN routing plan shared by `MeshHarborVpnService` and JVM unit tests (P1-03).
+ * Guarantees `ONLY_SELECTED` with an empty or uninstalled selection NEVER silently falls back
+ * to routing all applications (`ALL`).
+ */
+sealed class PerAppVpnRoutingPlan {
+    data class DisallowList(val disallowedPackages: Set<String>) : PerAppVpnRoutingPlan()
+    data class AllowList(val allowedPackages: Set<String>) : PerAppVpnRoutingPlan()
+    data class RefuseEmptyAllowList(val reason: String) : PerAppVpnRoutingPlan()
+}
+
+fun evaluatePerAppVpnRouting(
+    mode: PerAppVpnMode,
+    selfPackage: String,
+    selectedPackages: Set<String>,
+    isPackageInstalled: (String) -> Boolean,
+): PerAppVpnRoutingPlan {
+    return when (mode) {
+        PerAppVpnMode.ALL -> PerAppVpnRoutingPlan.DisallowList(setOf(selfPackage))
+        PerAppVpnMode.BYPASS_SELECTED -> {
+            val disallowed = LinkedHashSet<String>()
+            disallowed.add(selfPackage)
+            for (pkg in selectedPackages) {
+                if (pkg.isNotBlank() && pkg != selfPackage && isPackageInstalled(pkg)) {
+                    disallowed.add(pkg)
+                }
+            }
+            PerAppVpnRoutingPlan.DisallowList(disallowed)
+        }
+        PerAppVpnMode.ONLY_SELECTED -> {
+            val nonSelf = selectedPackages.filter { it.isNotBlank() && it != selfPackage }
+            if (nonSelf.isEmpty()) {
+                PerAppVpnRoutingPlan.RefuseEmptyAllowList(
+                    "Only-Selected per-app VPN requires at least one selected application",
+                )
+            } else {
+                val eligible = nonSelf.filter { isPackageInstalled(it) }.toCollection(LinkedHashSet())
+                if (eligible.isEmpty()) {
+                    PerAppVpnRoutingPlan.RefuseEmptyAllowList(
+                        "None of the selected per-app VPN applications are currently installed",
+                    )
+                } else {
+                    PerAppVpnRoutingPlan.AllowList(eligible)
+                }
+            }
+        }
+    }
+}
+
+data class AutoSubscriptionProfile(
+    val id: String = OFFICIAL_AUTO_SUBSCRIPTION_ID,
+    val serverSubscriptionId: String? = null,
+    val name: String = "MeshHarbor Official",
+    val url: String? = null,
+    val nodeCount: Int = 0,
+    val updatedAtMs: Long? = null,
+    val trafficUsedBytes: Long = 0L,
+    val trafficQuotaBytes: Long? = null,
+    val expiresAtMs: Long? = null,
+    val allowed: Boolean = true,
+    val denyReason: String? = null,
+    val suspended: Boolean = !allowed,
+) {
+    /**
+     * Canonical profile ID used for active-state comparison, `vpn.subscriptions_sync`, and
+     * `vpn.subscriptions_select` — ALWAYS `"auto"`, NEVER the server metadata UUID (P1-01).
+     */
+    val canonicalSelectionId: String
+        get() = OFFICIAL_AUTO_SUBSCRIPTION_ID
+
+    companion object {
+        fun fromJson(obj: JSONObject?): AutoSubscriptionProfile? {
+            if (obj == null) return null
+            val rawServerId = obj.optNullableString("subscription_id") ?: obj.optNullableString("id")
+            val userinfo = obj.optJSONObject("userinfo")
+            val userinfoUsed = if (userinfo != null) {
+                userinfo.optLong("upload", 0L).coerceAtLeast(0L) +
+                    userinfo.optLong("download", 0L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val userinfoQuota = userinfo?.optLong("total", 0L)?.takeIf { it > 0L }
+            val userinfoExpireMs = userinfo?.optLong("expire", 0L)?.takeIf { it > 0L }?.let { raw ->
+                if (raw < 10_000_000_000L) raw * 1000L else raw
+            }
+            val allowedVal = when {
+                obj.has("allowed") && !obj.isNull("allowed") -> obj.optBoolean("allowed", true)
+                obj.has("enabled") && !obj.isNull("enabled") -> obj.optBoolean("enabled", true)
+                obj.has("suspended") && !obj.isNull("suspended") -> !obj.optBoolean("suspended", false)
+                else -> true
+            }
+            val suspendedVal = if (obj.has("suspended") && !obj.isNull("suspended")) {
+                obj.optBoolean("suspended", !allowedVal)
+            } else {
+                !allowedVal
+            }
+            return AutoSubscriptionProfile(
+                id = OFFICIAL_AUTO_SUBSCRIPTION_ID,
+                serverSubscriptionId = rawServerId,
+                name = obj.optNullableString("label")
+                    ?: obj.optNullableString("name")
+                    ?: "MeshHarbor Official",
+                url = obj.optNullableString("url") ?: obj.optNullableString("clash_url"),
+                nodeCount = obj.optInt("node_count", obj.optInt("exits_count", 0)),
+                updatedAtMs = if (obj.has("updated_at_ms") && !obj.isNull("updated_at_ms")) obj.optLong("updated_at_ms") else null,
+                trafficUsedBytes = if (obj.has("traffic_used_bytes") && !obj.isNull("traffic_used_bytes")) {
+                    obj.optLong("traffic_used_bytes", 0L)
+                } else {
+                    userinfoUsed
+                },
+                trafficQuotaBytes = if (obj.has("traffic_quota_bytes") && !obj.isNull("traffic_quota_bytes")) {
+                    obj.optLong("traffic_quota_bytes")
+                } else {
+                    userinfoQuota
+                },
+                expiresAtMs = if (obj.has("expires_at_ms") && !obj.isNull("expires_at_ms")) {
+                    obj.optLong("expires_at_ms")
+                } else {
+                    userinfoExpireMs
+                },
+                allowed = allowedVal,
+                denyReason = obj.optNullableString("deny_reason") ?: obj.optNullableString("denial_reason"),
+                suspended = suspendedVal,
+            )
+        }
+    }
+}
+
+data class CustomSubscriptionProfile(
+    val id: String,
+    val name: String,
+    val url: String,
+    val enabled: Boolean = true,
+    val updateIntervalHours: Int = 24,
+    val nodeCount: Int = 0,
+    val updatedAtMs: Long? = null,
+    val lastError: String? = null,
+) {
+    fun toUpsertParams(): JSONObject = JSONObject().apply {
+        if (id.isNotBlank()) put("id", id)
+        put("name", name.trim())
+        put("url", url.trim())
+        put("enabled", enabled)
+        put("update_interval_hours", updateIntervalHours.coerceIn(1, 720))
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): CustomSubscriptionProfile = CustomSubscriptionProfile(
+            id = obj.optString("id", ""),
+            name = obj.optString("name", "Custom Subscription"),
+            url = obj.optString("url", ""),
+            enabled = obj.optBoolean("enabled", true),
+            updateIntervalHours = obj.optInt("update_interval_hours", 24),
+            nodeCount = obj.optInt("node_count", 0),
+            updatedAtMs = if (obj.has("updated_at_ms") && !obj.isNull("updated_at_ms")) obj.optLong("updated_at_ms") else null,
+            lastError = obj.optNullableString("last_error"),
+        )
+    }
+}
+
+data class VpnSubscriptionsView(
+    val activeSubscriptionId: String = OFFICIAL_AUTO_SUBSCRIPTION_ID,
+    val autoProfile: AutoSubscriptionProfile? = null,
+    val customSubscriptions: List<CustomSubscriptionProfile> = emptyList(),
+    val lastSyncError: String? = null,
+) {
+    val isOfficialActive: Boolean
+        get() = normalizeSubscriptionProfileId(
+            activeSubscriptionId,
+            officialServerSubscriptionId = autoProfile?.serverSubscriptionId,
+        ) == OFFICIAL_AUTO_SUBSCRIPTION_ID
+
+    companion object {
+        fun fromJson(obj: JSONObject?): VpnSubscriptionsView {
+            if (obj == null) return VpnSubscriptionsView()
+            val autoObj = obj.optJSONObject("auto_profile")
+            val auto = AutoSubscriptionProfile.fromJson(autoObj) ?: obj.optNullableString("auto_subscription_url")?.let {
+                AutoSubscriptionProfile(url = it)
+            }
+            val arr = obj.optJSONArray("custom_subscriptions") ?: JSONArray()
+            val customs = buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(CustomSubscriptionProfile.fromJson(it)) }
+                }
+            }
+            return VpnSubscriptionsView(
+                activeSubscriptionId = normalizeSubscriptionProfileId(
+                    obj.optNullableString("active_subscription_id"),
+                    officialServerSubscriptionId = auto?.serverSubscriptionId,
+                ),
+                autoProfile = auto,
+                customSubscriptions = customs,
+                lastSyncError = obj.optNullableString("last_sync_error"),
+            )
+        }
+    }
+}
+
+data class GameBoostTelemetry(
+    val activeEntryId: String? = null,
+    val activeExitId: String? = null,
+    val rttMs: Int? = null,
+    val jitterMs: Int? = null,
+    val lossPct: Double? = null,
+    val failoverActive: Boolean = false,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): GameBoostTelemetry? {
+            if (obj == null) return null
+            return GameBoostTelemetry(
+                activeEntryId = obj.optNullableString("active_entry_id"),
+                activeExitId = obj.optNullableString("active_exit_id"),
+                rttMs = if (obj.has("rtt_ms") && !obj.isNull("rtt_ms")) obj.optInt("rtt_ms") else null,
+                jitterMs = if (obj.has("jitter_ms") && !obj.isNull("jitter_ms")) obj.optInt("jitter_ms") else null,
+                lossPct = if (obj.has("loss_pct") && !obj.isNull("loss_pct")) obj.optDouble("loss_pct") else null,
+                failoverActive = obj.optBoolean("failover_active", false),
+            )
+        }
+    }
+}
+
+data class GameBoostConfig(
+    val enabled: Boolean = false,
+    val activePresetId: String? = null,
+    val entryMode: String = "auto", // "auto" | "manual"
+    val primaryEntryId: String? = null,
+    val backupEntryId: String? = null,
+    val exitRegion: String? = "auto",
+    val exitNodeId: String? = null,
+    val fecPolicy: String = "adaptive", // "off" | "adaptive" | "xor_parity" | "dual_duplicate"
+    val udpPassthrough: Boolean = true,
+    val bypassFakeIp: Boolean = true,
+    val telemetry: GameBoostTelemetry? = null,
+) {
+    fun toSetParams(): JSONObject = JSONObject().apply {
+        put("enabled", enabled)
+        if (!activePresetId.isNullOrBlank()) put("active_preset_id", activePresetId) else put("active_preset_id", JSONObject.NULL)
+        put("entry_mode", entryMode)
+        if (!primaryEntryId.isNullOrBlank()) put("primary_entry_id", primaryEntryId) else put("primary_entry_id", JSONObject.NULL)
+        if (!backupEntryId.isNullOrBlank()) put("backup_entry_id", backupEntryId) else put("backup_entry_id", JSONObject.NULL)
+        // Always transmit explicit "auto" (NEVER JSON null) when clearing/selecting All regions (P1-02).
+        val wireRegion = normalizeExitRegion(exitRegion)
+        put("exit_region", wireRegion)
+        if (!exitNodeId.isNullOrBlank()) put("exit_node_id", exitNodeId) else put("exit_node_id", JSONObject.NULL)
+        put("fec_policy", sanitizeFecPolicy(fecPolicy))
+        put("udp_passthrough", udpPassthrough)
+        put("bypass_fake_ip", bypassFakeIp)
+    }
+
+    companion object {
+        val SUPPORTED_FEC_POLICIES: Set<String> = setOf(
+            "off",
+            "adaptive",
+            "auto",
+            "xor_parity",
+            "dual_duplicate",
+            "xor_2",
+            "xor_3",
+            "xor_4",
+            "xor_5",
+            "xor_6",
+            "xor_7",
+            "xor_8",
+        )
+
+        fun normalizeExitRegion(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            return if (trimmed.isEmpty() || trimmed.equals("auto", ignoreCase = true)) "auto" else trimmed
+        }
+
+        fun sanitizeFecPolicy(raw: String?): String = when (raw?.trim()?.lowercase().orEmpty()) {
+            "", "auto", "adaptive" -> "adaptive"
+            "off", "none", "disabled" -> "off"
+            "xor", "xor_parity", "xor-parity", "low" -> "xor_parity"
+            "xor_2", "xor-2" -> "xor_2"
+            "xor_3", "xor-3" -> "xor_3"
+            "xor_4", "xor-4" -> "xor_4"
+            "xor_5", "xor-5" -> "xor_5"
+            "xor_6", "xor-6" -> "xor_6"
+            "xor_7", "xor-7" -> "xor_7"
+            "xor_8", "xor-8" -> "xor_8"
+            "dual", "dual_duplicate", "dual-duplicate", "duplicate", "high" -> "dual_duplicate"
+            else -> "adaptive"
+        }
+
+        fun fecUiSelection(raw: String?): String = when (sanitizeFecPolicy(raw)) {
+            "off" -> "off"
+            "dual_duplicate" -> "dual_duplicate"
+            "xor_parity", "xor_2", "xor_3", "xor_4", "xor_5", "xor_6", "xor_7", "xor_8" -> "xor_parity"
+            else -> "adaptive"
+        }
+
+        fun fromJson(obj: JSONObject?): GameBoostConfig {
+            if (obj == null) return GameBoostConfig()
+            return GameBoostConfig(
+                enabled = obj.optBoolean("enabled", false),
+                activePresetId = obj.optNullableString("active_preset_id"),
+                entryMode = obj.optString("entry_mode", "auto").ifBlank { "auto" },
+                primaryEntryId = obj.optNullableString("primary_entry_id"),
+                backupEntryId = obj.optNullableString("backup_entry_id"),
+                exitRegion = normalizeExitRegion(obj.optNullableString("exit_region")),
+                exitNodeId = obj.optNullableString("exit_node_id"),
+                fecPolicy = sanitizeFecPolicy(obj.optNullableString("fec_policy")),
+                udpPassthrough = obj.optBoolean("udp_passthrough", true),
+                bypassFakeIp = obj.optBoolean("bypass_fake_ip", true),
+                telemetry = GameBoostTelemetry.fromJson(obj.optJSONObject("telemetry")),
+            )
+        }
+    }
+}
+
+data class SharePermissions(
+    val view: Boolean = true,
+    val control: Boolean = false,
+    val clipboard: Boolean = false,
+    val files: Boolean = false,
+    val ssh: Boolean = false,
+    val vpn: Boolean = false,
+) {
+    fun toFullJsonObject(): JSONObject = JSONObject().apply {
+        put("view", view)
+        put("control", control)
+        put("clipboard", clipboard)
+        put("files", files)
+        put("ssh", ssh)
+        put("vpn", vpn)
+    }
+
+    fun toInviteJsonObject(): JSONObject = JSONObject().apply {
+        put("view", view)
+        put("control", control)
+        put("clipboard", clipboard)
+        put("files", files)
+    }
+
+    fun activeLabels(isZh: Boolean): List<String> = buildList {
+        if (view) add(if (isZh) "查看" else "View")
+        if (control) add(if (isZh) "控制" else "Control")
+        if (clipboard) add(if (isZh) "剪贴板" else "Clipboard")
+        if (files) add(if (isZh) "文件" else "Files")
+        if (ssh) add("SSH")
+        if (vpn) add("VPN")
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): SharePermissions {
+            if (obj == null) return SharePermissions()
+            return SharePermissions(
+                view = obj.optBoolean("view", false),
+                control = obj.optBoolean("control", false),
+                clipboard = obj.optBoolean("clipboard", false),
+                files = obj.optBoolean("files", false),
+                ssh = obj.optBoolean("ssh", false),
+                vpn = obj.optBoolean("vpn", false),
+            )
+        }
+    }
+}
+
+data class DeviceShareGrant(
+    val shareId: String,
+    val agentId: String,
+    val deviceName: String,
+    val deviceOs: String = "linux",
+    val deviceOnline: Boolean = true,
+    val ownerEmail: String? = null,
+    val targetEmail: String? = null,
+    val permissions: SharePermissions = SharePermissions(),
+    val sshAccount: String? = null,
+    val expiresAtMs: Long? = null,
+    val createdAtMs: Long? = null,
+    val status: String = "active",
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): DeviceShareGrant = DeviceShareGrant(
+            shareId = obj.optString("share_id", obj.optString("id", "")),
+            agentId = obj.optString("agent_id", ""),
+            deviceName = obj.optNullableString("device_name")
+                ?: obj.optNullableString("agent_name")
+                ?: obj.optString("agent_id", "Device"),
+            deviceOs = obj.optString("device_os", obj.optString("os", "linux")),
+            deviceOnline = obj.optBoolean("device_online", obj.optBoolean("online", true)),
+            ownerEmail = obj.optNullableString("owner_email") ?: obj.optNullableString("owner"),
+            targetEmail = obj.optNullableString("target_email") ?: obj.optNullableString("grantee_email"),
+            permissions = SharePermissions.fromJson(obj.optJSONObject("permissions")),
+            sshAccount = obj.optNullableString("ssh_account"),
+            expiresAtMs = if (obj.has("expires_at_ms") && !obj.isNull("expires_at_ms")) obj.optLong("expires_at_ms") else null,
+            createdAtMs = if (obj.has("created_at_ms") && !obj.isNull("created_at_ms")) obj.optLong("created_at_ms") else null,
+            status = obj.optString("status", "active"),
+        )
+    }
+}
+
+data class SharesListView(
+    val sharedWithMe: List<DeviceShareGrant> = emptyList(),
+    val sharedByMe: List<DeviceShareGrant> = emptyList(),
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): SharesListView {
+            if (obj == null) return SharesListView()
+            val withMeArr = obj.optJSONArray("shared_with_me") ?: JSONArray()
+            val byMeArr = obj.optJSONArray("shared_by_me") ?: JSONArray()
+            val withMe = buildList {
+                for (i in 0 until withMeArr.length()) {
+                    withMeArr.optJSONObject(i)?.let { add(DeviceShareGrant.fromJson(it)) }
+                }
+            }
+            val byMe = buildList {
+                for (i in 0 until byMeArr.length()) {
+                    byMeArr.optJSONObject(i)?.let { add(DeviceShareGrant.fromJson(it)) }
+                }
+            }
+            return SharesListView(sharedWithMe = withMe, sharedByMe = byMe)
+        }
+    }
+}
+
+data class TemporaryInviteRecord(
+    val inviteId: String,
+    val code: String,
+    val link: String? = null,
+    val agentId: String? = null,
+    val deviceName: String? = null,
+    val permissions: SharePermissions = SharePermissions(),
+    val expiresAtMs: Long? = null,
+    val revoked: Boolean = false,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): TemporaryInviteRecord = TemporaryInviteRecord(
+            inviteId = obj.optString("invite_id", obj.optString("id", "")),
+            code = obj.optString("code", ""),
+            link = obj.optNullableString("link") ?: obj.optNullableString("url"),
+            agentId = obj.optNullableString("agent_id"),
+            deviceName = obj.optNullableString("device_name") ?: obj.optNullableString("agent_name"),
+            permissions = SharePermissions.fromJson(obj.optJSONObject("permissions")),
+            expiresAtMs = if (obj.has("expires_at_ms") && !obj.isNull("expires_at_ms")) obj.optLong("expires_at_ms") else null,
+            revoked = obj.optBoolean("revoked", false),
+        )
+    }
+}
+
+data class QuickDropPendingRequest(
+    val transferId: String,
+    val senderDeviceId: String = "",
+    val senderDeviceName: String = "",
+    val isOwnDevice: Boolean = false,
+    val kind: String = "file",
+    val filename: String? = null,
+    val textPreview: String? = null,
+    val sizeBytes: Long = 0L,
+    val status: String = "awaiting_accept",
+    val savedPath: String? = null,
+    val originAccountId: String = "",
+    val originAccountEpoch: Long = 0L,
+) {
+    companion object {
+        fun fromJson(
+            obj: JSONObject,
+            originAccountId: String = "",
+            originAccountEpoch: Long = 0L,
+        ): QuickDropPendingRequest = QuickDropPendingRequest(
+            transferId = obj.optString("transfer_id", obj.optString("id", "")),
+            senderDeviceId = obj.optString("sender_device_id", obj.optString("source_device_id", obj.optString("target_device_id", ""))),
+            senderDeviceName = obj.optString("sender_device_name", obj.optString("source_device_name", obj.optString("sender_name", "Peer"))),
+            isOwnDevice = obj.optBoolean("is_own_device", false),
+            kind = obj.optString("kind", "file"),
+            filename = obj.optNullableString("file_name") ?: obj.optNullableString("filename"),
+            textPreview = obj.optNullableString("text_preview") ?: obj.optNullableString("text"),
+            sizeBytes = obj.optLong("size_bytes", obj.optLong("bytes_total", 0L)),
+            status = obj.optString("status", "awaiting_accept").ifBlank { "awaiting_accept" },
+            savedPath = obj.optNullableString("saved_path") ?: obj.optNullableString("received_path"),
+            originAccountId = originAccountId,
+            originAccountEpoch = originAccountEpoch,
+        )
+    }
+}
+
+data class QuickDropConfig(
+    val downloadDir: String = "",
+    val autoAcceptOwnDevices: Boolean = true,
+    val maxFileBytes: Long = 2L * 1024L * 1024L * 1024L,
+    val pendingRequests: List<QuickDropPendingRequest> = emptyList(),
+) {
+    companion object {
+        fun fromJson(
+            obj: JSONObject?,
+            originAccountId: String = "",
+            originAccountEpoch: Long = 0L,
+        ): QuickDropConfig {
+            if (obj == null) return QuickDropConfig()
+            val arr = obj.optJSONArray("pending_requests") ?: JSONArray()
+            val pending = buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let {
+                        add(
+                            QuickDropPendingRequest.fromJson(
+                                it,
+                                originAccountId = originAccountId,
+                                originAccountEpoch = originAccountEpoch,
+                            ),
+                        )
+                    }
+                }
+            }
+            return QuickDropConfig(
+                downloadDir = obj.optString("download_dir", ""),
+                autoAcceptOwnDevices = obj.optBoolean("auto_accept_own_devices", true),
+                maxFileBytes = obj.optLong("max_file_bytes", 2L * 1024L * 1024L * 1024L),
+                pendingRequests = pending,
+            )
+        }
+    }
+}
+
+data class QuickDropTransferStatus(
+    val ok: Boolean = true,
+    val transferId: String = "",
+    val status: String = "queued",
+    val bytesSent: Long = 0L,
+    val bytesTotal: Long = 0L,
+    val error: String? = null,
+    val action: String? = null,
+    val direction: String? = null,
+    val kind: String? = null,
+    val fileName: String? = null,
+    val savedPath: String? = null,
+    val receivedText: String? = null,
+    val payloadVerified: Boolean = false,
+) {
+    /** Alias matching Rust's live `"text"` materialized text field (P1-07). */
+    val text: String?
+        get() = receivedText
+
+    /**
+     * Strict P1-07 gate:
+     * - Recognizes verified materialized incoming text transfers carrying non-null `"text"`
+     *   (or `"received_text"`/`"delivered_text"` fallbacks) without requiring absent synthetic
+     *   verification flags.
+     * - Recognizes verified materialized incoming file transfers carrying non-empty `saved_path`
+     *   verified to exist on disk.
+     * - Strictly rejects bare unmaterialized offers (`action == "offer"`), non-completed statuses,
+     *   and payloads lacking both `saved_path` and materialized `text`.
+     */
+    fun isVerifiedIncomingCompletion(fileExists: (String) -> Boolean = { java.io.File(it).exists() }): Boolean {
+        val normAction = action?.trim()?.lowercase().orEmpty()
+        if (normAction == "offer") return false
+        if (!ok) return false
+        val normStatus = status.trim().lowercase()
+        val isCompletedStatus = normStatus in setOf("completed", "done", "received", "succeeded")
+        if (!isCompletedStatus) return false
+        val normKind = kind?.trim()?.lowercase().orEmpty()
+        val hasVerifiedFile = savedPath?.trim()?.takeIf { it.isNotEmpty() }?.let(fileExists) == true
+        val hasMaterializedText = receivedText != null
+        return when (normKind) {
+            "text" -> hasMaterializedText
+            "file" -> hasVerifiedFile
+            else -> hasVerifiedFile || hasMaterializedText
+        }
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): QuickDropTransferStatus {
+            if (obj == null) return QuickDropTransferStatus(ok = false)
+            val savedPath = obj.optNullableString("saved_path")
+                ?: obj.optNullableString("received_path")
+                ?: obj.optNullableString("local_path")
+            val materializedText = obj.optPresentString("text")
+                ?: obj.optPresentString("received_text")
+                ?: obj.optPresentString("delivered_text")
+            val verified = obj.optBoolean("payload_verified", false) ||
+                obj.optBoolean("verified", false) ||
+                !savedPath.isNullOrBlank() ||
+                materializedText != null
+            return QuickDropTransferStatus(
+                ok = obj.optBoolean("ok", true),
+                transferId = obj.optString("transfer_id", ""),
+                status = obj.optString("status", "queued"),
+                bytesSent = obj.optLong("bytes_sent", obj.optLong("bytes_received", 0L)),
+                bytesTotal = obj.optLong("bytes_total", obj.optLong("size_bytes", 0L)),
+                error = obj.optNullableString("error"),
+                action = obj.optNullableString("action") ?: obj.optNullableString("signal_type"),
+                direction = obj.optNullableString("direction"),
+                kind = obj.optNullableString("kind"),
+                fileName = obj.optNullableString("file_name") ?: obj.optNullableString("filename"),
+                savedPath = savedPath,
+                receivedText = materializedText,
+                payloadVerified = verified,
+            )
+        }
+    }
+}
+
+data class IncomingQuickDropRecord(
+    val transferId: String,
+    val senderDeviceName: String = "",
+    val kind: String = "file",
+    val displayName: String = "",
+    val bytesTotal: Long = 0L,
+    val savedPath: String? = null,
+    val receivedText: String? = null,
+    val verifiedCompleted: Boolean = false,
+    val status: String = "receiving",
+    val updatedAtMs: Long = System.currentTimeMillis(),
+) {
+    val text: String?
+        get() = receivedText
+}
+
+data class ClipboardSyncConfig(
+    val enabled: Boolean = false,
+    val skipConcealed: Boolean = true,
+    val maxItemBytes: Long = 1024L * 1024L,
+) {
+    fun toSetParams(): JSONObject = JSONObject().apply {
+        put("enabled", enabled)
+        put("skip_concealed", skipConcealed)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): ClipboardSyncConfig {
+            if (obj == null) return ClipboardSyncConfig()
+            return ClipboardSyncConfig(
+                enabled = obj.optBoolean("enabled", false),
+                skipConcealed = obj.optBoolean("skip_concealed", true),
+                maxItemBytes = obj.optLong("max_item_bytes", 1024L * 1024L),
+            )
+        }
+    }
+}
+
+data class ClipboardPushResult(
+    val ok: Boolean = true,
+    val itemId: String? = null,
+    val sha256: String? = null,
+    val skippedConcealed: Boolean = false,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): ClipboardPushResult {
+            if (obj == null) return ClipboardPushResult(ok = false)
+            return ClipboardPushResult(
+                ok = obj.optBoolean("ok", true),
+                itemId = obj.optNullableString("item_id"),
+                sha256 = obj.optNullableString("sha256"),
+                skippedConcealed = obj.optBoolean("skipped_concealed", false),
+            )
+        }
+    }
+}
+
+data class ClipboardHistoryItem(
+    val id: String,
+    val contentType: String = "text/plain",
+    val textPreview: String = "",
+    val text: String? = null,
+    val sha256: String = "",
+    val sourceDeviceId: String = "",
+    val sourceDeviceName: String = "",
+    val sizeBytes: Long = 0L,
+    val createdAtMs: Long = 0L,
+    val concealed: Boolean = false,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): ClipboardHistoryItem? {
+            if (obj == null) return null
+            val nested = obj.optJSONObject("item")
+            val src = nested ?: obj
+            val id = src.optNullableString("id")
+                ?: src.optNullableString("item_id")
+                ?: obj.optNullableString("id")
+                ?: obj.optNullableString("item_id")
+                ?: ""
+            val text = src.optNullableString("text") ?: obj.optNullableString("text")
+            val preview = src.optNullableString("text_preview")
+                ?: src.optNullableString("preview")
+                ?: obj.optNullableString("text_preview")
+                ?: text?.take(120)
+                ?: ""
+            if (id.isEmpty() && text.isNullOrEmpty() && preview.isEmpty()) return null
+            val concealedVal = obj.optBoolean("concealed", false) ||
+                obj.optBoolean("is_sensitive", false) ||
+                (nested?.optBoolean("concealed", false) == true) ||
+                (nested?.optBoolean("is_sensitive", false) == true)
+            return ClipboardHistoryItem(
+                id = id.ifEmpty { src.optString("sha256", obj.optString("sha256", "")) },
+                contentType = src.optString("content_type", obj.optString("content_type", "text/plain")),
+                textPreview = preview,
+                text = text,
+                sha256 = src.optString("sha256", obj.optString("sha256", "")),
+                sourceDeviceId = src.optString("source_device_id", obj.optString("source_device_id", "")),
+                sourceDeviceName = src.optString("source_device_name", obj.optString("source_device_name", "")),
+                sizeBytes = src.optLong("size_bytes", obj.optLong("size_bytes", text?.toByteArray(Charsets.UTF_8)?.size?.toLong() ?: 0L)),
+                createdAtMs = src.optLong("created_at_ms", obj.optLong("created_at_ms", System.currentTimeMillis())),
+                concealed = concealedVal,
+            )
+        }
+    }
+}
+
+data class ClipboardSyncEvent(
+    val itemId: String?,
+    val contentType: String,
+    val text: String?,
+    val sha256: String?,
+    val sourceDeviceId: String?,
+    val sourceDeviceName: String?,
+    val concealed: Boolean,
+    val accountEpoch: Long = 0L,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): ClipboardSyncEvent {
+            val nested = obj.optJSONObject("item")
+            val concealedVal = obj.optBoolean("concealed", false) ||
+                obj.optBoolean("is_sensitive", false) ||
+                (nested?.optBoolean("concealed", false) == true) ||
+                (nested?.optBoolean("is_sensitive", false) == true)
+            return ClipboardSyncEvent(
+                itemId = nested?.optNullableString("id")
+                    ?: nested?.optNullableString("item_id")
+                    ?: obj.optNullableString("item_id")
+                    ?: obj.optNullableString("id"),
+                contentType = nested?.optNullableString("content_type")
+                    ?: obj.optNullableString("content_type")
+                    ?: "text/plain",
+                text = nested?.optPresentString("text")
+                    ?: obj.optPresentString("text"),
+                sha256 = nested?.optNullableString("sha256")
+                    ?: obj.optNullableString("sha256"),
+                sourceDeviceId = nested?.optNullableString("source_device_id")
+                    ?: obj.optNullableString("source_device_id"),
+                sourceDeviceName = nested?.optNullableString("source_device_name")
+                    ?: obj.optNullableString("source_device_name"),
+                concealed = concealedVal,
+            )
+        }
+    }
+}
+
+/**
+ * Typed response parser for `rc.stop_viewer` matching `crates/mobile-core/src/ffi.rs` (P1-16).
+ * Preserves active local viewer state whenever Rust reports `stopped: false` with
+ * `reason: "session_mismatch"`.
+ */
+data class StopViewerResponse(
+    val ok: Boolean = true,
+    val stopped: Boolean = true,
+    val reason: String? = null,
+    val sessionId: String? = null,
+    val activeSessionId: String? = null,
+) {
+    val isSessionMismatch: Boolean
+        get() = !stopped && reason.equals("session_mismatch", ignoreCase = true)
+
+    fun shouldResetLocalViewerState(
+        requestedOwnerToken: Long?,
+        currentOwnerToken: Long,
+        latestOwnerToken: Long,
+    ): Boolean {
+        if (isSessionMismatch) return false
+        if (requestedOwnerToken != null &&
+            latestOwnerToken != requestedOwnerToken &&
+            currentOwnerToken != requestedOwnerToken
+        ) {
+            return false
+        }
+        return true
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): StopViewerResponse {
+            if (obj == null) return StopViewerResponse()
+            return StopViewerResponse(
+                ok = obj.optBoolean("ok", true),
+                stopped = obj.optBoolean("stopped", true),
+                reason = obj.optNullableString("reason"),
+                sessionId = obj.optNullableString("session_id"),
+                activeSessionId = obj.optNullableString("active_session_id"),
+            )
+        }
+    }
+}
+
+enum class DevicePowerAction(val wire: String) {
+    LOCK("lock"),
+    SLEEP("sleep"),
+    REBOOT("reboot");
+}
+
+data class WolWakeResult(
+    val ok: Boolean,
+    val relayAgentId: String? = null,
+    val message: String? = null,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): WolWakeResult {
+            if (obj == null) return WolWakeResult(ok = false)
+            return WolWakeResult(
+                ok = obj.optBoolean("ok", true),
+                relayAgentId = obj.optNullableString("relay_agent_id"),
+                message = obj.optNullableString("message"),
+            )
+        }
+    }
+}
+
+data class DevicePowerResult(
+    val ok: Boolean,
+    val message: String? = null,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): DevicePowerResult {
+            if (obj == null) return DevicePowerResult(ok = false)
+            return DevicePowerResult(
+                ok = obj.optBoolean("ok", true),
+                message = obj.optNullableString("message"),
+            )
+        }
+    }
+}
+
+/**
+ * Pure JSON-RPC payload builders for MeshHarbor 8.0.0 methods so Kotlin unit tests can verify
+ * exact wire field names against `phase3_mobile_rpc_contract.md` without loading JNI.
+ */
+object MeshHarborRpcPayloads {
+    fun isValidWolPort(port: Int): Boolean = port == 7 || port == 9
+
+    fun buildStartViewerParams(
+        targetAgentId: String,
+        audioEnabled: Boolean,
+        shareGrantId: String? = null,
+    ): JSONObject = JSONObject().apply {
+        put("target_agent_id", targetAgentId)
+        put("audio_enabled", audioEnabled)
+        shareGrantId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("share_grant_id", it) }
+    }
+
+    fun buildStopViewerParams(sessionId: String? = null): JSONObject = JSONObject().apply {
+        sessionId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("session_id", it) }
+    }
+
+    fun buildSubscriptionsUpsertParams(
+        id: String?,
+        name: String,
+        url: String,
+        enabled: Boolean = true,
+        updateIntervalHours: Int = 24,
+    ): JSONObject = JSONObject().apply {
+        id?.trim()?.takeIf { it.isNotEmpty() }?.let { put("id", it) }
+        put("name", name.trim())
+        put("url", url.trim())
+        put("enabled", enabled)
+        put("update_interval_hours", updateIntervalHours.coerceIn(1, 720))
+    }
+
+    fun buildShareCreateParams(
+        tenantId: String?,
+        agentId: String,
+        targetEmail: String,
+        permissions: SharePermissions,
+        expiresAtMs: Long? = null,
+        sshAccount: String? = null,
+    ): JSONObject = JSONObject().apply {
+        tenantId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("tenant_id", it) }
+        put("agent_id", agentId)
+        put("target_email", targetEmail.trim())
+        put("permissions", permissions.toFullJsonObject())
+        expiresAtMs?.let { put("expires_at_ms", it) }
+        sshAccount?.trim()?.takeIf { it.isNotEmpty() }?.let { put("ssh_account", it) }
+    }
+
+    fun buildInviteCreateParams(
+        tenantId: String?,
+        agentId: String,
+        permissions: SharePermissions,
+        expiresInSecs: Long,
+    ): JSONObject = JSONObject().apply {
+        tenantId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("tenant_id", it) }
+        put("agent_id", agentId)
+        put("permissions", permissions.toInviteJsonObject())
+        put("expires_in_secs", expiresInSecs.coerceAtLeast(60L))
+    }
+
+    fun buildQuickDropSendParams(
+        targetDeviceId: String,
+        kind: String,
+        text: String? = null,
+        filePath: String? = null,
+        filename: String? = null,
+        inlineContentB64: String? = null,
+        sha256: String? = null,
+        sizeBytes: Long? = null,
+        transferId: String? = null,
+    ): JSONObject = JSONObject().apply {
+        put("target_device_id", targetDeviceId)
+        put("kind", kind)
+        transferId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("transfer_id", it) }
+        text?.let { put("text", it) }
+        filePath?.let { put("file_path", it) }
+        filename?.let { put("filename", it) }
+        inlineContentB64?.let { put("inline_content_b64", it) }
+        sha256?.let { put("sha256", it) }
+        sizeBytes?.let { put("size_bytes", it) }
+    }
+
+    /**
+     * Exact wire params for live Rust dispatcher method `quickdrop.resume_chunks` (P1-06).
+     */
+    fun buildQuickDropResumeChunksParams(transferId: String): JSONObject = JSONObject().apply {
+        put("transfer_id", transferId.trim())
+    }
+
+    /**
+     * Pure predicate deciding whether Android should invoke `quickdrop.resume_chunks` for a
+     * deferred `> 4 MiB` transfer (P1-06, P1-09, P1-R5-02):
+     * - NEVER emits a duplicate competing `quickdrop.resume_chunks` call when `quickdrop.status`
+     *   already reports an active streaming alias (`sending`, `in_progress`, `uploading`,
+     *   `transferring`) or any terminal status.
+     * - Triggers once on an authoritative deferred-acceptance status (`accepted` /
+     *   `ready_for_chunks`) with remaining bytes to upload, whether the local job was
+     *   `AWAITING_ACCEPT` OR recovered as persisted `SENDING` after an interruption prior to
+     *   chunk streaming.
+     */
+    fun shouldInvokeDeferredChunkResume(
+        wasAwaitingAccept: Boolean = true,
+        alreadyResumed: Boolean,
+        kind: String,
+        sizeBytes: Long,
+        remoteBytesSent: Long,
+        wireStatus: String,
+        localStatus: QuickDropJobStatus? = null,
+        alreadyObservedStreaming: Boolean = false,
+    ): Boolean {
+        if (alreadyResumed || alreadyObservedStreaming) return false
+        if (kind != "file" || sizeBytes <= QuickDropQueueStore.QUICK_DROP_INLINE_MAX_BYTES) return false
+        if (remoteBytesSent >= sizeBytes) return false
+        if (QuickDropJobStatus.isActiveStreamingWireStatus(wireStatus)) return false
+        if (QuickDropJobStatus.fromWire(wireStatus).isTerminal) return false
+        if (!QuickDropJobStatus.isDeferredAcceptanceWireStatus(wireStatus)) return false
+        if (wasAwaitingAccept) return true
+        return localStatus == null ||
+            localStatus == QuickDropJobStatus.AWAITING_ACCEPT ||
+            localStatus == QuickDropJobStatus.SENDING
+    }
+
+    fun buildClipboardPushParams(
+        contentType: String = "text/plain",
+        text: String? = null,
+        inlineB64: String? = null,
+        sha256: String? = null,
+        concealed: Boolean = false,
+    ): JSONObject = JSONObject().apply {
+        put("content_type", contentType)
+        text?.let { put("text", it) }
+        inlineB64?.let { put("inline_b64", it) }
+        sha256?.let { put("sha256", it) }
+        put("concealed", concealed)
+    }
+
+    fun buildWolWakeParams(
+        tenantId: String?,
+        agentId: String,
+        mac: String? = null,
+        broadcastIp: String? = null,
+        port: Int? = null,
+    ): JSONObject = JSONObject().apply {
+        tenantId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("tenant_id", it) }
+        put("agent_id", agentId)
+        mac?.trim()?.takeIf { it.isNotEmpty() }?.let { put("mac", it) }
+        broadcastIp?.trim()?.takeIf { it.isNotEmpty() }?.let { put("broadcast_ip", it) }
+        if (port != null) {
+            require(isValidWolPort(port)) { "WoL UDP port must be 7 or 9, got $port" }
+            put("port", port)
+        }
+    }
+
+    fun buildDevicePowerParams(
+        tenantId: String?,
+        agentId: String,
+        action: DevicePowerAction,
+        confirm: Boolean,
+    ): JSONObject = JSONObject().apply {
+        tenantId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("tenant_id", it) }
+        put("agent_id", agentId)
+        put("action", action.wire)
+        put("confirm", confirm)
+    }
+}

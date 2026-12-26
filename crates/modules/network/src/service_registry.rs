@@ -101,6 +101,55 @@ pub enum ServiceOp {
     },
 }
 
+static OVERLAY_SERVICES_SA_COL_READY: tokio::sync::OnceCell<()> =
+    tokio::sync::OnceCell::const_new();
+
+/// Idempotently ensure `overlay_services.superadmin_authorized` exists.
+/// Writable ONLY by `trusted_superadmin_home` when targeting a contained/guest host.
+async fn ensure_overlay_services_sa_col(pool: &sqlx::PgPool) -> Result<(), meshharbor_core::ApiError> {
+    OVERLAY_SERVICES_SA_COL_READY
+        .get_or_try_init(|| async {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(meshharbor_services::dao::base::map_pg_err)?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.ovl_svc_sa_auth_ddl'))",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(meshharbor_services::dao::base::map_pg_err)?;
+            sqlx::query(
+                "ALTER TABLE overlay_services \
+                 ADD COLUMN IF NOT EXISTS superadmin_authorized BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(meshharbor_services::dao::base::map_pg_err)?;
+            tx.commit()
+                .await
+                .map_err(meshharbor_services::dao::base::map_pg_err)?;
+            Ok::<(), meshharbor_core::ApiError>(())
+        })
+        .await
+        .copied()
+}
+
+pub async fn set_service_superadmin_authorized(
+    pool: &sqlx::PgPool,
+    service_id: ObjectId,
+    authorized: bool,
+) -> Result<(), meshharbor_core::ApiError> {
+    ensure_overlay_services_sa_col(pool).await?;
+    sqlx::query("UPDATE overlay_services SET superadmin_authorized = $2 WHERE id = $1")
+        .bind(service_id)
+        .bind(authorized)
+        .execute(pool)
+        .await
+        .map_err(meshharbor_services::dao::base::map_pg_err)?;
+    Ok(())
+}
+
 /// Pure authorization verdict for service publish/list/inspect/delete.
 ///
 /// Enforces:

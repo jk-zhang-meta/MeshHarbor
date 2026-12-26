@@ -3,6 +3,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { reactive } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter, type RouteRecordRaw } from 'vue-router'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
@@ -87,13 +88,15 @@ afterEach(() => {
 
 describe('OrganizationPanel — owner grants and legacy /roles redirect', () => {
   it('includes grants only for an owner of the displayed organization', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
     const router = makeTestRouter()
     await router.push('/tenant/t1/admin/members')
     await router.isReady()
 
     const w = mount(OrganizationPanel, {
       global: {
-        plugins: [vuetify, i18n, router],
+        plugins: [pinia, vuetify, i18n, router],
         stubs: {
           MembersSection: { template: '<div data-testid="stub-members" />' },
           InviteManageView: { template: '<div data-testid="stub-invites" />' },

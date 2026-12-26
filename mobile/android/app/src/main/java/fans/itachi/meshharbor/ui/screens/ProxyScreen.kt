@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -70,12 +71,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import fans.itachi.meshharbor.core.FEATURED_NATIVE_TEMPLATE_GROUPS
+import fans.itachi.meshharbor.core.GameBoostConfig
 import fans.itachi.meshharbor.core.GatewayApplyState
 import fans.itachi.meshharbor.core.GatewayMode
 import fans.itachi.meshharbor.core.GatewayProbeResult
 import fans.itachi.meshharbor.core.InstalledAppInfo
 import fans.itachi.meshharbor.core.Ipv6Policy
 import fans.itachi.meshharbor.core.MeshHarborCore
+import fans.itachi.meshharbor.core.OFFICIAL_AUTO_SUBSCRIPTION_ID
 import fans.itachi.meshharbor.core.PerAppVpnMode
 import fans.itachi.meshharbor.core.ProxyGroup
 import fans.itachi.meshharbor.core.RouteMode
@@ -83,7 +86,9 @@ import fans.itachi.meshharbor.core.RpcResult
 import fans.itachi.meshharbor.core.TemplatePreset
 import fans.itachi.meshharbor.core.VpnGatewayStatus
 import fans.itachi.meshharbor.core.VpnSmartTopology
+import fans.itachi.meshharbor.core.formatBytes
 import fans.itachi.meshharbor.core.formatVpnProtocolLabel
+import fans.itachi.meshharbor.core.normalizeSubscriptionProfileId
 import fans.itachi.meshharbor.core.resolveActiveSmartPath
 import fans.itachi.meshharbor.service.MeshHarborVpnService
 import fans.itachi.meshharbor.ui.components.GroupedCard
@@ -107,6 +112,7 @@ import java.util.Locale
 
 private enum class ProxySubTab {
     NODES,
+    GAME_BOOST,
     SUBSCRIPTIONS,
     RULES_DNS,
     PER_APP,
@@ -129,10 +135,15 @@ fun ProxyScreen(core: MeshHarborCore) {
     val selectedPaths by core.selectedPaths.collectAsState()
     val activeSmartPath by core.activeSmartPath.collectAsState()
     val isSyncingTopology by core.isSyncingTopology.collectAsState()
+    val subscriptionsView by core.subscriptionsView.collectAsState()
+    val gameBoost by core.gameBoostConfig.collectAsState()
+    val allDevices by core.devices.collectAsState()
 
     var subTab by remember { mutableStateOf(ProxySubTab.NODES) }
     var probingGroup by remember { mutableStateOf<String?>(null) }
     var showImportSheet by remember { mutableStateOf(false) }
+    var showCustomUrlSheet by remember { mutableStateOf(false) }
+    var syncingSubId by remember { mutableStateOf<String?>(null) }
     var expandAllTemplates by remember { mutableStateOf(false) }
     var templateSearchQuery by remember { mutableStateOf("") }
     var pickingTemplateGroup by remember { mutableStateOf<ProxyGroup?>(null) }
@@ -153,11 +164,20 @@ fun ProxyScreen(core: MeshHarborCore) {
     var appQuery by remember { mutableStateOf("") }
     var showSystemApps by remember { mutableStateOf(false) }
 
+    LaunchedEffect(Unit) {
+        core.refreshSubscriptions()
+        core.refreshGameBoost()
+    }
+
     LaunchedEffect(subTab) {
         if (subTab == ProxySubTab.PER_APP && installedApps.isEmpty()) {
             loadingApps = true
             installedApps = loadInstalledApps(context.packageManager, context.packageName)
             loadingApps = false
+        } else if (subTab == ProxySubTab.GAME_BOOST) {
+            core.refreshGameBoost()
+        } else if (subTab == ProxySubTab.SUBSCRIPTIONS) {
+            core.refreshSubscriptions()
         }
     }
 
@@ -188,6 +208,8 @@ fun ProxyScreen(core: MeshHarborCore) {
                             val acc = account
                             if (acc != null && !acc.isInviteOnly) {
                                 core.syncVpnTopology()
+                                core.refreshSubscriptions()
+                                core.refreshGameBoost()
                             }
                             core.refreshProxies()
                             core.refreshFleet()
@@ -200,6 +222,7 @@ fun ProxyScreen(core: MeshHarborCore) {
             SegmentedControl(
                 options = listOf(
                     ProxySubTab.NODES to strings.proxiesTabNodes,
+                    ProxySubTab.GAME_BOOST to strings.proxiesTabGameBoost,
                     ProxySubTab.SUBSCRIPTIONS to strings.proxiesTabSubs,
                     ProxySubTab.RULES_DNS to strings.proxiesTabRules,
                     ProxySubTab.PER_APP to strings.proxiesTabPerApp,
@@ -914,19 +937,398 @@ fun ProxyScreen(core: MeshHarborCore) {
                 }
             }
 
-            ProxySubTab.SUBSCRIPTIONS -> {
+            ProxySubTab.GAME_BOOST -> {
+                val topo = vpnTopology
+                val entryCandidates = remember(allDevices) {
+                    allDevices.filter {
+                        it.vpnRole == "entry" || it.vpnRole == "both" || it.isRelay
+                    }
+                }
+                val regions = topo?.regions.orEmpty()
+                val exits = remember(topo, gameBoost.exitRegion) {
+                    val allExits = topo?.exits.orEmpty()
+                    val filterReg = gameBoost.exitRegion?.trim().orEmpty()
+                    if (filterReg.isEmpty() || filterReg.equals("auto", ignoreCase = true)) {
+                        allExits
+                    } else {
+                        allExits.filter {
+                            it.region.equals(filterReg, ignoreCase = true) ||
+                                it.regionLabel?.equals(filterReg, ignoreCase = true) == true
+                        }.ifEmpty { allExits }
+                    }
+                }
+
+                fun updateBoost(transform: (GameBoostConfig) -> GameBoostConfig) {
+                    val next = transform(gameBoost)
+                    scope.launch {
+                        when (val res = core.setGameBoost(next)) {
+                            is RpcResult.Err -> core.emitToast(res.message)
+                            is RpcResult.Ok -> Unit
+                        }
+                    }
+                }
+
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     item {
+                        GroupedCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SportsEsports,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                    Column {
+                                        Text(strings.gameBoostTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            text = strings.gameBoostSubtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Switch(
+                                    checked = gameBoost.enabled,
+                                    onCheckedChange = { enabled -> updateBoost { it.copy(enabled = enabled) } },
+                                )
+                            }
+
+                            val telem = gameBoost.telemetry
+                            if (telem != null) {
+                                Spacer(Modifier.height(10.dp))
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                Spacer(Modifier.height(8.dp))
+                                Text(strings.gameBoostTelemetryTitle, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Spacer(Modifier.height(6.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    telem.rttMs?.let { RttPill(rttMs = it, alive = true) }
+                                    telem.jitterMs?.let { StatusPill(text = "Jitter ${it}ms", color = MaterialTheme.colorScheme.primary) }
+                                    telem.lossPct?.let {
+                                        StatusPill(
+                                            text = String.format("Loss %.1f%%", it),
+                                            color = if (it > 2.0) MeshHarborRed else MeshHarborGreen,
+                                        )
+                                    }
+                                    if (telem.failoverActive) {
+                                        StatusPill(text = "Backup Entry Active", color = MeshHarborAmber)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Independent Game Entry (Primary + Backup)
+                    item {
+                        SectionHeader(title = strings.gameBoostEntrySection)
+                        GroupedCard {
+                            SegmentedControl(
+                                options = listOf(
+                                    "auto" to strings.gameBoostEntryModeAuto,
+                                    "manual" to strings.gameBoostEntryModeManual,
+                                ),
+                                selected = gameBoost.entryMode,
+                                onSelected = { mode -> updateBoost { it.copy(entryMode = mode) } },
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(strings.gameBoostPrimaryEntry, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = gameBoost.primaryEntryId.isNullOrBlank(),
+                                    onClick = { updateBoost { it.copy(primaryEntryId = null) } },
+                                    label = { Text(strings.gameBoostEntryModeAuto) },
+                                )
+                                entryCandidates.forEach { entry ->
+                                    FilterChip(
+                                        selected = gameBoost.primaryEntryId == entry.agentId,
+                                        onClick = {
+                                            updateBoost {
+                                                it.copy(
+                                                    entryMode = "manual",
+                                                    primaryEntryId = entry.agentId,
+                                                    backupEntryId = if (it.backupEntryId == entry.agentId) null else it.backupEntryId,
+                                                )
+                                            }
+                                        },
+                                        label = { Text(entry.name) },
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Text(strings.gameBoostBackupEntry, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = gameBoost.backupEntryId.isNullOrBlank(),
+                                    onClick = { updateBoost { it.copy(backupEntryId = null) } },
+                                    label = { Text(if (strings.isZh) "无" else "None") },
+                                )
+                                entryCandidates.filter { it.agentId != gameBoost.primaryEntryId }.forEach { entry ->
+                                    FilterChip(
+                                        selected = gameBoost.backupEntryId == entry.agentId,
+                                        onClick = { updateBoost { it.copy(backupEntryId = entry.agentId) } },
+                                        label = { Text(entry.name) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Independent Game Exit (Region / Node) — Decoupled from normal VPN!
+                    item {
+                        SectionHeader(title = strings.gameBoostExitSection)
+                        GroupedCard {
+                            if (regions.isNotEmpty()) {
+                                Text(strings.gameBoostExitRegion, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Spacer(Modifier.height(6.dp))
+                                val isAllRegions = gameBoost.exitRegion.isNullOrBlank() ||
+                                    gameBoost.exitRegion.equals("auto", ignoreCase = true)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    FilterChip(
+                                        selected = isAllRegions,
+                                        onClick = { updateBoost { it.copy(exitRegion = "auto", exitNodeId = null) } },
+                                        label = { Text(strings.filterAll) },
+                                    )
+                                    regions.forEach { reg ->
+                                        FilterChip(
+                                            selected = !isAllRegions && gameBoost.exitRegion.equals(reg.region, ignoreCase = true),
+                                            onClick = { updateBoost { it.copy(exitRegion = reg.region) } },
+                                            label = { Text("${reg.label} (${reg.onlineCount})") },
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(12.dp))
+                            }
+                            Text(strings.gameBoostExitNode, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(6.dp))
+                            if (exits.isEmpty()) {
+                                Text(strings.noGrantedExitsHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    exits.forEach { exitNode ->
+                                        val selected = gameBoost.exitNodeId == exitNode.nodeId
+                                        val smartPath = selectedPaths.firstOrNull { it.exitId == exitNode.nodeId }
+                                        ProxyNodeRow(
+                                            name = exitNode.displayName,
+                                            subtitle = exitNode.regionLabel ?: exitNode.region,
+                                            protocol = if (exitNode.supportsUdp) "UDP" else "TCP",
+                                            rttMs = smartPath?.rttMs,
+                                            alive = exitNode.online,
+                                            selected = selected,
+                                            onClick = {
+                                                updateBoost {
+                                                    it.copy(
+                                                        exitNodeId = exitNode.nodeId,
+                                                        exitRegion = exitNode.region.ifBlank { it.exitRegion },
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // FEC / UDP Passthrough / Fake-IP Bypass
+                    item {
+                        SectionHeader(title = strings.gameBoostAdvancedSection)
+                        GroupedCard {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(strings.gameBoostUdpPassthrough, style = MaterialTheme.typography.bodyMedium)
+                                Switch(
+                                    checked = gameBoost.udpPassthrough,
+                                    onCheckedChange = { v -> updateBoost { it.copy(udpPassthrough = v) } },
+                                )
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(strings.gameBoostBypassFakeIp, style = MaterialTheme.typography.bodyMedium)
+                                Switch(
+                                    checked = gameBoost.bypassFakeIp,
+                                    onCheckedChange = { v -> updateBoost { it.copy(bypassFakeIp = v) } },
+                                )
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Spacer(Modifier.height(10.dp))
+                            Text(strings.gameBoostFecLabel, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(6.dp))
+                            SegmentedControl(
+                                options = listOf(
+                                    "off" to "Off",
+                                    "adaptive" to "Auto",
+                                    "xor_parity" to "XOR",
+                                    "dual_duplicate" to "Dual",
+                                ),
+                                selected = GameBoostConfig.fecUiSelection(gameBoost.fecPolicy),
+                                onSelected = { fec -> updateBoost { it.copy(fecPolicy = fec) } },
+                            )
+                        }
+                    }
+                }
+            }
+
+            ProxySubTab.SUBSCRIPTIONS -> {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    // 1-Account-1-Subscription Official Auto-Synced Card (K-02, P1-01)
+                    item(key = "official-auto-subscription") {
+                        val autoSub = subscriptionsView.autoProfile
+                        // Official active check, sync, and select ALWAYS use canonical "auto",
+                        // NEVER the server metadata UUID (`serverSubscriptionId`, P1-01).
+                        val canonicalAutoId = autoSub?.canonicalSelectionId ?: OFFICIAL_AUTO_SUBSCRIPTION_ID
+                        val isOfficialActive = subscriptionsView.isOfficialActive
+                        GroupedCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = autoSub?.name ?: strings.officialSubTitle,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        if (isOfficialActive) {
+                                            StatusPill(text = strings.activeBadge, color = MeshHarborGreen)
+                                        }
+                                        if (autoSub != null && !autoSub.allowed) {
+                                            StatusPill(
+                                                text = autoSub.denyReason?.ifBlank { null } ?: if (strings.isZh) "已停用" else "Disabled",
+                                                color = MeshHarborRed,
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = strings.officialSubAutoSynced,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    val quotaLine = buildList {
+                                        if (autoSub != null && autoSub.nodeCount > 0) add("${autoSub.nodeCount} nodes")
+                                        if (autoSub?.trafficQuotaBytes != null && autoSub.trafficQuotaBytes > 0L) {
+                                            add("${formatBytes(autoSub.trafficUsedBytes)} / ${formatBytes(autoSub.trafficQuotaBytes)}")
+                                        }
+                                        autoSub?.updatedAtMs?.let { ts ->
+                                            add(SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(ts)))
+                                        }
+                                    }.joinToString(" · ")
+                                    if (quotaLine.isNotEmpty()) {
+                                        Text(
+                                            text = quotaLine,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    if (!subscriptionsView.lastSyncError.isNullOrBlank()) {
+                                        Text(
+                                            text = subscriptionsView.lastSyncError!!,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MeshHarborRed,
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        syncingSubId = canonicalAutoId
+                                        scope.launch {
+                                            when (val res = core.syncSubscriptions(canonicalAutoId)) {
+                                                is RpcResult.Ok -> core.emitToast(if (strings.isZh) "官方订阅已同步" else "Official subscription synced")
+                                                is RpcResult.Err -> core.emitToast(res.message)
+                                            }
+                                            syncingSubId = null
+                                        }
+                                    },
+                                    enabled = syncingSubId == null,
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    if (syncingSubId == canonicalAutoId) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(6.dp))
+                                    } else {
+                                        Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                    }
+                                    Text(strings.syncNow)
+                                }
+                                if (!isOfficialActive) {
+                                    Button(
+                                        onClick = {
+                                            scope.launch {
+                                                when (val res = core.selectSubscription(canonicalAutoId)) {
+                                                    is RpcResult.Ok -> core.emitToast(strings.activeBadge)
+                                                    is RpcResult.Err -> core.emitToast(res.message)
+                                                }
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Text(strings.activateProfile)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // External Custom Clash URL Subscriptions Section (K-02)
+                    item(key = "custom-subs-header") {
+                        SectionHeader(title = strings.customSubTitle)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Button(
-                                onClick = { showImportSheet = true },
+                                onClick = { showCustomUrlSheet = true },
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 46.dp),
@@ -945,17 +1347,27 @@ fun ProxyScreen(core: MeshHarborCore) {
                                     } else {
                                         scope.launch {
                                             val isUrl = clip.startsWith("http://") || clip.startsWith("https://")
-                                            val content = if (isUrl) fetchUrlContent(clip) ?: "" else clip
-                                            val res = core.importSubscription(
-                                                name = "Clipboard ${SimpleDateFormat("HH:mm", Locale.US).format(Date())}",
-                                                url = if (isUrl) clip else null,
-                                                content = content,
-                                            )
-                                            when (res) {
-                                                is RpcResult.Ok -> core.emitToast(
-                                                    if (strings.isZh) "已导入 ${res.value} 个节点" else "Imported ${res.value} nodes",
+                                            if (isUrl) {
+                                                val res = core.upsertCustomSubscription(
+                                                    name = "Clash ${SimpleDateFormat("HH:mm", Locale.US).format(Date())}",
+                                                    url = clip,
                                                 )
-                                                is RpcResult.Err -> core.emitToast(res.message)
+                                                when (res) {
+                                                    is RpcResult.Ok -> core.emitToast(if (strings.isZh) "已添加外部 Clash 订阅" else "Added Clash subscription")
+                                                    is RpcResult.Err -> core.emitToast(res.message)
+                                                }
+                                            } else {
+                                                val res = core.importSubscription(
+                                                    name = "Clipboard ${SimpleDateFormat("HH:mm", Locale.US).format(Date())}",
+                                                    url = null,
+                                                    content = clip,
+                                                )
+                                                when (res) {
+                                                    is RpcResult.Ok -> core.emitToast(
+                                                        if (strings.isZh) "已导入 ${res.value} 个节点" else "Imported ${res.value} nodes",
+                                                    )
+                                                    is RpcResult.Err -> core.emitToast(res.message)
+                                                }
                                             }
                                         }
                                     }
@@ -970,6 +1382,91 @@ fun ProxyScreen(core: MeshHarborCore) {
                         }
                     }
 
+                    // Server/Core-managed Custom Clash URL subscriptions (`vpn.subscriptions_*`)
+                    items(subscriptionsView.customSubscriptions, key = { "csub-${it.id}" }) { sub ->
+                        val isActive = subscriptionsView.activeSubscriptionId == sub.id
+                        GroupedCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(sub.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                        if (isActive) {
+                                            StatusPill(text = strings.activeBadge, color = MeshHarborGreen)
+                                        }
+                                    }
+                                    Text(
+                                        text = sub.url,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val meta = buildList {
+                                        if (sub.nodeCount > 0) add("${sub.nodeCount} nodes")
+                                        add("every ${sub.updateIntervalHours}h")
+                                        sub.updatedAtMs?.let { add(SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(it))) }
+                                    }.joinToString(" · ")
+                                    Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    if (!sub.lastError.isNullOrBlank()) {
+                                        Text(sub.lastError, style = MaterialTheme.typography.labelSmall, color = MeshHarborRed)
+                                    }
+                                }
+                                if (!isActive) {
+                                    TextButton(
+                                        onClick = {
+                                            scope.launch {
+                                                when (val res = core.selectSubscription(sub.id)) {
+                                                    is RpcResult.Ok -> core.emitToast("${strings.activeBadge}: ${sub.name}")
+                                                    is RpcResult.Err -> core.emitToast(res.message)
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Text(strings.activateProfile)
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        syncingSubId = sub.id
+                                        scope.launch {
+                                            when (val res = core.syncSubscriptions(sub.id)) {
+                                                is RpcResult.Ok -> core.emitToast(if (strings.isZh) "已同步 ${sub.name}" else "Synced ${sub.name}")
+                                                is RpcResult.Err -> core.emitToast(res.message)
+                                            }
+                                            syncingSubId = null
+                                        }
+                                    },
+                                    enabled = syncingSubId == null,
+                                ) {
+                                    if (syncingSubId == sub.id) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = strings.refresh)
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            when (val res = core.removeCustomSubscription(sub.id)) {
+                                                is RpcResult.Ok -> core.emitToast(strings.delete)
+                                                is RpcResult.Err -> core.emitToast(res.message)
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = strings.delete)
+                                }
+                            }
+                        }
+                    }
+
+                    // Local manual YAML / URI imports (preserved for backward compatibility)
                     items(prefs.subscriptions, key = { it.id }) { sub ->
                         GroupedCard {
                             Row(
@@ -1244,6 +1741,23 @@ fun ProxyScreen(core: MeshHarborCore) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
+                    if (prefs.perAppMode == PerAppVpnMode.ONLY_SELECTED &&
+                        prefs.perAppPackages.none { it.isNotBlank() && it != context.packageName }
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MeshHarborAmber.copy(alpha = 0.14f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = strings.perAppOnlyEmptyWarning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MeshHarborAmber,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+
                     if (prefs.perAppMode != PerAppVpnMode.ALL) {
                         OutlinedTextField(
                             value = appQuery,
@@ -1465,6 +1979,94 @@ fun ProxyScreen(core: MeshHarborCore) {
         )
     }
 
+    // External Custom Clash URL Upsert Sheet (`vpn.subscriptions_upsert`) + Manual YAML fallback
+    if (showCustomUrlSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var subName by remember { mutableStateOf("") }
+        var subUrl by remember { mutableStateOf("") }
+        var intervalHours by remember { mutableStateOf("24") }
+        var saving by remember { mutableStateOf(false) }
+
+        ModalBottomSheet(
+            onDismissRequest = { if (!saving) showCustomUrlSheet = false },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(strings.customSubTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                OutlinedTextField(
+                    value = subName,
+                    onValueChange = { subName = it },
+                    label = { Text(strings.subscriptionName) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = subUrl,
+                    onValueChange = { subUrl = it },
+                    label = { Text("Clash URL (https://…)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = intervalHours,
+                    onValueChange = { intervalHours = it.filter { ch -> ch.isDigit() }.take(3) },
+                    label = { Text(if (strings.isZh) "自动更新间隔（小时）" else "Update Interval (hours)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                Button(
+                    onClick = {
+                        saving = true
+                        scope.launch {
+                            val hrs = intervalHours.toIntOrNull()?.coerceIn(1, 720) ?: 24
+                            when (
+                                val res = core.upsertCustomSubscription(
+                                    name = subName.trim().ifBlank { "Custom Clash" },
+                                    url = subUrl.trim(),
+                                    enabled = true,
+                                    updateIntervalHours = hrs,
+                                )
+                            ) {
+                                is RpcResult.Ok -> {
+                                    core.emitToast(if (strings.isZh) "外部订阅已保存并同步" else "Subscription saved")
+                                    showCustomUrlSheet = false
+                                }
+                                is RpcResult.Err -> core.emitToast(res.message)
+                            }
+                            saving = false
+                        }
+                    },
+                    enabled = !saving && (subUrl.trim().startsWith("https://") || subUrl.trim().startsWith("http://")),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    if (saving) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text(strings.save, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        showCustomUrlSheet = false
+                        showImportSheet = true
+                    },
+                    modifier = Modifier.align(Alignment.End),
+                ) {
+                    Text(if (strings.isZh) "手动粘贴 YAML / 节点链接…" else "Paste raw YAML / node URIs…")
+                }
+            }
+        }
+    }
+
     // Add Subscription / Clash YAML / Shadowrocket URI Modal Sheet
     if (showImportSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1635,7 +2237,7 @@ private suspend fun fetchUrlContent(rawUrl: String): String? = withContext(Dispa
             connectTimeout = 10_000
             readTimeout = 15_000
             requestMethod = "GET"
-            setRequestProperty("User-Agent", "MeshHarbor-Android/0.5 Clash")
+            setRequestProperty("User-Agent", "MeshHarbor-Android/8.0.0 Clash")
         }
         try {
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }

@@ -16,6 +16,8 @@
 /// shipped a second full binary for the latter — 22 MiB of which ~92 %
 /// duplicated crates the daemon already contains.
 pub mod cli;
+/// Universal Encrypted Clipboard CLI (`mh clip push|pull|history|status|enable|disable`).
+pub mod clipcmd;
 pub mod config;
 /// Resumable, integrity-verified CLI file transfer (`mh cp`) over MeshHarbor SFTP.
 pub mod cpcmd;
@@ -25,6 +27,8 @@ pub mod credential;
 /// Durable `mh exec` v2 CLI (`ls`, `status`, `logs`, `attach`, `cancel`, `--stream`, `--detach`).
 pub mod execcmd;
 pub mod forward;
+/// Shared secret-safe LocalAPI HTTP client helper (`fr135_proxy_guard` compliant).
+pub mod local_http;
 /// Thin-client read verbs (`status`/`peers`/`flows`) over the daemon LocalAPI.
 pub mod localclient;
 pub mod mesh;
@@ -33,6 +37,8 @@ pub mod mesh;
 pub mod names;
 /// FR-139 — `mh nvitop` (alias `mh gpu`) fleet GPU viewer, TUI watch, users, and free picker.
 pub mod nvitop;
+/// Cross-platform encrypted Quick Drop CLI (`mh drop <device> <file_or_text>`).
+pub mod quick_drop;
 pub mod servicecmd;
 pub mod share_sshcmd;
 /// Zero-config `~/.ssh/config` and `known_hosts` synchronization (`mh ssh-config`).
@@ -43,10 +49,14 @@ pub mod ssh_resume;
 pub mod sshcmd;
 pub use crate::sshcmd::ssh_sessions;
 pub mod update;
-/// Unified Smart Mesh VPN & Exit-Node CLI (`mh vpn`, `mh exit`) over LocalAPI.
+/// Unified Smart Mesh VPN, Game Boost & Exit-Node CLI (`mh vpn`, `mh exit`) over LocalAPI.
 pub mod vpncmd;
-/// Zero-dependency interactive router & Smart VPN terminal menu (`mh router`, `mh menu`, `mh vpn menu`).
+/// OpenWrt Router LAN per-MAC/IP policy & read-only ShellCrash migration preview (`mh router lan-policy|shellcrash-preview`).
+pub mod routercmd;
+/// Zero-dependency interactive 7-section terminal menu (`mh menu`, `mh router`, `mh vpn menu`).
 pub mod routermenu;
+/// Wake-on-LAN CLI (`mh wol`) via same-subnet server relay or local daemon UDP broadcast.
+pub mod wolcmd;
 
 pub use tunnel_core::forward as core_forward;
 pub use tunnel_core::{auth, mux, policy, signaling, socks5, transport, udp};

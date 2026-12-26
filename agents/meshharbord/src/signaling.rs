@@ -800,9 +800,19 @@ pub struct OrgCtx {
     /// Opt-in Edge Public Ingress reverse-proxy supervisor (primary enrollment only;
     /// `None` on every host without `MESHHARBORD_PUBLIC_INGRESS_BIND`).
     pub public_ingress: Option<Arc<crate::public_ingress::PublicIngressSupervisor>>,
+    /// SOTA #5 (`P1-R5-10`) — Live host-side HarborFabric RC QUIC direct media listener
+    /// control plane used to register/revoke RC sessions and advertise `quic_endpoint` +
+    /// `quic_cert_sha256` into signaling (`rc:consent` -> `rc:ready`).
+    pub rc_quic_host: Option<crate::rc_quic_host::RcQuicHostControl>,
 }
 
 impl OrgCtx {
+    /// Returns `true` only when this enrollment context is active and enrolled
+    /// (neither retired by `retire_primary_runtime` nor an unenrolled GUI worker).
+    fn is_active_enrolled_host(&self) -> bool {
+        !self.retired.load(Ordering::Acquire) && !self.unenrolled
+    }
+
     pub fn with_invite_cleanup(mut self, wake: &crate::localapi_state::invite_cleanup::Wake) -> Self {
         self.invite_cleanup = Some(wake.clone());
         self
@@ -832,6 +842,7 @@ impl OrgCtx {
             active_rc_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             vpn: None,
             public_ingress: None,
+            rc_quic_host: None,
         }
     }
 
@@ -855,7 +866,23 @@ impl OrgCtx {
             active_rc_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             vpn: None,
             public_ingress: None,
+            rc_quic_host: None,
         }
+    }
+
+    /// Attach the host-side HarborFabric RC QUIC direct media listener handle (P1-R5-10).
+    pub fn with_rc_quic_host(
+        mut self,
+        rc_quic_host: crate::rc_quic_host::RcQuicHostControl,
+    ) -> Self {
+        self.rc_quic_host = Some(rc_quic_host);
+        self
+    }
+
+    fn effective_rc_quic_host(&self) -> Option<crate::rc_quic_host::RcQuicHostControl> {
+        self.rc_quic_host
+            .clone()
+            .or_else(crate::rc_quic_host::primary_rc_quic_host)
     }
 
     /// Attach the unified Smart Mesh VPN runtime manager (primary org only).
@@ -4140,13 +4167,66 @@ async fn connect_once(
                     remote_cfg.peer_auth_policy(),
                     &mut outbound_msg,
                 );
+                let mut rc_quic_grant: Option<crate::rc_quic_host::RcQuicSessionGrant> = None;
                 match &outbound_msg {
+                    ClientMsg::Consent {
+                        session_id,
+                        granted: true,
+                        ..
+                    } => {
+                        if let Some(quic_host) = ctx.effective_rc_quic_host() {
+                            let perms = pending_permissions
+                                .get(session_id)
+                                .copied()
+                                .unwrap_or_default();
+                            let (controller_name, input_mode, silent_monitor, session_tenant_id) =
+                                pending_session_meta
+                                    .get(session_id)
+                                    .map(|m| {
+                                        (
+                                            m.0.clone(),
+                                            m.1.map(|im| match im {
+                                                meshharbor_remote_control::models::InputMode::Free => {
+                                                    crate::input::arbiter::Mode::Free
+                                                }
+                                                meshharbor_remote_control::models::InputMode::Exclusive => {
+                                                    crate::input::arbiter::Mode::Exclusive
+                                                }
+                                            }),
+                                            m.9,
+                                            m.10.clone(),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        ("Controller".to_string(), None, false, cfg.tenant_id.clone())
+                                    });
+                            let bridge_ctx = crate::rc_quic_host::RcQuicSessionBridgeContext {
+                                session_id: *session_id,
+                                permissions: perms,
+                                controller_name,
+                                input_mode,
+                                silent_monitor,
+                                tenant_id: if session_tenant_id.is_empty() {
+                                    cfg.tenant_id.clone()
+                                } else {
+                                    session_tenant_id
+                                },
+                                encoder_preference,
+                                signaling_outbound: Some(outbound_tx.clone()),
+                            };
+                            rc_quic_grant =
+                                Some(quic_host.register_live_rc_session_with_context(bridge_ctx));
+                        }
+                    }
                     ClientMsg::Consent {
                         session_id,
                         granted: false,
                         ..
                     }
                     | ClientMsg::Terminate { session_id, .. } => {
+                        if let Some(quic_host) = ctx.effective_rc_quic_host() {
+                            quic_host.revoke_session(&session_id.to_hex());
+                        }
                         clear_pending_session(
                             session_id,
                             &mut pending_codecs,
@@ -4161,7 +4241,11 @@ async fn connect_once(
                     }
                     _ => {}
                 }
-                let sent = send_msg(&mut ws, &outbound_msg).await;
+                let sent = if let Some(ref grant) = rc_quic_grant {
+                    send_msg_with_rc_quic_grant(&mut ws, &outbound_msg, grant).await
+                } else {
+                    send_msg(&mut ws, &outbound_msg).await
+                };
                 if let Err(e) = sent {
                     match outbound_msg {
                         ClientMsg::VpnUsageReport { records, .. } => {
@@ -4425,6 +4509,9 @@ async fn connect_once(
                     });
                 }
                 crate::gpu_clock::on_sessions_changed(peers.len());
+                if let Some(quic_host) = ctx.effective_rc_quic_host() {
+                    quic_host.revoke_session(&sid.to_hex());
+                }
                 clear_pending_session(
                     &sid,
                     &mut pending_codecs,
@@ -4637,11 +4724,13 @@ async fn connect_once(
                     Some(s) if on_side => &mut s.table,
                     _ => &mut *peers,
                 };
+                let default_attest = ServerFrameAttestation::default();
                 handle_server_msg(
                     ctx,
                     &cfg.tenant_id,
                     &mut ws,
                     delegated_msg,
+                    &default_attest,
                     &mut shared_leases,
                     &mut shared_ssh,
                     table,
@@ -4686,6 +4775,7 @@ async fn connect_once(
                     let _stage = watchdog::enter(ctx.pump, "ws.text");
                     last_rx = std::time::Instant::now();
                     watchdog::tick(ctx.pump);
+                    let frame_attest = extract_server_frame_attestation(&text);
                     match serde_json::from_str::<ServerMsg>(&text) {
                         Ok(parsed) => {
                             // #2551 — which message this arm is handling: the
@@ -4876,6 +4966,7 @@ async fn connect_once(
                                 &cfg.tenant_id,
                                 &mut ws,
                                 parsed,
+                                &frame_attest,
                                 &mut shared_leases,
                                 &mut shared_ssh,
                                 peers,
@@ -5198,6 +5289,150 @@ fn key_rotation_ceiling_ok(tenant_id: &str) -> bool {
     true
 }
 
+/// Server-attested sovereignty flags extracted ONLY from an authenticated
+/// control-plane WebSocket JSON frame (never from peer/user-controlled channels).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ServerFrameAttestation {
+    /// Server-attested Super-Admin sovereignty override permitting secondary-org
+    /// VPN control/panel frames to route to the host's singleton `DeviceVpnService`
+    /// / `VpnRuntimeManager` while keeping ordinary secondary-org admins blocked.
+    superadmin_override: bool,
+    /// Optional server-attested authorization basis (`"superadmin"` unlocks
+    /// secondary-enrollment Universal Clipboard & Quick Drop delivery).
+    auth_basis: Option<String>,
+    /// Server-attested override permitting `PublicIngressAccept` on contained,
+    /// guest, or ephemeral devices while still rejecting retired/unenrolled hosts.
+    allow_contained: bool,
+}
+
+impl ServerFrameAttestation {
+    fn is_superadmin_auth_basis(&self) -> bool {
+        self.auth_basis
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("superadmin"))
+    }
+
+    /// Authorize VPN topology/config/probe/panel/command dispatch on this enrollment.
+    /// Retired or unenrolled hosts ALWAYS fail closed regardless of superadmin attestation.
+    fn allows_vpn_on_enrollment(
+        &self,
+        is_primary: bool,
+        host_retired: bool,
+        host_unenrolled: bool,
+    ) -> bool {
+        if host_retired || host_unenrolled {
+            return false;
+        }
+        is_primary || self.superadmin_override || self.is_superadmin_auth_basis()
+    }
+
+    /// Authorize account-relay frames (`AccountClipboardSync`, `QuickDropSignal`).
+    /// Retired or unenrolled hosts ALWAYS fail closed regardless of superadmin attestation.
+    fn allows_account_relay_on_enrollment(
+        &self,
+        is_primary: bool,
+        host_retired: bool,
+        host_unenrolled: bool,
+    ) -> bool {
+        if host_retired || host_unenrolled {
+            return false;
+        }
+        is_primary || self.is_superadmin_auth_basis()
+    }
+}
+
+fn extract_server_frame_attestation(raw_json: &str) -> ServerFrameAttestation {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return ServerFrameAttestation::default();
+    };
+    extract_server_frame_attestation_value(&val)
+}
+
+fn extract_server_frame_attestation_value(val: &serde_json::Value) -> ServerFrameAttestation {
+    let top_override = val
+        .get("superadmin_override")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let env_override = val
+        .get("envelope")
+        .and_then(|e| e.get("superadmin_override"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let auth_basis = val
+        .get("auth_basis")
+        .or_else(|| val.get("envelope").and_then(|e| e.get("auth_basis")))
+        .or_else(|| val.get("item").and_then(|i| i.get("auth_basis")))
+        .or_else(|| val.get("payload").and_then(|p| p.get("auth_basis")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let allow_contained = val
+        .get("allow_contained")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    ServerFrameAttestation {
+        superadmin_override: top_override || env_override,
+        auth_basis,
+        allow_contained,
+    }
+}
+
+fn resolve_vpn_for_frame(
+    ctx: &OrgCtx,
+    frame_attest: &ServerFrameAttestation,
+) -> Option<Arc<crate::vpn::VpnRuntimeManager>> {
+    let host_retired = ctx.retired.load(Ordering::Acquire);
+    let host_unenrolled = ctx.unenrolled;
+    if !frame_attest.allows_vpn_on_enrollment(ctx.is_primary, host_retired, host_unenrolled) {
+        return None;
+    }
+    ctx.vpn.clone().or_else(crate::vpn::primary_vpn_manager)
+}
+
+fn authorize_vpn_command_frame(
+    ctx: &OrgCtx,
+    frame_attest: &ServerFrameAttestation,
+    envelope: &serde_json::Value,
+) -> bool {
+    let host_retired = ctx.retired.load(Ordering::Acquire);
+    let host_unenrolled = ctx.unenrolled;
+    if host_retired || host_unenrolled {
+        return false;
+    }
+    let env_superadmin = envelope
+        .get("superadmin_override")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || envelope
+            .get("auth_basis")
+            .and_then(|v| v.as_str())
+            .is_some_and(|b| b.eq_ignore_ascii_case("superadmin"));
+    frame_attest.allows_vpn_on_enrollment(ctx.is_primary, host_retired, host_unenrolled)
+        || env_superadmin
+}
+
+fn authorize_account_relay_frame(
+    ctx: &OrgCtx,
+    frame_attest: &ServerFrameAttestation,
+    body: &serde_json::Value,
+) -> bool {
+    let host_retired = ctx.retired.load(Ordering::Acquire);
+    let host_unenrolled = ctx.unenrolled;
+    if host_retired || host_unenrolled {
+        return false;
+    }
+    let body_superadmin = body
+        .get("auth_basis")
+        .and_then(|v| v.as_str())
+        .is_some_and(|b| b.eq_ignore_ascii_case("superadmin"));
+    frame_attest.allows_account_relay_on_enrollment(
+        ctx.is_primary,
+        host_retired,
+        host_unenrolled,
+    ) || body_superadmin
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_server_msg(
     ctx: &OrgCtx,
@@ -5208,6 +5443,7 @@ async fn handle_server_msg(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     msg: ServerMsg,
+    frame_attest: &ServerFrameAttestation,
     shared_leases: &mut crate::shared_lease::SharedLeases,
     shared_ssh: &mut crate::ssh_shared_bridge::SharedSshTargets,
     peers: &mut SessionTable,
@@ -5450,6 +5686,9 @@ async fn handle_server_msg(
             pending.close();
         }
         let session_hex = session_id.to_hex();
+        if let Some(quic_host) = ctx.effective_rc_quic_host() {
+            quic_host.revoke_session(&session_hex);
+        }
         if consent_broker.cancel(&session_hex) {
             info!(%session_id, "consent prompt withdrawn — the session was terminated while awaiting consent");
         }
@@ -6324,6 +6563,28 @@ async fn handle_server_msg(
                     Some(meshharbor_remote_control::models::ConsentMode::Email)
                         | Some(meshharbor_remote_control::models::ConsentMode::Push)
                 );
+            if owner_side_consent
+                && let Some(quic_host) = ctx.effective_rc_quic_host()
+            {
+                let bridge_ctx = crate::rc_quic_host::RcQuicSessionBridgeContext {
+                    session_id,
+                    permissions,
+                    controller_name: controller_name.clone(),
+                    input_mode: input_mode.map(|im| match im {
+                        meshharbor_remote_control::models::InputMode::Free => {
+                            crate::input::arbiter::Mode::Free
+                        }
+                        meshharbor_remote_control::models::InputMode::Exclusive => {
+                            crate::input::arbiter::Mode::Exclusive
+                        }
+                    }),
+                    silent_monitor,
+                    tenant_id: agent_cfg.tenant_id.clone(),
+                    encoder_preference,
+                    signaling_outbound: Some(outbound_tx.clone()),
+                };
+                let _ = quic_host.register_live_rc_session_with_context(bridge_ctx);
+            }
             // Phase 3 — when this session will PROMPT on the host, drop a
             // `.pending` marker so the tray can pop a rich Approve/Deny modal
             // (the agent→tray signal). Auto grants + owner-side modes write
@@ -7218,6 +7479,9 @@ async fn handle_server_msg(
                 pending_session_meta,
             );
             crate::rc_continuity::unregister_active(session_id);
+            if let Some(quic_host) = ctx.effective_rc_quic_host() {
+                quic_host.revoke_session(&session_id.to_hex());
+            }
             // (FR-52 P4 — an external session's binding already ended ahead
             // of the delegation branch, which a delegated Terminate never
             // gets past.)
@@ -7266,6 +7530,9 @@ async fn handle_server_msg(
             // reason itself (one WARN), so here it is DEBUG; the primary is
             // unchanged.
             if ctx.is_primary {
+                if let Some(hub) = crate::local_http_api::primary_hub() {
+                    hub.clipboard.clear_on_logout().await;
+                }
                 tracing::error!(
                     ?reason,
                     %message,
@@ -9017,34 +9284,40 @@ async fn handle_server_msg(
                 "received overlay service map"
             );
         }
-        ServerMsg::VpnTopology { payload } => {
-            if ctx.is_primary
-                && let Some(vpn) = ctx.vpn.clone()
-            {
+        ServerMsg::VpnTopology { payload, .. } => {
+            if let Some(vpn) = resolve_vpn_for_frame(ctx, frame_attest) {
+                let retired = Arc::clone(&ctx.retired);
                 tokio::spawn(async move {
+                    if retired.load(Ordering::Acquire) {
+                        return;
+                    }
                     if let Err(e) = vpn.handle_topology(*payload).await {
                         warn!(%e, "vpn: failed to apply topology snapshot from server");
                     }
                 });
             }
         }
-        ServerMsg::VpnNodeAuthTable { payload } => {
-            if ctx.is_primary
-                && let Some(vpn) = ctx.vpn.clone()
-            {
+        ServerMsg::VpnNodeAuthTable { payload, .. } => {
+            if let Some(vpn) = resolve_vpn_for_frame(ctx, frame_attest) {
                 let tx = outbound_tx.clone();
+                let retired = Arc::clone(&ctx.retired);
                 tokio::spawn(async move {
+                    if retired.load(Ordering::Acquire) {
+                        return;
+                    }
                     let reply = vpn.handle_node_auth_table(*payload).await;
                     let _ = tx.send(reply).await;
                 });
             }
         }
-        ServerMsg::VpnGatewayConfig { payload } => {
-            if ctx.is_primary
-                && let Some(vpn) = ctx.vpn.clone()
-            {
+        ServerMsg::VpnGatewayConfig { payload, .. } => {
+            if let Some(vpn) = resolve_vpn_for_frame(ctx, frame_attest) {
                 let tx = outbound_tx.clone();
+                let retired = Arc::clone(&ctx.retired);
                 tokio::spawn(async move {
+                    if retired.load(Ordering::Acquire) {
+                        return;
+                    }
                     let reply = vpn.handle_gateway_config(*payload).await;
                     let _ = tx.send(reply).await;
                 });
@@ -9054,12 +9327,15 @@ async fn handle_server_msg(
             request_id,
             group_or_exits,
             timeout_ms,
+            ..
         } => {
-            if ctx.is_primary
-                && let Some(vpn) = ctx.vpn.clone()
-            {
+            if let Some(vpn) = resolve_vpn_for_frame(ctx, frame_attest) {
                 let tx = outbound_tx.clone();
+                let retired = Arc::clone(&ctx.retired);
                 tokio::spawn(async move {
+                    if retired.load(Ordering::Acquire) {
+                        return;
+                    }
                     let reply = vpn
                         .handle_gateway_probe(request_id, group_or_exits, timeout_ms)
                         .await;
@@ -9073,17 +9349,21 @@ async fn handle_server_msg(
             path,
             query,
             body,
+            ..
         } => {
             let tx = outbound_tx.clone();
+            let retired = Arc::clone(&ctx.retired);
             #[cfg(feature = "vpn-client")]
-            let vpn_opt = if ctx.is_primary {
-                ctx.vpn.clone()
-            } else {
-                None
-            };
+            let vpn_opt = resolve_vpn_for_frame(ctx, frame_attest);
             tokio::spawn(async move {
                 #[cfg(feature = "vpn-client")]
-                let (status, content_type, resp_body) = if let Some(vpn) = vpn_opt {
+                let (status, content_type, resp_body) = if retired.load(Ordering::Acquire) {
+                    (
+                        503,
+                        "application/json; charset=utf-8".to_string(),
+                        r#"{"error":"host_retired"}"#.to_string(),
+                    )
+                } else if let Some(vpn) = vpn_opt {
                     let resp = crate::vpn::local_web_ui::dispatch_local_vpn_api(
                         &vpn,
                         &method,
@@ -9110,7 +9390,7 @@ async fn handle_server_msg(
                 };
                 #[cfg(not(feature = "vpn-client"))]
                 let (status, content_type, resp_body) = {
-                    let _ = (method, path, query, body);
+                    let _ = (retired, method, path, query, body);
                     (
                         501,
                         "application/json; charset=utf-8".to_string(),
@@ -9181,6 +9461,7 @@ async fn handle_server_msg(
             account_handoff_url,
         } => {
             if ctx.is_primary
+                && ctx.is_active_enrolled_host()
                 && let Some(sup) = ctx.public_ingress.as_ref()
             {
                 sup.apply_map(
@@ -9205,6 +9486,7 @@ async fn handle_server_msg(
             reason,
         } => {
             if ctx.is_primary
+                && ctx.is_active_enrolled_host()
                 && let Some(sup) = ctx.public_ingress.as_ref()
             {
                 sup.handle_dial_error(&stream_id, code, reason);
@@ -9216,6 +9498,7 @@ async fn handle_server_msg(
             relay_token,
         } => {
             if ctx.is_primary
+                && ctx.is_active_enrolled_host()
                 && let Some(sup) = ctx.public_ingress.as_ref()
             {
                 sup.handle_use_relay(stream_id, relay_ws_url, relay_token, ctx.token.get());
@@ -9229,7 +9512,14 @@ async fn handle_server_msg(
             edge_tls_port,
             stream_token,
             fallback_ws_url,
+            ..
         } => {
+            // Multi-org public ingress target policy:
+            // - Normal non-contained secondary-org enrollments may serve their OWN org's
+            //   public ingress routes dispatched over that org's authenticated WS.
+            // - Contained (`receive_only`), guest, or ephemeral enrollments strictly require
+            //   server-attested `allow_contained == true`.
+            // - Retired or unenrolled hosts ALWAYS fail closed regardless of `allow_contained`.
             let org_key = agent_cfg.org_runtime_key();
             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
             let is_receive_only = crate::p2pctl::is_org_receive_only(&org_key)
@@ -9244,6 +9534,7 @@ async fn handle_server_msg(
                 is_guest: agent_cfg.is_guest_only(),
                 is_primary_retired: ctx.retired.load(Ordering::Acquire),
                 is_unenrolled: ctx.unenrolled,
+                allow_contained: frame_attest.allow_contained,
             };
             crate::public_ingress_target::spawn_accept(
                 crate::public_ingress_target::PublicIngressAcceptParams {
@@ -9258,6 +9549,106 @@ async fn handle_server_msg(
                 },
                 policy,
             );
+        }
+
+        ServerMsg::VpnCommand {
+            request_id,
+            envelope,
+            ..
+        } => {
+            let tx = outbound_tx.clone();
+            let retired = Arc::clone(&ctx.retired);
+            let unenrolled = ctx.unenrolled;
+            let authorized = authorize_vpn_command_frame(ctx, frame_attest, &envelope);
+            tokio::spawn(async move {
+                let response = if retired.load(Ordering::Acquire) {
+                    serde_json::json!({
+                        "ok": false,
+                        "conflict": false,
+                        "error": "host enrollment is retired",
+                        "revision": 0,
+                        "revision_epoch": 1,
+                        "snapshot": null
+                    })
+                } else if unenrolled {
+                    serde_json::json!({
+                        "ok": false,
+                        "conflict": false,
+                        "error": "host is unenrolled",
+                        "revision": 0,
+                        "revision_epoch": 1,
+                        "snapshot": null
+                    })
+                } else if authorized {
+                    if let Some(hub) = crate::local_http_api::primary_hub() {
+                        match serde_json::from_value::<
+                            meshharbor_node_core::vpn_policy::DeviceVpnCommandEnvelope,
+                        >(envelope)
+                        {
+                            Ok(env) => {
+                                let res = hub.vpn_service.execute(env).await;
+                                serde_json::to_value(res).unwrap_or_default()
+                            }
+                            Err(e) => serde_json::json!({
+                                "ok": false,
+                                "conflict": false,
+                                "error": format!("invalid vpn command envelope: {e}"),
+                                "revision": 0,
+                                "revision_epoch": 1,
+                                "snapshot": null
+                            }),
+                        }
+                    } else {
+                        serde_json::json!({
+                            "ok": false,
+                            "conflict": false,
+                            "error": "DeviceVPNService unavailable",
+                            "revision": 0,
+                            "revision_epoch": 1,
+                            "snapshot": null
+                        })
+                    }
+                } else {
+                    serde_json::json!({
+                        "ok": false,
+                        "conflict": false,
+                        "error": "VPN mutations only permitted on primary enrollment",
+                        "revision": 0,
+                        "revision_epoch": 1,
+                        "snapshot": null
+                    })
+                };
+                let _ = tx
+                    .send(ClientMsg::VpnCommandResult {
+                        request_id,
+                        response,
+                    })
+                    .await;
+            });
+        }
+        ServerMsg::AccountClipboardSync { item, .. } => {
+            if authorize_account_relay_frame(ctx, frame_attest, &item)
+                && let Some(hub) = crate::local_http_api::primary_hub()
+            {
+                let retired = Arc::clone(&ctx.retired);
+                tokio::spawn(async move {
+                    if retired.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Err(e) = hub.clipboard.handle_remote_sync(item).await {
+                        debug!(%e, "clipboard-sync: ignored remote sync item");
+                    }
+                });
+            }
+        }
+        ServerMsg::QuickDropSignal { payload, .. } => {
+            if authorize_account_relay_frame(ctx, frame_attest, &payload)
+                && let Some(hub) = crate::local_http_api::primary_hub()
+            {
+                if let Err(e) = hub.quick_drop.handle_incoming_signal(payload) {
+                    warn!(%e, "quick-drop: rejected incoming signal");
+                }
+            }
         }
 
         // Remaining tunnel-flow `ServerMsg` variants
@@ -9733,6 +10124,41 @@ async fn reply_for_session(
 
 async fn send_msg(ws: &mut Ws, msg: &ClientMsg) -> Result<()> {
     let json = serde_json::to_string(msg).context("serialising ClientMsg")?;
+    send_frame(ws, Message::text(json)).await
+}
+
+/// P1-R5-10: Serialize an outbound `rc:consent` (or `rc:ready`-feeding) message with additive
+/// `quic_endpoint`, `quic_cert_sha256`, and `quic_auth_token` fields from the live
+/// [`crate::rc_quic_host::RcQuicHostListener`] so viewers receive real QUIC direct coordinates
+/// while remaining 100% backward-compatible with older hubs that ignore additive fields.
+pub(crate) fn encode_msg_with_rc_quic_grant(
+    msg: &ClientMsg,
+    grant: &crate::rc_quic_host::RcQuicSessionGrant,
+) -> Result<String> {
+    let mut val = serde_json::to_value(msg).context("serialising ClientMsg for QUIC grant")?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "quic_endpoint".to_string(),
+            serde_json::json!(grant.quic_endpoint),
+        );
+        obj.insert(
+            "quic_cert_sha256".to_string(),
+            serde_json::json!(grant.quic_cert_sha256),
+        );
+        obj.insert(
+            "quic_auth_token".to_string(),
+            serde_json::json!(grant.quic_auth_token),
+        );
+    }
+    serde_json::to_string(&val).context("encoding ClientMsg with QUIC grant")
+}
+
+async fn send_msg_with_rc_quic_grant(
+    ws: &mut Ws,
+    msg: &ClientMsg,
+    grant: &crate::rc_quic_host::RcQuicSessionGrant,
+) -> Result<()> {
+    let json = encode_msg_with_rc_quic_grant(msg, grant)?;
     send_frame(ws, Message::text(json)).await
 }
 
@@ -12766,5 +13192,221 @@ mod tests {
             .await
             .expect_err("offline signaling must return error");
         assert!(offline_err.contains("offline"), "got: {offline_err}");
+    }
+
+    #[test]
+    fn server_frame_attestation_superadmin_sovereignty_and_secondary_isolation() {
+        // Ordinary secondary-org frame (no attestation) MUST remain blocked for VPN and account relay.
+        let ordinary = extract_server_frame_attestation(
+            r#"{"t":"rc:vpn.command","request_id":"r1","envelope":{"command_id":"c1"}}"#,
+        );
+        assert!(!ordinary.superadmin_override);
+        assert!(ordinary.auth_basis.is_none());
+        assert!(!ordinary.allow_contained);
+        assert!(ordinary.allows_vpn_on_enrollment(true, false, false));
+        assert!(!ordinary.allows_vpn_on_enrollment(false, false, false));
+        assert!(ordinary.allows_account_relay_on_enrollment(true, false, false));
+        assert!(!ordinary.allows_account_relay_on_enrollment(false, false, false));
+
+        // Server-attested top-level superadmin_override unlocks secondary-org VPN control/panel frames
+        // while still NOT unlocking unrelated account relay without auth_basis == "superadmin".
+        let vpn_sa = extract_server_frame_attestation(
+            r#"{"t":"rc:vpn.local_api_proxy.req","request_id":"r2","superadmin_override":true}"#,
+        );
+        assert!(vpn_sa.superadmin_override);
+        assert!(vpn_sa.allows_vpn_on_enrollment(false, false, false));
+        assert!(!vpn_sa.allows_account_relay_on_enrollment(false, false, false));
+
+        // Envelope-nested superadmin_override on VpnCommand unlocks secondary-org VPN commands.
+        let cmd_sa = extract_server_frame_attestation(
+            r#"{"t":"rc:vpn.command","request_id":"r3","envelope":{"superadmin_override":true}}"#,
+        );
+        assert!(cmd_sa.allows_vpn_on_enrollment(false, false, false));
+
+        // AccountClipboardSync & QuickDropSignal tagged with auth_basis=="superadmin" unlock secondary delivery.
+        let clip_sa = extract_server_frame_attestation(
+            r#"{"t":"rc:account.clipboard_sync","item":{"id":"i1","auth_basis":"superadmin"}}"#,
+        );
+        assert!(clip_sa.allows_account_relay_on_enrollment(false, false, false));
+
+        let qd_share = extract_server_frame_attestation(
+            r#"{"t":"rc:quick_drop.signal","payload":{"transfer_id":"t1","auth_basis":"share_grant"}}"#,
+        );
+        assert!(!qd_share.allows_account_relay_on_enrollment(false, false, false));
+
+        // PublicIngressAccept server-attested allow_contained flag.
+        let ingress_sa = extract_server_frame_attestation(
+            r#"{"t":"rc:public_ingress.accept","stream_id":"s1","allow_contained":true}"#,
+        );
+        assert!(ingress_sa.allow_contained);
+
+        // P1-R3-07: Retired or unenrolled hosts ALWAYS fail closed across VPN & account relay,
+        // even on primary enrollments and even with superadmin_override / auth_basis=="superadmin"!
+        assert!(!ordinary.allows_vpn_on_enrollment(true, true, false));
+        assert!(!ordinary.allows_vpn_on_enrollment(true, false, true));
+        assert!(!vpn_sa.allows_vpn_on_enrollment(true, true, false));
+        assert!(!vpn_sa.allows_vpn_on_enrollment(false, true, false));
+        assert!(!vpn_sa.allows_vpn_on_enrollment(false, false, true));
+        assert!(!clip_sa.allows_account_relay_on_enrollment(true, true, false));
+        assert!(!clip_sa.allows_account_relay_on_enrollment(false, true, false));
+        assert!(!clip_sa.allows_account_relay_on_enrollment(false, false, true));
+
+        // Lifecycle-aware OrgCtx dispatch predicates (authorize_vpn_command_frame,
+        // authorize_account_relay_frame, resolve_vpn_for_frame).
+        let superadmin_env = serde_json::json!({
+            "command_id": "c-sa",
+            "superadmin_override": true,
+            "auth_basis": "superadmin"
+        });
+        let superadmin_relay = serde_json::json!({
+            "id": "i-sa",
+            "auth_basis": "superadmin"
+        });
+        let ordinary_body = serde_json::json!({ "id": "i-1" });
+
+        let active_primary = OrgCtx::primary(crate::token_slot::TokenSlot::new("tok"));
+        assert!(authorize_vpn_command_frame(
+            &active_primary,
+            &ordinary,
+            &ordinary_body
+        ));
+        assert!(authorize_account_relay_frame(
+            &active_primary,
+            &ordinary,
+            &ordinary_body
+        ));
+
+        let retired_flag = Arc::new(AtomicBool::new(true));
+        let retired_primary = OrgCtx::primary(crate::token_slot::TokenSlot::new("tok"))
+            .with_retired(Arc::clone(&retired_flag));
+        assert!(!retired_primary.is_active_enrolled_host());
+        assert!(resolve_vpn_for_frame(&retired_primary, &vpn_sa).is_none());
+        assert!(!authorize_vpn_command_frame(
+            &retired_primary,
+            &cmd_sa,
+            &superadmin_env
+        ));
+        assert!(!authorize_account_relay_frame(
+            &retired_primary,
+            &clip_sa,
+            &superadmin_relay
+        ));
+
+        let unenrolled_primary =
+            OrgCtx::primary(crate::token_slot::TokenSlot::new("tok")).unenrolled(true);
+        assert!(!unenrolled_primary.is_active_enrolled_host());
+        assert!(resolve_vpn_for_frame(&unenrolled_primary, &vpn_sa).is_none());
+        assert!(!authorize_vpn_command_frame(
+            &unenrolled_primary,
+            &cmd_sa,
+            &superadmin_env
+        ));
+        assert!(!authorize_account_relay_frame(
+            &unenrolled_primary,
+            &clip_sa,
+            &superadmin_relay
+        ));
+
+        let active_secondary =
+            OrgCtx::secondary("partner", crate::token_slot::TokenSlot::new("tok"));
+        assert!(!authorize_vpn_command_frame(
+            &active_secondary,
+            &ordinary,
+            &ordinary_body
+        ));
+        assert!(authorize_vpn_command_frame(
+            &active_secondary,
+            &cmd_sa,
+            &superadmin_env
+        ));
+        assert!(!authorize_account_relay_frame(
+            &active_secondary,
+            &ordinary,
+            &ordinary_body
+        ));
+        assert!(authorize_account_relay_frame(
+            &active_secondary,
+            &clip_sa,
+            &superadmin_relay
+        ));
+
+        let retired_secondary =
+            OrgCtx::secondary("partner", crate::token_slot::TokenSlot::new("tok"))
+                .with_retired(retired_flag);
+        assert!(!authorize_vpn_command_frame(
+            &retired_secondary,
+            &cmd_sa,
+            &superadmin_env
+        ));
+        assert!(!authorize_account_relay_frame(
+            &retired_secondary,
+            &clip_sa,
+            &superadmin_relay
+        ));
+    }
+
+    #[tokio::test]
+    async fn p1_r5_10_rc_quic_host_wired_into_org_ctx_and_rc_ready_consent_payloads() {
+        let (ov_tx, ov_rx) = tokio::sync::watch::channel(tunnel_core::localapi::OverlayView {
+            self_ip: Some("100.64.9.10".into()),
+            ..Default::default()
+        });
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let ctrl = crate::rc_quic_host::RcQuicHostListener::start_production(
+            std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+            ov_rx,
+            sd_rx,
+        )
+        .unwrap();
+        let ctx = OrgCtx::primary(crate::token_slot::TokenSlot::new("tok"))
+            .with_rc_quic_host(ctrl.clone());
+        let quic = ctx.effective_rc_quic_host().expect("rc_quic_host attached");
+
+        let sid = meshharbor_id::ObjectId::new();
+        let (sig_tx, _sig_rx) = tokio::sync::mpsc::channel(4);
+        let grant = quic.register_live_rc_session_with_context(
+            crate::rc_quic_host::RcQuicSessionBridgeContext {
+                session_id: sid,
+                permissions: meshharbor_remote_control::permissions::Permissions::VIEW
+                    | meshharbor_remote_control::permissions::Permissions::INPUT,
+                controller_name: "Alice".into(),
+                input_mode: Some(crate::input::arbiter::Mode::Free),
+                silent_monitor: false,
+                tenant_id: "tenant-1".into(),
+                encoder_preference: crate::encode::EncoderPreference::Auto,
+                signaling_outbound: Some(sig_tx),
+            },
+        );
+        assert!(quic.is_session_registered(&sid.to_hex()));
+        assert!(grant.quic_endpoint.starts_with("100.64.9.10:"));
+        assert_eq!(grant.quic_cert_sha256.len(), 64);
+
+        // Production outbound `rc:consent` carries additive QUIC fields while still deserializing
+        // cleanly into `ClientMsg::Consent` (zero dead test-only helpers, zero breaking changes)!
+        let consent = ClientMsg::Consent {
+            session_id: sid,
+            granted: true,
+            reason: None,
+        };
+        let encoded = encode_msg_with_rc_quic_grant(&consent, &grant).unwrap();
+        let parsed_val: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed_val["t"], "rc:consent");
+        assert_eq!(parsed_val["quic_endpoint"], grant.quic_endpoint);
+        assert_eq!(parsed_val["quic_cert_sha256"], grant.quic_cert_sha256);
+        assert_eq!(parsed_val["quic_auth_token"], grant.quic_auth_token);
+        let roundtrip: ClientMsg = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            roundtrip,
+            ClientMsg::Consent {
+                session_id,
+                granted: true,
+                ..
+            } if session_id == sid
+        ));
+
+        quic.revoke_session(&sid.to_hex());
+        assert!(!quic.is_session_registered(&sid.to_hex()));
+        drop(ov_tx);
+        let _ = sd_tx.send(true);
     }
 }

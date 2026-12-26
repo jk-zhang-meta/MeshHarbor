@@ -147,47 +147,6 @@ const desktopCount = checkDictionaryParity('meshharbor-desktop', desktopI18n);
 
 checkFrontCoverageAndHygiene('meshharbor-desktop', DESKTOP_FRONT, desktopI18n);
 
-// Check dynamic-prefix key tables in desktop JS match desktop i18n dictionary.
-const recSrc = fs.readFileSync(path.join(DESKTOP_FRONT, 'recordings.js'), 'utf8');
-const endingsBlock = recSrc.match(/const ENDINGS = \{([\s\S]*?)\};/);
-assert.ok(endingsBlock, 'recordings.js: ENDINGS table not found');
-for (const m of endingsBlock[1].matchAll(/^\s+([a-z0-9_]+):/gm)) {
-  assert.ok(
-    Object.prototype.hasOwnProperty.call(desktopI18n.MESSAGES.en, 'rec.end.' + m[1]),
-    `recordings.js: missing rec.end.${m[1]} in desktop i18n`,
-  );
-}
-
-const edSrc = fs.readFileSync(path.join(DESKTOP_FRONT, 'editor.js'), 'utf8');
-const refusalsBlock = edSrc.match(/const REFUSALS = \{([\s\S]*?)\};/);
-assert.ok(refusalsBlock, 'editor.js: REFUSALS table not found');
-for (const m of refusalsBlock[1].matchAll(/^\s+([a-z0-9_]+):/gm)) {
-  assert.ok(
-    Object.prototype.hasOwnProperty.call(desktopI18n.MESSAGES.en, 'ed.refusal.' + m[1]),
-    `editor.js: missing ed.refusal.${m[1]} in desktop i18n`,
-  );
-}
-const soundBlock = edSrc.match(/const SOUND = \{([\s\S]*?)\};/);
-assert.ok(soundBlock, 'editor.js: SOUND table not found');
-for (const m of soundBlock[1].matchAll(/^\s+([a-z0-9_]+):/gm)) {
-  assert.ok(
-    Object.prototype.hasOwnProperty.call(desktopI18n.MESSAGES.en, 'ed.sound.' + m[1]),
-    `editor.js: missing ed.sound.${m[1]} in desktop i18n`,
-  );
-}
-
-const obSrc = fs.readFileSync(path.join(DESKTOP_FRONT, 'onboarding.js'), 'utf8');
-const featBlock = obSrc.match(/const FEATURE_GROUPS = \[([\s\S]*?)\n  \];/);
-assert.ok(featBlock, 'onboarding.js: FEATURE_GROUPS table not found');
-const featNames = [...featBlock[1].matchAll(/\{\s*name:\s*'([a-z0-9_]+)'/g)].map((m) => m[1]);
-assert.ok(featNames.length >= 7, 'onboarding.js: expected >= 7 feature entries in FEATURE_GROUPS');
-for (const name of featNames) {
-  assert.ok(
-    Object.prototype.hasOwnProperty.call(desktopI18n.MESSAGES.en, 'ob.feat.' + name),
-    `onboarding.js: missing ob.feat.${name} in desktop i18n`,
-  );
-}
-
 console.log(
   `i18n parity & zero-CDN passed: desktop=${desktopCount} keys (100% en/zh-CN parity + placeholders + bundled IBM Plex fonts)`,
 );

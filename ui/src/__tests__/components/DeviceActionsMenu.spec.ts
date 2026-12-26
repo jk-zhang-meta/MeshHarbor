@@ -180,6 +180,7 @@ describe('DeviceActionsMenu', () => {
       'Device settings',
       'Edit name & tags',
       'Device console',
+      'SSH Sessions',
       'SSH policy',
       'Expose service',
       'Execution policy',
@@ -190,6 +191,7 @@ describe('DeviceActionsMenu', () => {
       'Mark as GPU server',
       'Delete device',
     ])
+    expect(document.body.querySelector('[data-testid="menu-ssh-sessions"]')).not.toBeNull()
     expect(document.body.querySelector('[data-testid="menu-ssh-policy"]')).not.toBeNull()
     expect(document.body.querySelector('[data-testid="menu-expose-service"]')).not.toBeNull()
     expect(document.body.querySelector('[data-testid="menu-exec-policy"]')).not.toBeNull()

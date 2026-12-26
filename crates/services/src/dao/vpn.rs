@@ -985,6 +985,7 @@ fn resolve_profile_cas_mode(expected_revision: Option<u64>) -> DaoResult<Profile
 pub struct VpnDao {
     db: Database,
     node_usage_table_ready: Arc<OnceCell<()>>,
+    superadmin_provisioned_col_ready: Arc<OnceCell<()>>,
 }
 
 impl VpnDao {
@@ -992,7 +993,91 @@ impl VpnDao {
         Self {
             db: db.clone(),
             node_usage_table_ready: Arc::new(OnceCell::new()),
+            superadmin_provisioned_col_ready: Arc::new(OnceCell::new()),
         }
+    }
+
+    /// Idempotently ensure `vpn_gateway_configs.superadmin_provisioned` exists.
+    /// This column is writable ONLY by `trusted_superadmin_home` and gates
+    /// contained/guest/temp device VPN delivery fail-closed.
+    async fn ensure_superadmin_provisioned_column(&self) -> DaoResult<()> {
+        self.superadmin_provisioned_col_ready
+            .get_or_try_init(|| async {
+                let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.vpn_gw_sa_prov_ddl'))",
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+                sqlx::query(
+                    "ALTER TABLE vpn_gateway_configs \
+                     ADD COLUMN IF NOT EXISTS superadmin_provisioned BOOLEAN NOT NULL DEFAULT FALSE",
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+                tx.commit().await.map_err(map_pg_err)?;
+                Ok::<(), DaoError>(())
+            })
+            .await
+            .copied()
+    }
+
+    /// Returns `true` ONLY when `trusted_superadmin_home` has explicitly
+    /// provisioned a VPN gateway/device config for `agent_id`.
+    pub async fn is_gateway_superadmin_provisioned(&self, agent_id: ObjectId) -> DaoResult<bool> {
+        self.ensure_superadmin_provisioned_column().await?;
+        let provisioned: bool = sqlx::query_scalar(
+            "SELECT COALESCE(BOOL_OR(superadmin_provisioned), FALSE) \
+             FROM vpn_gateway_configs \
+             WHERE agent_id = $1",
+        )
+        .bind(agent_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(provisioned)
+    }
+
+    /// Set `superadmin_provisioned` on `(tenant_id, agent_id)`. MUST only be
+    /// called after verifying `trusted_superadmin_home`.
+    pub async fn set_gateway_superadmin_provisioned(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        provisioned: bool,
+    ) -> DaoResult<bool> {
+        self.ensure_superadmin_provisioned_column().await?;
+        let res = sqlx::query(
+            "UPDATE vpn_gateway_configs \
+             SET superadmin_provisioned = $3 \
+             WHERE tenant_id = $1 AND agent_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(provisioned)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// List agent IDs in `tenant_id` with `superadmin_provisioned = TRUE`.
+    pub async fn list_superadmin_provisioned_agents(
+        &self,
+        tenant_id: ObjectId,
+    ) -> DaoResult<std::collections::HashSet<ObjectId>> {
+        self.ensure_superadmin_provisioned_column().await?;
+        let ids: Vec<ObjectId> = sqlx::query_scalar(
+            "SELECT agent_id FROM vpn_gateway_configs \
+             WHERE tenant_id = $1 AND superadmin_provisioned = TRUE",
+        )
+        .bind(tenant_id)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(ids.into_iter().collect())
     }
 
     pub fn db(&self) -> &Database {
@@ -2696,6 +2781,51 @@ impl VpnDao {
         Ok(nodes)
     }
 
+    /// List all live overlay nodes across all active (non-deleted, non-archived)
+    /// tenants for trusted-workspace Super-Admin `scope=all` views.
+    pub async fn list_live_nodes_all_active_tenants(&self) -> DaoResult<Vec<OverlayNode>> {
+        let cols_prefixed: String = OVERLAY_NODE_COLS
+            .split(',')
+            .map(|c| format!("n.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {cols_prefixed} FROM overlay_nodes n
+             JOIN tenants t ON t.id = n.tenant_id
+             WHERE n.deleted_at IS NULL
+               AND t.deleted_at IS NULL
+               AND NOT t.is_archived
+             ORDER BY n.name ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        let mut nodes: Vec<OverlayNode> = rows
+            .iter()
+            .map(row_to_overlay_node)
+            .collect::<DaoResult<_>>()?;
+        self.hydrate_retired_wg_keys(&mut nodes).await?;
+        Ok(nodes)
+    }
+
+    pub async fn find_live_node_by_id(&self, node_id: ObjectId) -> DaoResult<OverlayNode> {
+        let sql = format!(
+            "SELECT {OVERLAY_NODE_COLS} FROM overlay_nodes
+             WHERE id = $1 AND deleted_at IS NULL"
+        );
+        let row = sqlx::query(&sql)
+            .bind(node_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        let mut node = row_to_overlay_node(&row)?;
+        self.hydrate_retired_wg_keys(std::slice::from_mut(&mut node))
+            .await?;
+        Ok(node)
+    }
+
     pub async fn find_live_node_in_tenant(
         &self,
         tenant_id: ObjectId,
@@ -2726,6 +2856,19 @@ impl VpnDao {
         node_id: ObjectId,
         update: VpnNodeProvisionUpdate,
     ) -> DaoResult<OverlayNode> {
+        self.update_node_vpn_config_with_opts(tenant_id, node_id, update, false)
+            .await
+    }
+
+    /// Variant of [`Self::update_node_vpn_config`] allowing `trusted_superadmin_home`
+    /// to provision temporary/guest nodes explicitly.
+    pub async fn update_node_vpn_config_with_opts(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        update: VpnNodeProvisionUpdate,
+        allow_temporary: bool,
+    ) -> DaoResult<OverlayNode> {
         let role_str = vpn_role_to_str(update.vpn_role);
         let flow_port_i32 = update.vpn_flow_port.map(i32::from);
         let endpoints_json = update
@@ -2740,6 +2883,11 @@ impl VpnDao {
             .transpose()?;
         let now = meshharbor_id::now_ms_truncated();
 
+        let temp_filter = if allow_temporary {
+            ""
+        } else {
+            " AND temporary IS NULL"
+        };
         let sql = format!(
             "UPDATE overlay_nodes
              SET vpn_role = $3,
@@ -2753,8 +2901,7 @@ impl VpnDao {
                  updated_at = $11
              WHERE id = $1
                AND tenant_id = $2
-               AND deleted_at IS NULL
-               AND temporary IS NULL
+               AND deleted_at IS NULL{temp_filter}
              RETURNING {OVERLAY_NODE_COLS}"
         );
         let row = sqlx::query(&sql)

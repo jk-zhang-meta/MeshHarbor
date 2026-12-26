@@ -1,12 +1,16 @@
 package fans.itachi.meshharbor.ui.components
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
 import android.provider.OpenableColumns
 import androidx.browser.customtabs.CustomTabsIntent
+import fans.itachi.meshharbor.core.UniversalClipboardManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -193,9 +197,22 @@ fun copyToClipboard(
     label: String,
     text: String,
     toastMessage: String,
+    concealed: Boolean = false,
 ) {
     val cm = context.getSystemService(ClipboardManager::class.java)
-    cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+    val clip = ClipData.newPlainText(label, text)
+    if (concealed) {
+        val extras = PersistableBundle().apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            } else {
+                putBoolean(UniversalClipboardManager.LEGACY_EXTRA_IS_SENSITIVE, true)
+            }
+            putBoolean(UniversalClipboardManager.EXTRA_CONCEALED, true)
+        }
+        clip.description.extras = extras
+    }
+    cm?.setPrimaryClip(clip)
     core.emitToast(toastMessage)
 }
 

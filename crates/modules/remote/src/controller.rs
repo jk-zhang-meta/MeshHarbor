@@ -264,11 +264,12 @@ async fn dispatch_controller_rc(
     };
     if binding
         .as_ref()
-        .is_some_and(grant_sessions::Binding::is_operator)
+        .is_some_and(grant_sessions::Binding::is_delegated_operator)
         && let ClientMsg::SessionRequest { permissions, .. } = &mut parsed
     {
         // Clients routinely ask for RECORD and optionally AUDIO or PRIVACY.
-        // These are outside voluntary management, including during handover.
+        // These are outside voluntary management for delegated operators,
+        // whereas trusted-workspace Super-Admin retains full capabilities.
         *permissions &= operator_permissions();
     }
     if let ClientMsg::SessionQuality {
@@ -1188,14 +1189,22 @@ async fn resolve_session_authz_with_origin(
         // The inviter's rights remain separate from the recipient's.
         return crate::device_share::session_authz(state, controller_user_id, msg).await;
     }
-    let operator = if silent_monitor {
+    let is_trusted_superadmin =
+        grants::platform::trusted_superadmin_home(&state.core, controller_user_id)
+            .await
+            .is_some();
+    let operator = if silent_monitor && !is_trusted_superadmin {
         None
     } else {
         grant_sessions::operator_epoch(state, controller_user_id, agent_id)
             .await
             .map_err(|_| grant_sessions::DENIED)?
     };
-    let effective_perms = if operator.is_some() {
+    let effective_perms = if is_trusted_superadmin {
+        // Trusted-workspace super-admin retains full VIEW|INPUT|CLIPBOARD|FILES|AUDIO|RECORD|PRIVACY
+        // (and VIEW|INPUT when silent_monitor == true), bypassing delegated clamping and device invites.
+        effective_perms
+    } else if operator.is_some() {
         let permitted = effective_perms & operator_permissions();
         if permitted.is_empty() {
             return Err(grant_sessions::DENIED.into());
@@ -1264,8 +1273,8 @@ async fn resolve_session_authz_with_origin(
     // session: an archived org stops acting (`routes::tenant::archive`).
     // A configured management domain requires proof of a live org for all
     // direct sessions. Legacy non-platform requests retain the prompt fallback.
-    let is_padmin =
-        management_consent::legacy_operator(&state.fleet, agent_id, controller_user_id).await;
+    let is_padmin = is_trusted_superadmin
+        || management_consent::legacy_operator(&state.fleet, agent_id, controller_user_id).await;
 
     let tenant = state.tenants.find_by_id(agent.tenant_id).await.ok();
     if tenant.as_ref().is_some_and(|t| t.deleted_at.is_some())
@@ -1319,11 +1328,41 @@ async fn resolve_session_authz_with_origin(
         controller_user_id,
         agent_id,
         effective_perms,
-        operator.map(|epoch| grant_sessions::Operator::new(epoch, snapshot, effective_perms)),
+        operator.map(|epoch| {
+            grant_sessions::Operator::new(epoch, snapshot, effective_perms, is_trusted_superadmin)
+        }),
+        is_trusted_superadmin,
     )
     .await
     .map_err(|_| grant_sessions::DENIED)?;
-    if managed {
+    if is_trusted_superadmin && !silent_monitor {
+        info!(
+            operator = %controller_user_id,
+            agent = %agent_id,
+            tenant = %agent.tenant_id,
+            is_guest = agent.is_guest,
+            "platform superadmin: authorized unrestricted remote desktop session"
+        );
+        let (authz, pdp_verified) = decide_admin_interactive_authz(
+            true,
+            ConsentMode::Auto,
+            None,
+            InteractiveSessionContext {
+                input_mode,
+                tenant_name,
+                rc_overlay,
+                session_policy,
+                max_duration,
+                idle_secs,
+                lock_on_end,
+                org_session_cap,
+            },
+        );
+        origin.local_pdp_verified = pdp_verified;
+        origin.snapshot = snapshot;
+        return Ok(authz);
+    }
+    if managed && !is_trusted_superadmin {
         origin.local_pdp_verified = true;
         origin.snapshot = snapshot;
         return Ok(SessionAuthz::allow_with_input(
@@ -1409,6 +1448,15 @@ async fn resolve_session_authz_with_origin(
                     );
                 }
             }
+        }
+        if is_trusted_superadmin {
+            info!(
+                operator = %controller_user_id,
+                agent = %agent_id,
+                tenant = %agent.tenant_id,
+                is_guest = agent.is_guest,
+                "platform superadmin: authorized silent monitor session"
+            );
         }
         return Ok(SessionAuthz {
             mode: ConsentMode::Auto,
@@ -1635,6 +1683,15 @@ async fn resolve_file_child_policy_snapshot(
         if tenant.deleted_at.is_some() || tenant.is_archived {
             return None;
         }
+        if grants::platform::trusted_superadmin_home(&state.core, controller_user_id)
+            .await
+            .is_some()
+        {
+            return meshharbor_remote_control::session::FileChildPolicySnapshot::new(
+                tenant.security_revision(),
+                agent.access_policy_revision(),
+            );
+        }
         if grant_sessions::bound_operator(
             state,
             session_id,
@@ -1659,6 +1716,7 @@ async fn resolve_file_child_policy_snapshot(
             agent_id,
             Permissions::FILES,
             None,
+            false,
         )
         .await
         .is_err()
@@ -1953,7 +2011,13 @@ pub(crate) async fn resume_gate(
         }
         None => None,
     };
-    let route_epoch = if session.is_none() && operator_permissions().contains(permissions) {
+    let is_trusted_superadmin =
+        grants::platform::trusted_superadmin_home(&state.core, controller_user_id)
+            .await
+            .is_some();
+    let route_epoch = if session.is_none()
+        && (is_trusted_superadmin || operator_permissions().contains(permissions))
+    {
         match grant_sessions::operator_epoch(state, controller_user_id, agent_id).await {
             Ok(epoch) => epoch,
             Err(_) => return deny(),
@@ -1961,7 +2025,7 @@ pub(crate) async fn resume_gate(
     } else {
         None
     };
-    let managed = operator.is_some() || route_epoch.is_some();
+    let managed = is_trusted_superadmin || operator.is_some() || route_epoch.is_some();
     // A changed holder ceiling forces a new request through consent.
     if !managed {
         match meshharbor_mod_fleet::device_invite::features_for_caller(
@@ -2021,8 +2085,11 @@ pub(crate) async fn resume_gate(
         agent_id,
         permissions,
         operator.or_else(|| {
-            route_epoch.map(|epoch| grant_sessions::Operator::new(epoch, None, permissions))
+            route_epoch.map(|epoch| {
+                grant_sessions::Operator::new(epoch, None, permissions, is_trusted_superadmin)
+            })
         }),
+        is_trusted_superadmin,
     )
     .await
     {
@@ -2034,7 +2101,9 @@ pub(crate) async fn resume_gate(
             return ResumeGate::Deny(grant_sessions::DENIED.into());
         }
     };
-    if management_consent::legacy_operator(&state.fleet, agent_id, controller_user_id).await {
+    if is_trusted_superadmin
+        || management_consent::legacy_operator(&state.fleet, agent_id, controller_user_id).await
+    {
         return ResumeGate::Allow {
             max_duration: None,
             org_session_cap: None,
@@ -2290,5 +2359,33 @@ mod resume_gate_tests {
         assert_eq!(bg_authz.idle_secs, Some(120));
         assert_eq!(bg_authz.lock_on_end, Some(LockOnEnd::Always));
         assert_eq!(bg_authz.org_session_cap, Some(1));
+
+        // Delegated management-domain operator clamps away RECORD|AUDIO|PRIVACY and forces audio=Off.
+        let full_requested = Permissions::VIEW
+            | Permissions::INPUT
+            | Permissions::CLIPBOARD
+            | Permissions::FILES
+            | Permissions::AUDIO
+            | Permissions::RECORD
+            | Permissions::PRIVACY;
+        let clamped = full_requested & operator_permissions();
+        assert!(!clamped.contains(Permissions::RECORD));
+        assert!(!clamped.contains(Permissions::AUDIO));
+        assert!(!clamped.contains(Permissions::PRIVACY));
+        assert_eq!(
+            operator_policy(
+                OrgPolicy::Read(SessionPolicy {
+                    clipboard: FeaturePolicy::On,
+                    files: FeaturePolicy::On,
+                    audio: FeaturePolicy::On,
+                }),
+                Permissions::VIEW | Permissions::INPUT,
+            ),
+            OrgPolicy::Read(SessionPolicy {
+                clipboard: FeaturePolicy::On,
+                files: FeaturePolicy::Off,
+                audio: FeaturePolicy::Off,
+            })
+        );
     }
 }

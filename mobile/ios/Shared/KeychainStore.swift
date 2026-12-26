@@ -78,6 +78,7 @@ public final class KeychainStore: @unchecked Sendable {
     private let service = AppGroupConstants.keychainService
     private let accountsKey = "accounts.v1"
     private let activeAccountIDKey = "active_account_id.v1"
+    private let authSessionNonceKey = "auth_session_nonce.v1"
     private let wgRepairLockFilename = ".keychain-wg-repair.lock"
     private var recordedKeyIssues: [WireGuardKeyIssue] = []
     private var recordedRepairError: KeychainRepairError?
@@ -223,9 +224,80 @@ public final class KeychainStore: @unchecked Sendable {
         defer { lock.unlock() }
         if let id, let data = id.data(using: .utf8) {
             try writeRawData(data, account: activeAccountIDKey)
+            let nonce = UUID().uuidString
+            guard let nonceData = nonce.data(using: .utf8) else {
+                throw KeychainError.osStatus(errSecParam)
+            }
+            try writeRawData(nonceData, account: authSessionNonceKey)
         } else {
-            deleteRawData(account: activeAccountIDKey)
+            var firstError: Error?
+            do {
+                try deleteRawData(account: activeAccountIDKey)
+            } catch {
+                firstError = error
+            }
+            do {
+                try deleteRawData(account: authSessionNonceKey)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+            if let firstError {
+                throw firstError
+            }
         }
+    }
+
+    /// Persisted cross-process login-session nonce stored in Shared Keychain and rotated on
+    /// every login, re-authentication, account switch, and sign-out so same-ID logout + relogin
+    /// cannot bypass AppIntents / Share Extension session-epoch guards.
+    public func authSessionNonce() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = readRawData(account: authSessionNonceKey),
+              let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !str.isEmpty else {
+            return nil
+        }
+        return str
+    }
+
+    @discardableResult
+    public func rotateAuthSessionNonce() throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let nonce = UUID().uuidString
+        guard let data = nonce.data(using: .utf8) else {
+            throw KeychainError.osStatus(errSecParam)
+        }
+        try writeRawData(data, account: authSessionNonceKey)
+        return nonce
+    }
+
+    /// Returns the active login-session nonce, or initializes one if an active account exists
+    /// from an earlier version without a stored nonce.
+    public func ensureAuthSessionNonce() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard readRawData(account: activeAccountIDKey) != nil else {
+            return nil
+        }
+        if let data = readRawData(account: authSessionNonceKey),
+           let existing = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return existing
+        }
+        let nonce = UUID().uuidString
+        if let data = nonce.data(using: .utf8),
+           (try? writeRawData(data, account: authSessionNonceKey)) != nil {
+            return nonce
+        }
+        return nil
+    }
+
+    public func clearAuthSessionNonce() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try deleteRawData(account: authSessionNonceKey)
     }
 
     public func loadActiveAccountThrowing() throws -> AccountProfile? {
@@ -281,13 +353,23 @@ public final class KeychainStore: @unchecked Sendable {
     }
 
     /// Atomically wipes ALL MeshHarbor credentials from Keychain on full logout.
-    public func wipeAllCredentials() {
+    /// Propagates any non-`errSecItemNotFound` Keychain deletion failure fail-closed (P1-17a/P1-19b).
+    public func wipeAllCredentials() throws {
         lock.lock()
         defer { lock.unlock() }
         recordedKeyIssues = []
         recordedRepairError = nil
-        deleteRawData(account: accountsKey)
-        deleteRawData(account: activeAccountIDKey)
+        var firstError: Error?
+        for key in [accountsKey, activeAccountIDKey, authSessionNonceKey] {
+            do {
+                try deleteRawData(account: key)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError {
+            throw firstError
+        }
     }
 
     // MARK: - Ephemeral Sandbox Bridge to Rust `ConfigStore`
@@ -365,34 +447,65 @@ public final class KeychainStore: @unchecked Sendable {
     }
 
     /// Harvests newly enrolled/redeemed dual-identity profiles from Main App's private
-    /// `mobile_accounts.json` into Shared Keychain so all extensions immediately share them.
+    /// `mobile_accounts.json` into Shared Keychain, propagating Keychain write & nonce errors.
     @discardableResult
-    public func harvestCoreRuntimeAccounts(from storageDir: URL) -> AccountProfile? {
+    public func harvestCoreRuntimeAccountsThrowing(from storageDir: URL) throws -> AccountProfile? {
         let path = storageDir.appendingPathComponent("mobile_accounts.json")
         guard let data = try? Data(contentsOf: path),
               let cfg = try? JSONDecoder().decode(CorePersistedConfig.self, from: data) else {
-            return loadActiveAccount()
+            return nil
         }
-        if !cfg.accounts.isEmpty {
-            let existing = loadCommittedAccountsOnly()
-            let (repaired, _, issues) = repairAccountList(cfg.accounts, existingAccounts: existing)
-            lock.lock()
-            recordedKeyIssues = issues
-            do {
-                let encoded = try JSONEncoder().encode(repaired)
-                try writeRawData(encoded, account: accountsKey)
-                recordedRepairError = nil
-            } catch let kcErr as KeychainError {
-                if case .osStatus(let code) = kcErr {
-                    recordedRepairError = .keychainWriteFailed(status: code)
-                }
-            } catch {
-                recordedRepairError = .encodingFailed(reason: error.localizedDescription)
+        guard !cfg.accounts.isEmpty else {
+            return nil
+        }
+        let existing = loadCommittedAccountsOnly()
+        let (repaired, _, issues) = repairAccountList(cfg.accounts, existingAccounts: existing)
+        lock.lock()
+        recordedKeyIssues = issues
+        do {
+            let encoded = try JSONEncoder().encode(repaired)
+            try writeRawData(encoded, account: accountsKey)
+            recordedRepairError = nil
+            lock.unlock()
+        } catch let kcErr as KeychainError {
+            if case .osStatus(let code) = kcErr {
+                recordedRepairError = .keychainWriteFailed(status: code)
             }
             lock.unlock()
-            try? setActiveAccountID(cfg.activeAccountID ?? repaired.first?.id)
+            throw kcErr
+        } catch {
+            recordedRepairError = .encodingFailed(reason: error.localizedDescription)
+            lock.unlock()
+            throw error
+        }
+        try setActiveAccountID(cfg.activeAccountID ?? repaired.first?.id)
+        return try loadActiveAccountThrowing()
+    }
+
+    /// Harvests newly enrolled/redeemed dual-identity profiles from Main App's private
+    /// `mobile_accounts.json` into Shared Keychain so all extensions immediately share them.
+    @discardableResult
+    public func harvestCoreRuntimeAccounts(from storageDir: URL) -> AccountProfile? {
+        if let harvested = try? harvestCoreRuntimeAccountsThrowing(from: storageDir) {
+            return harvested
         }
         return loadActiveAccount()
+    }
+
+    /// Reads the non-secret `VpnStartConfig` (including `compiled_profile_json`) persisted by
+    /// `mobile-core` inside `storageDir/mobile_accounts.json` after subscription compilation.
+    /// Propagates filesystem read or JSON decode errors fail-closed (NEVER silently returning `nil`).
+    public func readCoreRuntimeVpnConfigThrowing(from storageDir: URL) throws -> VpnStartConfig {
+        let path = storageDir.appendingPathComponent("mobile_accounts.json")
+        let data = try Data(contentsOf: path)
+        let cfg = try JSONDecoder().decode(CorePersistedConfig.self, from: data)
+        return cfg.vpn
+    }
+
+    /// Reads the non-secret `VpnStartConfig` (including `compiled_profile_json`) persisted by
+    /// `mobile-core` inside `storageDir/mobile_accounts.json` after subscription compilation.
+    public func readCoreRuntimeVpnConfig(from storageDir: URL) -> VpnStartConfig? {
+        try? readCoreRuntimeVpnConfigThrowing(from: storageDir)
     }
 
     /// Deletes transient sandbox `mobile_accounts.json` after load or upon logout.
@@ -412,7 +525,7 @@ public final class KeychainStore: @unchecked Sendable {
         do {
             try writeRawData(payload, account: probeKey)
             let ok = readRawData(account: probeKey) == payload
-            deleteRawData(account: probeKey)
+            try deleteRawData(account: probeKey)
             if !ok {
                 return "read_mismatch"
             }
@@ -628,11 +741,31 @@ public final class KeychainStore: @unchecked Sendable {
         return updateStatus
     }
 
-    private func deleteRawData(account: String) {
+    private func deleteRawData(account: String) throws {
+        var firstFailure: OSStatus?
         let q1 = baseQuery(account: account, includeAccessGroup: true)
-        SecItemDelete(q1 as CFDictionary)
-        let q2 = baseQuery(account: account, includeAccessGroup: false)
-        SecItemDelete(q2 as CFDictionary)
+        let status1 = SecItemDelete(q1 as CFDictionary)
+        if status1 != errSecSuccess && status1 != errSecItemNotFound {
+            #if targetEnvironment(simulator)
+            if status1 != errSecMissingEntitlement {
+                firstFailure = status1
+            }
+            #else
+            firstFailure = status1
+            #endif
+        }
+        if resolvedAccessGroup != nil {
+            let q2 = baseQuery(account: account, includeAccessGroup: false)
+            let status2 = SecItemDelete(q2 as CFDictionary)
+            if status2 != errSecSuccess && status2 != errSecItemNotFound {
+                if firstFailure == nil {
+                    firstFailure = status2
+                }
+            }
+        }
+        if let firstFailure {
+            throw KeychainError.osStatus(firstFailure)
+        }
     }
 }
 

@@ -133,6 +133,10 @@ pub enum LeaseKind {
     ConsentFallback,
     VpnDraftDirty,
     SettingsDraftDirty,
+    SshSessionActive,
+    QuickDropActive,
+    NativeViewerActive,
+    PendingDialog,
 }
 
 impl LeaseKind {
@@ -148,6 +152,10 @@ impl LeaseKind {
             "consent_fallback" | "consentfallback" => Some(Self::ConsentFallback),
             "vpn_draft_dirty" | "vpndraftdirty" => Some(Self::VpnDraftDirty),
             "settings_draft_dirty" | "settingsdraftdirty" => Some(Self::SettingsDraftDirty),
+            "ssh_session_active" | "sshsessionactive" => Some(Self::SshSessionActive),
+            "quick_drop_active" | "quickdropactive" => Some(Self::QuickDropActive),
+            "native_viewer_active" | "nativevieweractive" => Some(Self::NativeViewerActive),
+            "pending_dialog" | "pendingdialog" => Some(Self::PendingDialog),
             _ => None,
         }
     }
@@ -164,6 +172,18 @@ struct LeaseTable {
     client_leases: HashSet<(u64, u64, LeaseKind)>,
     /// Latest confirmed document generation per `"main"` `instance_id`.
     active_doc_gen: HashMap<u64, u64>,
+    /// Monotonic document-generation allocator per `"main"` `instance_id` so
+    /// in-place reloads never reuse a prior document generation (`N-P1-03`).
+    next_doc_gen: HashMap<u64, u64>,
+}
+
+/// Allocate a strictly monotonic `doc_gen` for `instance_id` so reloads inside
+/// an existing WebView never reuse `doc_gen = 1` leases (`N-P1-03`).
+pub fn allocate_doc_gen(instance_id: u64) -> u64 {
+    let mut tbl = LEASE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = tbl.next_doc_gen.entry(instance_id).or_insert(0);
+    *entry = entry.saturating_add(1).max(1);
+    *entry
 }
 
 static LEASE_TABLE: LazyLock<Mutex<LeaseTable>> = LazyLock::new(|| Mutex::new(LeaseTable::default()));
@@ -280,6 +300,7 @@ pub fn clear_client_leases_for(instance_id: u64) {
     let changed = {
         let mut tbl = LEASE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
         tbl.active_doc_gen.remove(&instance_id);
+        tbl.next_doc_gen.remove(&instance_id);
         let before = tbl.client_leases.len();
         tbl.client_leases.retain(|&(inst, _, _)| inst != instance_id);
         tbl.client_leases.len() != before
@@ -427,10 +448,17 @@ pub struct WindowIntentDelivery {
 const ALLOWED_VIEWS: &[&str] = &[
     "overview",
     "devices",
+    "sharing",
     "gpu",
     "vpn",
     "account",
-    "tunnels",
+    "quickdrop",
+    "clipboard",
+    "forwards",
+    "alerts",
+    "ssh",
+    "public-ingress",
+    "network",
     "recordings",
     "settings",
     "onboarding",
@@ -624,6 +652,53 @@ impl CoreStateMachine {
         }
     }
 
+    fn action_variant_matches(a: &ActionPayload, b: &ActionPayload) -> bool {
+        std::mem::discriminant(a) == std::mem::discriminant(b)
+    }
+
+    /// Requeue an undelivered `WindowIntentDelivery` (on missing window, scheduling
+    /// failure, or `emit_to` error) without clobbering newer intents already queued.
+    fn requeue_delivery(&mut self, delivery: WindowIntentDelivery) {
+        if let Some(route) = delivery.route
+            && self.pending_route.is_none()
+        {
+            if let Some(clean) = sanitize_route(&route) {
+                self.pending_route = Some(clean);
+            }
+        }
+        for action in delivery.actions.into_iter().rev() {
+            let superseded = self
+                .queued_actions
+                .iter()
+                .any(|newer| Self::action_variant_matches(newer, &action));
+            if !superseded {
+                if self.queued_actions.len() >= MAX_QUEUED_ACTIONS {
+                    self.queued_actions.pop_back();
+                }
+                self.queued_actions.push_front(action);
+            }
+        }
+    }
+
+    fn on_delivery_failed(
+        &mut self,
+        instance_id: u64,
+        delivery: WindowIntentDelivery,
+        window_missing: bool,
+    ) -> Vec<CoordEffect> {
+        if self.instance_id != instance_id {
+            return Vec::new();
+        }
+        self.requeue_delivery(delivery);
+        if window_missing {
+            return self.on_window_missing(instance_id);
+        }
+        // Main-thread dispatch/emit failed while window exists: mark JS unready so
+        // the next ready notification or show retries delivery cleanly.
+        self.js_ready = false;
+        Vec::new()
+    }
+
     fn on_report_route(&mut self, raw_route: &str) {
         if let Some(clean) = sanitize_route(raw_route) {
             self.last_route = clean;
@@ -742,21 +817,31 @@ impl CoreStateMachine {
                 let delivery = self.take_delivery();
                 (delivery, effects)
             }
-            _ => {
-                // User already hid/closed/destroyed `"main"` before ready arrived:
-                // do NOT pop the window back open. Still retire prior-doc leases
-                // if this was a reload of the currently hidden instance.
+            MainPhase::HiddenWarm | MainPhase::Minimized => {
+                // N-P1-01: window was hidden/minimized before its first JS-ready
+                // notification (or reloaded while hidden). Mark `js_ready = true`
+                // and retire prior-document leases, while RETAINING pending route
+                // and queued actions until the window is reopened or restored.
+                self.js_ready = true;
                 if let Some(dg) = doc_gen.filter(|&g| g > 0)
                     && self.instance_id > 0
-                    && matches!(self.phase, MainPhase::HiddenWarm | MainPhase::Minimized)
                 {
                     effects.push(CoordEffect::RetirePriorDocumentLeases {
                         instance_id: self.instance_id,
                         doc_gen: dg,
                     });
                 }
-                (WindowIntentDelivery::default(), effects)
+                (
+                    WindowIntentDelivery {
+                        instance_id: self.instance_id,
+                        state_revision: 0,
+                        route: None,
+                        actions: Vec::new(),
+                    },
+                    effects,
+                )
             }
+            _ => (WindowIntentDelivery::default(), effects),
         }
     }
 
@@ -822,6 +907,12 @@ impl CoreStateMachine {
                 self.bump_gen();
                 self.phase = MainPhase::Visible;
                 self.eviction_deferred_by_lease = false;
+                if self.js_ready
+                    && (self.pending_route.is_some() || !self.queued_actions.is_empty())
+                {
+                    let delivery = self.take_delivery();
+                    return vec![CoordEffect::FocusAndDeliver { delivery }];
+                }
                 Vec::new()
             }
             _ => Vec::new(),
@@ -960,6 +1051,66 @@ impl CoreStateMachine {
         }
     }
 
+    fn on_destroy_failed(
+        &mut self,
+        instance_id: u64,
+        lifecycle_gen: u64,
+        still_visible: bool,
+        minimized: bool,
+        evict_enabled: bool,
+        lease_held: bool,
+    ) -> Vec<CoordEffect> {
+        if self.phase != MainPhase::Destroying
+            || self.instance_id != instance_id
+            || self.lifecycle_gen != lifecycle_gen
+        {
+            return Vec::new();
+        }
+        // Drain any reopen request queued while destruction was attempted so
+        // the window is never stranded in `Destroying` with pending opens.
+        if self.reopen_after_cooldown {
+            self.reopen_after_cooldown = false;
+            self.eviction_deferred_by_lease = false;
+            self.bump_gen();
+            self.phase = MainPhase::Visible;
+            if self.js_ready {
+                let delivery = self.take_delivery();
+                return vec![CoordEffect::RevealAndDeliver { delivery }];
+            }
+            return vec![CoordEffect::RevealOnly {
+                instance_id: self.instance_id,
+            }];
+        }
+        if minimized {
+            self.bump_gen();
+            self.phase = MainPhase::Minimized;
+            self.eviction_deferred_by_lease = false;
+            return Vec::new();
+        }
+        if still_visible {
+            self.bump_gen();
+            self.phase = MainPhase::Visible;
+            self.eviction_deferred_by_lease = false;
+            return Vec::new();
+        }
+        let lgen = self.bump_gen();
+        self.phase = MainPhase::HiddenWarm;
+        if lease_held {
+            self.eviction_deferred_by_lease = true;
+            Vec::new()
+        } else {
+            self.eviction_deferred_by_lease = false;
+            if evict_enabled {
+                vec![CoordEffect::ArmEvictTimer {
+                    instance_id: self.instance_id,
+                    lifecycle_gen: lgen,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
     fn on_destroy_watchdog(&mut self, instance_id: u64, lifecycle_gen: u64) -> Vec<CoordEffect> {
         if self.phase != MainPhase::Destroying
             || self.instance_id != instance_id
@@ -1023,6 +1174,12 @@ enum CoordMsg {
         instance_id: u64,
         lifecycle_gen: u64,
     },
+    DestroyFailed {
+        instance_id: u64,
+        lifecycle_gen: u64,
+        visible: bool,
+        minimized: bool,
+    },
     DestroyWatchdog {
         instance_id: u64,
         lifecycle_gen: u64,
@@ -1033,6 +1190,11 @@ enum CoordMsg {
     ReportRoute(String),
     WindowMissing {
         instance_id: u64,
+    },
+    DeliveryFailed {
+        instance_id: u64,
+        delivery: WindowIntentDelivery,
+        window_missing: bool,
     },
 }
 
@@ -1113,14 +1275,42 @@ async fn run_coordinator_loop<R: Runtime>(
                         eviction_enabled(),
                         has_active_leases(sm.instance_id),
                     ),
+                    CoordMsg::DestroyFailed {
+                        instance_id,
+                        lifecycle_gen,
+                        visible,
+                        minimized,
+                    } => sm.on_destroy_failed(
+                        instance_id,
+                        lifecycle_gen,
+                        visible,
+                        minimized,
+                        eviction_enabled(),
+                        has_active_leases(sm.instance_id),
+                    ),
                     CoordMsg::DestroyWatchdog {
                         instance_id,
                         lifecycle_gen,
                     } => {
-                        if app.get_webview_window(MAIN_LABEL).is_none() {
-                            sm.on_destroy_watchdog(instance_id, lifecycle_gen)
+                        if let Some(win) = app.get_webview_window(MAIN_LABEL) {
+                            let minimized = win.is_minimized().unwrap_or(false);
+                            let visible = !minimized && win.is_visible().unwrap_or(false);
+                            tracing::warn!(
+                                instance_id,
+                                visible,
+                                minimized,
+                                "window_mgr: destroy watchdog saw live main window; recovering from Destroying"
+                            );
+                            sm.on_destroy_failed(
+                                instance_id,
+                                lifecycle_gen,
+                                visible,
+                                minimized,
+                                eviction_enabled(),
+                                has_active_leases(sm.instance_id),
+                            )
                         } else {
-                            Vec::new()
+                            sm.on_destroy_watchdog(instance_id, lifecycle_gen)
                         }
                     }
                     CoordMsg::CooldownElapsed { lifecycle_gen } => {
@@ -1131,6 +1321,11 @@ async fn run_coordinator_loop<R: Runtime>(
                         Vec::new()
                     }
                     CoordMsg::WindowMissing { instance_id } => sm.on_window_missing(instance_id),
+                    CoordMsg::DeliveryFailed {
+                        instance_id,
+                        delivery,
+                        window_missing,
+                    } => sm.on_delivery_failed(instance_id, delivery, window_missing),
                 }
             }
             _ = LEASE_WAKE.notified() => {
@@ -1240,18 +1435,48 @@ fn execute_effect<R: Runtime>(
             let app_main = app.clone();
             let tx_main = tx.clone();
             let instance_id = delivery.instance_id;
-            let _ = app.run_on_main_thread(move || {
+            let delivery_for_sched_err = delivery.clone();
+            let scheduled = app.run_on_main_thread(move || {
                 let Some(window) = app_main.get_webview_window(MAIN_LABEL) else {
-                    let _ = tx_main.send(CoordMsg::WindowMissing { instance_id });
+                    let _ = tx_main.send(CoordMsg::DeliveryFailed {
+                        instance_id,
+                        delivery,
+                        window_missing: true,
+                    });
                     return;
                 };
                 let _ = window.unminimize();
                 crate::show_webview_window(&window);
                 let _ = window.set_focus();
                 if delivery.route.is_some() || !delivery.actions.is_empty() {
-                    let _ = app_main.emit_to(MAIN_LABEL, "meshharbor:window-intent", &delivery);
+                    if let Err(err) =
+                        app_main.emit_to(MAIN_LABEL, "meshharbor:window-intent", &delivery)
+                    {
+                        tracing::warn!(
+                            instance_id,
+                            %err,
+                            "window_mgr: failed to emit warm window-intent; requeuing delivery"
+                        );
+                        let _ = tx_main.send(CoordMsg::DeliveryFailed {
+                            instance_id,
+                            delivery,
+                            window_missing: false,
+                        });
+                    }
                 }
             });
+            if let Err(err) = scheduled {
+                tracing::warn!(
+                    instance_id,
+                    %err,
+                    "window_mgr: failed to schedule warm window-intent delivery; requeuing"
+                );
+                let _ = tx.send(CoordMsg::DeliveryFailed {
+                    instance_id,
+                    delivery: delivery_for_sched_err,
+                    window_missing: false,
+                });
+            }
         }
         CoordEffect::ArmEvictTimer {
             instance_id,
@@ -1289,13 +1514,33 @@ fn execute_effect<R: Runtime>(
                 tracing::info!(instance_id, "window_mgr: Tier 2 evicting idle hidden main window");
                 if let Err(err) = window.destroy() {
                     tracing::warn!(instance_id, %err, "window_mgr: main window destroy failed");
-                    if app_main.get_webview_window(MAIN_LABEL).is_none() {
+                    if let Some(still_alive) = app_main.get_webview_window(MAIN_LABEL) {
+                        let minimized = still_alive.is_minimized().unwrap_or(false);
+                        let visible = !minimized && still_alive.is_visible().unwrap_or(false);
+                        let _ = tx_main.send(CoordMsg::DestroyFailed {
+                            instance_id,
+                            lifecycle_gen,
+                            visible,
+                            minimized,
+                        });
+                    } else {
                         let _ = tx_main.send(CoordMsg::Destroyed);
                     }
                 }
             });
             if scheduled.is_err() {
-                let _ = tx.send(CoordMsg::Destroyed);
+                if let Some(still_alive) = app.get_webview_window(MAIN_LABEL) {
+                    let minimized = still_alive.is_minimized().unwrap_or(false);
+                    let visible = !minimized && still_alive.is_visible().unwrap_or(false);
+                    let _ = tx.send(CoordMsg::DestroyFailed {
+                        instance_id,
+                        lifecycle_gen,
+                        visible,
+                        minimized,
+                    });
+                } else {
+                    let _ = tx.send(CoordMsg::Destroyed);
+                }
             }
             let tx_watch = tx.clone();
             tauri::async_runtime::spawn(async move {
@@ -1466,6 +1711,14 @@ pub fn cmd_report_main_route(app: tauri::AppHandle, route: String) {
     if let Some(mgr) = app.try_state::<WindowMgr<tauri::Wry>>() {
         let _ = mgr.tx.send(CoordMsg::ReportRoute(route));
     }
+}
+
+/// Allocate a monotonically increasing document generation for `instance_id`
+/// so in-place WebView reloads never reuse prior document leases (`N-P1-03`).
+#[tauri::command]
+pub fn cmd_allocate_doc_gen(instance_id: Option<u64>) -> u64 {
+    let eff = instance_id.unwrap_or_else(current_instance_id);
+    allocate_doc_gen(eff)
 }
 
 /// Report a frontend-owned lifecycle lease (`editor_dirty`, `editor_saving`,
@@ -1758,5 +2011,156 @@ mod tests {
             vec![OpenIntent::route("/vpn"), OpenIntent::route("/devices")]
         );
         assert!(pending.drain_all().is_empty());
+    }
+
+    #[test]
+    fn destroy_failed_restores_actual_phase_and_drains_queued_reopen() {
+        // Case A: destroy fails while a reopen intent is queued -> reveals & delivers immediately.
+        let mut sm = CoreStateMachine::default();
+        let _ = sm.on_request_show(OpenIntent::route("/overview"));
+        let _ = sm.on_build_finished(1, true);
+        let _ = sm.on_window_ready(Some(1), Some(1));
+        let close_eff = sm.on_close_requested(true);
+        let ev_gen = match close_eff.as_slice() {
+            [CoordEffect::ArmEvictTimer { lifecycle_gen, .. }] => *lifecycle_gen,
+            other => panic!("expected ArmEvictTimer, got {other:?}"),
+        };
+        let dest_eff = sm.on_evict_timer(1, ev_gen, true, false);
+        let dest_gen = match dest_eff.as_slice() {
+            [CoordEffect::DestroyMain { lifecycle_gen, .. }] => *lifecycle_gen,
+            other => panic!("expected DestroyMain, got {other:?}"),
+        };
+        assert_eq!(sm.phase, MainPhase::Destroying);
+
+        // User requests /vpn while Destroying.
+        assert!(sm.on_request_show(OpenIntent::route("/vpn")).is_empty());
+        assert!(sm.reopen_after_cooldown);
+
+        // Window destruction fails while window is still alive -> recovers to Visible & delivers /vpn.
+        let rec_eff = sm.on_destroy_failed(1, dest_gen, false, false, true, false);
+        assert_eq!(sm.phase, MainPhase::Visible);
+        assert!(!sm.reopen_after_cooldown);
+        assert!(matches!(
+            rec_eff.as_slice(),
+            [CoordEffect::RevealAndDeliver { delivery }]
+                if delivery.route.as_deref() == Some("/vpn")
+        ));
+
+        // Case B: destroy fails with no queued reopen while hidden -> restores HiddenWarm & re-arms eviction.
+        let close_eff2 = sm.on_close_requested(true);
+        let ev_gen2 = match close_eff2.as_slice() {
+            [CoordEffect::ArmEvictTimer { lifecycle_gen, .. }] => *lifecycle_gen,
+            other => panic!("expected ArmEvictTimer, got {other:?}"),
+        };
+        let dest_eff2 = sm.on_evict_timer(1, ev_gen2, true, false);
+        let dest_gen2 = match dest_eff2.as_slice() {
+            [CoordEffect::DestroyMain { lifecycle_gen, .. }] => *lifecycle_gen,
+            other => panic!("expected DestroyMain, got {other:?}"),
+        };
+        let rec_hidden = sm.on_destroy_failed(1, dest_gen2, false, false, true, false);
+        assert_eq!(sm.phase, MainPhase::HiddenWarm);
+        assert!(matches!(
+            rec_hidden.as_slice(),
+            [CoordEffect::ArmEvictTimer { instance_id: 1, .. }]
+        ));
+    }
+
+    #[test]
+    fn hidden_ready_sets_js_ready_and_retains_pending_intents_until_reopen_or_restore_n_p1_01() {
+        let mut sm = CoreStateMachine::default();
+        let _ = sm.on_request_show(OpenIntent::open_manage_profiles());
+        let _ = sm.on_build_finished(1, true);
+        // Window is hidden to tray BEFORE first cmd_window_ready arrives.
+        let _ = sm.on_close_requested(true);
+        assert_eq!(sm.phase, MainPhase::HiddenWarm);
+        assert!(!sm.js_ready);
+
+        // Matching ready arrives while HiddenWarm -> marks js_ready = true, retires
+        // prior doc leases, does NOT pop open, and retains queued ManageProfiles!
+        let (hidden_deliv, hidden_eff) = sm.on_window_ready(Some(1), Some(2));
+        assert!(sm.js_ready);
+        assert_eq!(sm.phase, MainPhase::HiddenWarm);
+        assert!(hidden_deliv.actions.is_empty());
+        assert_eq!(
+            hidden_eff,
+            vec![CoordEffect::RetirePriorDocumentLeases {
+                instance_id: 1,
+                doc_gen: 2
+            }]
+        );
+
+        // Subsequent reopen delivers the retained ManageProfiles action immediately!
+        let reopen_eff = sm.on_request_show(OpenIntent::raise());
+        assert_eq!(sm.phase, MainPhase::Visible);
+        assert!(matches!(
+            reopen_eff.as_slice(),
+            [CoordEffect::RevealAndDeliver { delivery }]
+                if delivery.actions == vec![ActionPayload::OpenManageProfiles]
+        ));
+
+        // Same invariant for Minimized -> ready -> OS restore!
+        let _ = sm.on_minimized();
+        sm.js_ready = false;
+        sm.enqueue_intent(OpenIntent::route("/vpn"));
+        let _ = sm.on_window_ready(Some(1), Some(3));
+        assert!(sm.js_ready);
+        let restore_eff = sm.on_restored();
+        assert_eq!(sm.phase, MainPhase::Visible);
+        assert!(matches!(
+            restore_eff.as_slice(),
+            [CoordEffect::FocusAndDeliver { delivery }]
+                if delivery.route.as_deref() == Some("/vpn")
+        ));
+    }
+
+    #[test]
+    fn delivery_failure_requeues_route_and_actions_across_missing_window_and_emit_err_n_p1_02() {
+        let mut sm = CoreStateMachine::default();
+        let _ = sm.on_request_show(OpenIntent::route("/overview"));
+        let _ = sm.on_build_finished(1, true);
+        let _ = sm.on_window_ready(Some(1), Some(1));
+
+        // Warm show drains delivery for /vpn + ManageProfiles.
+        let eff = sm.on_request_show(OpenIntent {
+            route: Some("/vpn".into()),
+            action: Some(ActionPayload::OpenManageProfiles),
+        });
+        let drained = match eff.as_slice() {
+            [CoordEffect::FocusAndDeliver { delivery }] => delivery.clone(),
+            other => panic!("expected FocusAndDeliver, got {other:?}"),
+        };
+        assert_eq!(drained.route.as_deref(), Some("/vpn"));
+        assert_eq!(drained.actions, vec![ActionPayload::OpenManageProfiles]);
+
+        // Native window vanished -> DeliveryFailed requeues route + action and rebuilds on /vpn!
+        let rebuild = sm.on_delivery_failed(1, drained, true);
+        assert_eq!(sm.phase, MainPhase::Creating);
+        assert_eq!(sm.instance_id, 2);
+        assert_eq!(
+            rebuild,
+            vec![
+                CoordEffect::ClearClientLeases { instance_id: 1 },
+                CoordEffect::BuildMain {
+                    instance_id: 2,
+                    route: "/vpn".into(),
+                }
+            ]
+        );
+        let _ = sm.on_build_finished(2, true);
+        let (cold_deliv, _) = sm.on_window_ready(Some(2), Some(1));
+        assert_eq!(cold_deliv.route.as_deref(), Some("/vpn"));
+        assert_eq!(cold_deliv.actions, vec![ActionPayload::OpenManageProfiles]);
+    }
+
+    #[test]
+    fn allocate_doc_gen_is_strictly_monotonic_per_window_instance_n_p1_03() {
+        clear_client_leases_for(777);
+        let d1 = allocate_doc_gen(777);
+        let d2 = allocate_doc_gen(777);
+        let d3 = allocate_doc_gen(777);
+        assert_eq!((d1, d2, d3), (1, 2, 3));
+        clear_client_leases_for(777);
+        assert_eq!(allocate_doc_gen(777), 1);
+        clear_client_leases_for(777);
     }
 }

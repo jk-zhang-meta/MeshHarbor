@@ -92,6 +92,11 @@ fn build_cors_layer(origins: &[String], frontend_url: &str) -> CorsLayer {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    #[cfg(feature = "fleet")]
+    if let Some(fleet) = state.modules.fleet.as_ref() {
+        meshharbor_mod_fleet::alerts::spawn_unified_alert_evaluator(fleet.clone());
+    }
+
     let cors = build_cors_layer(
         &state.settings.app.cors_origins,
         &state.settings.app.frontend_url,
@@ -315,6 +320,77 @@ pub fn build_router(state: AppState) -> Router {
             "/platform/accounts/{user_id}/resend-activation",
             post(routes::platform_accounts::resend_activation),
         )
+        // MeshHarbor 8.0.0 — Account-scoped SSH snippets & private port-forward bookmarks.
+        .route(
+            "/account/snippets",
+            get(routes::account_workspace::list_snippets)
+                .post(routes::account_workspace::create_snippet),
+        )
+        .route(
+            "/account/snippets/{id}",
+            delete(routes::account_workspace::delete_snippet),
+        )
+        .route(
+            "/account/port-forwards",
+            get(routes::account_workspace::list_port_forwards)
+                .post(routes::account_workspace::create_port_forward),
+        )
+        .route(
+            "/account/port-forwards/{id}",
+            delete(routes::account_workspace::delete_port_forward),
+        )
+        // MeshHarbor 8.0.0 — Encrypted account clipboard & Quick Drop relay (5 MiB cap -> 8 MiB body limit).
+        .route(
+            "/account/clipboard/push",
+            post(routes::account_relay::account_clipboard_push)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/account/clipboard/history",
+            get(routes::account_relay::account_clipboard_history),
+        )
+        .route(
+            "/account/quick-drop/relay",
+            post(routes::account_relay::account_quick_drop_relay)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/account/quick-drop/relay/{transfer_id}",
+            get(routes::account_relay::account_quick_drop_status),
+        )
+        // MeshHarbor 8.0.0 — Super-Admin 3-Axis Platform Management (`?user_id=...&agent_id=...`,
+        // strictly gated on `trusted_superadmin_home` PersonalWeb `:57006`).
+        .route(
+            "/platform/clipboard/history",
+            get(routes::account_relay::platform_clipboard_history),
+        )
+        .route(
+            "/platform/clipboard/push",
+            post(routes::account_relay::platform_clipboard_push)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/platform/clipboard/history/{user_id}",
+            delete(routes::account_relay::platform_clipboard_clear),
+        )
+        .route(
+            "/platform/port-forwards",
+            get(routes::account_workspace::platform_list_port_forwards)
+                .post(routes::account_workspace::platform_create_port_forward),
+        )
+        .route(
+            "/platform/port-forwards/{id}",
+            delete(routes::account_workspace::platform_delete_port_forward),
+        )
+        .route(
+            "/platform/snippets",
+            get(routes::account_workspace::platform_list_snippets)
+                .post(routes::account_workspace::platform_create_snippet),
+        )
+        .route(
+            "/platform/snippets/{id}",
+            delete(routes::account_workspace::platform_delete_snippet),
+        )
         .route("/cluster/status", get(routes::cluster::status))
         .nest("/auth", auth_routes)
         .nest("/user", user_routes)
@@ -371,6 +447,37 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/account/devices/{id}/local-accounts",
                 get(routes::local_accounts::list).post(routes::local_accounts::create),
+            )
+            .route(
+                "/platform/alerts/rules",
+                get(routes::account_relay::platform_alerts_rules)
+                    .post(routes::account_relay::platform_create_alert_rule),
+            )
+            .route(
+                "/platform/alerts/rules/{id}",
+                axum::routing::patch(routes::account_relay::platform_patch_alert_rule)
+                    .delete(routes::account_relay::platform_delete_alert_rule),
+            )
+            .route(
+                "/platform/alerts/events",
+                get(routes::account_relay::platform_alerts_events),
+            )
+            .route(
+                "/platform/shares",
+                get(routes::account_relay::platform_list_shares)
+                    .post(routes::account_relay::platform_create_share),
+            )
+            .route(
+                "/platform/shares/{share_id}/revoke",
+                post(routes::account_relay::platform_revoke_share),
+            )
+            .route(
+                "/platform/invites/{invite_id}",
+                delete(routes::account_relay::platform_revoke_invite),
+            )
+            .route(
+                "/platform/agents/{agent_id}/vpn/command",
+                post(routes::account_relay::platform_agent_vpn_command),
             )
     } else {
         api

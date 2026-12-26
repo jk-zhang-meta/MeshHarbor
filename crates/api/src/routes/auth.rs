@@ -527,6 +527,13 @@ pub async fn logout(
     match candidate {
         Some(token) => match state.auth.verify_token_allow_expired(&token) {
             Ok(claims) => {
+                if let Ok(uid) = ObjectId::parse_str(&claims.sub) {
+                    if let Err(e) =
+                        crate::routes::account_relay::purge_user_clipboard_items(&state, uid).await
+                    {
+                        tracing::warn!(user_id = %uid, error = ?e, "logout: clipboard purge failed");
+                    }
+                }
                 if let Some(sid_raw) = claims.native_sid.as_deref() {
                     let uid = ObjectId::parse_str(&claims.sub)
                         .map_err(|_| ApiError::Unauthorized("Invalid user ID".to_string()))?;

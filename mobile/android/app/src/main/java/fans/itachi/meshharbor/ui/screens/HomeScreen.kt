@@ -30,9 +30,11 @@ import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -70,6 +72,7 @@ import fans.itachi.meshharbor.core.formatBytes
 import fans.itachi.meshharbor.core.formatFriendlyOutboundDisplay
 import fans.itachi.meshharbor.core.formatRate
 import fans.itachi.meshharbor.core.resolveActiveSmartPath
+import fans.itachi.meshharbor.service.ClipboardSyncTileService
 import fans.itachi.meshharbor.service.MeshHarborVpnService
 import fans.itachi.meshharbor.service.RemoteHostService
 import fans.itachi.meshharbor.ui.components.GroupedCard
@@ -92,6 +95,7 @@ fun HomeScreen(
     onRequestStartRemoteHost: (allowInput: Boolean) -> Unit,
     onNavigateToSettings: () -> Unit,
     onNavigateToProxies: () -> Unit,
+    onOpenSharing: () -> Unit,
 ) {
     val strings = LocalStrings.current
     val context = LocalContext.current
@@ -109,6 +113,7 @@ fun HomeScreen(
     val activeSmartPath by core.activeSmartPath.collectAsState()
     val selectedPaths by core.selectedPaths.collectAsState()
     val nativeErr by core.nativeLoadError.collectAsState()
+    val clipboardConfig by core.clipboardConfig.collectAsState()
 
     var allowInputChecked by remember(a11yEnabled) { mutableStateOf(a11yEnabled) }
     var showQuickExitSheet by remember { mutableStateOf(false) }
@@ -580,6 +585,83 @@ fun HomeScreen(
                         Spacer(Modifier.width(8.dp))
                         Text(strings.startSharing, fontWeight = FontWeight.SemiBold)
                     }
+                }
+            }
+        }
+
+        // Single-Toggle Universal Clipboard & Standalone Sharing Shortcuts (K-02 / K-04)
+        item {
+            GroupedCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(19.dp))
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(strings.universalClipboardTitle, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = strings.universalClipboardSubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = clipboardConfig.enabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                core.setClipboardConfig(enabled = enabled)
+                                ClipboardSyncTileService.requestUpdate(context)
+                            }
+                        },
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onOpenSharing)
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.secondaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(19.dp))
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(strings.sharingTitle, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = "${strings.sharingTabShares} · ${strings.sharingTabInvites}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }

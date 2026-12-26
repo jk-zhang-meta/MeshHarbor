@@ -15,6 +15,7 @@ struct ProxiesView: View {
     private let l10n = L10n.shared
 
     @State private var showSubscriptionSheet = false
+    @State private var showGameBoostSheet = false
     @State private var expandAllTemplates = false
     @State private var templateSearchText = ""
     @State private var pickingTemplateGroupName: String?
@@ -28,6 +29,8 @@ struct ProxiesView: View {
         NavigationStack {
             List {
                 if isSignedInPersonalAccount {
+                    officialSubscriptionSection
+                    gameBoostSection
                     nativeSmartVpnOverviewSection
                     if let topo = appState.smartTopology {
                         nativeRegionsAndExitsSection(topo: topo)
@@ -38,6 +41,8 @@ struct ProxiesView: View {
                             routerGatewaysSection(gateways: topo.manageableGateways)
                         }
                     }
+                } else {
+                    gameBoostSection
                 }
                 externalPolicyGroupsSection
                 subscriptionsSection
@@ -49,6 +54,8 @@ struct ProxiesView: View {
             .refreshable {
                 if isSignedInPersonalAccount {
                     await appState.syncVpnTopology()
+                    await appState.refreshSubscriptions()
+                    await appState.refreshGameBoost()
                 }
                 await appState.refreshFleetAndServices()
             }
@@ -87,6 +94,9 @@ struct ProxiesView: View {
             .sheet(isPresented: $showSubscriptionSheet) {
                 SubscriptionEditorSheet()
             }
+            .sheet(isPresented: $showGameBoostSheet) {
+                GameBoostSheet()
+            }
             .sheet(
                 isPresented: Binding(
                     get: { pickingTemplateGroupName != nil },
@@ -101,6 +111,244 @@ struct ProxiesView: View {
             .sheet(item: $selectedGatewaySummary) { summary in
                 RouterGatewayDetailSheet(summary: summary)
             }
+        }
+    }
+
+    // MARK: - 0A. 1-Account-1-Subscription Official Card (8.0.0)
+
+    private var officialSubscriptionSection: some View {
+        let subView = appState.subscriptionsView
+        let official = subView?.autoProfile
+        let officialSelectID = VpnAutoProfileSummary.canonicalSelectionID
+        let activeSubID = subView?.activeSubscriptionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isOfficialActive = activeSubID == nil
+            || activeSubID?.isEmpty == true
+            || activeSubID == officialSelectID
+            || (official != nil && activeSubID == official?.id)
+        let isOfficialAllowed = official?.enabled ?? true
+        let nodeCount = official?.nodeCount ?? appState.smartTopology?.exits.count ?? 0
+
+        return Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.14))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "person.crop.circle.badge.checkmark")
+                            .font(.title3)
+                            .foregroundStyle(isOfficialAllowed ? Color.accentColor : Color.orange)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(official?.name ?? l10n.t("MeshHarbor 官方账号订阅", "MeshHarbor Official Account Subscription"))
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            if !isOfficialAllowed {
+                                Text(l10n.t("未授权", "UNAVAILABLE"))
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(.orange)
+                            } else if isOfficialActive {
+                                Text(l10n.t("当前生效", "ACTIVE"))
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        Text(
+                            l10n.t(
+                                "一账号一订阅 · 自动同步权限节点（\(nodeCount) 节点）",
+                                "1-Account-1-Subscription · Auto-synced (\(nodeCount) nodes)"
+                            )
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+                }
+
+                if let syncErr = subView?.lastSyncError ?? official?.lastError, !syncErr.isEmpty {
+                    Label(syncErr, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await appState.syncSubscriptionProfile(profileID: officialSelectID) }
+                    } label: {
+                        if appState.isSyncingSubscriptions {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label(l10n.t("立即同步", "Sync Now"), systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isSyncingSubscriptions)
+
+                    if !isOfficialActive {
+                        Button {
+                            Task { await appState.selectSubscriptionProfile(profileID: officialSelectID) }
+                        } label: {
+                            Text(l10n.t("切换为官方订阅", "Use Official"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(appState.isSyncingSubscriptions || !isOfficialAllowed)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text(l10n.t("官方账号订阅", "Official Subscription"))
+        }
+    }
+
+    // MARK: - 0B. Independent Game Boost (Decoupled from Normal VPN)
+
+    private var gameBoostSection: some View {
+        let cfg = appState.gameBoostConfig
+        let presetName = VpnGameBoostPreset.catalog.first(where: { $0.id == cfg.activePresetID })?.name ?? cfg.activePresetID
+        let primaryName: String = {
+            if cfg.entryMode == "manual", let id = cfg.primaryEntryID, !id.isEmpty {
+                return appState.devices.first(where: { $0.id == id })?.name ?? id
+            }
+            return l10n.t("自动入口", "Auto Entry")
+        }()
+        let backupName: String? = (cfg.entryMode == "manual")
+            ? cfg.backupEntryID.flatMap { id in
+                appState.devices.first(where: { $0.id == id })?.name ?? id
+            }
+            : nil
+        let exitName = cfg.exitNodeID.flatMap { id in
+            appState.smartTopology?.exits.first(where: { $0.nodeID == id })?.name ?? id
+        } ?? cfg.exitRegion.uppercased()
+
+        return Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill((cfg.enabled ? Color.purple : Color.secondary).opacity(0.14))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "gamecontroller.fill")
+                            .font(.title3)
+                            .foregroundStyle(cfg.enabled ? Color.purple : Color.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(l10n.t("独立游戏加速", "Independent Game Boost"))
+                                .font(.subheadline.weight(.semibold))
+                            Text(presetName)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.purple.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.purple)
+                        }
+                        Text(
+                            l10n.t(
+                                "独立于日常 VPN · 主备入口 × 游戏出口",
+                                "Decoupled from normal VPN · Game Entry × Game Exit"
+                            )
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { appState.gameBoostConfig.enabled },
+                            set: { enabled in
+                                var next = appState.gameBoostConfig
+                                next.enabled = enabled
+                                Task { await appState.saveGameBoost(next) }
+                            }
+                        )
+                    ) {
+                        EmptyView()
+                    }
+                    .labelsHidden()
+                    .tint(.purple)
+                    .disabled(appState.isSavingGameBoost)
+                }
+
+                HStack(spacing: 8) {
+                    Label(
+                        backupName.map { "\(primaryName) / \($0)" } ?? primaryName,
+                        systemImage: "arrow.right.circle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                    Text("→")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+
+                    Label(exitName, systemImage: "flag.checkered")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.purple)
+                        .lineLimit(1)
+                }
+
+                HStack(spacing: 8) {
+                    Text("FEC: \(cfg.fecPolicy)")
+                        .font(.caption2.monospaced())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                    if cfg.udpPassthrough {
+                        Text("UDP Full-Cone")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.12), in: Capsule())
+                            .foregroundStyle(.blue)
+                    }
+                    if let rtt = cfg.telemetry?.rttMs {
+                        Text("\(rtt) ms")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                }
+
+                Button {
+                    showGameBoostSheet = true
+                } label: {
+                    HStack {
+                        Label(
+                            l10n.t("配置主备入口、游戏出口与抗丢包", "Configure Game Entry, Exit & FEC"),
+                            systemImage: "slider.horizontal.3"
+                        )
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .font(.subheadline)
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text(l10n.t("游戏加速", "Game Boost"))
         }
     }
 
@@ -504,21 +752,66 @@ struct ProxiesView: View {
         }
     }
 
-    // MARK: - 6. External Subscription Manager
+    // MARK: - 6. Custom External Clash Subscriptions Manager
 
     private var subscriptionsSection: some View {
-        Section {
-            if appState.snapshot.subscriptions.isEmpty {
+        let customSubs = appState.subscriptionsView?.customSubscriptions ?? []
+        let activeSubID = appState.subscriptionsView?.activeSubscriptionID
+        let snapshotMatchesAccount = appState.snapshot.belongsStrictly(toAccountID: appState.activeAccount?.id)
+        let localSnapshotSubs = snapshotMatchesAccount ? appState.snapshot.subscriptions : []
+
+        return Section {
+            if customSubs.isEmpty && localSnapshotSubs.isEmpty {
                 Button {
                     showSubscriptionSheet = true
                 } label: {
                     Label(
-                        l10n.t("导入 Clash YAML / Shadowrocket 订阅", "Import Clash YAML / Shadowrocket URI"),
+                        l10n.t("添加外部 Clash URL / 订阅", "Add Custom External Clash URL"),
                         systemImage: "square.and.arrow.down"
                     )
                 }
             } else {
-                ForEach(appState.snapshot.subscriptions) { sub in
+                ForEach(customSubs) { sub in
+                    let isSelected = activeSubID == sub.id
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await appState.selectSubscriptionProfile(profileID: sub.id) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sub.name)
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                    Text("\(sub.nodeCount) \(l10n.t("节点", "nodes")) · \(sub.updateIntervalHours)h · \(sub.url)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            Task { await appState.syncSubscriptionProfile(profileID: sub.id) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            Task { await appState.removeCustomSubscription(profileID: sub.id) }
+                        } label: {
+                            Label(l10n.t("删除", "Delete"), systemImage: "trash")
+                        }
+                    }
+                }
+
+                ForEach(localSnapshotSubs) { sub in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(sub.name)
@@ -552,9 +845,18 @@ struct ProxiesView: View {
                         }
                     }
                 }
+
+                Button {
+                    showSubscriptionSheet = true
+                } label: {
+                    Label(
+                        l10n.t("添加更多外部订阅", "Add External Subscription"),
+                        systemImage: "plus.circle"
+                    )
+                }
             }
         } header: {
-            Text(l10n.t("外部订阅", "External Subscriptions"))
+            Text(l10n.t("自定义外部订阅", "Custom External Subscriptions"))
         } footer: {
             Text(
                 l10n.t(

@@ -25,11 +25,14 @@ mkdir -p "$BASE"
 # No room for both programs: the old one goes first. The running daemon is in
 # RAM, and a write cut short is caught by the checksum at the next boot.
 [ "$have" -ge "$need" ] || rm -f "$BASE/meshharbord.xz"
-for f in meshharbord.xz program.sha256 meshharbord.init boot.sh mh uninstall.sh; do
+for f in meshharbord.xz program.sha256 meshharbord.init boot.sh mh uninstall.sh rollback-watchdog.sh meshharbor-watchdog.init; do
+	[ -e "$HERE/$f" ] || continue
 	cp "$HERE/$f" "$BASE/.$f.new"
 	mv "$BASE/.$f.new" "$BASE/$f"
 done
 chmod 700 "$BASE/boot.sh" "$BASE/mh" "$BASE/uninstall.sh"
+[ -f "$BASE/rollback-watchdog.sh" ] && chmod 700 "$BASE/rollback-watchdog.sh"
+[ -f "$BASE/meshharbor-watchdog.init" ] && chmod 755 "$BASE/meshharbor-watchdog.init"
 (cd "$BASE" && sha256sum -c program.sha256 >/dev/null) || { echo "writing to /data failed"; exit 1; }
 
 uci -q batch <<'U'

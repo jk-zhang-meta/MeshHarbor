@@ -117,24 +117,30 @@ pub struct TargetAcceptPolicy {
     pub is_guest: bool,
     pub is_primary_retired: bool,
     pub is_unenrolled: bool,
+    /// Server-attested Super-Admin sovereignty override permitting Public Ingress
+    /// target accepts on contained / guest / ephemeral hosts while STILL failing
+    /// closed on retired runtimes or unenrolled workers.
+    pub allow_contained: bool,
 }
 
 /// Fail-closed check of local daemon containment/identity state.
 pub fn validate_accept_policy(policy: TargetAcceptPolicy) -> Result<(), &'static str> {
-    if policy.is_receive_only {
-        return Err("receive_only_contained");
-    }
-    if policy.is_ephemeral {
-        return Err("ephemeral_device_refused");
-    }
-    if policy.is_guest {
-        return Err("guest_enrollment_refused");
-    }
     if policy.is_primary_retired {
         return Err("primary_runtime_retired");
     }
     if policy.is_unenrolled {
         return Err("unenrolled_worker_refused");
+    }
+    if !policy.allow_contained {
+        if policy.is_receive_only {
+            return Err("receive_only_contained");
+        }
+        if policy.is_ephemeral {
+            return Err("ephemeral_device_refused");
+        }
+        if policy.is_guest {
+            return Err("guest_enrollment_refused");
+        }
     }
     Ok(())
 }
@@ -1869,6 +1875,35 @@ mod tests {
         assert_eq!(
             validate_accept_policy(TargetAcceptPolicy {
                 is_unenrolled: true,
+                ..Default::default()
+            }),
+            Err("unenrolled_worker_refused")
+        );
+
+        // Server-attested `allow_contained: true` unlocks contained/guest/ephemeral hosts
+        // while STILL failing closed on retired runtimes or unenrolled workers!
+        assert!(
+            validate_accept_policy(TargetAcceptPolicy {
+                is_receive_only: true,
+                is_ephemeral: true,
+                is_guest: true,
+                allow_contained: true,
+                ..Default::default()
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            validate_accept_policy(TargetAcceptPolicy {
+                is_primary_retired: true,
+                allow_contained: true,
+                ..Default::default()
+            }),
+            Err("primary_runtime_retired")
+        );
+        assert_eq!(
+            validate_accept_policy(TargetAcceptPolicy {
+                is_unenrolled: true,
+                allow_contained: true,
                 ..Default::default()
             }),
             Err("unenrolled_worker_refused")

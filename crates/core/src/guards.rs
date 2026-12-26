@@ -9,7 +9,8 @@
 
 use meshharbor_id::ObjectId;
 use meshharbor_db::models::{Tenant, role::permissions};
-use meshharbor_services::dao::base::DaoError;
+use meshharbor_remote_control::models::Agent;
+use meshharbor_services::dao::{agent::AgentDao, base::DaoError};
 
 use crate::{Core, error::ApiError, extractors::auth::AuthUser};
 
@@ -227,6 +228,92 @@ pub async fn require_permission(
     decide_permission(false, None, Some(perms), flag, label)
 }
 
+/// Pure helper deciding whether a loaded live `Agent` is visible to a caller:
+/// - Deleted agents are always hidden (`404`).
+/// - Cross-tenant fallback resolution is allowed ONLY when `is_trusted_superadmin` is `true`.
+/// - Guest devices (`agent.is_guest == true`) are strictly hidden (`404`) from
+///   non-superadmin callers (preserving fail-closed reverse isolation on `:443`).
+pub fn decide_live_agent_access(
+    agent: Option<&Agent>,
+    requested_tenant_id: ObjectId,
+    is_trusted_superadmin: bool,
+    allow_paired_guest_admin: bool,
+) -> Result<(), ApiError> {
+    let Some(a) = agent else {
+        return Err(ApiError::NotFound("Agent not found".into()));
+    };
+    if a.deleted_at.is_some() {
+        return Err(ApiError::NotFound("Agent not found".into()));
+    }
+    if a.tenant_id != requested_tenant_id && !is_trusted_superadmin {
+        return Err(ApiError::NotFound("Agent not found".into()));
+    }
+    if a.is_guest && !is_trusted_superadmin && !allow_paired_guest_admin {
+        return Err(ApiError::NotFound("Agent not found".into()));
+    }
+    Ok(())
+}
+
+/// Shared cross-tenant live agent loader strictly gated on `trusted_superadmin_home`.
+///
+/// - For regular callers (and paired-only `:443` browsers), loads strictly within
+///   `tid` via `find_live_in_tenant(tid, aid)` and rejects `agent.is_guest` unless
+///   `trusted_superadmin_home` (or paired operator when `allow_paired_guest_admin`
+///   is passed via [`load_live_agent_for_caller_opts`]) holds.
+/// - For PersonalWeb `:57006` Super-Admin (`trusted_superadmin_home.is_some()`),
+///   falls back to `find_by_id(aid)` across active (non-deleted, non-archived)
+///   tenants, allowing full management of any live device including Guest devices.
+///
+/// Returns `(agent, is_trusted_superadmin)`.
+pub async fn load_live_agent_for_caller_opts(
+    core: &Core,
+    agents: &AgentDao,
+    tid: ObjectId,
+    aid: ObjectId,
+    user_id: ObjectId,
+    allow_paired_guest_admin: bool,
+) -> Result<(Agent, bool), ApiError> {
+    let is_trusted_superadmin =
+        crate::grants::platform::trusted_superadmin_home(core, user_id)
+            .await
+            .is_some();
+    let allow_paired_guest = allow_paired_guest_admin
+        && (is_trusted_superadmin
+            || crate::grants::platform::operator(core, user_id, None).await);
+
+    let agent = match agents.find_live_in_tenant(tid, aid).await {
+        Ok(a) => a,
+        Err(DaoError::NotFound) if is_trusted_superadmin => {
+            let cross = agents.find_by_id(aid).await.map_err(|e| match e {
+                DaoError::NotFound => ApiError::NotFound("Agent not found".into()),
+                other => other.into(),
+            })?;
+            if cross.deleted_at.is_some() {
+                return Err(ApiError::NotFound("Agent not found".into()));
+            }
+            require_active_tenant(core, cross.tenant_id).await?;
+            cross
+        }
+        Err(DaoError::NotFound) => return Err(ApiError::NotFound("Agent not found".into())),
+        Err(e) => return Err(e.into()),
+    };
+
+    decide_live_agent_access(Some(&agent), tid, is_trusted_superadmin, allow_paired_guest)?;
+    Ok((agent, is_trusted_superadmin))
+}
+
+/// Strict default variant of [`load_live_agent_for_caller_opts`]: requires
+/// `trusted_superadmin_home` for both cross-tenant fallback AND Guest device access.
+pub async fn load_live_agent_for_caller(
+    core: &Core,
+    agents: &AgentDao,
+    tid: ObjectId,
+    aid: ObjectId,
+    user_id: ObjectId,
+) -> Result<(Agent, bool), ApiError> {
+    load_live_agent_for_caller_opts(core, agents, tid, aid, user_id, false).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +498,56 @@ mod tests {
             assert!(permissions::has(super_perms, flag));
             assert!(!permissions::has(member_perms, flag));
         }
+    }
+
+    #[test]
+    fn live_agent_access_enforces_guest_and_cross_tenant_reverse_isolation() {
+        let home_tid = ObjectId::new();
+        let other_tid = ObjectId::new();
+        let owner_uid = ObjectId::new();
+        let now = now_ms_truncated();
+        let make_agent = |tid: ObjectId, is_guest: bool, deleted: bool| {
+            let mut a = AgentDao::new_row(
+                tid,
+                owner_uid,
+                "host".into(),
+                "m1".into(),
+                meshharbor_remote_control::models::OsKind::Linux,
+                "8.0.0".into(),
+                String::new(),
+                None,
+            );
+            a.id = Some(ObjectId::new());
+            a.is_guest = is_guest;
+            a.external_contained = is_guest;
+            a.external_exposure_epoch = if is_guest { 1 } else { 0 };
+            a.status = meshharbor_remote_control::models::AgentStatus::Online;
+            a.last_seen_at = now;
+            a.deleted_at = deleted.then_some(now);
+            a
+        };
+
+        let guest = make_agent(home_tid, true, false);
+        let foreign = make_agent(other_tid, false, false);
+        let deleted = make_agent(home_tid, false, true);
+
+        // Non-superadmin home-tenant member is strictly blocked from Guest devices (reverse isolation!)
+        assert!(matches!(
+            decide_live_agent_access(Some(&guest), home_tid, false, false),
+            Err(ApiError::NotFound(_))
+        ));
+        // Non-superadmin is strictly blocked from cross-tenant devices
+        assert!(matches!(
+            decide_live_agent_access(Some(&foreign), home_tid, false, false),
+            Err(ApiError::NotFound(_))
+        ));
+        // Trusted PersonalWeb :57006 superadmin can access both Guest and cross-tenant live devices
+        assert!(decide_live_agent_access(Some(&guest), home_tid, true, false).is_ok());
+        assert!(decide_live_agent_access(Some(&foreign), home_tid, true, false).is_ok());
+        // Deleted devices stay 404 even for trusted superadmin
+        assert!(matches!(
+            decide_live_agent_access(Some(&deleted), home_tid, true, false),
+            Err(ApiError::NotFound(_))
+        ));
     }
 }

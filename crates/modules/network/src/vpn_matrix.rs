@@ -3920,15 +3920,48 @@ pub async fn get_tenant_admin_usage_summary(
     handle_get_admin_usage_summary(&state, tid, auth.user_id, q.period_ym.as_deref()).await
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct ProfileSubscriptionsQuery {
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+async fn resolve_profile_subs_target_user(
+    state: &NetworkState,
+    auth_user_id: ObjectId,
+    requested: Option<&str>,
+) -> Result<ObjectId, ApiError> {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(auth_user_id);
+    };
+    let target = parse_oid(raw, "user_id")?;
+    if target == auth_user_id {
+        return Ok(auth_user_id);
+    }
+    if meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth_user_id)
+        .await
+        .is_none()
+    {
+        return Err(ApiError::Forbidden(
+            "Only a trusted-workspace super-admin may view or edit another user's VPN subscriptions"
+                .to_string(),
+        ));
+    }
+    Ok(target)
+}
+
 /// `GET /api/vpn/profiles/subscriptions`
 pub async fn get_profile_subscriptions(
     State(state): State<NetworkState>,
     auth: AuthUser,
     headers: HeaderMap,
-    Query(q): Query<OptionalTenantQuery>,
+    Query(q): Query<ProfileSubscriptionsQuery>,
 ) -> Result<Json<UserSubscriptionProfilesDto>, ApiError> {
     let tid = resolve_request_tenant(&state, auth.user_id, q.tenant_id.as_deref(), &headers).await?;
-    handle_get_profile_subscriptions(&state, tid, auth.user_id).await
+    let target_uid = resolve_profile_subs_target_user(&state, auth.user_id, q.user_id.as_deref()).await?;
+    handle_get_profile_subscriptions(&state, tid, target_uid).await
 }
 
 /// `GET /api/tenant/{tenant_id}/vpn/profiles/subscriptions`
@@ -3936,9 +3969,11 @@ pub async fn get_tenant_profile_subscriptions(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(q): Query<ProfileSubscriptionsQuery>,
 ) -> Result<Json<UserSubscriptionProfilesDto>, ApiError> {
     let tid = parse_oid(&tenant_id, "tenant_id")?;
-    handle_get_profile_subscriptions(&state, tid, auth.user_id).await
+    let target_uid = resolve_profile_subs_target_user(&state, auth.user_id, q.user_id.as_deref()).await?;
+    handle_get_profile_subscriptions(&state, tid, target_uid).await
 }
 
 /// `PUT /api/vpn/profiles/subscriptions`
@@ -3946,12 +3981,13 @@ pub async fn put_profile_subscriptions(
     State(state): State<NetworkState>,
     auth: AuthUser,
     headers: HeaderMap,
-    Query(q): Query<OptionalTenantQuery>,
+    Query(q): Query<ProfileSubscriptionsQuery>,
     Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<UserSubscriptionProfilesDto>, ApiError> {
     let body = parse_put_profile_subscriptions_body(raw)?;
     let tid = resolve_request_tenant(&state, auth.user_id, q.tenant_id.as_deref(), &headers).await?;
-    handle_put_profile_subscriptions(&state, tid, auth.user_id, body).await
+    let target_uid = resolve_profile_subs_target_user(&state, auth.user_id, q.user_id.as_deref()).await?;
+    handle_put_profile_subscriptions(&state, tid, target_uid, body).await
 }
 
 /// `PUT /api/tenant/{tenant_id}/vpn/profiles/subscriptions`
@@ -3959,11 +3995,13 @@ pub async fn put_tenant_profile_subscriptions(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(q): Query<ProfileSubscriptionsQuery>,
     Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<UserSubscriptionProfilesDto>, ApiError> {
     let body = parse_put_profile_subscriptions_body(raw)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
-    handle_put_profile_subscriptions(&state, tid, auth.user_id, body).await
+    let target_uid = resolve_profile_subs_target_user(&state, auth.user_id, q.user_id.as_deref()).await?;
+    handle_put_profile_subscriptions(&state, tid, target_uid, body).await
 }
 
 // ── Agent Self Endpoints (Usage Batches & Verified Exit-IP Observations) ─────
@@ -3979,7 +4017,7 @@ pub async fn post_agent_usage_batches(
     Json(body): Json<PostUsageBatchesRequest>,
 ) -> Result<Json<UsageBatchIngestResult>, ApiError> {
     let auth_agent = meshharbor_mod_fleet::auth_agent::authenticate(&state.fleet, &headers).await?;
-    if is_agent_vpn_restricted(&state, auth_agent.agent_id).await {
+    if crate::vpn::is_agent_vpn_restricted_for_delivery(&state, auth_agent.agent_id).await {
         return Err(ApiError::Forbidden(
             "temporary or externally contained agents cannot report VPN usage batches".to_string(),
         ));
@@ -3996,7 +4034,13 @@ pub async fn post_agent_usage_batches(
         .find_live_by_agent(auth_agent.tenant_id, auth_agent.agent_id)
         .await?
         .ok_or_else(|| ApiError::Forbidden("reporting agent has no live overlay node".to_string()))?;
-    if node.temporary.is_some() {
+    if node.temporary.is_some()
+        && !state
+            .vpn
+            .is_gateway_superadmin_provisioned(auth_agent.agent_id)
+            .await
+            .unwrap_or(false)
+    {
         return Err(ApiError::Forbidden(
             "temporary nodes cannot report VPN usage batches".to_string(),
         ));

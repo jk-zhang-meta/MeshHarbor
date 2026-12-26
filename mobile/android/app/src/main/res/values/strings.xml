@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MeshHarbor</string>
-    <string name="qs_tile_label">MeshHarbor</string>
-    <string name="share_receiver_label">Send via MeshHarbor</string>
+    <string name="qs_tile_label">MeshHarbor VPN</string>
+    <string name="qs_clipboard_tile_label">MeshHarbor Clipboard</string>
+    <string name="share_receiver_label">Quick Drop via MeshHarbor</string>
+    <string name="share_clipboard_label">Send to MeshHarbor Clipboard</string>
     <string name="accessibility_service_label">MeshHarbor Remote Control</string>
     <string name="accessibility_service_description">Allows your own desktop computer to tap, swipe, scroll, and type on this phone ONLY while you have explicitly started an active MeshHarbor remote control session.</string>
 </resources>

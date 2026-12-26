@@ -38,10 +38,11 @@ object Notifications {
 
         val transferChannel = NotificationChannel(
             CHANNEL_TRANSFER,
-            "File Transfers",
-            NotificationManager.IMPORTANCE_DEFAULT,
+            "Quick Drop & File Transfers",
+            NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Notifications for MeshHarbor SFTP file uploads and downloads."
+            description = "Live progress notifications for MeshHarbor Quick Drop and SFTP transfers."
+            setShowBadge(false)
         }
 
         nm.createNotificationChannels(listOf(vpnChannel, hostChannel, transferChannel))

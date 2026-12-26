@@ -900,3 +900,653 @@ mod shared_ssh_sink_tests {
         assert_eq!(auth, "Bearer secret-bearer");
     }
 }
+
+// ============================================================================
+// Private Mesh Port Forwards (`mh forward list|add|rm` -> `/api/local/forwards`)
+// ============================================================================
+
+/// Subcommands under `mh forward` for managing daemon-owned private `127.0.0.1`
+/// mesh port forwards (`GET/POST/DELETE /api/local/forwards`).
+#[derive(Debug, Clone, clap::Subcommand, PartialEq, Eq)]
+pub enum ForwardSubcommand {
+    /// List active private loopback mesh port forwards.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Emit machine-readable JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a private `127.0.0.1` loopback port forward to a remote device's service.
+    Add {
+        /// Target device (24-hex device ID, fleet name, display name, or overlay IP).
+        device: String,
+        /// Remote port on the target device (`1..=65535`).
+        remote_port: u16,
+        /// Local `127.0.0.1` port (`0` or omitted = auto-assign ephemeral loopback port).
+        #[arg(long, default_value_t = 0)]
+        local: u16,
+        /// Remote host dialed by the target device (defaults to `127.0.0.1`).
+        #[arg(long = "remote-host", default_value = "127.0.0.1")]
+        remote_host: String,
+        /// Friendly bookmark name (e.g. `Jupyter`, `TensorBoard`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Emit machine-readable JSON instead of a summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop and remove a private mesh port forward by ID.
+    #[command(visible_alias = "remove", visible_alias = "delete")]
+    Rm {
+        /// Forward ID (as printed by `mh forward list`).
+        id: String,
+        /// Emit machine-readable JSON instead of a summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Wire contract: `GET /api/local/forwards`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct LocalForwardsResponse {
+    #[serde(default)]
+    pub forwards: Vec<LocalForwardItem>,
+}
+
+/// One private loopback mesh forward bookmark inside [`LocalForwardsResponse`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct LocalForwardItem {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub target_device_id: String,
+    #[serde(default)]
+    pub target_device_name: String,
+    #[serde(default)]
+    pub remote_host: String,
+    #[serde(default)]
+    pub remote_port: u16,
+    #[serde(default)]
+    pub local_port: u16,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub open_url: String,
+}
+
+/// Wire contract: `POST /api/local/forwards` request body.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct LocalForwardCreateRequest {
+    pub name: String,
+    pub target_device_id: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+}
+
+/// Validate and build a [`LocalForwardCreateRequest`].
+pub fn build_local_forward_create_req(
+    target_device_id: String,
+    display_device: &str,
+    remote_host: &str,
+    remote_port: u16,
+    local_port: u16,
+    name: Option<&str>,
+) -> Result<LocalForwardCreateRequest> {
+    if target_device_id.trim().is_empty() {
+        bail!("target device cannot be empty");
+    }
+    if remote_port == 0 {
+        bail!("remote_port must be between 1 and 65535");
+    }
+    if local_port != 0 && local_port < 1024 {
+        bail!("--local port must be 0 (auto ephemeral) or between 1024 and 65535");
+    }
+    let clean_host = remote_host.trim();
+    if clean_host.is_empty()
+        || clean_host.chars().any(|c| c.is_whitespace() || c.is_control())
+        || clean_host.contains(['/', '?', '#', '@'])
+    {
+        bail!("invalid --remote-host {remote_host:?}");
+    }
+    let clean_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{display_device}:{remote_port}"));
+    if clean_name.len() > 96 || clean_name.chars().any(char::is_control) {
+        bail!("invalid forward name {clean_name:?} (must be 1..=96 printable characters)");
+    }
+    Ok(LocalForwardCreateRequest {
+        name: clean_name,
+        target_device_id,
+        remote_host: clean_host.to_string(),
+        remote_port,
+        local_port,
+    })
+}
+
+/// Validate a forward ID strictly against `[A-Za-z0-9_-]{1,64}` before
+/// constructing `DELETE /api/local/forwards/{id}` (rejects `.`, `..`, slashes, etc.).
+pub fn validate_forward_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        bail!(
+            "invalid forward id {raw:?}: expected 1..=64 ASCII letters, digits, '_' or '-'"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Construct a validated canonical loopback URL from `local_port`, never trusting
+/// an unvalidated daemon/server-supplied `open_url` string verbatim.
+pub fn validated_loopback_open_url(local_port: u16) -> String {
+    if local_port == 0 {
+        "-".to_string()
+    } else {
+        format!("http://127.0.0.1:{local_port}")
+    }
+}
+
+/// Fetch private mesh forwards (`GET /api/local/forwards`).
+pub async fn list_local_forwards(
+    client: &crate::local_http::LocalHttpClient,
+) -> Result<LocalForwardsResponse> {
+    let mut resp: LocalForwardsResponse = client.get_json("/api/local/forwards").await?;
+    for item in &mut resp.forwards {
+        item.open_url = if item.local_port > 0 {
+            validated_loopback_open_url(item.local_port)
+        } else {
+            String::new()
+        };
+    }
+    Ok(resp)
+}
+
+/// Create a private loopback mesh forward (`POST /api/local/forwards`).
+pub async fn add_local_forward(
+    client: &crate::local_http::LocalHttpClient,
+    req: &LocalForwardCreateRequest,
+) -> Result<LocalForwardItem> {
+    let mut item: LocalForwardItem = client.post_json("/api/local/forwards", req).await?;
+    item.open_url = if item.local_port > 0 {
+        validated_loopback_open_url(item.local_port)
+    } else {
+        String::new()
+    };
+    Ok(item)
+}
+
+/// Resolve an exact forward ID or unique prefix against a list of forwards.
+pub fn resolve_forward_id_prefix(items: &[LocalForwardItem], id_or_prefix: &str) -> Result<Option<String>> {
+    let clean = validate_forward_id(id_or_prefix)?;
+    if let Some(exact) = items.iter().find(|f| f.id == clean) {
+        return Ok(Some(validate_forward_id(&exact.id)?));
+    }
+    let matches: Vec<&LocalForwardItem> = items
+        .iter()
+        .filter(|f| f.id.starts_with(&clean))
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(validate_forward_id(&one.id)?)),
+        many => bail!(
+            "forward ID prefix {clean:?} is ambiguous (matches {} forwards); provide more characters",
+            many.len()
+        ),
+    }
+}
+
+/// Stop and remove a private loopback mesh forward (`DELETE /api/local/forwards/{id}`).
+pub async fn remove_local_forward(
+    client: &crate::local_http::LocalHttpClient,
+    id: &str,
+) -> Result<serde_json::Value> {
+    let clean = validate_forward_id(id)?;
+    let encoded = crate::local_http::percent_encode_path_segment(&clean);
+    let resp = client
+        .delete_json_or_empty(&format!("/api/local/forwards/{encoded}"))
+        .await?;
+    if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = resp
+            .get("error")
+            .or_else(|| resp.get("message"))
+            .and_then(|v| v.as_str())
+            .map(crate::local_http::redact_secrets)
+            .unwrap_or_else(|| "daemon reported failure".to_string());
+        bail!("failed removing forward {clean}: {msg}");
+    }
+    Ok(resp)
+}
+
+/// Remove a forward by exact ID or unique displayed prefix (resolving via list on 404).
+pub async fn remove_local_forward_by_id_or_prefix(
+    client: &crate::local_http::LocalHttpClient,
+    id_or_prefix: &str,
+) -> Result<(String, serde_json::Value)> {
+    let clean = validate_forward_id(id_or_prefix)?;
+    match remove_local_forward(client, &clean).await {
+        Ok(val) => Ok((clean, val)),
+        Err(orig_err) if orig_err.to_string().contains("HTTP 404") => {
+            let list = list_local_forwards(client).await?;
+            match resolve_forward_id_prefix(&list.forwards, &clean)? {
+                Some(full_id) if full_id != clean => {
+                    let val = remove_local_forward(client, &full_id).await?;
+                    Ok((full_id, val))
+                }
+                _ => Err(orig_err),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// CLI entrypoint for `mh forward <list|add|rm>`.
+pub async fn run_subcommand(sub: ForwardSubcommand) -> Result<()> {
+    let client = crate::local_http::LocalHttpClient::discover().await?;
+    let mut out = std::io::stdout();
+    run_subcommand_with_client(&client, sub, &mut out).await
+}
+
+/// Testable runner for `mh forward <list|add|rm>`.
+pub async fn run_subcommand_with_client<W: std::io::Write>(
+    client: &crate::local_http::LocalHttpClient,
+    sub: ForwardSubcommand,
+    out: &mut W,
+) -> Result<()> {
+    match sub {
+        ForwardSubcommand::List { json } => {
+            let resp = list_local_forwards(client).await?;
+            if json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
+            } else {
+                write!(out, "{}", format_forwards_list(&resp.forwards))?;
+            }
+            Ok(())
+        }
+        ForwardSubcommand::Add {
+            device,
+            remote_port,
+            local,
+            remote_host,
+            name,
+            json,
+        } => {
+            let device_id = crate::local_http::resolve_device_id(&device).await?;
+            let req = build_local_forward_create_req(
+                device_id,
+                &device,
+                &remote_host,
+                remote_port,
+                local,
+                name.as_deref(),
+            )?;
+            let created = add_local_forward(client, &req).await?;
+            if json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&created)?)?;
+            } else {
+                let url = validated_loopback_open_url(created.local_port);
+                writeln!(
+                    out,
+                    "Forward added: {} ({})  127.0.0.1:{} -> {} ({}:{})  {}",
+                    created.id,
+                    created.name,
+                    created.local_port,
+                    if created.target_device_name.is_empty() {
+                        &device
+                    } else {
+                        &created.target_device_name
+                    },
+                    created.remote_host,
+                    created.remote_port,
+                    url
+                )?;
+            }
+            Ok(())
+        }
+        ForwardSubcommand::Rm { id, json } => {
+            let (removed_id, resp) = remove_local_forward_by_id_or_prefix(client, &id).await?;
+            if json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
+            } else {
+                writeln!(out, "Removed private mesh forward {removed_id}.")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Pure compact table formatter for `mh forward list` (strictly <= 80 columns;
+/// displayed 8-char ID prefixes are directly accepted by `mh forward rm`).
+pub fn format_forwards_list(items: &[LocalForwardItem]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if items.is_empty() {
+        let _ = writeln!(out, "No private mesh port forwards configured.");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "{:<8} {:<12} {:<11} {:<12} {:<7} URL",
+        "ID", "NAME", "DEVICE", "REMOTE", "STATE"
+    );
+    for f in items {
+        let short_id: String = f.id.chars().take(8).collect();
+        let dev = if !f.target_device_name.is_empty() {
+            f.target_device_name.as_str()
+        } else if !f.target_device_id.is_empty() {
+            f.target_device_id.as_str()
+        } else {
+            "-"
+        };
+        let remote_raw = if f.remote_host.is_empty() || f.remote_host == "127.0.0.1" {
+            format!(":{}", f.remote_port)
+        } else {
+            format!("{}:{}", f.remote_host, f.remote_port)
+        };
+        let state = if f.active { "active" } else { "stopped" };
+        let url = validated_loopback_open_url(f.local_port);
+        let _ = writeln!(
+            out,
+            "{:<8} {:<12} {:<11} {:<12} {:<7} {url}",
+            short_id,
+            truncate_ascii_col(&f.name, 12),
+            truncate_ascii_col(dev, 11),
+            truncate_ascii_col(&remote_raw, 12),
+            state
+        );
+    }
+    out
+}
+
+fn truncate_ascii_col(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        raw.to_string()
+    } else {
+        let mut s: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('~');
+        s
+    }
+}
+
+#[cfg(test)]
+mod local_forwards_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn forward_validation_and_table_rendering() {
+        assert!(build_local_forward_create_req("507f1f77bcf86cd799439011".into(), "siat63", "127.0.0.1", 0, 0, None).is_err());
+        assert!(build_local_forward_create_req("507f1f77bcf86cd799439011".into(), "siat63", "bad host", 8888, 0, None).is_err());
+        assert!(validate_forward_id("../etc").is_err());
+        assert!(validate_forward_id("").is_err());
+        assert_eq!(validate_forward_id("fwd-123").unwrap(), "fwd-123");
+
+        let req = build_local_forward_create_req(
+            "507f1f77bcf86cd799439011".into(),
+            "siat63",
+            "127.0.0.1",
+            8888,
+            0,
+            Some("Jupyter"),
+        )
+        .unwrap();
+        assert_eq!(req.name, "Jupyter");
+        assert_eq!(req.local_port, 0);
+        assert_eq!(req.remote_port, 8888);
+
+        let table = format_forwards_list(&[LocalForwardItem {
+            id: "fwd-abcdef12".into(),
+            name: "Jupyter".into(),
+            target_device_id: "507f1f77bcf86cd799439011".into(),
+            target_device_name: "siat63".into(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 8888,
+            local_port: 18888,
+            active: true,
+            open_url: "http://127.0.0.1:18888".into(),
+        }]);
+        assert!(table.contains("Jupyter"), "{table}");
+        assert!(table.contains("127.0.0.1:18888"), "{table}");
+        assert!(table.contains("http://127.0.0.1:18888"), "{table}");
+    }
+
+    #[tokio::test]
+    async fn forward_http_roundtrip_list_add_rm() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            // 1. POST /api/local/forwards
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("POST /api/local/forwards"), "{req}");
+            assert!(req.contains("\"remote_port\":8888"), "{req}");
+            assert!(req.contains("\"local_port\":0"), "{req}");
+            let created = r#"{"id":"fwd-1","name":"Jupyter","target_device_id":"507f1f77bcf86cd799439011","target_device_name":"siat63","remote_host":"127.0.0.1","remote_port":8888,"local_port":18888,"active":true,"open_url":"http://127.0.0.1:18888"}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{created}",
+                    created.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 2. GET /api/local/forwards
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /api/local/forwards"), "{req}");
+            let list_body = format!(r#"{{"forwards":[{created}]}}"#);
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
+                    list_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 3. DELETE /api/local/forwards/fwd-1
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("DELETE /api/local/forwards/fwd-1"), "{req}");
+            sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let client =
+            crate::local_http::LocalHttpClient::with_base_url(format!("http://{addr}"), None)
+                .unwrap();
+        let mut out = Vec::new();
+        run_subcommand_with_client(
+            &client,
+            ForwardSubcommand::Add {
+                device: "507f1f77bcf86cd799439011".into(),
+                remote_port: 8888,
+                local: 0,
+                remote_host: "127.0.0.1".into(),
+                name: Some("Jupyter".into()),
+                json: false,
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("http://127.0.0.1:18888")
+        );
+
+        let mut list_out = Vec::new();
+        run_subcommand_with_client(&client, ForwardSubcommand::List { json: false }, &mut list_out)
+            .await
+            .unwrap();
+        assert!(String::from_utf8(list_out).unwrap().contains("siat63"));
+
+        let mut rm_out = Vec::new();
+        run_subcommand_with_client(
+            &client,
+            ForwardSubcommand::Rm {
+                id: "fwd-1".into(),
+                json: false,
+            },
+            &mut rm_out,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8(rm_out)
+                .unwrap()
+                .contains("Removed private mesh forward fwd-1")
+        );
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_rejects_dot_ids_sanitizes_open_url_fits_80_cols_and_resolves_prefix() {
+        for bad in [".", "..", "a.b", "../x", "a/b", "a\\b", "", &"a".repeat(65)] {
+            assert!(validate_forward_id(bad).is_err(), "must reject {bad:?}");
+        }
+        assert_eq!(
+            validate_forward_id("550e8400-e29b-41d4-a716-446655440000").unwrap(),
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+
+        let table = format_forwards_list(&[LocalForwardItem {
+            id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            name: "VeryLongJupyterNotebook".into(),
+            target_device_id: "507f1f77bcf86cd799439011".into(),
+            target_device_name: "gpu-cluster-node-01".into(),
+            remote_host: "192.168.100.50".into(),
+            remote_port: 65535,
+            local_port: 65535,
+            active: true,
+            open_url: "https://evil.example.com/phish".into(),
+        }]);
+        assert!(!table.contains("evil.example.com"), "untrusted open_url leaked: {table}");
+        assert!(table.contains("http://127.0.0.1:65535"), "{table}");
+        for line in table.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "forward table line exceeded 80 columns ({}): {line}",
+                line.chars().count()
+            );
+        }
+
+        // Prefix resolution on rm: 404 on 8-char prefix -> GET list -> DELETE full UUID
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            // 1. Add returns spoofed open_url -> CLI replaces with validated http://127.0.0.1:18888
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            let created = r#"{"id":"550e8400-e29b-41d4-a716-446655440000","name":"Jupyter","target_device_id":"507f1f77bcf86cd799439011","target_device_name":"siat63","remote_host":"127.0.0.1","remote_port":8888,"local_port":18888,"active":true,"open_url":"https://evil.example/redirect"}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{created}",
+                    created.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 2. DELETE short prefix -> 404
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            let nf = r#"{"error":"not found"}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{nf}",
+                    nf.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 3. GET /api/local/forwards
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            let list_body = format!(r#"{{"forwards":[{created}]}}"#);
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
+                    list_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 4. DELETE full UUID
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("DELETE /api/local/forwards/550e8400-e29b-41d4-a716-446655440000"),
+                "{req}"
+            );
+            sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let client =
+            crate::local_http::LocalHttpClient::with_base_url(format!("http://{addr}"), None)
+                .unwrap();
+        let mut add_out = Vec::new();
+        run_subcommand_with_client(
+            &client,
+            ForwardSubcommand::Add {
+                device: "507f1f77bcf86cd799439011".into(),
+                remote_port: 8888,
+                local: 0,
+                remote_host: "127.0.0.1".into(),
+                name: Some("Jupyter".into()),
+                json: true,
+            },
+            &mut add_out,
+        )
+        .await
+        .unwrap();
+        let add_txt = String::from_utf8(add_out).unwrap();
+        assert!(add_txt.contains("http://127.0.0.1:18888"), "{add_txt}");
+        assert!(!add_txt.contains("evil.example"), "spoofed open_url leaked: {add_txt}");
+
+        let mut rm_out = Vec::new();
+        run_subcommand_with_client(
+            &client,
+            ForwardSubcommand::Rm {
+                id: "550e8400".into(),
+                json: false,
+            },
+            &mut rm_out,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8(rm_out)
+                .unwrap()
+                .contains("550e8400-e29b-41d4-a716-446655440000")
+        );
+        srv.await.unwrap();
+    }
+}

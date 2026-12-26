@@ -6,6 +6,11 @@
 // proxies, logs, crashes) is the `fleet` module's (P5a). What is left here is
 // core's, `remote`'s and `network`'s, until their own PRs.
 pub mod account_approval;
+/// MeshHarbor 8.0.0 — Encrypted account clipboard relay, Quick Drop relay,
+/// and Super-Admin 3-Axis global management endpoints.
+pub mod account_relay;
+/// MeshHarbor 8.0.0 — Account-scoped saved SSH snippets & port-forward bookmarks.
+pub mod account_workspace;
 pub mod platform_access;
 pub mod platform_accounts;
 pub mod auth;

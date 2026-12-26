@@ -5268,6 +5268,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshharbor-rc-viewer-core"
+version = "8.0.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "async-trait",
+ "base64 0.22.1",
+ "bitflags 2.13.1",
+ "bytes",
+ "flate2",
+ "futures",
+ "hex",
+ "meshharbor-id",
+ "meshharbor-remote-control",
+ "openh264",
+ "parking_lot",
+ "quinn",
+ "rcgen",
+ "rtp",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-test",
+ "tokio-tungstenite 0.28.0",
+ "tokio-util",
+ "tracing",
+ "url",
+ "urlencoding",
+ "webrtc",
+ "zeroize",
+]
+
+[[package]]
 name = "meshharbor-remote-control"
 version = "8.0.0"
 dependencies = [
@@ -5428,6 +5464,31 @@ dependencies = [
  "webrtc",
  "webrtc-util",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "meshharbor-viewer"
+version = "8.0.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "meshharbor-id",
+ "meshharbor-rc-viewer-core",
+ "meshharbor-remote-control",
+ "parking_lot",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "softbuffer",
+ "tao",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "x11rb",
+ "zeroize",
 ]
 
 [[package]]

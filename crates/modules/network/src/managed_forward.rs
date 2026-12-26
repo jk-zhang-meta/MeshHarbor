@@ -333,11 +333,58 @@ fn oid(s: &str) -> Option<ObjectId> {
 
 /// The full dry run of `spec` in `tenant_id`; `self_id` is the forward
 /// being updated (its own rule is not a collision).
+static MANAGED_FORWARDS_SA_COL_READY: tokio::sync::OnceCell<()> =
+    tokio::sync::OnceCell::const_new();
+
+pub async fn set_forward_superadmin_authorized(
+    pool: &sqlx::PgPool,
+    forward_id: ObjectId,
+    authorized: bool,
+) -> Result<(), String> {
+    MANAGED_FORWARDS_SA_COL_READY
+        .get_or_try_init(|| async {
+            let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.mgd_fwd_sa_auth_ddl'))",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            sqlx::query(
+                "ALTER TABLE managed_forwards \
+                 ADD COLUMN IF NOT EXISTS superadmin_authorized BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        })
+        .await?;
+    sqlx::query("UPDATE managed_forwards SET superadmin_authorized = $2 WHERE id = $1")
+        .bind(forward_id)
+        .bind(authorized)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub async fn plan(
     state: &NetworkState,
     tenant_id: ObjectId,
     spec: &ForwardSpec,
     self_id: Option<ObjectId>,
+) -> Plan {
+    plan_with_opts(state, tenant_id, spec, self_id, false).await
+}
+
+pub async fn plan_with_opts(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    spec: &ForwardSpec,
+    self_id: Option<ObjectId>,
+    allow_superadmin_contained: bool,
 ) -> Plan {
     let mut checks = Vec::new();
     check_input(spec, &mut checks);
@@ -494,22 +541,40 @@ pub async fn plan(
     if let Some(id) = ingress
         && contained_agents.contains(&id)
     {
-        check(
-            &mut checks,
-            "temporary",
-            Verdict::Fail,
-            "externally contained (receive-only) devices may not act as ingress for managed forwards",
-        );
+        if allow_superadmin_contained {
+            check(
+                &mut checks,
+                "temporary",
+                Verdict::Pass,
+                "super-admin authorized ingress on contained/guest device",
+            );
+        } else {
+            check(
+                &mut checks,
+                "temporary",
+                Verdict::Fail,
+                "externally contained (receive-only) devices may not act as ingress for managed forwards",
+            );
+        }
     }
     if let Some(dest_aid) = spec.dest_agent_id.as_deref().and_then(oid)
         && contained_agents.contains(&dest_aid)
     {
-        check(
-            &mut checks,
-            "temporary",
-            Verdict::Fail,
-            "externally contained (receive-only) devices may not be destinations of managed forwards",
-        );
+        if allow_superadmin_contained {
+            check(
+                &mut checks,
+                "temporary",
+                Verdict::Pass,
+                "super-admin authorized destination on contained/guest device",
+            );
+        } else {
+            check(
+                &mut checks,
+                "temporary",
+                Verdict::Fail,
+                "externally contained (receive-only) devices may not be destinations of managed forwards",
+            );
+        }
     }
 
     let ingress_overlay_node = match ingress.filter(|_| ingress_agent.is_some()) {

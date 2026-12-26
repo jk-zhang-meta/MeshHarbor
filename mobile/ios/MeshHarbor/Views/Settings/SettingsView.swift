@@ -2,6 +2,7 @@ import SwiftUI
 
 enum SettingsRoute: Hashable {
     case diagnostics
+    case sharingInvitations
 }
 
 /// Settings Tab (`SettingsView`):
@@ -27,7 +28,8 @@ struct SettingsView: View {
                 if appState.accounts.count > 1 {
                     multiAccountSection
                 }
-                inviteSection
+                sharingAndInviteSection
+                clipboardSettingsSection
                 appearanceAndLanguageSection
                 diagnosticsAndAboutSection
             }
@@ -37,6 +39,8 @@ struct SettingsView: View {
                 switch route {
                 case .diagnostics:
                     DiagnosticsView()
+                case .sharingInvitations:
+                    SharingInvitationsView()
                 }
             }
             .sheet(isPresented: $showInviteSheet) {
@@ -169,10 +173,25 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Invite Management
+    // MARK: - Standalone Sharing & Invitations
 
-    private var inviteSection: some View {
-        Section(l10n.t("临时邀请协作", "Guest Invite")) {
+    private var sharingAndInviteSection: some View {
+        Section(l10n.t("共享与邀请", "Sharing & Invitations")) {
+            if appState.activeAccount?.hasUserIdentity == true && appState.activeAccount?.isInviteOnly == false {
+                NavigationLink(value: SettingsRoute.sharingInvitations) {
+                    HStack {
+                        Label(l10n.t("设备共享与临时邀请管理", "Manage Sharing & Invitations"), systemImage: "person.2.badge.key")
+                        Spacer()
+                        let totalCount = appState.sharedWithMe.count + appState.sharedByMe.count + appState.temporaryInvites.count
+                        if totalCount > 0 {
+                            Text("\(totalCount)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
             Button {
                 showInviteSheet = true
             } label: {
@@ -183,6 +202,40 @@ struct SettingsView: View {
                     systemImage: "envelope.open.badge.clock"
                 )
             }
+        }
+    }
+
+    // MARK: - Universal Encrypted Clipboard
+
+    private var clipboardSettingsSection: some View {
+        Section {
+            Toggle(
+                isOn: Binding(
+                    get: { appState.clipboardConfig.enabled },
+                    set: { enabled in
+                        Task { await appState.setUniversalClipboardEnabled(enabled) }
+                    }
+                )
+            ) {
+                Label(l10n.t("通用加密剪贴板", "Universal Clipboard"), systemImage: "doc.on.clipboard")
+            }
+
+            if appState.latestClipboardItem != nil || !appState.clipboardHistory.isEmpty {
+                Button(role: .destructive) {
+                    Task { await appState.clearUniversalClipboard() }
+                } label: {
+                    Label(l10n.t("清空剪贴板缓存与历史", "Clear Clipboard Cache"), systemImage: "trash")
+                }
+            }
+        } header: {
+            Text(l10n.t("跨设备剪贴板", "Universal Clipboard"))
+        } footer: {
+            Text(
+                l10n.t(
+                    "单开关控制跨设备加密剪贴板同步（上限 5 MiB）；登出账号时自动清空 App Group 缓存。",
+                    "Single-toggle encrypted clipboard sync (5 MiB limit). App Group cache is automatically wiped on sign out."
+                )
+            )
         }
     }
 
@@ -215,7 +268,7 @@ struct SettingsView: View {
             LabeledContent(
                 l10n.t("版本", "Version"),
                 value: Self.formatDisplayVersion(
-                    Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "7.20.0"
+                    Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "8.0.0"
                 )
             )
             LabeledContent(
@@ -257,12 +310,6 @@ struct SettingsView: View {
     static func formatDisplayVersion(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
-        if s.isEmpty { return "v7" }
-        let parts = s.split(separator: ".")
-        if parts.count == 3, let major = Int(parts[0]), major >= 1 {
-            if parts[1] == "0" && parts[2] == "0" { return "v\(major)" }
-            if parts[2] == "0" { return "v\(major).\(parts[1])" }
-        }
-        return "v\(s)"
+        return s.isEmpty ? "8.0.0" : s
     }
 }

@@ -636,6 +636,8 @@ pub async fn authorize_exposure(
         return Err(denied());
     }
     let trusted_workspace = platform::is_trusted_workspace_for(core, actor);
+    let trusted_superadmin =
+        trusted_workspace && platform::trusted_superadmin_home(core, actor).await.is_some();
     Ok(ExposureAuthority {
         tenant,
         actor,
@@ -645,12 +647,12 @@ pub async fn authorize_exposure(
         proof: current_digest(home),
         trusted_workspace,
         can_authorize_ssh_recipient: target.is_some()
-            && home == tenant
+            && (home == tenant || trusted_superadmin)
             && decision.revision().is_some_and(|r| r > 0)
             && decision.allows(Capability::Manage)
             && decision.allows(Capability::Ssh),
         can_authorize_trusted_share: target.is_some()
-            && home == tenant
+            && (home == tenant || trusted_superadmin)
             && decision.allows(Capability::Manage)
             && decision.allows(Capability::Share),
     })

@@ -20,6 +20,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
+use crate::state::AppState;
 use meshharbor_core::{ApiError, Core, extractors::auth::AuthUser, grants};
 use meshharbor_db::models::{AccountApprovalState, User};
 use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
@@ -136,6 +137,7 @@ pub struct PlatformAccountItem {
     pub personal_tenant_id: Option<String>,
     pub device_count: u64,
     pub online_device_count: u64,
+    pub guest_device_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vpn_subscription: Option<PlatformAccountVpnSummary>,
     pub created_at: String,
@@ -145,6 +147,7 @@ pub struct PlatformAccountItem {
 pub struct PlatformAccountListResponse {
     pub items: Vec<PlatformAccountItem>,
     pub total: usize,
+    pub guest_device_count: u64,
     pub counts: PlatformAccountCounts,
 }
 
@@ -239,7 +242,8 @@ async fn load_account_enrichments(
 ) -> Result<
     (
         HashMap<ObjectId, ObjectId>,
-        HashMap<ObjectId, (u64, u64)>,
+        HashMap<ObjectId, (u64, u64, u64)>,
+        u64,
         HashMap<ObjectId, PlatformAccountVpnSummary>,
     ),
     ApiError,
@@ -260,15 +264,17 @@ async fn load_account_enrichments(
         personal_tenant_by_user.entry(owner_id).or_insert(tid);
     }
 
-    // 2. Live non-guest device counts per owner across active tenants.
-    let mut device_counts_by_user: HashMap<ObjectId, (u64, u64)> = HashMap::new();
+    // 2. Live device counts (regular + guest) per owner across active tenants.
+    let mut device_counts_by_user: HashMap<ObjectId, (u64, u64, u64)> = HashMap::new();
+    let mut total_guest_devices: u64 = 0;
     let dev_rows = sqlx::query(
         "SELECT a.owner_user_id, \
-                COUNT(*)::BIGINT AS total_cnt, \
-                COUNT(*) FILTER (WHERE a.status = 'online')::BIGINT AS online_cnt \
+                COUNT(*) FILTER (WHERE NOT a.is_guest)::BIGINT AS total_cnt, \
+                COUNT(*) FILTER (WHERE NOT a.is_guest AND a.status = 'online')::BIGINT AS online_cnt, \
+                COUNT(*) FILTER (WHERE a.is_guest)::BIGINT AS guest_cnt \
          FROM agents a \
          JOIN tenants t ON t.id = a.tenant_id \
-         WHERE a.deleted_at IS NULL AND NOT a.is_guest \
+         WHERE a.deleted_at IS NULL \
            AND t.deleted_at IS NULL AND NOT t.is_archived \
          GROUP BY a.owner_user_id",
     )
@@ -279,58 +285,76 @@ async fn load_account_enrichments(
         let uid: ObjectId = row.try_get("owner_user_id").map_err(map_pg_err)?;
         let total: i64 = row.try_get("total_cnt").map_err(map_pg_err)?;
         let online: i64 = row.try_get("online_cnt").map_err(map_pg_err)?;
+        let guest: i64 = row.try_get("guest_cnt").map_err(map_pg_err)?;
+        let guest_u64 = u64::try_from(guest).unwrap_or(0);
+        total_guest_devices = total_guest_devices.saturating_add(guest_u64);
         device_counts_by_user.insert(
             uid,
             (
                 u64::try_from(total).unwrap_or(0),
                 u64::try_from(online).unwrap_or(0),
+                guest_u64,
             ),
         );
     }
 
-    // 3. Best-effort VPN subscription / grant summary scoped strictly to the
-    //    super-admin's hub/home tenant (matching the Global VPN Console) so
-    //    records from unrelated tenants are never combined. Uses the exact
-    //    authoritative billing-period rollover (`effective_traffic_used_bytes`)
-    //    and earliest positive expiry semantics shared with `vpn_matrix`.
+    // 3. Best-effort VPN subscription / grant summary preferring the super-admin's
+    //    hub/home tenant first, with cross-hub fallback across active tenants so
+    //    subscriptions provisioned in secondary hubs remain visible to Super-Admin.
     let now_ms = now_ms_truncated().timestamp_millis();
     let mut vpn_by_user: HashMap<ObjectId, PlatformAccountVpnSummary> = HashMap::new();
     let vpn_dao = VpnDao::new(&core.db);
-    if let Ok(grants) = vpn_dao.list_grants(vpn_home_tenant_id).await {
-        for grant in grants {
-            let uid = grant.user_id;
-            vpn_by_user.entry(uid).or_insert_with(|| {
-                let used_u64 = effective_traffic_used_bytes(&grant, now_ms);
-                let quota_u64 = grant.traffic_quota_bytes.filter(|&q| q > 0);
-                let exp = grant.expires_at_ms.filter(|&e| e > 0);
-                PlatformAccountVpnSummary {
-                    has_subscription: false,
-                    suspended: grant.suspended,
-                    effective_status: evaluate_vpn_effective_status(
-                        false,
-                        grant.suspended,
-                        exp,
-                        used_u64,
-                        quota_u64,
-                        now_ms,
-                    )
-                    .to_string(),
-                    group_ids: Vec::new(),
-                    traffic_used_bytes: used_u64,
-                    traffic_quota_bytes: quota_u64,
-                    speed_limit_mbps: grant.speed_limit_mbps.filter(|&s| s > 0),
-                    device_limit: grant.device_limit.filter(|&d| d > 0),
-                    expires_at_ms: exp,
-                }
-            });
+    let mut hub_tids: Vec<ObjectId> = vec![vpn_home_tenant_id];
+    if let Ok(extra_tids) = sqlx::query_scalar::<_, ObjectId>(
+        "SELECT DISTINCT s.tenant_id FROM vpn_subscriptions s \
+         JOIN tenants t ON t.id = s.tenant_id \
+         WHERE s.revoked_at IS NULL AND t.deleted_at IS NULL AND NOT t.is_archived \
+           AND s.tenant_id <> $1",
+    )
+    .bind(vpn_home_tenant_id)
+    .fetch_all(core.db.pool())
+    .await
+    {
+        hub_tids.extend(extra_tids);
+    }
+    for hub_tid in &hub_tids {
+        if let Ok(grants) = vpn_dao.list_grants(*hub_tid).await {
+            for grant in grants {
+                let uid = grant.user_id;
+                vpn_by_user.entry(uid).or_insert_with(|| {
+                    let used_u64 = effective_traffic_used_bytes(&grant, now_ms);
+                    let quota_u64 = grant.traffic_quota_bytes.filter(|&q| q > 0);
+                    let exp = grant.expires_at_ms.filter(|&e| e > 0);
+                    PlatformAccountVpnSummary {
+                        has_subscription: false,
+                        suspended: grant.suspended,
+                        effective_status: evaluate_vpn_effective_status(
+                            false,
+                            grant.suspended,
+                            exp,
+                            used_u64,
+                            quota_u64,
+                            now_ms,
+                        )
+                        .to_string(),
+                        group_ids: Vec::new(),
+                        traffic_used_bytes: used_u64,
+                        traffic_quota_bytes: quota_u64,
+                        speed_limit_mbps: grant.speed_limit_mbps.filter(|&s| s > 0),
+                        device_limit: grant.device_limit.filter(|&d| d > 0),
+                        expires_at_ms: exp,
+                    }
+                });
+            }
         }
     }
 
     if let Ok(sub_rows) = sqlx::query(
-        "SELECT user_id, group_ids, suspended, expires_at_ms \
-         FROM vpn_subscriptions \
-         WHERE tenant_id = $1 AND revoked_at IS NULL \
-         ORDER BY updated_at DESC",
+        "SELECT s.user_id, s.group_ids, s.suspended, s.expires_at_ms \
+         FROM vpn_subscriptions s \
+         JOIN tenants t ON t.id = s.tenant_id \
+         WHERE s.revoked_at IS NULL AND t.deleted_at IS NULL AND NOT t.is_archived \
+         ORDER BY (s.tenant_id = $1) DESC, s.updated_at DESC",
     )
     .bind(vpn_home_tenant_id)
     .fetch_all(core.db.pool())
@@ -353,19 +377,21 @@ async fn load_account_enrichments(
             vpn_by_user
                 .entry(uid)
                 .and_modify(|s| {
-                    s.has_subscription = true;
-                    s.group_ids = group_ids.clone();
-                    s.suspended |= sub_suspended;
-                    s.expires_at_ms = earliest_positive_expiry(s.expires_at_ms, sub_exp);
-                    s.effective_status = evaluate_vpn_effective_status(
-                        true,
-                        s.suspended,
-                        s.expires_at_ms,
-                        s.traffic_used_bytes,
-                        s.traffic_quota_bytes,
-                        now_ms,
-                    )
-                    .to_string();
+                    if !s.has_subscription {
+                        s.has_subscription = true;
+                        s.group_ids = group_ids.clone();
+                        s.suspended |= sub_suspended;
+                        s.expires_at_ms = earliest_positive_expiry(s.expires_at_ms, sub_exp);
+                        s.effective_status = evaluate_vpn_effective_status(
+                            true,
+                            s.suspended,
+                            s.expires_at_ms,
+                            s.traffic_used_bytes,
+                            s.traffic_quota_bytes,
+                            now_ms,
+                        )
+                        .to_string();
+                    }
                 })
                 .or_insert_with(|| PlatformAccountVpnSummary {
                     has_subscription: true,
@@ -389,7 +415,12 @@ async fn load_account_enrichments(
         }
     }
 
-    Ok((personal_tenant_by_user, device_counts_by_user, vpn_by_user))
+    Ok((
+        personal_tenant_by_user,
+        device_counts_by_user,
+        total_guest_devices,
+        vpn_by_user,
+    ))
 }
 
 fn project_account(
@@ -397,7 +428,7 @@ fn project_account(
     caller_id: ObjectId,
     u: &User,
     personal_tenant: Option<ObjectId>,
-    dev_counts: (u64, u64),
+    dev_counts: (u64, u64, u64),
     vpn_sub: Option<PlatformAccountVpnSummary>,
 ) -> PlatformAccountItem {
     let uid = u.id.unwrap_or_else(ObjectId::new);
@@ -414,6 +445,7 @@ fn project_account(
         personal_tenant_id: personal_tenant.map(|t| t.to_hex()),
         device_count: dev_counts.0,
         online_device_count: dev_counts.1,
+        guest_device_count: dev_counts.2,
         vpn_subscription: vpn_sub,
         created_at: u.created_at.to_rfc3339_utc(),
     }
@@ -427,7 +459,7 @@ pub async fn list(
 ) -> Result<Json<PlatformAccountListResponse>, ApiError> {
     let (operator, home_tid) = require_active_superadmin(&core, &auth).await?;
     let users = core.users.list_all_active().await?;
-    let (personal_tenants, device_counts, mut vpn_by_user) =
+    let (personal_tenants, device_counts, guest_device_count, mut vpn_by_user) =
         load_account_enrichments(&core, home_tid).await?;
 
     let mut counts = PlatformAccountCounts {
@@ -465,7 +497,7 @@ pub async fn list(
             operator,
             u,
             personal_tenants.get(&uid).copied(),
-            device_counts.get(&uid).copied().unwrap_or((0, 0)),
+            device_counts.get(&uid).copied().unwrap_or((0, 0, 0)),
             vpn_by_user.remove(&uid),
         ));
     }
@@ -492,6 +524,7 @@ pub async fn list(
     Ok(Json(PlatformAccountListResponse {
         items,
         total,
+        guest_device_count,
         counts,
     }))
 }
@@ -621,7 +654,7 @@ pub async fn create(
             operator,
             &user,
             personal_tid,
-            (0, 0),
+            (0, 0, 0),
             None,
         )),
     ))
@@ -637,11 +670,12 @@ pub struct ReviewPlatformAccountRequest {
 
 /// `POST /api/platform/accounts/{user_id}/review` — approve, enable, suspend, or reject an account.
 pub async fn review(
-    State(core): State<Core>,
+    State(state): State<AppState>,
     auth: AuthUser,
     Path(raw_user_id): Path<String>,
     Json(body): Json<ReviewPlatformAccountRequest>,
 ) -> Result<Json<PlatformAccountItem>, ApiError> {
+    let core = state.core.clone();
     let (operator, home_tid) = require_active_superadmin(&core, &auth).await?;
     let target_id = ObjectId::parse_str(raw_user_id.trim())
         .map_err(|_| ApiError::BadRequest("Invalid user_id".into()))?;
@@ -693,6 +727,28 @@ pub async fn review(
     tx.commit().await.map_err(map_pg_err)?;
 
     meshharbor_core::admission::invalidate_user_admission(&core, target_id);
+    if body.state != AccountApprovalState::Approved {
+        if let Err(e) =
+            crate::routes::account_relay::purge_user_clipboard_items(&core, target_id).await
+        {
+            tracing::warn!(user_id = %target_id, error = ?e, "platform accounts: clipboard purge failed on review");
+        }
+        #[cfg(feature = "fleet")]
+        {
+            if let Some(fleet) = state.modules.fleet.as_ref() {
+                let _ = fleet.rc_hub.terminate_sessions_for_user(
+                    target_id,
+                    meshharbor_remote_control::models::EndReason::AdminTerminated,
+                );
+            }
+            meshharbor_mod_fleet::ctrl::publish_rc_ctrl(
+                &core,
+                "user_sessions_revoked",
+                serde_json::json!({ "user_id": target_id.to_hex() }),
+            )
+            .await;
+        }
+    }
     crate::state::publish_cache_invalidation(
         &core,
         serde_json::json!({ "kind": "user_revoked", "user_id": target_id.to_hex() }),
@@ -707,14 +763,14 @@ pub async fn review(
     );
 
     let updated = core.users.find_by_id(target_id).await?;
-    let (personal_tenants, device_counts, mut vpn_by_user) =
+    let (personal_tenants, device_counts, _guest_cnt, mut vpn_by_user) =
         load_account_enrichments(&core, home_tid).await?;
     Ok(Json(project_account(
         &core,
         operator,
         &updated,
         personal_tenants.get(&target_id).copied(),
-        device_counts.get(&target_id).copied().unwrap_or((0, 0)),
+        device_counts.get(&target_id).copied().unwrap_or((0, 0, 0)),
         vpn_by_user.remove(&target_id),
     )))
 }
@@ -727,11 +783,12 @@ pub struct ResetPasswordRequest {
 
 /// `POST /api/platform/accounts/{user_id}/reset-password` — set a new password and revoke old sessions.
 pub async fn reset_password(
-    State(core): State<Core>,
+    State(state): State<AppState>,
     auth: AuthUser,
     Path(raw_user_id): Path<String>,
     Json(body): Json<ResetPasswordRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let core = state.core.clone();
     let (operator, _home_tid) = require_active_superadmin(&core, &auth).await?;
     let target_id = ObjectId::parse_str(raw_user_id.trim())
         .map_err(|_| ApiError::BadRequest("Invalid user_id".into()))?;
@@ -749,6 +806,26 @@ pub async fn reset_password(
     }
 
     meshharbor_core::admission::invalidate_user_admission(&core, target_id);
+    if let Err(e) =
+        crate::routes::account_relay::purge_user_clipboard_items(&core, target_id).await
+    {
+        tracing::warn!(user_id = %target_id, error = ?e, "platform accounts: clipboard purge failed on password reset");
+    }
+    #[cfg(feature = "fleet")]
+    {
+        if let Some(fleet) = state.modules.fleet.as_ref() {
+            let _ = fleet.rc_hub.terminate_sessions_for_user(
+                target_id,
+                meshharbor_remote_control::models::EndReason::AdminTerminated,
+            );
+        }
+        meshharbor_mod_fleet::ctrl::publish_rc_ctrl(
+            &core,
+            "user_sessions_revoked",
+            serde_json::json!({ "user_id": target_id.to_hex() }),
+        )
+        .await;
+    }
     crate::state::publish_cache_invalidation(
         &core,
         serde_json::json!({ "kind": "user_revoked", "user_id": target_id.to_hex() }),
@@ -853,10 +930,11 @@ pub async fn resend_activation(
 
 /// `DELETE /api/platform/accounts/{user_id}` — soft-delete an account (protected accounts blocked).
 pub async fn delete_account(
-    State(core): State<Core>,
+    State(state): State<AppState>,
     auth: AuthUser,
     Path(raw_user_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let core = state.core.clone();
     let (operator, _home_tid) = require_active_superadmin(&core, &auth).await?;
     let target_id = ObjectId::parse_str(raw_user_id.trim())
         .map_err(|_| ApiError::BadRequest("Invalid user_id".into()))?;
@@ -872,6 +950,26 @@ pub async fn delete_account(
     }
 
     meshharbor_core::admission::invalidate_user_admission(&core, target_id);
+    if let Err(e) =
+        crate::routes::account_relay::purge_user_clipboard_items(&core, target_id).await
+    {
+        tracing::warn!(user_id = %target_id, error = ?e, "platform accounts: clipboard purge failed on account delete");
+    }
+    #[cfg(feature = "fleet")]
+    {
+        if let Some(fleet) = state.modules.fleet.as_ref() {
+            let _ = fleet.rc_hub.terminate_sessions_for_user(
+                target_id,
+                meshharbor_remote_control::models::EndReason::AdminTerminated,
+            );
+        }
+        meshharbor_mod_fleet::ctrl::publish_rc_ctrl(
+            &core,
+            "user_sessions_revoked",
+            serde_json::json!({ "user_id": target_id.to_hex() }),
+        )
+        .await;
+    }
     crate::state::publish_cache_invalidation(
         &core,
         serde_json::json!({ "kind": "user_revoked", "user_id": target_id.to_hex() }),

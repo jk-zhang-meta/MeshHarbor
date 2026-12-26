@@ -1,19 +1,31 @@
 package fans.itachi.meshharbor.core
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.BaseBundle
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import fans.itachi.meshharbor.service.QuickDropTransferService
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +39,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -37,6 +51,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /**
  * Application-scoped controller wrapping the frozen Rust JNI handle (`NativeBridge`)
@@ -68,6 +83,40 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
     private val activeDeviceQueries = AtomicInteger(0)
     private val selectionRequestSeq = AtomicLong(0L)
     private val topologySyncSeq = AtomicLong(0L)
+
+    // Monotonic account transition epoch starting at 1L (NEVER 0L) + fair ReentrantReadWriteLock
+    // (`accountDispatchLock`) protecting native account transitions vs account-scoped native
+    // dispatches (`quickdrop.send`, `quickdrop.resume_chunks`, `quickdrop.respond`, `clipboard.push`,
+    // P1-04-A, P1-04-B, P1-11).
+    internal val accountDispatchGate = AccountDispatchGate(
+        initialEpoch = 1L,
+        initialIdentityAuthoritative = false,
+    )
+    private val accountDispatchLock: ReentrantReadWriteLock = accountDispatchGate.dispatchLock
+    private val _accountEpochFlow = MutableStateFlow(accountDispatchGate.currentEpoch())
+    val accountEpochFlow: StateFlow<Long> = _accountEpochFlow.asStateFlow()
+    private val accountTransitionMutex = Mutex()
+
+    // Quick Drop ForegroundService + fallback worker mutual exclusion, shared cancellation/accept
+    // sets, and retry state (P1-04, P1-09, P1-10).
+    val quickDropJobMutex = Mutex()
+    val needsQuickDropWorkerRetry = AtomicBoolean(false)
+    val quickDropCancelledJobIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    val quickDropAcceptedTransferIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    val quickDropStreamingObservedTransferIds: MutableSet<String> =
+        java.util.Collections.synchronizedSet(LinkedHashSet())
+    private val quickDropWorkerCanceller = AtomicReference<(() -> Unit)?>(null)
+    private val fallbackQuickDropLock = Any()
+    private var fallbackQuickDropWorkerJob: Job? = null
+
+    // Serialized Remote Viewer lifecycle & session-scoped ownership (P1-16).
+    private val viewerLifecycleMutex = Mutex()
+    private val nextViewerOwnerToken = AtomicLong(0L)
+    private val latestViewerOwnerToken = AtomicLong(0L)
+    private val activeViewerSessionOwnerToken = AtomicLong(0L)
+    private val activeViewerSessionId = AtomicReference<String?>(null)
+    private val stoppedViewerTokens = ConcurrentHashMap.newKeySet<Long>()
+    private val videoFrameListenerOwner = AtomicLong(0L)
 
     /**
      * Fail-closed socket protector registered by `MeshHarborVpnService`.
@@ -182,6 +231,114 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
     )
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
+    // --- MeshHarbor 8.0.0 State & Managers (K-02..K-05) ---
+    val quickDropQueueStore = QuickDropQueueStore(
+        rootDir = File(appContext.filesDir, "quickdrop_queue"),
+        onLoadError = { msg, _ -> appendLog("ERROR", "QuickDropStore", msg) },
+    )
+    val quickDropTransferExecutor: QuickDropTransferExecutor by lazy {
+        QuickDropTransferExecutor(
+            store = quickDropQueueStore,
+            jobMutex = quickDropJobMutex,
+            rpc = object : QuickDropRpcClient {
+                override suspend fun send(
+                    targetDeviceId: String,
+                    kind: String,
+                    text: String?,
+                    filePath: String?,
+                    filename: String,
+                    sha256: String?,
+                    sizeBytes: Long,
+                    transferId: String,
+                    expectedAccountId: String,
+                    expectedEpoch: Long,
+                ): RpcResult<QuickDropTransferStatus> = quickDropSend(
+                    targetDeviceId = targetDeviceId,
+                    kind = kind,
+                    text = text,
+                    filePath = filePath,
+                    filename = filename,
+                    sha256 = sha256,
+                    sizeBytes = sizeBytes,
+                    transferId = transferId,
+                    expectedAccountId = expectedAccountId,
+                    expectedEpoch = expectedEpoch,
+                )
+
+                override suspend fun status(transferId: String): RpcResult<QuickDropTransferStatus> =
+                    quickDropStatus(transferId)
+
+                override suspend fun resumeChunks(
+                    transferId: String,
+                    expectedAccountId: String,
+                    expectedEpoch: Long,
+                ): RpcResult<QuickDropTransferStatus> = quickDropResumeChunks(
+                    transferId = transferId,
+                    expectedAccountId = expectedAccountId,
+                    expectedEpoch = expectedEpoch,
+                )
+
+                override suspend fun cancel(
+                    transferId: String,
+                    targetDeviceId: String?,
+                    kind: String?,
+                ): RpcResult<QuickDropTransferStatus> = quickDropCancel(
+                    transferId = transferId,
+                    targetDeviceId = targetDeviceId,
+                    kind = kind,
+                )
+            },
+            cancelledJobIds = quickDropCancelledJobIds,
+            acceptedTransferIds = quickDropAcceptedTransferIds,
+            streamingObservedTransferIds = quickDropStreamingObservedTransferIds,
+            activeAccountIdProvider = { if (isAccountIdentityAuthoritative()) _activeAccount.value?.id else null },
+            currentAccountEpochProvider = { currentAccountEpoch() },
+            isAccountTransitionInProgressProvider = { isAccountTransitionInProgress() || !isAccountIdentityAuthoritative() },
+            onJobsChanged = { publishQuickDropJobs() },
+            onLog = { level, tag, message -> appendLog(level, tag, message) },
+        )
+    }
+    val universalClipboard = UniversalClipboardManager()
+
+    private val _subscriptionsView = MutableStateFlow(VpnSubscriptionsView())
+    val subscriptionsView: StateFlow<VpnSubscriptionsView> = _subscriptionsView.asStateFlow()
+
+    private val _gameBoostConfig = MutableStateFlow(GameBoostConfig())
+    val gameBoostConfig: StateFlow<GameBoostConfig> = _gameBoostConfig.asStateFlow()
+
+    private val _sharesList = MutableStateFlow(SharesListView())
+    val sharesList: StateFlow<SharesListView> = _sharesList.asStateFlow()
+
+    private val _temporaryInvites = MutableStateFlow<List<TemporaryInviteRecord>>(emptyList())
+    val temporaryInvites: StateFlow<List<TemporaryInviteRecord>> = _temporaryInvites.asStateFlow()
+
+    private val _quickDropConfig = MutableStateFlow(QuickDropConfig())
+    val quickDropConfig: StateFlow<QuickDropConfig> = _quickDropConfig.asStateFlow()
+
+    private val _quickDropJobs = MutableStateFlow<List<QuickDropJob>>(quickDropQueueStore.listJobs())
+    val quickDropJobs: StateFlow<List<QuickDropJob>> = _quickDropJobs.asStateFlow()
+
+    private val _incomingQuickDrops = MutableStateFlow<List<IncomingQuickDropRecord>>(emptyList())
+    val incomingQuickDrops: StateFlow<List<IncomingQuickDropRecord>> = _incomingQuickDrops.asStateFlow()
+
+    private val _clipboardConfig = MutableStateFlow(ClipboardSyncConfig())
+    val clipboardConfig: StateFlow<ClipboardSyncConfig> = _clipboardConfig.asStateFlow()
+
+    private val _clipboardHistory = MutableStateFlow<List<ClipboardHistoryItem>>(emptyList())
+    val clipboardHistory: StateFlow<List<ClipboardHistoryItem>> = _clipboardHistory.asStateFlow()
+
+    private val _clipboardEvents = MutableSharedFlow<ClipboardSyncEvent>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val clipboardEvents: SharedFlow<ClipboardSyncEvent> = _clipboardEvents.asSharedFlow()
+
+    private val _quickDropStatusEvents = MutableSharedFlow<QuickDropTransferStatus>(
+        extraBufferCapacity = 32,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val quickDropStatusEvents: SharedFlow<QuickDropTransferStatus> = _quickDropStatusEvents.asSharedFlow()
+
     val defaultDeviceName: String
         get() = listOf(Build.MANUFACTURER, Build.MODEL)
             .filter { it.isNotBlank() }
@@ -209,11 +366,30 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                 startStatusPolling()
                 scope.launch {
                     refreshAuthAndInvite()
+                    val startupEpoch = currentAccountEpoch()
+                    val activeAccId = _activeAccount.value?.id
+                    // P1-10, P1-R5-01: NEVER wipe persisted QuickDrop jobs merely because
+                    // activeAccountId is null or stale; serialize mismatch pruning with
+                    // accountDispatchLock.readLock() and authoritative identity validation!
+                    if (!activeAccId.isNullOrBlank() && isAccountIdentityAuthoritative()) {
+                        pruneStaleOtherAccountQuickDropJobsLocked(activeAccId, startupEpoch)
+                    }
+                    runCatching { quickDropQueueStore.recoverInterruptedJobs() }
+                        .onFailure { appendLog("ERROR", "QuickDrop", "Startup queue recovery failed: ${it.message}") }
+                    publishQuickDropJobs()
+                    // P1-09: Automatically resume persisted queued/active transfers on init!
+                    if (!activeAccId.isNullOrBlank() && quickDropQueueStore.hasPendingOrActiveJobs(activeAccId)) {
+                        requestQuickDropWorkerStart("init_recovery")
+                    }
                     if (_activeAccount.value?.let { !it.isInviteOnly } == true) {
                         syncVpnTopology()
+                        refreshSubscriptions()
+                        refreshGameBoost()
                     }
                     refreshProxies()
                     refreshFleet()
+                    refreshClipboardConfig()
+                    refreshQuickDropConfig()
                 }
             } else {
                 val msg = "NativeBridge.create returned null handle (0)"
@@ -245,24 +421,26 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
     // -------------------------------------------------------------------------
 
     override fun protectFd(fd: Int): Boolean {
+        val active = vpnActive.get()
         val protector = socketProtector.get()
-        if (vpnActive.get()) {
-            // Fail-closed invariant: while VPN is active/starting, NEVER allow unprotected dials.
-            if (protector == null) {
-                Log.w(TAG, "protectFd($fd) denied: VPN active but no VpnService protector registered")
-                return false
-            }
-            return try {
-                protector.invoke(fd)
-            } catch (t: Throwable) {
-                Log.e(TAG, "protectFd($fd) threw exception; failing closed", t)
-                false
-            }
+        if (active && protector == null) {
+            Log.w(TAG, "protectFd($fd) denied: VPN active but no VpnService protector registered")
+            return false
         }
-        // When VPN is inactive, OS routing table has no MeshHarbor TUN so direct dials cannot loop.
-        return protector?.let {
-            runCatching { it.invoke(fd) }.getOrDefault(false)
-        } ?: true
+        return evaluateProtectFd(
+            vpnActive = active,
+            protector = protector?.let { fn ->
+                { sockFd ->
+                    try {
+                        fn.invoke(sockFd)
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "protectFd($sockFd) threw exception; failing closed", t)
+                        false
+                    }
+                }
+            },
+            fd = fd,
+        )
     }
 
     override fun onEvent(eventJson: String) {
@@ -311,17 +489,23 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                 "rc_viewer_session_created", "rc_viewer_consent_pending", "rc_viewer_ready",
                 "rc_viewer_ended", "rc_viewer_state", "rc_viewer_connected",
                 "rc_viewer_disconnected", "rc_viewer_error" -> {
-                    val phase = payload.optNullableString("phase") ?: eventType.removePrefix("rc_viewer_")
-                    val err = payload.optNullableString("error")
-                        ?: payload.optNullableString("reason")
-                        ?: payload.optNullableString("message")
-                    _remoteViewerState.update {
-                        it.copy(
-                            phase = phase,
-                            lastError = if (eventType == "rc_viewer_ended" || eventType == "rc_viewer_error") err ?: it.lastError else null,
-                        )
+                    val evSessionId = payload.optNullableString("session_id")
+                    val currentSid = activeViewerSessionId.get()
+                    if (!evSessionId.isNullOrBlank() && !currentSid.isNullOrBlank() && evSessionId != currentSid) {
+                        appendLog("DEBUG", "RemoteViewer", "Ignoring stale $eventType for session=$evSessionId (active=$currentSid)")
+                    } else {
+                        val phase = payload.optNullableString("phase") ?: eventType.removePrefix("rc_viewer_")
+                        val err = payload.optNullableString("error")
+                            ?: payload.optNullableString("reason")
+                            ?: payload.optNullableString("message")
+                        _remoteViewerState.update {
+                            it.copy(
+                                phase = phase,
+                                lastError = if (eventType == "rc_viewer_ended" || eventType == "rc_viewer_error") err ?: it.lastError else null,
+                            )
+                        }
+                        appendLog("INFO", "RemoteViewer", "State=$phase ${err ?: ""}".trim())
                     }
-                    appendLog("INFO", "RemoteViewer", "State=$phase ${err ?: ""}".trim())
                 }
                 "overlay.netmap", "netmap_updated" -> {
                     val assignedIp = payload.optNullableString("self_ip")
@@ -342,6 +526,74 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                     appendLog("INFO", "SmartVPN", "Live topology push: ${payload.toString().take(160)}")
                     scope.launch {
                         syncVpnTopology(applyNativeProfile = !hasActiveExternalSubscription)
+                    }
+                }
+                "clipboard_synced", "clipboard.synced", "clipboard.updated" -> {
+                    if (_activeAccount.value == null || isAccountTransitionInProgress() || !isAccountIdentityAuthoritative()) {
+                        appendLog("DEBUG", "Clipboard", "Ignoring $eventType while signed out or transitioning account")
+                    } else {
+                        val currentEpoch = currentAccountEpoch()
+                        val ev = ClipboardSyncEvent.fromJson(payload).copy(accountEpoch = currentEpoch)
+                        val cfg = _clipboardConfig.value
+                        // Enforce concealed/sensitive check before emitting or storing (P1-12).
+                        if (ev.concealed && cfg.skipConcealed) {
+                            appendLog("DEBUG", "Clipboard", "Skipped concealed incoming $eventType (sha=${ev.sha256?.take(8) ?: "none"})")
+                        } else {
+                            _clipboardEvents.tryEmit(ev)
+                            ClipboardHistoryItem.fromJson(payload)?.let { item ->
+                                if (!(item.concealed && cfg.skipConcealed)) {
+                                    _clipboardHistory.update { prev ->
+                                        (listOf(item) + prev.filterNot { it.id == item.id || (it.sha256.isNotEmpty() && it.sha256 == item.sha256) })
+                                            .take(50)
+                                    }
+                                }
+                            }
+                            val digestPrefix = ev.sha256?.take(8) ?: "none"
+                            appendLog("INFO", "Clipboard", "Received $eventType (sha=$digestPrefix, concealed=${ev.concealed})")
+                        }
+                    }
+                }
+                "quickdrop_status", "quickdrop.status", "quickdrop_progress", "quickdrop.progress",
+                "quickdrop_received", "quickdrop.received" -> {
+                    if (_activeAccount.value != null && !isAccountTransitionInProgress() && isAccountIdentityAuthoritative()) {
+                        val eventEpoch = currentAccountEpoch()
+                        val st = QuickDropTransferStatus.fromJson(payload)
+                        if (st.transferId.isNotBlank()) {
+                            val isIncoming = eventType.contains("received") ||
+                                st.direction.equals("incoming", ignoreCase = true) ||
+                                !st.savedPath.isNullOrBlank() ||
+                                st.receivedText != null
+                            if (isIncoming) {
+                                recordIncomingQuickDropStatus(st, payload, expectedEpoch = eventEpoch)
+                            } else if (!st.action.equals("offer", ignoreCase = true)) {
+                                val protectedIds = quickDropQueueStore.listJobs()
+                                    .asSequence()
+                                    .filter { !it.status.isTerminal }
+                                    .mapNotNull { it.transferId }
+                                    .toSet()
+                                QuickDropJobStatus.updateAcceptedTransferIds(
+                                    acceptedTransferIds = quickDropAcceptedTransferIds,
+                                    transferId = st.transferId,
+                                    wireStatus = st.status,
+                                    streamingOrTerminalTransferIds = quickDropStreamingObservedTransferIds,
+                                    protectedActiveTransferIds = protectedIds,
+                                )
+                                _quickDropStatusEvents.tryEmit(st)
+                            }
+                        }
+                    }
+                }
+                "quickdrop_request", "quickdrop.request" -> {
+                    if (_activeAccount.value != null && !isAccountTransitionInProgress() && isAccountIdentityAuthoritative()) {
+                        val eventEpoch = currentAccountEpoch()
+                        // Bare offer metadata MUST NEVER be synthesized as completed before payload delivery (P1-07).
+                        val st = QuickDropTransferStatus.fromJson(payload)
+                        if (st.transferId.isNotBlank() && st.isVerifiedIncomingCompletion()) {
+                            recordIncomingQuickDropStatus(st, payload, expectedEpoch = eventEpoch)
+                        } else {
+                            appendLog("INFO", "QuickDrop", "Incoming transfer offer received (awaiting delivery/consent)")
+                        }
+                        scope.launch { refreshQuickDropConfig() }
                     }
                 }
                 "log" -> {
@@ -409,7 +661,34 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
     fun isVpnActive(): Boolean = vpnActive.get()
 
     fun setVideoFrameListener(listener: ((ByteArray, Long, Boolean) -> Unit)?) {
+        videoFrameListenerOwner.set(0L)
         videoFrameListener.set(listener)
+    }
+
+    fun allocateViewerOwnerToken(): Long {
+        val token = nextViewerOwnerToken.incrementAndGet()
+        latestViewerOwnerToken.set(token)
+        // Keep stopped token set bounded
+        if (stoppedViewerTokens.size > 64) {
+            stoppedViewerTokens.removeIf { it < token - 64 }
+        }
+        return token
+    }
+
+    fun setVideoFrameListenerForOwner(
+        ownerToken: Long,
+        listener: ((ByteArray, Long, Boolean) -> Unit)?,
+    ) {
+        if (listener != null) {
+            if (latestViewerOwnerToken.get() == ownerToken) {
+                videoFrameListenerOwner.set(ownerToken)
+                videoFrameListener.set(listener)
+            }
+        } else {
+            if (videoFrameListenerOwner.compareAndSet(ownerToken, 0L)) {
+                videoFrameListener.set(null)
+            }
+        }
     }
 
     fun setRemoteInputListener(listener: ((String) -> Unit)?) {
@@ -452,6 +731,527 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                 phase = if (it.active) "streaming" else it.phase,
             )
         }
+    }
+
+    fun updateRemoteViewerDecoderMode(usingSoftware: Boolean) {
+        _remoteViewerState.update { it.copy(usingSoftwareDecoder = usingSoftware) }
+    }
+
+    fun publishQuickDropJobs() {
+        val activeAccId = if (isAccountIdentityAuthoritative()) _activeAccount.value?.id else null
+        _quickDropJobs.value = if (activeAccId.isNullOrBlank()) {
+            emptyList()
+        } else {
+            quickDropQueueStore.listJobs(activeAccId)
+        }
+    }
+
+    fun currentAccountEpoch(): Long = accountDispatchGate.currentEpoch()
+
+    fun isAccountTransitionInProgress(): Boolean = accountDispatchGate.isTransitionInProgress()
+
+    fun isAccountIdentityAuthoritative(): Boolean = accountDispatchGate.isIdentityAuthoritative()
+
+    fun setQuickDropWorkerCanceller(canceller: (() -> Unit)?) {
+        quickDropWorkerCanceller.set(canceller)
+    }
+
+    /**
+     * Reads Android's current primary clipboard text SHA-256 on a best-effort basis so account
+     * switches preserve the pre-existing OS clipboard baseline and never silently upload Account A's
+     * clipboard content under Account B (P1-12).
+     */
+    fun captureCurrentSystemClipboardSha256(context: Context = appContext): String? {
+        return runCatching {
+            val cm = context.getSystemService(ClipboardManager::class.java) ?: return@runCatching null
+            val clip = cm.primaryClip ?: return@runCatching null
+            if (clip.itemCount <= 0) return@runCatching null
+            val text = clip.getItemAt(0)?.coerceToText(context)?.toString()?.takeIf { it.isNotBlank() }
+                ?: return@runCatching null
+            UniversalClipboardManager.sha256Hex(text)
+        }.getOrNull()
+    }
+
+    /**
+     * Pre-RPC account transition fence invoked BEFORE native `auth.poll_device_login`,
+     * `auth.switch_account`, `auth.sign_out`, `invite.redeem`, or `invite.leave` (P1-04, P1-11, P1-12):
+     * - Marks transition in progress and advances monotonic `accountEpoch` BEFORE Rust changes account.
+     * - Synchronously cancels active Quick Drop workers so NO old-account job can enter `quickdrop.send`.
+     * - Preserves prior-account / OS clipboard digest baseline to block cross-account upload leaks.
+     * - Does NOT wipe persisted Quick Drop jobs until the native transition is confirmed.
+     */
+    private fun beginAccountTransition(clearTransientCaches: Boolean = true): Long {
+        val systemClipSha = captureCurrentSystemClipboardSha256(appContext)
+        val nextEpoch = accountDispatchGate.beginTransition()
+        _accountEpochFlow.value = nextEpoch
+        universalClipboard.advanceAccountEpoch(currentSystemClipboardSha256 = systemClipSha)
+        quickDropWorkerCanceller.get()?.invoke()
+        cancelFallbackQuickDropWorker()
+        needsQuickDropWorkerRetry.set(false)
+        if (clearTransientCaches) {
+            quickDropCancelledJobIds.clear()
+            quickDropAcceptedTransferIds.clear()
+            _clipboardHistory.value = emptyList()
+            _clipboardConfig.value = ClipboardSyncConfig()
+            _subscriptionsView.value = VpnSubscriptionsView()
+            _gameBoostConfig.value = GameBoostConfig()
+            _sharesList.value = SharesListView()
+            _temporaryInvites.value = emptyList()
+            _quickDropConfig.value = QuickDropConfig()
+            _incomingQuickDrops.value = emptyList()
+        }
+        return nextEpoch
+    }
+
+    /**
+     * Post-RPC confirmed account-transition cleanup (P1-04, P1-10, P1-11, P1-12):
+     * - Advances `accountEpoch` once more to invalidate any event emitted during the transition RPC.
+     * - Clears persisted QuickDrop queue & staged files ONLY on confirmed switch/logout/invite change.
+     */
+    private fun resetAccountScopedState(
+        clearAllQuickDrop: Boolean = true,
+        keepAccountId: String? = null,
+    ) {
+        val systemClipSha = captureCurrentSystemClipboardSha256(appContext)
+        val nextEpoch = accountDispatchGate.bumpEpoch()
+        _accountEpochFlow.value = nextEpoch
+        universalClipboard.advanceAccountEpoch(currentSystemClipboardSha256 = systemClipSha)
+        quickDropWorkerCanceller.get()?.invoke()
+        cancelFallbackQuickDropWorker()
+        needsQuickDropWorkerRetry.set(false)
+        quickDropCancelledJobIds.clear()
+        quickDropAcceptedTransferIds.clear()
+        _clipboardHistory.value = emptyList()
+        _clipboardConfig.value = ClipboardSyncConfig()
+        _subscriptionsView.value = VpnSubscriptionsView()
+        _gameBoostConfig.value = GameBoostConfig()
+        _sharesList.value = SharesListView()
+        _temporaryInvites.value = emptyList()
+        _quickDropConfig.value = QuickDropConfig()
+        _incomingQuickDrops.value = emptyList()
+        val effectiveKeepAccountId = if (clearAllQuickDrop) null else keepAccountId
+        runCatching {
+            quickDropQueueStore.clearForAccountChange(
+                keepAccountId = effectiveKeepAccountId,
+            )
+        }.onFailure { err ->
+            appendLog("WARN", "QuickDrop", "Failed clearing QuickDrop queue on account transition: ${err.message}")
+        }
+        synchronized(quickDropStreamingObservedTransferIds) {
+            if (effectiveKeepAccountId.isNullOrBlank()) {
+                quickDropStreamingObservedTransferIds.clear()
+            } else {
+                val survivingIds = quickDropQueueStore.listJobs(effectiveKeepAccountId)
+                    .mapNotNull { it.transferId }
+                    .toSet()
+                quickDropStreamingObservedTransferIds.retainAll(survivingIds)
+            }
+        }
+        publishQuickDropJobs()
+    }
+
+    /**
+     * Post-RPC cleanup when authoritative identity reconciliation fails
+     * (`!isAccountIdentityAuthoritative()`, P1-R5-01):
+     * - Keeps the dispatch gate closed (`invalidateIdentity()`) and bumps monotonic `accountEpoch`.
+     * - Cancels active Quick Drop workers and clears in-memory account-scoped caches safely.
+     * - Strictly PRESERVES persisted Quick Drop jobs and staged files until native identity is
+     *   authoritatively confirmed.
+     */
+    private fun clearUnverifiedAccountScopedCaches() {
+        val systemClipSha = captureCurrentSystemClipboardSha256(appContext)
+        accountDispatchGate.invalidateIdentity()
+        val nextEpoch = accountDispatchGate.bumpEpoch()
+        _accountEpochFlow.value = nextEpoch
+        universalClipboard.advanceAccountEpoch(currentSystemClipboardSha256 = systemClipSha)
+        quickDropWorkerCanceller.get()?.invoke()
+        cancelFallbackQuickDropWorker()
+        needsQuickDropWorkerRetry.set(false)
+        quickDropCancelledJobIds.clear()
+        quickDropAcceptedTransferIds.clear()
+        // Strictly preserve `quickDropStreamingObservedTransferIds` alongside persisted Quick Drop
+        // jobs while identity remains unverified so surviving jobs never lose monotonic suppression (P1-R5-02).
+        _filteredDevices.value = null
+        _baseDeviceOwners.value = emptyList()
+        _baseDeviceFacets.value = null
+        _clipboardHistory.value = emptyList()
+        _clipboardConfig.value = ClipboardSyncConfig()
+        _subscriptionsView.value = VpnSubscriptionsView()
+        _gameBoostConfig.value = GameBoostConfig()
+        _sharesList.value = SharesListView()
+        _temporaryInvites.value = emptyList()
+        _quickDropConfig.value = QuickDropConfig()
+        _incomingQuickDrops.value = emptyList()
+        publishQuickDropJobs()
+    }
+
+    private fun recordIncomingQuickDropStatus(
+        st: QuickDropTransferStatus,
+        rawPayload: JSONObject,
+        expectedEpoch: Long = currentAccountEpoch(),
+    ) {
+        if (isAccountTransitionInProgress() || !isAccountIdentityAuthoritative() || currentAccountEpoch() != expectedEpoch) return
+        val verified = st.isVerifiedIncomingCompletion()
+        val display = st.fileName
+            ?: rawPayload.optNullableString("file_name")
+            ?: rawPayload.optNullableString("filename")
+            ?: st.receivedText?.lineSequence()?.firstOrNull()?.take(60)?.ifBlank { null }
+            ?: rawPayload.optNullableString("text_preview")
+            ?: st.transferId
+        val sender = rawPayload.optNullableString("source_device_name")
+            ?: rawPayload.optNullableString("sender_device_name")
+            ?: ""
+        val kind = st.kind
+            ?: rawPayload.optNullableString("kind")
+            ?: if (st.receivedText != null && st.savedPath.isNullOrBlank()) "text" else "file"
+        val reportedStatus = st.status.trim().lowercase()
+        val effectiveStatus = when {
+            verified -> "completed"
+            reportedStatus in setOf("failed", "error", "cancelled", "canceled", "rejected") -> reportedStatus
+            else -> "receiving" // NEVER display premature "completed" without verified delivered payload (P1-07)
+        }
+        if (!verified && reportedStatus in setOf("completed", "done", "received", "succeeded")) {
+            appendLog(
+                "WARN",
+                "QuickDrop",
+                "Suppressed premature incoming completed status for ${st.transferId} (missing verified saved_path/payload)",
+            )
+        }
+        val rec = IncomingQuickDropRecord(
+            transferId = st.transferId,
+            senderDeviceName = sender,
+            kind = kind,
+            displayName = display,
+            bytesTotal = st.bytesTotal,
+            savedPath = if (verified) st.savedPath else null,
+            receivedText = if (verified) st.receivedText else null,
+            verifiedCompleted = verified,
+            status = effectiveStatus,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        _incomingQuickDrops.update { prev ->
+            (listOf(rec) + prev.filterNot { it.transferId == rec.transferId }).take(20)
+        }
+        if (verified) {
+            val isZh = _preferences.value.language.wire == "zh"
+            emitToast(if (isZh) "已接收快传: $display" else "Quick Drop received: $display")
+            scope.launch { refreshQuickDropConfig() }
+        }
+    }
+
+    /**
+     * Starts `QuickDropTransferService` cleanly and catches Android 12+ background startup blocks
+     * (`ForegroundServiceStartNotAllowedException` / `IllegalStateException`, P1-09):
+     * marks [needsQuickDropWorkerRetry] and schedules a fallback in-process coroutine worker
+     * serialized via [quickDropJobMutex] so persisted queued jobs are NEVER stranded.
+     */
+    fun requestQuickDropWorkerStart(reason: String = "enqueue"): Boolean {
+        val activeAccId = _activeAccount.value?.id?.takeIf { it.isNotBlank() } ?: return false
+        if (isAccountTransitionInProgress()) return false
+        if (!quickDropQueueStore.hasPendingOrActiveJobs(activeAccId)) {
+            needsQuickDropWorkerRetry.set(false)
+            return false
+        }
+        return try {
+            QuickDropTransferService.enqueueAndStart(appContext)
+            needsQuickDropWorkerRetry.set(false)
+            true
+        } catch (err: Throwable) {
+            needsQuickDropWorkerRetry.set(true)
+            appendLog(
+                "WARN",
+                "QuickDrop",
+                "FGS start blocked ($reason): ${err.javaClass.simpleName}: ${err.message}; arming retry & fallback worker",
+            )
+            launchFallbackQuickDropWorker()
+            false
+        }
+    }
+
+    fun retryPendingQuickDropWorkerIfNeeded(reason: String = "foreground_resume") {
+        val activeAccId = _activeAccount.value?.id?.takeIf { it.isNotBlank() } ?: return
+        if (isAccountTransitionInProgress() || !isAccountIdentityAuthoritative()) return
+        if (needsQuickDropWorkerRetry.get() || quickDropQueueStore.hasPendingOrActiveJobs(activeAccId)) {
+            requestQuickDropWorkerStart(reason)
+        }
+    }
+
+    fun cancelFallbackQuickDropWorker() {
+        synchronized(fallbackQuickDropLock) {
+            fallbackQuickDropWorkerJob?.cancel()
+            fallbackQuickDropWorkerJob = null
+        }
+    }
+
+    private fun launchFallbackQuickDropWorker() {
+        synchronized(fallbackQuickDropLock) {
+            if (fallbackQuickDropWorkerJob?.isActive == true) return
+            fallbackQuickDropWorkerJob = scope.launch(Dispatchers.IO) {
+                runFallbackQuickDropLoop()
+            }
+        }
+    }
+
+    /**
+     * Prunes persisted Quick Drop jobs belonging to accounts other than [expectedAccountId]
+     * strictly inside `accountDispatchGate.executeAccountScopedLocked(...)` so startup and worker
+     * loops are serialized against concurrent account transitions and can NEVER delete a newly
+     * switched account's surviving queue using a stale snapshot (P1-R5-01).
+     */
+    internal fun pruneStaleOtherAccountQuickDropJobsLocked(
+        expectedAccountId: String,
+        expectedEpoch: Long,
+    ) {
+        accountDispatchGate.executeAccountScopedLocked(
+            expectedAccountId = expectedAccountId,
+            expectedEpoch = expectedEpoch,
+            currentActiveAccountIdProvider = { _activeAccount.value?.id },
+            onRejected = { Unit },
+            block = {
+                if (quickDropQueueStore.listJobs().any { it.accountId != expectedAccountId }) {
+                    runCatching { quickDropQueueStore.clearForAccountChange(keepAccountId = expectedAccountId) }
+                        .onFailure { appendLog("WARN", "QuickDrop", "Serialized mismatch cleanup failed: ${it.message}") }
+                    publishQuickDropJobs()
+                }
+            },
+        )
+    }
+
+    /**
+     * Full in-process fallback Quick Drop worker loop used whenever Android 12+ blocks starting
+     * `QuickDropTransferService` (P1-09). Shares [quickDropTransferExecutor] directly with
+     * `QuickDropTransferService` so `SENDING` & `AWAITING_ACCEPT` jobs are reconciled, monitored
+     * until completion, and deferred `> 4 MiB` transfers resume via `quickdrop.resume_chunks`
+     * without ever stranding persisted work.
+     */
+    internal suspend fun runFallbackQuickDropLoop() {
+        val currentJob = currentCoroutineContext()[Job]
+        try {
+            runCatching { quickDropQueueStore.recoverInterruptedJobs() }
+                .onFailure { appendLog("ERROR", "QuickDropFallback", "Recovery failed: ${it.message}") }
+            publishQuickDropJobs()
+
+            while (currentCoroutineContext().isActive && needsQuickDropWorkerRetry.get()) {
+                if (isAccountTransitionInProgress() || !isAccountIdentityAuthoritative()) break
+                val activeAccId = _activeAccount.value?.id
+                val expectedEpoch = currentAccountEpoch()
+                if (activeAccId.isNullOrBlank()) {
+                    appendLog("DEBUG", "QuickDropFallback", "Active account unavailable; pausing without wiping queue")
+                    publishQuickDropJobs()
+                    break
+                }
+                pruneStaleOtherAccountQuickDropJobsLocked(activeAccId, expectedEpoch)
+                val handled = quickDropTransferExecutor.stepOnce(
+                    activeAccountId = activeAccId,
+                    expectedEpoch = expectedEpoch,
+                    shouldContinue = { needsQuickDropWorkerRetry.get() },
+                )
+                if (!handled) break
+            }
+        } finally {
+            val shouldRelaunch = synchronized(fallbackQuickDropLock) {
+                if (fallbackQuickDropWorkerJob === currentJob) {
+                    fallbackQuickDropWorkerJob = null
+                }
+                val curAcc = _activeAccount.value?.id
+                val hasWork = !curAcc.isNullOrBlank() && quickDropQueueStore.hasPendingOrActiveJobs(curAcc)
+                if (!hasWork) {
+                    needsQuickDropWorkerRetry.set(false)
+                    false
+                } else {
+                    needsQuickDropWorkerRetry.get() &&
+                        !isAccountTransitionInProgress() &&
+                        isAccountIdentityAuthoritative() &&
+                        fallbackQuickDropWorkerJob == null
+                }
+            }
+            if (shouldRelaunch) {
+                launchFallbackQuickDropWorker()
+            }
+        }
+    }
+
+    /**
+     * Fallback cancel path if `QuickDropTransferService.cancelJob()` hits a background FGS block.
+     */
+    fun cancelQuickDropJobInProcess(jobId: String) {
+        quickDropCancelledJobIds.add(jobId)
+        scope.launch(Dispatchers.IO) {
+            val existing = quickDropQueueStore.getJob(jobId) ?: return@launch
+            val tid = existing.transferId
+            runCatching {
+                quickDropQueueStore.markTerminal(jobId, QuickDropJobStatus.CANCELLED, error = "Cancelled by user")
+            }.onFailure { err ->
+                appendLog("ERROR", "QuickDrop", "Failed persisting fallback cancel for $jobId: ${err.message}")
+            }
+            publishQuickDropJobs()
+            if (!tid.isNullOrBlank()) {
+                quickDropCancel(tid, existing.targetDeviceId, existing.kind)
+            }
+        }
+    }
+
+    /**
+     * Fallback retry path if `QuickDropTransferService.retryJob()` hits a background FGS block.
+     */
+    fun retryQuickDropJobInProcess(jobId: String) {
+        quickDropCancelledJobIds.remove(jobId)
+        val activeAccId = _activeAccount.value?.id
+        val retried = runCatching { quickDropQueueStore.retryJob(jobId, activeAccountId = activeAccId) }
+            .onFailure { err ->
+                appendLog("ERROR", "QuickDrop", "Failed persisting fallback retry for $jobId: ${err.message}")
+                emitToast("Failed to persist retry: ${err.message}")
+            }
+            .getOrNull()
+        publishQuickDropJobs()
+        if (retried != null) {
+            requestQuickDropWorkerStart("retry_fallback")
+        } else {
+            val isZh = _preferences.value.language.wire == "zh"
+            emitToast(
+                if (isZh) "仅可重试失败任务，且文件缓存有效且账号未切换" else "Only failed jobs with valid staging in the active account can be retried",
+            )
+        }
+    }
+
+    /**
+     * Foreground/window-focus hook invoked by `MainActivity` (P1-09, P1-12):
+     * - Retries any deferred Quick Drop foreground service start.
+     * - Syncs Android local clipboard while respecting post-switch baseline protection.
+     */
+    suspend fun onWindowFocusAcquired(context: Context) {
+        retryPendingQuickDropWorkerIfNeeded("window_focus")
+        syncLocalClipboardToMesh(context, forcePush = false)
+    }
+
+    /**
+     * Stages content URIs, persists queue metadata, publishes jobs, and starts
+     * `QuickDropTransferService` entirely inside Application-scoped `NonCancellable` execution so
+     * leaving `TransferScreen` or closing `ShareReceiverActivity` mid-staging NEVER strands files (P1-09).
+     */
+    fun stageAndEnqueueUrisAsync(
+        targetDeviceId: String,
+        targetDeviceName: String,
+        items: List<Pair<Uri, String>>,
+        onComplete: ((List<String>) -> Unit)? = null,
+    ): Deferred<List<String>> {
+        val accountId = _activeAccount.value?.id?.takeIf { it.isNotBlank() }
+        val capturedEpoch = currentAccountEpoch()
+        return scope.async(Dispatchers.IO + NonCancellable) {
+            val isZh = _preferences.value.language.wire == "zh"
+            if (accountId == null || isAccountTransitionInProgress()) {
+                emitToast(if (isZh) "请先登录账号后再发送快传" else "Sign in before sending Quick Drop transfers")
+                onComplete?.invoke(emptyList())
+                return@async emptyList()
+            }
+            val enqueuedIds = mutableListOf<String>()
+            var failedCount = 0
+            for ((uri, displayName) in items) {
+                if (currentAccountEpoch() != capturedEpoch || isAccountTransitionInProgress()) break
+                try {
+                    val inputStream = appContext.contentResolver.openInputStream(uri)
+                    if (inputStream != null) {
+                        inputStream.use { stream ->
+                            val job = quickDropQueueStore.stageAndEnqueueFile(
+                                targetDeviceId = targetDeviceId,
+                                targetDeviceName = targetDeviceName,
+                                displayName = displayName,
+                                input = stream,
+                                accountId = accountId,
+                            )
+                            enqueuedIds.add(job.jobId)
+                        }
+                    } else {
+                        failedCount++
+                    }
+                } catch (t: Throwable) {
+                    failedCount++
+                    appendLog("WARN", "QuickDrop", "Failed staging $uri: ${t.message}")
+                }
+            }
+            if (currentAccountEpoch() != capturedEpoch || isAccountTransitionInProgress()) {
+                enqueuedIds.forEach { runCatching { quickDropQueueStore.discardJob(it) } }
+                publishQuickDropJobs()
+                onComplete?.invoke(emptyList())
+                return@async emptyList()
+            }
+            if (enqueuedIds.isNotEmpty()) {
+                publishQuickDropJobs()
+                requestQuickDropWorkerStart("stage_uris")
+            } else if (failedCount > 0) {
+                emitToast(if (isZh) "快传文件准备失败，请重试" else "Failed to stage file(s) for Quick Drop")
+            }
+            onComplete?.invoke(enqueuedIds)
+            enqueuedIds
+        }
+    }
+
+    fun enqueueQuickDropText(
+        targetDeviceId: String,
+        targetDeviceName: String,
+        text: String,
+        displayName: String = "Text Note",
+    ): QuickDropJob? {
+        val isZh = _preferences.value.language.wire == "zh"
+        val accountId = _activeAccount.value?.id?.takeIf { it.isNotBlank() }
+        if (accountId == null || isAccountTransitionInProgress()) {
+            emitToast(if (isZh) "请先登录账号后再发送快传" else "Sign in before sending Quick Drop transfers")
+            return null
+        }
+        val job = try {
+            quickDropQueueStore.enqueueText(
+                targetDeviceId = targetDeviceId,
+                targetDeviceName = targetDeviceName,
+                text = text,
+                displayName = displayName,
+                accountId = accountId,
+            )
+        } catch (t: Throwable) {
+            appendLog("ERROR", "QuickDrop", "Failed persisting text job: ${t.message}")
+            emitToast(if (isZh) "保存快传任务失败: ${t.message}" else "Failed to save Quick Drop job: ${t.message}")
+            return null
+        }
+        publishQuickDropJobs()
+        requestQuickDropWorkerStart("enqueue_text")
+        return job
+    }
+
+    fun discardQuickDropJob(jobId: String): Boolean {
+        return try {
+            val removed = quickDropQueueStore.discardJob(jobId)
+            publishQuickDropJobs()
+            removed
+        } catch (t: Throwable) {
+            appendLog("ERROR", "QuickDrop", "Failed discarding job $jobId: ${t.message}")
+            false
+        }
+    }
+
+    fun clearCompletedQuickDropJobs() {
+        try {
+            quickDropQueueStore.clearCompletedHistory()
+            publishQuickDropJobs()
+        } catch (t: Throwable) {
+            appendLog("ERROR", "QuickDrop", "Failed clearing QuickDrop history: ${t.message}")
+        }
+    }
+
+    /**
+     * Checks BOTH `intent.extras` AND `intent.clipData.description.extras` for API 33+
+     * `ClipDescription.EXTRA_IS_SENSITIVE` as well as legacy/explicit concealed flags (P1-12).
+     */
+    fun isIntentSensitive(intent: Intent?): Boolean {
+        if (intent == null) return false
+        fun bundleHasSensitive(b: BaseBundle?): Boolean {
+            if (b == null) return false
+            val api33 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                b.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false)
+            } else {
+                false
+            }
+            return api33 || UniversalClipboardManager.hasSensitiveFlag { key -> b.getBoolean(key, false) }
+        }
+        return bundleHasSensitive(intent.extras) || bundleHasSensitive(intent.clipData?.description?.extras)
     }
 
     fun vpnStartFd(tunFd: Int, mtu: Int, config: VpnConfig): Int {
@@ -586,50 +1386,103 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
     // Generic JSON-RPC Bridge
     // -------------------------------------------------------------------------
 
+    private fun invokeRpcBlocking(method: String, params: JSONObject = JSONObject()): RpcResult<Any> {
+        val handle = nativeHandle.get()
+        if (handle == 0L) {
+            return RpcResult.Err(_nativeLoadError.value ?: "Native engine unavailable")
+        }
+        return try {
+            val raw = NativeBridge.invokeJson(handle, method, params.toString())
+            if (raw.isBlank()) {
+                return RpcResult.Ok(JSONObject())
+            }
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("[")) {
+                return RpcResult.Ok(JSONArray(trimmed))
+            }
+            val root = JSONObject(trimmed)
+            if (root.has("ok") && !root.optBoolean("ok", true)) {
+                val err = root.optNullableString("error")
+                    ?: root.optJSONObject("error")?.optNullableString("message")
+                    ?: root.optNullableString("message")
+                    ?: "RPC $method failed"
+                return RpcResult.Err(err)
+            }
+            if (root.has("error") && !root.isNull("error")) {
+                val errVal = root.opt("error")
+                val errMsg = when (errVal) {
+                    is JSONObject -> errVal.optString("message", errVal.toString())
+                    else -> errVal?.toString().orEmpty()
+                }
+                if (errMsg.isNotBlank()) {
+                    return RpcResult.Err(errMsg)
+                }
+            }
+            val unwrapped = when {
+                root.has("result") && !root.isNull("result") -> root.get("result")
+                root.has("data") && !root.isNull("data") -> root.get("data")
+                else -> root
+            }
+            RpcResult.Ok(unwrapped)
+        } catch (t: Throwable) {
+            appendLog("ERROR", "RPC", "$method failed: ${t.message}")
+            RpcResult.Err(t.message ?: "RPC $method exception")
+        }
+    }
+
     private suspend fun invokeRpcRaw(method: String, params: JSONObject = JSONObject()): RpcResult<Any> =
         withContext(Dispatchers.IO) {
-            val handle = nativeHandle.get()
-            if (handle == 0L) {
-                return@withContext RpcResult.Err(_nativeLoadError.value ?: "Native engine unavailable")
-            }
-            try {
-                val raw = NativeBridge.invokeJson(handle, method, params.toString())
-                if (raw.isBlank()) {
-                    return@withContext RpcResult.Ok(JSONObject())
-                }
-                val trimmed = raw.trim()
-                if (trimmed.startsWith("[")) {
-                    return@withContext RpcResult.Ok(JSONArray(trimmed))
-                }
-                val root = JSONObject(trimmed)
-                if (root.has("ok") && !root.optBoolean("ok", true)) {
-                    val err = root.optNullableString("error")
-                        ?: root.optJSONObject("error")?.optNullableString("message")
-                        ?: root.optNullableString("message")
-                        ?: "RPC $method failed"
-                    return@withContext RpcResult.Err(err)
-                }
-                if (root.has("error") && !root.isNull("error")) {
-                    val errVal = root.opt("error")
-                    val errMsg = when (errVal) {
-                        is JSONObject -> errVal.optString("message", errVal.toString())
-                        else -> errVal?.toString().orEmpty()
-                    }
-                    if (errMsg.isNotBlank()) {
-                        return@withContext RpcResult.Err(errMsg)
-                    }
-                }
-                val unwrapped = when {
-                    root.has("result") && !root.isNull("result") -> root.get("result")
-                    root.has("data") && !root.isNull("data") -> root.get("data")
-                    else -> root
-                }
-                RpcResult.Ok(unwrapped)
-            } catch (t: Throwable) {
-                appendLog("ERROR", "RPC", "$method failed: ${t.message}")
-                RpcResult.Err(t.message ?: "RPC $method exception")
-            }
+            invokeRpcBlocking(method, params)
         }
+
+    /**
+     * Executes an account-changing native RPC (`auth.poll_device_login`, `auth.switch_account`,
+     * `auth.sign_out`, `invite.redeem`, `invite.leave`) while holding `accountDispatchLock.writeLock()`
+     * inside `withContext(Dispatchers.IO + NonCancellable)` so no account-scoped native dispatch
+     * can execute concurrently in Rust during a native account change (P1-04-A, P1-04-B, P1-04-C, P1-11).
+     */
+    private suspend fun invokeRpcRawAccountMutation(
+        method: String,
+        params: JSONObject = JSONObject(),
+    ): RpcResult<Any> = withContext(Dispatchers.IO + NonCancellable) {
+        val wl = accountDispatchLock.writeLock()
+        wl.lock()
+        try {
+            invokeRpcBlocking(method, params)
+        } finally {
+            wl.unlock()
+        }
+    }
+
+    /**
+     * Executes an account-scoped native dispatch (`quickdrop.send`, `quickdrop.resume_chunks`,
+     * `quickdrop.respond`, `clipboard.push`) inside `withContext(Dispatchers.IO)` while holding
+     * `accountDispatchLock.readLock()`, re-validating `!isAccountTransitionInProgress()`,
+     * `activeAccountId == expectedAccountId`, and `accountEpoch == expectedEpoch` **while holding
+     * `readLock`** immediately before invoking `NativeBridge.invokeJson(...)` (P1-04-B, P1-11).
+     */
+    private suspend fun invokeRpcRawAccountScoped(
+        method: String,
+        params: JSONObject = JSONObject(),
+        expectedAccountId: String?,
+        expectedEpoch: Long?,
+        preDispatchGuard: (() -> String?)? = null,
+    ): RpcResult<Any> = withContext(Dispatchers.IO) {
+        accountDispatchGate.executeAccountScopedLocked(
+            expectedAccountId = expectedAccountId,
+            expectedEpoch = expectedEpoch,
+            currentActiveAccountIdProvider = { _activeAccount.value?.id },
+            onRejected = { reason -> RpcResult.Err("$reason before $method") },
+            block = {
+                val guardReject = preDispatchGuard?.invoke()
+                if (guardReject != null) {
+                    RpcResult.Err(guardReject)
+                } else {
+                    invokeRpcBlocking(method, params)
+                }
+            },
+        )
+    }
 
     // -------------------------------------------------------------------------
     // Auth & Multi-Account RPCs
@@ -668,45 +1521,164 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
         }
     }
 
-    suspend fun pollDeviceLogin(session: DeviceLoginStart): RpcResult<Pair<String, AccountProfile?>> {
-        val params = JSONObject().apply {
-            if (!session.loginId.isNullOrBlank()) put("login_id", session.loginId)
-            put("device_code", session.deviceCode)
-            put("code_verifier", session.codeVerifier)
-            put("server_url", session.serverUrl)
-            put("device_name", session.deviceName)
-        }
-        return when (val res = invokeRpcRaw("auth.poll_device_login", params)) {
-            is RpcResult.Err -> res
-            is RpcResult.Ok -> {
-                val obj = res.value as? JSONObject ?: JSONObject()
-                val status = obj.optString("status", if (obj.has("account") || obj.has("id")) "completed" else "pending")
-                val accountObj = obj.optJSONObject("account") ?: if (obj.has("server_url") && obj.has("id")) obj else null
-                val account = accountObj?.let { AccountProfile.fromJson(it) }
-                if (status == "completed" || status == "authorized" || account != null) {
-                    refreshAuthAndInvite()
+    suspend fun pollDeviceLogin(session: DeviceLoginStart): RpcResult<Pair<String, AccountProfile?>> =
+        accountTransitionMutex.withLock {
+            withContext(NonCancellable) {
+                val params = JSONObject().apply {
+                    if (!session.loginId.isNullOrBlank()) put("login_id", session.loginId)
+                    put("device_code", session.deviceCode)
+                    put("code_verifier", session.codeVerifier)
+                    put("server_url", session.serverUrl)
+                    put("device_name", session.deviceName)
+                }
+                val prevAccId = if (accountDispatchGate.hasVerifiedAccount()) {
+                    accountDispatchGate.lastVerifiedAccountId()
+                } else {
+                    _activeAccount.value?.id
+                }
+                var accountChanged = false
+                val pollResult: RpcResult<Pair<String, AccountProfile?>> = run {
+                    // Fence workers, advance epoch, and hold writeLock BEFORE native `auth.poll_device_login`
+                    // so existing workers and clipboard operations CANNOT race a native account switch (P1-04-A, P1-04-C).
+                    beginAccountTransition(clearTransientCaches = false)
+                    try {
+                        when (val res = invokeRpcRawAccountMutation("auth.poll_device_login", params)) {
+                            is RpcResult.Err -> {
+                                refreshAuthAndInvite()
+                                val nextAccId = _activeAccount.value?.id
+                                when (accountDispatchGate.classifyFailedMutationReconciliation(prevAccId, nextAccId)) {
+                                    AccountDispatchGate.FailedMutationReconciliationAction.UNVERIFIED_PRESERVE_QUEUE -> {
+                                        clearUnverifiedAccountScopedCaches()
+                                    }
+                                    AccountDispatchGate.FailedMutationReconciliationAction.CONFIRMED_ACCOUNT_CHANGE_CLEAR_QUEUE -> {
+                                        accountChanged = true
+                                        unfilteredDevicesGen.incrementAndGet()
+                                        filteredDevicesGen.incrementAndGet()
+                                        selectionRequestSeq.incrementAndGet()
+                                        topologySyncSeq.incrementAndGet()
+                                        _filteredDevices.value = null
+                                        _baseDeviceOwners.value = emptyList()
+                                        _baseDeviceFacets.value = null
+                                        clearNativeVpnState()
+                                        resetAccountScopedState(
+                                            clearAllQuickDrop = nextAccId.isNullOrBlank(),
+                                            keepAccountId = nextAccId,
+                                        )
+                                    }
+                                    AccountDispatchGate.FailedMutationReconciliationAction.NO_ACCOUNT_CHANGE -> Unit
+                                }
+                                res
+                            }
+                            is RpcResult.Ok -> {
+                                val obj = res.value as? JSONObject ?: JSONObject()
+                                val status = obj.optString("status", if (obj.has("account") || obj.has("id")) "completed" else "pending")
+                                val accountObj = obj.optJSONObject("account") ?: if (obj.has("server_url") && obj.has("id")) obj else null
+                                val account = accountObj?.let { AccountProfile.fromJson(it) }
+                                refreshAuthAndInvite()
+                                val nextAccId = _activeAccount.value?.id
+                                when (accountDispatchGate.classifyFailedMutationReconciliation(prevAccId, nextAccId)) {
+                                    AccountDispatchGate.FailedMutationReconciliationAction.UNVERIFIED_PRESERVE_QUEUE -> {
+                                        clearUnverifiedAccountScopedCaches()
+                                    }
+                                    AccountDispatchGate.FailedMutationReconciliationAction.CONFIRMED_ACCOUNT_CHANGE_CLEAR_QUEUE -> {
+                                        accountChanged = true
+                                        unfilteredDevicesGen.incrementAndGet()
+                                        filteredDevicesGen.incrementAndGet()
+                                        selectionRequestSeq.incrementAndGet()
+                                        topologySyncSeq.incrementAndGet()
+                                        _filteredDevices.value = null
+                                        _baseDeviceOwners.value = emptyList()
+                                        _baseDeviceFacets.value = null
+                                        clearNativeVpnState()
+                                        resetAccountScopedState(
+                                            clearAllQuickDrop = nextAccId.isNullOrBlank(),
+                                            keepAccountId = nextAccId,
+                                        )
+                                    }
+                                    AccountDispatchGate.FailedMutationReconciliationAction.NO_ACCOUNT_CHANGE -> Unit
+                                }
+                                RpcResult.Ok(status to account)
+                            }
+                        }
+                    } finally {
+                        accountDispatchGate.endTransition()
+                    }
+                }
+                val completed = (pollResult is RpcResult.Ok && (
+                    pollResult.value.first == "completed" ||
+                        pollResult.value.first == "authorized" ||
+                        pollResult.value.second != null
+                    )) || accountChanged
+                if (completed) {
                     if (_activeAccount.value?.let { !it.isInviteOnly } == true) {
                         syncVpnTopology()
+                        refreshSubscriptions()
+                        refreshGameBoost()
                     }
                     refreshFleet()
+                    refreshClipboardConfig()
+                    refreshQuickDropConfig()
+                    retryPendingQuickDropWorkerIfNeeded("device_login_completed")
+                } else {
+                    retryPendingQuickDropWorkerIfNeeded("device_login_poll_unchanged")
                 }
-                RpcResult.Ok(status to account)
+                pollResult
+            }
+        }
+
+    /**
+     * Authoritatively queries native `auth.get_active_account` and atomically reconciles
+     * `_activeAccount` and `accountDispatchGate.identityAuthoritative` under `writeLock`:
+     * - On `RpcResult.Ok`: updates `_activeAccount` and marks identity authoritative (ONLY if no
+     *   newer account epoch superseded this query).
+     * - On `RpcResult.Err`: clears `_activeAccount.value = null` (NEVER retaining the previous
+     *   account!) and keeps `identityAuthoritative = false` so `AccountDispatchGate` fails closed
+     *   on all account-scoped dispatches until authoritative restoration succeeds (P1-04-B, P1-11).
+     */
+    private suspend fun refreshActiveAccountAuthoritative(): Boolean {
+        val startEpoch = currentAccountEpoch()
+        return when (val activeRes = invokeRpcRaw("auth.get_active_account")) {
+            is RpcResult.Ok -> {
+                val obj = activeRes.value as? JSONObject
+                val accObj = obj?.optJSONObject("account") ?: obj
+                val parsed = if (accObj != null && (accObj.has("id") || accObj.has("server_url"))) {
+                    AccountProfile.fromJson(accObj)
+                } else {
+                    null
+                }
+                accountDispatchGate.executeAccountMutationLocked {
+                    if (currentAccountEpoch() == startEpoch) {
+                        _activeAccount.value = parsed
+                        accountDispatchGate.markIdentityAuthoritative(parsed?.id)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            is RpcResult.Err -> {
+                accountDispatchGate.executeAccountMutationLocked {
+                    if (currentAccountEpoch() == startEpoch) {
+                        accountDispatchGate.invalidateIdentity()
+                        _activeAccount.value = null
+                    }
+                }
+                false
             }
         }
     }
 
     suspend fun refreshAuthAndInvite() {
-        when (val activeRes = invokeRpcRaw("auth.get_active_account")) {
-            is RpcResult.Ok -> {
-                val obj = activeRes.value as? JSONObject
-                val accObj = obj?.optJSONObject("account") ?: obj
-                _activeAccount.value = if (accObj != null && (accObj.has("id") || accObj.has("server_url"))) {
-                    AccountProfile.fromJson(accObj)
-                } else {
-                    null
-                }
+        val prevAccId = _activeAccount.value?.id
+        val authoritative = refreshActiveAccountAuthoritative()
+        val restoredAccId = _activeAccount.value?.id
+        if (authoritative && prevAccId == null && !restoredAccId.isNullOrBlank() && !isAccountTransitionInProgress()) {
+            publishQuickDropJobs()
+            if (quickDropQueueStore.hasPendingOrActiveJobs(restoredAccId)) {
+                requestQuickDropWorkerStart("auth_restored")
             }
-            is RpcResult.Err -> Unit
+        } else if (!authoritative) {
+            publishQuickDropJobs()
         }
 
         when (val listRes = invokeRpcRaw("auth.list_accounts")) {
@@ -746,50 +1718,140 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
         }
     }
 
-    suspend fun switchAccount(accountId: String): RpcResult<Unit> {
-        val params = JSONObject().put("account_id", accountId)
-        val res = invokeRpcRaw("auth.switch_account", params)
-        if (res is RpcResult.Ok) {
-            unfilteredDevicesGen.incrementAndGet()
-            filteredDevicesGen.incrementAndGet()
-            selectionRequestSeq.incrementAndGet()
-            topologySyncSeq.incrementAndGet()
-            _filteredDevices.value = null
-            _baseDeviceOwners.value = emptyList()
-            _baseDeviceFacets.value = null
-            clearNativeVpnState()
-            refreshAuthAndInvite()
-            if (_activeAccount.value?.let { !it.isInviteOnly } == true) {
-                syncVpnTopology()
+    suspend fun switchAccount(accountId: String): RpcResult<Unit> = accountTransitionMutex.withLock {
+        withContext(NonCancellable) {
+            val prevAccId = if (accountDispatchGate.hasVerifiedAccount()) {
+                accountDispatchGate.lastVerifiedAccountId()
+            } else {
+                _activeAccount.value?.id
             }
-            refreshFleet()
-            return RpcResult.Ok(Unit)
+            val res = run {
+                // Advance accountEpoch + cancel QuickDrop workers BEFORE entering native writeLock RPC (P1-04, P1-11).
+                beginAccountTransition()
+                try {
+                    val params = JSONObject().put("account_id", accountId)
+                    val rpcRes = invokeRpcRawAccountMutation("auth.switch_account", params)
+                    refreshAuthAndInvite()
+                    val nextAccId = _activeAccount.value?.id
+                    when (accountDispatchGate.classifyFailedMutationReconciliation(prevAccId, nextAccId)) {
+                        AccountDispatchGate.FailedMutationReconciliationAction.CONFIRMED_ACCOUNT_CHANGE_CLEAR_QUEUE -> {
+                            unfilteredDevicesGen.incrementAndGet()
+                            filteredDevicesGen.incrementAndGet()
+                            selectionRequestSeq.incrementAndGet()
+                            topologySyncSeq.incrementAndGet()
+                            _filteredDevices.value = null
+                            _baseDeviceOwners.value = emptyList()
+                            _baseDeviceFacets.value = null
+                            clearNativeVpnState()
+                            resetAccountScopedState(
+                                clearAllQuickDrop = nextAccId.isNullOrBlank(),
+                                keepAccountId = nextAccId,
+                            )
+                        }
+                        AccountDispatchGate.FailedMutationReconciliationAction.UNVERIFIED_PRESERVE_QUEUE -> {
+                            clearNativeVpnState()
+                            clearUnverifiedAccountScopedCaches()
+                        }
+                        AccountDispatchGate.FailedMutationReconciliationAction.NO_ACCOUNT_CHANGE -> {
+                            if (rpcRes is RpcResult.Ok) {
+                                unfilteredDevicesGen.incrementAndGet()
+                                filteredDevicesGen.incrementAndGet()
+                                selectionRequestSeq.incrementAndGet()
+                                topologySyncSeq.incrementAndGet()
+                                _filteredDevices.value = null
+                                _baseDeviceOwners.value = emptyList()
+                                _baseDeviceFacets.value = null
+                            }
+                        }
+                    }
+                    rpcRes
+                } finally {
+                    accountDispatchGate.endTransition()
+                }
+            }
+            if (res is RpcResult.Ok) {
+                if (_activeAccount.value?.let { !it.isInviteOnly } == true) {
+                    syncVpnTopology()
+                    refreshSubscriptions()
+                    refreshGameBoost()
+                }
+                refreshFleet()
+                refreshClipboardConfig()
+                refreshQuickDropConfig()
+                return@withContext RpcResult.Ok(Unit)
+            }
+            refreshClipboardConfig()
+            refreshQuickDropConfig()
+            retryPendingQuickDropWorkerIfNeeded("switch_account_failed_restore")
+            return@withContext res as RpcResult.Err
         }
-        return res as RpcResult.Err
     }
 
-    suspend fun signOut(): RpcResult<Unit> {
-        val prevAccId = _activeAccount.value?.id
-        val res = invokeRpcRaw("auth.sign_out")
-        if (res is RpcResult.Ok) {
-            unfilteredDevicesGen.incrementAndGet()
-            filteredDevicesGen.incrementAndGet()
-            selectionRequestSeq.incrementAndGet()
-            topologySyncSeq.incrementAndGet()
-            clearRememberedOverlayIp(prevAccId)
-            clearNativeVpnState()
-            refreshAuthAndInvite()
-            _devices.value = emptyList()
-            _filteredDevices.value = null
-            _baseDeviceOwners.value = emptyList()
-            _baseDeviceFacets.value = null
-            _services.value = emptyList()
-            _exitNodes.value = emptyList()
-            _gpuFleet.value = emptyList()
-            _engineStatus.update { it.copy(selfOverlayIp = null) }
-            return RpcResult.Ok(Unit)
+    suspend fun signOut(): RpcResult<Unit> = accountTransitionMutex.withLock {
+        withContext(NonCancellable) {
+            val prevAccId = if (accountDispatchGate.hasVerifiedAccount()) {
+                accountDispatchGate.lastVerifiedAccountId()
+            } else {
+                _activeAccount.value?.id
+            }
+            val res = run {
+                // Advance accountEpoch + cancel QuickDrop workers BEFORE entering native writeLock RPC (P1-04, P1-11).
+                beginAccountTransition()
+                try {
+                    val rpcRes = invokeRpcRawAccountMutation("auth.sign_out")
+                    refreshAuthAndInvite()
+                    val nextAccId = _activeAccount.value?.id
+                    when (accountDispatchGate.classifyFailedMutationReconciliation(prevAccId, nextAccId)) {
+                        AccountDispatchGate.FailedMutationReconciliationAction.CONFIRMED_ACCOUNT_CHANGE_CLEAR_QUEUE -> {
+                            unfilteredDevicesGen.incrementAndGet()
+                            filteredDevicesGen.incrementAndGet()
+                            selectionRequestSeq.incrementAndGet()
+                            topologySyncSeq.incrementAndGet()
+                            clearRememberedOverlayIp(prevAccId)
+                            clearNativeVpnState()
+                            _devices.value = emptyList()
+                            _filteredDevices.value = null
+                            _baseDeviceOwners.value = emptyList()
+                            _baseDeviceFacets.value = null
+                            _services.value = emptyList()
+                            _exitNodes.value = emptyList()
+                            _gpuFleet.value = emptyList()
+                            resetAccountScopedState(
+                                clearAllQuickDrop = nextAccId.isNullOrBlank(),
+                                keepAccountId = nextAccId,
+                            )
+                            _engineStatus.update { it.copy(selfOverlayIp = null) }
+                        }
+                        AccountDispatchGate.FailedMutationReconciliationAction.UNVERIFIED_PRESERVE_QUEUE -> {
+                            clearNativeVpnState()
+                            if (rpcRes is RpcResult.Ok) {
+                                unfilteredDevicesGen.incrementAndGet()
+                                filteredDevicesGen.incrementAndGet()
+                                selectionRequestSeq.incrementAndGet()
+                                topologySyncSeq.incrementAndGet()
+                                _devices.value = emptyList()
+                                _services.value = emptyList()
+                                _exitNodes.value = emptyList()
+                                _gpuFleet.value = emptyList()
+                                _engineStatus.update { it.copy(selfOverlayIp = null) }
+                            }
+                            clearUnverifiedAccountScopedCaches()
+                        }
+                        AccountDispatchGate.FailedMutationReconciliationAction.NO_ACCOUNT_CHANGE -> Unit
+                    }
+                    rpcRes
+                } finally {
+                    accountDispatchGate.endTransition()
+                }
+            }
+            if (res is RpcResult.Ok) {
+                return@withContext RpcResult.Ok(Unit)
+            }
+            refreshClipboardConfig()
+            refreshQuickDropConfig()
+            retryPendingQuickDropWorkerIfNeeded("sign_out_failed_restore")
+            return@withContext res as RpcResult.Err
         }
-        return res as RpcResult.Err
     }
 
     // -------------------------------------------------------------------------
@@ -831,38 +1893,110 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
         serverUrl: String,
         code: String,
         deviceName: String,
-    ): RpcResult<Unit> {
-        val params = JSONObject().apply {
-            put("server_url", serverUrl.trim().trimEnd('/'))
-            put("code", code.trim().uppercase())
-            put("device_name", deviceName.trim().ifBlank { defaultDeviceName })
-        }
-        val res = invokeRpcRaw("invite.redeem", params)
-        if (res is RpcResult.Ok) {
-            clearNativeVpnState()
-            refreshAuthAndInvite()
-            if (_activeAccount.value?.let { !it.isInviteOnly } == true) {
-                syncVpnTopology()
+    ): RpcResult<Unit> = accountTransitionMutex.withLock {
+        withContext(NonCancellable) {
+            val prevAccId = if (accountDispatchGate.hasVerifiedAccount()) {
+                accountDispatchGate.lastVerifiedAccountId()
+            } else {
+                _activeAccount.value?.id
             }
-            refreshFleet()
-            return RpcResult.Ok(Unit)
+            val params = JSONObject().apply {
+                put("server_url", serverUrl.trim().trimEnd('/'))
+                put("code", code.trim().uppercase())
+                put("device_name", deviceName.trim().ifBlank { defaultDeviceName })
+            }
+            val res = run {
+                beginAccountTransition()
+                try {
+                    val rpcRes = invokeRpcRawAccountMutation("invite.redeem", params)
+                    refreshAuthAndInvite()
+                    val nextAccId = _activeAccount.value?.id
+                    when (accountDispatchGate.classifyFailedMutationReconciliation(prevAccId, nextAccId)) {
+                        AccountDispatchGate.FailedMutationReconciliationAction.CONFIRMED_ACCOUNT_CHANGE_CLEAR_QUEUE -> {
+                            clearNativeVpnState()
+                            resetAccountScopedState(
+                                clearAllQuickDrop = nextAccId.isNullOrBlank(),
+                                keepAccountId = nextAccId,
+                            )
+                        }
+                        AccountDispatchGate.FailedMutationReconciliationAction.UNVERIFIED_PRESERVE_QUEUE -> {
+                            clearNativeVpnState()
+                            clearUnverifiedAccountScopedCaches()
+                        }
+                        AccountDispatchGate.FailedMutationReconciliationAction.NO_ACCOUNT_CHANGE -> Unit
+                    }
+                    rpcRes
+                } finally {
+                    accountDispatchGate.endTransition()
+                }
+            }
+            if (res is RpcResult.Ok) {
+                if (_activeAccount.value?.let { !it.isInviteOnly } == true) {
+                    syncVpnTopology()
+                    refreshSubscriptions()
+                    refreshGameBoost()
+                }
+                refreshFleet()
+                refreshClipboardConfig()
+                refreshQuickDropConfig()
+                return@withContext RpcResult.Ok(Unit)
+            }
+            refreshClipboardConfig()
+            refreshQuickDropConfig()
+            retryPendingQuickDropWorkerIfNeeded("redeem_invite_failed_restore")
+            return@withContext res as RpcResult.Err
         }
-        return res as RpcResult.Err
     }
 
-    suspend fun leaveInvite(inviteId: String): RpcResult<Unit> {
-        val params = JSONObject().put("invite_id", inviteId)
-        val res = invokeRpcRaw("invite.leave", params)
-        if (res is RpcResult.Ok) {
-            clearNativeVpnState()
-            refreshAuthAndInvite()
-            if (_activeAccount.value?.let { !it.isInviteOnly } == true) {
-                syncVpnTopology()
+    suspend fun leaveInvite(inviteId: String): RpcResult<Unit> = accountTransitionMutex.withLock {
+        withContext(NonCancellable) {
+            val prevAccId = if (accountDispatchGate.hasVerifiedAccount()) {
+                accountDispatchGate.lastVerifiedAccountId()
+            } else {
+                _activeAccount.value?.id
             }
-            refreshFleet()
-            return RpcResult.Ok(Unit)
+            val params = JSONObject().put("invite_id", inviteId)
+            val res = run {
+                beginAccountTransition()
+                try {
+                    val rpcRes = invokeRpcRawAccountMutation("invite.leave", params)
+                    refreshAuthAndInvite()
+                    val nextAccId = _activeAccount.value?.id
+                    when (accountDispatchGate.classifyFailedMutationReconciliation(prevAccId, nextAccId)) {
+                        AccountDispatchGate.FailedMutationReconciliationAction.CONFIRMED_ACCOUNT_CHANGE_CLEAR_QUEUE -> {
+                            clearNativeVpnState()
+                            resetAccountScopedState(
+                                clearAllQuickDrop = nextAccId.isNullOrBlank(),
+                                keepAccountId = nextAccId,
+                            )
+                        }
+                        AccountDispatchGate.FailedMutationReconciliationAction.UNVERIFIED_PRESERVE_QUEUE -> {
+                            clearNativeVpnState()
+                            clearUnverifiedAccountScopedCaches()
+                        }
+                        AccountDispatchGate.FailedMutationReconciliationAction.NO_ACCOUNT_CHANGE -> Unit
+                    }
+                    rpcRes
+                } finally {
+                    accountDispatchGate.endTransition()
+                }
+            }
+            if (res is RpcResult.Ok) {
+                if (_activeAccount.value?.let { !it.isInviteOnly } == true) {
+                    syncVpnTopology()
+                    refreshSubscriptions()
+                    refreshGameBoost()
+                }
+                refreshFleet()
+                refreshClipboardConfig()
+                refreshQuickDropConfig()
+                return@withContext RpcResult.Ok(Unit)
+            }
+            refreshClipboardConfig()
+            refreshQuickDropConfig()
+            retryPendingQuickDropWorkerIfNeeded("leave_invite_failed_restore")
+            return@withContext res as RpcResult.Err
         }
-        return res as RpcResult.Err
     }
 
     // -------------------------------------------------------------------------
@@ -902,26 +2036,36 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                         ))
                 val isInvited = o.optBoolean("is_invited", false) ||
                     (o.has("invite") && !o.isNull("invite"))
+                val osStr = o.optString("os", o.optString("os_kind", "linux"))
+                val caps = o.optStringList("capabilities")
+                val isGpuServer = o.optBoolean("gpu_server", false) ||
+                    (o.has("gpu_inventory") && !o.isNull("gpu_inventory"))
+                val devClass = DeviceClass.infer(
+                    rawClass = o.optNullableString("device_class") ?: o.optNullableString("class"),
+                    os = osStr,
+                    gpuServer = isGpuServer,
+                    vpnRole = vpnRole,
+                    capabilities = caps,
+                )
                 add(
                     FleetDevice(
                         agentId = agentId,
                         name = o.optNullableString("display_name")
                             ?: o.optString("name", o.optString("hostname", "Device")),
-                        os = o.optString("os", o.optString("os_kind", "linux")),
+                        os = osStr,
                         online = online,
                         overlayIp = o.optNullableString("overlay_ip") ?: o.optNullableString("ip"),
                         rttMs = if (o.has("rtt_ms") && !o.isNull("rtt_ms")) o.optInt("rtt_ms") else null,
                         connectionType = conn,
                         isExitNode = isExit,
                         isSelf = isSelf,
-                        capabilities = o.optStringList("capabilities"),
+                        capabilities = caps,
                         presence = presence,
                         isInvited = isInvited,
                         ephemeral = o.optBoolean("ephemeral", false),
                         vpnRole = vpnRole,
                         isRelay = o.optBoolean("is_relay", false),
-                        gpuServer = o.optBoolean("gpu_server", false) ||
-                            (o.has("gpu_inventory") && !o.isNull("gpu_inventory")),
+                        gpuServer = isGpuServer,
                         ownerUserId = o.optNullableString("owner_user_id"),
                         ownerEmail = o.optNullableString("owner_email"),
                         ownerDisplayName = o.optNullableString("owner_display_name"),
@@ -929,6 +2073,9 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                         tenantName = o.optNullableString("tenant_name"),
                         version = o.optNullableString("version"),
                         tags = o.optStringList("tags"),
+                        deviceClass = devClass,
+                        macAddress = o.optNullableString("mac_address") ?: o.optNullableString("mac"),
+                        shareGrantId = o.optNullableString("share_grant_id"),
                     ),
                 )
             }
@@ -1955,45 +3102,943 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
         targetAgentId: String,
         targetName: String,
         audioEnabled: Boolean,
-    ): RpcResult<Unit> {
-        _remoteViewerState.value = RemoteViewerState(
-            active = true,
-            targetAgentId = targetAgentId,
-            targetName = targetName,
-            phase = "connecting",
-            audioEnabled = audioEnabled,
-        )
-        val params = JSONObject().apply {
-            put("target_agent_id", targetAgentId)
-            put("audio_enabled", audioEnabled)
-        }
-        return when (val res = invokeRpcRaw("rc.start_viewer", params)) {
-            is RpcResult.Ok -> {
-                _remoteViewerState.update { it.copy(phase = "connected", lastError = null) }
-                appendLog("INFO", "RemoteViewer", "Started viewing $targetName (audio=$audioEnabled)")
-                RpcResult.Ok(Unit)
+        shareGrantId: String? = null,
+        ownerToken: Long = allocateViewerOwnerToken(),
+    ): RpcResult<String> {
+        return viewerLifecycleMutex.withLock {
+            if (latestViewerOwnerToken.get() != ownerToken || stoppedViewerTokens.contains(ownerToken)) {
+                return@withLock RpcResult.Err("Viewer start superseded")
             }
-            is RpcResult.Err -> {
-                _remoteViewerState.update { it.copy(phase = "error", lastError = res.message) }
-                res
+            _remoteViewerState.value = RemoteViewerState(
+                active = true,
+                sessionId = null,
+                targetAgentId = targetAgentId,
+                targetName = targetName,
+                shareGrantId = shareGrantId,
+                phase = "connecting",
+                audioEnabled = audioEnabled,
+            )
+            val params = MeshHarborRpcPayloads.buildStartViewerParams(
+                targetAgentId = targetAgentId,
+                audioEnabled = audioEnabled,
+                shareGrantId = shareGrantId,
+            )
+            when (val res = invokeRpcRaw("rc.start_viewer", params)) {
+                is RpcResult.Ok -> {
+                    val obj = res.value as? JSONObject
+                    val sessionId = obj?.optNullableString("session_id").orEmpty()
+                    if (latestViewerOwnerToken.get() != ownerToken || stoppedViewerTokens.contains(ownerToken)) {
+                        // Disposed/superseded while `rc.start_viewer` was in-flight -> stop only THIS session immediately!
+                        val stopRes = invokeRpcRaw("rc.stop_viewer", MeshHarborRpcPayloads.buildStopViewerParams(sessionId.ifBlank { null }))
+                        val stopResp = if (stopRes is RpcResult.Ok) StopViewerResponse.fromJson(stopRes.value as? JSONObject) else null
+                        if (stopResp?.isSessionMismatch != true && latestViewerOwnerToken.get() == ownerToken) {
+                            activeViewerSessionId.set(null)
+                            activeViewerSessionOwnerToken.set(0L)
+                            _remoteViewerState.value = RemoteViewerState(active = false, phase = "idle")
+                            disconnectIdleOverlayIfUnused()
+                        }
+                        return@withLock RpcResult.Err("Viewer cancelled during startup")
+                    }
+                    activeViewerSessionId.set(sessionId.ifBlank { null })
+                    activeViewerSessionOwnerToken.set(ownerToken)
+                    _remoteViewerState.update {
+                        it.copy(
+                            sessionId = sessionId.ifBlank { null },
+                            phase = "connected",
+                            lastError = null,
+                        )
+                    }
+                    appendLog(
+                        "INFO",
+                        "RemoteViewer",
+                        "Started viewing $targetName (session=${sessionId.ifBlank { "none" }}, audio=$audioEnabled, shareGrant=${shareGrantId ?: "none"})",
+                    )
+                    RpcResult.Ok(sessionId)
+                }
+                is RpcResult.Err -> {
+                    if (latestViewerOwnerToken.get() == ownerToken) {
+                        activeViewerSessionId.set(null)
+                        activeViewerSessionOwnerToken.set(0L)
+                        _remoteViewerState.update { it.copy(active = false, phase = "error", lastError = res.message) }
+                    }
+                    res
+                }
             }
         }
     }
 
-    suspend fun stopRemoteViewer(): RpcResult<Unit> = withContext(NonCancellable) {
-        val res = invokeRpcRaw("rc.stop_viewer")
-        _remoteViewerState.value = RemoteViewerState(active = false, phase = "idle")
-        disconnectIdleOverlayIfUnused()
-        appendLog("INFO", "RemoteViewer", "Stopped")
-        when (res) {
-            is RpcResult.Ok -> RpcResult.Ok(Unit)
+    fun launchRemoteViewerStart(
+        ownerToken: Long,
+        targetAgentId: String,
+        targetName: String,
+        audioEnabled: Boolean,
+        shareGrantId: String? = null,
+        onSessionStarted: (String) -> Unit = {},
+    ) {
+        scope.launch {
+            val res = startRemoteViewer(
+                targetAgentId = targetAgentId,
+                targetName = targetName,
+                audioEnabled = audioEnabled,
+                shareGrantId = shareGrantId,
+                ownerToken = ownerToken,
+            )
+            if (res is RpcResult.Ok && res.value.isNotBlank()) {
+                onSessionStarted(res.value)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // MeshHarbor 8.0.0 Typed RPC Wrappers (phase3_mobile_rpc_contract.md)
+    // -------------------------------------------------------------------------
+
+    // 1. VPN 1-Account-1-Subscription & Independent Game Boost
+
+    suspend fun refreshSubscriptions(): RpcResult<VpnSubscriptionsView> {
+        return when (val res = invokeRpcRaw("vpn.subscriptions_list")) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val view = VpnSubscriptionsView.fromJson(res.value as? JSONObject)
+                _subscriptionsView.value = view
+                RpcResult.Ok(view)
+            }
+        }
+    }
+
+    suspend fun syncSubscriptions(profileId: String? = null): RpcResult<VpnSubscriptionsView> {
+        val officialServerId = _subscriptionsView.value.autoProfile?.serverSubscriptionId
+        val params = JSONObject().apply {
+            profileId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                put("profile_id", normalizeSubscriptionProfileId(it, officialServerSubscriptionId = officialServerId))
+            }
+        }
+        return when (val res = invokeRpcRaw("vpn.subscriptions_sync", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val view = VpnSubscriptionsView.fromJson(res.value as? JSONObject)
+                _subscriptionsView.value = view
+                refreshProxies()
+                RpcResult.Ok(view)
+            }
+        }
+    }
+
+    suspend fun selectSubscription(profileId: String): RpcResult<VpnSubscriptionsView> {
+        val officialServerId = _subscriptionsView.value.autoProfile?.serverSubscriptionId
+        val canonicalId = normalizeSubscriptionProfileId(profileId, officialServerSubscriptionId = officialServerId)
+        val params = JSONObject().put("profile_id", canonicalId)
+        return when (val res = invokeRpcRaw("vpn.subscriptions_select", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val view = VpnSubscriptionsView.fromJson(res.value as? JSONObject)
+                _subscriptionsView.value = view
+                refreshProxies()
+                refreshVpnStatus()
+                RpcResult.Ok(view)
+            }
+        }
+    }
+
+    suspend fun upsertCustomSubscription(
+        id: String? = null,
+        name: String,
+        url: String,
+        enabled: Boolean = true,
+        updateIntervalHours: Int = 24,
+    ): RpcResult<VpnSubscriptionsView> {
+        val params = MeshHarborRpcPayloads.buildSubscriptionsUpsertParams(
+            id = id,
+            name = name,
+            url = url,
+            enabled = enabled,
+            updateIntervalHours = updateIntervalHours,
+        )
+        return when (val res = invokeRpcRaw("vpn.subscriptions_upsert", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val view = VpnSubscriptionsView.fromJson(res.value as? JSONObject)
+                _subscriptionsView.value = view
+                refreshProxies()
+                RpcResult.Ok(view)
+            }
+        }
+    }
+
+    suspend fun removeCustomSubscription(profileId: String): RpcResult<VpnSubscriptionsView> {
+        val params = JSONObject().put("profile_id", profileId)
+        return when (val res = invokeRpcRaw("vpn.subscriptions_remove", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val view = VpnSubscriptionsView.fromJson(res.value as? JSONObject)
+                _subscriptionsView.value = view
+                refreshProxies()
+                RpcResult.Ok(view)
+            }
+        }
+    }
+
+    suspend fun refreshGameBoost(): RpcResult<GameBoostConfig> {
+        return when (val res = invokeRpcRaw("vpn.game_boost_get")) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val cfg = GameBoostConfig.fromJson(res.value as? JSONObject)
+                _gameBoostConfig.value = cfg
+                RpcResult.Ok(cfg)
+            }
+        }
+    }
+
+    suspend fun setGameBoost(config: GameBoostConfig): RpcResult<GameBoostConfig> {
+        return when (val res = invokeRpcRaw("vpn.game_boost_set", config.toSetParams())) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val updated = GameBoostConfig.fromJson(res.value as? JSONObject)
+                _gameBoostConfig.value = updated
+                appendLog(
+                    "INFO",
+                    "GameBoost",
+                    "Updated enabled=${updated.enabled} entry=${updated.primaryEntryId ?: updated.entryMode} exit=${updated.exitNodeId ?: updated.exitRegion ?: "auto"}",
+                )
+                RpcResult.Ok(updated)
+            }
+        }
+    }
+
+    // 2. Standalone Sharing & Temporary Invitations (M3)
+
+    private fun currentTenantId(): String? = _activeAccount.value?.tenantId?.takeIf { it.isNotBlank() }
+
+    suspend fun refreshShares(tenantId: String? = currentTenantId()): RpcResult<SharesListView> {
+        val params = JSONObject().apply {
+            tenantId?.takeIf { it.isNotBlank() }?.let { put("tenant_id", it) }
+        }
+        return when (val res = invokeRpcRaw("shares.list", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val view = SharesListView.fromJson(res.value as? JSONObject)
+                _sharesList.value = view
+                RpcResult.Ok(view)
+            }
+        }
+    }
+
+    suspend fun createShare(
+        agentId: String,
+        targetEmail: String,
+        permissions: SharePermissions,
+        expiresAtMs: Long? = null,
+        tenantId: String? = currentTenantId(),
+        sshAccount: String? = null,
+    ): RpcResult<DeviceShareGrant> {
+        val params = MeshHarborRpcPayloads.buildShareCreateParams(
+            tenantId = tenantId,
+            agentId = agentId,
+            targetEmail = targetEmail,
+            permissions = permissions,
+            expiresAtMs = expiresAtMs,
+            sshAccount = sshAccount,
+        )
+        return when (val res = invokeRpcRaw("shares.create", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val obj = res.value as? JSONObject ?: JSONObject()
+                val grant = DeviceShareGrant.fromJson(obj.optJSONObject("share") ?: obj)
+                refreshShares(tenantId)
+                RpcResult.Ok(grant)
+            }
+        }
+    }
+
+    suspend fun revokeShare(shareId: String, tenantId: String? = currentTenantId()): RpcResult<Unit> {
+        val params = JSONObject().apply {
+            tenantId?.takeIf { it.isNotBlank() }?.let { put("tenant_id", it) }
+            put("share_id", shareId)
+        }
+        return when (val res = invokeRpcRaw("shares.revoke", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                refreshShares(tenantId)
+                RpcResult.Ok(Unit)
+            }
+        }
+    }
+
+    suspend fun refreshTemporaryInvites(tenantId: String? = currentTenantId()): RpcResult<List<TemporaryInviteRecord>> {
+        val params = JSONObject().apply {
+            tenantId?.takeIf { it.isNotBlank() }?.let { put("tenant_id", it) }
+        }
+        return when (val res = invokeRpcRaw("shares.invites_list", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val arr = extractArray(res.value, "invites", "items")
+                val list = buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(TemporaryInviteRecord.fromJson(it)) }
+                    }
+                }
+                _temporaryInvites.value = list
+                RpcResult.Ok(list)
+            }
+        }
+    }
+
+    suspend fun createTemporaryInvite(
+        agentId: String,
+        permissions: SharePermissions,
+        expiresInSecs: Long,
+        tenantId: String? = currentTenantId(),
+    ): RpcResult<TemporaryInviteRecord> {
+        val params = MeshHarborRpcPayloads.buildInviteCreateParams(
+            tenantId = tenantId,
+            agentId = agentId,
+            permissions = permissions,
+            expiresInSecs = expiresInSecs,
+        )
+        return when (val res = invokeRpcRaw("shares.invites_create", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val obj = res.value as? JSONObject ?: JSONObject()
+                val invite = TemporaryInviteRecord.fromJson(obj.optJSONObject("invite") ?: obj)
+                refreshTemporaryInvites(tenantId)
+                RpcResult.Ok(invite)
+            }
+        }
+    }
+
+    suspend fun revokeTemporaryInvite(inviteId: String, tenantId: String? = currentTenantId()): RpcResult<Unit> {
+        val params = JSONObject().apply {
+            tenantId?.takeIf { it.isNotBlank() }?.let { put("tenant_id", it) }
+            put("invite_id", inviteId)
+        }
+        return when (val res = invokeRpcRaw("shares.invites_revoke", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                refreshTemporaryInvites(tenantId)
+                RpcResult.Ok(Unit)
+            }
+        }
+    }
+
+    // 3. Quick Drop (M9)
+
+    suspend fun refreshQuickDropConfig(): RpcResult<QuickDropConfig> {
+        val startEpoch = currentAccountEpoch()
+        val startAccountId = _activeAccount.value?.id.orEmpty()
+        if (isAccountTransitionInProgress() || !isAccountIdentityAuthoritative() || startAccountId.isBlank()) {
+            return RpcResult.Err("Account transition in progress or signed out")
+        }
+        return when (val res = invokeRpcRaw("quickdrop.config_get")) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val cfg = QuickDropConfig.fromJson(
+                    res.value as? JSONObject,
+                    originAccountId = startAccountId,
+                    originAccountEpoch = startEpoch,
+                )
+                // Fence publication against stale account epochs/identities so old pending_requests
+                // never repopulate state after account switch/logout (P1-04, P1-11).
+                if (
+                    currentAccountEpoch() == startEpoch &&
+                    !isAccountTransitionInProgress() &&
+                    isAccountIdentityAuthoritative() &&
+                    _activeAccount.value?.id == startAccountId
+                ) {
+                    _quickDropConfig.value = cfg
+                }
+                RpcResult.Ok(cfg)
+            }
+        }
+    }
+
+    suspend fun updateQuickDropConfig(
+        downloadDir: String? = null,
+        autoAcceptOwnDevices: Boolean? = null,
+        maxFileBytes: Long? = null,
+    ): RpcResult<QuickDropConfig> {
+        val startEpoch = currentAccountEpoch()
+        val startAccountId = _activeAccount.value?.id.orEmpty()
+        if (isAccountTransitionInProgress() || !isAccountIdentityAuthoritative() || startAccountId.isBlank()) {
+            return RpcResult.Err("Account transition in progress or signed out")
+        }
+        val params = JSONObject().apply {
+            downloadDir?.let { put("download_dir", it) }
+            autoAcceptOwnDevices?.let { put("auto_accept_own_devices", it) }
+            maxFileBytes?.let { put("max_file_bytes", it) }
+        }
+        return when (val res = invokeRpcRaw("quickdrop.config_set", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val cfg = QuickDropConfig.fromJson(
+                    res.value as? JSONObject,
+                    originAccountId = startAccountId,
+                    originAccountEpoch = startEpoch,
+                )
+                if (
+                    currentAccountEpoch() == startEpoch &&
+                    !isAccountTransitionInProgress() &&
+                    isAccountIdentityAuthoritative() &&
+                    _activeAccount.value?.id == startAccountId
+                ) {
+                    _quickDropConfig.value = cfg
+                }
+                RpcResult.Ok(cfg)
+            }
+        }
+    }
+
+    suspend fun quickDropSend(
+        targetDeviceId: String,
+        kind: String,
+        text: String? = null,
+        filePath: String? = null,
+        filename: String? = null,
+        inlineContentB64: String? = null,
+        sha256: String? = null,
+        sizeBytes: Long? = null,
+        transferId: String? = null,
+        expectedAccountId: String? = null,
+        expectedEpoch: Long? = null,
+    ): RpcResult<QuickDropTransferStatus> {
+        val effectiveEpoch = expectedEpoch ?: currentAccountEpoch()
+        val effectiveAccountId = expectedAccountId ?: _activeAccount.value?.id
+        if (effectiveAccountId.isNullOrBlank()) {
+            return RpcResult.Err("Active account mismatch before quickdrop.send")
+        }
+        val params = MeshHarborRpcPayloads.buildQuickDropSendParams(
+            targetDeviceId = targetDeviceId,
+            kind = kind,
+            text = text,
+            filePath = filePath,
+            filename = filename,
+            inlineContentB64 = inlineContentB64,
+            sha256 = sha256,
+            sizeBytes = sizeBytes,
+            transferId = transferId,
+        )
+        return when (
+            val res = invokeRpcRawAccountScoped(
+                method = "quickdrop.send",
+                params = params,
+                expectedAccountId = effectiveAccountId,
+                expectedEpoch = effectiveEpoch,
+            )
+        ) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> RpcResult.Ok(QuickDropTransferStatus.fromJson(res.value as? JSONObject))
+        }
+    }
+
+    /**
+     * Resumes chunked upload for a deferred `> 4 MiB` transfer using the exact live Rust
+     * dispatcher RPC `quickdrop.resume_chunks` with `{"transfer_id": transferId}` (P1-06).
+     * Never falls back to a bogus `quickdrop.send(..., resume=true)` offer.
+     */
+    suspend fun quickDropResumeChunks(
+        transferId: String,
+        expectedAccountId: String? = null,
+        expectedEpoch: Long? = null,
+    ): RpcResult<QuickDropTransferStatus> {
+        val effectiveEpoch = expectedEpoch ?: currentAccountEpoch()
+        val effectiveAccountId = expectedAccountId ?: _activeAccount.value?.id
+        if (effectiveAccountId.isNullOrBlank()) {
+            return RpcResult.Err("Active account mismatch before quickdrop.resume_chunks")
+        }
+        val params = MeshHarborRpcPayloads.buildQuickDropResumeChunksParams(transferId)
+        return when (
+            val res = invokeRpcRawAccountScoped(
+                method = "quickdrop.resume_chunks",
+                params = params,
+                expectedAccountId = effectiveAccountId,
+                expectedEpoch = effectiveEpoch,
+                preDispatchGuard = {
+                    // Atomically synchronize resume dispatch with live streaming observations
+                    // inside `accountDispatchLock.readLock()` before entering native FFI so a
+                    // concurrent streaming event arriving right after executor entry guard
+                    // can NEVER race a competing `resume_chunks` (P1-R5-02).
+                    synchronized(quickDropStreamingObservedTransferIds) {
+                        if (quickDropStreamingObservedTransferIds.contains(transferId)) {
+                            "no pending chunked transfer: streaming already observed for $transferId"
+                        } else {
+                            quickDropAcceptedTransferIds.remove(transferId)
+                            val protectedIds = quickDropQueueStore.listJobs()
+                                .asSequence()
+                                .filter { !it.status.isTerminal }
+                                .mapNotNull { it.transferId }
+                                .toSet()
+                            while (quickDropStreamingObservedTransferIds.size >= 4096) {
+                                val victim = quickDropStreamingObservedTransferIds.firstOrNull {
+                                    it !in protectedIds
+                                } ?: break
+                                quickDropStreamingObservedTransferIds.remove(victim)
+                            }
+                            quickDropStreamingObservedTransferIds.add(transferId)
+                            null
+                        }
+                    }
+                },
+            )
+        ) {
+            is RpcResult.Ok -> RpcResult.Ok(QuickDropTransferStatus.fromJson(res.value as? JSONObject))
             is RpcResult.Err -> res
         }
     }
 
-    fun stopRemoteViewerAsync() {
+    suspend fun quickDropStatus(transferId: String): RpcResult<QuickDropTransferStatus> {
+        val params = JSONObject().put("transfer_id", transferId)
+        return when (val res = invokeRpcRaw("quickdrop.status", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> RpcResult.Ok(QuickDropTransferStatus.fromJson(res.value as? JSONObject))
+        }
+    }
+
+    suspend fun quickDropRespond(
+        transferId: String,
+        accept: Boolean,
+        expectedAccountId: String,
+        expectedEpoch: Long,
+        targetDeviceId: String? = null,
+        kind: String? = null,
+    ): RpcResult<QuickDropTransferStatus> {
+        if (expectedAccountId.isBlank() || expectedEpoch <= 0L) {
+            return RpcResult.Err("Missing originating account binding before quickdrop.respond")
+        }
+        val params = JSONObject().apply {
+            put("transfer_id", transferId)
+            put("accept", accept)
+            targetDeviceId?.takeIf { it.isNotBlank() }?.let { put("target_device_id", it) }
+            kind?.takeIf { it.isNotBlank() }?.let { put("kind", it) }
+        }
+        return when (
+            val res = invokeRpcRawAccountScoped(
+                method = "quickdrop.respond",
+                params = params,
+                expectedAccountId = expectedAccountId,
+                expectedEpoch = expectedEpoch,
+            )
+        ) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val rawObj = res.value as? JSONObject ?: JSONObject()
+                val status = QuickDropTransferStatus.fromJson(rawObj)
+                if (accept && status.transferId.isNotBlank() && status.isVerifiedIncomingCompletion()) {
+                    recordIncomingQuickDropStatus(status, rawObj, expectedEpoch = expectedEpoch)
+                }
+                refreshQuickDropConfig()
+                RpcResult.Ok(status)
+            }
+        }
+    }
+
+    suspend fun quickDropCancel(
+        transferId: String,
+        targetDeviceId: String? = null,
+        kind: String? = null,
+    ): RpcResult<QuickDropTransferStatus> {
+        val params = JSONObject().apply {
+            put("transfer_id", transferId)
+            targetDeviceId?.takeIf { it.isNotBlank() }?.let { put("target_device_id", it) }
+            kind?.takeIf { it.isNotBlank() }?.let { put("kind", it) }
+        }
+        return when (val res = invokeRpcRaw("quickdrop.cancel", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> RpcResult.Ok(QuickDropTransferStatus.fromJson(res.value as? JSONObject))
+        }
+    }
+
+    // 4. Universal Encrypted Clipboard (M15, Single Toggle)
+
+    suspend fun refreshClipboardConfig(): RpcResult<ClipboardSyncConfig> {
+        val capturedEpoch = currentAccountEpoch()
+        return when (val res = invokeRpcRaw("clipboard.config_get")) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val cfg = ClipboardSyncConfig.fromJson(res.value as? JSONObject)
+                if (
+                    currentAccountEpoch() == capturedEpoch &&
+                    !isAccountTransitionInProgress() &&
+                    isAccountIdentityAuthoritative() &&
+                    _activeAccount.value != null
+                ) {
+                    _clipboardConfig.value = cfg
+                }
+                RpcResult.Ok(cfg)
+            }
+        }
+    }
+
+    suspend fun setClipboardConfig(
+        enabled: Boolean,
+        skipConcealed: Boolean = _clipboardConfig.value.skipConcealed,
+    ): RpcResult<ClipboardSyncConfig> {
+        val capturedEpoch = currentAccountEpoch()
+        val next = ClipboardSyncConfig(
+            enabled = enabled,
+            skipConcealed = skipConcealed,
+            maxItemBytes = _clipboardConfig.value.maxItemBytes,
+        )
+        _clipboardConfig.value = next
+        return when (val res = invokeRpcRaw("clipboard.config_set", next.toSetParams())) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val updated = ClipboardSyncConfig.fromJson(res.value as? JSONObject)
+                if (currentAccountEpoch() == capturedEpoch) {
+                    _clipboardConfig.value = updated
+                }
+                RpcResult.Ok(updated)
+            }
+        }
+    }
+
+    suspend fun pushClipboardText(
+        text: String,
+        concealed: Boolean = false,
+        sha256: String? = null,
+        expectedEpoch: Long = currentAccountEpoch(),
+        expectedAccountId: String? = null,
+        replacesSystemClipboard: Boolean = true,
+    ): RpcResult<ClipboardPushResult> {
+        val effectiveAccountId = expectedAccountId ?: _activeAccount.value?.id
+        if (effectiveAccountId.isNullOrBlank()) {
+            return RpcResult.Err("Account transition in progress or signed out")
+        }
+        val digest = sha256?.trim()?.lowercase()?.ifEmpty { null }
+            ?: UniversalClipboardManager.sha256Hex(text)
+        val params = MeshHarborRpcPayloads.buildClipboardPushParams(
+            contentType = "text/plain",
+            text = text,
+            sha256 = digest,
+            concealed = concealed,
+        )
+        return when (
+            val res = invokeRpcRawAccountScoped(
+                method = "clipboard.push",
+                params = params,
+                expectedAccountId = effectiveAccountId,
+                expectedEpoch = expectedEpoch,
+            )
+        ) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val pushRes = ClipboardPushResult.fromJson(res.value as? JSONObject)
+                if (pushRes.ok && !pushRes.skippedConcealed && currentAccountEpoch() == expectedEpoch) {
+                    universalClipboard.recordLocalPushed(
+                        sha256 = pushRes.sha256 ?: digest,
+                        expectedEpoch = expectedEpoch,
+                        replacesSystemClipboard = replacesSystemClipboard,
+                    )
+                }
+                RpcResult.Ok(pushRes)
+            }
+        }
+    }
+
+    suspend fun refreshClipboardHistory(limit: Int = 20): RpcResult<List<ClipboardHistoryItem>> {
+        val capturedEpoch = currentAccountEpoch()
+        val params = JSONObject().put("limit", limit.coerceIn(1, 100))
+        return when (val res = invokeRpcRaw("clipboard.history", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                // Reject stale async history responses after account switch, logout, or unverified identity (P1-11).
+                if (currentAccountEpoch() != capturedEpoch || _activeAccount.value == null || !isAccountIdentityAuthoritative()) {
+                    return RpcResult.Ok(emptyList())
+                }
+                val cfg = _clipboardConfig.value
+                val arr = extractArray(res.value, "items", "history")
+                val list = buildList {
+                    for (i in 0 until arr.length()) {
+                        val item = ClipboardHistoryItem.fromJson(arr.optJSONObject(i)) ?: continue
+                        if (item.concealed && cfg.skipConcealed) continue
+                        add(item)
+                    }
+                }
+                if (currentAccountEpoch() != capturedEpoch || _activeAccount.value == null || !isAccountIdentityAuthoritative()) {
+                    return RpcResult.Ok(emptyList())
+                }
+                _clipboardHistory.value = list
+                RpcResult.Ok(list)
+            }
+        }
+    }
+
+    suspend fun pullLatestClipboard(): RpcResult<ClipboardHistoryItem?> {
+        val capturedEpoch = currentAccountEpoch()
+        return when (val res = invokeRpcRaw("clipboard.pull_latest")) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                // Reject stale pull response after account switch, logout, or unverified identity (P1-11).
+                if (currentAccountEpoch() != capturedEpoch || _activeAccount.value == null || !isAccountIdentityAuthoritative()) {
+                    return RpcResult.Ok(null)
+                }
+                val obj = res.value as? JSONObject
+                val item = ClipboardHistoryItem.fromJson(obj?.optJSONObject("item") ?: obj)
+                if (item != null && item.concealed && _clipboardConfig.value.skipConcealed) {
+                    return RpcResult.Ok(null)
+                }
+                RpcResult.Ok(item)
+            }
+        }
+    }
+
+    suspend fun clearClipboardHistory(): RpcResult<Unit> {
+        return when (val res = invokeRpcRaw("clipboard.clear")) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                _clipboardHistory.value = emptyList()
+                universalClipboard.reset()
+                RpcResult.Ok(Unit)
+            }
+        }
+    }
+
+    /**
+     * Reads Android primary clipboard (MUST be called when an Activity has window focus on API 29+)
+     * and pushes text to MeshHarbor if Universal Clipboard is enabled, content changed, and
+     * item is NOT marked sensitive (`ClipDescription.EXTRA_IS_SENSITIVE`).
+     */
+    suspend fun syncLocalClipboardToMesh(
+        context: Context,
+        forcePush: Boolean = false,
+    ): RpcResult<ClipboardPushResult?> {
+        val startEpoch = currentAccountEpoch()
+        val startAccountId = _activeAccount.value?.id
+        if (isAccountTransitionInProgress() || !isAccountIdentityAuthoritative() || startAccountId.isNullOrBlank()) return RpcResult.Ok(null)
+        val cfg = _clipboardConfig.value
+        if (!cfg.enabled && !forcePush) return RpcResult.Ok(null)
+        val cm = context.getSystemService(ClipboardManager::class.java)
+            ?: return RpcResult.Ok(null)
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return RpcResult.Ok(null)
+        if (clip.itemCount <= 0) return RpcResult.Ok(null)
+
+        val extras = clip.description?.extras
+        val isSensitive = if (extras == null) {
+            false
+        } else {
+            val api33 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false)
+            } else {
+                false
+            }
+            api33 || UniversalClipboardManager.hasSensitiveFlag { key -> extras.getBoolean(key, false) }
+        }
+        val text = runCatching { clip.getItemAt(0)?.coerceToText(context)?.toString() }.getOrNull()
+        val decision = universalClipboard.evaluateLocalPush(
+            config = cfg,
+            text = text,
+            isSensitive = isSensitive,
+            forcePush = forcePush,
+            expectedEpoch = startEpoch,
+            fromSystemClipboard = true,
+        )
+        if (!decision.shouldPush || text == null || decision.sha256 == null) {
+            if (decision.skipReason == "sensitive_skipped") {
+                appendLog("DEBUG", "Clipboard", "Skipped sensitive Android clipboard item (EXTRA_IS_SENSITIVE)")
+            } else if (decision.skipReason == "account_switch_baseline") {
+                appendLog("DEBUG", "Clipboard", "Captured/suppressed pre-switch OS clipboard baseline without uploading (P1-12)")
+            }
+            return RpcResult.Ok(null)
+        }
+        if (isAccountTransitionInProgress() || !isAccountIdentityAuthoritative() || currentAccountEpoch() != startEpoch) {
+            return RpcResult.Ok(null)
+        }
+        return when (
+            val res = pushClipboardText(
+                text = text,
+                concealed = isSensitive,
+                sha256 = decision.sha256,
+                expectedEpoch = startEpoch,
+                expectedAccountId = startAccountId,
+                replacesSystemClipboard = true,
+            )
+        ) {
+            is RpcResult.Ok -> RpcResult.Ok(res.value)
+            is RpcResult.Err -> res
+        }
+    }
+
+    /**
+     * Writes an incoming PC -> Android `clipboard_synced` item into Android `ClipboardManager`
+     * with strict non-zero `accountEpoch` enforcement and OS-level `EXTRA_IS_SENSITIVE` metadata
+     * preservation for allowed concealed items (P1-11, P1-12).
+     */
+    suspend fun applyRemoteClipboardToAndroid(
+        context: Context,
+        event: ClipboardSyncEvent,
+    ): Boolean {
+        if (!event.contentType.startsWith("text/")) return false
+        if (isAccountTransitionInProgress() || !isAccountIdentityAuthoritative() || _activeAccount.value == null) return false
+        val capturedEpoch = currentAccountEpoch()
+        // Strict epoch fencing with ZERO epoch-0 exemption (P1-11).
+        if (event.accountEpoch <= 0L || event.accountEpoch != capturedEpoch) return false
+        val cfg = _clipboardConfig.value
+        val decision = universalClipboard.evaluateRemoteIncoming(
+            config = cfg,
+            text = event.text,
+            providedSha256 = event.sha256,
+            concealed = event.concealed,
+            eventEpoch = event.accountEpoch,
+        )
+        if (!decision.shouldApply || event.text == null || decision.sha256 == null) {
+            return false
+        }
+        val applied = withContext(Dispatchers.Main) {
+            if (isAccountTransitionInProgress() || currentAccountEpoch() != capturedEpoch) return@withContext false
+            runCatching {
+                val cm = context.getSystemService(ClipboardManager::class.java) ?: return@runCatching false
+                val clip = ClipData.newPlainText("MeshHarbor Clipboard", event.text)
+                // Preserve Android OS-level sensitivity metadata for allowed concealed items (P1-12).
+                if (event.concealed) {
+                    val extras = PersistableBundle().apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                        } else {
+                            putBoolean(UniversalClipboardManager.LEGACY_EXTRA_IS_SENSITIVE, true)
+                        }
+                        putBoolean(UniversalClipboardManager.EXTRA_CONCEALED, true)
+                    }
+                    clip.description.extras = extras
+                }
+                cm.setPrimaryClip(clip)
+                true
+            }.getOrDefault(false)
+        }
+        if (applied && !isAccountTransitionInProgress() && currentAccountEpoch() == capturedEpoch) {
+            universalClipboard.recordRemoteApplied(decision.sha256, expectedEpoch = capturedEpoch)
+            appendLog(
+                "INFO",
+                "Clipboard",
+                "Applied remote clipboard (${event.text.length} chars, concealed=${event.concealed}, sha=${decision.sha256.take(8)})",
+            )
+            return true
+        }
+        return false
+    }
+
+    // 5. Wake-on-LAN & Safe Power Control (M16)
+
+    suspend fun wakeDeviceOnLan(
+        agentId: String,
+        mac: String? = null,
+        broadcastIp: String? = null,
+        port: Int? = null,
+        tenantId: String? = currentTenantId(),
+    ): RpcResult<WolWakeResult> {
+        if (port != null && !MeshHarborRpcPayloads.isValidWolPort(port)) {
+            return RpcResult.Err("WoL UDP port must be 7 or 9, got $port")
+        }
+        val params = MeshHarborRpcPayloads.buildWolWakeParams(
+            tenantId = tenantId,
+            agentId = agentId,
+            mac = mac,
+            broadcastIp = broadcastIp,
+            port = port,
+        )
+        return when (val res = invokeRpcRaw("wol.wake", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val wakeRes = WolWakeResult.fromJson(res.value as? JSONObject)
+                appendLog("INFO", "WoL", "Sent Wake-on-LAN to $agentId (relay=${wakeRes.relayAgentId ?: "auto"})")
+                RpcResult.Ok(wakeRes)
+            }
+        }
+    }
+
+    suspend fun controlDevicePower(
+        agentId: String,
+        action: DevicePowerAction,
+        confirm: Boolean,
+        tenantId: String? = currentTenantId(),
+    ): RpcResult<DevicePowerResult> {
+        if (!confirm) {
+            return RpcResult.Err("Power action requires explicit confirmation")
+        }
+        val params = MeshHarborRpcPayloads.buildDevicePowerParams(
+            tenantId = tenantId,
+            agentId = agentId,
+            action = action,
+            confirm = true,
+        )
+        return when (val res = invokeRpcRaw("devices.power", params)) {
+            is RpcResult.Err -> res
+            is RpcResult.Ok -> {
+                val powerRes = DevicePowerResult.fromJson(res.value as? JSONObject)
+                appendLog("INFO", "Power", "Executed devices.power(${action.wire}) on $agentId")
+                RpcResult.Ok(powerRes)
+            }
+        }
+    }
+
+    suspend fun stopRemoteViewer(
+        sessionId: String? = null,
+        ownerToken: Long? = null,
+    ): RpcResult<Unit> = withContext(NonCancellable) {
+        if (ownerToken != null) {
+            stoppedViewerTokens.add(ownerToken)
+        }
+        viewerLifecycleMutex.withLock {
+            val currentToken = activeViewerSessionOwnerToken.get()
+            val latestToken = latestViewerOwnerToken.get()
+            val currentSid = activeViewerSessionId.get()
+
+            // Strict session/owner scoping (P1-16): delayed teardown of Viewer A MUST NEVER
+            // stop Viewer B or reset Viewer B's Android state!
+            if (ownerToken != null && latestToken != ownerToken && currentToken != ownerToken) {
+                appendLog("DEBUG", "RemoteViewer", "Skipping stale stop for ownerToken=$ownerToken (latest=$latestToken)")
+                return@withLock RpcResult.Ok(Unit)
+            }
+            if (!sessionId.isNullOrBlank() && !currentSid.isNullOrBlank() && currentSid != sessionId) {
+                appendLog("DEBUG", "RemoteViewer", "Skipping stale stop for session=$sessionId (active=$currentSid)")
+                return@withLock RpcResult.Ok(Unit)
+            }
+
+            val effectiveSid = sessionId?.takeIf { it.isNotBlank() } ?: currentSid
+            val res = invokeRpcRaw("rc.stop_viewer", MeshHarborRpcPayloads.buildStopViewerParams(effectiveSid))
+            val stopResp = if (res is RpcResult.Ok) {
+                StopViewerResponse.fromJson(res.value as? JSONObject)
+            } else {
+                null
+            }
+            // P1-16: Parse `stopped: false` + `reason: "session_mismatch"` from `rc.stop_viewer`
+            // and NEVER reset local viewer state when Rust reports a session mismatch!
+            if (stopResp?.isSessionMismatch == true) {
+                appendLog(
+                    "INFO",
+                    "RemoteViewer",
+                    "Preserving active viewer state: rc.stop_viewer returned session_mismatch (requested=${effectiveSid ?: "any"}, active=${stopResp.activeSessionId ?: "unknown"})",
+                )
+                return@withLock RpcResult.Ok(Unit)
+            }
+            val shouldReset = stopResp?.shouldResetLocalViewerState(
+                requestedOwnerToken = ownerToken,
+                currentOwnerToken = activeViewerSessionOwnerToken.get(),
+                latestOwnerToken = latestViewerOwnerToken.get(),
+            ) ?: (ownerToken == null || activeViewerSessionOwnerToken.get() == ownerToken || latestViewerOwnerToken.get() == ownerToken)
+
+            if (shouldReset && (ownerToken == null || activeViewerSessionOwnerToken.get() == ownerToken)) {
+                activeViewerSessionId.set(null)
+                activeViewerSessionOwnerToken.set(0L)
+            }
+            if (shouldReset && (ownerToken == null || latestViewerOwnerToken.get() == ownerToken)) {
+                _remoteViewerState.value = RemoteViewerState(active = false, phase = "idle")
+                disconnectIdleOverlayIfUnused()
+            }
+            appendLog("INFO", "RemoteViewer", "Stopped (session=${effectiveSid ?: "any"}, stopped=${stopResp?.stopped ?: true})")
+            when (res) {
+                is RpcResult.Ok -> RpcResult.Ok(Unit)
+                is RpcResult.Err -> res
+            }
+        }
+    }
+
+    fun stopRemoteViewerAsync(
+        sessionId: String? = null,
+        ownerToken: Long? = null,
+    ) {
+        if (ownerToken != null) {
+            stoppedViewerTokens.add(ownerToken)
+        }
         scope.launch(NonCancellable) {
-            stopRemoteViewer()
+            stopRemoteViewer(sessionId = sessionId, ownerToken = ownerToken)
         }
     }
 
@@ -2056,6 +4101,9 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
 
     fun setAppInForeground(foreground: Boolean) {
         _appInForeground.value = foreground
+        if (foreground) {
+            retryPendingQuickDropWorkerIfNeeded("app_foreground")
+        }
     }
 
     private fun shouldDisconnectIdleOverlay(): Boolean =
@@ -2078,6 +4126,7 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                 lifecycle.addObserver(object : DefaultLifecycleObserver {
                     override fun onStart(owner: LifecycleOwner) {
                         _appInForeground.value = true
+                        retryPendingQuickDropWorkerIfNeeded("process_foreground")
                     }
 
                     override fun onStop(owner: LifecycleOwner) {

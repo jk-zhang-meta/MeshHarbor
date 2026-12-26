@@ -1224,6 +1224,8 @@ fn bump_auth_epoch() -> u64 {
     let next = AUTH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     invalidate_service_probe_cache();
     invalidate_consent_snapshot_cache();
+    crate::native_viewer::stop_all_viewers();
+    crate::route_b_bridge::clear_sensitive_session_caches();
     CONSENT_WATCH_WAKE.notify_one();
     crate::tray::wake_on_auth_epoch_bump();
     next
@@ -10663,7 +10665,10 @@ fn vpn_endpoint_url(server: &str, route: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-async fn vpn_user_access_token(server: &str, force_refresh: bool) -> Result<String, String> {
+pub(crate) async fn vpn_user_access_token(
+    server: &str,
+    force_refresh: bool,
+) -> Result<String, String> {
     if is_sign_out_in_progress() || auth_transition_applying() {
         return Err("Account transition is in progress; sign in again.".to_string());
     }

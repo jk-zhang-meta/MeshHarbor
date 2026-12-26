@@ -15,11 +15,34 @@ import DevicesView from '@/views/devices/DevicesView.vue'
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(), post: vi.fn() }, ApiError: class extends Error {} }))
 vi.mock('@/stores/auth', async () => {
   const { reactive } = await import('vue')
-  const state = reactive({})
+  const state = reactive({
+    user: null as { id: string } | null,
+    isPlatformAdmin: false,
+    isAuthenticated: false,
+    platformActive: false,
+    leavingPlatform: false,
+    platformAccess: null as {
+      eligible: boolean
+      paired: boolean
+      active: boolean
+      tenant_id: string
+      expires_at: number
+      trusted_workspace?: boolean
+    } | null,
+    get isSuperAdminWorkspace() {
+      return Boolean(
+        this.isPlatformAdmin &&
+          this.platformActive &&
+          this.platformAccess?.trusted_workspace === true &&
+          this.platformAccess?.paired,
+      )
+    },
+  })
   return { useAuthStore: () => state }
 })
 vi.mock('@/components/admin/AgentsSection.vue', () => ({ default: { template: '<div data-testid="fleet" />' } }))
 vi.mock('@/views/devices/DeviceInvitations.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('@/api/platformAccounts', () => ({ platformAccountsApi: { list: vi.fn(async () => ({ items: [] })) } }))
 
 const auth = useAuthStore()
 const vuetify = createVuetify({ components, directives })
@@ -42,7 +65,10 @@ function snapshot() {
 async function open(tab = 'managed', tenant = 'org') {
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/tenant/:tenantId/devices', component: DevicesView }],
+    routes: [
+      { path: '/tenant/:tenantId/devices', component: DevicesView },
+      { path: '/tenant/:tenantId/quickdrop', component: { template: '<div />' } },
+    ],
   })
   await router.push(`/tenant/${tenant}/devices?tab=${tab}`)
   await router.isReady()
@@ -61,10 +87,10 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   const expiresAt = Math.floor(Date.now() / 1000) + 900
-  selectPlatformView({ userId: 'operator', tenantId: 'org', expiresAt })
+  selectPlatformView({ userId: 'operator', tenantId: 'org', expiresAt, trusted: true })
   Object.assign(auth, {
     user: { id: 'operator' }, isPlatformAdmin: true, isAuthenticated: true, platformActive: true,
-    platformAccess: { eligible: true, paired: true, active: true, tenant_id: 'org', expires_at: expiresAt },
+    platformAccess: { eligible: true, paired: true, active: true, tenant_id: 'org', expires_at: expiresAt, trusted_workspace: true },
   })
   vi.mocked(api.get).mockResolvedValue(snapshot())
 })
@@ -98,8 +124,10 @@ describe('platform device requests', () => {
     const w = await open('fleet')
     expect(api.get).not.toHaveBeenCalled()
     await w.get('[data-testid="devices-tab-managed"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(api.get).toHaveBeenCalledWith(endpoint, { signal: expect.any(AbortSignal) })
+    })
     await flushPromises()
-    expect(api.get).toHaveBeenCalledWith(endpoint, { signal: expect.any(AbortSignal) })
     expect(w.text()).toContain('待接入')
     expect(w.text()).toContain('Office Mac · macOS')
     expect(w.text()).toContain('到期')

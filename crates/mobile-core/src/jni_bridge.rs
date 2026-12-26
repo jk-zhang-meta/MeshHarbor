@@ -11,7 +11,10 @@ use jni::sys::{JNI_FALSE, jboolean, jint, jlong, jstring};
 use tracing::warn;
 
 use crate::error::MobileError;
-use crate::ffi::{MhMobileHandle, parse_memory_profile, parse_mobile_os};
+use crate::ffi::{
+    MhMobileHandle, lookup_handle, parse_memory_profile, parse_mobile_os, register_handle,
+    unregister_handle,
+};
 use crate::types::{SharedSocketProtector, SocketProtector};
 
 /// Thread-safe JNI callback bridge wrapping `fans.itachi.meshharbor.core.NativeCallbacks`.
@@ -157,12 +160,12 @@ impl SocketProtector for JniSocketProtector {
     }
 }
 
-fn handle_from_jlong<'a>(handle: jlong) -> Option<&'a MhMobileHandle> {
-    if handle == 0 {
+fn handle_from_jlong(handle: jlong) -> Option<Arc<MhMobileHandle>> {
+    if handle <= 0 {
         return None;
     }
-    let ptr = handle as usize as *const MhMobileHandle;
-    unsafe { ptr.as_ref() }
+    let id = usize::try_from(handle as u64).ok()?;
+    lookup_handle(id)
 }
 
 fn read_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
@@ -243,7 +246,7 @@ pub extern "system" fn Java_fans_itachi_meshharbor_core_NativeBridge_create<'loc
                     }));
                 }
 
-                Box::into_raw(Box::new(handle)) as usize as jlong
+                register_handle(handle) as u64 as jlong
             }
             Err(e) => {
                 warn!(%e, "JNI NativeBridge.create failed");
@@ -261,14 +264,16 @@ pub extern "system" fn Java_fans_itachi_meshharbor_core_NativeBridge_destroy<'lo
     _class: JClass<'local>,
     handle: jlong,
 ) {
-    if handle == 0 {
+    if handle <= 0 {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let ptr = handle as usize as *mut MhMobileHandle;
-        let boxed = unsafe { Box::from_raw(ptr) };
-        boxed.shutdown();
-        drop(boxed);
+        if let Ok(id) = usize::try_from(handle as u64)
+            && let Some(h) = unregister_handle(id)
+        {
+            h.shutdown();
+            drop(h);
+        }
     }));
 }
 

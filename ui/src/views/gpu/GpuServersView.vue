@@ -81,6 +81,15 @@
       {{ t('mh.gpu.disabledNotice') }}
     </v-alert>
 
+    <component
+      :is="SuperAdminScopeBar"
+      v-if="showSuperAdminScopeBar && !gpuStore.disabled"
+      :user-id="scopeUserId"
+      :agent-id="scopeAgentId"
+      @update:user-id="(v: string | null) => (scopeUserId = v)"
+      @update:agent-id="(v: string | null) => (scopeAgentId = v)"
+    />
+
     <template v-else>
       <!-- Clickable Instrument Telemetry KPI Ribbon -->
       <div class="nvitop-kpi-ribbon mb-3">
@@ -650,9 +659,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { isSuperAdminBuildEnabled } from '@/platform'
+import { useAgentStore } from '@/stores/agents'
+import { useAuthStore } from '@/stores/auth'
 import { useVisibleClock } from '@/composables/useVisibleClock'
 import {
   GPU_CADENCE_OPTIONS,
@@ -1166,9 +1178,69 @@ async function copyHostFree(h: GpuHostView) {
   }
 }
 
+const authStore = useAuthStore()
+const agentStore = useAgentStore()
+const showSuperAdminScopeBar = computed(
+  () => isSuperAdminBuildEnabled() && authStore.isSuperAdminWorkspace,
+)
+const SuperAdminScopeBar = isSuperAdminBuildEnabled()
+  ? defineAsyncComponent(() => import('@/components/workspace/SuperAdminScopeBar.vue'))
+  : null
+
+function gpuScopeUserFromQuery(q: Record<string, unknown>): string | null {
+  if (q.account_scope === 'guest_only' || q.user_id === '__guest__') return '__guest__'
+  return typeof q.user_id === 'string' && q.user_id.trim() ? q.user_id.trim() : null
+}
+function gpuScopeAgentFromQuery(q: Record<string, unknown>): string | null {
+  const raw = q.agent_id ?? q.device_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+const scopeUserId = ref<string | null>(gpuScopeUserFromQuery(route.query as Record<string, unknown>))
+const scopeAgentId = ref<string | null>(gpuScopeAgentFromQuery(route.query as Record<string, unknown>))
+
+watch(
+  () => route.query,
+  (q) => {
+    scopeUserId.value = gpuScopeUserFromQuery(q as Record<string, unknown>)
+    scopeAgentId.value = gpuScopeAgentFromQuery(q as Record<string, unknown>)
+  },
+)
+
 const filteredHosts = computed(() => {
   const q = (search.value ?? '').trim().toLowerCase()
   const list = gpuStore.hosts.filter((h) => {
+    if (scopeAgentId.value && h.agent_id !== scopeAgentId.value) return false
+    if (showSuperAdminScopeBar.value && scopeUserId.value) {
+      const matchedAgent = agentStore.agents.find((a) => a.id === h.agent_id) as
+        | {
+            owner_user_id?: string | null
+            user_id?: string | null
+            is_guest?: boolean | null
+            guest_enrollment?: boolean | null
+            ephemeral?: boolean | null
+          }
+        | undefined
+      const rawHost = h as unknown as {
+        owner_user_id?: string | null
+        is_guest?: boolean | null
+        ephemeral?: boolean | null
+      }
+      const ownerId = (rawHost.owner_user_id || matchedAgent?.owner_user_id || matchedAgent?.user_id || '').trim()
+      const isGuest = Boolean(
+        rawHost.is_guest ||
+          rawHost.ephemeral ||
+          matchedAgent?.is_guest ||
+          matchedAgent?.guest_enrollment ||
+          matchedAgent?.ephemeral ||
+          !ownerId,
+      )
+      if (scopeUserId.value === '__guest__') {
+        if (!isGuest) return false
+      } else if (isGuest || !ownerId || ownerId !== scopeUserId.value) {
+        return false
+      }
+    }
     const offline = isHostOffline(h)
     if (stateFilter.value === 'invited' && h.source !== 'invited') return false
     if (stateFilter.value === 'shared' && h.source !== 'shared') return false

@@ -44,10 +44,12 @@ mod event_stream;
 mod first_run;
 mod globe_url;
 mod localapi_pool;
+mod native_viewer;
 mod panels;
 #[cfg(target_os = "linux")]
 mod pin;
 mod pmtiles_proxy;
+mod route_b_bridge;
 mod singleton;
 mod tray;
 mod tray_i18n;
@@ -217,11 +219,6 @@ fn main() {
             commands::cmd_get_pending_consents,
             commands::cmd_rc_sessions,
             commands::cmd_rc_disconnect,
-            commands::cmd_tunnels_view,
-            commands::cmd_route_add,
-            commands::cmd_route_update,
-            commands::cmd_route_remove,
-            commands::cmd_route_set_enabled,
             commands::cmd_config_cleanup,
             commands::cmd_config_entries,
             commands::cmd_config_set,
@@ -233,8 +230,6 @@ fn main() {
             commands::cmd_tail_log,
             commands::cmd_open_remote,
             commands::cmd_open_shared_remote,
-            commands::cmd_open_meshharbor,
-            commands::cmd_open_account,
             commands::open_network_globe,
             pmtiles_proxy::cmd_pmtiles_range,
             // FR-85 — the Recordings view.
@@ -312,7 +307,50 @@ fn main() {
             // Pillar 1 — Two-tier tray window lifecycle coordinator IPC.
             window_mgr::cmd_window_ready,
             window_mgr::cmd_report_main_route,
+            window_mgr::cmd_allocate_doc_gen,
             window_mgr::cmd_set_lifecycle_lease,
+            // MeshHarbor 8.0 Route-B EventHub, Native Viewer & Domain-Typed Bridge IPC.
+            event_stream::cmd_event_hub_subscribe,
+            native_viewer::cmd_launch_native_viewer,
+            native_viewer::cmd_stop_native_viewer,
+            route_b_bridge::cmd_vpn_app_rules_get,
+            route_b_bridge::cmd_vpn_app_rules_set,
+            route_b_bridge::cmd_vpn_game_boost_get,
+            route_b_bridge::cmd_vpn_game_boost_set,
+            route_b_bridge::cmd_vpn_game_boost_probe,
+            route_b_bridge::cmd_quick_drop_config_get,
+            route_b_bridge::cmd_quick_drop_config_set,
+            route_b_bridge::cmd_quick_drop_send,
+            route_b_bridge::cmd_quick_drop_status,
+            route_b_bridge::cmd_quick_drop_respond,
+            route_b_bridge::cmd_quick_drop_cancel,
+            route_b_bridge::cmd_quick_drop_pick_file,
+            route_b_bridge::cmd_clipboard_config_get,
+            route_b_bridge::cmd_clipboard_config_set,
+            route_b_bridge::cmd_clipboard_history,
+            route_b_bridge::cmd_clipboard_push,
+            route_b_bridge::cmd_clipboard_apply,
+            route_b_bridge::cmd_forwards_list,
+            route_b_bridge::cmd_forwards_create,
+            route_b_bridge::cmd_forwards_delete,
+            route_b_bridge::cmd_forwards_open_url,
+            route_b_bridge::cmd_device_tags_set,
+            route_b_bridge::cmd_agents_batch_upgrade,
+            route_b_bridge::cmd_snippets_list,
+            route_b_bridge::cmd_snippets_save,
+            route_b_bridge::cmd_snippets_delete,
+            route_b_bridge::cmd_alerts_rules_list,
+            route_b_bridge::cmd_alerts_rules_create,
+            route_b_bridge::cmd_alerts_rules_patch,
+            route_b_bridge::cmd_alerts_rules_delete,
+            route_b_bridge::cmd_alerts_events_list,
+            route_b_bridge::cmd_remote_device_vpn_snapshot,
+            route_b_bridge::cmd_remote_device_vpn_command,
+            route_b_bridge::cmd_router_lan_policy_get,
+            route_b_bridge::cmd_router_lan_policy_set,
+            route_b_bridge::cmd_router_shellcrash_preview,
+            route_b_bridge::cmd_agent_wol,
+            route_b_bridge::cmd_agent_power,
         ])
         .on_window_event(|window, event| {
             // Close-to-hide (Tier 1 warm hide -> Tier 2 90 s safe eviction):
@@ -427,6 +465,8 @@ fn main() {
                 }
             }
             tauri::RunEvent::Exit => {
+                native_viewer::stop_all_viewers();
+                route_b_bridge::clear_sensitive_session_caches();
                 singleton::clear_own_instance_record();
             }
             _ => {

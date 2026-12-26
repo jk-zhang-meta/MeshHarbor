@@ -187,10 +187,20 @@ struct InviteRedeemResp {
     gpu_server: bool,
 }
 
-/// Build the shared reqwest HTTP client configured with pure-Rust ring TLS + webpki roots.
-pub fn build_http_client() -> Result<reqwest::Client> {
+/// Centralized FR-135 compliant HTTP client builder for `mobile-core`:
+/// installs rustls ring provider and strictly calls `.no_proxy()` so OS system
+/// proxies / `HTTP(S)_PROXY` never loop control-plane or subscription traffic
+/// back through a local proxy tunnel.
+pub fn build_http_client_builder() -> reqwest::ClientBuilder {
     ensure_crypto_provider();
-    reqwest::Client::builder()
+    // fr-135: allowed — mobile-core centralized no_proxy() builder (does not link meshharbor-node-core to stay < 50 MiB on iOS Tunnel).
+    reqwest::Client::builder().no_proxy()
+}
+
+/// Build the shared reqwest HTTP client configured with pure-Rust ring TLS + webpki roots
+/// and strict FR-135 `.no_proxy()` protection.
+pub fn build_http_client() -> Result<reqwest::Client> {
+    build_http_client_builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .user_agent(format!("MeshHarborMobile/{MOBILE_AGENT_VERSION}"))

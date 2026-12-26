@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 import { looksSignedIn } from '@/api/session'
 import { currentPlatformView, platformHistoryHint, rememberPlatformView } from '@/api/platformView'
+import { currentBuildTarget, getPlatformAdapter, isSuperAdminBuildEnabled, isTauriRuntime } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import { useTenantStore } from '@/stores/tenant'
@@ -15,6 +16,8 @@ declare module 'vue-router' {
     auth?: boolean
     /** A page for the signed-out state (login, landing, …). */
     guest?: boolean
+    /** Desktop offline-first route operable via local daemon without cloud session. */
+    offlineLocal?: boolean
     /** FR-69 P9 — the server module this route belongs to. Absent on every
      *  core route; children inherit it through `to.matched`, so a `network`
      *  section needs no meta of its own. */
@@ -37,6 +40,69 @@ declare module 'vue-router' {
 /** Lightweight leaf component for child routes whose tab bodies are rendered
  *  by their parent panel (`NetworkPanel`, `OrganizationPanel`). */
 const TabRouteSlot = { render: () => null }
+
+const isDesktopBuild = currentBuildTarget() === 'desktop'
+const superAdminBuild = isSuperAdminBuildEnabled()
+
+const loadVpnView = () =>
+  isDesktopBuild
+    ? import('@/views/vpn/DesktopVpnView.vue')
+    : import('@/views/vpn/VpnView.vue')
+
+const superAdminRootChildren: RouteRecordRaw[] = superAdminBuild
+  ? [
+      {
+        // Flat Platform Accounts console — PersonalWeb Super-Admin (trusted_workspace) ONLY.
+        path: 'accounts',
+        name: 'platform-accounts',
+        component: () => import('@/views/admin/PlatformAccountsView.vue'),
+        meta: { titleKey: 'mh.nav.accounts' },
+      },
+      {
+        // Global, not tenant membership. Redirects Super-Admin to unified Accounts view.
+        path: 'account-approval',
+        name: 'account-approval',
+        component: () => import('@/views/account/AccountApprovalView.vue'),
+        meta: { titleKey: 'mh.nav.accountApprovals' },
+      },
+      {
+        // Stats PR-4 — platform-operator observability (relay fleet, orgs).
+        // Client-gated by user.is_platform_admin; the server 404s everyone else.
+        path: 'observability',
+        name: 'observability',
+        component: () => import('@/views/observability/ObservabilityView.vue'),
+        meta: { titleKey: 'nav.observability' },
+      },
+    ]
+  : []
+
+const superAdminTenantChildren: RouteRecordRaw[] = superAdminBuild
+  ? [
+      {
+        // Organization console, including the owner's access grants.
+        // Legacy `/admin/roles` bookmarks redirect cleanly to Members.
+        path: 'admin',
+        redirect: { name: 'admin-members' },
+        component: () => import('@/views/admin/OrganizationPanel.vue'),
+        meta: { titleKey: 'mh.org.title' },
+        children: [
+          { path: 'members',  name: 'admin-members',  component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.membersInvites' } },
+          {
+            path: 'roles',
+            name: 'admin-roles',
+            redirect: (to) => ({ name: 'admin-members', params: to.params, query: to.query }),
+          },
+          { path: 'settings', name: 'admin-settings', component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.policies' } },
+          { path: 'grants', name: 'admin-grants', component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.grants' } },
+          { path: 'agents',          redirect: { name: 'devices' } },
+          { path: 'tunnel-clients',  redirect: { name: 'devices' } },
+          { path: 'tunnel-policies', redirect: { name: 'network-acl' } },
+          { path: 'subnet-routes',   redirect: { name: 'network-routing' } },
+          { path: 'magic-dns',       redirect: { name: 'network-routing' } },
+        ],
+      },
+    ]
+  : []
 
 const routes: RouteRecordRaw[] = [
   {
@@ -144,11 +210,41 @@ const routes: RouteRecordRaw[] = [
         meta: { titleKey: 'mh.nav.myDevices' },
       },
       {
-        // Smart Mesh VPN shortcut route — renders using the active tenant or tenant param.
+        // Smart Mesh VPN shortcut route — renders local MetaCubeXD on Desktop or Web VPN view.
         path: 'vpn',
         name: 'vpn-shortcut',
-        component: () => import('@/views/vpn/VpnView.vue'),
-        meta: { module: 'network', titleKey: 'nav.vpn' },
+        component: loadVpnView,
+        meta: { module: 'network', offlineLocal: true, titleKey: 'nav.vpn' },
+      },
+      {
+        path: 'overview',
+        name: 'desktop-overview',
+        component: () => import('@/views/dashboard/DashboardView.vue'),
+        meta: { offlineLocal: true, titleKey: 'mh.nav.overview' },
+      },
+      {
+        path: 'quickdrop',
+        name: 'quickdrop-shortcut',
+        component: () => import('@/views/quickdrop/QuickDropView.vue'),
+        meta: { offlineLocal: true, titleKey: 'mh.quickDrop.title' },
+      },
+      {
+        path: 'clipboard',
+        name: 'clipboard-shortcut',
+        component: () => import('@/views/quickdrop/ClipboardView.vue'),
+        meta: { offlineLocal: true, titleKey: 'mh.clipboard.title' },
+      },
+      {
+        path: 'forwards',
+        name: 'forwards-shortcut',
+        component: () => import('@/views/network/ForwardsView.vue'),
+        meta: { offlineLocal: true, titleKey: 'mh.forwards.title' },
+      },
+      {
+        path: 'alerts',
+        name: 'alerts-shortcut',
+        component: () => import('@/views/monitoring/AlertsView.vue'),
+        meta: { titleKey: 'mh.alerts.title' },
       },
       {
         // `mh login` / the tray's sign-in lands here (`?code=XXXXX-XXXXX`).
@@ -169,33 +265,12 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/remote/SharedRemoteView.vue'),
         meta: { module: 'remote', remountOn: 'shareId', titleKey: 'mh.nav.deviceShares' },
       },
-      {
-        // Flat Platform Accounts console — PersonalWeb Super-Admin (trusted_workspace) ONLY.
-        path: 'accounts',
-        name: 'platform-accounts',
-        component: () => import('@/views/admin/PlatformAccountsView.vue'),
-        meta: { titleKey: 'mh.nav.accounts' },
-      },
-      {
-        // Global, not tenant membership. Redirects Super-Admin to unified Accounts view.
-        path: 'account-approval',
-        name: 'account-approval',
-        component: () => import('@/views/account/AccountApprovalView.vue'),
-        meta: { titleKey: 'mh.nav.accountApprovals' },
-      },
+      ...superAdminRootChildren,
       {
         path: 'profile/edit',
         name: 'profile-edit',
         component: () => import('@/views/profile/ProfileEditView.vue'),
         meta: { titleKey: 'mh.profile.edit' },
-      },
-      {
-        // Stats PR-4 — platform-operator observability (relay fleet, orgs).
-        // Client-gated by user.is_platform_admin; the server 404s everyone else.
-        path: 'observability',
-        name: 'observability',
-        component: () => import('@/views/observability/ObservabilityView.vue'),
-        meta: { titleKey: 'nav.observability' },
       },
       {
         path: 'profile/:userId',
@@ -262,8 +337,26 @@ const routes: RouteRecordRaw[] = [
             // Unified Smart Mesh VPN & Proxy (zero-subscription template groups, remote router gateways, admin RBAC/transit).
             path: 'vpn',
             name: 'vpn',
-            component: () => import('@/views/vpn/VpnView.vue'),
-            meta: { module: 'network', titleKey: 'nav.vpn' },
+            component: loadVpnView,
+            meta: { module: 'network', offlineLocal: true, titleKey: 'nav.vpn' },
+          },
+          {
+            path: 'quickdrop',
+            name: 'quickdrop',
+            component: () => import('@/views/quickdrop/QuickDropView.vue'),
+            meta: { offlineLocal: true, titleKey: 'mh.quickDrop.title' },
+          },
+          {
+            path: 'clipboard',
+            name: 'clipboard',
+            component: () => import('@/views/quickdrop/ClipboardView.vue'),
+            meta: { offlineLocal: true, titleKey: 'mh.clipboard.title' },
+          },
+          {
+            path: 'forwards',
+            name: 'forwards',
+            component: () => import('@/views/network/ForwardsView.vue'),
+            meta: { offlineLocal: true, titleKey: 'mh.forwards.title' },
           },
           {
             // Edge-forwarded Public Ingress console (Zero-Trust HTTPS publishing without exposing device IPs).
@@ -302,35 +395,10 @@ const routes: RouteRecordRaw[] = [
               { path: 'inventory',      redirect: (to) => ({ name: 'network-advanced', params: to.params, query: { ...to.query, sub: 'inventory' } }) },
             ],
           },
-          {
-            // Organization console, including the owner's access grants.
-            // Legacy `/admin/roles` bookmarks redirect cleanly to Members.
-            path: 'admin',
-            redirect: { name: 'admin-members' },
-            component: () => import('@/views/admin/OrganizationPanel.vue'),
-            meta: { titleKey: 'mh.org.title' },
-            children: [
-              { path: 'members',  name: 'admin-members',  component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.membersInvites' } },
-              {
-                path: 'roles',
-                name: 'admin-roles',
-                redirect: (to) => ({ name: 'admin-members', params: to.params, query: to.query }),
-              },
-              { path: 'settings', name: 'admin-settings', component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.policies' } },
-              { path: 'grants', name: 'admin-grants', component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.grants' } },
-              // S4 — the fleet/network sections moved out of Admin; the
-              // old paths redirect to their new homes (named redirects keep
-              // the :tenantId param). Old bookmarks + docs keep working.
-              { path: 'agents',          redirect: { name: 'devices' } },
-              { path: 'tunnel-clients',  redirect: { name: 'devices' } },
-              { path: 'tunnel-policies', redirect: { name: 'network-acl' } },
-              { path: 'subnet-routes',   redirect: { name: 'network-routing' } },
-              { path: 'magic-dns',       redirect: { name: 'network-routing' } },
-            ],
-          },
+          ...superAdminTenantChildren,
           {
             // 0.5.0 — Unified SSH & Remote Control Monitoring Console
-            // (`监控中` live + `监控历史` history + `命令审计` exec).
+            // (`监控中` live + `监控历史` history + `命令审计` exec + `统一告警` alerts).
             path: 'monitoring',
             redirect: { name: 'monitoring-live' },
             component: () => import('@/views/monitoring/MonitoringPanel.vue'),
@@ -339,6 +407,7 @@ const routes: RouteRecordRaw[] = [
               { path: 'live',    name: 'monitoring-live',    props: true, meta: { module: 'fleet', titleKey: 'nav.monitoringLive' }, component: () => import('@/views/monitoring/LiveMonitoringTab.vue') },
               { path: 'history', name: 'monitoring-history', props: true, meta: { module: 'fleet', titleKey: 'nav.monitoringHistory' }, component: () => import('@/views/monitoring/MonitoringHistoryTab.vue') },
               { path: 'exec',    name: 'monitoring-exec',    props: true, meta: { module: 'fleet', titleKey: 'nav.execAudit' }, component: () => import('@/components/admin/ExecAuditSection.vue') },
+              { path: 'alerts',  name: 'monitoring-alerts',  props: true, meta: { module: 'fleet', titleKey: 'mh.alerts.title' }, component: () => import('@/views/monitoring/AlertsView.vue') },
             ],
           },
           {
@@ -376,7 +445,10 @@ const routes: RouteRecordRaw[] = [
 ]
 
 const router = createRouter({
-  history: createWebHistory(import.meta.env.BASE_URL),
+  history:
+    isDesktopBuild || isTauriRuntime()
+      ? createWebHashHistory()
+      : createWebHistory(import.meta.env.BASE_URL),
   routes,
 })
 
@@ -431,7 +503,9 @@ router.beforeEach((to) => {
   // request is still authorised by the server, and a stale hint just means the
   // first API call 401s and bounces back here.
   const signedIn = looksSignedIn()
-  if (to.meta.auth && !signedIn) {
+  const desktopOfflineAllowed =
+    (isDesktopBuild || isTauriRuntime()) && Boolean(to.meta.offlineLocal)
+  if (to.meta.auth && !signedIn && !desktopOfflineAllowed) {
     if (to.fullPath === '/' || to.fullPath === '') {
       // Bare root: first-visit marketing page, nothing to return to.
       return { name: 'landing' }
@@ -588,8 +662,13 @@ router.beforeEach(async (to, from) => {
   }
 })
 
-router.afterEach((_to, _from, failure) => {
-  if (!failure) rememberPlatformView()
+router.afterEach((to, _from, failure) => {
+  if (!failure) {
+    rememberPlatformView()
+    if (isDesktopBuild || isTauriRuntime()) {
+      getPlatformAdapter().lifecycle.reportRoute(to.path)
+    }
+  }
 })
 
 // FR-69 P9 — a pillar the server does not mount is absent everywhere at

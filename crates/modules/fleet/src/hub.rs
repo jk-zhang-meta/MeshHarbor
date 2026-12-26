@@ -786,6 +786,10 @@ pub struct HubInner {
     /// management reply, keyed by `request_id`. Same-pod only.
     ssh_mgmt_waiters: DashMap<String, (ObjectId, oneshot::Sender<serde_json::Value>)>,
 
+    /// MeshHarbor 8.0.0 — callers parked on a `rc:vpn.command_result` reply
+    /// from the device's revisioned `DeviceVPNService`, keyed by `request_id`.
+    vpn_command_waiters: DashMap<String, (ObjectId, oneshot::Sender<serde_json::Value>)>,
+
     /// Unified Smart Mesh VPN — post-construction channel registered by
     /// `meshharbor-mod-network` to apply cross-pod Redis `ctrl` `"vpn_sync"` events.
     vpn_sync_tx: std::sync::OnceLock<mpsc::Sender<serde_json::Value>>,
@@ -1068,6 +1072,7 @@ impl Hub {
                 vpn_probe_waiters: DashMap::new(),
                 vpn_local_api_waiters: DashMap::new(),
                 ssh_mgmt_waiters: DashMap::new(),
+                vpn_command_waiters: DashMap::new(),
                 vpn_sync_tx: std::sync::OnceLock::new(),
                 session_slots: std::sync::OnceLock::new(),
                 slotted: DashMap::new(),
@@ -2261,6 +2266,16 @@ impl Hub {
             .collect();
         for req_id in dead_ssh_mgmt {
             let _ = self.inner.ssh_mgmt_waiters.remove(&req_id);
+        }
+
+        let dead_vpn_cmds: Vec<String> = self
+            .inner
+            .vpn_command_waiters
+            .iter()
+            .filter_map(|e| (e.value().0 == agent_id).then(|| e.key().clone()))
+            .collect();
+        for req_id in dead_vpn_cmds {
+            let _ = self.inner.vpn_command_waiters.remove(&req_id);
         }
     }
 
@@ -5733,6 +5748,208 @@ impl Hub {
         tx.send(resp).is_ok()
     }
 
+    /// MeshHarbor 8.0.0 — send one typed revisioned `DeviceVPNService` command
+    /// envelope (`rc:vpn.command` -> `rc:vpn.command_result`) to an online agent.
+    /// `tenant_id == None` is used exclusively by authenticated Platform Super-Admin
+    /// (`trusted_superadmin_home`) to manage any device across all accounts (including guests).
+    pub async fn send_vpn_command(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: Option<ObjectId>,
+        envelope: serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value> {
+        {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            if let Some(tid) = tenant_id
+                && entry.tenant_id != tid
+            {
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+        }
+        let request_id = ObjectId::new().to_hex();
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .vpn_command_waiters
+            .insert(request_id.clone(), (agent_id, tx));
+        struct Unpark<'a>(&'a Hub, String);
+        impl Drop for Unpark<'_> {
+            fn drop(&mut self) {
+                self.0.inner.vpn_command_waiters.remove(&self.1);
+            }
+        }
+        let _unpark = Unpark(self, request_id.clone());
+        self.send_to_agent(
+            agent_id,
+            ServerMsg::VpnCommand {
+                request_id,
+                envelope,
+            },
+        )?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err(Error::AgentOffline(agent_id.to_hex())),
+            Err(_) => Err(Error::ExecTimeout(agent_id.to_hex())),
+        }
+    }
+
+    pub fn deliver_vpn_command_result(
+        &self,
+        sender_agent_id: ObjectId,
+        request_id: &str,
+        response: serde_json::Value,
+    ) -> bool {
+        let Some(existing) = self.inner.vpn_command_waiters.get(request_id) else {
+            return false;
+        };
+        if existing.value().0 != sender_agent_id {
+            return false;
+        }
+        drop(existing);
+        let Some((_, (expected_agent_id, tx))) = self.inner.vpn_command_waiters.remove(request_id)
+        else {
+            return false;
+        };
+        if expected_agent_id != sender_agent_id {
+            return false;
+        }
+        tx.send(response).is_ok()
+    }
+
+    /// Register a cross-pod `vpn_command` waiter (for when the target agent's WS is
+    /// connected to a sibling pod via Redis ctrl). Returns `(request_id, rx)`.
+    pub fn register_cluster_vpn_command_waiter(
+        &self,
+        agent_id: ObjectId,
+    ) -> (String, oneshot::Receiver<serde_json::Value>) {
+        let request_id = ObjectId::new().to_hex();
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .vpn_command_waiters
+            .insert(request_id.clone(), (agent_id, tx));
+        (request_id, rx)
+    }
+
+    /// Remove a pending cluster `vpn_command` waiter on timeout or error.
+    pub fn cancel_vpn_command_waiter(&self, request_id: &str) {
+        self.inner.vpn_command_waiters.remove(request_id);
+    }
+
+    /// Send a Wake-on-LAN relay frame (`rc:device.wol_relay`) to an online relay agent.
+    pub fn send_wol_relay_to_agent(
+        &self,
+        relay_agent_id: ObjectId,
+        request_id: String,
+        mac: String,
+        broadcast_ip: String,
+        port: u16,
+    ) -> bool {
+        self.send_to_agent(
+            relay_agent_id,
+            ServerMsg::WolRelay {
+                request_id,
+                mac,
+                broadcast_ip,
+                port,
+            },
+        )
+        .is_ok()
+    }
+
+    /// Send a confirmed safe power control frame (`rc:device.power`) to an online agent.
+    pub fn send_power_control_to_agent(
+        &self,
+        agent_id: ObjectId,
+        request_id: String,
+        action: String,
+    ) -> bool {
+        self.send_to_agent(agent_id, ServerMsg::PowerControl { request_id, action })
+            .is_ok()
+    }
+
+    /// MeshHarbor 8.0.0 — immediately terminate every active RC session bound to
+    /// a revoked `device_share_grants` ID (`<= 5s` immediate revocation SLA).
+    pub fn terminate_sessions_for_share_grant(
+        &self,
+        grant_id: ObjectId,
+        reason: EndReason,
+    ) -> usize {
+        let matching: Vec<ObjectId> = self
+            .inner
+            .sessions
+            .iter()
+            .filter_map(|e| {
+                let s = e.value().lock();
+                (s.device_share_scope().is_some_and(|sc| sc.grant_id == grant_id))
+                    .then_some(*e.key())
+            })
+            .collect();
+        let mut count = 0usize;
+        for sid in matching {
+            if self.terminate(sid, reason).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// MeshHarbor 8.0.0 — immediately terminate every active RC session controlled
+    /// by a suspended / deleted / revoked user (`<= 5s` immediate revocation SLA).
+    pub fn terminate_sessions_for_user(&self, user_id: ObjectId, reason: EndReason) -> usize {
+        let matching: Vec<ObjectId> = self
+            .inner
+            .sessions
+            .iter()
+            .filter_map(|e| {
+                let s = e.value().lock();
+                (s.controller_user_id == user_id).then_some(*e.key())
+            })
+            .collect();
+        let mut count = 0usize;
+        for sid in matching {
+            if self.terminate(sid, reason).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// MeshHarbor 8.0.0 — push encrypted Universal Clipboard item to online agents
+    /// belonging to the same account (or super-admin targeted devices).
+    pub fn send_account_clipboard_to_agents(
+        &self,
+        agent_ids: &[ObjectId],
+        item: &serde_json::Value,
+    ) -> usize {
+        let mut delivered = 0usize;
+        for &aid in agent_ids {
+            if self
+                .send_to_agent(
+                    aid,
+                    ServerMsg::AccountClipboardSync { item: item.clone() },
+                )
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    /// MeshHarbor 8.0.0 — push a Quick Drop signaling envelope to an online agent.
+    pub fn send_quick_drop_to_agent(
+        &self,
+        agent_id: ObjectId,
+        payload: serde_json::Value,
+    ) -> bool {
+        self.send_to_agent(agent_id, ServerMsg::QuickDropSignal { payload })
+            .is_ok()
+    }
+
     /// Durable SSH — run a bounded correlated Web UI session management RPC
     /// (`rc:ssh.mgmt_req` → `rc:ssh.mgmt_resp`) against an `ssh-resume`-capable
     /// agent connected to this pod.
@@ -6190,6 +6407,60 @@ impl Hub {
                 .unwrap_or(24 * 3600 * 1_000);
             now_ms.saturating_sub(started_ms) <= max_ms
         });
+    }
+
+    /// 0.5.0 — Live non-monitor RC sessions across ALL tenants (Super-Admin `scope=all`).
+    pub fn live_rc_sessions_all(&self) -> Vec<LiveRcSessionInfo> {
+        let mut monitor_state: std::collections::HashMap<ObjectId, (usize, bool)> =
+            std::collections::HashMap::new();
+        for e in self.inner.sessions.iter() {
+            let s = e.value().lock();
+            if s.silent_monitor && s.phase != SessionPhase::Closed {
+                let entry = monitor_state.entry(s.agent_id).or_insert((0, false));
+                entry.0 += 1;
+                if s.admin_takeover_active {
+                    entry.1 = true;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for e in self.inner.sessions.iter() {
+            let s = e.value().lock();
+            if s.silent_monitor || s.phase == SessionPhase::Closed {
+                continue;
+            }
+            let (watcher_count, admin_taken_over) =
+                monitor_state.get(&s.agent_id).copied().unwrap_or((0, false));
+            out.push(LiveRcSessionInfo {
+                session_id: s.id,
+                agent_id: s.agent_id,
+                tenant_id: s.tenant_id,
+                controller_user_id: s.controller_user_id,
+                controller_name: s.controller_name.clone(),
+                phase: s.phase,
+                created_at: s.created_at,
+                started_at: s.started_at,
+                stats: s.stats.clone(),
+                external: s.external,
+                share_grant_id: s.device_share_scope().map(|sc| sc.grant_id),
+                permissions: s.permissions(),
+                admin_watching: watcher_count > 0,
+                admin_watcher_count: watcher_count,
+                admin_taken_over,
+            });
+        }
+        out
+    }
+
+    /// 0.5.0 — Live SSH sessions across ALL tenants (Super-Admin `scope=all`).
+    pub fn live_ssh_sessions_all(&self) -> Vec<LiveSshSessionInfo> {
+        self.prune_stale_live_ssh();
+        self.inner.live_ssh.iter().map(|e| e.clone()).collect()
+    }
+
+    /// Look up a live SSH session by key across all tenants (Super-Admin cross-tenant disconnect).
+    pub fn get_live_ssh_any(&self, key: &str) -> Option<LiveSshSessionInfo> {
+        self.inner.live_ssh.get(key).map(|e| e.clone())
     }
 
     /// 0.5.0 — Live SSH sessions in `tenant_id` (classic, persistent PTY, and

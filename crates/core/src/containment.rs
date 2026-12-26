@@ -1687,6 +1687,10 @@ pub async fn restore_host_family_trust(
     is_platform_admin: bool,
     now: DateTime<Utc>,
 ) -> Result<HostFamilyTrustRestoreResult, ApiError> {
+    let is_trusted_superadmin =
+        grants::platform::trusted_superadmin_home(core, caller_user_id)
+            .await
+            .is_some();
     let authorized = authorize_restoration(core, seed_agent_id, caller_user_id).await?;
     let (mut tx, family_ids, locked_members) =
         begin_locked_host_family_tx(core, seed_agent_id, None, None).await?;
@@ -1699,7 +1703,7 @@ pub async fn restore_host_family_trust(
     .await
     .map_err(|_| storage_unavailable("Could not verify guest containment state"))?
     .unwrap_or(false);
-    if seed_is_guest {
+    if seed_is_guest && !is_trusted_superadmin {
         let _ = tx.rollback().await;
         return Err(ApiError::Conflict(
             "Guest devices remain receive-only until enrolled into an account".into(),

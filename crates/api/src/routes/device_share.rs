@@ -581,9 +581,12 @@ pub async fn create(
             ));
         }
     };
+    let is_superadmin = grants::platform::trusted_superadmin_home(core, auth.user_id)
+        .await
+        .is_some();
     let by_id = if named_login.is_none() {
         let recipient = oid(&body.recipient_user_id)?;
-        if recipient == auth.user_id {
+        if !is_superadmin && recipient == auth.user_id {
             return Err(ApiError::BadRequest(
                 "A share must name another account".into(),
             ));
@@ -593,15 +596,21 @@ pub async fn create(
         None
     };
     let agent = AgentDao::new(&core.db).find_by_id(device).await?;
-    // Only actual ownership, never MANAGE_AGENTS, org admin, or platform admin.
-    if agent.owner_user_id != auth.user_id
-        || agent.deleted_at.is_some()
-        || agent.status == AgentStatus::Quarantined
+    // Only actual ownership (or strictly PersonalWeb :57006 trusted Super-Admin,
+    // audited on behalf of `agent.owner_user_id`), never MANAGE_AGENTS or org admin.
+    if agent.deleted_at.is_some()
+        || (!is_superadmin
+            && (agent.owner_user_id != auth.user_id || agent.status == AgentStatus::Quarantined))
     {
         return Err(ApiError::Forbidden(
             "Only the active device owner may share it".into(),
         ));
     }
+    let effective_owner_id = if is_superadmin {
+        agent.owner_user_id
+    } else {
+        auth.user_id
+    };
     // A chosen account is a Unix account: Windows and mobile OSes cannot become one.
     if body.permissions.ssh && !matches!(agent.os, OsKind::Linux | OsKind::Macos) {
         return Err(ApiError::BadRequest(
@@ -610,10 +619,12 @@ pub async fn create(
     }
     account_rule_for_os(agent.os, &body.permissions, body.ssh_account.as_deref())
         .map_err(|m| ApiError::BadRequest(m.into()))?;
-    let owner = core.users.find_by_id(auth.user_id).await?;
-    meshharbor_core::admission::require_user(core, &owner, None)?;
-    if !owner.is_verified {
-        return Err(ApiError::Forbidden("Device owner must verify email".into()));
+    let owner = core.users.find_by_id(effective_owner_id).await?;
+    if !is_superadmin {
+        meshharbor_core::admission::require_user(core, &owner, None)?;
+        if !owner.is_verified {
+            return Err(ApiError::Forbidden("Device owner must verify email".into()));
+        }
     }
     let recipient_user = match (by_id, named_login) {
         (Some(id), _) => {
@@ -627,7 +638,7 @@ pub async fn create(
     let recipient = recipient_user
         .id
         .ok_or_else(|| ApiError::Internal("recipient row without an id".into()))?;
-    if recipient == auth.user_id {
+    if recipient == effective_owner_id {
         return Err(ApiError::BadRequest(
             "A share must name another account".into(),
         ));
@@ -638,10 +649,11 @@ pub async fn create(
             "Device organization unavailable".into(),
         ));
     }
-    if !core
-        .tenants
-        .is_member(agent.tenant_id, auth.user_id)
-        .await?
+    if !is_superadmin
+        && !core
+            .tenants
+            .is_member(agent.tenant_id, effective_owner_id)
+            .await?
     {
         return Err(ApiError::Forbidden(
             "Device owner no longer belongs to its organization".into(),
@@ -650,14 +662,17 @@ pub async fn create(
     let authority =
         grants::authorize_exposure(core, agent.tenant_id, auth.user_id, Some(device)).await?;
     if body.trusted_share
-        && (!authority.can_authorize_trusted_share() || tenant.owner_id != auth.user_id)
+        && (!authority.can_authorize_trusted_share()
+            || (!is_superadmin && tenant.owner_id != auth.user_id))
     {
         return Err(grants::denied());
     }
     let now = now_ms_truncated();
     let mut expires_at = from_millis(expires_at_ms(&body, now.timestamp_millis())?);
     if body.authorize_ssh_recipient {
-        if !authority.can_authorize_ssh_recipient() || tenant.owner_id != auth.user_id {
+        if !authority.can_authorize_ssh_recipient()
+            || (!is_superadmin && tenant.owner_id != auth.user_id)
+        {
             return Err(grants::denied());
         }
         if expires_at.timestamp_millis() >= DeviceShareGrant::PERMANENT_EXPIRES_AT_MS {
@@ -665,16 +680,17 @@ pub async fn create(
                 "Choose a finite SSH share lifetime".into(),
             ));
         }
-        if !tenant.settings.remote_ssh_enabled
-            || tenant.settings.mfa_required
-            || recipient_user.is_mfa_enabled
-            || !meshharbor_core::device_share::permits_ssh_recipient(&agent, recipient)
+        if !is_superadmin
+            && (!tenant.settings.remote_ssh_enabled
+                || tenant.settings.mfa_required
+                || recipient_user.is_mfa_enabled
+                || !meshharbor_core::device_share::permits_ssh_recipient(&agent, recipient))
         {
             return Err(ApiError::Forbidden(
                 "The device or organization does not permit shared SSH for this recipient".into(),
             ));
         }
-    } else if body.permissions.ssh {
+    } else if body.permissions.ssh && !is_superadmin {
         let (gates, _) = agent.ssh_policy.clone().split();
         if !gates.allowed_role_ids.is_empty() {
             return Err(ApiError::Forbidden(
@@ -687,27 +703,29 @@ pub async fn create(
             ));
         }
     }
-    if let Some(ceiling) = meshharbor_core::device_share::invite_ceiling_for_owner(
-        core,
-        device,
-        agent.tenant_id,
-        auth.user_id,
-        now,
-    )
-    .await?
-    {
-        if body.trusted_share {
-            return Err(ApiError::Forbidden(
-                "An invited device cannot create a trusted share".into(),
-            ));
+    if !is_superadmin {
+        if let Some(ceiling) = meshharbor_core::device_share::invite_ceiling_for_owner(
+            core,
+            device,
+            agent.tenant_id,
+            effective_owner_id,
+            now,
+        )
+        .await?
+        {
+            if body.trusted_share {
+                return Err(ApiError::Forbidden(
+                    "An invited device cannot create a trusted share".into(),
+                ));
+            }
+            if body.authorize_ssh_recipient {
+                return Err(ApiError::Forbidden(
+                    "An invitation cannot grant additional SSH callers".into(),
+                ));
+            }
+            expires_at =
+                ceiling.verify_and_clamp_share(&body.permissions, &body.tcp_ports, expires_at)?;
         }
-        if body.authorize_ssh_recipient {
-            return Err(ApiError::Forbidden(
-                "An invitation cannot grant additional SSH callers".into(),
-            ));
-        }
-        expires_at =
-            ceiling.verify_and_clamp_share(&body.permissions, &body.tcp_ports, expires_at)?;
     }
     let post_now = now_ms_truncated();
     ensure_share_still_live(expires_at, post_now)?;
@@ -715,7 +733,7 @@ pub async fn create(
         id: None,
         device_id: device,
         tenant_id: agent.tenant_id,
-        owner_user_id: auth.user_id,
+        owner_user_id: effective_owner_id,
         recipient_user_id: recipient,
         permissions: body.permissions,
         tcp_ports: body.tcp_ports,
@@ -737,14 +755,20 @@ pub async fn create(
         // BEFORE inserting or returning the grant.
         let family_ids =
             meshharbor_core::containment::collect_host_family_agent_ids(core, device).await?;
-        meshharbor_core::containment::check_infrastructure_role_conflict(core, &family_ids)
-            .await?;
+        if !is_superadmin {
+            meshharbor_core::containment::check_infrastructure_role_conflict(core, &family_ids)
+                .await?;
+        }
         let engaged = meshharbor_core::containment::engage_host_family_containment_for_share(
             core,
             device,
             agent.tenant_id,
-            auth.user_id,
-            "device_share",
+            effective_owner_id,
+            if is_superadmin {
+                "superadmin_device_share"
+            } else {
+                "device_share"
+            },
             post_now,
             &authority,
         )
@@ -780,6 +804,16 @@ pub async fn create(
         )
         .await?
     };
+    if is_superadmin {
+        tracing::info!(
+            operator = %auth.user_id,
+            owner = %effective_owner_id,
+            device = %device,
+            recipient = %recipient,
+            share_id = %id,
+            "platform superadmin: created device share on behalf of device owner"
+        );
+    }
     let dao = DeviceShareDao::new(&core.db);
     let stored = dao.find_by_id(id).await?;
     Ok(Json(named(&state, vec![stored]).await?.remove(0)))
@@ -843,11 +877,12 @@ pub struct RevokeShare {
     pub expected_revision: u32,
 }
 pub async fn revoke(
-    State(core): State<Core>,
+    State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
     Json(body): Json<RevokeShare>,
 ) -> Result<Json<ShareView>, ApiError> {
+    let core = &state.core;
     // Revocation remains available to the original grantor even after ownership moves.
     if body.expected_revision == u32::MAX {
         return Err(ApiError::BadRequest("Share revision out of range".into()));
@@ -855,13 +890,59 @@ pub async fn revoke(
     let dao = DeviceShareDao::new(&core.db);
     let id = oid(&id)?;
     let grant = dao.find_by_id(id).await?;
-    if grant.owner_user_id != auth.user_id {
+    let is_superadmin = grants::platform::trusted_superadmin_home(core, auth.user_id)
+        .await
+        .is_some();
+    if grant.owner_user_id != auth.user_id && !is_superadmin {
         return Err(ApiError::NotFound("Share not found".into()));
     }
     let revised = dao
-        .revoke(id, auth.user_id, body.expected_revision, now_ms_truncated())
+        .revoke(
+            id,
+            grant.owner_user_id,
+            body.expected_revision,
+            now_ms_truncated(),
+        )
         .await?
         .ok_or_else(|| ApiError::Conflict("Share changed; reload before reviewing".into()))?;
+    if is_superadmin && grant.owner_user_id != auth.user_id {
+        tracing::info!(
+            operator = %auth.user_id,
+            owner = %grant.owner_user_id,
+            share_id = %id,
+            device = %grant.device_id,
+            "platform superadmin: revoked device share on behalf of owner"
+        );
+    }
+
+    // MeshHarbor 8.0.0 — immediate revocation (`<= 5s` SLA): terminate active shared RC
+    // sessions and push `ServerMsg::SshRevoke` to the device locally + across all pods.
+    if let Some(fleet) = state.modules.fleet.as_ref() {
+        let _ = fleet.rc_hub.terminate_sessions_for_share_grant(
+            id,
+            meshharbor_remote_control::models::EndReason::AdminTerminated,
+        );
+        let _ = fleet.rc_hub.send_to_agent(
+            grant.device_id,
+            meshharbor_remote_control::signaling::ServerMsg::SshRevoke {
+                scope: "principal".to_string(),
+                principal: Some(grant.recipient_user_id.to_hex()),
+                sid: None,
+                reason: Some("share_revoked".to_string()),
+            },
+        );
+    }
+    meshharbor_mod_fleet::ctrl::publish_rc_ctrl(
+        core,
+        "share_revoked",
+        serde_json::json!({
+            "grant_id": id.to_hex(),
+            "device_id": grant.device_id.to_hex(),
+            "recipient_user_id": grant.recipient_user_id.to_hex(),
+        }),
+    )
+    .await;
+
     Ok(Json(revised.into()))
 }
 #[derive(Deserialize)]

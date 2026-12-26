@@ -6,6 +6,7 @@ import { api } from '@/api/client'
 import { currentPlatformView } from '@/api/platformView'
 import { useAccountApprovalStore } from '@/stores/accountApproval'
 import { usePlatformAccess } from '@/stores/platformAccess'
+import { usePlatformStore } from '@/stores/platform'
 import { appPath } from '@/utils/deployment'
 import router from '@/plugins/router'
 import i18n from '@/plugins/i18n'
@@ -33,12 +34,14 @@ export const useAuthStore = defineStore('auth', () => {
     if (fresh || user.value?.id !== u.id) {
       sessionGeneration++
       useAccountApprovalStore().reset()
+      usePlatformStore().clearCloudCacheOnAccountChange()
       if (platform.platformActive.value) platform.platformRevoked()
       else platform.resetPlatform()
     } else if (platform.platformActive.value && !u.is_platform_admin) {
       platform.platformRevoked()
     }
     user.value = u
+    usePlatformStore().cloudSession = 'signed_in'
   }
 
   const loading = ref(false)
@@ -161,6 +164,7 @@ export const useAuthStore = defineStore('auth', () => {
     sessionGeneration++
     if (platform.resetPlatform()) window.location.replace(appPath('/login'))
     useAccountApprovalStore().reset()
+    usePlatformStore().clearCloudCacheOnAccountChange()
     user.value = null
     signedIn.value = false
     clearSignedIn()
@@ -242,6 +246,7 @@ export const useAuthStore = defineStore('auth', () => {
     sessionGeneration++
     const wasPlatform = platform.resetPlatform()
     useAccountApprovalStore().reset()
+    usePlatformStore().clearCloudCacheOnAccountChange()
     unsubscribePush().catch(() => {})
     error.value = null
     let unconfirmed: string | null = null

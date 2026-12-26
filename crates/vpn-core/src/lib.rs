@@ -8,6 +8,8 @@
 pub mod dns;
 pub mod fake_ip;
 pub mod flow_proto;
+pub mod game_fec;
+pub mod game_session;
 pub mod geoip_cn;
 pub mod geosite;
 #[cfg(feature = "ingress-servers")]
@@ -17,6 +19,7 @@ pub mod local_proxy;
 pub mod outbounds;
 pub mod policy_group;
 pub mod quota;
+pub mod router_lan_policy;
 pub mod rules;
 #[cfg(feature = "smart-route")]
 pub mod smart_route;
@@ -28,6 +31,7 @@ pub mod templates;
 pub mod topology;
 pub mod tun_loop;
 pub mod types;
+pub mod wol;
 
 #[cfg(feature = "templates")]
 use std::collections::HashMap;

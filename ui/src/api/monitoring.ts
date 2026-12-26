@@ -129,11 +129,17 @@ export interface SshGrantActivitiesResponse {
 export interface LiveMonitoringParams {
   kind?: 'all' | 'remote' | 'ssh'
   q?: string
+  scope?: 'all' | 'tenant'
+  user_id?: string
+  agent_id?: string
 }
 
 export interface HistoryMonitoringParams {
   kind?: 'all' | 'remote' | 'ssh'
   q?: string
+  scope?: 'all' | 'tenant'
+  user_id?: string
+  agent_id?: string
   date_from?: string
   date_to?: string
   min_duration_secs?: number
@@ -158,6 +164,9 @@ export async function fetchLiveMonitoring(
   const sp = new URLSearchParams()
   if (params.kind && params.kind !== 'all') sp.set('kind', params.kind)
   if (params.q?.trim()) sp.set('q', params.q.trim())
+  if (params.scope) sp.set('scope', params.scope)
+  if (params.user_id?.trim()) sp.set('user_id', params.user_id.trim())
+  if (params.agent_id?.trim()) sp.set('agent_id', params.agent_id.trim())
   const qs = sp.toString()
   return api.get<LiveMonitoringResponse>(
     `/tenant/${tenantId}/monitoring/live${qs ? `?${qs}` : ''}`,
@@ -171,6 +180,9 @@ export async function fetchMonitoringHistory(
   const sp = new URLSearchParams()
   if (params.kind && params.kind !== 'all') sp.set('kind', params.kind)
   if (params.q?.trim()) sp.set('q', params.q.trim())
+  if (params.scope) sp.set('scope', params.scope)
+  if (params.user_id?.trim()) sp.set('user_id', params.user_id.trim())
+  if (params.agent_id?.trim()) sp.set('agent_id', params.agent_id.trim())
   if (params.date_from) sp.set('date_from', params.date_from)
   if (params.date_to) sp.set('date_to', params.date_to)
   if (params.min_duration_secs !== undefined && Number.isFinite(params.min_duration_secs)) {

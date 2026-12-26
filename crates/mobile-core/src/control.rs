@@ -32,6 +32,10 @@ const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const WS_PING_SUPPRESS_WINDOW: Duration = Duration::from_secs(20);
 const WS_RX_DEADLINE: Duration = Duration::from_secs(80);
 const WS_BACKOFF_MAX: Duration = Duration::from_secs(15);
+/// Hard raw HTTP body ceiling for `GET /api/account/clipboard/history` (10 MiB) so iOS
+/// `MeshHarborTunnel` (`NEPacketTunnelProvider`) never buffers an unbounded response in RAM
+/// (6 MiB raw ring budget -> ~8 MiB Base64 + JSON envelope < 10 MiB) (P1-15).
+pub const MAX_CLIPBOARD_HISTORY_HTTP_BYTES: usize = 10 * 1024 * 1024;
 
 /// Event sink callback delivering structured JSON events to Swift/Kotlin.
 pub type EventCallback = Arc<dyn Fn(String) + Send + Sync>;
@@ -39,6 +43,14 @@ pub type EventCallback = Arc<dyn Fn(String) + Send + Sync>;
 /// Optional listener invoked whenever the server pushes a live `rc:vpn.topology` frame,
 /// carrying the originating `(account_id, conn_generation, payload)` for strict fencing.
 pub type VpnTopologyCallback = Arc<dyn Fn(String, u64, VpnTopologyPayload) + Send + Sync>;
+
+/// Optional listener invoked whenever the server pushes a live `rc:account.clipboard_sync`
+/// frame, carrying `(account_id, conn_generation, item_json)` for strict fencing.
+pub type ClipboardSyncCallback = Arc<dyn Fn(String, u64, Value) + Send + Sync>;
+
+/// Optional listener invoked whenever the server pushes a live `rc:account.quick_drop`
+/// frame, carrying `(account_id, conn_generation, payload_json)` for strict fencing.
+pub type QuickDropSignalCallback = Arc<dyn Fn(String, u64, Value) + Send + Sync>;
 
 /// Optional multi-dimensional filter parameters forwarded to `GET /api/tenant/{tid}/device`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -199,12 +211,22 @@ pub struct ControlPlane {
     event_cb: EventCallback,
     ws_generation: AtomicU64,
     conn_attempt_generation: AtomicU64,
+    /// Monotonic lifecycle generation bumped on every connect/disconnect/pause so delayed
+    /// reconnect triggers (e.g. RC-host stop after explicit `overlay.disconnect`) and
+    /// in-flight netmap frames can never race past a teardown (P1-21).
+    control_gen: AtomicU64,
     active_ws_session: RwLock<(u64, Option<String>)>,
+    /// Serializes synchronous overlay netmap/delta/service/ticket mutations against
+    /// `disconnect_agent` credential clearing so an in-flight frame can never apply after
+    /// disconnect clears overlay credentials (P1-21).
+    overlay_mutation_lock: Mutex<()>,
     ws_connected: AtomicBool,
     ws_task: Mutex<Option<JoinHandle<()>>>,
     ws_rebind: Arc<Notify>,
     instance_id: String,
     vpn_topology_cb: RwLock<Option<VpnTopologyCallback>>,
+    clipboard_sync_cb: RwLock<Option<ClipboardSyncCallback>>,
+    quick_drop_signal_cb: RwLock<Option<QuickDropSignalCallback>>,
 }
 
 impl ControlPlane {
@@ -223,18 +245,32 @@ impl ControlPlane {
             event_cb,
             ws_generation: AtomicU64::new(0),
             conn_attempt_generation: AtomicU64::new(0),
+            control_gen: AtomicU64::new(0),
             active_ws_session: RwLock::new((0, None)),
+            overlay_mutation_lock: Mutex::new(()),
             ws_connected: AtomicBool::new(false),
             ws_task: Mutex::new(None),
             ws_rebind: Arc::new(Notify::new()),
             instance_id: Uuid::new_v4().to_string(),
             vpn_topology_cb: RwLock::new(None),
+            clipboard_sync_cb: RwLock::new(None),
+            quick_drop_signal_cb: RwLock::new(None),
         })
     }
 
     /// Register or clear the live `rc:vpn.topology` push callback.
     pub fn set_vpn_topology_callback(&self, cb: Option<VpnTopologyCallback>) {
         *self.vpn_topology_cb.write() = cb;
+    }
+
+    /// Register or clear the live `rc:account.clipboard_sync` push callback.
+    pub fn set_clipboard_sync_callback(&self, cb: Option<ClipboardSyncCallback>) {
+        *self.clipboard_sync_cb.write() = cb;
+    }
+
+    /// Register or clear the live `rc:account.quick_drop` push callback.
+    pub fn set_quick_drop_signal_callback(&self, cb: Option<QuickDropSignalCallback>) {
+        *self.quick_drop_signal_cb.write() = cb;
     }
 
     /// Returns `true` iff `(account_id, generation)` still matches the currently active WS session.
@@ -246,6 +282,25 @@ impl ControlPlane {
     /// Returns the current `(conn_generation, active_account_id)` tuple for session fencing.
     pub fn current_ws_session(&self) -> (u64, Option<String>) {
         self.active_ws_session.read().clone()
+    }
+
+    /// Monotonic control-plane lifecycle generation (bumped on connect, disconnect, and pause).
+    pub fn control_generation(&self) -> u64 {
+        self.control_gen.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_test_server_text(
+        &self,
+        text: &str,
+        account_id: &str,
+        generation: u64,
+        is_invite_only: bool,
+    ) {
+        let mut sink = futures::sink::drain();
+        let _ = self
+            .handle_server_text(text, account_id, generation, is_invite_only, &mut sink)
+            .await;
     }
 
     #[cfg(test)]
@@ -264,6 +319,30 @@ impl ControlPlane {
         payload: VpnTopologyPayload,
     ) {
         if let Some(cb) = self.vpn_topology_cb.read().clone() {
+            cb(account_id.to_string(), generation, payload);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_test_clipboard_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+        item: Value,
+    ) {
+        if let Some(cb) = self.clipboard_sync_cb.read().clone() {
+            cb(account_id.to_string(), generation, item);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_test_quick_drop_signal(
+        &self,
+        account_id: &str,
+        generation: u64,
+        payload: Value,
+    ) {
+        if let Some(cb) = self.quick_drop_signal_cb.read().clone() {
             cb(account_id.to_string(), generation, payload);
         }
     }
@@ -304,20 +383,21 @@ impl ControlPlane {
             .ok_or_else(|| MobileError::Config("account is missing wg_private_key_b64".into()))?;
         let wg_priv = decode_wg_key(wg_priv_b64)?;
 
-        // Configure overlay identity & start DERP/UDP transport.
-        self.overlay.set_identity(wg_priv, account.is_invite_only);
-        self.overlay.start_transport(
-            account.server_url.clone(),
-            agent_token.clone(),
-            tenant_id.clone(),
-        );
-
-        // Single-owner guarantee: abort any prior agent WS before spawning the new owner.
+        // Single-owner guarantee: configure overlay and advance generations atomically
+        // under `overlay_mutation_lock`, then abort any prior agent WS before spawning.
         let account_id = account.id.clone();
         let loop_generation = {
+            let _ov_guard = self.overlay_mutation_lock.lock();
+            self.overlay.set_identity(wg_priv, account.is_invite_only);
+            self.overlay.start_transport(
+                account.server_url.clone(),
+                agent_token.clone(),
+                tenant_id.clone(),
+            );
             let mut session = self.active_ws_session.write();
             let loop_gen = self.ws_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let conn_gen = self.conn_attempt_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.control_gen.fetch_add(1, Ordering::SeqCst);
             *session = (conn_gen, Some(account_id.clone()));
             loop_gen
         };
@@ -347,34 +427,49 @@ impl ControlPlane {
         Ok(())
     }
 
-    /// Disconnect the active Agent WebSocket and clear overlay credentials.
+    /// Disconnect the active Agent WebSocket and clear overlay credentials atomically
+    /// under `overlay_mutation_lock` so no in-flight netmap frame can apply afterwards (P1-21).
     pub fn disconnect_agent(&self) {
         {
+            let _ov_guard = self.overlay_mutation_lock.lock();
             let mut session = self.active_ws_session.write();
             let _loop_gen = self.ws_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let conn_gen = self.conn_attempt_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.control_gen.fetch_add(1, Ordering::SeqCst);
             *session = (conn_gen, None);
+            drop(session);
+            self.overlay.clear_credentials();
         }
         if let Some(prev) = self.ws_task.lock().take() {
             prev.abort();
         }
         self.ws_connected.store(false, Ordering::Relaxed);
-        self.overlay.clear_credentials();
         self.emit_event(json!({ "type": "control.disconnected" }));
     }
 
     /// Yield the single-owner `role=agent` WS slot (e.g. while `RcManager::start_host`
     /// owns screen-sharing signaling) without tearing down active overlay WireGuard/DERP state.
     pub fn pause_agent_ws_keep_overlay(&self) -> bool {
+        self.pause_agent_ws_keep_overlay_with_gen().is_some()
+    }
+
+    /// Like [`Self::pause_agent_ws_keep_overlay`], returning the monotonic `control_gen`
+    /// recorded at pause time so an intervening explicit `overlay.disconnect` prevents
+    /// automatic reconnection when RC host stops (P1-21).
+    pub fn pause_agent_ws_keep_overlay_with_gen(&self) -> Option<u64> {
         let was_active = self.ws_task.lock().take().map(|h| h.abort()).is_some();
         if was_active {
+            let _ov_guard = self.overlay_mutation_lock.lock();
             let mut session = self.active_ws_session.write();
             let _loop_gen = self.ws_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let conn_gen = self.conn_attempt_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let next_ctrl_gen = self.control_gen.fetch_add(1, Ordering::SeqCst) + 1;
             *session = (conn_gen, None);
             self.ws_connected.store(false, Ordering::Relaxed);
+            Some(next_ctrl_gen)
+        } else {
+            None
         }
-        was_active
     }
 
     /// Wake the Agent WS loop to reconnect on a new mobile network (Wi-Fi <-> 5G).
@@ -596,12 +691,23 @@ impl ControlPlane {
                 }
                 match serde_json::from_value::<NetmapFrame>(val) {
                     Ok(frame) => {
-                        if let Err(e) =
-                            self.overlay
-                                .apply_netmap(&frame.self_ip, &frame.network, &frame.peers)
-                        {
+                        // Fence netmap mutation against `disconnect_agent()` under
+                        // `overlay_mutation_lock` so an in-flight frame can NEVER apply
+                        // after disconnect clears credentials (P1-21).
+                        let applied = {
+                            let _ov_guard = self.overlay_mutation_lock.lock();
+                            if !self.is_ws_session_current(account_id, generation) {
+                                return FrameAction::Continue;
+                            }
+                            self.overlay.apply_netmap(
+                                &frame.self_ip,
+                                &frame.network,
+                                &frame.peers,
+                            )
+                        };
+                        if let Err(e) = applied {
                             warn!(%e, "control ws: failed applying rc:overlay.netmap");
-                        } else {
+                        } else if self.is_ws_session_current(account_id, generation) {
                             if frame.epoch > 0 {
                                 let ack = json!({
                                     "t": "rc:overlay.netmap_ack",
@@ -609,12 +715,14 @@ impl ControlPlane {
                                 });
                                 let _ = ws_tx.send(Message::Text(ack.to_string().into())).await;
                             }
-                            self.emit_event(json!({
-                                "type": "overlay.netmap",
-                                "self_ip": frame.self_ip,
-                                "peer_count": frame.peers.len(),
-                                "epoch": frame.epoch,
-                            }));
+                            if self.is_ws_session_current(account_id, generation) {
+                                self.emit_event(json!({
+                                    "type": "overlay.netmap",
+                                    "self_ip": frame.self_ip,
+                                    "peer_count": frame.peers.len(),
+                                    "epoch": frame.epoch,
+                                }));
+                            }
                         }
                     }
                     Err(e) => warn!(%e, "control ws: failed parsing rc:overlay.netmap"),
@@ -634,24 +742,34 @@ impl ControlPlane {
                 }
                 match serde_json::from_value::<DeltaFrame>(val) {
                     Ok(frame) => {
-                        self.overlay.apply_netmap_delta(
-                            frame.auth_revision,
-                            &frame.upserts,
-                            &frame.removes,
-                        );
-                        if frame.epoch > 0 {
-                            let ack = json!({
-                                "t": "rc:overlay.netmap_ack",
-                                "epoch": frame.epoch,
-                            });
-                            let _ = ws_tx.send(Message::Text(ack.to_string().into())).await;
+                        {
+                            let _ov_guard = self.overlay_mutation_lock.lock();
+                            if !self.is_ws_session_current(account_id, generation) {
+                                return FrameAction::Continue;
+                            }
+                            self.overlay.apply_netmap_delta(
+                                frame.auth_revision,
+                                &frame.upserts,
+                                &frame.removes,
+                            );
                         }
-                        self.emit_event(json!({
-                            "type": "overlay.netmap_delta",
-                            "upserts": frame.upserts.len(),
-                            "removes": frame.removes.len(),
-                            "epoch": frame.epoch,
-                        }));
+                        if self.is_ws_session_current(account_id, generation) {
+                            if frame.epoch > 0 {
+                                let ack = json!({
+                                    "t": "rc:overlay.netmap_ack",
+                                    "epoch": frame.epoch,
+                                });
+                                let _ = ws_tx.send(Message::Text(ack.to_string().into())).await;
+                            }
+                            if self.is_ws_session_current(account_id, generation) {
+                                self.emit_event(json!({
+                                    "type": "overlay.netmap_delta",
+                                    "upserts": frame.upserts.len(),
+                                    "removes": frame.removes.len(),
+                                    "epoch": frame.epoch,
+                                }));
+                            }
+                        }
                     }
                     Err(e) => warn!(%e, "control ws: failed parsing rc:overlay.netmap_delta"),
                 }
@@ -659,7 +777,10 @@ impl ControlPlane {
             "rc:overlay.service_map" => {
                 // Codex invariant: NEVER synthesize or apply org service maps for temporary invite devices!
                 if is_invite_only {
-                    self.overlay.apply_service_map(0, &[]);
+                    let _ov_guard = self.overlay_mutation_lock.lock();
+                    if self.is_ws_session_current(account_id, generation) {
+                        self.overlay.apply_service_map(0, &[]);
+                    }
                     return FrameAction::Continue;
                 }
                 #[derive(Deserialize)]
@@ -671,13 +792,21 @@ impl ControlPlane {
                 }
                 match serde_json::from_value::<ServiceMapFrame>(val) {
                     Ok(frame) => {
-                        self.overlay
-                            .apply_service_map(frame.revision, &frame.services);
-                        self.emit_event(json!({
-                            "type": "overlay.service_map",
-                            "revision": frame.revision,
-                            "count": frame.services.len(),
-                        }));
+                        {
+                            let _ov_guard = self.overlay_mutation_lock.lock();
+                            if !self.is_ws_session_current(account_id, generation) {
+                                return FrameAction::Continue;
+                            }
+                            self.overlay
+                                .apply_service_map(frame.revision, &frame.services);
+                        }
+                        if self.is_ws_session_current(account_id, generation) {
+                            self.emit_event(json!({
+                                "type": "overlay.service_map",
+                                "revision": frame.revision,
+                                "count": frame.services.len(),
+                            }));
+                        }
                     }
                     Err(e) => warn!(%e, "control ws: failed parsing rc:overlay.service_map"),
                 }
@@ -689,11 +818,19 @@ impl ControlPlane {
                     exp: u64,
                 }
                 if let Ok(frame) = serde_json::from_value::<TicketFrame>(val) {
-                    self.overlay.set_derp_ticket(frame.ticket, frame.exp);
-                    self.emit_event(json!({
-                        "type": "relay.derp_ticket",
-                        "exp": frame.exp,
-                    }));
+                    {
+                        let _ov_guard = self.overlay_mutation_lock.lock();
+                        if !self.is_ws_session_current(account_id, generation) {
+                            return FrameAction::Continue;
+                        }
+                        self.overlay.set_derp_ticket(frame.ticket, frame.exp);
+                    }
+                    if self.is_ws_session_current(account_id, generation) {
+                        self.emit_event(json!({
+                            "type": "relay.derp_ticket",
+                            "exp": frame.exp,
+                        }));
+                    }
                 }
             }
             "rc:overlay.force_derp" => {
@@ -706,20 +843,30 @@ impl ControlPlane {
                 }
                 if let Ok(frame) = serde_json::from_value::<ForceDerpFrame>(val) {
                     let needs_ticket = frame.derp_url.is_some();
-                    self.overlay.apply_force_derp(
-                        &frame.peer_node_id,
-                        frame.ttl_ms,
-                        frame.derp_url.clone(),
-                    );
-                    if needs_ticket {
-                        let req = json!({ "t": "rc:relay.derp_ticket_request" });
-                        let _ = ws_tx.send(Message::Text(req.to_string().into())).await;
+                    {
+                        let _ov_guard = self.overlay_mutation_lock.lock();
+                        if !self.is_ws_session_current(account_id, generation) {
+                            return FrameAction::Continue;
+                        }
+                        self.overlay.apply_force_derp(
+                            &frame.peer_node_id,
+                            frame.ttl_ms,
+                            frame.derp_url.clone(),
+                        );
                     }
-                    self.emit_event(json!({
-                        "type": "overlay.force_derp",
-                        "peer_node_id": frame.peer_node_id,
-                        "ttl_ms": frame.ttl_ms,
-                    }));
+                    if self.is_ws_session_current(account_id, generation) {
+                        if needs_ticket {
+                            let req = json!({ "t": "rc:relay.derp_ticket_request" });
+                            let _ = ws_tx.send(Message::Text(req.to_string().into())).await;
+                        }
+                        if self.is_ws_session_current(account_id, generation) {
+                            self.emit_event(json!({
+                                "type": "overlay.force_derp",
+                                "peer_node_id": frame.peer_node_id,
+                                "ttl_ms": frame.ttl_ms,
+                            }));
+                        }
+                    }
                 }
             }
             "rc:overlay.join_refused" => {
@@ -730,6 +877,9 @@ impl ControlPlane {
                     detail: String,
                 }
                 if let Ok(frame) = serde_json::from_value::<RefusedFrame>(val) {
+                    if !self.is_ws_session_current(account_id, generation) {
+                        return FrameAction::Continue;
+                    }
                     warn!(reason = ?frame.reason, detail = %frame.detail, "control ws: overlay join refused");
                     self.overlay.set_last_error(Some(frame.detail.clone()));
                     self.emit_event(json!({
@@ -766,6 +916,37 @@ impl ControlPlane {
                         }
                     }
                     Err(e) => warn!(%e, "control ws: failed parsing rc:vpn.topology"),
+                }
+            }
+            "rc:account.clipboard_sync" => {
+                if is_invite_only || !self.is_ws_session_current(account_id, generation) {
+                    return FrameAction::Continue;
+                }
+                if let Some(mut item) = val.get("item").cloned() {
+                    if let Some(obj) = item.as_object_mut()
+                        && !obj.contains_key("concealed")
+                        && let Some(c) = val
+                            .get("concealed")
+                            .and_then(Value::as_bool)
+                            .or_else(|| val.get("is_concealed").and_then(Value::as_bool))
+                            .or_else(|| val.get("is_sensitive").and_then(Value::as_bool))
+                            .or_else(|| val.get("sensitive").and_then(Value::as_bool))
+                    {
+                        obj.insert("concealed".to_string(), Value::Bool(c));
+                    }
+                    if let Some(cb) = self.clipboard_sync_cb.read().clone() {
+                        cb(account_id.to_string(), generation, item);
+                    }
+                }
+            }
+            "rc:account.quick_drop" => {
+                if !self.is_ws_session_current(account_id, generation) {
+                    return FrameAction::Continue;
+                }
+                if let Some(payload) = val.get("payload").cloned()
+                    && let Some(cb) = self.quick_drop_signal_cb.read().clone()
+                {
+                    cb(account_id.to_string(), generation, payload);
                 }
             }
             "rc:agent.goodbye" => {
@@ -1323,6 +1504,431 @@ impl ControlPlane {
         self.http_post_json(&url, user_tok, body).await
     }
 
+    // ─── MeshHarbor 8.0.0 Control Plane REST APIs ───────────────────────────
+
+    /// Sync VPN 1-Account-1-Sub & custom subscription preferences via
+    /// `GET /api/agent/self/vpn/subscriptions` (preferred — includes canonical auto nodes
+    /// without leaking bearer URLs), falling back to `GET /api/tenant/{tid}/vpn/profiles/subscriptions`.
+    pub async fn fetch_vpn_subscriptions(&self, account: &AccountProfile) -> Result<Value> {
+        if account.is_invite_only {
+            return Err(MobileError::Auth(
+                "temporary invite accounts cannot access VPN subscriptions".into(),
+            ));
+        }
+        let base = account.server_url.trim_end_matches('/');
+        if let Some(agent_tok) = account
+            .agent_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            let url = format!("{base}/api/agent/self/vpn/subscriptions");
+            match self.http_get_json(&url, agent_tok, None).await {
+                Ok(v) => return Ok(v),
+                Err(err) => {
+                    if account
+                        .user_access_token
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        return Err(err);
+                    }
+                    debug!(%err, "agent self vpn subscriptions fetch failed; trying user profile endpoint");
+                }
+            }
+        }
+        let (user_tok, tid) =
+            require_user_token_and_tenant(account, None, "VPN subscriptions")?;
+        let url = format!(
+            "{base}/api/tenant/{}/vpn/profiles/subscriptions",
+            urlencoding::encode(tid),
+        );
+        self.http_get_json(&url, user_tok, None).await
+    }
+
+    /// Persist VPN active/custom subscription preferences via
+    /// `PUT /api/agent/self/vpn/subscriptions` (fallback: `PUT /api/tenant/{tid}/vpn/profiles/subscriptions`).
+    pub async fn put_vpn_subscriptions(
+        &self,
+        account: &AccountProfile,
+        body: &Value,
+    ) -> Result<Value> {
+        if account.is_invite_only {
+            return Err(MobileError::Auth(
+                "temporary invite accounts cannot modify VPN subscriptions".into(),
+            ));
+        }
+        let base = account.server_url.trim_end_matches('/');
+        if let Some(agent_tok) = account
+            .agent_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            let url = format!("{base}/api/agent/self/vpn/subscriptions");
+            match self.http_put_json(&url, agent_tok, body).await {
+                Ok(v) => return Ok(v),
+                Err(err) => {
+                    // P1-20: Never swallow HTTP 409 Conflict into the legacy user fallback;
+                    // propagate 409 immediately so CAS retry re-fetches and merges!
+                    let is_conflict = matches!(&err, MobileError::Network(m) if m.contains("(HTTP 409)"));
+                    if is_conflict
+                        || account
+                            .user_access_token
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                    {
+                        return Err(err);
+                    }
+                    debug!(%err, "agent self vpn subscriptions PUT failed; trying user profile endpoint");
+                }
+            }
+        }
+        let (user_tok, tid) =
+            require_user_token_and_tenant(account, None, "VPN subscriptions")?;
+        let url = format!(
+            "{base}/api/tenant/{}/vpn/profiles/subscriptions",
+            urlencoding::encode(tid),
+        );
+        self.http_put_json(&url, user_tok, body).await
+    }
+
+    /// Download an external Clash/Shadowrocket subscription feed with bounded size (`<= 4 MiB`),
+    /// bounded redirects (`<= 5`), SSRF redirect validation, and FR-135 `.no_proxy()`.
+    pub async fn fetch_external_subscription_feed(
+        &self,
+        url: &str,
+        allow_loopback: bool,
+    ) -> Result<String> {
+        let validated =
+            crate::vpn_v8::validate_external_subscription_url(url, allow_loopback)?;
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if !allow_loopback
+                && let Some(host) = attempt.url().host_str()
+                && crate::vpn_v8::is_forbidden_ssrf_host(host)
+            {
+                return attempt.error("redirect blocked by SSRF policy");
+            }
+            if !matches!(attempt.url().scheme(), "http" | "https") {
+                return attempt.error("redirect scheme must be http or https");
+            }
+            attempt.follow()
+        });
+        let client = crate::auth::build_http_client_builder()
+            .redirect(redirect_policy)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .user_agent(format!("MeshHarborMobile/{MOBILE_AGENT_VERSION}"))
+            .build()
+            .map_err(MobileError::Http)?;
+
+        let mut resp = client.get(&validated).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(MobileError::Network(format!(
+                "subscription feed fetch failed (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        if let Some(len) = resp.content_length()
+            && len as usize > crate::vpn_v8::MAX_EXTERNAL_FEED_BYTES
+        {
+            return Err(MobileError::Network(format!(
+                "subscription feed exceeds {} byte limit",
+                crate::vpn_v8::MAX_EXTERNAL_FEED_BYTES
+            )));
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > crate::vpn_v8::MAX_EXTERNAL_FEED_BYTES {
+                return Err(MobileError::Network(format!(
+                    "subscription feed exceeds {} byte limit",
+                    crate::vpn_v8::MAX_EXTERNAL_FEED_BYTES
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        String::from_utf8(buf).map_err(|_| {
+            MobileError::Protocol("subscription feed response is not valid UTF-8".into())
+        })
+    }
+
+    /// List standalone single-device shares (`GET /api/device-shares?direction=received|sent`).
+    pub async fn list_device_shares(
+        &self,
+        account: &AccountProfile,
+        direction: &str,
+    ) -> Result<Value> {
+        let user_tok = require_user_token_only(account, "device shares")?;
+        let base = account.server_url.trim_end_matches('/');
+        let url = format!(
+            "{base}/api/device-shares?direction={}&per_page=100",
+            urlencoding::encode(direction),
+        );
+        self.http_get_json(&url, user_tok, None).await
+    }
+
+    /// Create a standalone single-device share (`POST /api/device-shares`).
+    pub async fn create_device_share(
+        &self,
+        account: &AccountProfile,
+        body: &Value,
+    ) -> Result<Value> {
+        let user_tok = require_user_token_only(account, "create device share")?;
+        let url = format!("{}/api/device-shares", account.server_url.trim_end_matches('/'));
+        self.http_post_json(&url, user_tok, body).await
+    }
+
+    /// Revoke a standalone single-device share (`POST /api/device-shares/{share_id}/revoke`).
+    pub async fn revoke_device_share(
+        &self,
+        account: &AccountProfile,
+        share_id: &str,
+        expected_revision: u32,
+    ) -> Result<Value> {
+        let user_tok = require_user_token_only(account, "revoke device share")?;
+        let sid = require_non_empty_id(share_id, "share_id")?;
+        let url = format!(
+            "{}/api/device-shares/{}/revoke",
+            account.server_url.trim_end_matches('/'),
+            urlencoding::encode(sid),
+        );
+        self.http_post_json(&url, user_tok, &json!({ "expected_revision": expected_revision }))
+            .await
+    }
+
+    /// List temporary device invitations (`GET /api/tenant/{tid}/device-invite`).
+    pub async fn list_device_invites(
+        &self,
+        account: &AccountProfile,
+        tenant_id: Option<&str>,
+    ) -> Result<Value> {
+        let (user_tok, tid) =
+            require_user_token_and_tenant(account, tenant_id, "device invites")?;
+        let url = format!(
+            "{}/api/tenant/{}/device-invite",
+            account.server_url.trim_end_matches('/'),
+            urlencoding::encode(tid),
+        );
+        self.http_get_json(&url, user_tok, None).await
+    }
+
+    /// Create a temporary device invitation (`POST /api/tenant/{tid}/device-invite`).
+    pub async fn create_device_invite(
+        &self,
+        account: &AccountProfile,
+        tenant_id: Option<&str>,
+        body: &Value,
+    ) -> Result<Value> {
+        let (user_tok, tid) =
+            require_user_token_and_tenant(account, tenant_id, "create device invite")?;
+        let url = format!(
+            "{}/api/tenant/{}/device-invite",
+            account.server_url.trim_end_matches('/'),
+            urlencoding::encode(tid),
+        );
+        self.http_post_json(&url, user_tok, body).await
+    }
+
+    /// Revoke a temporary device invitation (`DELETE /api/tenant/{tid}/device-invite/{invite_id}`).
+    pub async fn revoke_device_invite(
+        &self,
+        account: &AccountProfile,
+        tenant_id: Option<&str>,
+        invite_id: &str,
+    ) -> Result<Value> {
+        let (user_tok, tid) =
+            require_user_token_and_tenant(account, tenant_id, "revoke device invite")?;
+        let iid = require_non_empty_id(invite_id, "invite_id")?;
+        let url = format!(
+            "{}/api/tenant/{}/device-invite/{}",
+            account.server_url.trim_end_matches('/'),
+            urlencoding::encode(tid),
+            urlencoding::encode(iid),
+        );
+        self.http_delete_json(&url, user_tok).await
+    }
+
+    /// Post a Quick Drop relay action (`offer` / `chunk` / `accept` / `reject` / `cancel` / `status`)
+    /// to `POST /api/account/quick-drop/relay`.
+    pub async fn post_quick_drop_relay(
+        &self,
+        account: &AccountProfile,
+        body: &Value,
+    ) -> Result<Value> {
+        let bearer = require_account_or_agent_token(account, "Quick Drop")?;
+        let url = format!(
+            "{}/api/account/quick-drop/relay",
+            account.server_url.trim_end_matches('/')
+        );
+        self.http_post_json(&url, bearer, body).await
+    }
+
+    /// Post an authoritative Quick Drop receiver/sender status update (`completed` / `failed` / `sending`)
+    /// back to `POST /api/account/quick-drop/relay` (`action = "status"`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_quick_drop_status(
+        &self,
+        account: &AccountProfile,
+        transfer_id: &str,
+        target_device_id: Option<&str>,
+        kind: &str,
+        status: &str,
+        bytes_sent: u64,
+        bytes_total: u64,
+        error: Option<&str>,
+    ) -> Result<Value> {
+        let mut body = json!({
+            "action": "status",
+            "signal_type": "status",
+            "transfer_id": transfer_id,
+            "kind": kind,
+            "status": status,
+            "bytes_sent": bytes_sent,
+            "bytes_total": bytes_total,
+        });
+        if let Some(tid) = target_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["target_device_id"] = json!(tid);
+        }
+        if let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) {
+            body["error"] = json!(err);
+        }
+        self.post_quick_drop_relay(account, &body).await
+    }
+
+    /// Poll authoritative Quick Drop transfer status via `GET /api/account/quick-drop/relay/{id}`.
+    pub async fn get_quick_drop_status(
+        &self,
+        account: &AccountProfile,
+        transfer_id: &str,
+    ) -> Result<Value> {
+        let bearer = require_account_or_agent_token(account, "Quick Drop status")?;
+        let tid = require_non_empty_id(transfer_id, "transfer_id")?;
+        let url = format!(
+            "{}/api/account/quick-drop/relay/{}",
+            account.server_url.trim_end_matches('/'),
+            urlencoding::encode(tid),
+        );
+        self.http_get_json(&url, bearer, None).await
+    }
+
+    /// Push a Universal Clipboard item via `POST /api/account/clipboard/push`.
+    pub async fn post_clipboard_push(
+        &self,
+        account: &AccountProfile,
+        body: &Value,
+    ) -> Result<Value> {
+        let bearer = require_account_or_agent_token(account, "Universal Clipboard push")?;
+        let url = format!(
+            "{}/api/account/clipboard/push",
+            account.server_url.trim_end_matches('/')
+        );
+        self.http_post_json(&url, bearer, body).await
+    }
+
+    /// Fetch unexpired Universal Clipboard history via `GET /api/account/clipboard/history`
+    /// with a strict raw HTTP body ceiling (`MAX_CLIPBOARD_HISTORY_HTTP_BYTES`) to protect
+    /// mobile/iOS PacketTunnel memory budgets (P1-15).
+    pub async fn get_clipboard_history(&self, account: &AccountProfile) -> Result<Value> {
+        self.get_clipboard_history_bounded(account, MAX_CLIPBOARD_HISTORY_HTTP_BYTES)
+            .await
+    }
+
+    /// Bounded variant of [`Self::get_clipboard_history`] allowing explicit raw HTTP cap.
+    pub async fn get_clipboard_history_bounded(
+        &self,
+        account: &AccountProfile,
+        max_body_bytes: usize,
+    ) -> Result<Value> {
+        let bearer = require_account_or_agent_token(account, "Universal Clipboard history")?;
+        let url = format!(
+            "{}/api/account/clipboard/history",
+            account.server_url.trim_end_matches('/')
+        );
+        self.http_get_json_bounded(&url, bearer, None, max_body_bytes)
+            .await
+    }
+
+    /// Clear cloud Universal Clipboard history via `DELETE /api/account/clipboard`
+    /// (falls back to `DELETE /api/account/clipboard/history` on 404/405).
+    pub async fn delete_clipboard_history(&self, account: &AccountProfile) -> Result<Value> {
+        let bearer = require_account_or_agent_token(account, "Universal Clipboard clear")?;
+        let base = account.server_url.trim_end_matches('/');
+        let primary = format!("{base}/api/account/clipboard");
+        match self.http_delete_json(&primary, bearer).await {
+            Ok(v) => Ok(v),
+            Err(MobileError::Network(msg))
+                if msg.contains("(HTTP 404)") || msg.contains("(HTTP 405)") =>
+            {
+                let fallback = format!("{base}/api/account/clipboard/history");
+                self.http_delete_json(&fallback, bearer).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Dispatch a Wake-on-LAN relay command via `POST /api/tenant/{tid}/agents/{aid}/wol`.
+    pub async fn wake_device_wol(
+        &self,
+        account: &AccountProfile,
+        tenant_id: Option<&str>,
+        agent_id: &str,
+        body: &Value,
+    ) -> Result<Value> {
+        let (user_tok, tid) = require_user_token_and_tenant(account, tenant_id, "Wake-on-LAN")?;
+        let aid = require_non_empty_id(agent_id, "agent_id")?;
+        let url = format!(
+            "{}/api/tenant/{}/agents/{}/wol",
+            account.server_url.trim_end_matches('/'),
+            urlencoding::encode(tid),
+            urlencoding::encode(aid),
+        );
+        self.http_post_json(&url, user_tok, body).await
+    }
+
+    /// Dispatch a confirmed safe device power command via `POST /api/tenant/{tid}/agents/{aid}/power`.
+    pub async fn control_device_power(
+        &self,
+        account: &AccountProfile,
+        tenant_id: Option<&str>,
+        agent_id: &str,
+        body: &Value,
+    ) -> Result<Value> {
+        let (user_tok, tid) =
+            require_user_token_and_tenant(account, tenant_id, "device power control")?;
+        let aid = require_non_empty_id(agent_id, "agent_id")?;
+        let url = format!(
+            "{}/api/tenant/{}/agents/{}/power",
+            account.server_url.trim_end_matches('/'),
+            urlencoding::encode(tid),
+            urlencoding::encode(aid),
+        );
+        self.http_post_json(&url, user_tok, body).await
+    }
+
+    async fn http_delete_json(&self, url: &str, bearer_token: &str) -> Result<Value> {
+        let resp = self.http.delete(url).bearer_auth(bearer_token).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(MobileError::Network(format!(
+                "DELETE {url} failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_error_message(&text)
+            )));
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({ "ok": true }));
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| MobileError::Protocol(format!("invalid JSON from {url}: {e}")))
+    }
+
     async fn http_get_json(
         &self,
         url: &str,
@@ -1344,6 +1950,47 @@ impl ControlPlane {
             )));
         }
         serde_json::from_str::<Value>(&body)
+            .map_err(|e| MobileError::Protocol(format!("invalid JSON from {url}: {e}")))
+    }
+
+    async fn http_get_json_bounded(
+        &self,
+        url: &str,
+        bearer_token: &str,
+        tenant_header: Option<&str>,
+        max_body_bytes: usize,
+    ) -> Result<Value> {
+        let mut req = self.http.get(url).bearer_auth(bearer_token);
+        if let Some(tid) = tenant_header {
+            req = req.header("X-Tenant-Id", tid);
+        }
+        let mut resp = req.send().await?;
+        let status = resp.status();
+        if let Some(len) = resp.content_length()
+            && len as usize > max_body_bytes
+        {
+            return Err(MobileError::Network(format!(
+                "GET {url} response size {len} exceeds {max_body_bytes} byte limit"
+            )));
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > max_body_bytes {
+                return Err(MobileError::Network(format!(
+                    "GET {url} response exceeds {max_body_bytes} byte limit"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            let body_text = String::from_utf8_lossy(&buf);
+            return Err(MobileError::Network(format!(
+                "GET {url} failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_error_message(&body_text)
+            )));
+        }
+        serde_json::from_slice::<Value>(&buf)
             .map_err(|e| MobileError::Protocol(format!("invalid JSON from {url}: {e}")))
     }
 
@@ -1407,6 +2054,49 @@ fn require_agent_token(account: &AccountProfile) -> Result<&str> {
         .as_deref()
         .filter(|t| !t.is_empty())
         .ok_or_else(|| MobileError::Auth("active account has no agent_token".into()))
+}
+
+fn require_user_token_only<'a>(account: &'a AccountProfile, op: &str) -> Result<&'a str> {
+    if account.is_invite_only {
+        return Err(MobileError::Auth(format!(
+            "temporary invite accounts cannot access {op}"
+        )));
+    }
+    account
+        .user_access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            MobileError::Auth(format!(
+                "{op} requires a signed-in user session (sign in first)"
+            ))
+        })
+}
+
+fn require_account_or_agent_token<'a>(account: &'a AccountProfile, op: &str) -> Result<&'a str> {
+    if account.is_invite_only {
+        return Err(MobileError::Auth(format!(
+            "temporary invite accounts cannot access {op}"
+        )));
+    }
+    account
+        .agent_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            account
+                .user_access_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        })
+        .ok_or_else(|| {
+            MobileError::Auth(format!(
+                "{op} requires an active signed-in device or user session"
+            ))
+        })
 }
 
 fn require_user_token_and_tenant<'a>(
@@ -1836,5 +2526,120 @@ mod tests {
         assert!(qs.contains("role=vpn"));
         assert!(qs.contains("owner_user_id=6b1fe7d3b3fbc8ea70d03e2f"));
         assert!(qs.contains("q=surface%20e2e"));
+    }
+
+    #[tokio::test]
+    async fn r3_p1_15_clipboard_history_http_fetch_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                let huge_body = format!(
+                    r#"{{"items":[{{"id":"x","content_b64":"{}"}}]}}"#,
+                    "A".repeat(8192)
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    huge_body.len(),
+                    huge_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let protector: SharedSocketProtector = Arc::new(crate::types::NoopProtector);
+        let overlay = OverlayEngine::new(Arc::clone(&protector));
+        let cp = ControlPlane::new(
+            crate::auth::build_http_client().unwrap(),
+            MobileOs::Ios,
+            overlay,
+            protector,
+            Arc::new(|_| {}),
+        );
+        let acc = AccountProfile {
+            id: "acc-clip".into(),
+            server_url: format!("http://127.0.0.1:{port}"),
+            user_access_token: Some("tok".into()),
+            ..Default::default()
+        };
+
+        // 1. Tight 1 KiB ceiling rejects 8 KiB body fail-closed!
+        let err = cp
+            .get_clipboard_history_bounded(&acc, 1024)
+            .await
+            .expect_err("oversized clipboard history response must fail closed");
+        assert!(err.to_string().contains("exceeds 1024 byte limit"));
+
+        // 2. Generous 32 KiB ceiling succeeds cleanly.
+        let ok = cp.get_clipboard_history_bounded(&acc, 32 * 1024).await.unwrap();
+        assert_eq!(ok["items"].as_array().unwrap().len(), 1);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn r3_p1_21_stale_netmap_frame_ignored_after_disconnect_agent() {
+        let events = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let ev_c = Arc::clone(&events);
+        let protector: SharedSocketProtector = Arc::new(crate::types::NoopProtector);
+        let overlay = OverlayEngine::new(Arc::clone(&protector));
+        let cp = ControlPlane::new(
+            crate::auth::build_http_client().unwrap(),
+            MobileOs::Ios,
+            Arc::clone(&overlay),
+            protector,
+            Arc::new(move |s| {
+                if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                    ev_c.lock().push(v);
+                }
+            }),
+        );
+
+        let gen1 = cp.set_test_ws_session(Some("acc-a"));
+        let ctrl_gen_before = cp.control_generation();
+
+        // Explicit disconnect clears credentials & advances control_gen.
+        cp.disconnect_agent();
+        assert!(cp.control_generation() > ctrl_gen_before);
+        assert!(overlay.self_overlay_ip().is_none());
+
+        // An in-flight netmap frame from before disconnect MUST NOT apply!
+        let netmap_frame = json!({
+            "t": "rc:overlay.netmap",
+            "self_ip": "100.64.0.9",
+            "epoch": 42,
+            "network": {
+                "cidr": "100.64.0.0/16",
+                "cidrs": ["100.64.0.0/16"],
+                "mtu": 1280,
+                "auth_revision": 1
+            },
+            "peers": []
+        })
+        .to_string();
+        cp.handle_test_server_text(&netmap_frame, "acc-a", gen1, false)
+            .await;
+
+        assert!(
+            overlay.self_overlay_ip().is_none(),
+            "stale rc:overlay.netmap must NEVER populate overlay after disconnect"
+        );
+        assert!(
+            !events.lock().iter().any(|e| e["type"] == "overlay.netmap"),
+            "stale rc:overlay.netmap must NEVER emit overlay.netmap event after disconnect"
+        );
+
+        // Active current session still applies netmap cleanly.
+        let gen2 = cp.set_test_ws_session(Some("acc-b"));
+        cp.handle_test_server_text(&netmap_frame, "acc-b", gen2, false)
+            .await;
+        assert_eq!(
+            overlay.self_overlay_ip().map(|ip| ip.to_string()).as_deref(),
+            Some("100.64.0.9")
+        );
     }
 }

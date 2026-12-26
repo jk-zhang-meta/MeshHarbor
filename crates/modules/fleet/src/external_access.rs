@@ -442,9 +442,18 @@ pub async fn set_policy(
             .await?
     };
 
-    // Tenant-scoped, so an agent id from another org is a 404 rather than a
-    // cross-tenant read.
-    let agent = state.agents.find_any_in_tenant(tid, aid).await?;
+    // Cross-tenant fallback strictly for trusted_superadmin_home; rejects
+    // non-superadmin callers on Guest devices.
+    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let target_tid = agent.tenant_id;
 
     // Parsed BEFORE the decision, so a malformed instant is a 400 about the
     // field rather than a policy refusal — and so it never leaves a
@@ -462,12 +471,12 @@ pub async fn set_policy(
     }
     let supported = agent.capabilities.has_rpc(RpcCap::ExternalAccess);
     let verdict = decide_approval(perms, supported, &agent.external_access_policy, &requested);
-    let grant = grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await;
+    let grant = grants::require(&state.core, target_tid, auth.user_id, aid, Capability::Manage).await;
 
     let (_, spec) = requested.clone().split();
     let event = ExternalRcAuditEvent {
         id: None,
-        tenant_id: tid,
+        tenant_id: target_tid,
         action: ExternalRcAuditAction::Approve,
         agent_id: aid,
         user_id: auth.user_id,
@@ -502,11 +511,11 @@ pub async fn set_policy(
 
     state
         .agents
-        .update_external_access_policy(tid, aid, &requested)
+        .update_external_access_policy(target_tid, aid, &requested)
         .await?;
-    crate::invalidate_agent_row_cluster(&state, tid, aid).await;
+    crate::invalidate_agent_row_cluster(&state, target_tid, aid).await;
     warn!(
-        tenant = %tenant_id, agent = %agent_id, admin = %auth.user_id,
+        tenant = %target_tid, agent = %agent_id, admin = %auth.user_id,
         approved = requested.approved, ceiling = %spec.ceiling().wire_names(),
         "external access: device approval changed"
     );
@@ -544,9 +553,19 @@ pub async fn rotate_connect_code(
         "MANAGE_AGENTS",
     )
     .await?;
-    // Tenant-scoped: a foreign agent id 404s rather than getting a code.
-    state.agents.find_any_in_tenant(tid, aid).await?;
-    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+    // Cross-tenant fallback strictly for trusted_superadmin_home; rejects
+    // non-superadmin callers on Guest devices.
+    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let target_tid = agent.tenant_id;
+    grants::require(&state.core, target_tid, auth.user_id, aid, Capability::Manage).await?;
 
     let mut last_err = None;
     for _ in 0..CODE_MINT_ATTEMPTS {
@@ -555,16 +574,16 @@ pub async fn rotate_connect_code(
             // to — an unaddressable device is the safe outcome.
             ApiError::Internal("could not generate a connect code".to_string())
         })?;
-        match state.agents.set_connect_code(tid, aid, &code).await {
+        match state.agents.set_connect_code(target_tid, aid, &code).await {
             Ok(_) => {
-                crate::invalidate_agent_row_cluster(&state, tid, aid).await;
+                crate::invalidate_agent_row_cluster(&state, target_tid, aid).await;
                 warn!(
-                    tenant = %tenant_id, agent = %agent_id, admin = %auth.user_id,
+                    tenant = %target_tid, agent = %agent_id, admin = %auth.user_id,
                     "external access: connect code rotated"
                 );
                 let event = ExternalRcAuditEvent {
                     id: None,
-                    tenant_id: tid,
+                    tenant_id: target_tid,
                     action: ExternalRcAuditAction::RotateCode,
                     agent_id: aid,
                     user_id: auth.user_id,

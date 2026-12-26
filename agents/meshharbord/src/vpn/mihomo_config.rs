@@ -6,7 +6,7 @@
 //! Zero `serde_yaml` dependency: emits clean, valid YAML directly from structured
 //! Rust types + optional `serde_json::Value` blocks (`rule-providers`, `tls-fallback`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
 use meshharbor_vpn_core::templates::{
@@ -35,6 +35,60 @@ pub const GROUP_GLOBAL_DIRECT: &str = "🎯 全球直连";
 /// Default transparent proxy ports used when `gateway_mode == "router_mix"`.
 pub const DEFAULT_REDIR_PORT: u16 = 7892;
 pub const DEFAULT_TPROXY_PORT: u16 = 7893;
+/// Mihomo TCP keep-alive idle seconds (proactively reclaims dead NAT flows).
+pub const DEFAULT_KEEP_ALIVE_IDLE_SECS: u32 = 30;
+/// Mihomo TCP keep-alive probe interval seconds.
+pub const DEFAULT_KEEP_ALIVE_INTERVAL_SECS: u32 = 15;
+/// Mihomo TUN UDP NAT session timeout seconds (prevents dropped game/QUIC/VoIP UDP flows).
+pub const DEFAULT_TUN_UDP_TIMEOUT_SECS: u32 = 300;
+/// Lowered TUN MTU when Game Boost is enabled to avoid outer encapsulation fragmentation.
+pub const GAME_BOOST_TUN_MTU: u32 = 1360;
+/// Default RFC1918 + HarborFabric/CGNAT private UDP sniffer exemptions emitted whenever Game Boost
+/// is active (including process-only Game Boost with zero custom CIDRs — P1-R6-08).
+pub const DEFAULT_GAME_BOOST_SNIFFER_SKIP_CIDRS: &[&str] = &[
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+];
+
+/// Optional Game Boost Mihomo renderer tuning (applied cleanly without breaking
+/// existing `MihomoConfigInput` call sites).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameBoostMihomoTuning {
+    pub enabled: bool,
+    pub cidrs: Vec<String>,
+}
+
+impl GameBoostMihomoTuning {
+    pub fn from_config(cfg: &meshharbor_node_core::vpn_policy::GameBoostConfig) -> Self {
+        let mut cidrs = Vec::new();
+        if cfg.enabled {
+            for raw in &cfg.custom_cidrs {
+                if let Some((canon, _)) =
+                    meshharbor_node_core::route_planner::canonicalize_cidr(raw)
+                    && !cidrs.iter().any(|c: &String| c.eq_ignore_ascii_case(&canon))
+                {
+                    cidrs.push(canon);
+                }
+            }
+        }
+        Self {
+            enabled: cfg.enabled,
+            cidrs,
+        }
+    }
+}
+
+/// Select `geodata-loader` profile: `memconservative` on OpenWrt/router builds
+/// (saving 30–50 MiB RAM on constrained routers) vs `standard` on desktop.
+pub const fn geodata_loader_for_profile(is_router_profile: bool) -> &'static str {
+    if is_router_profile {
+        "memconservative"
+    } else {
+        "standard"
+    }
+}
 
 const DEFAULT_TEST_URL: &str = DEFAULT_PROBE_URL;
 const GROUP_SHARED_AUTH: &str = "🔐 共享认证";
@@ -1134,14 +1188,84 @@ pub fn compile_candidate_with_options(
     global_override: Option<&ParsedProfileOverride>,
     profile_override: Option<&ParsedProfileOverride>,
 ) -> Result<MihomoRenderedConfig, String> {
+    compile_candidate_with_game_boost(input, tuning, global_override, profile_override, None)
+}
+
+/// [`compile_candidate_with_options`] with explicit Game Boost Mihomo tuning
+/// (`tun.mtu: 1360` and `sniffer.skip-dst-address` exclusions for configured Game Boost CIDRs).
+pub fn compile_candidate_with_game_boost(
+    input: &MihomoConfigInput<'_>,
+    tuning: Option<&AdvancedVpnSettings>,
+    global_override: Option<&ParsedProfileOverride>,
+    profile_override: Option<&ParsedProfileOverride>,
+    game_boost: Option<&GameBoostMihomoTuning>,
+) -> Result<MihomoRenderedConfig, String> {
     let preset_trim = input.template_preset.trim();
     let smart_routing_enabled = !(preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
         || preset_trim.eq_ignore_ascii_case("minimal")
         || preset_trim.eq_ignore_ascii_case("single"));
-    let rendered =
-        render_mihomo_config_with_options(input, tuning, global_override, profile_override);
+    let rendered = render_mihomo_config_with_game_boost(
+        input,
+        tuning,
+        global_override,
+        profile_override,
+        game_boost,
+    );
     preflight_validate_rendered_mihomo_yaml(&rendered, smart_routing_enabled)?;
     Ok(rendered)
+}
+
+/// Return `true` if `target` is an ordinary non-game split-tunneling action (`DIRECT`, `PROXY`,
+/// `REJECT`, or blank) that MUST NOT trigger Game Boost MTU/sniffer tuning (`P1-R6-08`).
+fn is_ordinary_non_game_rule_target(target: &str) -> bool {
+    let t = target.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("DIRECT")
+        || t.eq_ignore_ascii_case("REJECT")
+        || t.eq_ignore_ascii_case("PROXY")
+}
+
+/// Infer active Game Boost tuning from `__global__` override prepend-rules when no explicit
+/// [`GameBoostMihomoTuning`] struct was supplied by the caller.
+///
+/// P1-R6-08: NEVER treats preset process names (or IP-CIDR rules) as active Game Boost when
+/// their rule target is an ordinary non-game destination (`DIRECT`, `PROXY`, `REJECT`).
+/// Only triggers on actual game-boost proxy/region destinations (e.g. `🎮 游戏加速`,
+/// `🇭🇰 香港节点`, `🇯🇵 日本节点`, `🚀 节点选择`, or dedicated game exit/entry group).
+fn infer_game_boost_tuning_from_override(
+    global_override: Option<&ParsedProfileOverride>,
+) -> Option<GameBoostMihomoTuning> {
+    let ov = global_override?;
+    if ov.prepend_rules.is_empty() {
+        return None;
+    }
+    let mut has_game_signal = false;
+    let mut cidrs = Vec::new();
+    for raw in &ov.prepend_rules {
+        let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let kind = parts[0].to_ascii_uppercase();
+        let target = parts[2];
+        if is_ordinary_non_game_rule_target(target) {
+            continue;
+        }
+        if kind == "PROCESS-NAME" {
+            has_game_signal = true;
+        } else if (kind == "IP-CIDR" || kind == "IP-CIDR6")
+            && let Some((canon, _)) =
+                meshharbor_node_core::route_planner::canonicalize_cidr(parts[1])
+            && !cidrs.iter().any(|c: &String| c.eq_ignore_ascii_case(&canon))
+        {
+            cidrs.push(canon);
+            has_game_signal = true;
+        }
+    }
+    has_game_signal.then_some(GameBoostMihomoTuning {
+        enabled: true,
+        cidrs,
+    })
 }
 
 /// Select the Mihomo TUN packet stack for a gateway mode:
@@ -1161,72 +1285,86 @@ fn build_tun_exclude_cidrs(
     overrides: &[Option<&ParsedProfileOverride>],
     extra_exclude_ips: &[String],
 ) -> Vec<String> {
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    let defaults = [
-        "100.64.0.0/10",
-        "fd72:6f6f:6d6c::/48",
-        "127.0.0.0/8",
-        "::1/128",
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-    ];
-    for cidr in defaults {
-        set.insert(cidr.to_string());
-    }
+    use meshharbor_node_core::route_planner::{RoutePlanner, RoutePlannerInput};
 
-    let mut add_ip_or_cidr = |raw: &str| {
+    let mut input = RoutePlannerInput {
+        assigned_overlay_cidrs: Vec::new(),
+        isp_wan_cidrs: Vec::new(),
+        relay_endpoint_ips: Vec::new(),
+        control_plane_ips: Vec::new(),
+        dns_bootstrap_ips: vec![
+            "223.5.5.5".parse().expect("valid IPv4"),
+            "119.29.29.29".parse().expect("valid IPv4"),
+        ],
+        extra_lan_exclusions: vec![
+            "fd72:6f6f:6d6c::/48".to_string(),
+            "10.0.0.0/8".to_string(),
+            "172.16.0.0/12".to_string(),
+            "192.168.0.0/16".to_string(),
+        ],
+        ipv6_enabled: true,
+    };
+
+    let mut push_endpoint = |raw: &str, to_control: bool| {
         let t = raw.trim();
         if t.is_empty() {
             return;
         }
         if t.contains('/') {
-            set.insert(t.to_string());
+            input.extra_lan_exclusions.push(t.to_string());
         } else if let Ok(ip) = t.parse::<IpAddr>() {
-            match ip {
-                IpAddr::V4(v4) => {
-                    set.insert(format!("{v4}/32"));
-                }
-                IpAddr::V6(v6) => {
-                    set.insert(format!("{v6}/128"));
-                }
+            if to_control {
+                input.control_plane_ips.push(ip);
+            } else {
+                input.relay_endpoint_ips.push(ip);
             }
         }
     };
 
     if let Some(topo) = topology {
         for ip in &topo.transport_bypass_ips {
-            add_ip_or_cidr(ip);
+            push_endpoint(ip, true);
         }
         for cidr in &topo.mesh_subnet_cidrs {
-            add_ip_or_cidr(cidr);
+            let trimmed = cidr.trim();
+            if !trimmed.is_empty() {
+                input.assigned_overlay_cidrs.push(trimmed.to_string());
+            }
         }
         for entry in &topo.granted_entries {
+            let ov = entry.overlay_ip.trim();
+            if !ov.is_empty() {
+                input.assigned_overlay_cidrs.push(ov.to_string());
+            }
             for ep in &entry.endpoints {
-                add_ip_or_cidr(&ep.host);
+                push_endpoint(&ep.host, false);
             }
         }
         for exit in &topo.visible_exits {
+            let ov = exit.overlay_ip.trim();
+            if !ov.is_empty() {
+                input.assigned_overlay_cidrs.push(ov.to_string());
+            }
             for ep in &exit.direct_endpoints {
-                add_ip_or_cidr(&ep.host);
+                push_endpoint(&ep.host, false);
             }
         }
     }
     if let Some(sub) = subscription_profile {
         for node in &sub.nodes {
-            add_ip_or_cidr(&node.server);
+            push_endpoint(&node.server, false);
         }
     }
     for ov in overrides.iter().flatten() {
         for node in ov.prepend_proxies.iter().chain(ov.append_proxies.iter()) {
-            add_ip_or_cidr(&node.server);
+            push_endpoint(&node.server, false);
         }
     }
     for ip in extra_exclude_ips {
-        add_ip_or_cidr(ip);
+        push_endpoint(ip, false);
     }
 
-    set.into_iter().collect()
+    RoutePlanner::plan(&input).combined_cidrs()
 }
 
 fn build_fake_ip_filters(
@@ -1626,6 +1764,16 @@ pub fn render_mihomo_config_with_options(
     tuning: Option<&AdvancedVpnSettings>,
     global_override: Option<&ParsedProfileOverride>,
     profile_override: Option<&ParsedProfileOverride>,
+) -> MihomoRenderedConfig {
+    render_mihomo_config_with_game_boost(input, tuning, global_override, profile_override, None)
+}
+
+pub fn render_mihomo_config_with_game_boost(
+    input: &MihomoConfigInput<'_>,
+    tuning: Option<&AdvancedVpnSettings>,
+    global_override: Option<&ParsedProfileOverride>,
+    profile_override: Option<&ParsedProfileOverride>,
+    game_boost: Option<&GameBoostMihomoTuning>,
 ) -> MihomoRenderedConfig {
     let preset_trim = input.template_preset.trim();
     let is_single_mode = preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
@@ -2621,10 +2769,50 @@ pub fn render_mihomo_config_with_options(
     let tun_strict_route = tuning
         .map(|t| t.tun_strict_route)
         .unwrap_or(DEFAULT_TUN_STRICT_ROUTE);
-    let tun_mtu = tuning
+    let inferred_game_boost = if game_boost.is_none() {
+        infer_game_boost_tuning_from_override(global_override)
+    } else {
+        None
+    };
+    let effective_game_boost = game_boost.or(inferred_game_boost.as_ref());
+    let game_boost_enabled =
+        effective_game_boost.is_some_and(|gb| gb.enabled || !gb.cidrs.is_empty());
+    let game_boost_skip_cidrs: Vec<String> = if game_boost_enabled {
+        let mut out = Vec::new();
+        if let Some(gb) = effective_game_boost {
+            for raw in &gb.cidrs {
+                if let Some((canon, _)) =
+                    meshharbor_node_core::route_planner::canonicalize_cidr(raw)
+                    && !out.iter().any(|c: &String| c.eq_ignore_ascii_case(&canon))
+                {
+                    out.push(canon);
+                }
+            }
+        }
+        // P1-R6-08: Even for process-only Game Boost configs (zero custom CIDRs), ALWAYS include
+        // RFC1918/LAN/CGNAT exemptions so `sniffer.skip-dst-address` is emitted alongside `mtu: 1360`.
+        for raw in DEFAULT_GAME_BOOST_SNIFFER_SKIP_CIDRS {
+            if !out.iter().any(|c: &String| c.eq_ignore_ascii_case(raw)) {
+                out.push((*raw).to_string());
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    let base_tun_mtu = tuning
         .map(|t| t.tun_mtu)
         .filter(|m| (MIN_TUN_MTU..=MAX_TUN_MTU).contains(m))
         .unwrap_or(DEFAULT_TUN_MTU);
+    let tun_mtu = if game_boost_enabled {
+        GAME_BOOST_TUN_MTU
+    } else {
+        base_tun_mtu
+    };
+    let is_router_profile = cfg!(feature = "router")
+        || input.gateway_mode.eq_ignore_ascii_case("router_mix")
+        || super::openwrt_mix::is_openwrt_host();
+    let geodata_loader = geodata_loader_for_profile(is_router_profile);
 
     // ─────────────────────── Emit YAML ───────────────────────
     let mut yaml = String::with_capacity(16 * 1024);
@@ -2656,8 +2844,13 @@ pub fn render_mihomo_config_with_options(
     yaml.push_str(&format!("ipv6: {ipv6}\n"));
     yaml.push_str(&format!("unified-delay: {unified_delay}\n"));
     yaml.push_str(&format!("tcp-concurrent: {tcp_concurrent}\n"));
+    yaml.push_str(&format!("keep-alive-idle: {DEFAULT_KEEP_ALIVE_IDLE_SECS}\n"));
+    yaml.push_str(&format!(
+        "keep-alive-interval: {DEFAULT_KEEP_ALIVE_INTERVAL_SECS}\n"
+    ));
     yaml.push_str(&format!("log-level: {log_level}\n"));
     yaml.push_str("geodata-mode: true\n");
+    yaml.push_str(&format!("geodata-loader: {geodata_loader}\n"));
     yaml.push_str("geox-url:\n");
     yaml.push_str(&format!("  geoip: {}\n", yaml_str(DEFAULT_GEOIP_URL)));
     yaml.push_str(&format!("  geosite: {}\n", yaml_str(DEFAULT_GEOSITE_URL)));
@@ -2685,6 +2878,7 @@ pub fn render_mihomo_config_with_options(
         yaml.push_str(&format!("  stack: {tun_stack_effective}\n"));
         yaml.push_str(&format!("  strict-route: {tun_strict_route}\n"));
         yaml.push_str(&format!("  mtu: {tun_mtu}\n"));
+        yaml.push_str(&format!("  udp-timeout: {DEFAULT_TUN_UDP_TIMEOUT_SECS}\n"));
         yaml.push_str("  auto-route: true\n");
         yaml.push_str("  auto-detect-interface: true\n");
         yaml.push_str("  dns-hijack:\n");
@@ -2784,6 +2978,25 @@ pub fn render_mihomo_config_with_options(
         yaml.push_str("  fake-ip-filter:\n");
         for pat in fake_ip_filters {
             yaml.push_str(&format!("    - {}\n", yaml_str(&pat)));
+        }
+    }
+
+    // Sniffer exclusions for configured Game Boost CIDRs so latency-sensitive game flows
+    // bypass protocol sniffing overhead (placed BEFORE `tls-fallback:` to preserve layout).
+    if !game_boost_skip_cidrs.is_empty() {
+        yaml.push_str("sniffer:\n");
+        yaml.push_str("  enable: true\n");
+        yaml.push_str("  override-destination: false\n");
+        yaml.push_str("  sniff:\n");
+        yaml.push_str("    HTTP:\n");
+        yaml.push_str("      ports: [80, 8080-8880]\n");
+        yaml.push_str("    TLS:\n");
+        yaml.push_str("      ports: [443, 8443]\n");
+        yaml.push_str("    QUIC:\n");
+        yaml.push_str("      ports: [443, 8443]\n");
+        yaml.push_str("  skip-dst-address:\n");
+        for cidr in &game_boost_skip_cidrs {
+            yaml.push_str(&format!("    - {}\n", yaml_str(cidr)));
         }
     }
 
@@ -3419,7 +3632,12 @@ mod tests {
         assert!(single.yaml.contains("tun:\n  enable: true\n  stack: mixed\n"));
         assert!(single.yaml.contains("\"::1/128\""));
         assert!(single.yaml.contains("\"127.0.0.0/8\""));
-        assert!(single.yaml.contains("\"100.64.0.0/10\""));
+        assert!(single.yaml.contains("\"100.64.0.10/32\""));
+        assert!(single.yaml.contains("\"100.64.0.20/32\""));
+        assert!(
+            !single.yaml.contains("    - \"100.64.0.0/10\""),
+            "TUN route-exclude-address must never blindly exclude entire 100.64.0.0/10 CGNAT"
+        );
         assert!(single.yaml.contains("\"fd72:6f6f:6d6c::/48\""));
         assert!(single.yaml.contains("\"198.51.100.20/32\""));
         assert!(single.yaml.contains("\"203.0.113.10/32\""));
@@ -4864,5 +5082,233 @@ append-rules:
             Some("MATCH,DIRECT"),
             "Admin template MATCH,DIRECT must not be overwritten by default final group"
         );
+    }
+
+    #[test]
+    fn emits_router_ram_keepalive_tun_udp_timeout_and_game_boost_mtu_and_sniffer_skip() {
+        let topo = sample_topo();
+        let mk_input = |gw_mode: &'static str| MihomoConfigInput {
+            gateway_mode: gw_mode,
+            route_mode: "rule",
+            listen_port: 7890,
+            redir_port: DEFAULT_REDIR_PORT,
+            tproxy_port: DEFAULT_TPROXY_PORT,
+            dns_port: 1053,
+            routing_mark: (gw_mode == "router_mix").then_some(0x1ed8),
+            allow_lan: gw_mode == "router_mix",
+            ipv6_policy: "prefer_ipv4",
+            cn_bypass: true,
+            adblock_enabled: true,
+            template_preset: "xboard",
+            custom_rules: &[],
+            topology: Some(&topo),
+            subscription_profile: None,
+            template: None,
+            bridge_port: 41234,
+            bridge_secret: "secret-bridge",
+            ctrl_port: 49090,
+            ctrl_secret: "secret-ctrl",
+            extra_exclude_ips: &[],
+        };
+
+        // 1. Router profile (`router_mix`) emits `memconservative`, keep-alive tuning, no TUN.
+        let router_cfg = compile_candidate_with_game_boost(
+            &mk_input("router_mix"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(router_cfg.yaml.contains("keep-alive-idle: 30\n"));
+        assert!(router_cfg.yaml.contains("keep-alive-interval: 15\n"));
+        assert!(router_cfg.yaml.contains("geodata-loader: memconservative\n"));
+        assert_eq!(geodata_loader_for_profile(true), "memconservative");
+        assert_eq!(geodata_loader_for_profile(false), "standard");
+
+        // 2. Desktop TUN without Game Boost emits `standard` (on non-router builds), `udp-timeout: 300`, default MTU 1500, no sniffer skip.
+        let desktop_tun = compile_candidate_with_game_boost(
+            &mk_input("tun"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(desktop_tun.yaml.contains("keep-alive-idle: 30\n"));
+        assert!(desktop_tun.yaml.contains("keep-alive-interval: 15\n"));
+        assert!(desktop_tun.yaml.contains("  mtu: 1500\n"));
+        assert!(desktop_tun.yaml.contains("  udp-timeout: 300\n"));
+        assert!(!desktop_tun.yaml.contains("skip-dst-address:"));
+        if !cfg!(feature = "router") && !super::super::openwrt_mix::is_openwrt_host() {
+            assert!(desktop_tun.yaml.contains("geodata-loader: standard\n"));
+        }
+
+        // 3. Explicit Game Boost enabled -> `tun.mtu: 1360`, `tun.udp-timeout: 300`, AND `sniffer.skip-dst-address`!
+        let gb_cfg = meshharbor_node_core::vpn_policy::GameBoostConfig {
+            enabled: true,
+            active_preset_id: "cs2".into(),
+            region: "jp".into(),
+            custom_cidrs: vec!["45.121.184.0/24".into(), "162.254.192.0/21".into()],
+            ..Default::default()
+        }
+        .normalize();
+        let gb_tuning = GameBoostMihomoTuning::from_config(&gb_cfg);
+        let gaming_tun = compile_candidate_with_game_boost(
+            &mk_input("tun"),
+            None,
+            None,
+            None,
+            Some(&gb_tuning),
+        )
+        .unwrap();
+        assert!(gaming_tun.yaml.contains("  mtu: 1360\n"));
+        assert!(gaming_tun.yaml.contains("  udp-timeout: 300\n"));
+        assert!(gaming_tun.yaml.contains("sniffer:\n  enable: true\n"));
+        assert!(gaming_tun.yaml.contains("  skip-dst-address:\n"));
+        assert!(gaming_tun.yaml.contains("    - \"45.121.184.0/24\"\n"));
+        assert!(gaming_tun.yaml.contains("    - \"162.254.192.0/21\"\n"));
+        verify_tls_fallback_invariant(&gaming_tun.yaml, true).unwrap();
+
+        // 4. Implicit Game Boost detection through `__global__` override also activates `mtu: 1360` + `skip-dst-address`!
+        let gb_ov_yaml = super::super::game_boost::merge_game_boost_into_override_yaml(None, &gb_cfg);
+        let parsed_gb_ov =
+            super::super::profile_overrides::parse_profile_override_yaml(&gb_ov_yaml).unwrap();
+        let gaming_inferred = compile_candidate_with_options(
+            &mk_input("tun"),
+            None,
+            Some(&parsed_gb_ov),
+            None,
+        )
+        .unwrap();
+        assert!(gaming_inferred.yaml.contains("  mtu: 1360\n"));
+        assert!(gaming_inferred.yaml.contains("    - \"45.121.184.0/24\"\n"));
+        assert!(gaming_inferred.yaml.contains("    - \"162.254.192.0/21\"\n"));
+        verify_tls_fallback_invariant(&gaming_inferred.yaml, true).unwrap();
+
+        // 5. Custom-CIDR-only Game Boost (NO built-in preset process!) MUST still activate
+        //    `tun.mtu: 1360` AND `sniffer.skip-dst-address`!
+        let cidr_only_gb = meshharbor_node_core::vpn_policy::GameBoostConfig {
+            enabled: true,
+            active_preset_id: "custom".into(),
+            region: "jp".into(),
+            custom_processes: vec![],
+            custom_cidrs: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        }
+        .normalize();
+        let cidr_only_ov_yaml =
+            super::super::game_boost::merge_game_boost_into_override_yaml(None, &cidr_only_gb);
+        let parsed_cidr_only =
+            super::super::profile_overrides::parse_profile_override_yaml(&cidr_only_ov_yaml)
+                .unwrap();
+        let cidr_only_rendered = compile_candidate_with_options(
+            &mk_input("tun"),
+            None,
+            Some(&parsed_cidr_only),
+            None,
+        )
+        .unwrap();
+        assert!(cidr_only_rendered.yaml.contains("  mtu: 1360\n"));
+        assert!(cidr_only_rendered.yaml.contains("sniffer:\n  enable: true\n"));
+        assert!(cidr_only_rendered.yaml.contains("    - \"198.51.100.0/24\"\n"));
+        verify_tls_fallback_invariant(&cidr_only_rendered.yaml, true).unwrap();
+
+        // 6. Custom-process-only Game Boost (NO built-in preset process, NO CIDRs!) MUST still
+        //    activate BOTH `tun.mtu: 1360` AND `sniffer.skip-dst-address` (P1-R6-08)!
+        let proc_only_gb = meshharbor_node_core::vpn_policy::GameBoostConfig {
+            enabled: true,
+            active_preset_id: "custom".into(),
+            region: "hk".into(),
+            custom_processes: vec!["MyIndieArena.exe".into()],
+            custom_cidrs: vec![],
+            ..Default::default()
+        }
+        .normalize();
+        let proc_only_ov_yaml =
+            super::super::game_boost::merge_game_boost_into_override_yaml(None, &proc_only_gb);
+        let parsed_proc_only =
+            super::super::profile_overrides::parse_profile_override_yaml(&proc_only_ov_yaml)
+                .unwrap();
+        let proc_only_rendered = compile_candidate_with_options(
+            &mk_input("tun"),
+            None,
+            Some(&parsed_proc_only),
+            None,
+        )
+        .unwrap();
+        assert!(proc_only_rendered.yaml.contains("  mtu: 1360\n"));
+        assert!(proc_only_rendered.yaml.contains("sniffer:\n  enable: true\n"));
+        assert!(proc_only_rendered.yaml.contains("  skip-dst-address:\n"));
+        assert!(proc_only_rendered.yaml.contains("    - \"192.168.0.0/16\"\n"));
+
+        // 7. Ordinary App Split Tunneling rules (`DIRECT` / `PROXY` / `REJECT`), INCLUDING built-in
+        //    game preset process names and ordinary IP-CIDRs, MUST NOT falsely trigger Game Boost!
+        let app_rules_only = super::super::profile_overrides::parse_profile_override_yaml(
+            "prepend-rules:\n  - \"PROCESS-NAME,WeChat.exe,DIRECT\"\n  - \"PROCESS-NAME,curl,PROXY\"\n  - \"PROCESS-NAME,cs2.exe,DIRECT\"\n  - \"PROCESS-NAME,valorant.exe,PROXY\"\n  - \"PROCESS-NAME,steam.exe,REJECT\"\n  - \"IP-CIDR,45.121.184.0/24,DIRECT,no-resolve\"\n",
+        )
+        .unwrap();
+        let non_game = compile_candidate_with_options(
+            &mk_input("tun"),
+            None,
+            Some(&app_rules_only),
+            None,
+        )
+        .unwrap();
+        assert!(non_game.yaml.contains("  mtu: 1500\n"));
+        assert!(!non_game.yaml.contains("skip-dst-address:"));
+
+        // 8. Disabled GameBoostConfig with saved custom_cidrs MUST NOT trigger Game Boost!
+        let disabled_gb = meshharbor_node_core::vpn_policy::GameBoostConfig {
+            enabled: false,
+            active_preset_id: "custom".into(),
+            custom_cidrs: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        }
+        .normalize();
+        let disabled_tuning = GameBoostMihomoTuning::from_config(&disabled_gb);
+        let disabled_rendered = compile_candidate_with_game_boost(
+            &mk_input("tun"),
+            None,
+            None,
+            None,
+            Some(&disabled_tuning),
+        )
+        .unwrap();
+        assert!(disabled_rendered.yaml.contains("  mtu: 1500\n"));
+        assert!(!disabled_rendered.yaml.contains("skip-dst-address:"));
+
+        // 9. Explicit process-only GameBoostMihomoTuning (`enabled: true, cidrs: []`) AND inferred
+        //    game-group rule (`🎮 游戏加速`) MUST emit BOTH `tun.mtu: 1360` AND `skip-dst-address`!
+        let explicit_proc_only = GameBoostMihomoTuning {
+            enabled: true,
+            cidrs: Vec::new(),
+        };
+        let explicit_proc_rendered = compile_candidate_with_game_boost(
+            &mk_input("tun"),
+            None,
+            None,
+            None,
+            Some(&explicit_proc_only),
+        )
+        .unwrap();
+        assert!(explicit_proc_rendered.yaml.contains("  mtu: 1360\n"));
+        assert!(explicit_proc_rendered.yaml.contains("  skip-dst-address:\n"));
+        assert!(explicit_proc_rendered.yaml.contains("    - \"10.0.0.0/8\"\n"));
+        assert!(explicit_proc_rendered.yaml.contains("    - \"100.64.0.0/10\"\n"));
+
+        let game_group_ov = super::super::profile_overrides::parse_profile_override_yaml(
+            "prepend-rules:\n  - \"PROCESS-NAME,cs2.exe,🎮 游戏加速\"\n",
+        )
+        .unwrap();
+        let game_group_rendered = compile_candidate_with_options(
+            &mk_input("tun"),
+            None,
+            Some(&game_group_ov),
+            None,
+        )
+        .unwrap();
+        assert!(game_group_rendered.yaml.contains("  mtu: 1360\n"));
+        assert!(game_group_rendered.yaml.contains("  skip-dst-address:\n"));
     }
 }

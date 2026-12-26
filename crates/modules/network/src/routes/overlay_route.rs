@@ -285,23 +285,41 @@ pub async fn set_approved_routes(
         "MANAGE_AGENTS",
     )
     .await?;
-    let network = state.overlay_networks.get_or_create(tid).await?;
-    let network_id = network
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+    let initial_net = state.overlay_networks.get_or_create(tid).await?;
+    let initial_net_id = initial_net
         .id
         .ok_or_else(|| ApiError::Internal("overlay network missing _id".into()))?;
 
-    // Scope the lookup to the tenant's network — tenant-safe by construction.
-    // Keep the full live list: the duplicate-claim guard below needs the
-    // OTHER nodes' approvals.
-    let nodes = state
+    let mut target_tid = tid;
+    let mut nodes = state
         .overlay_nodes
-        .list_active_in_network(tid, network_id)
+        .list_active_in_network(tid, initial_net_id)
         .await?;
-    let node = nodes
-        .iter()
-        .find(|n| n.id == Some(nid))
-        .cloned()
-        .ok_or_else(|| ApiError::NotFound("overlay node not found".into()))?;
+    let node = match nodes.iter().find(|n| n.id == Some(nid)).cloned() {
+        Some(n) => n,
+        None if is_superadmin => {
+            let foreign = state
+                .vpn
+                .find_live_node_by_id(nid)
+                .await
+                .map_err(|_| ApiError::NotFound("overlay node not found".into()))?;
+            target_tid = foreign.tenant_id;
+            let fnet = state.overlay_networks.get_or_create(target_tid).await?;
+            let fnet_id = fnet
+                .id
+                .ok_or_else(|| ApiError::Internal("overlay network missing _id".into()))?;
+            nodes = state
+                .overlay_nodes
+                .list_active_in_network(target_tid, fnet_id)
+                .await?;
+            foreign
+        }
+        None => return Err(ApiError::NotFound("overlay node not found".into())),
+    };
 
     if !body.approved_routes.is_empty()
         && let meshharbor_remote_control::models::NodeRef::Agent { agent_id } = node.node_ref
@@ -312,11 +330,20 @@ pub async fn set_approved_routes(
         )
         .await?
     {
-        return Err(ApiError::Conflict(
-            "Externally contained (receive-only) devices cannot approve subnet routes; \
-             restore device trust after all external shares and invitations end"
-                .into(),
-        ));
+        if !is_superadmin {
+            return Err(ApiError::Conflict(
+                "Externally contained (receive-only) devices cannot approve subnet routes; \
+                 restore device trust after all external shares and invitations end"
+                    .into(),
+            ));
+        }
+        tracing::warn!(
+            operator = %auth.user_id,
+            node = %nid,
+            agent = %agent_id,
+            tenant = %target_tid,
+            "platform superadmin: approving overlay subnet routes on contained/guest device"
+        );
     }
 
     // Only routes the node advertised may be approved (dedup, preserve order).
@@ -431,7 +458,7 @@ pub async fn set_approved_routes(
         .set_approved_routes(nid, &approved, zone_now.or(node.routes_zone.as_deref()))
         .await?;
     // Push the change to peers now across all control-plane pods, not on their next join.
-    crate::overlay::publish_and_refan_tenant_authority(&state, tid, true, "route_approval").await;
+    crate::overlay::publish_and_refan_tenant_authority(&state, target_tid, true, "route_approval").await;
     Ok(Json(single_node_response(&state, updated).await))
 }
 
@@ -509,19 +536,10 @@ pub async fn set_exit_node(
     )
     .await?;
 
-    // FR-32 P1a — `exit_nodes` is advertised per plan and was enforced nowhere.
-    // ⚠ Only ENABLING is gated. Turning an exit node OFF must always be
-    // allowed: a plan downgrade would otherwise trap the tenant with an exit
-    // they cannot withdraw, which is worse than the feature being free.
-    if body.enabled {
-        let tenant = state.tenants.find_by_id(tid).await?;
-        // FR-102 P4 — through core, which also counts the collision per org.
-        if let Err(d) =
-            meshharbor_core::quota::require_feature(&state, &tenant, quota::Limit::ExitNodes)
-        {
-            return Err(ApiError::Forbidden(d.message()));
-        }
-    }
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
 
     let network = state.overlay_networks.get_or_create(tid).await?;
     let network_id = network
@@ -531,10 +549,26 @@ pub async fn set_exit_node(
         .overlay_nodes
         .list_active_in_network(tid, network_id)
         .await?;
-    let node = nodes
-        .into_iter()
-        .find(|n| n.id == Some(nid))
-        .ok_or_else(|| ApiError::NotFound("overlay node not found".into()))?;
+    let node = match nodes.into_iter().find(|n| n.id == Some(nid)) {
+        Some(n) => n,
+        None if is_superadmin => state
+            .vpn
+            .find_live_node_by_id(nid)
+            .await
+            .map_err(|_| ApiError::NotFound("overlay node not found".into()))?,
+        None => return Err(ApiError::NotFound("overlay node not found".into())),
+    };
+    let target_tid = node.tenant_id;
+
+    // FR-32 P1a — `exit_nodes` is advertised per plan; trusted-workspace super-admin bypasses.
+    if body.enabled && !is_superadmin {
+        let tenant = state.tenants.find_by_id(target_tid).await?;
+        if let Err(d) =
+            meshharbor_core::quota::require_feature(&state, &tenant, quota::Limit::ExitNodes)
+        {
+            return Err(ApiError::Forbidden(d.message()));
+        }
+    }
 
     // Gate: can only become an exit node if it actually advertised `0.0.0.0/0`
     // and is not externally contained (`DeviceTrust::ReceiveOnly`).
@@ -547,11 +581,20 @@ pub async fn set_exit_node(
             )
             .await?
         {
-            return Err(ApiError::Conflict(
-                "Externally contained (receive-only) devices cannot serve as overlay exit nodes; \
-                 restore device trust after all external shares and invitations end"
-                    .into(),
-            ));
+            if !is_superadmin {
+                return Err(ApiError::Conflict(
+                    "Externally contained (receive-only) devices cannot serve as overlay exit nodes; \
+                     restore device trust after all external shares and invitations end"
+                        .into(),
+                ));
+            }
+            tracing::warn!(
+                operator = %auth.user_id,
+                node = %nid,
+                agent = %agent_id,
+                tenant = %target_tid,
+                "platform superadmin: enabling overlay exit-node on contained/guest device"
+            );
         }
         if !node.advertised_routes.iter().any(|r| r == DEFAULT_ROUTE_V4) {
             return Err(ApiError::BadRequest(
@@ -563,7 +606,7 @@ pub async fn set_exit_node(
     }
 
     let updated = state.overlay_nodes.set_exit_node(nid, body.enabled).await?;
-    crate::overlay::publish_and_refan_tenant_authority(&state, tid, true, "exit_node").await;
+    crate::overlay::publish_and_refan_tenant_authority(&state, target_tid, true, "exit_node").await;
     Ok(Json(single_node_response(&state, updated).await))
 }
 
@@ -606,20 +649,29 @@ pub async fn evict_overlay_node(
     )
     .await?;
 
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
     let network = state.overlay_networks.get_or_create(tid).await?;
     let network_id = network
         .id
         .ok_or_else(|| ApiError::Internal("overlay network missing _id".into()))?;
-    // Scope the lookup to the tenant's network — cross-tenant-safe by
-    // construction, and an already-released node is simply absent (404).
+    // Scope the lookup to the tenant's network — cross-tenant fallback strictly
+    // for trusted_superadmin_home.
     let nodes = state
         .overlay_nodes
         .list_active_in_network(tid, network_id)
         .await?;
-    let node = nodes
-        .into_iter()
-        .find(|n| n.id == Some(nid))
-        .ok_or_else(|| ApiError::NotFound("overlay node not found".into()))?;
+    let node = match nodes.into_iter().find(|n| n.id == Some(nid)) {
+        Some(n) => n,
+        None if is_superadmin => state
+            .vpn
+            .find_live_node_by_id(nid)
+            .await
+            .map_err(|_| ApiError::NotFound("overlay node not found".into()))?,
+        None => return Err(ApiError::NotFound("overlay node not found".into())),
+    };
 
     let released = crate::overlay::release_overlay_node(&state, &node, "admin_evict")
         .await
@@ -708,7 +760,11 @@ pub async fn set_magic_dns(
     // ⚠ Only SETTING a domain is gated; clearing it (`None` = off) must always
     // be allowed, for the same reason as the exit-node gate above — a downgrade
     // must never leave a tenant unable to switch the feature off.
-    if domain.is_some() {
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+    if domain.is_some() && !is_superadmin {
         let tenant = state.tenants.find_by_id(tid).await?;
         // FR-102 P4 — through core, which also counts the collision per org.
         if let Err(d) =

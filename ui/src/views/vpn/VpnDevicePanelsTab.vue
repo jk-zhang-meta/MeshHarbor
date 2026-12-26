@@ -52,6 +52,16 @@
       </div>
     </div>
 
+    <!-- Super-Admin 3-Axis Scope Bar (`workspace-web` ONLY) -->
+    <component
+      :is="SuperAdminScopeBar"
+      v-if="showSuperAdminScopeBar"
+      :user-id="scopeUserId"
+      :agent-id="scopeAgentId"
+      @update:user-id="(v: string | null) => (scopeUserId = v)"
+      @update:agent-id="(v: string | null) => (scopeAgentId = v)"
+    />
+
     <v-alert
       v-if="notice"
       type="success"
@@ -113,8 +123,28 @@
                   {{ deviceIcon(dev) }}
                 </v-icon>
                 <div class="min-width-0">
-                  <div class="font-weight-medium text-body-2 text-truncate">
-                    {{ dev.display_name || dev.name }}
+                  <div class="d-flex align-center ga-1 flex-wrap">
+                    <span class="font-weight-medium text-body-2 text-truncate">
+                      {{ dev.display_name || dev.name }}
+                    </span>
+                    <v-chip
+                      v-if="dev.is_guest"
+                      size="x-small"
+                      color="warning"
+                      variant="tonal"
+                      data-testid="vpn-device-guest-badge"
+                    >
+                      {{ t('mh.superAdminScope.guestBadge') }}
+                    </v-chip>
+                    <v-chip
+                      v-if="dev.ephemeral || dev.is_temporary"
+                      size="x-small"
+                      color="info"
+                      variant="tonal"
+                      data-testid="vpn-device-temp-badge"
+                    >
+                      {{ t('mh.dev.filters.ephemeral') }}
+                    </v-chip>
                   </div>
                   <div class="text-caption text-medium-emphasis mh-mono">
                     {{ dev.os }} · {{ formatDisplayVersion(dev.version) || '—' }}
@@ -172,6 +202,42 @@
             </td>
             <td class="text-right">
               <div class="d-flex align-center justify-end ga-1 flex-wrap">
+                <!-- Super-Admin inline quick Start/Stop & Mode controls -->
+                <v-btn
+                  v-if="dev.online"
+                  size="x-small"
+                  :color="dev.enabled && dev.gateway_mode !== 'off' ? 'error' : 'success'"
+                  variant="tonal"
+                  :prepend-icon="dev.enabled && dev.gateway_mode !== 'off' ? 'mdi-stop' : 'mdi-play'"
+                  :loading="quickBusyAgentId === dev.agent_id"
+                  :data-testid="`vpn-device-quick-toggle-${dev.agent_id}`"
+                  @click="quickToggleVpn(dev)"
+                >
+                  {{ dev.enabled && dev.gateway_mode !== 'off' ? t('mh.vpn.actions.stopVpn') : t('mh.vpn.actions.startVpn') }}
+                </v-btn>
+                <v-menu v-if="dev.online">
+                  <template #activator="{ props: modeProps }">
+                    <v-btn
+                      v-bind="modeProps"
+                      size="x-small"
+                      variant="outlined"
+                      append-icon="mdi-chevron-down"
+                      :disabled="quickBusyAgentId === dev.agent_id"
+                      :data-testid="`vpn-device-quick-mode-${dev.agent_id}`"
+                    >
+                      {{ t(`mh.vpn.routeMode.${dev.route_mode || 'rule'}`) }}
+                    </v-btn>
+                  </template>
+                  <v-list density="compact">
+                    <v-list-item
+                      v-for="rm in (['rule', 'global', 'direct'] as const)"
+                      :key="rm"
+                      :title="t(`mh.vpn.routeMode.${rm}`)"
+                      :active="dev.route_mode === rm"
+                      @click="quickSetRouteMode(dev, rm)"
+                    />
+                  </v-list>
+                </v-menu>
                 <v-btn
                   size="x-small"
                   color="primary"
@@ -328,10 +394,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { vpnApi, type VpnDeviceSummaryItem, type VpnSelectableExitSummary } from '@/api/vpn'
+import {
+  getPlatformAdapter,
+  isSuperAdminBuildEnabled,
+  type DeviceVpnCommandResponse,
+  type DeviceVpnOperation,
+} from '@/platform'
+import { useAuthStore } from '@/stores/auth'
 import { useVpnStore } from '@/stores/vpn'
 import { formatDisplayVersion } from '@/utils/format'
 
@@ -346,8 +419,40 @@ const props = withDefaults(
 )
 
 const { t } = useI18n()
+const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 const vpnStore = useVpnStore()
+
+const showSuperAdminScopeBar = computed(
+  () => isSuperAdminBuildEnabled() && (props.superAdmin || auth.isSuperAdminWorkspace),
+)
+const SuperAdminScopeBar = isSuperAdminBuildEnabled()
+  ? defineAsyncComponent(() => import('@/components/workspace/SuperAdminScopeBar.vue'))
+  : null
+
+function readQueryScopeUserId(): string | null {
+  if (route.query.account_scope === 'guest_only') return '__guest__'
+  const raw = route.query.user_id ?? route.query.user
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+function readQueryScopeAgentId(): string | null {
+  const raw = route.query.agent_id ?? route.query.device_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+const scopeUserId = ref<string | null>(readQueryScopeUserId())
+const scopeAgentId = ref<string | null>(readQueryScopeAgentId())
+const quickBusyAgentId = ref<string | null>(null)
+
+watch(
+  () => [route.query.account_scope, route.query.user_id, route.query.user, route.query.agent_id, route.query.device_id],
+  () => {
+    scopeUserId.value = readQueryScopeUserId()
+    scopeAgentId.value = readQueryScopeAgentId()
+  },
+)
 
 const devices = ref<VpnDeviceSummaryItem[]>([])
 const loading = ref(false)
@@ -364,18 +469,177 @@ const scopeSaving = ref(false)
 
 let loadSeq = 0
 let scopeSeq = 0
+// R3-P1-09: Track authoritative DeviceVPNService (revision, revision_epoch) per device
+// separately from Mihomo gateway `applied_rev` so remote quick controls never conflict permanently!
+const deviceCommandVersions = new Map<
+  string,
+  { revision: number; revisionEpoch: number; authoritative: boolean }
+>()
+
+function resolveDeviceCommandVersion(dev: VpnDeviceSummaryItem): {
+  revision: number
+  revisionEpoch: number
+} {
+  const cached = deviceCommandVersions.get(dev.agent_id)
+  const explicitRevRaw = dev.device_vpn_revision ?? dev.command_revision
+  const explicitRev =
+    typeof explicitRevRaw === 'number' && Number.isFinite(explicitRevRaw) && explicitRevRaw >= 0
+      ? explicitRevRaw
+      : null
+  const explicitEpoch =
+    typeof dev.revision_epoch === 'number' &&
+    Number.isFinite(dev.revision_epoch) &&
+    dev.revision_epoch > 0
+      ? dev.revision_epoch
+      : null
+
+  if (cached?.authoritative) {
+    if (explicitEpoch !== null && explicitEpoch > cached.revisionEpoch) {
+      const next = {
+        revision: explicitRev ?? cached.revision,
+        revisionEpoch: explicitEpoch,
+        authoritative: true,
+      }
+      deviceCommandVersions.set(dev.agent_id, next)
+      return { revision: next.revision, revisionEpoch: next.revisionEpoch }
+    }
+    if (
+      explicitRev !== null &&
+      explicitRev > cached.revision &&
+      (explicitEpoch === null || explicitEpoch === cached.revisionEpoch)
+    ) {
+      const next = {
+        revision: explicitRev,
+        revisionEpoch: cached.revisionEpoch,
+        authoritative: true,
+      }
+      deviceCommandVersions.set(dev.agent_id, next)
+      return { revision: next.revision, revisionEpoch: next.revisionEpoch }
+    }
+    return { revision: cached.revision, revisionEpoch: cached.revisionEpoch }
+  }
+
+  // NEVER copy Mihomo gateway `applied_rev` or hardcode `revision_epoch = 1`!
+  return {
+    revision: explicitRev ?? 0,
+    revisionEpoch: explicitEpoch ?? 0,
+  }
+}
+
+async function sendDeviceCommandWithReconcile(
+  dev: VpnDeviceSummaryItem,
+  operation: DeviceVpnOperation,
+  payload: Record<string, unknown>,
+): Promise<DeviceVpnCommandResponse> {
+  const targetTenant = dev.tenant_id || props.tenantId
+  const adapter = getPlatformAdapter()
+  const initial = resolveDeviceCommandVersion(dev)
+
+  const sendOnce = async (expectedRevision: number, revisionEpoch: number) => {
+    const res = await adapter.localVpn.sendRemoteCommand(targetTenant, dev.agent_id, {
+      command_id: crypto?.randomUUID?.() ?? `vpn-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+      device_id: dev.agent_id,
+      operation,
+      expected_revision: expectedRevision,
+      revision_epoch: revisionEpoch,
+      expires_at_ms: Date.now() + 60_000,
+      payload,
+    })
+    if (typeof res?.revision === 'number' && Number.isFinite(res.revision) && res.revision >= 0) {
+      deviceCommandVersions.set(dev.agent_id, {
+        revision: res.revision,
+        revisionEpoch:
+          typeof res.revision_epoch === 'number' && Number.isFinite(res.revision_epoch)
+            ? res.revision_epoch
+            : revisionEpoch,
+        authoritative: true,
+      })
+    }
+    return res
+  }
+
+  let res = await sendOnce(initial.revision, initial.revisionEpoch)
+  if (res?.conflict && typeof res.revision === 'number') {
+    res = await sendOnce(res.revision, res.revision_epoch ?? 0)
+  }
+  return res
+}
+
+function isGuestVpnDevice(d: VpnDeviceSummaryItem): boolean {
+  return Boolean(d.is_guest || d.ephemeral || d.is_temporary || !d.owner_user_id)
+}
 
 const filteredDevices = computed(() => {
   const q = (search.value ?? '').trim().toLowerCase()
-  if (!q) return devices.value
-  return devices.value.filter((d) =>
-    [d.display_name, d.name, d.os, d.owner_email, d.owner_display_name, d.agent_id]
+  return devices.value.filter((d) => {
+    if (showSuperAdminScopeBar.value && scopeUserId.value) {
+      const guest = isGuestVpnDevice(d)
+      if (scopeUserId.value === '__guest__') {
+        if (!guest) return false
+      } else if (guest || !d.owner_user_id || d.owner_user_id !== scopeUserId.value) {
+        return false
+      }
+    }
+    if (showSuperAdminScopeBar.value && scopeAgentId.value && d.agent_id !== scopeAgentId.value) {
+      return false
+    }
+    if (!q) return true
+    return [d.display_name, d.name, d.os, d.owner_email, d.owner_display_name, d.agent_id]
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
-      .includes(q),
-  )
+      .includes(q)
+  })
 })
+
+async function quickToggleVpn(dev: VpnDeviceSummaryItem) {
+  if (quickBusyAgentId.value) return
+  quickBusyAgentId.value = dev.agent_id
+  error.value = ''
+  notice.value = ''
+  const isRunning = Boolean(dev.enabled && dev.gateway_mode !== 'off')
+  try {
+    const res = await sendDeviceCommandWithReconcile(
+      dev,
+      isRunning ? 'stop' : 'start',
+      isRunning
+        ? { enabled: false, gateway_mode: 'off' }
+        : { enabled: true, gateway_mode: dev.gateway_mode === 'off' ? 'proxy' : dev.gateway_mode },
+    )
+    if (res && res.ok === false) {
+      error.value = res.error || t('mh.vpn.errors.commandRejected')
+    } else {
+      notice.value = isRunning ? t('mh.vpn.device.statusOff') : t('mh.vpn.actions.startVpn')
+    }
+    await loadDevices()
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    quickBusyAgentId.value = null
+  }
+}
+
+async function quickSetRouteMode(dev: VpnDeviceSummaryItem, routeMode: 'rule' | 'global' | 'direct') {
+  if (quickBusyAgentId.value || dev.route_mode === routeMode) return
+  quickBusyAgentId.value = dev.agent_id
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await sendDeviceCommandWithReconcile(dev, 'set_route_mode', {
+      route_mode: routeMode,
+    })
+    if (res && res.ok === false) {
+      error.value = res.error || t('mh.vpn.errors.commandRejected')
+    } else {
+      notice.value = t(`mh.vpn.routeMode.${routeMode}`)
+    }
+    await loadDevices()
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    quickBusyAgentId.value = null
+  }
+}
 
 function deviceIcon(dev: VpnDeviceSummaryItem): string {
   const modes = dev.gateway_modes ?? []
@@ -502,6 +766,7 @@ watch(
   (tid) => {
     loadSeq += 1
     scopeSeq += 1
+    deviceCommandVersions.clear()
     devices.value = []
     error.value = ''
     notice.value = ''

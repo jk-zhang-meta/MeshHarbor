@@ -184,6 +184,15 @@ resolve_layout() {
 
 resolve_layout
 
+# Normalize repeated/trailing slashes before validation (never allow empty or `/`).
+while :; do
+    case "$BASE" in
+        *//*) BASE="${BASE%%//*}/${BASE#*//}" ;;
+        */)   [ "$BASE" = "/" ] && break; BASE="${BASE%/}" ;;
+        *)    break ;;
+    esac
+done
+
 case "$BASE" in
     /*) ;;
     *)  die "--dir must be an absolute path (got '$BASE')" ;;
@@ -192,12 +201,114 @@ case "$BASE" in
     *..*|*[!A-Za-z0-9._/-]*) die "invalid characters in install path '$BASE'" ;;
 esac
 
+check_protected_path_literal() {
+    _cand="$1"
+    # Reject root, top-level OS/mount roots, and ANY ancestor/descendant overlapping ShellCrash!
+    case "$_cand" in
+        ''|/|/bin|/sbin|/usr|/etc|/var|/tmp|/dev|/proc|/sys|/lib|/lib64|/root|/home|/data|/opt|/userdisk|/overlay|/mnt|/www)
+            die "refusing protected system/mount root as install path: '$_cand'"
+            ;;
+        /data/ShellCrash|/data/ShellCrash/*|/userdisk/ShellCrash|/userdisk/ShellCrash/*|/etc/ShellCrash|/etc/ShellCrash/*|/opt/ShellCrash|/opt/ShellCrash/*)
+            die "refusing ShellCrash-protected path (zero CrashCore interference): '$_cand'"
+            ;;
+    esac
+    _lower="$(printf '%s' "$_cand" | tr 'A-Z' 'a-z')"
+    case "$_lower" in
+        */shellcrash|*/shellcrash/*|*/crashcore|*/crashcore/*)
+            die "refusing ShellCrash/CrashCore-protected path: '$_cand'"
+            ;;
+    esac
+}
+
+resolve_canonical_path_fail_closed() {
+    _orig="$1"
+    _probe="$_orig"
+    _tail=""
+    # Walk up to nearest existing ancestor using POSIX `cd -P` + `pwd -P` (zero external
+    # tool dependency, fails closed if canonicalization fails even when target does not exist yet!).
+    while [ ! -e "$_probe" ]; do
+        _base="${_probe##*/}"
+        _parent="${_probe%/*}"
+        [ -n "$_parent" ] || _parent="/"
+        _tail="/${_base}${_tail}"
+        if [ "$_parent" = "$_probe" ]; then
+            die "cannot canonicalize install path '$_orig'"
+        fi
+        _probe="$_parent"
+    done
+    if [ -L "$_probe" ]; then
+        die "refusing symlinked install path or ancestor: '$_probe' (from '$_orig')"
+    fi
+    if [ -d "$_probe" ]; then
+        _phys="$(cd -P -- "$_probe" 2>/dev/null && pwd -P)" || die "failed to resolve physical path for '$_orig'"
+    else
+        die "install path ancestor '$_probe' is not a directory"
+    fi
+    [ -n "$_phys" ] || die "empty canonical path for '$_orig'"
+    if [ "$_phys" = "/" ]; then
+        printf '%s' "${_tail:-/}"
+    else
+        printf '%s' "${_phys%/}${_tail}"
+    fi
+}
+
+validate_safe_install_path() {
+    _p="$1"
+    check_protected_path_literal "$_p"
+    # Reject symlinks at the target itself or any existing ancestor component.
+    _walk="$_p"
+    while [ "$_walk" != "/" ] && [ -n "$_walk" ]; do
+        if [ -L "$_walk" ]; then
+            die "refusing symlinked component '$_walk' in install path '$_p'"
+        fi
+        _next="${_walk%/*}"
+        [ -n "$_next" ] || _next="/"
+        [ "$_next" = "$_walk" ] && break
+        _walk="$_next"
+    done
+    _real="$(resolve_canonical_path_fail_closed "$_p")"
+    check_protected_path_literal "$_real"
+}
+
+is_regular_non_symlink() {
+    [ ! -L "$1" ] && [ -f "$1" ]
+}
+
+verify_meshharbor_ownership_for_rm() {
+    _dir="$1"
+    [ -e "$_dir" ] || return 0
+    [ -d "$_dir" ] && [ ! -L "$_dir" ] || die "refusing recursive delete of non-directory or symlink '$_dir'"
+    # Fail closed if recursive traversal fails OR detects ANY nested ShellCrash/CrashCore entry!
+    _sc_hits="$(find "$_dir" \( -iname '*shellcrash*' -o -iname '*crashcore*' \) 2>/dev/null)" \
+        || die "refusing recursive delete of '$_dir': recursive ShellCrash safety scan failed"
+    if [ -n "$_sc_hits" ]; then
+        die "refusing recursive delete of '$_dir': detected nested ShellCrash/CrashCore entry"
+    fi
+    if [ -f "$_dir/yamls/others.yaml" ] || [ -f "$_dir/starts/clash_modify.sh" ]; then
+        die "refusing recursive delete of '$_dir': detected ShellCrash config layout"
+    fi
+    # Require at least one genuine MeshHarbor-specific regular (non-symlink) marker file
+    # (never accept generic `config.toml` or `boot.sh` alone!).
+    if ! is_regular_non_symlink "$_dir/meshharbord.xz" && \
+       ! is_regular_non_symlink "$_dir/meshharbord.init" && \
+       ! is_regular_non_symlink "$_dir/rollback-watchdog.sh" && \
+       ! is_regular_non_symlink "$_dir/meshharbor-watchdog.init"; then
+        die "refusing recursive delete of '$_dir': missing genuine MeshHarbor-owned marker files"
+    fi
+}
+
+validate_safe_install_path "$BASE"
+
 # ─── Uninstall path ───────────────────────────────────────────────────────────
 if [ "$UNINSTALL" = "1" ]; then
     say "uninstalling MeshHarbor from $BASE (layout=$RESOLVED_LAYOUT, keep_identity=$KEEP_IDENTITY)"
     if [ -x /etc/init.d/meshharbord ]; then
         /etc/init.d/meshharbord stop 2>/dev/null || true
         /etc/init.d/meshharbord disable 2>/dev/null || true
+    fi
+    if [ -x /etc/init.d/meshharbor-watchdog ]; then
+        /etc/init.d/meshharbor-watchdog stop 2>/dev/null || true
+        /etc/init.d/meshharbor-watchdog disable 2>/dev/null || true
     fi
     if command -v uci >/dev/null 2>&1; then
         uci -q delete firewall.meshharbor 2>/dev/null || true
@@ -206,18 +317,22 @@ if [ "$UNINSTALL" = "1" ]; then
     if [ -f /etc/rc.local ]; then
         sed -i '/meshharbor\/boot\.sh/d' /etc/rc.local 2>/dev/null || true
     fi
-    rm -f /etc/init.d/meshharbord
+    rm -f /etc/init.d/meshharbord /etc/rc.d/*meshharbord \
+          /etc/init.d/meshharbor-watchdog /etc/rc.d/*meshharbor-watchdog
     if [ -L /usr/bin/mh ]; then
         rm -f /usr/bin/mh
     fi
-    rm -rf "$RUN_DIR" "$RUN_DIR.lock"
+    rm -rf "$RUN_DIR" "$RUN_DIR.lock" /var/run/meshharbor-watchdog
     if [ "$KEEP_IDENTITY" = "1" ]; then
         rm -f "$BASE/meshharbord.xz" "$BASE/program.sha256" "$BASE/meshharbord.init" \
-              "$BASE/boot.sh" "$BASE/mh" "$BASE/uninstall.sh" "$BASE/overlay" "$BASE/disabled"
+              "$BASE/meshharbor-watchdog.init" "$BASE/boot.sh" "$BASE/mh" \
+              "$BASE/uninstall.sh" "$BASE/rollback-watchdog.sh" \
+              "$BASE/overlay" "$BASE/disabled"
         [ -L "$BASE/vpn/cores" ] && rm -f "$BASE/vpn/cores"
         [ -L "$BASE/vpn/mihomo-home" ] && rm -f "$BASE/vpn/mihomo-home"
         say "removed binaries and service; preserved $BASE/config.toml and $BASE/peer-auth/"
     else
+        verify_meshharbor_ownership_for_rm "$BASE"
         rm -rf "$BASE"
         say "removed $BASE completely"
     fi
@@ -493,8 +608,68 @@ for f in meshharbord.init boot.sh mh uninstall.sh; do
     mv -f "$BASE/.$f.new" "$BASE/$f"
 done
 
+# MeshHarbor 8.0.0: install independent POSIX rollback watchdog outside meshharbord
+# (survives daemon crash & power loss; touches ONLY MeshHarbor-owned tables, never CrashCore).
+if [ -f "$PKG_DIR/rollback-watchdog.sh" ]; then
+    cp "$PKG_DIR/rollback-watchdog.sh" "$BASE/.rollback-watchdog.sh.new"
+    chmod 700 "$BASE/.rollback-watchdog.sh.new"
+    mv -f "$BASE/.rollback-watchdog.sh.new" "$BASE/rollback-watchdog.sh"
+fi
+
+# Generate/install independent OpenWrt procd watchdog init script (START=98, respawn).
+install_watchdog_procd_init() {
+    _iwpi_dst="$1"
+    cat > "${_iwpi_dst}.new" <<WDEOF
+#!/bin/sh /etc/rc.common
+# Independent OpenWrt procd supervisor for MeshHarbor Rollback Watchdog.
+# Starts BEFORE meshharbord (START=98 vs 99), runs startup boot-recover on any
+# unconfirmed armed transaction after power loss, and enforces persisted deadlines.
+# ZERO interference with ShellCrash / CrashCore.
+
+START=98
+STOP=10
+USE_PROCD=1
+
+BASE=${BASE}
+
+start_service() {
+    [ -x "\$BASE/rollback-watchdog.sh" ] || return 0
+    procd_open_instance
+    procd_set_param command "\$BASE/rollback-watchdog.sh" supervise
+    procd_set_param env MESHHARBOR_WATCHDOG_DIR="\$BASE/watchdog" MESHHARBOR_WATCHDOG_RUN_DIR="/var/run/meshharbor-watchdog"
+    procd_set_param respawn 3600 5 0
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+
+boot() {
+    if [ -x "\$BASE/rollback-watchdog.sh" ]; then
+        MESHHARBOR_WATCHDOG_DIR="\$BASE/watchdog" \\
+            MESHHARBOR_WATCHDOG_RUN_DIR="/var/run/meshharbor-watchdog" \\
+            "\$BASE/rollback-watchdog.sh" boot-recover >/dev/null 2>&1 || true
+    fi
+    start
+}
+WDEOF
+    chmod 755 "${_iwpi_dst}.new"
+    mv -f "${_iwpi_dst}.new" "$_iwpi_dst"
+}
+
+if [ -x "$BASE/rollback-watchdog.sh" ]; then
+    if [ -f "$PKG_DIR/meshharbor-watchdog.init" ]; then
+        patch_base_path "$PKG_DIR/meshharbor-watchdog.init" "$BASE/.meshharbor-watchdog.init.new"
+        chmod 755 "$BASE/.meshharbor-watchdog.init.new"
+        mv -f "$BASE/.meshharbor-watchdog.init.new" "$BASE/meshharbor-watchdog.init"
+    else
+        install_watchdog_procd_init "$BASE/meshharbor-watchdog.init"
+    fi
+fi
+
 chmod 700 "$BASE/boot.sh" "$BASE/mh" "$BASE/uninstall.sh"
+[ -f "$BASE/rollback-watchdog.sh" ] && chmod 700 "$BASE/rollback-watchdog.sh"
 chmod 755 "$BASE/meshharbord.init"
+[ -f "$BASE/meshharbor-watchdog.init" ] && chmod 755 "$BASE/meshharbor-watchdog.init"
 (cd "$BASE" && sha256sum -c program.sha256 >/dev/null 2>&1) || die "flash verification failed after writing $BASE/meshharbord.xz"
 
 # Convenient `mh` symlink when /usr/bin is writable (standard OpenWrt).
@@ -569,6 +744,9 @@ ensure_unpacked() {
 
 start_service() {
     [ -s "\$BASE/config.toml" ] || return 0
+    if [ -x "\$BASE/rollback-watchdog.sh" ]; then
+        MESHHARBOR_WATCHDOG_DIR="\$BASE/watchdog" "\$BASE/rollback-watchdog.sh" boot-recover >/dev/null 2>&1 || true
+    fi
     ensure_unpacked || return 1
     procd_open_instance
     procd_set_param command /bin/sh -c \\
@@ -600,6 +778,11 @@ stop_service() {
 INITEOF
     chmod 755 /etc/init.d/meshharbord
     /etc/init.d/meshharbord enable 2>/dev/null || true
+    if [ -x "$BASE/rollback-watchdog.sh" ] && [ -f "$BASE/meshharbor-watchdog.init" ]; then
+        cp "$BASE/meshharbor-watchdog.init" /etc/init.d/meshharbor-watchdog
+        chmod 755 /etc/init.d/meshharbor-watchdog
+        /etc/init.d/meshharbor-watchdog enable 2>/dev/null || true
+    fi
 fi
 
 # Unpack binary into RAM right now so we can enroll/start immediately.
@@ -629,6 +812,10 @@ mv -f "$RUN_DIR/meshharbord.new" "$RUN_DIR/meshharbord"
 if [ "$RESOLVED_LAYOUT" = "data" ]; then
     cp "$BASE/meshharbord.init" /etc/init.d/meshharbord
     chmod 755 /etc/init.d/meshharbord
+    if [ -x "$BASE/rollback-watchdog.sh" ] && [ -f "$BASE/meshharbor-watchdog.init" ]; then
+        cp "$BASE/meshharbor-watchdog.init" /etc/init.d/meshharbor-watchdog
+        chmod 755 /etc/init.d/meshharbor-watchdog
+    fi
 fi
 
 NEW_VER="$("$RUN_DIR/meshharbord" --version 2>/dev/null || echo "$RESOLVED_TAG")"
@@ -696,6 +883,9 @@ fi
 
 # ─── Start service & verify ───────────────────────────────────────────────────
 sync
+if [ -x /etc/init.d/meshharbor-watchdog ]; then
+    /etc/init.d/meshharbor-watchdog restart >/dev/null 2>&1 || /etc/init.d/meshharbor-watchdog start >/dev/null 2>&1 || warn "failed to start independent /etc/init.d/meshharbor-watchdog"
+fi
 /etc/init.d/meshharbord start || die "failed to start /etc/init.d/meshharbord"
 
 i=0

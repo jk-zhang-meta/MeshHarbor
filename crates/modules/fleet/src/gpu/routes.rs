@@ -73,13 +73,22 @@ pub async fn set_gpu_server(
     )
     .await?;
 
-    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
-    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let target_tid = agent.tenant_id;
+    grants::require(&state.core, target_tid, auth.user_id, aid, Capability::Manage).await?;
     state
         .agents
-        .set_gpu_server(tid, aid, body.gpu_server)
+        .set_gpu_server(target_tid, aid, body.gpu_server)
         .await?;
-    crate::invalidate_agent_row_cluster(&state, tid, aid).await;
+    crate::invalidate_agent_row_cluster(&state, target_tid, aid).await;
     state.gpu.on_gpu_server_toggled(
         &state.rc_hub,
         aid,
@@ -87,7 +96,7 @@ pub async fn set_gpu_server(
         agent.capabilities.has_rpc(RpcCap::Gpu),
     );
     tracing::info!(
-        tenant = %tid,
+        tenant = %target_tid,
         admin = %auth.user_id,
         agent = %aid,
         gpu_server = body.gpu_server,
@@ -1129,17 +1138,49 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct GpuUserScopeQuery {
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+async fn resolve_gpu_target_user(
+    state: &FleetState,
+    auth_user_id: ObjectId,
+    requested: Option<&str>,
+) -> Result<ObjectId, ApiError> {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(auth_user_id);
+    };
+    let target = parse_oid(raw, "user_id")?;
+    if target == auth_user_id {
+        return Ok(auth_user_id);
+    }
+    if grants::platform::trusted_superadmin_home(&state.core, auth_user_id)
+        .await
+        .is_none()
+    {
+        return Err(ApiError::Forbidden(
+            "Only a trusted-workspace super-admin may inspect or manage another user's GPU alerts"
+                .to_string(),
+        ));
+    }
+    Ok(target)
+}
+
 /// `GET /api/tenant/{tenant_id}/gpu/alert-rules`
 pub async fn get_alert_rules(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(query): Query<GpuUserScopeQuery>,
 ) -> Result<Json<GpuAlertRule>, ApiError> {
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
-    Ok(Json(load_rule(&state.core.db, tid, auth.user_id).await))
+    let target_uid = resolve_gpu_target_user(&state, auth.user_id, query.user_id.as_deref()).await?;
+    Ok(Json(load_rule(&state.core.db, tid, target_uid).await))
 }
 
 /// `PUT /api/tenant/{tenant_id}/gpu/alert-rules`
@@ -1147,12 +1188,14 @@ pub async fn put_alert_rules(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(query): Query<GpuUserScopeQuery>,
     Json(body): Json<PutAlertRulesBody>,
 ) -> Result<Json<GpuAlertRule>, ApiError> {
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
+    let target_uid = resolve_gpu_target_user(&state, auth.user_id, query.user_id.as_deref()).await?;
     let lang = match body.lang.as_deref().map(str::trim) {
         Some("zh") => "zh".to_string(),
         _ => "en".to_string(),
@@ -1162,7 +1205,7 @@ pub async fn put_alert_rules(
     let rule = GpuAlertRule {
         id: Some(rule_id),
         tenant_id: tid,
-        user_id: auth.user_id,
+        user_id: target_uid,
         enabled: body.enabled,
         free_gpus_min: body.free_gpus_min,
         free_min_mem_gb: body.free_min_mem_gb,
@@ -1201,7 +1244,15 @@ pub async fn put_alert_rules(
     .execute(state.core.db.pool())
     .await
     .map_err(|e| ApiError::Internal(format!("saving GPU alert rules failed: {e}")))?;
-    state.gpu.invalidate_alert_rule(tid, auth.user_id);
+    state.gpu.invalidate_alert_rule(tid, target_uid);
+    if target_uid != auth.user_id {
+        tracing::info!(
+            operator = %auth.user_id,
+            target_user = %target_uid,
+            tenant = %tid,
+            "platform superadmin: updated target user's GPU alert rules"
+        );
+    }
     Ok(Json(rule))
 }
 
@@ -1243,11 +1294,13 @@ pub async fn list_channels(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(query): Query<GpuUserScopeQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
+    let target_uid = resolve_gpu_target_user(&state, auth.user_id, query.user_id.as_deref()).await?;
     let sql = format!(
         "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
          WHERE tenant_id = $1 AND user_id = $2 \
@@ -1255,7 +1308,7 @@ pub async fn list_channels(
     );
     let pg_rows = sqlx::query(&sql)
         .bind(tid)
-        .bind(auth.user_id)
+        .bind(target_uid)
         .fetch_all(state.core.db.pool())
         .await
         .map_err(|e| ApiError::Internal(format!("listing GPU channels failed: {e}")))?;
@@ -1274,12 +1327,14 @@ pub async fn create_channel(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(query): Query<GpuUserScopeQuery>,
     Json(body): Json<CreateChannelBody>,
 ) -> Result<Json<ChannelView>, ApiError> {
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
+    let target_uid = resolve_gpu_target_user(&state, auth.user_id, query.user_id.as_deref()).await?;
     let label = body.label.trim().to_string();
     if label.is_empty() || label.chars().count() > 64 {
         return Err(ApiError::BadRequest(
@@ -1301,7 +1356,7 @@ pub async fn create_channel(
     let ch = GpuAlertChannel {
         id: Some(ch_id),
         tenant_id: tid,
-        user_id: auth.user_id,
+        user_id: target_uid,
         kind: body.kind,
         label,
         webhook_url: parsed_url.to_string(),
@@ -1341,6 +1396,15 @@ pub async fn create_channel(
     .await
     .map_err(|e| ApiError::Internal(format!("creating GPU channel failed: {e}")))?;
 
+    if target_uid != auth.user_id {
+        tracing::info!(
+            operator = %auth.user_id,
+            target_user = %target_uid,
+            tenant = %tid,
+            channel = %ch_id,
+            "platform superadmin: created GPU alert channel for target user"
+        );
+    }
     Ok(Json(ChannelView::from(ch)))
 }
 
@@ -1349,6 +1413,7 @@ pub async fn patch_channel(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path((tenant_id, channel_id)): Path<(String, String)>,
+    Query(query): Query<GpuUserScopeQuery>,
     Json(body): Json<PatchChannelBody>,
 ) -> Result<Json<ChannelView>, ApiError> {
     ensure_enabled(&state)?;
@@ -1356,6 +1421,7 @@ pub async fn patch_channel(
     let cid = parse_oid(&channel_id, "channel_id")?;
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
+    let target_uid = resolve_gpu_target_user(&state, auth.user_id, query.user_id.as_deref()).await?;
     let select_sql = format!(
         "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
          WHERE id = $1 AND tenant_id = $2 AND user_id = $3"
@@ -1363,7 +1429,7 @@ pub async fn patch_channel(
     let pg_row = sqlx::query(&select_sql)
         .bind(cid)
         .bind(tid)
-        .bind(auth.user_id)
+        .bind(target_uid)
         .fetch_optional(state.core.db.pool())
         .await
         .map_err(|e| ApiError::Internal(format!("loading GPU channel failed: {e}")))?
@@ -1414,7 +1480,7 @@ pub async fn patch_channel(
     )
     .bind(cid)
     .bind(tid)
-    .bind(auth.user_id)
+    .bind(target_uid)
     .bind(&existing.label)
     .bind(&existing.webhook_url)
     .bind(&existing.secret)
@@ -1434,19 +1500,21 @@ pub async fn delete_channel(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path((tenant_id, channel_id)): Path<(String, String)>,
+    Query(query): Query<GpuUserScopeQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let cid = parse_oid(&channel_id, "channel_id")?;
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
+    let target_uid = resolve_gpu_target_user(&state, auth.user_id, query.user_id.as_deref()).await?;
     let res = sqlx::query(
         "DELETE FROM gpu_alert_channels \
          WHERE id = $1 AND tenant_id = $2 AND user_id = $3",
     )
     .bind(cid)
     .bind(tid)
-    .bind(auth.user_id)
+    .bind(target_uid)
     .execute(state.core.db.pool())
     .await
     .map_err(|e| ApiError::Internal(format!("deleting GPU channel failed: {e}")))?;
@@ -1461,6 +1529,7 @@ pub async fn test_channel(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path((tenant_id, channel_id)): Path<(String, String)>,
+    Query(query): Query<GpuUserScopeQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_enabled(&state)?;
     if !state.gpu.settings.bots {
@@ -1472,6 +1541,7 @@ pub async fn test_channel(
     let cid = parse_oid(&channel_id, "channel_id")?;
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
+    let target_uid = resolve_gpu_target_user(&state, auth.user_id, query.user_id.as_deref()).await?;
     let select_sql = format!(
         "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
          WHERE id = $1 AND tenant_id = $2 AND user_id = $3"
@@ -1479,7 +1549,7 @@ pub async fn test_channel(
     let pg_row = sqlx::query(&select_sql)
         .bind(cid)
         .bind(tid)
-        .bind(auth.user_id)
+        .bind(target_uid)
         .fetch_optional(state.core.db.pool())
         .await
         .map_err(|e| ApiError::Internal(format!("loading GPU channel failed: {e}")))?

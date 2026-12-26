@@ -29,11 +29,13 @@ members = [
     "crates/tests",
     "crates/vpn-core",
     "crates/mobile-core",
+    "crates/rc-viewer-core",
 
     "agents/meshharbord",
     "agents/meshharbor-desktop",
     "agents/meshharbor-cli-shim",
     "agents/meshharbor-cli",
+    "agents/meshharbor-viewer",
 ]
 exclude = [
     # Vendored upstream (kept verbatim except the H265 payloader fix);

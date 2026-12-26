@@ -27,7 +27,8 @@ public final class AuthCoordinator: NSObject, ASWebAuthenticationPresentationCon
     public func signInWithPKCE(
         serverURL: String,
         deviceName: String,
-        bridge: MobileCoreBridge
+        bridge: MobileCoreBridge,
+        confirmTunnelDisconnected: (@MainActor () async -> Bool)? = nil
     ) async throws -> AccountProfile {
         let normalizedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -105,7 +106,8 @@ public final class AuthCoordinator: NSObject, ASWebAuthenticationPresentationCon
                     bridge: bridge,
                     fallbackResponse: resp,
                     serverURL: normalizedServer,
-                    deviceName: deviceName
+                    deviceName: deviceName,
+                    confirmTunnelDisconnected: confirmTunnelDisconnected
                 )
                 return profile
 
@@ -135,7 +137,8 @@ public final class AuthCoordinator: NSObject, ASWebAuthenticationPresentationCon
                             bridge: bridge,
                             fallbackResponse: finalResp ?? [:],
                             serverURL: normalizedServer,
-                            deviceName: deviceName
+                            deviceName: deviceName,
+                            confirmTunnelDisconnected: confirmTunnelDisconnected
                         )
                     }
                     throw AuthCoordinatorError.cancelled
@@ -167,7 +170,8 @@ public final class AuthCoordinator: NSObject, ASWebAuthenticationPresentationCon
         serverURL: String,
         inviteCodeOrURL: String,
         deviceName: String,
-        bridge: MobileCoreBridge
+        bridge: MobileCoreBridge,
+        confirmTunnelDisconnected: (@MainActor () async -> Bool)? = nil
     ) async throws -> AccountProfile {
         let trimmed = inviteCodeOrURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -188,7 +192,8 @@ public final class AuthCoordinator: NSObject, ASWebAuthenticationPresentationCon
             bridge: bridge,
             fallbackResponse: resp,
             serverURL: normalizedServer,
-            deviceName: deviceName
+            deviceName: deviceName,
+            confirmTunnelDisconnected: confirmTunnelDisconnected
         )
     }
 
@@ -206,12 +211,19 @@ public final class AuthCoordinator: NSObject, ASWebAuthenticationPresentationCon
         bridge: MobileCoreBridge,
         fallbackResponse: [String: Any],
         serverURL: String,
-        deviceName: String
+        deviceName: String,
+        confirmTunnelDisconnected: (@MainActor () async -> Bool)? = nil
     ) async throws -> AccountProfile {
+        // Confirm VPN tunnel is disconnected BEFORE activating new credentials in Keychain (P1-06b).
+        if let confirmTunnelDisconnected {
+            guard await confirmTunnelDisconnected() else {
+                throw AuthCoordinatorError.tunnelDisconnectFailed
+            }
+        }
         // Harvest full dual-identity tokens (user_access_token, agent_token, wg_private_key_b64)
-        // from Main App's private sandbox ConfigStore into Shared Keychain.
+        // from Main App's private sandbox ConfigStore into Shared Keychain, propagating Keychain errors.
         let storageDir = AppGroupConstants.coreStorageDirectory(scope: "main-app")
-        if let harvested = KeychainStore.shared.harvestCoreRuntimeAccounts(from: storageDir) {
+        if let harvested = try KeychainStore.shared.harvestCoreRuntimeAccountsThrowing(from: storageDir) {
             return harvested
         }
         if let active = try? await bridge.invokeDecoded(method: "auth.get_active_account", as: AccountProfile.self) {
@@ -241,6 +253,7 @@ public enum AuthCoordinatorError: LocalizedError {
     case emptyInviteCode
     case cancelled
     case sessionStartFailed
+    case tunnelDisconnectFailed
 
     public var errorDescription: String? {
         switch self {
@@ -256,6 +269,8 @@ public enum AuthCoordinatorError: LocalizedError {
             return "Sign in was cancelled."
         case .sessionStartFailed:
             return "Unable to start Apple authentication session."
+        case .tunnelDisconnectFailed:
+            return "VPN tunnel did not disconnect in time; credential activation aborted. Disconnect VPN and retry."
         }
     }
 }

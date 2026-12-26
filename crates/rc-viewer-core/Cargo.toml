@@ -1,0 +1,64 @@
+[package]
+name = "meshharbor-rc-viewer-core"
+license = "MPL-2.0"
+publish = false
+version.workspace = true
+edition.workspace = true
+description = "Clean-room MPL-2.0 native remote-desktop viewer engine for MeshHarbor (WebRTC signaling, RFC 6184 H.264 depacketizer, DataChannels, display-local decoder fallback with YUVJ full-range normalization, per-session clipboard isolation, and input state machine)."
+
+[lib]
+name = "meshharbor_rc_viewer_core"
+path = "src/lib.rs"
+
+[features]
+# Default enables OpenH264 software H.264 decoding out of the box on all desktop
+# targets without requiring external FFmpeg/system headers.
+default = ["openh264-decode"]
+openh264-decode = ["dep:openh264"]
+# Optional OS clipboard bridge via arboard (disabled by default for headless CI).
+os-clipboard = ["dep:arboard"]
+
+[dependencies]
+meshharbor-id = { workspace = true }
+# Wire types & permissions only (drop server/sqlx).
+meshharbor-remote-control = { path = "../remote_control", default-features = false }
+
+tokio = { workspace = true }
+tokio-util = "0.7"
+futures = { workspace = true }
+async-trait = { workspace = true }
+bytes = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+parking_lot = { workspace = true }
+bitflags = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+url = "2"
+urlencoding = { workspace = true }
+flate2 = "1"
+zeroize = { workspace = true }
+
+# WebSocket signaling (`role=user`) and WebRTC peer stack (inherits all 9 workspace
+# `[patch.crates-io]` patches for rtp, webrtc, webrtc-ice, webrtc-sctp, webrtc-util).
+tokio-tungstenite = { workspace = true }
+webrtc = { workspace = true }
+rtp = "0.12"
+
+# HarborFabric QUIC direct media fast path (already present in workspace Cargo.lock).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# Optional software H.264 decoder (compiled from source, zero runtime DLLs).
+openh264 = { workspace = true, optional = true }
+
+# Optional OS clipboard bridge.
+arboard = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio-test = { workspace = true }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }

@@ -1008,7 +1008,10 @@
     "retry": "重试",
     "yes": "是",
     "no": "否",
-    "edit": "编辑"
+    "edit": "编辑",
+    "add": "添加",
+    "delete": "删除",
+    "actions": "操作"
   },
   "grid": {
     "columns": "列",
@@ -1300,7 +1303,7 @@
       },
       "connections": {
         "liveConnectionsTitle": "实时连接",
-        "searchPlaceholder": "搜索目标主机、规则、链路或进程…",
+        "searchPlaceholder": "筛选域名、进程、规则或链路…",
         "searchEmpty": "当前筛选条件下无匹配的实时连接。",
         "colHost": "目标地址",
         "colRule": "命中规则",
@@ -1318,7 +1321,13 @@
         "entryLabel": "入口",
         "exitLabel": "落地",
         "protocolsCount": "{count} 种协议",
-        "empty": "暂未上报活动数据面链路。"
+        "empty": "暂未上报活动数据面链路。",
+        "closeAll": "断开全部",
+        "host": "目标主机",
+        "rule": "命中规则",
+        "chains": "代理链路",
+        "process": "进程",
+        "traffic": "流量"
       },
       "templates": {
         "title": "服务端托管分流模板",
@@ -1387,7 +1396,10 @@
       "actions": {
         "probe": "测速",
         "probeAll": "全部测速",
-        "probeNoGatewayHint": "需要至少一个在线的可管理路由器网关才能测速"
+        "probeNoGatewayHint": "需要至少一个在线的可管理路由器网关才能测速",
+        "probeGroup": "测试分组延迟",
+        "startVpn": "启动 VPN",
+        "stopVpn": "停止 VPN"
       },
       "groups": {
         "title": "分流策略分组",
@@ -1419,7 +1431,8 @@
         "kindGroup": "策略组",
         "noExitsHint": "当前账号暂无可见的落地节点，请联系 VPN 管理员分配权限。",
         "noNodes": "暂无可见落地节点",
-        "quotaFull": "流量已满"
+        "quotaFull": "流量已满",
+        "sortLabel": "节点排序"
       },
       "category": {
         "all": "全部",
@@ -1587,7 +1600,8 @@
       "status": {
         "healthy": "健康",
         "degraded": "降级",
-        "failed": "失败"
+        "failed": "失败",
+        "stopped": "已停止"
       },
       "path": {
         "viaEntry": "经 {entry}",
@@ -1772,6 +1786,141 @@
         "maxFlows": "并发连接上限",
         "expiresAt": "到期日期",
         "suspended": "暂停此账号 VPN 访问"
+      },
+      "latency": {
+        "timeout": "超时"
+      },
+      "traffic": {
+        "download": "下载",
+        "upload": "上传"
+      },
+      "logs": {
+        "title": "日志",
+        "searchPlaceholder": "搜索日志…",
+        "pause": "暂停",
+        "resume": "继续",
+        "clear": "清空",
+        "empty": "暂无日志记录。"
+      },
+      "profiles": {
+        "yamlOverrideTitle": "YAML 覆写编辑器",
+        "yamlSaved": "YAML 覆写已保存并生效。",
+        "unsavedDraftPrompt": "配置“{profile}”有尚未保存的 YAML 覆写草稿，切换前请先处理。",
+        "saveAndSwitch": "保存并切换",
+        "discardAndSwitch": "放弃并切换"
+      },
+      "errors": {
+        "revisionConflict": "远端设备 VPN 状态发生并发变更，已刷新最新快照。",
+        "commandRejected": "远端设备拒绝了该 VPN 操作。",
+        "unsupportedRemoteAction": "远端设备模式不支持此操作。"
+      },
+      "subs": {
+        "title": "外部订阅",
+        "profileName": "订阅名称",
+        "profileUrl": "订阅链接",
+        "importBtn": "导入订阅",
+        "syncNow": "立即同步",
+        "synced": "订阅同步完成。",
+        "imported": "已导入外部订阅。"
+      },
+      "appRules": {
+        "tab": "应用分流",
+        "title": "按进程应用分流",
+        "subtitle": "为指定本机进程配置 DIRECT、PROXY、REJECT 或策略组路由，同时保留守护进程核心保护项。",
+        "exitInsightTitle": "真实出口洞察",
+        "exitInsightSubtitle": "当前 VPN 流量的实测出口 IP 与地区信息。",
+        "exitUnknown": "暂未探测",
+        "presets": "常用应用预设",
+        "processName": "进程名称",
+        "displayName": "应用名称",
+        "action": "分流动作",
+        "enabled": "启用",
+        "empty": "暂未配置应用进程分流规则。",
+        "compiledPreview": "编译生成的 Mihomo 覆写规则",
+        "saved": "应用分流规则已保存。"
+      },
+      "maintenance": {
+        "tab": "维护工具",
+        "flushFakeIp": "清理 Fake-IP 缓存",
+        "updateGeoData": "更新 GeoData 数据库",
+        "syncCore": "同步 Mihomo 核心",
+        "restartCore": "重启核心"
+      },
+      "gameBoost": {
+        "tab": "游戏加速",
+        "title": "桌面游戏加速器",
+        "subtitle": "低抖动 UDP 直通与 Fake-IP 绕过，专为联机游戏与语音优化。",
+        "enableToggle": "开启游戏加速",
+        "presetTitle": "游戏预设",
+        "regionLabel": "加速区服",
+        "targetProxyLabel": "指定代理节点（可选）",
+        "udpPassthrough": "UDP 直通转发",
+        "bypassFakeIp": "游戏流量绕过 Fake-IP",
+        "customProcesses": "自定义进程名（逗号分隔）",
+        "customCidrs": "自定义游戏网段 CIDR（逗号分隔）",
+        "saved": "游戏加速配置已保存。",
+        "metricRtt": "加速延迟",
+        "metricJitter": "网络抖动",
+        "metricLoss": "丢包率",
+        "metricNat": "STUN NAT 类型",
+        "metricDirectRtt": "直连延迟",
+        "rttImproved": "较直连降低 {ms} ms",
+        "regions": {
+          "auto": "自动最低抖动",
+          "hk": "中国香港 (HK)",
+          "jp": "日本 (JP)",
+          "sg": "新加坡 (SG)",
+          "us_west": "美西 (US-West)",
+          "eu": "欧洲 (EU)"
+        },
+        "nat": {
+          "full_cone": "全锥型 (Open)",
+          "restricted": "受限锥型",
+          "port_restricted": "端口受限型",
+          "symmetric": "对称型 NAT",
+          "unknown": "检测中…"
+        },
+        "fecModeLabel": "FEC 抗丢包模式",
+        "fecModes": {
+          "off": "关闭（最低带宽）",
+          "dual_duplicate": "双发冗余（2× 抗丢包）",
+          "xor_parity": "XOR 校验组（k=4 均衡）"
+        },
+        "fecRecoveredPackets": "已恢复 {count} 包",
+        "fecEffectiveShort": "实效"
+      },
+      "routerLan": {
+        "tab": "路由器局域网与 ShellCrash",
+        "title": "路由器局域网客户端策略",
+        "subtitle": "为路由器下的局域网设备按 MAC 或 IP 网段指定分流规则。",
+        "natFullCone": "全锥型 NAT 已启用",
+        "natPersistentSnat": "持久 SNAT 回退模式",
+        "activeRules": "{count} 条生效规则",
+        "colLabel": "设备备注",
+        "colMac": "MAC 地址",
+        "colIpCidr": "IP / 网段",
+        "colPolicy": "分流策略",
+        "colEnabled": "启用",
+        "policies": {
+          "vpn": "走 VPN 代理",
+          "direct": "局域网直连",
+          "game_boost": "游戏加速",
+          "block": "禁止出网"
+        },
+        "emptyRules": "暂未配置局域网客户端分流规则。",
+        "saved": "路由器局域网客户端策略已保存。",
+        "shellcrashTitle": "ShellCrash 只读迁移预览",
+        "shellcrashSubtitle": "在不改动、不停止路由器现役 CrashCore 服务的前提下，解析现有 ShellCrash 配置并预览迁移规则。",
+        "shellcrashPreviewBtn": "生成迁移预览",
+        "shellcrashReadOnlyBanner": "严格只读预览 —— 绝不修改路由器现役 CrashCore 配置或影响运行中的进程。",
+        "othersYamlLabel": "others.yaml 覆盖内容（可选）",
+        "rulesYamlLabel": "rules.yaml 覆盖内容（可选）",
+        "yamlOptionalPlaceholder": "留空以只读方式检测路由器本地 ShellCrash YAML 配置…",
+        "shellcrashDetected": "已检测到 ShellCrash",
+        "shellcrashNotDetected": "未检测到本地 ShellCrash",
+        "previewRuleCount": "解析规则 {count} 条",
+        "previewGroupCount": "解析策略组 {count} 个",
+        "tlsFallbackProfiles": "TLS 回退策略组"
       }
     },
     "lang": {
@@ -1789,7 +1938,8 @@
       "monitoring": "连接监控",
       "organization": "组织管理",
       "sectionOperations": "运维监控",
-      "sectionAdmin": "管理"
+      "sectionAdmin": "管理",
+      "servicesAndTunnels": "端口与服务"
     },
     "sharing": {
       "title": "分享与邀请",
@@ -1846,7 +1996,8 @@
         "resetPassword": "重置密码",
         "suspend": "停用账号",
         "enable": "重新启用",
-        "delete": "删除账号"
+        "delete": "删除账号",
+        "inspectAccount": "查看名下资源"
       },
       "createDialog": {
         "title": "新建账号",
@@ -2654,6 +2805,7 @@
       "ephemeralTitle": "临时设备：闲置后或正常关机时会自动移除，移除后不可恢复",
       "guestBadge": "访客",
       "guestBadgeTitle": "访客设备：免账号注册接入，仅平台超级管理员可见并直接管理",
+      "sharedBadge": "已共享",
       "managerBadge": "管理设备",
       "managerBadgeTitle": "管理设备：已登记在管理域中的受信任管理终端",
       "invite": {
@@ -5160,6 +5312,192 @@
         "copied": "已复制到剪贴板。",
         "copyFailed": "无法复制到剪贴板，请手动复制。"
       }
+    },
+    "sshDrawer": {
+      "title": "多主机 SSH 终端与命令片段",
+      "openBtn": "SSH 终端",
+      "disconnected": "已断开",
+      "snippets": "常用片段",
+      "batchCompare": "批量只读对比",
+      "addHost": "添加主机",
+      "savedSnippets": "已保存运维片段",
+      "newSnippet": "新建片段",
+      "readOnly": "只读",
+      "noSnippets": "暂无已保存的命令片段。",
+      "batchReadOnlyNote": "批量巡检仅允许执行标记为“只读”的命令片段，并按主机并排对比输出结果。",
+      "selectReadOnlySnippet": "选择只读命令片段",
+      "runAcrossHosts": "在 {n} 台主机上运行",
+      "colHost": "主机",
+      "colStatus": "状态",
+      "colOutput": "输出结果",
+      "hostDisconnectedHint": "{name} 当前离线，待设备重新上线后可继续执行命令。",
+      "pickHostHint": "点击上方“添加主机”打开交互式终端标签页。",
+      "inputPlaceholder": "仅向当前主机 {name} 发送命令（Ctrl+Enter 执行，绝不隐式广播）…",
+      "multilinePasteTitle": "确认多行粘贴",
+      "multilinePasteBody": "即将向 {host} 粘贴 {lines} 行内容，请先确认：",
+      "pasteAnyway": "确认粘贴",
+      "snippetName": "片段名称",
+      "snippetReadOnlyLabel": "标记为只读（允许用于多主机批量巡检）",
+      "uploadingFiles": "正在向 {host} 上传 {count} 个文件…",
+      "transferPending": "正在向 {host} 传输 {name}（{status}）…",
+      "uploadedFiles": "已向 {host} 完成传输 {count} 个文件。"
+    },
+    "quickDrop": {
+      "title": "快传 Quick Drop",
+      "subtitle": "在自有设备或已共享设备之间端到端加密快传文件与文本。",
+      "pendingTitle": "待确认的接收请求",
+      "sharedOrigin": "共享设备发起 — 需要确认",
+      "ownOrigin": "自有设备",
+      "decline": "拒绝",
+      "accept": "接收",
+      "sendTitle": "发送到设备",
+      "targetDevice": "目标设备",
+      "kindFile": "文件",
+      "kindText": "文本",
+      "dropHint": "将文件拖拽至此或点击下方选择",
+      "sizeLimitHint": "单文件上限 512 MiB · 原子 .part 落盘 · 绝不静默覆盖重名文件",
+      "chooseFile": "选择文件",
+      "textPayload": "文本内容",
+      "sendBtn": "立即发送",
+      "receiverSettings": "接收策略设置",
+      "downloadDir": "保存目录",
+      "autoAcceptOwn": "自动接收我本人其他设备发来的文件",
+      "receiverPolicyNote": "来自共享设备的快传始终需要手动确认；重名文件自动追加 (1) 后缀且绝不自动执行。",
+      "browseDir": "选择目录…",
+      "fileTooLarge": "文件大小超过 512 MiB 快传上限。",
+      "configSaved": "快传设置已保存。",
+      "sentStatus": "快传状态：{status}",
+      "transferFailed": "快传传输失败。",
+      "respondFailed": "处理快传请求失败。",
+      "cancelFailed": "取消快传传输失败。",
+      "cancelled": "已取消快传传输。"
+    },
+    "clipboard": {
+      "title": "全设备同步剪贴板",
+      "subtitle": "在一台设备复制后自动加密同步到你的全部在线设备，无需逐台选择。",
+      "masterToggle": "全设备同步剪贴板",
+      "safetySummary": "单条上限 5 MiB · SHA-256 防循环回弹 · 退出登录自动清空历史",
+      "concealedProtected": "自动跳过密码管理器",
+      "excludedApps": "已排除敏感应用",
+      "addAppPlaceholder": "添加应用…",
+      "pushTitle": "手动广播推送",
+      "pushPlaceholder": "输入或粘贴文本，一键推送到你的全部在线设备…",
+      "pushNow": "推送到全部设备",
+      "pushedAll": "已推送到全部在线设备。",
+      "pushFailed": "推送剪贴板内容失败。",
+      "historyTitle": "最近剪贴板记录",
+      "applyBtn": "复制到本机",
+      "applied": "已写入本机剪贴板。",
+      "applyFailed": "写入本机剪贴板失败。",
+      "historyEmpty": "暂无跨设备剪贴板记录。",
+      "tooLarge": "剪贴板内容超过 5 MiB 上限。"
+    },
+    "forwards": {
+      "title": "私有端口转发",
+      "subtitle": "将自有设备上的私有服务安全映射到本地 127.0.0.1 端口，无需暴露到公网。",
+      "presets": "常用服务模板",
+      "name": "书签名称",
+      "device": "目标设备",
+      "remotePort": "远端端口",
+      "localPort": "本地端口",
+      "createBtn": "创建转发",
+      "loopbackOnlyNote": "严格仅监听 127.0.0.1 回环地址；本地端口填 0 可自动分配空闲端口。",
+      "mapping": "本地映射",
+      "status": "状态",
+      "active": "运行中",
+      "stopped": "已停止",
+      "openBrowser": "浏览器打开",
+      "empty": "暂未配置私有端口转发书签。"
+    },
+    "deviceTags": {
+      "filterLabel": "设备标签",
+      "all": "全部",
+      "batchUpgrade": "批量升级 ({n})",
+      "batchInspect": "批量只读巡检 ({n})",
+      "batchUpgradeResult": "已向 {delivered}/{requested} 台在线设备下发升级。"
+    },
+    "alerts": {
+      "tab": "统一告警",
+      "title": "统一告警中心",
+      "subtitle": "复用已有机器人渠道，统一监控设备离线、磁盘占用、VPN 全超时及 GPU 异常。",
+      "addRule": "新建告警规则",
+      "rulesTitle": "告警规则",
+      "eventsTitle": "近期告警事件",
+      "colName": "规则名称",
+      "colKind": "触发条件",
+      "colThreshold": "阈值 / 冷却",
+      "colEnabled": "启用",
+      "cooldownSecs": "冷却时间（秒）",
+      "targetAccount": "目标账号（可选）",
+      "targetDevice": "目标设备（可选）",
+      "emptyRules": "暂未配置统一告警规则。",
+      "emptyEvents": "暂无告警事件记录。",
+      "kinds": {
+        "device_offline": "设备离线",
+        "disk_usage_high": "磁盘占用过高 (%)",
+        "vpn_all_timeout": "VPN 全部节点超时",
+        "gpu_idle": "GPU 空闲提醒",
+        "gpu_temp_high": "GPU 温度过高 (°C)",
+        "gpu_vram_high": "GPU 显存占用过高 (%)"
+      }
+    },
+    "superAdminScope": {
+      "badge": "平台作用域",
+      "accountLabel": "按账号",
+      "deviceLabel": "按设备",
+      "allAccounts": "全部账号",
+      "allDevices": "全部设备",
+      "clear": "清除筛选",
+      "colOwnerAccount": "归属账号",
+      "colDevice": "设备",
+      "allAccountsAndGuests": "全部账号与访客设备",
+      "guestDevicesOnly": "仅访客 / 临时设备",
+      "guestBadge": "访客设备"
+    },
+    "platformClipboard": {
+      "title": "全平台剪贴板管理",
+      "subtitle": "超级管理员权限：查看任意账号/设备剪贴板历史、向任意受管设备推送，或清空指定账号缓存。",
+      "pushPlaceholder": "向所选账号/设备推送文本（未筛选时面向全部受管设备）...",
+      "pushBtn": "管理员推送",
+      "pushed": "已推送至目标设备剪贴板。",
+      "clearUserBtn": "清空该账号缓存",
+      "cleared": "已清空该账号剪贴板缓存。",
+      "colPreview": "内容预览",
+      "colSize": "大小",
+      "empty": "当前作用域下暂无剪贴板记录。",
+      "selectGuestDeviceHint": "在仅访客设备模式下，请先选择具体的目标访客设备再推送。"
+    },
+    "deviceClass": {
+      "filterLabel": "设备类别",
+      "desktop": "桌面电脑",
+      "server": "服务器",
+      "router": "路由器",
+      "gpu": "GPU 节点",
+      "mobile": "移动设备"
+    },
+    "deviceHub": {
+      "openHub": "单设备总控",
+      "remoteDesktop": "远程桌面",
+      "upgradeAgent": "升级客户端"
+    },
+    "power": {
+      "sectionTitle": "电源与远程唤醒",
+      "wolWake": "网络唤醒 (WoL)",
+      "wolSent": "已发送 Wake-on-LAN 魔术包。",
+      "wolSentVia": "已通过同网段设备 {relay} 转发唤醒包。",
+      "wolFailed": "发送网络唤醒包失败。",
+      "lock": "锁定屏幕",
+      "sleep": "休眠",
+      "reboot": "重启",
+      "confirmTitle": "确认电源操作",
+      "confirmBody": "确定对 {name} 执行「{action}」吗？设备上的未保存工作可能会中断。",
+      "confirmBtn": "确认执行",
+      "powerSent": "已下发电源指令「{action}」。",
+      "powerFailed": "下发电源指令失败。"
+    },
+    "ingressTabs": {
+      "publicServices": "公网服务",
+      "privateForwards": "私密映射"
     }
   },
   "tempDevices": {

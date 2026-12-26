@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MeshHarbor</string>
+    <string name="qs_tile_label">MeshHarbor VPN</string>
+    <string name="qs_clipboard_tile_label">MeshHarbor 剪贴板</string>
+    <string name="share_receiver_label">通过 MeshHarbor 快传</string>
+    <string name="share_clipboard_label">发送到 MeshHarbor 剪贴板</string>
+    <string name="accessibility_service_label">MeshHarbor 远程控制</string>
+    <string name="accessibility_service_description">仅在你主动开启 MeshHarbor 远控会话期间，允许你自己的电脑在此手机上点击、滑动、滚动和输入。</string>
+</resources>

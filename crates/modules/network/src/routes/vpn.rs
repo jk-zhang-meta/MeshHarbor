@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -220,7 +220,15 @@ pub async fn get_agent_self_topology(
         .overlay_nodes
         .find_live_by_agent(auth_agent.tenant_id, auth_agent.agent_id)
         .await?;
-    if invite_grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+    let restricted =
+        invite_grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some());
+    if restricted
+        && !state
+            .vpn
+            .is_gateway_superadmin_provisioned(auth_agent.agent_id)
+            .await
+            .unwrap_or(false)
+    {
         return Err(ApiError::Forbidden(
             "invited/guest or externally contained (receive-only) devices are forbidden from Smart Mesh VPN"
                 .to_string(),
@@ -388,7 +396,15 @@ async fn authenticate_agent_for_vpn_subscriptions(
         .overlay_nodes
         .find_live_by_agent(auth_agent.tenant_id, auth_agent.agent_id)
         .await?;
-    if invite_grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+    let restricted =
+        invite_grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some());
+    if restricted
+        && !state
+            .vpn
+            .is_gateway_superadmin_provisioned(auth_agent.agent_id)
+            .await
+            .unwrap_or(false)
+    {
         return Err(ApiError::Forbidden(
             "invited/guest or externally contained (receive-only) devices are forbidden from Smart Mesh VPN"
                 .to_string(),
@@ -587,22 +603,55 @@ fn default_dns_port() -> u16 {
     DEFAULT_GATEWAY_DNS_PORT
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct VpnProfileScopeQuery {
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+async fn resolve_vpn_profile_target_user(
+    state: &NetworkState,
+    auth_user_id: ObjectId,
+    requested: Option<&str>,
+) -> Result<ObjectId, ApiError> {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(auth_user_id);
+    };
+    let target = parse_oid(raw, "user_id")?;
+    if target == auth_user_id {
+        return Ok(auth_user_id);
+    }
+    if meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth_user_id)
+        .await
+        .is_none()
+    {
+        return Err(ApiError::Forbidden(
+            "Only a trusted-workspace super-admin may view or edit another user's VPN profile"
+                .to_string(),
+        ));
+    }
+    Ok(target)
+}
+
 /// `GET /api/tenant/{tenant_id}/vpn/profile`
 pub async fn get_profile(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(query): Query<VpnProfileScopeQuery>,
 ) -> Result<Json<VpnUserProfileWire>, ApiError> {
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let _ = resolve_member_vpn_admin(&state, tid, auth.user_id).await?;
-    let effective_tid = resolve_effective_vpn_tenant(&state, tid, auth.user_id)
+    let target_uid =
+        resolve_vpn_profile_target_user(&state, auth.user_id, query.user_id.as_deref()).await?;
+    let effective_tid = resolve_effective_vpn_tenant(&state, tid, target_uid)
         .await?
         .tenant_id();
     let profile = state
         .vpn
-        .find_profile(effective_tid, auth.user_id)
+        .find_profile(effective_tid, target_uid)
         .await?
-        .unwrap_or_else(|| VpnUserProfile::default_for(effective_tid, auth.user_id));
+        .unwrap_or_else(|| VpnUserProfile::default_for(effective_tid, target_uid));
     Ok(Json(profile_to_wire(&profile)))
 }
 
@@ -611,11 +660,14 @@ pub async fn put_profile(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(query): Query<VpnProfileScopeQuery>,
     Json(body): Json<PutVpnProfileRequest>,
 ) -> Result<Json<VpnUserProfileWire>, ApiError> {
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let _ = resolve_member_vpn_admin(&state, tid, auth.user_id).await?;
-    let effective_tid = resolve_effective_vpn_tenant(&state, tid, auth.user_id)
+    let target_uid =
+        resolve_vpn_profile_target_user(&state, auth.user_id, query.user_id.as_deref()).await?;
+    let effective_tid = resolve_effective_vpn_tenant(&state, tid, target_uid)
         .await?
         .tenant_id();
 
@@ -623,7 +675,7 @@ pub async fn put_profile(
         resolve_allowed_template_preset(&state, effective_tid, &body.template_preset).await?;
     let ipv6_policy = validate_ipv6_policy(&body.ipv6_policy).map_err(ApiError::Validation)?;
     let existing = if body.group_selections.is_none() || body.custom_rules.is_none() {
-        state.vpn.find_profile(effective_tid, auth.user_id).await?
+        state.vpn.find_profile(effective_tid, target_uid).await?
     } else {
         None
     };
@@ -638,7 +690,7 @@ pub async fn put_profile(
         .vpn
         .upsert_profile(
             effective_tid,
-            auth.user_id,
+            target_uid,
             VpnUserProfileUpdate {
                 route_mode: route_mode_to_db(body.route_mode),
                 template_preset,
@@ -656,7 +708,7 @@ pub async fn put_profile(
         &state,
         effective_tid,
         "topology",
-        Some(&[auth.user_id]),
+        Some(&[target_uid]),
         None,
     )
     .await;
@@ -863,29 +915,72 @@ async fn load_single_node_agent_maps(
     (caps_by_agent, display_names_by_agent)
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct AdminNodesQuery {
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
 /// `GET /api/tenant/{tenant_id}/vpn/admin/nodes`
 pub async fn list_admin_nodes(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(query): Query<AdminNodesQuery>,
 ) -> Result<Json<VpnAdminNodeListResponse>, ApiError> {
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let _tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
-    let nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
-    let usage_by_node: HashMap<ObjectId, VpnNodeCarrierUsageDoc> = state
-        .vpn
-        .find_all_tenant_node_usage(tid)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|u| (u.node_id, u))
-        .collect();
-    let agents = state
-        .fleet
-        .agents
-        .list_all_active_for_tenant(tid)
-        .await
-        .unwrap_or_default();
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+    let scope_all = query
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    if scope_all && !is_superadmin {
+        return Err(ApiError::Forbidden(
+            "scope=all requires trusted-workspace super-admin".to_string(),
+        ));
+    }
+
+    let nodes = if scope_all {
+        state.vpn.list_live_nodes_all_active_tenants().await?
+    } else {
+        state.vpn.list_live_nodes_for_tenant(tid).await?
+    };
+    let mut usage_by_node: HashMap<ObjectId, VpnNodeCarrierUsageDoc> = HashMap::new();
+    let touched_tids: HashSet<ObjectId> = if scope_all {
+        nodes.iter().map(|n| n.tenant_id).collect()
+    } else {
+        HashSet::from([tid])
+    };
+    for t_id in &touched_tids {
+        for u in state
+            .vpn
+            .find_all_tenant_node_usage(*t_id)
+            .await
+            .unwrap_or_default()
+        {
+            usage_by_node.insert(u.node_id, u);
+        }
+    }
+    let agents = if scope_all {
+        state
+            .fleet
+            .agents
+            .list_all_active()
+            .await
+            .unwrap_or_default()
+    } else {
+        state
+            .fleet
+            .agents
+            .list_all_active_for_tenant(tid)
+            .await
+            .unwrap_or_default()
+    };
     let display_names_by_agent = build_display_name_map(&agents);
     let mut caps_by_agent = HashMap::new();
     for a in agents {
@@ -903,13 +998,15 @@ pub async fn list_admin_nodes(
     let now_ms = now_unix_ms() as i64;
     let mut out = Vec::new();
     for n in &nodes {
-        if n.temporary.is_some() {
-            continue;
-        }
-        if let NodeRef::Agent { agent_id } = n.node_ref
-            && crate::vpn::is_agent_vpn_restricted(&state, agent_id).await
-        {
-            continue;
+        if !is_superadmin {
+            if n.temporary.is_some() {
+                continue;
+            }
+            if let NodeRef::Agent { agent_id } = n.node_ref
+                && crate::vpn::is_agent_vpn_restricted(&state, agent_id).await
+            {
+                continue;
+            }
         }
         out.push(node_to_admin_view(
             n,
@@ -932,20 +1029,37 @@ pub async fn update_admin_node(
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let nid = parse_oid(&node_id, "node_id")?;
     let _tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
 
-    let existing = state.vpn.find_live_node_in_tenant(tid, nid).await?;
-    if existing.temporary.is_some() {
-        return Err(ApiError::Forbidden(
-            "temporary/invited nodes cannot be provisioned as VPN nodes".to_string(),
-        ));
-    }
-    if let NodeRef::Agent { agent_id } = existing.node_ref
-        && crate::vpn::is_agent_vpn_restricted(&state, agent_id).await
-    {
-        return Err(ApiError::Forbidden(
-            "temporary/invited or externally contained (receive-only) nodes cannot be provisioned as VPN nodes"
-                .to_string(),
-        ));
+    let existing = match state.vpn.find_live_node_in_tenant(tid, nid).await {
+        Ok(n) => n,
+        Err(_) if is_superadmin => state.vpn.find_live_node_by_id(nid).await?,
+        Err(e) => return Err(e.into()),
+    };
+    let target_tid = existing.tenant_id;
+    let is_temp_or_restricted = existing.temporary.is_some()
+        || match existing.node_ref {
+            NodeRef::Agent { agent_id } => {
+                crate::vpn::is_agent_vpn_restricted(&state, agent_id).await
+            }
+            NodeRef::TunnelClient { .. } => false,
+        };
+    if is_temp_or_restricted {
+        if !is_superadmin {
+            return Err(ApiError::Forbidden(
+                "temporary/invited or externally contained (receive-only) nodes cannot be provisioned as VPN nodes"
+                    .to_string(),
+            ));
+        }
+        tracing::warn!(
+            operator = %auth.user_id,
+            node_id = %nid,
+            tenant = %target_tid,
+            "platform superadmin: provisioning temporary/contained/guest node as VPN node"
+        );
     }
 
     let vpn_region = match body.vpn_region.as_deref().map(str::trim) {
@@ -1063,8 +1177,8 @@ pub async fn update_admin_node(
 
     let updated = state
         .vpn
-        .update_node_vpn_config(
-            tid,
+        .update_node_vpn_config_with_opts(
+            target_tid,
             nid,
             VpnNodeProvisionUpdate {
                 vpn_role: body.vpn_role,
@@ -1076,6 +1190,7 @@ pub async fn update_admin_node(
                 vpn_node_secret_config: Some(secret_cfg),
                 vpn_traffic_multiplier,
             },
+            is_superadmin,
         )
         .await?;
 
@@ -1086,11 +1201,11 @@ pub async fn update_admin_node(
         clear_carrier_demotion_grace(nid);
     }
 
-    let _ = state.overlay_networks.get_or_create(tid).await?;
+    let _ = state.overlay_networks.get_or_create(target_tid).await?;
     if role_lost_capability {
-        let _ = state.vpn.bump_grants_referencing_node(tid, nid).await?;
+        let _ = state.vpn.bump_grants_referencing_node(target_tid, nid).await?;
     }
-    let new_rev = state.vpn.bump_tenant_vpn_revision(tid).await?;
+    let new_rev = state.vpn.bump_tenant_vpn_revision(target_tid).await?;
 
     // P1-12: when an Entry/Exit/Both node is demoted to `None`, explicitly push
     // a revisioned empty `VpnNodeAuthTable` (`role = None`) to that node (across
@@ -1098,15 +1213,15 @@ pub async fn update_admin_node(
     if demoted_to_none
         && let NodeRef::Agent { agent_id } = updated.node_ref
     {
-        push_demoted_node_auth_table_cluster(&state, tid, nid, agent_id, new_rev).await;
+        push_demoted_node_auth_table_cluster(&state, target_tid, nid, agent_id, new_rev).await;
     }
 
-    notify_vpn_sync(&state, tid, "all", None, None).await;
+    notify_vpn_sync(&state, target_tid, "all", None, None).await;
 
     let (caps_by_agent, display_names_by_agent) =
-        load_single_node_agent_maps(&state, tid, &updated).await;
+        load_single_node_agent_maps(&state, target_tid, &updated).await;
     let mut usage_by_node = HashMap::new();
-    if let Ok(Some(doc)) = state.vpn.find_node_usage(tid, nid).await {
+    if let Ok(Some(doc)) = state.vpn.find_node_usage(target_tid, nid).await {
         usage_by_node.insert(nid, doc);
     }
     Ok(Json(node_to_admin_view(
@@ -1486,12 +1601,17 @@ pub async fn update_admin_grant(
     let exit_ids = parse_oid_list(&body.allowed_exit_node_ids, "allowed_exit_node_ids")?;
     let entry_ids = parse_oid_list(&body.allowed_entry_node_ids, "allowed_entry_node_ids")?;
 
-    // Verify all referenced nodes belong to this tenant and are live, non-temporary, and uncontained.
+    // Verify all referenced nodes belong to this tenant and are live, non-temporary, and uncontained
+    // (trusted-workspace super-admin may also reference superadmin-provisioned contained/guest nodes).
     let live_nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
-    let restricted_agents = crate::vpn::collect_temporary_agent_ids(&state, tid, &live_nodes).await;
+    let restricted_agents = if caller_is_padmin {
+        HashSet::new()
+    } else {
+        crate::vpn::collect_temporary_agent_ids(&state, tid, &live_nodes).await
+    };
     let valid_nodes: HashSet<ObjectId> = live_nodes
         .iter()
-        .filter(|n| !crate::vpn::is_node_temporary(n, &restricted_agents))
+        .filter(|n| caller_is_padmin || !crate::vpn::is_node_temporary(n, &restricted_agents))
         .filter_map(|n| n.id)
         .collect();
     for nid in exit_ids.iter().chain(entry_ids.iter()) {
@@ -1917,11 +2037,19 @@ pub async fn upsert_transit_policy(
     }
 
     let pinned_entries = parse_oid_list(&body.pinned_entry_node_ids, "pinned_entry_node_ids")?;
+    let caller_is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
     let live_nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
-    let restricted_agents = crate::vpn::collect_temporary_agent_ids(&state, tid, &live_nodes).await;
+    let restricted_agents = if caller_is_superadmin {
+        HashSet::new()
+    } else {
+        crate::vpn::collect_temporary_agent_ids(&state, tid, &live_nodes).await
+    };
     let valid_nodes: HashSet<ObjectId> = live_nodes
         .iter()
-        .filter(|n| !crate::vpn::is_node_temporary(n, &restricted_agents))
+        .filter(|n| caller_is_superadmin || !crate::vpn::is_node_temporary(n, &restricted_agents))
         .filter_map(|n| n.id)
         .collect();
     if let Some(eid) = target_exit
@@ -2072,6 +2200,15 @@ pub struct VpnGatewayStatusResponse {
     pub core_version: Option<String>,
     #[serde(default)]
     pub tls_fallback_enabled: bool,
+    /// MeshHarbor 8.0.0 — authoritative `DeviceVPNService.revision` (distinct from Mihomo `applied_rev`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_vpn_revision: Option<u64>,
+    /// Compatibility alias for `device_vpn_revision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_revision: Option<u64>,
+    /// Monotonic `DeviceVPNService.revision_epoch` (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_epoch: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2136,6 +2273,40 @@ async fn authorize_gateway_caller(
     agent_id: ObjectId,
     caller_user_id: ObjectId,
 ) -> Result<(meshharbor_db::models::tenant::Tenant, Agent, bool), ApiError> {
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, caller_user_id)
+            .await
+            .is_some();
+    if is_superadmin {
+        let agent = match state
+            .fleet
+            .agents
+            .find_live_in_tenant(tenant_id, agent_id)
+            .await
+        {
+            Ok(a) => a,
+            Err(_) => {
+                let a = state
+                    .fleet
+                    .agents
+                    .find_by_id(agent_id)
+                    .await
+                    .map_err(|_| ApiError::NotFound("Gateway agent not found".to_string()))?;
+                if a.deleted_at.is_some() {
+                    return Err(ApiError::NotFound("Gateway agent not found".to_string()));
+                }
+                a
+            }
+        };
+        let target_tenant = state.tenants.find_by_id(agent.tenant_id).await?;
+        if target_tenant.deleted_at.is_some() || target_tenant.is_archived {
+            return Err(ApiError::Forbidden(
+                "Target organization is unavailable".to_string(),
+            ));
+        }
+        return Ok((target_tenant, agent, true));
+    }
+
     let (tenant, perms, is_admin) =
         resolve_member_vpn_admin(state, tenant_id, caller_user_id).await?;
     let agent = state
@@ -2179,8 +2350,13 @@ async fn authorize_gateway_caller(
         ));
     }
     meshharbor_core::grants::require(
-        &state.core, tenant_id, caller_user_id, agent_id, meshharbor_core::grants::Capability::Manage,
-    ).await?;
+        &state.core,
+        tenant_id,
+        caller_user_id,
+        agent_id,
+        meshharbor_core::grants::Capability::Manage,
+    )
+    .await?;
     Ok((tenant, agent, is_admin))
 }
 
@@ -2247,6 +2423,9 @@ fn gateway_status_response(
             core_engine: live_tel.core_engine,
             core_version: live_tel.core_version,
             tls_fallback_enabled: live_tel.tls_fallback_enabled,
+            device_vpn_revision: live_tel.device_vpn_revision,
+            command_revision: live_tel.device_vpn_revision,
+            revision_epoch: live_tel.revision_epoch,
         },
         None => VpnGatewayStatusResponse {
             tenant_id: tenant_id.to_hex(),
@@ -2281,6 +2460,9 @@ fn gateway_status_response(
             core_engine: live_tel.core_engine,
             core_version: live_tel.core_version,
             tls_fallback_enabled: live_tel.tls_fallback_enabled,
+            device_vpn_revision: live_tel.device_vpn_revision,
+            command_revision: live_tel.device_vpn_revision,
+            revision_epoch: live_tel.revision_epoch,
         },
     }
 }
@@ -2295,16 +2477,17 @@ pub async fn get_gateway(
     let aid = parse_oid(&agent_id, "agent_id")?;
     let (_tenant, agent, _is_admin) =
         authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
-    let cfg = state.vpn.find_gateway_config(tid, aid).await?;
+    let target_tid = agent.tenant_id;
+    let cfg = state.vpn.find_gateway_config(target_tid, aid).await?;
     let entitlement_uid = cfg
         .as_ref()
         .map(|c| c.entitlement_user_id)
         .unwrap_or(agent.owner_user_id);
     let grant_exit_node_ids =
-        resolve_entitlement_grant_exit_node_ids(&state, tid, entitlement_uid).await?;
+        resolve_entitlement_grant_exit_node_ids(&state, target_tid, entitlement_uid).await?;
     Ok(Json(gateway_status_response(
         &state,
-        tid,
+        target_tid,
         &agent,
         cfg,
         grant_exit_node_ids,
@@ -2380,8 +2563,13 @@ pub async fn put_gateway_exit_scope(
     let aid = parse_oid(&agent_id, "agent_id")?;
     let (_tenant, agent, _is_admin) =
         authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
+    let target_tid = agent.tenant_id;
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
 
-    let existing = state.vpn.find_gateway_config(tid, aid).await?;
+    let existing = state.vpn.find_gateway_config(target_tid, aid).await?;
     let effective_caps = state
         .fleet
         .rc_hub
@@ -2392,7 +2580,7 @@ pub async fn put_gateway_exit_scope(
                 .as_ref()
                 .and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire))
         });
-    if !is_remote_vpn_manageable(effective_caps.as_ref(), existing.is_some()) {
+    if !is_superadmin && !is_remote_vpn_manageable(effective_caps.as_ref(), existing.is_some()) {
         return Err(ApiError::Conflict(
             "Target agent does not advertise VPN client or gateway capability".to_string(),
         ));
@@ -2406,16 +2594,24 @@ pub async fn put_gateway_exit_scope(
 
     let allowed_exit_node_ids = if parsed_exit_ids.is_empty() {
         Vec::new()
+    } else if is_superadmin {
+        let all_nodes = state.vpn.list_live_nodes_all_active_tenants().await?;
+        let valid_exits: HashSet<ObjectId> = all_nodes
+            .into_iter()
+            .filter(|n| n.vpn_role.is_exit())
+            .filter_map(|n| n.id)
+            .collect();
+        validate_parsed_device_exit_scope(parsed_exit_ids, &valid_exits)?
     } else {
         let entitlement_allowed =
-            resolve_entitlement_allowed_exit_ids(&state, tid, entitlement_user_id).await?;
+            resolve_entitlement_allowed_exit_ids(&state, target_tid, entitlement_user_id).await?;
         validate_parsed_device_exit_scope(parsed_exit_ids, &entitlement_allowed)?
     };
 
     let saved = state
         .vpn
         .upsert_gateway_exit_scope(
-            tid,
+            target_tid,
             aid,
             entitlement_user_id,
             allowed_exit_node_ids,
@@ -2427,6 +2623,19 @@ pub async fn put_gateway_exit_scope(
                 "Gateway entitlement account changed; reload and retry".to_string(),
             )
         })?;
+    if is_superadmin {
+        state
+            .vpn
+            .set_gateway_superadmin_provisioned(target_tid, aid, true)
+            .await?;
+        tracing::info!(
+            operator = %auth.user_id,
+            agent = %aid,
+            tenant = %target_tid,
+            is_guest = agent.is_guest,
+            "platform superadmin: provisioned VPN gateway exit-scope (superadmin_provisioned=true)"
+        );
+    }
 
     // Hydrate Hub VPN caps from the live agent row if hello reconciliation is still racing.
     if state.fleet.rc_hub.agent_vpn_caps(aid).is_none()
@@ -2437,13 +2646,14 @@ pub async fn put_gateway_exit_scope(
 
     // Immediately push fresh scoped topology (and gateway config ONLY if `desired_rev > 0`)
     // on this pod AND broadcast cross-pod Redis `vpn_sync`.
-    notify_vpn_sync(&state, tid, "gateway", None, Some(aid)).await;
+    notify_vpn_sync(&state, target_tid, "gateway", None, Some(aid)).await;
 
     let grant_exit_node_ids =
-        resolve_entitlement_grant_exit_node_ids(&state, tid, saved.entitlement_user_id).await?;
+        resolve_entitlement_grant_exit_node_ids(&state, target_tid, saved.entitlement_user_id)
+            .await?;
     Ok(Json(gateway_status_response(
         &state,
-        tid,
+        target_tid,
         &agent,
         Some(saved),
         grant_exit_node_ids,
@@ -2461,6 +2671,11 @@ pub async fn put_gateway_config(
     let aid = parse_oid(&agent_id, "agent_id")?;
     let (tenant, agent, is_admin) =
         authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
+    let target_tid = agent.tenant_id;
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
 
     if body.dns_port == 0 {
         return Err(ApiError::Validation(
@@ -2468,7 +2683,7 @@ pub async fn put_gateway_config(
         ));
     }
 
-    let existing = state.vpn.find_gateway_config(tid, aid).await?;
+    let existing = state.vpn.find_gateway_config(target_tid, aid).await?;
     let effective_caps = state
         .fleet
         .rc_hub
@@ -2479,7 +2694,7 @@ pub async fn put_gateway_config(
                 .as_ref()
                 .and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire))
         });
-    if !is_remote_vpn_manageable(effective_caps.as_ref(), existing.is_some()) {
+    if !is_superadmin && !is_remote_vpn_manageable(effective_caps.as_ref(), existing.is_some()) {
         return Err(ApiError::Conflict(
             "Target agent does not advertise VPN client or gateway capability".to_string(),
         ));
@@ -2504,22 +2719,42 @@ pub async fn put_gateway_config(
     {
         Some(raw) => {
             let uid = parse_oid(raw, "entitlement_user_id")?;
-            if !is_admin && uid != auth.user_id {
-                return Err(ApiError::Forbidden(
-                    "Non-admin owners may only bind their own account as gateway entitlement_user_id"
-                        .to_string(),
-                ));
+            if is_superadmin {
+                let target_user = state
+                    .users
+                    .find_by_id(uid)
+                    .await
+                    .map_err(|_| ApiError::Validation("entitlement_user_id not found".into()))?;
+                if target_user.deleted_at.is_some() {
+                    return Err(ApiError::Validation(
+                        "entitlement_user_id account is deleted".to_string(),
+                    ));
+                }
+                uid
+            } else {
+                if !is_admin && uid != auth.user_id {
+                    return Err(ApiError::Forbidden(
+                        "Non-admin owners may only bind their own account as gateway entitlement_user_id"
+                            .to_string(),
+                    ));
+                }
+                let is_member =
+                    uid == tenant.owner_id || state.tenants.is_member(target_tid, uid).await?;
+                if !is_member {
+                    return Err(ApiError::Validation(
+                        "entitlement_user_id is not a member of this organization".to_string(),
+                    ));
+                }
+                uid
             }
-            let is_member = uid == tenant.owner_id || state.tenants.is_member(tid, uid).await?;
-            if !is_member {
-                return Err(ApiError::Validation(
-                    "entitlement_user_id is not a member of this organization".to_string(),
-                ));
-            }
-            uid
         }
         None => {
-            if is_admin {
+            if is_superadmin {
+                existing
+                    .as_ref()
+                    .map(|e| e.entitlement_user_id)
+                    .unwrap_or(agent.owner_user_id)
+            } else if is_admin {
                 existing
                     .as_ref()
                     .map(|e| e.entitlement_user_id)
@@ -2529,7 +2764,7 @@ pub async fn put_gateway_config(
             }
         }
     };
-    let effective_tid = resolve_effective_vpn_tenant(&state, tid, entitlement_user_id)
+    let effective_tid = resolve_effective_vpn_tenant(&state, target_tid, entitlement_user_id)
         .await?
         .tenant_id();
     let template_preset =
@@ -2539,19 +2774,25 @@ pub async fn put_gateway_config(
         Some([]) => Some(Vec::new()),
         Some(raw_ids) => {
             let parsed = parse_oid_list(raw_ids, "allowed_exit_node_ids")?;
-            let entitlement_allowed =
-                resolve_entitlement_allowed_exit_ids(&state, tid, entitlement_user_id).await?;
-            Some(validate_parsed_device_exit_scope(
-                parsed,
-                &entitlement_allowed,
-            )?)
+            let valid_exits = if is_superadmin {
+                let all_nodes = state.vpn.list_live_nodes_all_active_tenants().await?;
+                all_nodes
+                    .into_iter()
+                    .filter(|n| n.vpn_role.is_exit())
+                    .filter_map(|n| n.id)
+                    .collect()
+            } else {
+                resolve_entitlement_allowed_exit_ids(&state, target_tid, entitlement_user_id)
+                    .await?
+            };
+            Some(validate_parsed_device_exit_scope(parsed, &valid_exits)?)
         }
     };
 
     let saved = state
         .vpn
         .upsert_gateway_desired_config(
-            tid,
+            target_tid,
             aid,
             body.expected_desired_rev,
             VpnGatewayDesiredUpdate {
@@ -2578,6 +2819,21 @@ pub async fn put_gateway_config(
                 "Gateway configuration was modified concurrently; refresh and retry".to_string(),
             )
         })?;
+    if is_superadmin {
+        state
+            .vpn
+            .set_gateway_superadmin_provisioned(target_tid, aid, true)
+            .await?;
+        tracing::info!(
+            operator = %auth.user_id,
+            agent = %aid,
+            tenant = %target_tid,
+            is_guest = agent.is_guest,
+            entitlement_user = %entitlement_user_id,
+            enabled = body.enabled,
+            "platform superadmin: provisioned VPN gateway config (superadmin_provisioned=true)"
+        );
+    }
 
     // Hydrate Hub VPN caps from the live agent row if hello reconciliation is still racing.
     if state.fleet.rc_hub.agent_vpn_caps(aid).is_none()
@@ -2587,17 +2843,83 @@ pub async fn put_gateway_config(
     }
 
     // Push live to the remote VPN device/gateway on this pod AND broadcast cross-pod `vpn_sync`.
-    notify_vpn_sync(&state, tid, "gateway", None, Some(aid)).await;
+    notify_vpn_sync(&state, target_tid, "gateway", None, Some(aid)).await;
 
     let grant_exit_node_ids =
-        resolve_entitlement_grant_exit_node_ids(&state, tid, saved.entitlement_user_id).await?;
+        resolve_entitlement_grant_exit_node_ids(&state, target_tid, saved.entitlement_user_id)
+            .await?;
     Ok(Json(gateway_status_response(
         &state,
-        tid,
+        target_tid,
         &agent,
         Some(saved),
         grant_exit_node_ids,
     )))
+}
+
+/// `POST /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/command`
+///
+/// Typed, revisioned device VPN command endpoint (`DeviceVpnCommandEnvelope`),
+/// supporting both local-pod and cross-pod cluster-routed execution.
+pub async fn post_gateway_command(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+    Json(envelope): Json<meshharbor_remote_control::models::DeviceVpnCommandEnvelope>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let aid = parse_oid(&agent_id, "agent_id")?;
+    let (_tenant, agent, _is_admin) =
+        authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let envelope = envelope
+        .validate_and_stamp(aid, auth.user_id, is_superadmin, now_ms)
+        .map_err(ApiError::BadRequest)?;
+    let request_id = envelope.command_id.clone();
+    let envelope_val = serde_json::to_value(&envelope)
+        .map_err(|e| ApiError::Internal(format!("serialize VPN command envelope: {e}")))?;
+
+    let mut result = meshharbor_mod_fleet::ctrl::dispatch_vpn_command_cluster(
+        &state.fleet,
+        aid,
+        Some(agent.tenant_id),
+        envelope_val,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+
+    let (rev, epoch) = crate::vpn::extract_device_vpn_revision_from_json(&result);
+    crate::vpn::record_device_vpn_revision(aid, rev, epoch);
+
+    if is_superadmin {
+        tracing::info!(
+            operator = %auth.user_id,
+            agent = %aid,
+            tenant = %agent.tenant_id,
+            command_id = %request_id,
+            operation = ?envelope.operation,
+            "platform superadmin: executed tenant-scoped VPN gateway command"
+        );
+    }
+
+    if let Some(obj) = result.as_object_mut() {
+        obj.entry("request_id".to_string())
+            .or_insert_with(|| serde_json::json!(request_id));
+        obj.entry("agent_id".to_string())
+            .or_insert_with(|| serde_json::json!(aid.to_hex()));
+        return Ok(Json(result));
+    }
+
+    Ok(Json(serde_json::json!({
+        "request_id": request_id,
+        "agent_id": aid.to_hex(),
+        "result": result,
+    })))
 }
 
 /// `POST /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/probe`
@@ -2611,6 +2933,7 @@ pub async fn probe_gateway(
     let aid = parse_oid(&agent_id, "agent_id")?;
     let (_tenant, agent, _is_admin) =
         authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
+    let target_tid = agent.tenant_id;
 
     // Hydrate Hub VPN caps from the live agent row if hello reconciliation is still racing.
     if state.fleet.rc_hub.agent_vpn_caps(aid).is_none()
@@ -2625,7 +2948,7 @@ pub async fn probe_gateway(
     let answer = state
         .fleet
         .rc_hub
-        .probe_vpn_gateway(aid, tid, req.group_or_exits, timeout_ms)
+        .probe_vpn_gateway(aid, target_tid, req.group_or_exits, timeout_ms)
         .await
         .map_err(|e| match e {
             HubError::AgentOffline(_) => {
@@ -3017,58 +3340,68 @@ async fn authorize_device_vpn_panel_caller(
         (candidate, Some((tenant.owner_id, perms)))
     };
 
-    if agent.is_guest || agent.external_contained {
-        return Err(ApiError::Forbidden(
-            "Guest or externally contained devices cannot use Smart Mesh VPN".to_string(),
-        ));
-    }
-    let invite = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, aid)
-        .await
-        .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
-    let contained = meshharbor_core::containment::is_agent_contained(
-        &state.core,
-        aid,
-        meshharbor_id::now_ms_truncated(),
-    )
-    .await?;
-    let node = state
-        .overlay_nodes
-        .find_live_by_agent(agent.tenant_id, aid)
-        .await?;
-    let is_temp =
-        invite.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some());
-    if is_temp {
-        return Err(ApiError::Forbidden(
-            "Temporary or externally contained devices cannot use Smart Mesh VPN".to_string(),
-        ));
-    }
-
-    if let Some((tenant_owner_id, perms)) = personal_tenant_ctx {
-        let personal_owner =
-            lookup_agent_personal_owner(state, agent.tenant_id, aid, node.as_ref()).await;
-        if !can_manage_vpn_gateway(
-            tenant_owner_id,
-            caller_user_id,
-            perms,
-            agent.owner_user_id,
-            personal_owner,
-            is_temp,
-        ) {
+    if !is_padmin {
+        if agent.is_guest || agent.external_contained {
             return Err(ApiError::Forbidden(
-                "Managing this device's VPN panel requires personal device ownership or organization admin authority"
-                    .to_string(),
+                "Guest or externally contained devices cannot use Smart Mesh VPN".to_string(),
             ));
         }
-    }
+        let invite = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, aid)
+            .await
+            .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+        let contained = meshharbor_core::containment::is_agent_contained(
+            &state.core,
+            aid,
+            meshharbor_id::now_ms_truncated(),
+        )
+        .await?;
+        let node = state
+            .overlay_nodes
+            .find_live_by_agent(agent.tenant_id, aid)
+            .await?;
+        let is_temp =
+            invite.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some());
+        if is_temp {
+            return Err(ApiError::Forbidden(
+                "Temporary or externally contained devices cannot use Smart Mesh VPN".to_string(),
+            ));
+        }
 
-    meshharbor_core::grants::require(
-        &state.core,
-        agent.tenant_id,
-        caller_user_id,
-        aid,
-        meshharbor_core::grants::Capability::Manage,
-    )
-    .await?;
+        if let Some((tenant_owner_id, perms)) = personal_tenant_ctx {
+            let personal_owner =
+                lookup_agent_personal_owner(state, agent.tenant_id, aid, node.as_ref()).await;
+            if !can_manage_vpn_gateway(
+                tenant_owner_id,
+                caller_user_id,
+                perms,
+                agent.owner_user_id,
+                personal_owner,
+                is_temp,
+            ) {
+                return Err(ApiError::Forbidden(
+                    "Managing this device's VPN panel requires personal device ownership or organization admin authority"
+                        .to_string(),
+                ));
+            }
+        }
+
+        meshharbor_core::grants::require(
+            &state.core,
+            agent.tenant_id,
+            caller_user_id,
+            aid,
+            meshharbor_core::grants::Capability::Manage,
+        )
+        .await?;
+    } else {
+        tracing::info!(
+            operator = %caller_user_id,
+            agent_id = %aid,
+            target_tenant = %agent.tenant_id,
+            is_guest = agent.is_guest,
+            "platform superadmin: authorized direct VPN panel access"
+        );
+    }
 
     Ok((agent, is_padmin))
 }
@@ -3104,6 +3437,16 @@ pub struct VpnDeviceSummaryItem {
     pub grant_exit_node_ids: Vec<String>,
     pub applied_rev: u64,
     pub apply_state: VpnGatewayApplyState,
+    #[serde(default)]
+    pub is_guest: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub is_temporary: bool,
+    #[serde(default)]
+    pub external_contained: bool,
+    #[serde(default)]
+    pub superadmin_provisioned: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -3157,11 +3500,7 @@ pub async fn list_vpn_devices(
             .list_all_active()
             .await?
             .into_iter()
-            .filter(|a| {
-                !a.is_guest
-                    && !a.external_contained
-                    && tenants_by_id.contains_key(&a.tenant_id)
-            })
+            .filter(|a| tenants_by_id.contains_key(&a.tenant_id))
             .collect()
     } else {
         let (tenant, perms, _is_admin) =
@@ -3188,6 +3527,7 @@ pub async fn list_vpn_devices(
     let mut temp_agents: HashSet<ObjectId> = HashSet::new();
     let mut cfg_by_agent: HashMap<ObjectId, VpnGatewayConfig> = HashMap::new();
     let mut node_by_agent: HashMap<ObjectId, OverlayNode> = HashMap::new();
+    let mut sa_provisioned_agents: HashSet<ObjectId> = HashSet::new();
     for t_id in &touched_tids {
         let tset = meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(
             &state.fleet,
@@ -3211,6 +3551,11 @@ pub async fn list_vpn_devices(
         for cfg in cfgs {
             cfg_by_agent.insert(cfg.agent_id, cfg);
         }
+        if is_padmin
+            && let Ok(pset) = state.vpn.list_superadmin_provisioned_agents(*t_id).await
+        {
+            sa_provisioned_agents.extend(pset);
+        }
     }
 
     let owner_ids: Vec<ObjectId> = agents
@@ -3233,14 +3578,18 @@ pub async fn list_vpn_devices(
     };
 
     let now_ts = meshharbor_id::now_ms_truncated();
+    let mut grant_exits_cache: HashMap<(ObjectId, ObjectId), Vec<String>> = HashMap::new();
     let mut devices = Vec::new();
     for agent in agents {
         let Some(aid) = agent.id else { continue };
-        if temp_agents.contains(&aid) {
-            continue;
-        }
-        if meshharbor_core::containment::is_agent_contained(&state.core, aid, now_ts).await? {
-            continue;
+        let is_temporary = temp_agents.contains(&aid);
+        if !is_padmin {
+            if is_temporary {
+                continue;
+            }
+            if meshharbor_core::containment::is_agent_contained(&state.core, aid, now_ts).await? {
+                continue;
+            }
         }
         if let Some((tenant_owner_id, perms)) = personal_ctx {
             let personal_owner = lookup_agent_personal_owner(
@@ -3268,13 +3617,21 @@ pub async fn list_vpn_devices(
             .agent_vpn_caps(aid)
             .or_else(|| agent.capabilities.vpn.clone())
             .or_else(|| cfg.and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire)));
-        if !is_remote_vpn_manageable(live_caps.as_ref(), cfg.is_some()) {
+        if !is_padmin && !is_remote_vpn_manageable(live_caps.as_ref(), cfg.is_some()) {
             continue;
         }
         let online =
             matches!(agent.status, AgentStatus::Online) || state.fleet.rc_hub.is_agent_online(aid);
-        let (supports_local_panel, panel_block_reason) =
+        let (mut supports_local_panel, mut panel_block_reason) =
             agent_panel_support_state(&agent, live_caps.as_ref());
+        if is_padmin
+            && !supports_local_panel
+            && panel_block_reason == Some("primary_org_required")
+            && agent_supports_vpn_local_api_proxy(&agent.agent_version, live_caps.as_ref())
+        {
+            supports_local_panel = true;
+            panel_block_reason = None;
+        }
         let gateway_modes = live_caps
             .as_ref()
             .map(|c| c.gateway_modes.clone())
@@ -3285,6 +3642,20 @@ pub async fn list_vpn_devices(
         let owner_display_name = owner
             .map(|u| u.display_name.clone())
             .filter(|s| !s.is_empty());
+        let entitlement_uid = cfg
+            .map(|c| c.entitlement_user_id)
+            .unwrap_or(agent.owner_user_id);
+        let grant_exit_node_ids =
+            if let Some(cached) = grant_exits_cache.get(&(agent.tenant_id, entitlement_uid)) {
+                cached.clone()
+            } else {
+                let resolved =
+                    resolve_entitlement_grant_exit_node_ids(&state, agent.tenant_id, entitlement_uid)
+                        .await
+                        .unwrap_or_default();
+                grant_exits_cache.insert((agent.tenant_id, entitlement_uid), resolved.clone());
+                resolved
+            };
 
         let (enabled, gateway_mode, route_mode, allowed_exit_node_ids, applied_rev, apply_state) =
             match cfg {
@@ -3328,9 +3699,14 @@ pub async fn list_vpn_devices(
             route_mode,
             gateway_modes,
             allowed_exit_node_ids,
-            grant_exit_node_ids: Vec::new(),
+            grant_exit_node_ids,
             applied_rev,
             apply_state,
+            is_guest: agent.is_guest,
+            ephemeral: agent.ephemeral,
+            is_temporary,
+            external_contained: agent.external_contained,
+            superadmin_provisioned: sa_provisioned_agents.contains(&aid),
         });
     }
 
@@ -3456,8 +3832,16 @@ pub async fn get_device_vpn_panel_meta(
         });
     let online =
         matches!(agent.status, AgentStatus::Online) || state.fleet.rc_hub.is_agent_online(aid);
-    let (supports_local_panel, panel_block_reason) =
+    let (mut supports_local_panel, mut panel_block_reason) =
         agent_panel_support_state(&agent, live_caps.as_ref());
+    if is_padmin
+        && !supports_local_panel
+        && panel_block_reason == Some("primary_org_required")
+        && agent_supports_vpn_local_api_proxy(&agent.agent_version, live_caps.as_ref())
+    {
+        supports_local_panel = true;
+        panel_block_reason = None;
+    }
     let agent_name = agent
         .display_name
         .as_deref()
@@ -3496,7 +3880,7 @@ pub async fn get_device_vpn_panel_meta(
         supports_local_panel,
         panel_block_reason: panel_block_reason.map(str::to_string),
         is_super_admin: is_padmin,
-        can_update: is_padmin && online && agent.capabilities.update_refusal().is_none(),
+        can_update: is_padmin && online,
         allowed_exit_node_ids,
         grant_exit_node_ids,
         selectable_exits,
@@ -3598,7 +3982,7 @@ pub async fn proxy_device_vpn_local_api(
 
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let aid = parse_oid(&agent_id, "agent_id")?;
-    let (agent, _is_padmin) =
+    let (agent, is_padmin) =
         authorize_device_vpn_panel_caller(&state, tid, aid, auth.user_id).await?;
 
     let raw_rest = extract_raw_local_vpn_proxy_rest(orig_uri.path())?;
@@ -3632,7 +4016,16 @@ pub async fn proxy_device_vpn_local_api(
         .rc_hub
         .agent_vpn_caps(aid)
         .or_else(|| agent.capabilities.vpn.clone());
-    let (supports_panel, block_reason) = agent_panel_support_state(&agent, live_caps.as_ref());
+    let (mut supports_panel, mut block_reason) =
+        agent_panel_support_state(&agent, live_caps.as_ref());
+    if is_padmin
+        && !supports_panel
+        && block_reason == Some("primary_org_required")
+        && agent_supports_vpn_local_api_proxy(&agent.agent_version, live_caps.as_ref())
+    {
+        supports_panel = true;
+        block_reason = None;
+    }
     if !supports_panel {
         let code = block_reason.unwrap_or("agent_upgrade_required");
         let message = if code == "primary_org_required" {
@@ -3877,7 +4270,15 @@ pub async fn get_agent_self_template(
         .overlay_nodes
         .find_live_by_agent(auth_agent.tenant_id, auth_agent.agent_id)
         .await?;
-    if invite_grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+    let restricted =
+        invite_grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some());
+    if restricted
+        && !state
+            .vpn
+            .is_gateway_superadmin_provisioned(auth_agent.agent_id)
+            .await
+            .unwrap_or(false)
+    {
         return Err(ApiError::Forbidden(
             "invited/guest or externally contained (receive-only) devices are forbidden from Smart Mesh VPN"
                 .to_string(),

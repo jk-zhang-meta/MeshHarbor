@@ -901,11 +901,53 @@ async fn release_service_vip(state: &NetworkState, svc: &OverlayService) {
     }
 }
 
+static PUBLIC_INGRESS_SA_COL_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+async fn ensure_public_ingress_sa_col(pool: &sqlx::PgPool) -> Result<(), ApiError> {
+    PUBLIC_INGRESS_SA_COL_READY
+        .get_or_try_init(|| async {
+            let mut tx = pool.begin().await.map_err(map_pg_err)?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.pub_ing_sa_auth_ddl'))",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            sqlx::query(
+                "ALTER TABLE public_ingress_routes \
+                 ADD COLUMN IF NOT EXISTS superadmin_authorized BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok::<(), ApiError>(())
+        })
+        .await
+        .copied()
+}
+
+async fn set_route_superadmin_authorized(
+    pool: &sqlx::PgPool,
+    route_id: ObjectId,
+    authorized: bool,
+) -> Result<(), ApiError> {
+    ensure_public_ingress_sa_col(pool).await?;
+    sqlx::query("UPDATE public_ingress_routes SET superadmin_authorized = $2 WHERE id = $1")
+        .bind(route_id)
+        .bind(authorized)
+        .execute(pool)
+        .await
+        .map_err(map_pg_err)?;
+    Ok(())
+}
+
 async fn ensure_permanent_agent_and_node(
     state: &NetworkState,
     agent_id: ObjectId,
     role_label: &str,
-) -> Result<(Agent, OverlayNode), ApiError> {
+    allow_superadmin_contained: bool,
+) -> Result<(Agent, OverlayNode, bool), ApiError> {
     let agent = state
         .fleet
         .agents
@@ -937,17 +979,17 @@ async fn ensure_permanent_agent_and_node(
                 agent.name
             ))
         })?;
-    if grant.is_some()
+    let is_restricted = grant.is_some()
         || contained
         || !is_permanent_trusted_agent(&agent)
-        || node.temporary.is_some()
-    {
+        || node.temporary.is_some();
+    if is_restricted && !allow_superadmin_contained {
         return Err(ApiError::Forbidden(format!(
             "temporary/guest or externally contained (receive-only) device '{}' cannot be used as a {role_label}",
             agent.name
         )));
     }
-    Ok((agent, node))
+    Ok((agent, node, is_restricted))
 }
 
 /// Resolve an explicit or default forwarding Edge Ingress `(Agent, OverlayNode)`.
@@ -966,9 +1008,9 @@ async fn resolve_edge_agent_and_node(
         // `None`, `""`, and `"platform"` consistently bind to the global pool.
         if let Ok(Some(default_agent)) = resolve_default_edge_agent(state).await
             && let Some(aid) = default_agent.id
-            && let Ok(pair) = ensure_permanent_agent_and_node(state, aid, "edge").await
+            && let Ok((a, n, _)) = ensure_permanent_agent_and_node(state, aid, "edge", false).await
         {
-            return Ok(pair);
+            return Ok((a, n));
         }
         if explicit_platform {
             return Err(ApiError::Conflict(
@@ -1008,9 +1050,9 @@ async fn resolve_edge_agent_and_node(
                 continue;
             }
             if let Some(aid) = agent.id
-                && let Ok(pair) = ensure_permanent_agent_and_node(state, aid, "edge").await
+                && let Ok((a, n, _)) = ensure_permanent_agent_and_node(state, aid, "edge", false).await
             {
-                return Ok(pair);
+                return Ok((a, n));
             }
         }
 
@@ -1076,7 +1118,8 @@ async fn resolve_edge_agent_and_node(
         let agent_id = agent
             .id
             .ok_or_else(|| ApiError::Internal("edge agent missing _id".to_string()))?;
-        return ensure_permanent_agent_and_node(state, agent_id, "edge").await;
+        let (a, n, _) = ensure_permanent_agent_and_node(state, agent_id, "edge", false).await?;
+        return Ok((a, n));
     }
 
     // Selector is a name or display_name.
@@ -1123,7 +1166,8 @@ async fn resolve_edge_agent_and_node(
     let edge_id = edge_agent
         .id
         .ok_or_else(|| ApiError::Internal("edge agent missing _id".to_string()))?;
-    ensure_permanent_agent_and_node(state, edge_id, "edge").await
+    let (a, n, _) = ensure_permanent_agent_and_node(state, edge_id, "edge", false).await?;
+    Ok((a, n))
 }
 
 fn build_managed_backing_service_doc(
@@ -1554,7 +1598,8 @@ pub async fn list_edges(
 
     for agent in &agents {
         let Some(agent_id) = agent.id else { continue };
-        if !is_permanent_trusted_agent(agent) {
+        let permanent_trusted = is_permanent_trusted_agent(agent);
+        if !permanent_trusted && !is_padmin {
             continue;
         }
         let temp_set = if let Some(existing) = temp_by_tenant.get(&agent.tenant_id) {
@@ -1582,7 +1627,8 @@ pub async fn list_edges(
             temp_by_tenant.insert(agent.tenant_id, fetched);
             temp_by_tenant.get(&agent.tenant_id).unwrap()
         };
-        if temp_set.contains(&agent_id) {
+        let is_temp_or_contained = temp_set.contains(&agent_id);
+        if is_temp_or_contained && !is_padmin {
             continue;
         }
         let Ok(Some(node)) = state
@@ -1592,9 +1638,11 @@ pub async fn list_edges(
         else {
             continue;
         };
-        if node.temporary.is_some() {
+        if node.temporary.is_some() && !is_padmin {
             continue;
         }
+        let is_clean_permanent =
+            permanent_trusted && !is_temp_or_contained && node.temporary.is_none();
         let Some(node_id) = node.id else { continue };
         let online = is_agent_online(&state, agent);
         let disp = agent_display_name(agent);
@@ -1610,7 +1658,7 @@ pub async fn list_edges(
         // Non-admin callers NEVER receive platform/admin edge node identities,
         // hostnames, overlay IPs, or public IPs — they see only the logical
         // `"platform"` entry plus their own tenant's BYO edges.
-        let allow_individual_edge = is_padmin || !is_platform_member;
+        let allow_individual_edge = is_clean_permanent && (is_padmin || !is_platform_member);
         if allow_individual_edge
             && is_eligible_edge_candidate(&state, agent, online, &referenced_edges)
             && seen_edge_ids.insert(agent_id)
@@ -1846,8 +1894,8 @@ pub async fn create_route(
 
     let target_agent_id = ObjectId::parse_str(body.target_agent_id.trim())
         .map_err(|_| ApiError::BadRequest("Invalid target_agent_id".to_string()))?;
-    let (target_agent, target_node) =
-        ensure_permanent_agent_and_node(&state, target_agent_id, "target").await?;
+    let (target_agent, target_node, target_is_restricted) =
+        ensure_permanent_agent_and_node(&state, target_agent_id, "target", is_padmin).await?;
     let tenant_id = target_agent.tenant_id;
 
     // Validate optional explicit tenant_id matches target device's tenant.
@@ -2052,6 +2100,25 @@ pub async fn create_route(
             return Err(err);
         }
     };
+
+    if is_padmin && target_is_restricted {
+        set_route_superadmin_authorized(state.core.db.pool(), route_id, true).await?;
+        crate::service_registry::set_service_superadmin_authorized(
+            state.core.db.pool(),
+            service_id,
+            true,
+        )
+        .await?;
+        tracing::warn!(
+            operator = %auth.user_id,
+            route_id = %route_id,
+            service_id = %service_id,
+            target_agent = %target_agent_id,
+            tenant = %tenant_id,
+            is_guest = target_agent.is_guest,
+            "platform superadmin: authorized public ingress route for contained/guest target"
+        );
+    }
 
     let _ = state.overlay_networks.bump_auth_revision(tenant_id).await;
     broadcast_service_map_for_tenant(&state, tenant_id).await;
@@ -2433,8 +2500,8 @@ pub async fn expose_self_public_ingress(
     Json(body): Json<AgentSelfPublicIngressRequest>,
 ) -> Result<Json<PublicIngressRouteResponse>, PublicIngressError> {
     let auth_agent = meshharbor_mod_fleet::auth_agent::authenticate(&state.fleet, &headers).await?;
-    let (target_agent, target_node) =
-        ensure_permanent_agent_and_node(&state, auth_agent.agent_id, "target").await?;
+    let (target_agent, target_node, _) =
+        ensure_permanent_agent_and_node(&state, auth_agent.agent_id, "target", false).await?;
     let tenant_id = auth_agent.tenant_id;
 
     let is_padmin = guards::is_platform_admin(&state.core, target_agent.owner_user_id);

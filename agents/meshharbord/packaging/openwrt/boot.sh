@@ -63,6 +63,17 @@ start_daemon() {
 			fi
 		done
 	fi
+	if [ -x "$BASE/rollback-watchdog.sh" ]; then
+		MESHHARBOR_WATCHDOG_DIR="$BASE/watchdog" \
+			MESHHARBOR_WATCHDOG_RUN_DIR="/var/run/meshharbor-watchdog" \
+			"$BASE/rollback-watchdog.sh" boot-recover >/dev/null 2>&1 ||
+			logger -t meshharbor 'rollback-watchdog boot-recover failed; armed state retained for supervisor retry'
+		if [ -f "$BASE/meshharbor-watchdog.init" ]; then
+			cp "$BASE/meshharbor-watchdog.init" /etc/init.d/meshharbor-watchdog
+			chmod 755 /etc/init.d/meshharbor-watchdog
+			/etc/init.d/meshharbor-watchdog start >/dev/null 2>&1 || true
+		fi
+	fi
 	cp "$BASE/meshharbord.init" /etc/init.d/meshharbord
 	chmod 755 /etc/init.d/meshharbord
 	if [ ! -s "$BASE/config.toml" ]; then

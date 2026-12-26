@@ -168,7 +168,7 @@
           v-if="caps.has('network')"
           :to="`/tenant/${tenantId}/public-ingress`"
           prepend-icon="mdi-web"
-          :title="t('mh.nav.publicIngress')"
+          :title="t('mh.nav.servicesAndTunnels')"
           data-testid="nav-public-ingress"
         />
         <v-list-item
@@ -178,6 +178,18 @@
           prepend-icon="mdi-lan"
           :title="t('nav.network')"
           data-testid="nav-network"
+        />
+        <v-list-item
+          :to="`/tenant/${tenantId}/quickdrop`"
+          prepend-icon="mdi-send-circle-outline"
+          :title="t('mh.quickDrop.title')"
+          data-testid="nav-quickdrop"
+        />
+        <v-list-item
+          :to="`/tenant/${tenantId}/clipboard`"
+          prepend-icon="mdi-clipboard-text-multiple-outline"
+          :title="t('mh.clipboard.title')"
+          data-testid="nav-clipboard"
         />
 
         <!-- 2. Operations -->
@@ -193,11 +205,25 @@
             :title="t('mh.nav.monitoring')"
             data-testid="nav-monitoring"
           />
+          <v-list-item
+            :to="`/tenant/${tenantId}/monitoring/alerts`"
+            prepend-icon="mdi-bell-alert-outline"
+            :title="t('mh.alerts.title')"
+            data-testid="nav-alerts"
+          />
         </template>
       </v-list>
 
+      <!-- Offline-First Desktop Local Sidebar when no cloud tenant is active yet -->
+      <v-list v-else-if="isDesktopLocalNav" density="compact" nav class="nav-main-list" data-testid="nav-desktop-offline">
+        <v-list-item to="/vpn" prepend-icon="mdi-shield-lock-outline" :title="t('nav.vpn')" />
+        <v-list-item to="/forwards" prepend-icon="mdi-transit-connection-variant" :title="t('mh.nav.servicesAndTunnels')" />
+        <v-list-item to="/quickdrop" prepend-icon="mdi-send-circle-outline" :title="t('mh.quickDrop.title')" />
+        <v-list-item to="/clipboard" prepend-icon="mdi-clipboard-text-multiple-outline" :title="t('mh.clipboard.title')" />
+      </v-list>
+
       <!-- 3. Platform Super-Admin Console (PersonalWeb trusted_workspace ONLY) -->
-      <template v-if="auth.isSuperAdminWorkspace">
+      <template v-if="superAdminBuild && auth.isSuperAdminWorkspace">
         <v-divider class="my-1" />
         <v-list density="compact" nav class="nav-secondary-list">
           <v-list-subheader v-if="!railActive" class="nav-section-header">
@@ -423,6 +449,10 @@ import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
 import { immersiveViewer } from '@/composables/useImmersiveViewer'
 import { isEmbedChromeHidden } from '@/views/network/globeEmbedParams'
+import { currentBuildTarget, isSuperAdminBuildEnabled, isTauriRuntime } from '@/platform'
+
+const superAdminBuild = isSuperAdminBuildEnabled()
+const isDesktopLocalNav = computed(() => currentBuildTarget() === 'desktop' || isTauriRuntime())
 
 const { mobile, xs } = useDisplay()
 const { showError: showCreateOrgError } = useSnackbar()

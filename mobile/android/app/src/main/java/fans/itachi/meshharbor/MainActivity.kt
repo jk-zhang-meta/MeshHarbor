@@ -61,6 +61,7 @@ import fans.itachi.meshharbor.ui.screens.HomeScreen
 import fans.itachi.meshharbor.ui.screens.ProxyScreen
 import fans.itachi.meshharbor.ui.screens.ScreenViewerScreen
 import fans.itachi.meshharbor.ui.screens.SettingsScreen
+import fans.itachi.meshharbor.ui.screens.SharingScreen
 import fans.itachi.meshharbor.ui.screens.TerminalScreen
 import fans.itachi.meshharbor.ui.screens.TransferScreen
 import fans.itachi.meshharbor.ui.theme.MeshHarborTheme
@@ -80,13 +81,19 @@ class MainActivity : ComponentActivity() {
         private const val ROUTE_DEVICES = "devices"
         private const val ROUTE_TRANSFER = "transfer"
         private const val ROUTE_SETTINGS = "settings"
-        private const val ROUTE_VIEWER = "viewer/{agentId}/{deviceName}"
+        private const val ROUTE_SHARING = "sharing"
+        private const val ROUTE_VIEWER = "viewer/{agentId}/{deviceName}?shareGrantId={shareGrantId}"
         private const val ROUTE_TERMINAL = "terminal/{agentId}/{deviceName}"
     }
 
     private sealed class NavEvent {
         data class SwitchTab(val route: String) : NavEvent()
-        data class OpenViewer(val agentId: String, val deviceName: String) : NavEvent()
+        data object OpenSharing : NavEvent()
+        data class OpenViewer(
+            val agentId: String,
+            val deviceName: String,
+            val shareGrantId: String? = null,
+        ) : NavEvent()
         data class OpenTerminal(val agentId: String, val deviceName: String) : NavEvent()
         data object PopBack : NavEvent()
     }
@@ -200,6 +207,22 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshAccessibilityEnabledState()
+        core.retryPendingQuickDropWorkerIfNeeded("activity_resume")
+        if (hasWindowFocus()) {
+            lifecycleScope.launch {
+                core.onWindowFocusAcquired(this@MainActivity)
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            // Android 10+ grants primary clipboard read once the Activity gains window focus (K-04, P1-09, P1-12).
+            lifecycleScope.launch {
+                core.onWindowFocusAcquired(this@MainActivity)
+            }
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -288,10 +311,16 @@ class MainActivity : ComponentActivity() {
                             restoreState = true
                         }
                     }
+                    is NavEvent.OpenSharing -> {
+                        navController.navigate(ROUTE_SHARING) {
+                            launchSingleTop = true
+                        }
+                    }
                     is NavEvent.OpenViewer -> {
                         val encId = URLEncoder.encode(ev.agentId, "UTF-8")
                         val encName = URLEncoder.encode(ev.deviceName, "UTF-8")
-                        navController.navigate("viewer/$encId/$encName") {
+                        val encGrant = ev.shareGrantId?.takeIf { it.isNotBlank() }?.let { URLEncoder.encode(it, "UTF-8") }.orEmpty()
+                        navController.navigate("viewer/$encId/$encName?shareGrantId=$encGrant") {
                             launchSingleTop = true
                         }
                     }
@@ -317,7 +346,9 @@ class MainActivity : ComponentActivity() {
 
         val backStackEntry by navController.currentBackStackEntryAsState()
         val currentRoute = backStackEntry?.destination?.route
-        val isFullScreenRoute = currentRoute?.startsWith("viewer/") == true || currentRoute?.startsWith("terminal/") == true
+        val isFullScreenRoute = currentRoute?.startsWith("viewer/") == true ||
+            currentRoute?.startsWith("terminal/") == true ||
+            currentRoute == ROUTE_SHARING
 
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -356,6 +387,7 @@ class MainActivity : ComponentActivity() {
                             onRequestStartRemoteHost = { allowInput -> requestStartRemoteHost(allowInput) },
                             onNavigateToSettings = { navEvents.trySend(NavEvent.SwitchTab(ROUTE_SETTINGS)) },
                             onNavigateToProxies = { navEvents.trySend(NavEvent.SwitchTab(ROUTE_PROXIES)) },
+                            onOpenSharing = { navEvents.trySend(NavEvent.OpenSharing) },
                         )
                     }
                     composable(ROUTE_PROXIES) {
@@ -364,8 +396,8 @@ class MainActivity : ComponentActivity() {
                     composable(ROUTE_DEVICES) {
                         DevicesScreen(
                             core = core,
-                            onOpenScreenViewer = { agentId, name ->
-                                navEvents.trySend(NavEvent.OpenViewer(agentId, name))
+                            onOpenScreenViewer = { agentId, name, shareGrantId ->
+                                navEvents.trySend(NavEvent.OpenViewer(agentId, name, shareGrantId))
                             },
                             onOpenTerminal = { agentId, name ->
                                 navEvents.trySend(NavEvent.OpenTerminal(agentId, name))
@@ -373,27 +405,47 @@ class MainActivity : ComponentActivity() {
                             onRequestSendFileToDevice = { dev ->
                                 requestSendFileToDevice(dev)
                             },
+                            onOpenSharing = { navEvents.trySend(NavEvent.OpenSharing) },
                         )
                     }
                     composable(ROUTE_TRANSFER) {
                         TransferScreen(core = core)
                     }
                     composable(ROUTE_SETTINGS) {
-                        SettingsScreen(core = core)
+                        SettingsScreen(
+                            core = core,
+                            onOpenSharing = { navEvents.trySend(NavEvent.OpenSharing) },
+                        )
+                    }
+                    composable(ROUTE_SHARING) {
+                        SharingScreen(
+                            core = core,
+                            onClose = { navEvents.trySend(NavEvent.PopBack) },
+                            onOpenSharedViewer = { agentId, name, grantId ->
+                                navEvents.trySend(NavEvent.OpenViewer(agentId, name, grantId))
+                            },
+                        )
                     }
                     composable(
                         route = ROUTE_VIEWER,
                         arguments = listOf(
                             navArgument("agentId") { type = NavType.StringType },
                             navArgument("deviceName") { type = NavType.StringType },
+                            navArgument("shareGrantId") {
+                                type = NavType.StringType
+                                defaultValue = ""
+                            },
                         ),
                     ) { entry ->
                         val agentId = URLDecoder.decode(entry.arguments?.getString("agentId").orEmpty(), "UTF-8")
                         val deviceName = URLDecoder.decode(entry.arguments?.getString("deviceName").orEmpty(), "UTF-8")
+                        val rawGrant = entry.arguments?.getString("shareGrantId").orEmpty()
+                        val shareGrantId = if (rawGrant.isNotBlank()) URLDecoder.decode(rawGrant, "UTF-8") else null
                         ScreenViewerScreen(
                             core = core,
                             agentId = agentId,
                             deviceName = deviceName,
+                            shareGrantId = shareGrantId,
                             onClose = { navEvents.trySend(NavEvent.PopBack) },
                         )
                     }

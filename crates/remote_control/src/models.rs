@@ -8590,6 +8590,85 @@ pub struct VpnLocalApiProxyResponse {
     pub body: String,
 }
 
+/// MeshHarbor 8.0.0 — typed `DeviceVPNService` operation discriminator shared
+/// by `/api/tenant/{tid}/vpn/gateway/{aid}/command` and
+/// `/api/platform/agents/{aid}/vpn/command`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceVpnOperation {
+    Start,
+    Stop,
+    SetMode,
+    SetRouteMode,
+    SelectProxy,
+    SwitchTemplate,
+    SyncCore,
+    UpdateGeodata,
+    FlushFakeIp,
+    SetAppRules,
+    SetGameBoost,
+}
+
+/// MeshHarbor 8.0.0 — typed, revisioned `DeviceVPNService` command envelope.
+///
+/// Requires explicit `command_id`, `operation`, `expected_revision`, and
+/// `revision_epoch` (`>= 1`). Client-supplied `superadmin_override` is ALWAYS
+/// overwritten by the server after verifying `trusted_superadmin_home`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceVpnCommandEnvelope {
+    pub command_id: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub actor_id: String,
+    pub operation: DeviceVpnOperation,
+    pub expected_revision: u64,
+    pub revision_epoch: u64,
+    #[serde(default)]
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    /// Server-attested Super-Admin override flag for secondary/guest enrollments.
+    /// Always stamped server-side; never trusted from client input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superadmin_override: bool,
+}
+
+impl DeviceVpnCommandEnvelope {
+    /// Validate required fields, device binding, and expiry, then stamp
+    /// server-authoritative `device_id`, `actor_id`, and `superadmin_override`.
+    pub fn validate_and_stamp(
+        mut self,
+        target_agent_id: ObjectId,
+        actor_user_id: ObjectId,
+        is_trusted_superadmin: bool,
+        now_ms: u64,
+    ) -> Result<Self, String> {
+        let cmd_id = self.command_id.trim();
+        if cmd_id.is_empty() || cmd_id.len() > 128 {
+            return Err("command_id must be 1..=128 non-empty characters".into());
+        }
+        if self.revision_epoch == 0 {
+            return Err("revision_epoch must be >= 1".into());
+        }
+        let target_hex = target_agent_id.to_hex();
+        let supplied_dev = self.device_id.trim();
+        if !supplied_dev.is_empty() && !supplied_dev.eq_ignore_ascii_case(&target_hex) {
+            return Err("device_id does not match target agent_id".into());
+        }
+        const CLOCK_SKEW_GRACE_MS: u64 = 15_000;
+        if self.expires_at_ms > 0 && now_ms > self.expires_at_ms.saturating_add(CLOCK_SKEW_GRACE_MS) {
+            return Err("command envelope has expired".into());
+        }
+        self.command_id = cmd_id.to_string();
+        self.device_id = target_hex;
+        self.actor_id = actor_user_id.to_hex();
+        self.superadmin_override = is_trusted_superadmin;
+        Ok(self)
+    }
+}
+
 pub const MAX_NETWORK_ZONES: usize = 32;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13372,5 +13451,57 @@ mod fr130_session_ended_tests {
         let zero_json = serde_json::to_string(&legacy_auth).unwrap();
         assert!(!zero_json.contains("carrier_period_uplink_bytes"));
         assert!(!zero_json.contains("carrier_period_downlink_bytes"));
+    }
+
+    #[test]
+    fn device_vpn_command_envelope_validates_required_revision_fields_and_stamps_superadmin() {
+        let aid = ObjectId::new();
+        let actor = ObjectId::new();
+        let other = ObjectId::new();
+        let now_ms = 1_760_000_000_000_u64;
+
+        // Missing revision_epoch or zero revision_epoch -> rejected!
+        assert!(
+            serde_json::from_str::<DeviceVpnCommandEnvelope>(
+                r#"{"command_id":"cmd-1","operation":"start","expected_revision":1}"#
+            )
+            .is_err()
+        );
+        let zero_epoch: DeviceVpnCommandEnvelope = serde_json::from_str(
+            r#"{"command_id":"cmd-1","operation":"start","expected_revision":1,"revision_epoch":0}"#,
+        )
+        .unwrap();
+        assert!(zero_epoch.validate_and_stamp(aid, actor, false, now_ms).is_err());
+
+        // Unknown field rejected via deny_unknown_fields.
+        assert!(
+            serde_json::from_str::<DeviceVpnCommandEnvelope>(
+                r#"{"command_id":"cmd-1","operation":"start","expected_revision":1,"revision_epoch":1,"bogus":1}"#
+            )
+            .is_err()
+        );
+
+        // Caller-spoofed `superadmin_override: true` MUST be overwritten to `false` for non-superadmin!
+        let spoofed: DeviceVpnCommandEnvelope = serde_json::from_str(&format!(
+            r#"{{"command_id":"cmd-2","device_id":"{}","operation":"set_route_mode","expected_revision":4,"revision_epoch":2,"expires_at_ms":{},"superadmin_override":true}}"#,
+            aid.to_hex(),
+            now_ms + 60_000
+        ))
+        .unwrap();
+        let non_sa = spoofed
+            .clone()
+            .validate_and_stamp(aid, actor, false, now_ms)
+            .unwrap();
+        assert!(!non_sa.superadmin_override);
+        assert_eq!(non_sa.actor_id, actor.to_hex());
+
+        // Superadmin stamps `superadmin_override = true` and rejects mismatched device_id or expiry.
+        let sa = spoofed
+            .clone()
+            .validate_and_stamp(aid, actor, true, now_ms)
+            .unwrap();
+        assert!(sa.superadmin_override);
+        assert!(spoofed.clone().validate_and_stamp(other, actor, true, now_ms).is_err());
+        assert!(spoofed.validate_and_stamp(aid, actor, true, now_ms + 120_000).is_err());
     }
 }

@@ -846,6 +846,188 @@ fn sysfs_on_ac() -> Option<bool> {
     saw_mains.then_some(false)
 }
 
+/// Safe host power actions exposed via `POST /api/local/power` (MeshHarbor 8.0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostPowerAction {
+    Lock,
+    Sleep,
+    Reboot,
+}
+
+impl HostPowerAction {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lock" => Some(Self::Lock),
+            "sleep" | "suspend" => Some(Self::Sleep),
+            "reboot" | "restart" => Some(Self::Reboot),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lock => "lock",
+            Self::Sleep => "sleep",
+            Self::Reboot => "reboot",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HostPowerError {
+    #[error("explicit confirmation (`confirm: true`) is required for power actions")]
+    ConfirmationRequired,
+    #[error("unsupported power action on this platform: {0}")]
+    Unsupported(String),
+    #[error("power action failed: {0}")]
+    ExecutionFailed(String),
+}
+
+/// Validate `confirm == true` and execute a safe host power action (`lock`, `sleep`, `reboot`).
+pub async fn execute_host_power_action(
+    action: HostPowerAction,
+    confirm: bool,
+) -> Result<(), HostPowerError> {
+    if !confirm {
+        return Err(HostPowerError::ConfirmationRequired);
+    }
+    tokio::task::spawn_blocking(move || execute_host_power_action_blocking(action))
+        .await
+        .map_err(|e| HostPowerError::ExecutionFailed(format!("power worker join: {e}")))?
+}
+
+fn execute_host_power_action_blocking(action: HostPowerAction) -> Result<(), HostPowerError> {
+    match action {
+        HostPowerAction::Lock => {
+            crate::lock_on_end::lock_now().map_err(|e| {
+                if e.contains("not supported") {
+                    HostPowerError::Unsupported(e)
+                } else {
+                    HostPowerError::ExecutionFailed(e)
+                }
+            })
+        }
+        HostPowerAction::Sleep => execute_os_sleep(),
+        HostPowerAction::Reboot => execute_os_reboot(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn execute_os_sleep() -> Result<(), HostPowerError> {
+    let out = std::process::Command::new("systemctl")
+        .arg("suspend")
+        .output()
+        .map_err(|e| HostPowerError::Unsupported(format!("systemctl suspend unavailable: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(HostPowerError::ExecutionFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn execute_os_sleep() -> Result<(), HostPowerError> {
+    let out = std::process::Command::new("pmset")
+        .arg("sleepnow")
+        .output()
+        .map_err(|e| HostPowerError::Unsupported(format!("pmset sleepnow unavailable: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(HostPowerError::ExecutionFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn execute_os_sleep() -> Result<(), HostPowerError> {
+    let out = std::process::Command::new("rundll32.exe")
+        .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+        .output()
+        .map_err(|e| HostPowerError::ExecutionFailed(format!("rundll32 SetSuspendState: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(HostPowerError::ExecutionFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn execute_os_sleep() -> Result<(), HostPowerError> {
+    Err(HostPowerError::Unsupported(
+        "sleep is not supported on this platform".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn execute_os_reboot() -> Result<(), HostPowerError> {
+    // OpenWrt routers lack systemd; fall back cleanly to `/sbin/reboot` or `reboot`.
+    let try_cmds: &[(&str, &[&str])] = &[
+        ("systemctl", &["reboot"]),
+        ("/sbin/reboot", &[]),
+        ("reboot", &[]),
+    ];
+    let mut last_err = String::new();
+    for (bin, args) in try_cmds {
+        match std::process::Command::new(bin).args(*args).output() {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => {
+                last_err = format!(
+                    "{bin}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(e) => {
+                last_err = format!("{bin}: {e}");
+            }
+        }
+    }
+    Err(HostPowerError::ExecutionFailed(last_err))
+}
+
+#[cfg(target_os = "macos")]
+fn execute_os_reboot() -> Result<(), HostPowerError> {
+    let out = std::process::Command::new("shutdown")
+        .args(["-r", "now"])
+        .output()
+        .map_err(|e| HostPowerError::ExecutionFailed(format!("shutdown -r now: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(HostPowerError::ExecutionFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn execute_os_reboot() -> Result<(), HostPowerError> {
+    let out = std::process::Command::new("shutdown.exe")
+        .args(["/r", "/t", "2"])
+        .output()
+        .map_err(|e| HostPowerError::ExecutionFailed(format!("shutdown.exe /r /t 2: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(HostPowerError::ExecutionFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn execute_os_reboot() -> Result<(), HostPowerError> {
+    Err(HostPowerError::Unsupported(
+        "reboot is not supported on this platform".into(),
+    ))
+}
+
 /// Escape hatch for the macOS assertion type, so the open decision in FR-55 can
 /// be measured on a real host without a rebuild. `None` everywhere else.
 #[cfg(target_os = "macos")]

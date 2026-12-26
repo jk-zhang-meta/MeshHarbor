@@ -747,6 +747,11 @@ pub struct VpnGatewayLiveTelemetry {
     pub core_engine: Option<String>,
     pub core_version: Option<String>,
     pub tls_fallback_enabled: bool,
+    /// MeshHarbor 8.0.0 — authoritative `DeviceVPNService.revision` reported by
+    /// the device's command / snapshot replies (distinct from Mihomo `applied_rev`).
+    pub device_vpn_revision: Option<u64>,
+    /// Monotonic `DeviceVPNService.revision_epoch` (`>= 1`).
+    pub revision_epoch: Option<u64>,
 }
 
 static GATEWAY_LIVE_TELEMETRY: LazyLock<DashMap<ObjectId, VpnGatewayLiveTelemetry>> =
@@ -759,8 +764,115 @@ pub fn get_gateway_live_telemetry(agent_id: ObjectId) -> VpnGatewayLiveTelemetry
         .unwrap_or_default()
 }
 
+/// Monotonically merge incoming `(device_vpn_revision, revision_epoch)` into an existing
+/// pair so older epochs/revisions and empty heartbeat frames never regress newer state.
+fn merge_device_vpn_revision_monotonic(
+    cur_rev: Option<u64>,
+    cur_epoch: Option<u64>,
+    inc_rev: Option<u64>,
+    inc_epoch: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let inc_epoch = inc_epoch.filter(|&e| e >= 1);
+    let cur_epoch_val = cur_epoch.unwrap_or(0);
+    match inc_epoch {
+        Some(epoch) if epoch > cur_epoch_val => (inc_rev.or(cur_rev), Some(epoch)),
+        Some(epoch) if epoch < cur_epoch_val => (cur_rev, cur_epoch),
+        Some(epoch) => {
+            let next_rev = match (cur_rev, inc_rev) {
+                (Some(c), Some(n)) => Some(c.max(n)),
+                (None, Some(n)) => Some(n),
+                (Some(c), None) => Some(c),
+                (None, None) => None,
+            };
+            (next_rev, Some(epoch))
+        }
+        None => {
+            let next_rev = match (cur_rev, inc_rev) {
+                (Some(c), Some(n)) => Some(c.max(n)),
+                (None, Some(n)) => Some(n),
+                (Some(c), None) => Some(c),
+                (None, None) => None,
+            };
+            (next_rev, cur_epoch)
+        }
+    }
+}
+
 pub fn set_gateway_live_telemetry(agent_id: ObjectId, telemetry: VpnGatewayLiveTelemetry) {
-    GATEWAY_LIVE_TELEMETRY.insert(agent_id, telemetry);
+    // Atomically update under the DashMap shard write lock so a concurrent
+    // `record_device_vpn_revision` from a command/proxy response can NEVER be
+    // overwritten or erased by a racing `VpnGatewayStatus` heartbeat.
+    GATEWAY_LIVE_TELEMETRY
+        .entry(agent_id)
+        .and_modify(|existing| {
+            let (next_rev, next_epoch) = merge_device_vpn_revision_monotonic(
+                existing.device_vpn_revision,
+                existing.revision_epoch,
+                telemetry.device_vpn_revision,
+                telemetry.revision_epoch,
+            );
+            existing.tx_bps = telemetry.tx_bps;
+            existing.rx_bps = telemetry.rx_bps;
+            existing.entry_loads = telemetry.entry_loads.clone();
+            existing.core_engine = telemetry.core_engine.clone();
+            existing.core_version = telemetry.core_version.clone();
+            existing.tls_fallback_enabled = telemetry.tls_fallback_enabled;
+            existing.device_vpn_revision = next_rev;
+            existing.revision_epoch = next_epoch;
+        })
+        .or_insert_with(|| {
+            let mut initial = telemetry;
+            initial.revision_epoch = initial.revision_epoch.filter(|&e| e >= 1);
+            initial
+        });
+}
+
+/// Extract `(device_vpn_revision, revision_epoch)` from a `DeviceVpnCommandResponse`
+/// or `LocalVpnSnapshot` JSON payload.
+pub fn extract_device_vpn_revision_from_json(val: &serde_json::Value) -> (Option<u64>, Option<u64>) {
+    let rev = val
+        .get("device_vpn_revision")
+        .or_else(|| val.get("command_revision"))
+        .or_else(|| val.get("revision"))
+        .or_else(|| val.pointer("/snapshot/device_vpn_revision"))
+        .or_else(|| val.pointer("/snapshot/command_revision"))
+        .or_else(|| val.pointer("/snapshot/revision"))
+        .and_then(|v| v.as_u64());
+    let epoch = val
+        .get("revision_epoch")
+        .or_else(|| val.pointer("/snapshot/revision_epoch"))
+        .and_then(|v| v.as_u64())
+        .filter(|&e| e >= 1);
+    (rev, epoch)
+}
+
+/// Record the latest `DeviceVPNService` `(revision, revision_epoch)` observed from
+/// an agent command result or local-API snapshot reply without clobbering live throughput.
+pub fn record_device_vpn_revision(
+    agent_id: ObjectId,
+    device_vpn_revision: Option<u64>,
+    revision_epoch: Option<u64>,
+) {
+    if device_vpn_revision.is_none() && revision_epoch.filter(|&e| e >= 1).is_none() {
+        return;
+    }
+    GATEWAY_LIVE_TELEMETRY
+        .entry(agent_id)
+        .and_modify(|existing| {
+            let (next_rev, next_epoch) = merge_device_vpn_revision_monotonic(
+                existing.device_vpn_revision,
+                existing.revision_epoch,
+                device_vpn_revision,
+                revision_epoch,
+            );
+            existing.device_vpn_revision = next_rev;
+            existing.revision_epoch = next_epoch;
+        })
+        .or_insert_with(|| VpnGatewayLiveTelemetry {
+            device_vpn_revision,
+            revision_epoch: revision_epoch.filter(|&e| e >= 1),
+            ..Default::default()
+        });
 }
 
 // ── Per-Node Carrier Quota & Capacity Live Telemetry (Zero-Storm) ───────────
@@ -4244,6 +4356,47 @@ pub(crate) async fn is_agent_vpn_restricted(state: &NetworkState, agent_id: Obje
     !matches!(try_is_agent_vpn_restricted(state, agent_id).await, Ok(false))
 }
 
+/// Pure fail-closed predicate combining restriction state with the DB-backed
+/// `vpn_gateway_configs.superadmin_provisioned` flag (writable ONLY by
+/// `trusted_superadmin_home`).
+///
+/// Unprovisioned contained/guest/temp devices ALWAYS remain blocked (`true`);
+/// only devices explicitly provisioned by `trusted_superadmin_home` are allowed.
+pub fn is_restricted_for_vpn_delivery(restricted: bool, superadmin_provisioned: bool) -> bool {
+    restricted && !superadmin_provisioned
+}
+
+/// Strict variant of [`is_agent_vpn_restricted_for_delivery`] propagating DB
+/// errors so periodic refreshes preserve existing state on transient errors.
+pub(crate) async fn try_is_agent_vpn_restricted_for_delivery(
+    state: &NetworkState,
+    agent_id: ObjectId,
+) -> Result<bool, ApiError> {
+    let restricted = try_is_agent_vpn_restricted(state, agent_id).await?;
+    if !restricted {
+        return Ok(false);
+    }
+    let provisioned = state
+        .vpn
+        .is_gateway_superadmin_provisioned(agent_id)
+        .await
+        .map_err(|e| ApiError::Internal(format!("superadmin VPN provisioning lookup failed: {e}")))?;
+    Ok(is_restricted_for_vpn_delivery(restricted, provisioned))
+}
+
+/// Fail-closed check for agent VPN self-fetch, server push, gateway status,
+/// and usage reporting: allows contained/guest/temp agents **iff**
+/// `vpn_gateway_configs.superadmin_provisioned == true`.
+pub(crate) async fn is_agent_vpn_restricted_for_delivery(
+    state: &NetworkState,
+    agent_id: ObjectId,
+) -> bool {
+    !matches!(
+        try_is_agent_vpn_restricted_for_delivery(state, agent_id).await,
+        Ok(false)
+    )
+}
+
 /// Collect the set of temporary/invited AND externally contained agent IDs
 /// currently active in `tenant_id`. Fails closed on containment query errors.
 /// Strict variant of [`collect_temporary_agent_ids`] that propagates transient DB errors
@@ -4712,6 +4865,7 @@ async fn build_topology_for_user_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn build_manageable_gateways_pure(
     tenant_owner_id: ObjectId,
     caller_user_id: ObjectId,
@@ -4724,11 +4878,40 @@ fn build_manageable_gateways_pure(
     live_online_agents: &HashSet<ObjectId>,
     grant_exit_node_ids_by_user: &HashMap<ObjectId, Vec<String>>,
 ) -> Vec<VpnManageableGatewaySummary> {
+    build_manageable_gateways_pure_opts(
+        tenant_owner_id,
+        caller_user_id,
+        perms,
+        active_agents,
+        temp_agents,
+        caps_by_agent,
+        cfg_by_agent,
+        personal_owner_by_agent,
+        live_online_agents,
+        grant_exit_node_ids_by_user,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_manageable_gateways_pure_opts(
+    tenant_owner_id: ObjectId,
+    caller_user_id: ObjectId,
+    perms: u64,
+    active_agents: &[Agent],
+    temp_agents: &HashSet<ObjectId>,
+    caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+    cfg_by_agent: &HashMap<ObjectId, VpnGatewayConfig>,
+    personal_owner_by_agent: &HashMap<ObjectId, Option<ObjectId>>,
+    live_online_agents: &HashSet<ObjectId>,
+    grant_exit_node_ids_by_user: &HashMap<ObjectId, Vec<String>>,
+    include_temp_for_superadmin: bool,
+) -> Vec<VpnManageableGatewaySummary> {
     let mut out = Vec::new();
     for a in active_agents {
         let Some(aid) = a.id else { continue };
         let is_temp = temp_agents.contains(&aid);
-        if is_temp {
+        if is_temp && !include_temp_for_superadmin {
             continue;
         }
         let caps = caps_by_agent.get(&aid);
@@ -4744,7 +4927,7 @@ fn build_manageable_gateways_pure(
             perms,
             a.owner_user_id,
             personal_owner,
-            is_temp,
+            is_temp && !include_temp_for_superadmin,
         ) {
             continue;
         }
@@ -4822,12 +5005,18 @@ async fn build_manageable_gateways_list(
         })
         .collect();
 
+    let include_temp_for_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, caller_user_id)
+            .await
+            .is_some();
+
     let mut personal_owner_by_agent = HashMap::new();
     let mut live_online_agents = HashSet::new();
     let mut entitlement_uids = HashSet::new();
     for a in active_agents {
         let Some(aid) = a.id else { continue };
-        if temp_agents.contains(&aid) {
+        let is_temp = temp_agents.contains(&aid);
+        if is_temp && !include_temp_for_superadmin {
             continue;
         }
         let caps = caps_by_agent.get(&aid);
@@ -4848,7 +5037,7 @@ async fn build_manageable_gateways_list(
             perms,
             a.owner_user_id,
             personal_owner,
-            false,
+            is_temp && !include_temp_for_superadmin,
         ) {
             let ent_uid = cfg.map(|c| c.entitlement_user_id).unwrap_or(a.owner_user_id);
             entitlement_uids.insert(ent_uid);
@@ -4921,7 +5110,7 @@ async fn build_manageable_gateways_list(
         }
     }
 
-    build_manageable_gateways_pure(
+    build_manageable_gateways_pure_opts(
         tenant.owner_id,
         caller_user_id,
         perms,
@@ -4932,6 +5121,7 @@ async fn build_manageable_gateways_list(
         &personal_owner_by_agent,
         &live_online_agents,
         &grant_exit_node_ids_by_user,
+        include_temp_for_superadmin,
     )
 }
 
@@ -5534,7 +5724,7 @@ pub async fn push_topology_for_users_local(
         if !caps.gateway && !cross_tenant_targets.contains(&agent.owner_user_id) {
             continue;
         }
-        if is_agent_vpn_restricted(state, agent_id).await {
+        if is_agent_vpn_restricted_for_delivery(state, agent_id).await {
             continue;
         }
         let node = state
@@ -5543,7 +5733,13 @@ pub async fn push_topology_for_users_local(
             .await
             .ok()
             .flatten();
-        if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+        if node.as_ref().is_some_and(|n| n.temporary.is_some())
+            && !state
+                .vpn
+                .is_gateway_superadmin_provisioned(agent_id)
+                .await
+                .unwrap_or(false)
+        {
             continue;
         }
 
@@ -5635,7 +5831,7 @@ pub async fn push_vpn_topology_to_agent(
     else {
         return false;
     };
-    if is_agent_vpn_restricted(state, agent_id).await {
+    if is_agent_vpn_restricted_for_delivery(state, agent_id).await {
         return false;
     }
     let node = state
@@ -5644,7 +5840,13 @@ pub async fn push_vpn_topology_to_agent(
         .await
         .ok()
         .flatten();
-    if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+    if node.as_ref().is_some_and(|n| n.temporary.is_some())
+        && !state
+            .vpn
+            .is_gateway_superadmin_provisioned(agent_id)
+            .await
+            .unwrap_or(false)
+    {
         return false;
     }
     let client_region_code =
@@ -5958,7 +6160,7 @@ async fn push_same_tenant_topology_local(
             continue;
         }
         let restricted = if periodic_refresh {
-            match try_is_agent_vpn_restricted(state, agent_id).await {
+            match try_is_agent_vpn_restricted_for_delivery(state, agent_id).await {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(
@@ -5972,7 +6174,7 @@ async fn push_same_tenant_topology_local(
                 }
             }
         } else {
-            is_agent_vpn_restricted(state, agent_id).await
+            is_agent_vpn_restricted_for_delivery(state, agent_id).await
         };
         if restricted {
             continue;
@@ -5990,7 +6192,13 @@ async fn push_same_tenant_topology_local(
                 continue;
             }
         };
-        if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+        if node.as_ref().is_some_and(|n| n.temporary.is_some())
+            && !state
+                .vpn
+                .is_gateway_superadmin_provisioned(agent_id)
+                .await
+                .unwrap_or(false)
+        {
             continue;
         }
 
@@ -6654,8 +6862,9 @@ pub async fn reconcile_agent_on_connect(
         return;
     };
 
-    // Invited/temporary and externally contained devices unconditionally receive no VPN grants/configs.
-    match try_is_agent_vpn_restricted(state, agent_id).await {
+    // Invited/temporary and externally contained devices remain fail-closed unless
+    // explicitly provisioned by `trusted_superadmin_home` (`superadmin_provisioned = TRUE`).
+    match try_is_agent_vpn_restricted_for_delivery(state, agent_id).await {
         Ok(true) => return,
         Ok(false) => {}
         Err(e) => {
@@ -6682,7 +6891,13 @@ pub async fn reconcile_agent_on_connect(
             return;
         }
     };
-    if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+    if node.as_ref().is_some_and(|n| n.temporary.is_some())
+        && !state
+            .vpn
+            .is_gateway_superadmin_provisioned(agent_id)
+            .await
+            .unwrap_or(false)
+    {
         return;
     }
 
@@ -6878,7 +7093,7 @@ pub async fn handle_gateway_status(
     core_version: Option<String>,
     tls_fallback_enabled: bool,
 ) {
-    if is_agent_vpn_restricted(state, agent_id).await {
+    if is_agent_vpn_restricted_for_delivery(state, agent_id).await {
         warn!(agent = %agent_id, "vpn: ignoring gateway_status from temporary or externally contained agent");
         return;
     }
@@ -6892,6 +7107,8 @@ pub async fn handle_gateway_status(
             core_engine,
             core_version,
             tls_fallback_enabled,
+            device_vpn_revision: None,
+            revision_epoch: None,
         },
     );
 
@@ -6984,7 +7201,7 @@ pub async fn handle_usage_report(
     if records.is_empty() && node_carrier.is_none() {
         return;
     }
-    if is_agent_vpn_restricted(state, agent_id).await {
+    if is_agent_vpn_restricted_for_delivery(state, agent_id).await {
         warn!(agent = %agent_id, "vpn: ignoring usage_report from temporary or externally contained agent");
         return;
     }
@@ -6997,7 +7214,13 @@ pub async fn handle_usage_report(
         debug!(tenant = %tenant_id, agent = %agent_id, %node_id, "vpn: usage_report from agent without live overlay node");
         return;
     };
-    if node.temporary.is_some() {
+    if node.temporary.is_some()
+        && !state
+            .vpn
+            .is_gateway_superadmin_provisioned(agent_id)
+            .await
+            .unwrap_or(false)
+    {
         debug!(tenant = %tenant_id, agent = %agent_id, "vpn: ignoring usage_report from temporary node");
         return;
     }
@@ -11668,5 +11891,204 @@ mod tests {
         )
         .expect("entry node auth table");
         assert!(!entry_table.transit_relay_ips.iter().any(|ip| ip == "127.0.0.1"));
+    }
+
+    #[test]
+    fn superadmin_provisioned_gate_keeps_unprovisioned_guests_fail_closed() {
+        // Unprovisioned contained/guest/temp device -> BLOCKED (true)!
+        assert!(is_restricted_for_vpn_delivery(true, false));
+        // Explicitly provisioned by trusted_superadmin_home -> ALLOWED (false)!
+        assert!(!is_restricted_for_vpn_delivery(true, true));
+        // Ordinary non-contained permanent device -> ALLOWED (false)!
+        assert!(!is_restricted_for_vpn_delivery(false, false));
+        assert!(!is_restricted_for_vpn_delivery(false, true));
+    }
+
+    #[test]
+    fn build_manageable_gateways_includes_temp_only_for_superadmin() {
+        let tid = ObjectId::new();
+        let owner = ObjectId::new();
+        let guest_aid = ObjectId::new();
+        let mut guest = meshharbor_services::dao::agent::AgentDao::new_row(
+            tid,
+            owner,
+            "guest-box".into(),
+            "guest-mid".into(),
+            meshharbor_remote_control::models::OsKind::Linux,
+            "8.0.0".into(),
+            String::new(),
+            None,
+        );
+        guest.id = Some(guest_aid);
+        guest.is_guest = true;
+        guest.external_contained = true;
+        guest.status = AgentStatus::Online;
+
+        let mut caps_by_agent = HashMap::new();
+        caps_by_agent.insert(
+            guest_aid,
+            VpnCaps {
+                client: true,
+                gateway: true,
+                entry: false,
+                exit: false,
+                gateway_modes: vec!["client_tun".into()],
+                firewall_backend: None,
+                ..Default::default()
+            },
+        );
+        let temp_agents = HashSet::from([guest_aid]);
+        let empty_cfgs = HashMap::new();
+        let empty_personal = HashMap::new();
+        let online = HashSet::from([guest_aid]);
+        let empty_grants = HashMap::new();
+
+        // Ordinary caller: temp/guest is strictly EXCLUDED!
+        let ordinary = build_manageable_gateways_pure_opts(
+            owner,
+            owner,
+            meshharbor_db::models::role::permissions::ADMINISTRATOR,
+            std::slice::from_ref(&guest),
+            &temp_agents,
+            &caps_by_agent,
+            &empty_cfgs,
+            &empty_personal,
+            &online,
+            &empty_grants,
+            false,
+        );
+        assert!(ordinary.is_empty());
+
+        // Trusted-workspace super-admin: temp/guest is INCLUDED!
+        let superadmin = build_manageable_gateways_pure_opts(
+            owner,
+            owner,
+            meshharbor_db::models::role::permissions::ADMINISTRATOR,
+            std::slice::from_ref(&guest),
+            &temp_agents,
+            &caps_by_agent,
+            &empty_cfgs,
+            &empty_personal,
+            &online,
+            &empty_grants,
+            true,
+        );
+        assert_eq!(superadmin.len(), 1);
+        assert_eq!(superadmin[0].agent_id, guest_aid.to_hex());
+    }
+
+    #[test]
+    fn device_vpn_revision_extracted_and_preserved_across_gateway_heartbeats() {
+        let aid = ObjectId::new();
+        let resp = serde_json::json!({
+            "ok": true,
+            "revision": 7,
+            "revision_epoch": 2,
+            "conflict": false,
+            "snapshot": { "revision": 7, "revision_epoch": 2 }
+        });
+        let (rev, epoch) = extract_device_vpn_revision_from_json(&resp);
+        assert_eq!(rev, Some(7));
+        assert_eq!(epoch, Some(2));
+        record_device_vpn_revision(aid, rev, epoch);
+
+        // Subsequent gateway heartbeat with None MUST preserve device_vpn_revision & revision_epoch.
+        set_gateway_live_telemetry(
+            aid,
+            VpnGatewayLiveTelemetry {
+                tx_bps: 1234,
+                rx_bps: 5678,
+                ..Default::default()
+            },
+        );
+        let tel = get_gateway_live_telemetry(aid);
+        assert_eq!(tel.tx_bps, 1234);
+        assert_eq!(tel.device_vpn_revision, Some(7));
+        assert_eq!(tel.revision_epoch, Some(2));
+
+        // Older epoch must not regress revision; newer epoch resets revision cleanly.
+        record_device_vpn_revision(aid, Some(99), Some(1));
+        assert_eq!(get_gateway_live_telemetry(aid).device_vpn_revision, Some(7));
+        record_device_vpn_revision(aid, Some(1), Some(3));
+        let tel2 = get_gateway_live_telemetry(aid);
+        assert_eq!(tel2.device_vpn_revision, Some(1));
+        assert_eq!(tel2.revision_epoch, Some(3));
+
+        // Heartbeat carrying a stale (epoch, rev) MUST also never regress newer state.
+        set_gateway_live_telemetry(
+            aid,
+            VpnGatewayLiveTelemetry {
+                tx_bps: 9999,
+                device_vpn_revision: Some(50),
+                revision_epoch: Some(2),
+                ..Default::default()
+            },
+        );
+        let tel3 = get_gateway_live_telemetry(aid);
+        assert_eq!(tel3.tx_bps, 9999);
+        assert_eq!(tel3.device_vpn_revision, Some(1));
+        assert_eq!(tel3.revision_epoch, Some(3));
+    }
+
+    #[test]
+    fn concurrent_gateway_heartbeats_never_erase_device_vpn_revisions() {
+        use std::sync::{Arc, Barrier};
+
+        let aid = ObjectId::new();
+        let barrier = Arc::new(Barrier::new(5));
+        let mut handles = Vec::new();
+
+        // 4 concurrent heartbeat threads hammering `set_gateway_live_telemetry`
+        // with None or stale revisions while a writer advances `(epoch, rev)`.
+        for worker in 0..4u64 {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..2_000u64 {
+                    set_gateway_live_telemetry(
+                        aid,
+                        VpnGatewayLiveTelemetry {
+                            tx_bps: worker * 10_000 + i,
+                            rx_bps: i,
+                            device_vpn_revision: if i % 5 == 0 { Some(1) } else { None },
+                            revision_epoch: if i % 5 == 0 { Some(1) } else { None },
+                            ..Default::default()
+                        },
+                    );
+                }
+            }));
+        }
+
+        // Concurrent command/proxy response thread advancing revision monotonically
+        // across epochs 1 -> 2 -> 3 ending at (epoch=3, rev=500).
+        let b_rev = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b_rev.wait();
+            for rev in 1..=500u64 {
+                record_device_vpn_revision(aid, Some(rev), Some(1));
+            }
+            for rev in 1..=500u64 {
+                record_device_vpn_revision(aid, Some(rev), Some(2));
+            }
+            for rev in 1..=500u64 {
+                record_device_vpn_revision(aid, Some(rev), Some(3));
+            }
+        }));
+
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+
+        let final_tel = get_gateway_live_telemetry(aid);
+        assert_eq!(
+            final_tel.revision_epoch,
+            Some(3),
+            "concurrent heartbeats must never erase or regress revision_epoch"
+        );
+        assert_eq!(
+            final_tel.device_vpn_revision,
+            Some(500),
+            "concurrent heartbeats must never erase or regress device_vpn_revision"
+        );
     }
 }

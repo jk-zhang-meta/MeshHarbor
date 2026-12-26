@@ -883,6 +883,8 @@ fn parse_tid(raw: &str) -> Result<ObjectId, ApiError> {
 pub struct ListQuery {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 struct InviteAgentDiag {
@@ -934,6 +936,7 @@ fn row_view_with_diag(r: &DeviceInviteRow, diag: Option<&InviteAgentDiag>, now_m
         && r.features.is_none();
     json!({
         "id": r.id.to_hex(),
+        "tenant_id": r.tenant_id.to_hex(),
         "features": r.features,
         "features_revision": r.features_revision,
         "revocation_pending": r.revocation_pending || r.activation_pending,
@@ -1123,9 +1126,37 @@ pub async fn list(
         ),
         None => None,
     };
+    let scope_all = query
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
+    if scope_all && !is_superadmin {
+        return Err(ApiError::Forbidden(
+            "scope=all requires trusted-workspace super-admin".into(),
+        ));
+    }
     let now = now_ms_truncated();
     let now_ms = now.timestamp_millis();
-    let pg_rows: Vec<PgRow> = if let Some(iid) = id_filter {
+    let pg_rows: Vec<PgRow> = if scope_all {
+        if let Some(iid) = id_filter {
+            let sql = format!(
+                "SELECT {SELECT_COLS} FROM device_invites \
+                 WHERE id = $1 \
+                 ORDER BY created_at DESC LIMIT 500"
+            );
+            storage(sqlx::query(&sql).bind(iid).fetch_all(pool).await)?
+        } else {
+            let sql = format!(
+                "SELECT {SELECT_COLS} FROM device_invites \
+                 ORDER BY created_at DESC LIMIT 500"
+            );
+            storage(sqlx::query(&sql).fetch_all(pool).await)?
+        }
+    } else if let Some(iid) = id_filter {
         let sql = format!(
             "SELECT {SELECT_COLS} FROM device_invites \
              WHERE tenant_id = $1 AND id = $2 \
@@ -1157,17 +1188,30 @@ pub async fn list(
         .collect();
     let mut diags: HashMap<ObjectId, InviteAgentDiag> = HashMap::new();
     if !agent_ids.is_empty() {
-        let agent_rows = storage(
-            sqlx::query(
-                "SELECT id, status, last_seen_at, created_at, deleted_at, overlay_identity, capabilities \
-                 FROM agents \
-                 WHERE tenant_id = $1 AND id = ANY($2::text[])",
-            )
-            .bind(tid)
-            .bind(&agent_ids)
-            .fetch_all(pool)
-            .await,
-        )?;
+        let agent_rows = if scope_all {
+            storage(
+                sqlx::query(
+                    "SELECT id, status, last_seen_at, created_at, deleted_at, overlay_identity, capabilities \
+                     FROM agents \
+                     WHERE id = ANY($1::text[])",
+                )
+                .bind(&agent_ids)
+                .fetch_all(pool)
+                .await,
+            )?
+        } else {
+            storage(
+                sqlx::query(
+                    "SELECT id, status, last_seen_at, created_at, deleted_at, overlay_identity, capabilities \
+                     FROM agents \
+                     WHERE tenant_id = $1 AND id = ANY($2::text[])",
+                )
+                .bind(tid)
+                .bind(&agent_ids)
+                .fetch_all(pool)
+                .await,
+            )?
+        };
         // Fetch live socket owner records: local `local_agent_conns` ALWAYS
         // takes precedence for agents connected to this pod (works both with
         // and without Redis, and immediately reflects same-pod reconnects
@@ -1214,21 +1258,36 @@ pub async fn list(
         // receipts bound to the current socket owner (`access_connection_id` +
         // `access_connection_origin`).
         let mut netmap_delivered_agents: HashSet<ObjectId> = HashSet::new();
-        if let Ok(node_rows) = sqlx::query(
-            "SELECT node_ref_id, access_connection_id, access_connection_origin, \
-                    netmap_delivered_connection_id, netmap_delivered_origin \
-             FROM overlay_nodes \
-             WHERE tenant_id = $1 \
-               AND node_ref_kind = 'agent' \
-               AND node_ref_id = ANY($2::text[]) \
-               AND deleted_at IS NULL \
-               AND status = 'online'",
-        )
-        .bind(tid)
-        .bind(&agent_ids)
-        .fetch_all(pool)
-        .await
-        {
+        let node_rows_res = if scope_all {
+            sqlx::query(
+                "SELECT node_ref_id, access_connection_id, access_connection_origin, \
+                        netmap_delivered_connection_id, netmap_delivered_origin \
+                 FROM overlay_nodes \
+                 WHERE node_ref_kind = 'agent' \
+                   AND node_ref_id = ANY($1::text[]) \
+                   AND deleted_at IS NULL \
+                   AND status = 'online'",
+            )
+            .bind(&agent_ids)
+            .fetch_all(pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT node_ref_id, access_connection_id, access_connection_origin, \
+                        netmap_delivered_connection_id, netmap_delivered_origin \
+                 FROM overlay_nodes \
+                 WHERE tenant_id = $1 \
+                   AND node_ref_kind = 'agent' \
+                   AND node_ref_id = ANY($2::text[]) \
+                   AND deleted_at IS NULL \
+                   AND status = 'online'",
+            )
+            .bind(tid)
+            .bind(&agent_ids)
+            .fetch_all(pool)
+            .await
+        };
+        if let Ok(node_rows) = node_rows_res {
             for nd in node_rows {
                 let aid: ObjectId = match nd.try_get("node_ref_id") {
                     Ok(id) => id,
@@ -2463,6 +2522,12 @@ pub async fn features_for_caller(
     agent_id: ObjectId,
     user_id: ObjectId,
 ) -> Result<Option<DeviceAccessFeatures>, ApiError> {
+    if grants::platform::trusted_superadmin_home(&state.core, user_id)
+        .await
+        .is_some()
+    {
+        return Ok(Some(DeviceAccessFeatures::all()));
+    }
     if host_revocation_pending(state, agent_id).await? {
         return Ok(Some(DeviceAccessFeatures::none()));
     }
@@ -4187,6 +4252,7 @@ fn host_view(
     let host = r.hosts.iter().find(|h| h.tenant_id == tid);
     json!({
         "id": r.id.to_hex(),
+        "tenant_id": r.tenant_id.to_hex(),
         "features": r.features,
         "features_revision": r.features_revision,
         "revocation_pending": r.revocation_pending || r.activation_pending,

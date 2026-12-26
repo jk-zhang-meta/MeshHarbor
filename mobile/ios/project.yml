@@ -12,7 +12,7 @@ settings:
   base:
     MARKETING_VERSION: "8.0.0"
     CURRENT_PROJECT_VERSION: "80000"
-    SWIFT_VERSION: "5.10"
+    SWIFT_VERSION: "5.0"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1,2"
     CODE_SIGN_STYLE: Automatic
@@ -90,6 +90,7 @@ targets:
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: AppIntents.framework
 
   # ---------------------------------------------------------------------------
   # Target 2: NEPacketTunnelProvider Network Extension

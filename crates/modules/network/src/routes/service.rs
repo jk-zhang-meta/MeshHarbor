@@ -864,7 +864,11 @@ pub async fn expose_admin(
         body.tenant_id.as_deref(),
     )
     .await?;
-    let is_admin = permissions::has(perms, permissions::MANAGE_AGENTS);
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+    let is_admin = is_superadmin || permissions::has(perms, permissions::MANAGE_AGENTS);
 
     let via = body.via.as_deref().unwrap_or("").trim();
     if via.is_empty() {
@@ -891,7 +895,7 @@ pub async fn expose_admin(
         &gateway_node,
         gateway_agent_id,
         gateway_owner,
-        gateway_is_temporary,
+        gateway_is_temporary && !is_superadmin,
         gateway_supports_service_gateway,
         &body.name,
         body.proto,
@@ -899,6 +903,24 @@ pub async fn expose_admin(
         body.target,
     )
     .await?;
+    if is_superadmin
+        && gateway_is_temporary
+        && let Ok(sid) = ObjectId::parse_str(&resp.service_id)
+    {
+        crate::service_registry::set_service_superadmin_authorized(
+            state.core.db.pool(),
+            sid,
+            true,
+        )
+        .await?;
+        tracing::warn!(
+            operator = %auth.user_id,
+            service_id = %sid,
+            gateway_agent = %gateway_agent_id,
+            tenant = %tid,
+            "platform superadmin: authorized overlay service on contained/guest gateway"
+        );
+    }
     Ok(Json(resp))
 }
 

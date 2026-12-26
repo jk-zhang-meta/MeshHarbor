@@ -14,8 +14,9 @@
 // `apps` re-exports the moved config shapes; the ACL is re-exported inside
 // `tunnel/mod.rs` so `crate::tunnel::acl::…` still resolves.
 pub use meshharbor_node_core::{
-    appdirs, config, config_surface, crash_recorder, enrollment, files_dir, logging, logs_upload,
-    machine, personal_system, token_slot,
+    appdirs, clipboard_sync, config, config_surface, crash_recorder, enrollment, files_dir,
+    logging, logs_upload, machine, personal_system, port_forward, quick_drop, route_planner,
+    token_slot, vpn_policy,
 };
 
 pub mod apps;
@@ -32,6 +33,8 @@ pub mod audio_source;
 pub mod capture;
 #[cfg(feature = "clipboard")]
 pub mod clipboard;
+/// MeshHarbor 8.0.0 Universal Encrypted Clipboard Sync manager.
+pub mod clipboard_sync_mgr;
 pub mod clock;
 pub mod code_signature;
 pub mod companion;
@@ -107,6 +110,10 @@ pub mod kwg_fastlane;
 #[cfg(feature = "rc-latency-bench")]
 pub mod latency_bench;
 pub mod localapi_state;
+/// MeshHarbor 8.0.0 Private Mesh Port Forward loopback tunnel manager.
+pub mod local_forwards;
+/// MeshHarbor 8.0.0 LocalAPI HTTP Services Hub (`/api/local/*`).
+pub mod local_http_api;
 pub mod lock_on_end;
 pub mod lock_overlay;
 pub mod lock_state;
@@ -120,6 +127,8 @@ pub mod personal_system_exec;
 pub mod power;
 /// FR-141 — Sealed short-lived remote-desktop restart continuity records.
 pub mod rc_continuity;
+/// SOTA #5 (`G-11`) — Host-side HarborFabric QUIC direct media listener (`meshharbor-rc-media/1`).
+pub mod rc_quic_host;
 pub mod remote_config;
 // P5 — crate-private: its surface leans on `peer::TargetResolution`
 // (pub(crate)) and nothing outside the agent consumes it. Compiled on
@@ -183,6 +192,8 @@ pub mod public_ingress_target;
 /// the module gates itself, so the `cfg` here would be redundant).
 pub mod pty;
 pub mod qos_budget;
+/// MeshHarbor 8.0.0 Cross-Platform Quick Drop local receiver & sender manager.
+pub mod quick_drop_mgr;
 pub mod rc_local_turn;
 /// #1882 — may a remote-desktop session use the overlay (the device's policy,
 /// default off), and the ICE filters that keep it off.

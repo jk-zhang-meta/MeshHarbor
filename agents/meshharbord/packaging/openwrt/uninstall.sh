@@ -3,6 +3,8 @@
 set -u
 BASE=/data/meshharbor
 [ -x /etc/init.d/meshharbord ] && /etc/init.d/meshharbord stop
+[ -x /etc/init.d/meshharbor-watchdog ] && /etc/init.d/meshharbor-watchdog stop
+[ -x /etc/init.d/meshharbor-watchdog ] && /etc/init.d/meshharbor-watchdog disable 2>/dev/null || true
 # AvailabilityFirst cleanup: guarantee no Smart VPN transparent-gateway chains
 # or policy-routing rules remain after uninstall.
 [ -x /tmp/meshharbor/gateway-cleanup.sh ] && /tmp/meshharbor/gateway-cleanup.sh >/dev/null 2>&1 || true
@@ -22,7 +24,9 @@ if iptables -t mangle -L mh_vpn_udp >/dev/null 2>&1; then
 	fi
 fi
 ipset destroy mh_cn_ip 2>/dev/null || true
-rm -f /etc/init.d/meshharbord /etc/rc.d/*meshharbord
+rm -f /etc/init.d/meshharbord /etc/rc.d/*meshharbord \
+	/etc/init.d/meshharbor-watchdog /etc/rc.d/*meshharbor-watchdog
+rm -rf /var/run/meshharbor-watchdog
 uci -q delete firewall.meshharbor && uci commit firewall
 rm -rf /tmp/meshharbor
 if [ "${1:-}" = --keep-identity ]; then

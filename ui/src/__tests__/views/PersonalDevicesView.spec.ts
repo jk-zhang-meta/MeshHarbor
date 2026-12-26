@@ -25,6 +25,7 @@ async function open(path = '/my-devices') {
       { path: '/my-devices', name: 'my-devices', component: { template: '<div />' } },
       { path: '/device-shares', name: 'device-shares', component: { template: '<div />' } },
       { path: '/tenant/:tenantId/agent/:agentId/remote', name: 'agent-remote', component: { template: '<div />' } },
+      { path: '/tenant/:tenantId/devices/:agentId/vpn', name: 'device-vpn', component: { template: '<div />' } },
     ],
   })
   await router.push(path); await router.isReady()

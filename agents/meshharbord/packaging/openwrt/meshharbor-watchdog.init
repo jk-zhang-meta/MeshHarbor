@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: MPL-2.0
+# Independent OpenWrt procd supervisor for MeshHarbor Rollback Watchdog.
+# Starts BEFORE meshharbord (START=98 vs 99), runs startup boot-recover on any
+# unconfirmed armed transaction after power loss, and continuously enforces
+# persisted rollback deadlines even if meshharbord crashes or is OOM-killed.
+# ZERO interference with ShellCrash / CrashCore.
+
+START=98
+STOP=10
+USE_PROCD=1
+
+BASE=/data/meshharbor
+
+start_service() {
+	[ -x "$BASE/rollback-watchdog.sh" ] || return 0
+	procd_open_instance
+	procd_set_param command "$BASE/rollback-watchdog.sh" supervise
+	procd_set_param env MESHHARBOR_WATCHDOG_DIR="$BASE/watchdog" MESHHARBOR_WATCHDOG_RUN_DIR="/var/run/meshharbor-watchdog"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+boot() {
+	if [ -x "$BASE/rollback-watchdog.sh" ]; then
+		MESHHARBOR_WATCHDOG_DIR="$BASE/watchdog" \
+			MESHHARBOR_WATCHDOG_RUN_DIR="/var/run/meshharbor-watchdog" \
+			"$BASE/rollback-watchdog.sh" boot-recover >/dev/null 2>&1 || true
+	fi
+	start
+}

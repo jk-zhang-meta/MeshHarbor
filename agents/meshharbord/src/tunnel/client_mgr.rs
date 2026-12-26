@@ -139,6 +139,7 @@ struct HubInner {
 /// Source write them).
 struct FlowHandle {
     abort: AbortHandle,
+    finished_rx: watch::Receiver<bool>,
     kind: FlowKind,
     local: u16,
     /// `host:port` for a static forward; `None` for a SOCKS5 listener.
@@ -376,6 +377,41 @@ impl TunnelClientHub {
             .collect()
     }
 
+    /// Create a supervised static forward by binding `127.0.0.1:<local>` ONCE
+    /// (including ephemeral `local == 0`) via [`FlowListener::bind`] and handing
+    /// ownership directly to the supervisor — eliminating the probe-drop TOCTOU
+    /// race on ephemeral ports and returning `(flow_id, actual_bound_port)`.
+    pub async fn create_forward_bound(
+        &self,
+        node: &str,
+        local: u16,
+        remote: &str,
+        transport: &str,
+        start_transport: &str,
+    ) -> std::result::Result<(String, u16), String> {
+        let agent_id = parse_node(node)?;
+        let (host, port) = parse_host_port(remote).map_err(|e| e.to_string())?;
+        let pref = parse_transport(transport);
+        let start = start_request_transport(start_transport);
+        let listener = FlowListener::bind(local, HoldPolicy::default())
+            .await
+            .map_err(|e| format!("local port {local} is not available: {e}"))?;
+        let bound_port = listener.local_addr().port();
+        let id = self.spawn_flow(
+            FlowKind::Forward,
+            agent_id,
+            node.to_string(),
+            bound_port,
+            Some(remote.to_string()),
+            Target::Static { host, port },
+            pref,
+            start,
+            Some(listener),
+        );
+        info!(flow = %id, %node, local = bound_port, %remote, ?pref, start, "created prebound daemon forward");
+        Ok((id, bound_port))
+    }
+
     /// Create a supervised static forward. Validates the node id + remote +
     /// that `local` is bindable, then spawns the supervisor and returns the
     /// assigned flow id. `Err` is a user-facing message for the LocalAPI.
@@ -500,6 +536,48 @@ impl TunnelClientHub {
             .map(|h| h.live.clone())
     }
 
+    /// Abort a flow and await confirmed supervisor shutdown (dropping its listener
+    /// and carrier) before removing it from the hub registry. Returns `Ok(false)`
+    /// if `id` was not found, `Ok(true)` once termination is confirmed, or `Err`
+    /// if teardown did not finish within `timeout` (keeping the registry entry so
+    /// the flow is never orphaned!).
+    pub async fn kill_flow_and_wait(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> std::result::Result<bool, String> {
+        let (abort, mut finished_rx, live) = {
+            let flows = self.inner.flows.lock().unwrap();
+            let Some(h) = flows.get(id) else {
+                return Ok(false);
+            };
+            (h.abort.clone(), h.finished_rx.clone(), Arc::clone(&h.live))
+        };
+        abort.abort();
+        if let Some(nonce) = live.nonce.lock().unwrap().take() {
+            self.inner.pending_opens.lock().unwrap().remove(&nonce);
+        }
+        if let Some(sid) = live.session_id.lock().unwrap().take() {
+            if let Some(sink) = self.sink_now() {
+                let _ = sink.try_send(ClientMsg::TunnelTerminate {
+                    session_id: sid,
+                    reason: CloseReason::ClientShutdown,
+                });
+            }
+            self.inner.client_sessions.lock().unwrap().remove(&sid);
+        }
+        let wait_res = tokio::time::timeout(timeout, async {
+            let _ = finished_rx.wait_for(|&done| done).await;
+        })
+        .await;
+        if wait_res.is_err() && !*finished_rx.borrow() {
+            return Err(format!("timed out waiting for flow `{id}` to terminate"));
+        }
+        self.inner.flows.lock().unwrap().remove(id);
+        info!(flow = %id, "killed daemon flow (termination confirmed)");
+        Ok(true)
+    }
+
     /// Abort + deregister a flow by id. Reaps the flow's demux entries (in case
     /// it was aborted mid-open / mid-session, where the supervisor's own
     /// cleanup won't run). Returns whether a flow was found.
@@ -552,6 +630,7 @@ impl TunnelClientHub {
     ) -> String {
         let id = format!("fl-{}", self.inner.seq.fetch_add(1, Ordering::Relaxed));
         let live = Arc::new(FlowLive::default());
+        let (finished_tx, finished_rx) = watch::channel(false);
         let handle = tokio::spawn(run_flow_supervisor(
             self.clone(),
             id.clone(),
@@ -562,11 +641,13 @@ impl TunnelClientHub {
             live.clone(),
             start_transport,
             prebound,
+            finished_tx,
         ));
         self.inner.flows.lock().unwrap().insert(
             id.clone(),
             FlowHandle {
                 abort: handle.abort_handle(),
+                finished_rx,
                 kind,
                 local,
                 target: target_disp,
@@ -1210,6 +1291,16 @@ async fn sleep_until_opt(at: Option<tokio::time::Instant>) {
     }
 }
 
+/// RAII guard dropped LAST when `run_flow_supervisor` returns or is aborted,
+/// notifying `kill_flow_and_wait` that the listener and carriers have dropped.
+struct SupervisorFinishGuard(watch::Sender<bool>);
+
+impl Drop for SupervisorFinishGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
 /// Supervise one flow: bind its listener once, then (re)establish a tunnel
 /// session over the live agent WS and serve `local` through it until the
 /// session drops, then back off + retry with the listener still bound. Owns
@@ -1230,7 +1321,10 @@ async fn run_flow_supervisor(
     // FR-90 P3-7-3b — a listener the caller bound already (a session's, on a
     // port the system picked, with its admit hook); `None` binds `local` here.
     prebound: Option<FlowListener<Carrier>>,
+    finished_tx: watch::Sender<bool>,
 ) {
+    // Declared FIRST so Rust drops it LAST — AFTER `listener`, `drains`, and `cand_task` drop!
+    let _finish_guard = SupervisorFinishGuard(finished_tx);
     info!(flow = %flow_id, "flow supervisor started");
     let mut sink_rx = hub.inner.sink_tx.subscribe();
     let mut backoff = RECONNECT_BACKOFF_MIN;
@@ -2225,6 +2319,7 @@ mod tests {
             "fl-1".into(),
             FlowHandle {
                 abort,
+                finished_rx: watch::channel(false).1,
                 kind: FlowKind::Forward,
                 local: 5432,
                 target: Some("db:5432".into()),
@@ -2316,6 +2411,7 @@ mod tests {
             "fl-7".into(),
             FlowHandle {
                 abort,
+                finished_rx: watch::channel(false).1,
                 kind: FlowKind::Socks5,
                 local: 1081,
                 target: None,
@@ -2492,6 +2588,7 @@ mod tests {
             *live.status.lock().unwrap() = status;
             FlowHandle {
                 abort: rt.spawn(async {}).abort_handle(),
+                finished_rx: watch::channel(false).1,
                 kind: FlowKind::Forward,
                 local: 1,
                 target: None,

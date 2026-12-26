@@ -28,6 +28,7 @@ pub(crate) struct Binding {
     agent: ObjectId,
     browser: Option<BrowserProof>,
     operator: Option<Operator>,
+    trusted_superadmin: bool,
 }
 
 /// A device's management consent is separate from the browser's platform
@@ -38,6 +39,7 @@ pub(crate) struct Operator {
     epoch: String,
     policy: Option<FileChildPolicySnapshot>,
     requested: Permissions,
+    trusted_superadmin: bool,
 }
 
 impl Operator {
@@ -45,11 +47,13 @@ impl Operator {
         epoch: String,
         policy: Option<FileChildPolicySnapshot>,
         requested: Permissions,
+        trusted_superadmin: bool,
     ) -> Self {
         Self {
             epoch,
             policy,
             requested,
+            trusted_superadmin,
         }
     }
 
@@ -77,15 +81,36 @@ impl Operator {
             Err(meshharbor_services::dao::base::DaoError::NotFound) => return Ok(false),
             Err(_) => return Err(Refusal::Unavailable),
         };
-        let policy = crate::session_policy::wire(&tenant.settings.rc_session);
         if agent.status == AgentStatus::Quarantined
             || tenant.deleted_at.is_some()
             || tenant.is_archived
-            || self.policy
-                != FileChildPolicySnapshot::new(
-                    tenant.security_revision(),
-                    agent.access_policy_revision(),
-                )
+        {
+            return Ok(false);
+        }
+        if self.trusted_superadmin {
+            if grants::platform::trusted_superadmin_home(&state.core, binding.user)
+                .await
+                .is_none()
+            {
+                return Ok(false);
+            }
+            if self.policy.is_some()
+                && self.policy
+                    != FileChildPolicySnapshot::new(
+                        tenant.security_revision(),
+                        agent.access_policy_revision(),
+                    )
+            {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        let policy = crate::session_policy::wire(&tenant.settings.rc_session);
+        if self.policy
+            != FileChildPolicySnapshot::new(
+                tenant.security_revision(),
+                agent.access_policy_revision(),
+            )
             || (held.contains(Permissions::FILES) && policy.files != FeaturePolicy::On)
             || (held.contains(Permissions::CLIPBOARD) && policy.clipboard != FeaturePolicy::On)
         {
@@ -160,7 +185,24 @@ pub(crate) async fn authorize(
     agent: ObjectId,
     permissions: Permissions,
     operator: Option<Operator>,
+    trusted_superadmin: bool,
 ) -> Result<Option<Binding>, Refusal> {
+    if trusted_superadmin {
+        if grants::platform::trusted_superadmin_home(&state.core, user)
+            .await
+            .is_none()
+        {
+            return Err(Refusal::Denied);
+        }
+        return Ok(Some(Binding {
+            tenant,
+            user,
+            agent,
+            browser: grants::current_browser(),
+            operator,
+            trusted_superadmin: true,
+        }));
+    }
     if operator.is_none() {
         ordinary_scope(state, tenant, user, agent).await?;
     }
@@ -183,6 +225,7 @@ pub(crate) async fn authorize(
         agent,
         browser: Some(grants::current_browser().ok_or(Refusal::Denied)?),
         operator,
+        trusted_superadmin: false,
     }))
 }
 
@@ -232,7 +275,7 @@ pub(crate) async fn bound_operator(
     if binding.tenant != tenant || binding.user != user || binding.agent != agent {
         return Err(Refusal::Denied);
     }
-    if !binding.is_operator() {
+    if !binding.is_operator() && !binding.trusted_superadmin {
         return Ok(None);
     }
     if !binding.permits(state, held).await
@@ -243,7 +286,11 @@ pub(crate) async fn bound_operator(
     {
         return Err(Refusal::Denied);
     }
-    Ok(binding.operator.clone())
+    Ok(binding.operator.clone().or_else(|| {
+        binding
+            .trusted_superadmin
+            .then(|| Operator::new(String::new(), None, held, true))
+    }))
 }
 
 /// The Hub supplies every party for an unpaired legacy session, including
@@ -261,6 +308,7 @@ pub(crate) fn watch(state: &RemoteState, session: ObjectId, binding: Option<Bind
                 agent: p.agent_id,
                 browser: None,
                 operator: None,
+                trusted_superadmin: false,
             }
         }
     };
@@ -272,6 +320,13 @@ impl Binding {
         self.operator.is_some()
     }
 
+    /// True for a delegated management-domain operator (NOT PersonalWeb
+    /// `trusted_superadmin_home`), whose permissions are clamped to
+    /// `operator_permissions()`.
+    pub(crate) fn is_delegated_operator(&self) -> bool {
+        self.operator.is_some() && !self.trusted_superadmin
+    }
+
     /// The limiter and slot reservation can wait on other services after
     /// admission. Recheck the exact enrollment immediately before dispatch.
     pub(crate) async fn ready(
@@ -279,6 +334,11 @@ impl Binding {
         state: &RemoteState,
         policy: meshharbor_mod_fleet::hub::OrgPolicy,
     ) -> bool {
+        if self.trusted_superadmin {
+            return grants::platform::trusted_superadmin_home(&state.core, self.user)
+                .await
+                .is_some();
+        }
         let Some(operator) = self.operator.as_ref() else {
             return true;
         };
@@ -303,6 +363,35 @@ impl Binding {
     /// brief database I/O spike while still enforcing immediate revocation on
     /// explicit permission changes.
     async fn check_permits(&self, state: &RemoteState, held: Permissions) -> Result<bool, Refusal> {
+        if self.trusted_superadmin {
+            if grants::platform::trusted_superadmin_home(&state.core, self.user)
+                .await
+                .is_none()
+            {
+                return Ok(false);
+            }
+            if let Some(operator) = &self.operator {
+                return operator.current(state, self, held).await;
+            }
+            let agent = match state
+                .fleet
+                .agents
+                .find_live_in_tenant(self.tenant, self.agent)
+                .await
+            {
+                Ok(a) => a,
+                Err(meshharbor_services::dao::base::DaoError::NotFound) => return Ok(false),
+                Err(_) => return Err(Refusal::Unavailable),
+            };
+            let tenant = match state.tenants.find_by_id(self.tenant).await {
+                Ok(t) => t,
+                Err(meshharbor_services::dao::base::DaoError::NotFound) => return Ok(false),
+                Err(_) => return Err(Refusal::Unavailable),
+            };
+            return Ok(agent.status != AgentStatus::Quarantined
+                && tenant.deleted_at.is_none()
+                && !tenant.is_archived);
+        }
         if let Some(operator) = &self.operator {
             let Ok(home) = grants::authority_tenant(&state.core, self.tenant, self.user) else {
                 return Ok(false);

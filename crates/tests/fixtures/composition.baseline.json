@@ -1,6 +1,14 @@
 {
   "routes": [
     {
+      "path": "/api/account/clipboard/history",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/account/clipboard/push",
+      "methods": "POST"
+    },
+    {
       "path": "/api/account/devices",
       "methods": "GET,HEAD"
     },
@@ -11,6 +19,30 @@
     {
       "path": "/api/account/devices/{id}/local-accounts",
       "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/account/port-forwards",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/account/port-forwards/{id}",
+      "methods": "DELETE"
+    },
+    {
+      "path": "/api/account/quick-drop/relay",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/account/quick-drop/relay/{transfer_id}",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/account/snippets",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/account/snippets/{id}",
+      "methods": "DELETE"
     },
     {
       "path": "/api/admin/business-authority/{kind}/{tenant_id}/{device_id}",
@@ -177,12 +209,24 @@
       "methods": "POST"
     },
     {
+      "path": "/api/agent/self/vpn/exit-observations",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/agent/self/vpn/subscriptions",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
       "path": "/api/agent/self/vpn/templates/{template_id}",
       "methods": "GET,HEAD"
     },
     {
       "path": "/api/agent/self/vpn/topology",
       "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/agent/self/vpn/usage-batches",
+      "methods": "POST"
     },
     {
       "path": "/api/agent/service/renew",
@@ -437,8 +481,40 @@
       "methods": "POST"
     },
     {
+      "path": "/api/platform/agents/{agent_id}/vpn/command",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/platform/alerts/events",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/platform/alerts/rules",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/platform/alerts/rules/{id}",
+      "methods": "DELETE,PATCH"
+    },
+    {
+      "path": "/api/platform/clipboard/history",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/platform/clipboard/history/{user_id}",
+      "methods": "DELETE"
+    },
+    {
+      "path": "/api/platform/clipboard/push",
+      "methods": "POST"
+    },
+    {
       "path": "/api/platform/invite-cleanup-retry",
       "methods": "POST"
+    },
+    {
+      "path": "/api/platform/invites/{invite_id}",
+      "methods": "DELETE"
     },
     {
       "path": "/api/platform/managed-devices",
@@ -447,6 +523,30 @@
     {
       "path": "/api/platform/managed-devices/{request_id}/decision",
       "methods": "POST"
+    },
+    {
+      "path": "/api/platform/port-forwards",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/platform/port-forwards/{id}",
+      "methods": "DELETE"
+    },
+    {
+      "path": "/api/platform/shares",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/platform/shares/{share_id}/revoke",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/platform/snippets",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/platform/snippets/{id}",
+      "methods": "DELETE"
     },
     {
       "path": "/api/public-ingress/account-handoff",
@@ -647,6 +747,50 @@
     {
       "path": "/api/tenant/{tenant_id}/agent/{agent_id}/zone-assignment",
       "methods": "PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agents/batch/upgrade",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agents/{agent_id}/power",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}",
+      "methods": "DELETE"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}/detach",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}/kill",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agents/{agent_id}/tags",
+      "methods": "PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agents/{agent_id}/wol",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/alerts/events",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/alerts/rules",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/alerts/rules/{id}",
+      "methods": "DELETE,PATCH"
     },
     {
       "path": "/api/tenant/{tenant_id}/archive",
@@ -1029,6 +1173,22 @@
       "methods": "POST"
     },
     {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/groups",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/groups/{id}",
+      "methods": "DELETE,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/matrix",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/mirror-xboard",
+      "methods": "POST"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/vpn/admin/nodes",
       "methods": "GET,HEAD"
     },
@@ -1041,12 +1201,32 @@
       "methods": "POST"
     },
     {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/subscriptions",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/subscriptions/{user_id}",
+      "methods": "PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/subscriptions/{user_id}/rotate",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/subscriptions/{user_id}/rotate-token",
+      "methods": "POST"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/vpn/admin/templates/{template_id}",
       "methods": "PUT"
     },
     {
       "path": "/api/tenant/{tenant_id}/vpn/admin/transit-policies",
       "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/usage-summary",
+      "methods": "GET,HEAD"
     },
     {
       "path": "/api/tenant/{tenant_id}/vpn/device/{agent_id}/panel",
@@ -1069,6 +1249,10 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/tenant/{tenant_id}/vpn/gateway/{agent_id}/command",
+      "methods": "POST"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/vpn/gateway/{agent_id}/config",
       "methods": "PUT"
     },
@@ -1081,7 +1265,15 @@
       "methods": "POST"
     },
     {
+      "path": "/api/tenant/{tenant_id}/vpn/matrix",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/vpn/profile",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/profiles/subscriptions",
       "methods": "GET,HEAD,PUT"
     },
     {
@@ -1141,11 +1333,63 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/vpn/admin/groups",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/vpn/admin/groups/{id}",
+      "methods": "DELETE,PUT"
+    },
+    {
+      "path": "/api/vpn/admin/matrix",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/vpn/admin/mirror-xboard",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/vpn/admin/subscriptions",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/vpn/admin/subscriptions/{user_id}",
+      "methods": "PUT"
+    },
+    {
+      "path": "/api/vpn/admin/subscriptions/{user_id}/rotate",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/vpn/admin/subscriptions/{user_id}/rotate-token",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/vpn/admin/usage-summary",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/vpn/client/subscribe",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/vpn/core/artifacts/{filename}",
       "methods": "GET,HEAD"
     },
     {
       "path": "/api/vpn/core/manifest",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/vpn/matrix",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/vpn/profiles/subscriptions",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/vpn/sub/{token}",
       "methods": "GET,HEAD"
     },
     {
@@ -2332,7 +2576,7 @@
           {
             "index": "uq_overlay_blocks_single_assigned",
             "op": "drop_index_if_present",
-            "why": "multi-block schema \u2014 one-block-per-network guard removed"
+            "why": "multi-block schema — one-block-per-network guard removed"
           }
         ]
       },
@@ -5059,7 +5303,7 @@
             "op": "ensure_unique_partial_index",
             "predicate": "state = 'assigned'",
             "table": "overlay_blocks",
-            "why": "single-block schema \u2014 one assigned block per network guard"
+            "why": "single-block schema — one assigned block per network guard"
           }
         ]
       },
@@ -6638,6 +6882,7 @@
     "rc:relay.derp_ticket_request",
     "rc:rpc.result",
     "rc:rpc.request",
+    "rc:rpc.cancel",
     "rc:ssh.request",
     "rc:recording.activity",
     "rc:privacy.activity",
@@ -6711,9 +6956,11 @@
     "rc:vpn.gateway_status",
     "rc:vpn.gateway_probe_result",
     "rc:vpn.local_api_proxy_resp",
+    "rc:ssh.mgmt_resp",
     "rc:vpn.usage_report",
     "rc:ingress.telemetry",
     "rc:ingress.dial",
+    "rc:vpn.command_result",
     "rc:accounts.request",
     "rc:agent.two_factor",
     "rc:share.ssh.setup",
@@ -6813,10 +7060,16 @@
     "rc:vpn.gateway_config",
     "rc:vpn.gateway_probe",
     "rc:vpn.local_api_proxy_req",
+    "rc:ssh.mgmt_req",
     "rc:ingress.map",
     "rc:ingress.dial_error",
     "rc:ingress.accept",
     "rc:ingress.use_relay",
+    "rc:vpn.command",
+    "rc:account.clipboard_sync",
+    "rc:account.quick_drop",
+    "rc:device.wol_relay",
+    "rc:device.power",
     "rc:pong",
     "rc:error",
     "rc:overlay.netmap"
@@ -6876,6 +7129,7 @@
     "rc:recording.activity": "remote",
     "rc:relay.derp_ticket_request": "network",
     "rc:relay.probe_report": "network",
+    "rc:rpc.cancel": "fleet",
     "rc:rpc.request": "fleet",
     "rc:rpc.result": "fleet",
     "rc:sdp.answer": "remote",
@@ -6890,6 +7144,7 @@
     "rc:share.ssh.prepared": "network",
     "rc:ssh.activity": "network",
     "rc:ssh.grant_ack": "network",
+    "rc:ssh.mgmt_resp": "network",
     "rc:ssh.request": "network",
     "rc:ssh.return_work": "network",
     "rc:terminate": "remote",
@@ -6910,6 +7165,7 @@
     "rc:tunnel.udp.closed": "network",
     "rc:tunnel.udp.reject": "network",
     "rc:tunnel.udp.request": "network",
+    "rc:vpn.command_result": "network",
     "rc:vpn.gateway_probe_result": "network",
     "rc:vpn.gateway_status": "network",
     "rc:vpn.local_api_proxy_resp": "network",

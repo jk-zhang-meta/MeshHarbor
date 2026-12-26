@@ -579,6 +579,11 @@ describe('Logical Network Zones, Per-Device Zone Assignment & Admin-Only Relay R
           component: { template: '<div />' },
         },
         {
+          path: '/tenant/:tenantId/devices/:agentId/vpn',
+          name: 'device-vpn',
+          component: { template: '<div />' },
+        },
+        {
           path: '/tenant/:tenantId/tutorial',
           name: 'tutorial',
           component: { template: '<div />' },
@@ -745,6 +750,11 @@ describe('Logical Network Zones, Per-Device Zone Assignment & Admin-Only Relay R
         {
           path: '/tenant/:tenantId/agent/:agentId/remote',
           name: 'agent-remote',
+          component: { template: '<div />' },
+        },
+        {
+          path: '/tenant/:tenantId/devices/:agentId/vpn',
+          name: 'device-vpn',
           component: { template: '<div />' },
         },
         {

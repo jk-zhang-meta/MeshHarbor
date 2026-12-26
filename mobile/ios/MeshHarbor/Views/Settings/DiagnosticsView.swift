@@ -18,7 +18,17 @@ struct DiagnosticsView: View {
                 LabeledContent("App Group", value: SharedSnapshotStore.shared.appGroupHealthStatus())
                 LabeledContent(
                     l10n.t("VPN 快照版本", "Snapshot Revision"),
-                    value: "v\(appState.snapshot.schemaVersion) · rev \(appState.snapshot.revision)"
+                    value: "schema \(appState.snapshot.schemaVersion) · rev \(appState.snapshot.revision)"
+                )
+                LabeledContent(
+                    l10n.t("通用剪贴板缓存", "Clipboard Cache"),
+                    value: appState.latestClipboardItem.map {
+                        "\($0.contentType) · \(ByteFormat.bytes(UInt64(max($0.sizeBytes, 0))))"
+                    } ?? l10n.t("空", "Empty")
+                )
+                LabeledContent(
+                    l10n.t("隧道安全约束", "Tunnel Safety"),
+                    value: "WebRTC-free · host_input=false"
                 )
             }
 
@@ -121,7 +131,7 @@ struct DiagnosticsView: View {
             "MeshHarbor iOS Diagnostics",
             "Keychain: \(KeychainStore.shared.healthStatus())",
             "AppGroup: \(SharedSnapshotStore.shared.appGroupHealthStatus())",
-            "Snapshot: v\(appState.snapshot.schemaVersion) rev=\(appState.snapshot.revision)"
+            "Snapshot: schema=\(appState.snapshot.schemaVersion) rev=\(appState.snapshot.revision)"
         ]
         if let diag = tunnelDiag {
             lines.append("Tunnel RSS: \(String(format: "%.2f", Double(diag.rssBytes) / 1_048_576.0)) MiB")

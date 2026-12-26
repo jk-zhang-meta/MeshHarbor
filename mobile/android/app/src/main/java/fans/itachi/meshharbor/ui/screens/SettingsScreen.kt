@@ -24,9 +24,11 @@ import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +65,7 @@ import fans.itachi.meshharbor.core.Ipv6Policy
 import fans.itachi.meshharbor.core.MeshHarborCore
 import fans.itachi.meshharbor.core.RpcResult
 import fans.itachi.meshharbor.core.ThemeMode
+import fans.itachi.meshharbor.service.ClipboardSyncTileService
 import fans.itachi.meshharbor.service.MeshHarborVpnService
 import fans.itachi.meshharbor.ui.components.GroupedCard
 import fans.itachi.meshharbor.ui.components.SectionHeader
@@ -81,7 +84,10 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun SettingsScreen(core: MeshHarborCore) {
+fun SettingsScreen(
+    core: MeshHarborCore,
+    onOpenSharing: () -> Unit = {},
+) {
     val strings = LocalStrings.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -92,6 +98,7 @@ fun SettingsScreen(core: MeshHarborCore) {
     val inviteStatus by core.inviteStatus.collectAsState()
     val status by core.engineStatus.collectAsState()
     val logs by core.logs.collectAsState()
+    val clipboardConfig by core.clipboardConfig.collectAsState()
 
     var serverUrl by remember(prefs.defaultServerUrl) { mutableStateOf(prefs.defaultServerUrl) }
     var deviceName by remember { mutableStateOf(core.defaultDeviceName) }
@@ -513,6 +520,54 @@ fun SettingsScreen(core: MeshHarborCore) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text(strings.universalClipboardTitle, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = strings.universalClipboardSubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = clipboardConfig.enabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                core.setClipboardConfig(enabled = enabled)
+                                ClipboardSyncTileService.requestUpdate(context)
+                            }
+                        },
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onOpenSharing)
+                        .padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Text(strings.sharingTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    }
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(strings.ipv6PolicyLabel, style = MaterialTheme.typography.bodyMedium)
                         Text(
                             text = if (prefs.vpnConfig.ipv6Policy == Ipv6Policy.BLOCK_ON_V4_ONLY) strings.ipv6BlockV4Only else strings.ipv6AllowDirect,
@@ -547,7 +602,7 @@ fun SettingsScreen(core: MeshHarborCore) {
                         raw.matches(Regex("^[1-9]\\d*\\.0\\.0$")) -> "MeshHarbor ${raw.substringBefore('.')}"
                         raw.matches(Regex("^[1-9]\\d*\\.[1-9]\\d*\\.0$")) -> "MeshHarbor ${raw.substringBeforeLast('.')}"
                         raw.isNotEmpty() -> "MeshHarbor v$raw"
-                        else -> "MeshHarbor 7"
+                        else -> "MeshHarbor 8"
                     }
                 }
                 Text(

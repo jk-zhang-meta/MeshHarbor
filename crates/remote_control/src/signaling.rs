@@ -2702,6 +2702,14 @@ pub enum ClientMsg {
         #[serde(with = "oid_hex")]
         route_id: ObjectId,
     },
+
+    /// MeshHarbor 8.0.0 — correlated reply to [`ServerMsg::VpnCommand`] from the
+    /// revisioned `DeviceVPNService`.
+    #[serde(rename = "rc:vpn.command_result")]
+    VpnCommandResult {
+        request_id: String,
+        response: serde_json::Value,
+    },
 }
 
 /// FR-52 P4 — carried in `rc:request` when the session is an EXTERNAL one:
@@ -2858,6 +2866,7 @@ impl ClientMsg {
             ClientMsg::VpnUsageReport { .. } => "rc:vpn.usage_report",
             ClientMsg::PublicIngressTelemetry { .. } => "rc:ingress.telemetry",
             ClientMsg::PublicIngressDial { .. } => "rc:ingress.dial",
+            ClientMsg::VpnCommandResult { .. } => "rc:vpn.command_result",
         }
     }
 
@@ -2966,7 +2975,8 @@ impl ClientMsg {
             | ClientMsg::SshMgmtResponse { .. }
             | ClientMsg::VpnUsageReport { .. }
             | ClientMsg::PublicIngressTelemetry { .. }
-            | ClientMsg::PublicIngressDial { .. } => Owner::Network,
+            | ClientMsg::PublicIngressDial { .. }
+            | ClientMsg::VpnCommandResult { .. } => Owner::Network,
         }
     }
 }
@@ -3071,6 +3081,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:vpn.usage_report", Owner::Network),
     ("rc:ingress.telemetry", Owner::Network),
     ("rc:ingress.dial", Owner::Network),
+    ("rc:vpn.command_result", Owner::Network),
 ];
 
 #[cfg(test)]
@@ -5171,6 +5182,46 @@ pub enum ServerMsg {
         stream_id: String,
         relay_ws_url: String,
         relay_token: String,
+    },
+
+    /// MeshHarbor 8.0.0 — typed revisioned `DeviceVPNService` command envelope.
+    /// Agent replies with [`ClientMsg::VpnCommandResult`].
+    #[serde(rename = "rc:vpn.command")]
+    VpnCommand {
+        request_id: String,
+        envelope: serde_json::Value,
+    },
+
+    /// MeshHarbor 8.0.0 — encrypted account-scoped Universal Clipboard broadcast
+    /// pushed to the user's own online desktop devices (`<= 5 MiB`).
+    #[serde(rename = "rc:account.clipboard_sync")]
+    AccountClipboardSync {
+        item: serde_json::Value,
+    },
+
+    /// MeshHarbor 8.0.0 — Quick Drop signaling/consent envelope delivered to an
+    /// authorized target device under the unified RBAC matrix.
+    #[serde(rename = "rc:account.quick_drop")]
+    QuickDropSignal {
+        payload: serde_json::Value,
+    },
+
+    /// MeshHarbor 8.0.0 — Wake-on-LAN same-subnet relay command sent from
+    /// central control plane to an online same-LAN peer (`ports 9/7` only).
+    #[serde(rename = "rc:device.wol_relay")]
+    WolRelay {
+        request_id: String,
+        mac: String,
+        broadcast_ip: String,
+        port: u16,
+    },
+
+    /// MeshHarbor 8.0.0 — Safe confirmed power control command (`lock|sleep|reboot`)
+    /// sent from central control plane to an authorized owner/super-admin device.
+    #[serde(rename = "rc:device.power")]
+    PowerControl {
+        request_id: String,
+        action: String,
     },
 }
 
@@ -13483,6 +13534,41 @@ mod fr130_wire_tests {
                 reason: Some(r),
                 ..
             } if r == "receive_only_contained"
+        ));
+    }
+
+    #[test]
+    fn wol_relay_and_power_control_server_msgs_roundtrip() {
+        let wol = ServerMsg::WolRelay {
+            request_id: "wol-1".into(),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            broadcast_ip: "192.168.1.255".into(),
+            port: 9,
+        };
+        let wol_json = serde_json::to_string(&wol).unwrap();
+        assert!(wol_json.contains(r#""t":"rc:device.wol_relay""#));
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(&wol_json).unwrap(),
+            ServerMsg::WolRelay {
+                ref request_id,
+                ref mac,
+                ref broadcast_ip,
+                port: 9,
+            } if request_id == "wol-1" && mac == "aa:bb:cc:dd:ee:ff" && broadcast_ip == "192.168.1.255"
+        ));
+
+        let power = ServerMsg::PowerControl {
+            request_id: "pwr-1".into(),
+            action: "lock".into(),
+        };
+        let power_json = serde_json::to_string(&power).unwrap();
+        assert!(power_json.contains(r#""t":"rc:device.power""#));
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(&power_json).unwrap(),
+            ServerMsg::PowerControl {
+                ref request_id,
+                ref action,
+            } if request_id == "pwr-1" && action == "lock"
         ));
     }
 }

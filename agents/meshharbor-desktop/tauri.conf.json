@@ -3,8 +3,8 @@
   "productName": "MeshHarbor",
   "identifier": "fans.itachi.meshharbor.agent-tray",
   "build": {
-    "frontendDist": "src/front",
-    "devUrl": "http://localhost:1430"
+    "frontendDist": "../../ui/dist-desktop",
+    "devUrl": "http://localhost:5000"
   },
   "app": {
     "trayIcon": {
@@ -15,7 +15,7 @@
     "withGlobalTauri": true,
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; child-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' asset: http://asset.localhost",
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'none'; object-src 'none'; img-src 'self' data: blob:; media-src 'self' asset: http://asset.localhost",
       "assetProtocol": {
         "enable": true,
         "scope": []

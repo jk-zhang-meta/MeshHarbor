@@ -463,6 +463,7 @@ type ConnectionPhase =
 interface InviteRow {
   id: string
   inviter_user_id: string
+  owner_user_id?: string | null
   label: string
   allow_role_ids: string[]
   state: 'open' | 'redeemed' | 'enrolled' | 'ended'
@@ -470,12 +471,14 @@ interface InviteRow {
   created_at_ms: number
   redeemed_at_ms: number | null
   agent_id: string | null
+  staged_agent_id?: string | null
   device_name: string | null
   device_os: string | null
   ended_at_ms: number | null
   end_reason: string | null
   ended_by: string | null
   converted: boolean
+  is_guest?: boolean
   renewals: Renewal[]
   features?: DeviceAccessFeatures | null
   features_revision?: number
@@ -496,7 +499,21 @@ interface ListResponse {
 }
 interface Created extends InviteRow { code: string; join_command: string }
 
-const props = defineProps<{ tenantId: string }>()
+const props = withDefaults(
+  defineProps<{
+    tenantId: string
+    superAdmin?: boolean
+    userId?: string | null
+    accountScope?: 'all' | 'guest_only' | 'account'
+    agentId?: string | null
+  }>(),
+  {
+    superAdmin: false,
+    userId: null,
+    accountScope: 'all',
+    agentId: null,
+  },
+)
 const emit = defineEmits<{ updated: [activeCount: number] }>()
 
 const { t, locale } = useI18n()
@@ -700,31 +717,97 @@ async function copyText(text: string, key: string): Promise<boolean> {
 let disposed = false
 let tenantGen = 0
 let listSeq = 0
+
+function matchesActiveInviteScope(
+  row: InviteRow,
+  accountScope: 'all' | 'guest_only' | 'account',
+  userId: string | null,
+  agentId: string | null,
+): boolean {
+  if (agentId) {
+    const matchedAgent = row.agent_id === agentId || row.staged_agent_id === agentId
+    if (!matchedAgent) return false
+  }
+  if (accountScope === 'account' && userId) {
+    const inviter = (row.inviter_user_id || '').trim()
+    const owner = (row.owner_user_id || '').trim()
+    if (inviter !== userId && owner !== userId) return false
+  } else if (accountScope === 'guest_only') {
+    if (row.is_guest === false) return false
+    if (row.is_guest !== true && row.converted === true) return false
+  }
+  return true
+}
+
+function resolveEffectiveScope(): {
+  accountScope: 'all' | 'guest_only' | 'account'
+  userId: string | null
+  agentId: string | null
+  isNarrowScoped: boolean
+} {
+  const rawUser = typeof props.userId === 'string' && props.userId.trim() ? props.userId.trim() : null
+  const accountScope: 'all' | 'guest_only' | 'account' =
+    props.accountScope === 'guest_only' || rawUser === '__guest__'
+      ? 'guest_only'
+      : props.accountScope === 'account' || (rawUser && rawUser !== '__guest__')
+        ? 'account'
+        : 'all'
+  const userId = accountScope === 'account' && rawUser && rawUser !== '__guest__' ? rawUser : null
+  const agentId = typeof props.agentId === 'string' && props.agentId.trim() ? props.agentId.trim() : null
+  const isNarrowScoped = accountScope !== 'all' || Boolean(agentId)
+  return { accountScope, userId, agentId, isNarrowScoped }
+}
+
 async function refresh() {
   const seq = ++listSeq
   const gen = tenantGen
   const tid = props.tenantId
+  const capturedSuperAdmin = Boolean(props.superAdmin)
+  const { accountScope, userId, agentId, isNarrowScoped } = resolveEffectiveScope()
   error.value = null
   if (!tid || disposed) return
   loadingList.value = true
   try {
-    const r = await api.get<ListResponse>(`/tenant/${tid}/device-invite`)
+    // R3-P1-11: Forward active Super-Admin scope params cleanly and NEVER pass `scope=all`
+    // when a specific account, guest scope, or device filter is active!
+    const qs = new URLSearchParams()
+    if (isNarrowScoped) {
+      if (accountScope === 'guest_only') {
+        qs.set('account_scope', 'guest_only')
+      } else if (accountScope === 'account' && userId) {
+        qs.set('user_id', userId)
+      }
+      if (agentId) {
+        qs.set('agent_id', agentId)
+      }
+    } else if (capturedSuperAdmin) {
+      qs.set('scope', 'all')
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    const r = await api.get<ListResponse>(`/tenant/${tid}/device-invite${suffix}`)
     if (disposed || seq !== listSeq || gen !== tenantGen || props.tenantId !== tid) return
-    rows.value = r.items
+    const filteredItems = isNarrowScoped
+      ? r.items.filter((row) => matchesActiveInviteScope(row, accountScope, userId, agentId))
+      : r.items
+    rows.value = filteredItems
     available.value = true
-    const count = typeof r.active_count === 'number'
-      ? r.active_count
-      : r.items.filter((x) => x.state !== 'ended').length
+    const count = isNarrowScoped
+      ? filteredItems.filter((x) => x.state !== 'ended').length
+      : typeof r.active_count === 'number'
+        ? r.active_count
+        : filteredItems.filter((x) => x.state !== 'ended').length
     emit('updated', count)
   } catch (e) {
     if (disposed || seq !== listSeq || gen !== tenantGen || props.tenantId !== tid) return
     const status = e instanceof ApiError ? e.status : 0
     if (status === 403 || status === 404 || isFeatureDisabled503(e)) {
       available.value = false
+      rows.value = []
       emit('updated', 0)
     } else {
       available.value = true
       error.value = message(e)
+      if (rows.value.length === 0) emit('updated', 0)
     }
   } finally {
     if (!disposed && seq === listSeq && gen === tenantGen) loadingList.value = false
@@ -744,25 +827,29 @@ const createExpiryPreview = computed(() => {
   return fmt(nowMs.value + s * 1000)
 })
 
-const liveRow = ref<InviteRow>({
-  id: '',
-  inviter_user_id: '',
-  label: '',
-  allow_role_ids: [],
-  state: 'open',
-  access_until_ms: 0,
-  created_at_ms: 0,
-  redeemed_at_ms: null,
-  agent_id: null,
-  device_name: null,
-  device_os: null,
-  ended_at_ms: null,
-  end_reason: null,
-  ended_by: null,
-  converted: false,
-  renewals: [],
-  connection_phase: 'waiting_accept',
-})
+function defaultLiveRow(): InviteRow {
+  return {
+    id: '',
+    inviter_user_id: '',
+    label: '',
+    allow_role_ids: [],
+    state: 'open',
+    access_until_ms: 0,
+    created_at_ms: 0,
+    redeemed_at_ms: null,
+    agent_id: null,
+    device_name: null,
+    device_os: null,
+    ended_at_ms: null,
+    end_reason: null,
+    ended_by: null,
+    converted: false,
+    renewals: [],
+    connection_phase: 'waiting_accept',
+  }
+}
+
+const liveRow = ref<InviteRow>(defaultLiveRow())
 
 const liveSteps = computed(() => {
   const r = liveRow.value
@@ -846,6 +933,7 @@ function openCreate() {
 
 async function create() {
   const seq = ++createSeq
+  const gen = tenantGen
   const tid = props.tenantId
   busy.value = true
   formError.value = null
@@ -856,7 +944,15 @@ async function create() {
       allow_role_ids: form.roles,
       gpu_server: form.gpu_server,
     })
-    if (seq !== createSeq || !createOpen.value || props.tenantId !== tid) return
+    if (
+      disposed ||
+      seq !== createSeq ||
+      gen !== tenantGen ||
+      !createOpen.value ||
+      props.tenantId !== tid
+    ) {
+      return
+    }
     created.value = res
     liveRow.value = { ...res, connection_phase: res.connection_phase || 'waiting_accept' }
     hasCopiedCreated.value = false
@@ -864,10 +960,10 @@ async function create() {
     startLivePoll(res.id, tid)
     void refresh()
   } catch (e) {
-    if (seq !== createSeq) return
+    if (disposed || seq !== createSeq || gen !== tenantGen) return
     formError.value = message(e)
   } finally {
-    if (seq === createSeq) busy.value = false
+    if (!disposed && seq === createSeq && gen === tenantGen) busy.value = false
   }
 }
 
@@ -949,8 +1045,8 @@ async function renew() {
     const res = await api.post<InviteRow>(`/tenant/${tid}/device-invite/${target.id}/renew`, {
       duration_secs: secs(renewForm.amount, renewForm.unit),
     })
-    showSuccess(t('tempDevices.renewedToast', { until: fmt(res?.access_until_ms || target.access_until_ms) }))
     if (disposed || gen !== tenantGen || props.tenantId !== tid) return
+    showSuccess(t('tempDevices.renewedToast', { until: fmt(res?.access_until_ms || target.access_until_ms) }))
     renewOpen.value = false
     void refresh()
   } catch (e) {
@@ -1061,20 +1157,25 @@ function openConvert() {
 async function convert() {
   const tid = props.tenantId
   const gen = tenantGen
+  const agentsToConvert = [...convertForm.agents]
+  const durationSecs = secs(convertForm.amount, convertForm.unit)
+  const allowRoleIds = [...convertForm.roles]
   busy.value = true
   formError.value = null
   convertDone.value = null
   let ok = 0
   const failed: string[] = []
-  for (const id of convertForm.agents) {
+  for (const id of agentsToConvert) {
     if (disposed || gen !== tenantGen || props.tenantId !== tid) break
     try {
       await api.post(`/tenant/${tid}/agent/${id}/temporary`, {
-        duration_secs: secs(convertForm.amount, convertForm.unit),
-        allow_role_ids: convertForm.roles,
+        duration_secs: durationSecs,
+        allow_role_ids: allowRoleIds,
       })
+      if (disposed || gen !== tenantGen || props.tenantId !== tid) break
       ok++
     } catch (e) {
+      if (disposed || gen !== tenantGen || props.tenantId !== tid) break
       const name = deviceItems.value.find((d) => d.value === id)?.title || id
       failed.push(`${name}: ${message(e)}`)
     }
@@ -1101,14 +1202,57 @@ onBeforeUnmount(() => {
   stopLivePoll()
   if (copiedTimer !== null) clearTimeout(copiedTimer)
 })
+function resetScopedViewState() {
+  // R4-P1-10 + R5-P1-05: Immediately invalidate all in-flight creations/polls, close
+  // creation, conversion, renewal, and confirmation dialogs, clear one-time invitation
+  // credentials and conversion targets/selections, and reset shared busy/error states
+  // on EVERY tenant or same-tenant scope change BEFORE awaiting the replacement fetch!
+  createSeq++
+  stopLivePoll()
+  if (copiedTimer !== null) {
+    clearTimeout(copiedTimer)
+    copiedTimer = null
+  }
+  rows.value = []
+  createOpen.value = false
+  created.value = null
+  hasCopiedCreated.value = false
+  advancedOpen.value = undefined
+  form.amount = 4
+  form.unit = 'hour'
+  form.label = ''
+  form.roles = []
+  form.gpu_server = false
+  liveRow.value = defaultLiveRow()
+  convertOpen.value = false
+  convertDone.value = null
+  convertForm.agents = []
+  convertForm.amount = 1
+  convertForm.unit = 'year'
+  convertForm.roles = []
+  renewOpen.value = false
+  renewing.value = null
+  renewForm.amount = 1
+  renewForm.unit = 'day'
+  confirmOpen.value = false
+  confirmTitle.value = ''
+  confirmMessage.value = ''
+  confirmCallback = null
+  busy.value = false
+  rowBusyId.value = null
+  error.value = null
+  formError.value = null
+  copyError.value = null
+  copiedKey.value = ''
+  emit('updated', 0)
+}
+
 watch(
-  () => props.tenantId,
+  () => [props.tenantId, props.superAdmin, props.accountScope, props.userId, props.agentId],
   () => {
     tenantGen++
     listSeq++
-    rowBusyId.value = null
-    stopLivePoll()
-    closeCreate()
+    resetScopedViewState()
     void refresh()
   },
 )

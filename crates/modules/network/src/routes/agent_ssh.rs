@@ -2615,17 +2615,22 @@ async fn load_agent(
     state: &NetworkState,
     tenant_id: ObjectId,
     agent_id: &str,
+    user_id: ObjectId,
 ) -> Result<Agent, ApiError> {
     let aid = ObjectId::parse_str(agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent id".into()))?;
-    // LIVE: the session target and the policy write both come through here,
-    // and neither has a meaning for a removed device (#1821).
-    state
-        .fleet
-        .agents
-        .find_live_in_tenant(tenant_id, aid)
-        .await
-        .map_err(|_| ApiError::NotFound("Agent not found".into()))
+    // LIVE: cross-tenant fallback strictly for trusted_superadmin_home; rejects
+    // non-superadmin callers on Guest devices.
+    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.fleet.agents,
+        tenant_id,
+        aid,
+        user_id,
+        true,
+    )
+    .await?;
+    Ok(agent)
 }
 
 async fn http_caller(state: &NetworkState, auth: &AuthUser) -> Caller {
@@ -2677,12 +2682,12 @@ pub async fn request_session(
     Json(body): Json<SshRequestBody>,
 ) -> Result<Json<SshResponseBody>, ApiError> {
     let tid = member_tenant(&state, &tenant_id, &auth).await?;
-    let agent = load_agent(&state, tid, &agent_id).await?;
+    let agent = load_agent(&state, tid, &agent_id, auth.user_id).await?;
     let caller = http_caller(&state, &auth).await;
     Ok(Json(
         dispatch_with_account(
             &state,
-            tid,
+            agent.tenant_id,
             &agent,
             &caller,
             &body.public_key,
@@ -2713,12 +2718,17 @@ pub async fn set_policy(
         "MANAGE_AGENTS",
     )
     .await?;
-    let agent = load_agent(&state, tid, &agent_id).await?;
+    let agent = load_agent(&state, tid, &agent_id, auth.user_id).await?;
+    let target_tid = agent.tenant_id;
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
 
     let aid = agent
         .id
         .ok_or_else(|| ApiError::NotFound("Agent not found".into()))?;
-    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+    grants::require(&state.core, target_tid, auth.user_id, aid, Capability::Manage).await?;
 
     let parse_ids = |v: &[String], what: &str| -> Result<Vec<ObjectId>, ApiError> {
         v.iter()
@@ -2772,11 +2782,20 @@ pub async fn set_policy(
         && meshharbor_core::containment::is_agent_contained(&state.core, aid, now_ms_truncated())
             .await?
     {
-        return Err(ApiError::Conflict(
-            "Cannot enable SSH origination on an externally contained (receive-only) device; \
-             restore device trust after all external shares and invitations end"
-                .into(),
-        ));
+        if !is_superadmin {
+            return Err(ApiError::Conflict(
+                "Cannot enable SSH origination on an externally contained (receive-only) device; \
+                 restore device trust after all external shares and invitations end"
+                    .into(),
+            ));
+        }
+        warn!(
+            operator = %auth.user_id,
+            agent = %aid,
+            tenant = %target_tid,
+            is_guest = agent.is_guest,
+            "platform superadmin: enabling SSH can_originate on contained/guest device"
+        );
     }
 
     let policy = SshPolicy {
@@ -2791,10 +2810,10 @@ pub async fn set_policy(
     state
         .fleet
         .agents
-        .update_ssh_policy(tid, aid, &policy)
+        .update_ssh_policy(target_tid, aid, &policy)
         .await?;
     warn!(
-        agent = %agent_id, admin = %auth.user_id, mode = ?policy.mode,
+        agent = %agent_id, admin = %auth.user_id, tenant = %target_tid, mode = ?policy.mode,
         account_mode = ?policy.account_mode,
         "ssh: device policy updated"
     );
@@ -2812,7 +2831,7 @@ pub async fn set_policy(
             "ssh_policy_restricted"
         };
         let _ = state.fleet.rc_hub.push_ssh_revoke_agent(
-            tid,
+            target_tid,
             aid,
             "org",
             None,
@@ -2823,7 +2842,7 @@ pub async fn set_policy(
             &state.fleet,
             "ssh_revoke",
             serde_json::json!({
-                "tenant_id": tid.to_hex(),
+                "tenant_id": target_tid.to_hex(),
                 "agent_id": aid.to_hex(),
                 "scope": "org",
                 "reason": reason,
@@ -2838,7 +2857,7 @@ pub async fn set_policy(
         {
             let principal_hex = removed_uid.to_hex();
             let _ = state.fleet.rc_hub.push_ssh_revoke_agent(
-                tid,
+                target_tid,
                 aid,
                 "principal",
                 Some(principal_hex.clone()),
@@ -2849,7 +2868,7 @@ pub async fn set_policy(
                 &state.fleet,
                 "ssh_revoke",
                 serde_json::json!({
-                    "tenant_id": tid.to_hex(),
+                    "tenant_id": target_tid.to_hex(),
                     "agent_id": aid.to_hex(),
                     "scope": "principal",
                     "principal": principal_hex,
@@ -3963,7 +3982,7 @@ async fn authorize_web_ssh_session_mgmt(
     agent_id: &str,
 ) -> Result<AuthorizedWebSshMgmt, ApiError> {
     let tid = member_tenant(state, tenant_id, auth).await?;
-    let agent = load_agent(state, tid, agent_id).await?;
+    let agent = load_agent(state, tid, agent_id, auth.user_id).await?;
     let aid = agent
         .id
         .ok_or_else(|| ApiError::NotFound("Agent not found".into()))?;

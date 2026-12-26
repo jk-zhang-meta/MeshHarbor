@@ -1008,7 +1008,10 @@
     "retry": "Retry",
     "yes": "Yes",
     "no": "No",
-    "edit": "Edit"
+    "edit": "Edit",
+    "add": "Add",
+    "delete": "Delete",
+    "actions": "Actions"
   },
   "grid": {
     "columns": "Columns",
@@ -1300,7 +1303,7 @@
       },
       "connections": {
         "liveConnectionsTitle": "Live Connections",
-        "searchPlaceholder": "Filter by host, rule, chain, or process…",
+        "searchPlaceholder": "Filter host, process, rule, chain…",
         "searchEmpty": "No live connections match the current filter.",
         "colHost": "Host:Port",
         "colRule": "Rule",
@@ -1318,7 +1321,13 @@
         "entryLabel": "Entry",
         "exitLabel": "Exit",
         "protocolsCount": "{count} protocols",
-        "empty": "No active data-plane paths reported yet."
+        "empty": "No active data-plane paths reported yet.",
+        "closeAll": "Close all",
+        "host": "Host",
+        "rule": "Rule",
+        "chains": "Chain",
+        "process": "Process",
+        "traffic": "Traffic"
       },
       "templates": {
         "title": "Server-Hosted Routing Templates",
@@ -1387,7 +1396,10 @@
       "actions": {
         "probe": "Probe Latency",
         "probeAll": "Test All",
-        "probeNoGatewayHint": "Requires an online manageable gateway to probe latency"
+        "probeNoGatewayHint": "Requires an online manageable gateway to probe latency",
+        "probeGroup": "Test group latency",
+        "startVpn": "Start VPN",
+        "stopVpn": "Stop VPN"
       },
       "groups": {
         "title": "Template Policy Groups",
@@ -1419,7 +1431,8 @@
         "kindGroup": "Policy",
         "noExitsHint": "No authorized Exit nodes are currently visible for your account. Ask a VPN admin to grant access.",
         "noNodes": "No visible exits",
-        "quotaFull": "Quota full"
+        "quotaFull": "Quota full",
+        "sortLabel": "Sort proxies"
       },
       "category": {
         "all": "All",
@@ -1587,7 +1600,8 @@
       "status": {
         "healthy": "Healthy",
         "degraded": "Degraded",
-        "failed": "Failed"
+        "failed": "Failed",
+        "stopped": "Stopped"
       },
       "path": {
         "viaEntry": "via {entry}",
@@ -1772,6 +1786,141 @@
         "maxFlows": "Max Flows",
         "expiresAt": "Expires On",
         "suspended": "Suspend VPN Access"
+      },
+      "latency": {
+        "timeout": "Timeout"
+      },
+      "traffic": {
+        "download": "Down",
+        "upload": "Up"
+      },
+      "logs": {
+        "title": "Logs",
+        "searchPlaceholder": "Search logs…",
+        "pause": "Pause",
+        "resume": "Resume",
+        "clear": "Clear",
+        "empty": "No log entries yet."
+      },
+      "profiles": {
+        "yamlOverrideTitle": "YAML Override Editor",
+        "yamlSaved": "YAML override saved and applied.",
+        "unsavedDraftPrompt": "You have unsaved YAML override changes for profile “{profile}”. Resolve them before switching.",
+        "saveAndSwitch": "Save & Switch",
+        "discardAndSwitch": "Discard & Switch"
+      },
+      "errors": {
+        "revisionConflict": "Remote device VPN state changed concurrently; refreshed latest snapshot.",
+        "commandRejected": "Remote device rejected the VPN command.",
+        "unsupportedRemoteAction": "This action is not supported on a remote device."
+      },
+      "subs": {
+        "title": "External Subscriptions",
+        "profileName": "Profile name",
+        "profileUrl": "Subscription URL",
+        "importBtn": "Import Subscription",
+        "syncNow": "Sync Now",
+        "synced": "Subscription synced.",
+        "imported": "External subscription imported."
+      },
+      "appRules": {
+        "tab": "App Split",
+        "title": "App-Level Process Split Tunneling",
+        "subtitle": "Route specific local apps via DIRECT, PROXY, REJECT, or a policy group without touching daemon-protected settings.",
+        "exitInsightTitle": "Active Exit Insights",
+        "exitInsightSubtitle": "Observed outbound exit IP and region for current VPN traffic.",
+        "exitUnknown": "Not probed yet",
+        "presets": "Quick presets",
+        "processName": "Process name",
+        "displayName": "App label",
+        "action": "Route action",
+        "enabled": "On",
+        "empty": "No process split-tunnel rules configured yet.",
+        "compiledPreview": "Compiled Mihomo Override Rules",
+        "saved": "App split-tunnel rules saved."
+      },
+      "maintenance": {
+        "tab": "Maintenance",
+        "flushFakeIp": "Flush Fake-IP",
+        "updateGeoData": "Update GeoData",
+        "syncCore": "Sync Mihomo Core",
+        "restartCore": "Restart Core"
+      },
+      "gameBoost": {
+        "tab": "Game Boost",
+        "title": "Game Accelerator",
+        "subtitle": "Low-jitter UDP routing and Fake-IP bypass for desktop games and voice.",
+        "enableToggle": "Enable Game Boost",
+        "presetTitle": "Game Preset",
+        "regionLabel": "Target Region",
+        "targetProxyLabel": "Explicit Proxy Node (Optional)",
+        "udpPassthrough": "UDP Passthrough",
+        "bypassFakeIp": "Bypass Fake-IP for Game Traffic",
+        "customProcesses": "Custom Processes (comma-separated)",
+        "customCidrs": "Custom CIDRs (comma-separated)",
+        "saved": "Game Boost policy saved.",
+        "metricRtt": "Boosted RTT",
+        "metricJitter": "Jitter",
+        "metricLoss": "Packet Loss",
+        "metricNat": "STUN NAT Type",
+        "metricDirectRtt": "Direct RTT",
+        "rttImproved": "-{ms} ms vs Direct",
+        "regions": {
+          "auto": "Auto Lowest Jitter",
+          "hk": "Hong Kong (HK)",
+          "jp": "Japan (JP)",
+          "sg": "Singapore (SG)",
+          "us_west": "US West",
+          "eu": "Europe (EU)"
+        },
+        "nat": {
+          "full_cone": "Full Cone (Open)",
+          "restricted": "Restricted Cone",
+          "port_restricted": "Port Restricted",
+          "symmetric": "Symmetric NAT",
+          "unknown": "Measuring..."
+        },
+        "fecModeLabel": "FEC Anti-Loss Mode",
+        "fecModes": {
+          "off": "Off (Lowest Bandwidth)",
+          "dual_duplicate": "Dual Duplicate (2× Redundancy)",
+          "xor_parity": "XOR Parity (k=4 Balanced)"
+        },
+        "fecRecoveredPackets": "{count} pkt recovered",
+        "fecEffectiveShort": "Eff."
+      },
+      "routerLan": {
+        "tab": "Router LAN & ShellCrash",
+        "title": "Router LAN Client Policies",
+        "subtitle": "Assign per-MAC or per-IP CIDR routing policies for LAN clients behind this router.",
+        "natFullCone": "Full-Cone NAT Active",
+        "natPersistentSnat": "Persistent SNAT Fallback",
+        "activeRules": "{count} active rules",
+        "colLabel": "Client Label",
+        "colMac": "MAC Address",
+        "colIpCidr": "IP / CIDR",
+        "colPolicy": "Routing Policy",
+        "colEnabled": "Enabled",
+        "policies": {
+          "vpn": "VPN Proxy",
+          "direct": "Direct Bypass",
+          "game_boost": "Game Boost",
+          "block": "Block"
+        },
+        "emptyRules": "No LAN client rules configured yet.",
+        "saved": "Router LAN client policies saved.",
+        "shellcrashTitle": "ShellCrash Read-Only Migration Preview",
+        "shellcrashSubtitle": "Inspect existing ShellCrash YAML profiles and preview MeshHarbor rules without modifying or stopping your router's live CrashCore service.",
+        "shellcrashPreviewBtn": "Preview Migration",
+        "shellcrashReadOnlyBanner": "Read-only preview — zero touch to live CrashCore config or running processes.",
+        "othersYamlLabel": "others.yaml Override (Optional)",
+        "rulesYamlLabel": "rules.yaml Override (Optional)",
+        "yamlOptionalPlaceholder": "Leave empty to inspect on-router ShellCrash YAML read-only…",
+        "shellcrashDetected": "ShellCrash Detected",
+        "shellcrashNotDetected": "No Local ShellCrash Found",
+        "previewRuleCount": "{count} rules parsed",
+        "previewGroupCount": "{count} groups parsed",
+        "tlsFallbackProfiles": "TLS Fallback Profiles"
       }
     },
     "lang": {
@@ -1789,7 +1938,8 @@
       "monitoring": "Monitoring",
       "organization": "Organization",
       "sectionOperations": "Operations",
-      "sectionAdmin": "Admin"
+      "sectionAdmin": "Admin",
+      "servicesAndTunnels": "Services & Tunnels"
     },
     "sharing": {
       "title": "Sharing & Invitations",
@@ -1846,7 +1996,8 @@
         "resetPassword": "Reset password",
         "suspend": "Suspend account",
         "enable": "Enable account",
-        "delete": "Delete account"
+        "delete": "Delete account",
+        "inspectAccount": "Inspect"
       },
       "createDialog": {
         "title": "Create Account",
@@ -2654,6 +2805,7 @@
       "ephemeralTitle": "Ephemeral device — removes itself after inactivity or on clean shutdown; removal is final",
       "guestBadge": "Guest",
       "guestBadgeTitle": "Guest device — enrolled without an account; visible and manageable by super-admins",
+      "sharedBadge": "Shared",
       "managerBadge": "Manager",
       "managerBadgeTitle": "Management device — pinned as an approved control host in the management domain",
       "invite": {
@@ -5160,6 +5312,192 @@
         "copied": "Copied to clipboard.",
         "copyFailed": "Could not copy to clipboard. Please copy it manually."
       }
+    },
+    "sshDrawer": {
+      "title": "Multi-Host SSH & Snippets",
+      "openBtn": "SSH Terminal",
+      "disconnected": "Disconnected",
+      "snippets": "Snippets",
+      "batchCompare": "Batch Compare",
+      "addHost": "Add Host",
+      "savedSnippets": "Saved Ops Snippets",
+      "newSnippet": "New Snippet",
+      "readOnly": "Read-only",
+      "noSnippets": "No saved snippets yet.",
+      "batchReadOnlyNote": "Batch execution only runs snippets marked Read-only and summarizes each host's output side by side.",
+      "selectReadOnlySnippet": "Read-only snippet",
+      "runAcrossHosts": "Run on {n} hosts",
+      "colHost": "Host",
+      "colStatus": "Status",
+      "colOutput": "Output",
+      "hostDisconnectedHint": "{name} is offline. Commands are paused until the device reconnects.",
+      "pickHostHint": "Add a host tab above to start an interactive shell session.",
+      "inputPlaceholder": "Run command on {name} (Ctrl+Enter to send; active host only)…",
+      "multilinePasteTitle": "Confirm multiline paste",
+      "multilinePasteBody": "You are about to paste {lines} lines into {host}. Review carefully before running:",
+      "pasteAnyway": "Paste into editor",
+      "snippetName": "Snippet name",
+      "snippetReadOnlyLabel": "Mark as read-only (safe for multi-host batch compare)",
+      "uploadingFiles": "Uploading {count} file(s) to {host}…",
+      "transferPending": "Transferring {name} to {host} ({status})…",
+      "uploadedFiles": "Delivered {count} file(s) to {host}."
+    },
+    "quickDrop": {
+      "title": "Quick Drop",
+      "subtitle": "Beam encrypted files and text across your own or shared MeshHarbor devices.",
+      "pendingTitle": "Incoming Drop Requests",
+      "sharedOrigin": "Shared device — confirmation required",
+      "ownOrigin": "Own device",
+      "decline": "Decline",
+      "accept": "Accept",
+      "sendTitle": "Send to Device",
+      "targetDevice": "Target device",
+      "kindFile": "File",
+      "kindText": "Text",
+      "dropHint": "Drop a file here or pick one below",
+      "sizeLimitHint": "Max 512 MiB per file · Atomic .part transfer · Never overwrites existing files",
+      "chooseFile": "Choose File",
+      "textPayload": "Text message",
+      "sendBtn": "Send Now",
+      "receiverSettings": "Receiver Policy",
+      "downloadDir": "Download folder",
+      "autoAcceptOwn": "Auto-accept drops from my own devices",
+      "receiverPolicyNote": "Shared-device drops always ask for confirmation. Existing filenames receive a (1) suffix and files are never auto-executed.",
+      "browseDir": "Browse…",
+      "fileTooLarge": "File exceeds the 512 MiB Quick Drop limit.",
+      "configSaved": "Quick Drop settings saved.",
+      "sentStatus": "Quick Drop status: {status}",
+      "transferFailed": "Quick Drop transfer failed.",
+      "respondFailed": "Failed to respond to Quick Drop request.",
+      "cancelFailed": "Failed to cancel Quick Drop transfer.",
+      "cancelled": "Quick Drop transfer cancelled."
+    },
+    "clipboard": {
+      "title": "Universal Clipboard",
+      "subtitle": "Copy on one device and automatically sync to all your online devices over end-to-end encryption.",
+      "masterToggle": "Sync across all my devices",
+      "safetySummary": "Up to 5 MiB · SHA-256 loop protection · History clears automatically on logout",
+      "concealedProtected": "Password managers auto-skipped",
+      "excludedApps": "Excluded apps",
+      "addAppPlaceholder": "Add app…",
+      "pushTitle": "Manual Broadcast Push",
+      "pushPlaceholder": "Paste or type text to push to all your online devices…",
+      "pushNow": "Push to All Devices",
+      "pushedAll": "Clipboard pushed to all online devices.",
+      "pushFailed": "Failed to push clipboard payload.",
+      "historyTitle": "Recent Clipboard Ring",
+      "applyBtn": "Copy Locally",
+      "applied": "Applied to local clipboard.",
+      "applyFailed": "Failed to apply item to local clipboard.",
+      "historyEmpty": "No synced clipboard items yet.",
+      "tooLarge": "Clipboard item exceeds the 5 MiB limit."
+    },
+    "forwards": {
+      "title": "Port Forwards",
+      "subtitle": "Bind local 127.0.0.1 loopback ports to private services on your devices without public exposure.",
+      "presets": "Service presets",
+      "name": "Bookmark name",
+      "device": "Target device",
+      "remotePort": "Remote port",
+      "localPort": "Local port",
+      "createBtn": "Forward",
+      "loopbackOnlyNote": "Strictly binds 127.0.0.1 loopback only; set local port to 0 for automatic free port selection.",
+      "mapping": "Loopback mapping",
+      "status": "Status",
+      "active": "Active",
+      "stopped": "Stopped",
+      "openBrowser": "Open in Browser",
+      "empty": "No private port forwards configured yet."
+    },
+    "deviceTags": {
+      "filterLabel": "Tags",
+      "all": "All",
+      "batchUpgrade": "Batch Upgrade ({n})",
+      "batchInspect": "Batch Inspect ({n})",
+      "batchUpgradeResult": "Dispatched upgrade to {delivered} of {requested} online devices."
+    },
+    "alerts": {
+      "tab": "Alerts",
+      "title": "Unified Alerting Center",
+      "subtitle": "Monitor device offline status, disk usage, VPN timeouts, and GPU health using your configured bot channels.",
+      "addRule": "New Alert Rule",
+      "rulesTitle": "Alert Rules",
+      "eventsTitle": "Recent Alert Events",
+      "colName": "Rule Name",
+      "colKind": "Condition",
+      "colThreshold": "Threshold / Cooldown",
+      "colEnabled": "Enabled",
+      "cooldownSecs": "Cooldown (s)",
+      "targetAccount": "Target Account (Optional)",
+      "targetDevice": "Target Device (Optional)",
+      "emptyRules": "No unified alert rules configured yet.",
+      "emptyEvents": "No alert events recorded yet.",
+      "kinds": {
+        "device_offline": "Device Offline",
+        "disk_usage_high": "Disk Usage High (%)",
+        "vpn_all_timeout": "VPN All Nodes Timeout",
+        "gpu_idle": "GPU Idle",
+        "gpu_temp_high": "GPU Temperature High (°C)",
+        "gpu_vram_high": "GPU VRAM Usage High (%)"
+      }
+    },
+    "superAdminScope": {
+      "badge": "Platform Scope",
+      "accountLabel": "Account",
+      "deviceLabel": "Device",
+      "allAccounts": "All Accounts",
+      "allDevices": "All Devices",
+      "clear": "Clear Scope",
+      "colOwnerAccount": "Owner Account",
+      "colDevice": "Device",
+      "allAccountsAndGuests": "All Accounts & Guests",
+      "guestDevicesOnly": "Guest / Temporary Devices Only",
+      "guestBadge": "Guest Device"
+    },
+    "platformClipboard": {
+      "title": "Platform Global Clipboard Management",
+      "subtitle": "Super-Admin authority: inspect clipboard buffers, push to any managed device or account, or clear user history.",
+      "pushPlaceholder": "Push text to selected account/device (or broadcast globally when unselected)...",
+      "pushBtn": "Admin Push",
+      "pushed": "Clipboard pushed to target devices.",
+      "clearUserBtn": "Clear Account Buffer",
+      "cleared": "Account clipboard buffer cleared.",
+      "colPreview": "Preview",
+      "colSize": "Size",
+      "empty": "No clipboard items found in current scope.",
+      "selectGuestDeviceHint": "Select a specific guest device to push clipboard text in Guest Only mode."
+    },
+    "deviceClass": {
+      "filterLabel": "Device Class",
+      "desktop": "Desktop",
+      "server": "Server",
+      "router": "Router",
+      "gpu": "GPU",
+      "mobile": "Mobile"
+    },
+    "deviceHub": {
+      "openHub": "Device Hub",
+      "remoteDesktop": "Remote Desktop",
+      "upgradeAgent": "Upgrade Agent"
+    },
+    "power": {
+      "sectionTitle": "Power & Wake Control",
+      "wolWake": "Wake on LAN",
+      "wolSent": "Wake-on-LAN magic packet sent.",
+      "wolSentVia": "Wake-on-LAN packet dispatched via {relay}.",
+      "wolFailed": "Failed to send Wake-on-LAN packet.",
+      "lock": "Lock Screen",
+      "sleep": "Sleep",
+      "reboot": "Reboot",
+      "confirmTitle": "Confirm Power Action",
+      "confirmBody": "Execute \"{action}\" on {name}? Active local work on that device may be interrupted.",
+      "confirmBtn": "Confirm Action",
+      "powerSent": "Power command \"{action}\" dispatched.",
+      "powerFailed": "Failed to dispatch power command."
+    },
+    "ingressTabs": {
+      "publicServices": "Public Services",
+      "privateForwards": "Private Forwards"
     }
   },
   "tempDevices": {

@@ -1,0 +1,50 @@
+[package]
+name = "meshharbor-viewer"
+license = "MPL-2.0"
+publish = false
+version.workspace = true
+edition.workspace = true
+description = "Crash-isolated unprivileged native GPU remote-desktop viewer process launched by MeshHarbor Desktop over stdin/stdout JSON-lines IPC."
+
+[[bin]]
+name = "meshharbor-viewer"
+path = "src/main.rs"
+
+[features]
+default = []
+# Optional GTK-backed tao + softbuffer window host for Linux Desktop packaging
+# (matches meshharbor-desktop's GTK3 runtime). Default Linux build uses pure-Rust
+# x11rb with zero C -dev headers so headless CI/WSL2 builds cleanly.
+native-window-gtk = ["dep:tao", "dep:softbuffer", "dep:raw-window-handle"]
+os-clipboard = ["meshharbor-rc-viewer-core/os-clipboard"]
+
+[dependencies]
+meshharbor-rc-viewer-core = { path = "../../crates/rc-viewer-core" }
+meshharbor-id = { workspace = true }
+meshharbor-remote-control = { path = "../../crates/remote_control", default-features = false }
+
+tokio = { workspace = true }
+tokio-util = "0.7"
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+parking_lot = { workspace = true }
+zeroize = { workspace = true }
+bytes = "1"
+
+# Native window + presentation surface on macOS & Windows (all already in workspace Cargo.lock).
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tao = "0.35"
+softbuffer = { version = "0.4", default-features = false }
+raw-window-handle = "0.6"
+
+# Pure-Rust X11 window presentation on Linux (zero C -dev headers; already in Cargo.lock).
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+tao = { version = "0.35", optional = true }
+softbuffer = { version = "0.4", default-features = false, optional = true }
+raw-window-handle = { version = "0.6", optional = true }

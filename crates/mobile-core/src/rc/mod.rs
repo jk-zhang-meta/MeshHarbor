@@ -21,6 +21,7 @@ use crate::error::Result;
 use crate::types::{AnnotateCommand, RcHostConfig, RcViewerConfig};
 
 use self::host::{HostController, HostInputCb, HostInputCbSlot};
+pub use self::viewer::StopViewerOutcome;
 use self::viewer::{ViewerController, ViewerFrameCb};
 
 /// Unified manager for mobile WebRTC Remote Host (Android full control / iOS read-only broadcast)
@@ -108,9 +109,20 @@ impl RcManager {
             .await
     }
 
-    /// Stop the active mobile viewer session.
+    /// Stop the active mobile viewer session unconditionally.
     pub async fn stop_viewer(&self) {
         self.viewer.stop().await;
+    }
+
+    /// Stop the active mobile viewer session only if `session_id` matches (or unconditionally
+    /// when `session_id` is `None`), leaving any newer replacement session untouched (P1-16).
+    pub async fn stop_viewer_session(&self, session_id: Option<&str>) -> StopViewerOutcome {
+        self.viewer.stop_session(session_id).await
+    }
+
+    /// Return the currently active viewer `session_id`, if any.
+    pub async fn active_viewer_session_id(&self) -> Option<String> {
+        self.viewer.active_session_id().await
     }
 
     /// Validate and transmit a meeting-mode `rc:annotate` overlay command over the
@@ -539,6 +551,7 @@ mod tests {
                 tenant_id: "65f100000000000000000001".to_string(),
                 target_agent_id: agent_oid,
                 audio_enabled: false,
+                share_grant_id: None,
             })
             .await
             .expect("start_viewer");

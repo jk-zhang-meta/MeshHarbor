@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// bounded local temporary files and presents the native SwiftUI `ShareTransferView`.
 final class ShareViewController: UIViewController {
     private var stagingURLs: [URL] = []
+    private var isDismissed = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -15,15 +16,21 @@ final class ShareViewController: UIViewController {
         let rootView = ShareTransferView(
             extensionContext: extensionContext,
             onDismiss: { [weak self] error in
-                self?.cleanupTempFiles()
-                if let error {
-                    self?.extensionContext?.cancelRequest(withError: error)
-                } else {
-                    self?.extensionContext?.completeRequest(returningItems: nil)
+                Task { @MainActor [weak self] in
+                    self?.dismissExtension(error: error)
                 }
             },
             registerTempURL: { [weak self] url in
-                self?.stagingURLs.append(url)
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        try? FileManager.default.removeItem(at: url)
+                        return
+                    }
+                    self.registerStagingURL(url)
+                }
+            },
+            isExtensionDismissed: { [weak self] in
+                self?.isDismissed ?? true
             }
         )
 
@@ -40,10 +47,33 @@ final class ShareViewController: UIViewController {
         hosting.didMove(toParent: self)
     }
 
+    @MainActor
+    private func registerStagingURL(_ url: URL) {
+        if isDismissed {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        stagingURLs.append(url)
+    }
+
+    @MainActor
+    private func dismissExtension(error: Error?) {
+        guard !isDismissed else { return }
+        isDismissed = true
+        cleanupTempFiles()
+        if let error {
+            extensionContext?.cancelRequest(withError: error)
+        } else {
+            extensionContext?.completeRequest(returningItems: nil)
+        }
+    }
+
+    @MainActor
     private func cleanupTempFiles() {
-        for url in stagingURLs {
+        let toRemove = stagingURLs
+        stagingURLs.removeAll()
+        for url in toRemove {
             try? FileManager.default.removeItem(at: url)
         }
-        stagingURLs.removeAll()
     }
 }

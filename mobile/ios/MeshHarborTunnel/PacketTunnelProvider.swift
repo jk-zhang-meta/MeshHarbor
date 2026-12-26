@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import Foundation
 import Network
@@ -40,12 +41,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var recentLogs: [String] = []
     private let maxLogEntries = 80
 
+    private let bridgeLock = NSLock()
     private var coreBridge: MobileCoreBridge?
+    private var isStopping = false
+    private var currentStartGen: UInt64 = 0
+    private var activeTunnelAccountID: String?
+    private var darwinObserversRegistered = false
+    private var broadcastLeaseExpiryTimer: DispatchSourceTimer?
+
     private var pathMonitor: NWPathMonitor?
     private var activeSnapshot = VpnCompiledSnapshot()
+    private let rollbackLock = NSLock()
+    private var activeSnapshotHadCompiledProfile = false
+    private var activeRollbackProfileURL: URL?
+    private var inFlightRollbackProfileURLs: [UInt64: URL] = [:]
     private var currentOverlayIP: String = AppGroupConstants.defaultOverlayFallbackIP
     private var startedAt = Date()
-    private var isStopping = false
     private var hasCompletedInitialPath = false
     private var lastPathStatus: Network.NWPath.Status?
     private var lastPathLowPower: Bool?
@@ -55,6 +66,74 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Monotonic network-settings generation owned by `stateQueue` so a late failure from an
     /// earlier `setTunnelNetworkSettings` call can NEVER roll back a newer route-mode switch (P1-19).
     private var currentSettingsGen: UInt64 = 0
+
+    deinit {
+        stopBroadcastLeaseExpiryTimer()
+        unregisterBroadcastDarwinObservers()
+    }
+
+    private func currentBridge() -> MobileCoreBridge? {
+        bridgeLock.lock()
+        defer { bridgeLock.unlock() }
+        return coreBridge
+    }
+
+    private func setBridge(_ bridge: MobileCoreBridge?) {
+        bridgeLock.lock()
+        coreBridge = bridge
+        bridgeLock.unlock()
+    }
+
+    private func takeBridge() -> MobileCoreBridge? {
+        bridgeLock.lock()
+        let b = coreBridge
+        coreBridge = nil
+        bridgeLock.unlock()
+        return b
+    }
+
+    private func isTunnelStopping() -> Bool {
+        bridgeLock.lock()
+        defer { bridgeLock.unlock() }
+        return isStopping
+    }
+
+    private func beginStartGeneration() -> UInt64 {
+        bridgeLock.lock()
+        defer { bridgeLock.unlock() }
+        isStopping = false
+        currentStartGen &+= 1
+        return currentStartGen
+    }
+
+    private func isStartGenerationActive(_ gen: UInt64) -> Bool {
+        bridgeLock.lock()
+        defer { bridgeLock.unlock() }
+        return !isStopping && currentStartGen == gen
+    }
+
+    private func markStoppingAndAdvanceStartGeneration() {
+        bridgeLock.lock()
+        isStopping = true
+        currentStartGen &+= 1
+        bridgeLock.unlock()
+    }
+
+    private static func nowMs() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
+    private func currentTunnelAccountID() -> String? {
+        bridgeLock.lock()
+        defer { bridgeLock.unlock() }
+        return activeTunnelAccountID
+    }
+
+    private func setTunnelAccountID(_ id: String?) {
+        bridgeLock.lock()
+        activeTunnelAccountID = id
+        bridgeLock.unlock()
+    }
 
     private struct SelectGroupMemberParams: Encodable {
         let group: String
@@ -95,9 +174,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - NEPacketTunnelProvider Lifecycle
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
-        isStopping = false
+        let startGen = beginStartGeneration()
         startedAt = Date()
-        appendLog("startTunnel requested")
+        appendLog("startTunnel requested (gen=\(startGen))")
 
         // 1. Resolve physical uplink interface before opening any sockets.
         refreshPhysicalInterfaceFromBSD()
@@ -119,23 +198,42 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler(error)
             return
         }
-        let snapshot = SharedSnapshotStore.shared.readVpnSnapshot() ?? VpnCompiledSnapshot()
+        let rawSnapshot = SharedSnapshotStore.shared.readVpnSnapshot()
+        let snapshot: VpnCompiledSnapshot
+        if let activeID = activeAccount?.id, !activeID.isEmpty {
+            if let rawSnapshot, rawSnapshot.belongsStrictly(toAccountID: activeID) {
+                snapshot = rawSnapshot
+            } else {
+                if rawSnapshot != nil {
+                    appendLog("Rejected ownerless or foreign-account VPN snapshot fail-closed")
+                }
+                snapshot = VpnCompiledSnapshot(activeAccountID: activeID)
+            }
+        } else {
+            // Fail closed: NEVER reuse an ownerless VPN snapshot when no authenticated account is active.
+            if rawSnapshot != nil {
+                appendLog("Rejected ownerless VPN snapshot with no active account")
+            }
+            snapshot = VpnCompiledSnapshot(activeAccountID: nil)
+        }
         activeSnapshot = snapshot
         lastSelectionSeqBySession.removeAll()
         lastSelectionProfileRev = 0
-        lastSelectionAccountID = activeAccount?.id ?? snapshot.activeAccountID
+        let resolvedAccountID = activeAccount?.id
+        lastSelectionAccountID = resolvedAccountID
+        setTunnelAccountID(resolvedAccountID)
 
         for issue in KeychainStore.shared.wireGuardKeyIssues() {
             appendLog("Keychain WG key warning for '\(issue.accountLabel)': \(issue.reason)")
         }
 
-        guard activeAccount != nil || snapshot.vpnConfig.compiledProfileJSON != nil else {
+        guard activeAccount != nil else {
             let err = NSError(
                 domain: AppGroupConstants.tunnelBundleID,
                 code: 401,
-                userInfo: [NSLocalizedDescriptionKey: "No active MeshHarbor account in Keychain or compiled VPN profile."]
+                userInfo: [NSLocalizedDescriptionKey: "No active MeshHarbor account in Keychain."]
             )
-            appendLog("startTunnel aborted: missing credentials and profile")
+            appendLog("startTunnel aborted: missing authenticated account")
             stopPathMonitoring()
             completionHandler(err)
             return
@@ -149,6 +247,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let bridge = try MobileCoreBridge(
                 storageDir: storageDir,
                 memoryProfile: .iosExtension,
+                maxClipboardEventWireBytes: AppGroupConstants.tunnelClipboardEventWireLimit,
                 protectFd: { [weak self] fd in
                     self?.protectSocketFd(fd) ?? false
                 },
@@ -158,7 +257,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             )
             // Core has loaded credentials into memory; remove transient sandbox file immediately.
             KeychainStore.shared.scrubCoreRuntimeConfig(in: storageDir)
-            self.coreBridge = bridge
+            guard isStartGenerationActive(startGen) else {
+                bridge.shutdown()
+                let cancelled = NSError(
+                    domain: AppGroupConstants.tunnelBundleID,
+                    code: Int(ECANCELED),
+                    userInfo: [NSLocalizedDescriptionKey: "Tunnel start cancelled during initialization"]
+                )
+                completionHandler(cancelled)
+                return
+            }
+            setBridge(bridge)
 
             if let account = activeAccount {
                 appendLog("Loaded Keychain profile (\(account.label)) for role=agent overlay")
@@ -172,34 +281,128 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             setTunnelNetworkSettings(settings) { [weak self] settingsError in
                 guard let self else { return }
-                if let settingsError {
-                    self.appendLog("setTunnelNetworkSettings failed: \(settingsError.localizedDescription)")
-                    self.teardownCore()
-                    completionHandler(settingsError)
-                    return
-                }
+                self.stateQueue.async { [weak self] in
+                    guard let self else { return }
+                    guard self.isStartGenerationActive(startGen), self.currentBridge() === bridge else {
+                        self.appendLog("Ignoring stale initial setTunnelNetworkSettings completion (gen=\(startGen))")
+                        let cancelled = NSError(
+                            domain: AppGroupConstants.tunnelBundleID,
+                            code: Int(ECANCELED),
+                            userInfo: [NSLocalizedDescriptionKey: "Tunnel stopped before startup completed"]
+                        )
+                        completionHandler(cancelled)
+                        return
+                    }
+                    if let settingsError {
+                        self.appendLog("setTunnelNetworkSettings failed: \(settingsError.localizedDescription)")
+                        self.teardownCore()
+                        completionHandler(settingsError)
+                        return
+                    }
 
-                // 6. Wire batched NEPacketTunnelFlow write callback BEFORE starting the VPN engine.
-                bridge.setTunWriteHandler { [weak self] packetData, ipVersion in
-                    self?.enqueueOutboundPacket(packetData, ipVersion: ipVersion)
-                }
+                    // 6. Wire batched NEPacketTunnelFlow write callback BEFORE starting the VPN engine.
+                    bridge.setTunWriteHandler { [weak self] packetData, ipVersion in
+                        self?.enqueueOutboundPacket(packetData, ipVersion: ipVersion)
+                    }
 
-                do {
-                    try bridge.startVpn(
-                        tunFd: -1,
-                        mtu: AppGroupConstants.defaultMTU,
-                        config: snapshot.vpnConfig
-                    )
-                    // Rust has compiled and loaded the profile; drop redundant JSON from Swift RAM
-                    // immediately to stay well beneath the iOS NEPacketTunnelProvider Jetsam cap!
-                    self.activeSnapshot.vpnConfig.compiledProfileJSON = nil
-                    self.appendLog("VPN engine started (mode=\(snapshot.vpnConfig.routeMode.rawValue), rev=\(snapshot.revision))")
-                    self.beginReadPacketsLoop()
-                    completionHandler(nil)
-                } catch {
-                    self.appendLog("mh_mobile_vpn_start_fd failed: \(error.localizedDescription)")
-                    self.teardownCore()
-                    completionHandler(error)
+                    do {
+                        try bridge.startVpn(
+                            tunFd: -1,
+                            mtu: AppGroupConstants.defaultMTU,
+                            config: snapshot.vpnConfig
+                        )
+                        guard self.isStartGenerationActive(startGen), self.currentBridge() === bridge else {
+                            self.appendLog("Tunnel stopped while mh_mobile_vpn_start_fd was completing (gen=\(startGen))")
+                            self.teardownCore()
+                            let cancelled = NSError(
+                                domain: AppGroupConstants.tunnelBundleID,
+                                code: Int(ECANCELED),
+                                userInfo: [NSLocalizedDescriptionKey: "Tunnel stopped during engine startup"]
+                            )
+                            completionHandler(cancelled)
+                            return
+                        }
+                        // Rust has compiled and loaded the profile; persist a disk-only rollback copy
+                        // (zero steady-state Swift RAM) and drop redundant JSON from RAM immediately
+                        // to stay well beneath the iOS NEPacketTunnelProvider Jetsam cap!
+                        let startupRollbackURL = try self.persistRollbackCompiledProfile(
+                            snapshot.vpnConfig.compiledProfileJSON,
+                            gen: 0
+                        )
+                        self.setActiveRollbackState(hadCompiledProfile: startupRollbackURL != nil, url: startupRollbackURL)
+                        self.activeSnapshot.vpnConfig.compiledProfileJSON = nil
+                        // Sync Universal Clipboard single toggle into the running tunnel core.
+                        let clipEnabled = UniversalClipboardCache.shared.isEnabled
+                        _ = try? bridge.invokeSync(
+                            method: "clipboard.config_set",
+                            paramsJSON: "{\"enabled\":\(clipEnabled ? "true" : "false"),\"skip_concealed\":true}"
+                        )
+                        // Direct tunnel Quick Drop materialization into shared App Group Downloads so
+                        // accepted offers are durably accessible to the Main App.
+                        if let qdDir = try? SharedSnapshotStore.shared.quickDropDownloadsDirectory(),
+                           let qdData = try? JSONSerialization.data(withJSONObject: ["download_dir": qdDir.path]),
+                           let qdJSON = String(data: qdData, encoding: .utf8) {
+                            _ = try? bridge.invokeSync(method: "quickdrop.config_set", paramsJSON: qdJSON)
+                        }
+
+                        // Publish tunnel ownership state while PRESERVING any active non-expired
+                        // ReplayKit Broadcast lease instead of blindly clearing it (P1-07b).
+                        // Propagate persistence errors fail-closed instead of reporting startup success.
+                        let nowMs = Self.nowMs()
+                        var activeBroadcastLease: String?
+                        _ = try SharedSnapshotStore.shared.mutateTunnelRuntimeStateThrowing { state in
+                            state.tunnelActive = true
+                            state.activeAccountID = resolvedAccountID
+                            if let liveLease = state.activeBroadcastLeaseID(nowMs: nowMs) {
+                                activeBroadcastLease = liveLease
+                            } else {
+                                state.agentWsPausedForBroadcast = false
+                                state.pausedForLeaseID = nil
+                                state.broadcastRequestingAgentWs = false
+                                state.requestedLeaseID = nil
+                                state.broadcastOwnerID = nil
+                                state.leaseExpiresAtMs = 0
+                                state.leaseHeartbeatMs = 0
+                            }
+                        }
+
+                        // If ReplayKit Broadcast already holds a live lease, yield `role=agent` WS
+                        // immediately so tunnel startup never evicts an active screen broadcast.
+                        // Fail tunnel startup if yielding fails (P1-07b).
+                        if let liveLease = activeBroadcastLease {
+                            switch self.yieldAgentWsForBroadcastOutcome(explicitLeaseID: liveLease) {
+                            case .yielded, .leaseAlreadyEndedRestored:
+                                break
+                            case .failed(let reason):
+                                throw NSError(
+                                    domain: AppGroupConstants.tunnelBundleID,
+                                    code: 409,
+                                    userInfo: [
+                                        NSLocalizedDescriptionKey: "Failed to yield role=agent WebSocket for active ReplayKit broadcast lease \(liveLease.prefix(8)): \(reason)"
+                                    ]
+                                )
+                            }
+                        }
+
+                        guard self.isStartGenerationActive(startGen) else {
+                            self.teardownCore()
+                            let cancelled = NSError(
+                                domain: AppGroupConstants.tunnelBundleID,
+                                code: Int(ECANCELED),
+                                userInfo: [NSLocalizedDescriptionKey: "Tunnel stopped before packet loop start"]
+                            )
+                            completionHandler(cancelled)
+                            return
+                        }
+                        self.registerBroadcastDarwinObservers()
+                        self.appendLog("VPN engine started (mode=\(snapshot.vpnConfig.routeMode.rawValue), rev=\(snapshot.revision))")
+                        self.beginReadPacketsLoop()
+                        completionHandler(nil)
+                    } catch {
+                        self.appendLog("mh_mobile_vpn_start_fd failed: \(error.localizedDescription)")
+                        self.teardownCore()
+                        completionHandler(error)
+                    }
                 }
             }
         } catch {
@@ -212,9 +415,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         appendLog("stopTunnel reason=\(reason.rawValue)")
         stateQueue.sync {
-            isStopping = true
+            markStoppingAndAdvanceStartGeneration()
             currentSettingsGen &+= 1
         }
+        stopBroadcastLeaseExpiryTimer()
+        unregisterBroadcastDarwinObservers()
         stopPathMonitoring()
         teardownCore()
         completionHandler()
@@ -222,14 +427,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func sleep(completionHandler: @escaping () -> Void) {
         appendLog("Device entering sleep — switching engine to low-power mode")
-        _ = coreBridge?.rebindNetwork(lowPower: true)
+        _ = currentBridge()?.rebindNetwork(lowPower: true)
         completionHandler()
     }
 
     override func wake() {
         appendLog("Device woke — rebinding active uplink")
         refreshPhysicalInterfaceFromBSD()
-        _ = coreBridge?.rebindNetwork(lowPower: false)
+        _ = currentBridge()?.rebindNetwork(lowPower: false)
     }
 
     // MARK: - Main App IPC (`handleAppMessage`)
@@ -288,26 +493,269 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             case .rebindNetwork:
                 self.refreshPhysicalInterfaceFromBSD()
-                _ = self.coreBridge?.rebindNetwork(lowPower: false)
+                _ = self.currentBridge()?.rebindNetwork(lowPower: false)
                 reply(TunnelIPCResponse(ok: true, status: self.fetchLiveStatus()))
 
             case .getDiagnostics:
                 let diag = self.collectDiagnostics()
                 reply(TunnelIPCResponse(ok: true, status: diag.status, diagnostics: diag))
+
+            case .syncClipboardConfig:
+                let enabled = request.clipboardEnabled ?? UniversalClipboardCache.shared.isEnabled
+                UniversalClipboardCache.shared.isEnabled = enabled
+                if let bridge = self.currentBridge() {
+                    _ = try? bridge.invokeSync(
+                        method: "clipboard.config_set",
+                        paramsJSON: "{\"enabled\":\(enabled ? "true" : "false"),\"skip_concealed\":true}"
+                    )
+                }
+                self.appendLog("Universal Clipboard sync toggle updated (enabled=\(enabled))")
+                reply(TunnelIPCResponse(ok: true, status: self.fetchLiveStatus()))
+
+            case .clearClipboard:
+                self.handleClearClipboard(reply: reply)
+
+            case .yieldAgentWs:
+                let ok = self.yieldAgentWsForBroadcast(explicitLeaseID: request.clientSessionID)
+                reply(TunnelIPCResponse(
+                    ok: ok,
+                    error: ok ? nil : "Tunnel failed to yield agent WebSocket",
+                    status: self.fetchLiveStatus()
+                ))
+
+            case .resumeAgentWs:
+                let ok = self.resumeAgentWsAfterBroadcast(expectedLeaseID: request.clientSessionID)
+                reply(TunnelIPCResponse(
+                    ok: ok,
+                    error: ok ? nil : "Tunnel failed to resume agent WebSocket",
+                    status: self.fetchLiveStatus()
+                ))
+
+            case .respondQuickDrop:
+                guard let transferID = request.transferID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !transferID.isEmpty,
+                      let accept = request.acceptQuickDrop else {
+                    reply(TunnelIPCResponse(ok: false, error: "Missing transferID or acceptQuickDrop"))
+                    return
+                }
+                self.handleRespondQuickDrop(
+                    transferID: transferID,
+                    accept: accept,
+                    accountID: request.accountID,
+                    targetDeviceID: request.targetDeviceID,
+                    kind: request.quickDropKind,
+                    reply: reply
+                )
             }
         }
     }
 
     // MARK: - IPC Command Implementations
 
+    private struct RpcOkResult: Decodable {
+        let ok: Bool?
+        let updated: Bool?
+        let error: String?
+    }
+
+    private struct OverlayDisconnectResult: Decodable {
+        let ok: Bool?
+        let stopped: Bool?
+        let error: String?
+    }
+
+    private struct OverlayConnectResult: Decodable {
+        let ok: Bool?
+        let started: Bool?
+        let error: String?
+    }
+
+    private func handleClearClipboard(reply: @escaping (TunnelIPCResponse) -> Void) {
+        var errors: [String] = []
+        if let bridge = currentBridge() {
+            do {
+                let raw = try bridge.invokeSync(method: "clipboard.clear", paramsJSON: "{}")
+                let decoded = try MobileCoreBridge.decodeEnvelopeOrDirect(
+                    raw,
+                    method: "clipboard.clear",
+                    as: RpcOkResult.self
+                )
+                if decoded.ok == false {
+                    errors.append(decoded.error ?? "clipboard.clear returned ok=false")
+                } else if let err = decoded.error, !err.isEmpty {
+                    errors.append(err)
+                }
+            } catch {
+                errors.append("tunnel native clipboard.clear failed: \(error.localizedDescription)")
+            }
+        } else {
+            errors.append("tunnel native bridge is unavailable; tunnel clipboard ring was not cleared")
+        }
+        do {
+            try UniversalClipboardCache.shared.clear()
+        } catch {
+            errors.append("shared clipboard cache clear failed: \(error.localizedDescription)")
+        }
+        if !errors.isEmpty {
+            let msg = errors.joined(separator: "; ")
+            appendLog("Tunnel clearClipboard failed: \(msg)")
+            reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus()))
+        } else {
+            appendLog("Cleared tunnel native clipboard ring & App Group cache")
+            reply(TunnelIPCResponse(ok: true, status: fetchLiveStatus()))
+        }
+    }
+
+    private func handleRespondQuickDrop(
+        transferID: String,
+        accept: Bool,
+        accountID: String?,
+        targetDeviceID: String?,
+        kind: String?,
+        reply: @escaping (TunnelIPCResponse) -> Void
+    ) {
+        guard !isTunnelStopping(), let bridge = currentBridge() else {
+            reply(TunnelIPCResponse(ok: false, error: "VPN engine not running"))
+            return
+        }
+        guard let tunnelAccID = currentTunnelAccountID(), !tunnelAccID.isEmpty else {
+            reply(TunnelIPCResponse(ok: false, error: "Tunnel has no authenticated active account"))
+            return
+        }
+        let reqAcc = accountID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let reqAcc, !reqAcc.isEmpty, reqAcc != tunnelAccID {
+            reply(TunnelIPCResponse(ok: false, error: "Quick Drop request account does not match active tunnel account"))
+            return
+        }
+        guard KeychainStore.shared.activeAccountID() == tunnelAccID else {
+            reply(TunnelIPCResponse(ok: false, error: "Active account changed before Quick Drop response"))
+            return
+        }
+
+        // Confirm this tunnel core actually holds the buffered incoming offer BEFORE forwarding
+        // either accept OR reject so untracked or foreign-account offers never reach core (P1-14b).
+        do {
+            let cfgRaw = try bridge.invokeSync(method: "quickdrop.config_get", paramsJSON: "{}")
+            let cfg = try MobileCoreBridge.decodeEnvelopeOrDirect(
+                cfgRaw,
+                method: "quickdrop.config_get",
+                as: QuickDropConfig.self
+            )
+            guard let trackedOffer = cfg.pendingRequests.first(where: { $0.transferID == transferID }) else {
+                let actionWord = accept ? "accept" : "reject"
+                let msg = "Quick Drop offer '\(transferID.prefix(8))' is not tracked in the VPN tunnel; cannot \(actionWord)."
+                appendLog("Rejected untracked Quick Drop \(actionWord) for \(transferID.prefix(8))")
+                reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus()))
+                return
+            }
+            if let offerAcc = trackedOffer.accountID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !offerAcc.isEmpty,
+               offerAcc != tunnelAccID {
+                let msg = "Quick Drop offer '\(transferID.prefix(8))' belongs to a different account"
+                appendLog("Rejected foreign-account Quick Drop response for \(transferID.prefix(8))")
+                reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus()))
+                return
+            }
+        } catch {
+            let msg = "Failed to verify Quick Drop offer state in tunnel: \(error.localizedDescription)"
+            appendLog(msg)
+            reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus()))
+            return
+        }
+
+        var params: [String: Any] = [
+            "transfer_id": transferID,
+            "accept": accept
+        ]
+        if let targetDeviceID, !targetDeviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            params["target_device_id"] = targetDeviceID
+        }
+        if let kind, !kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            params["kind"] = kind
+        }
+
+        do {
+            let paramsData = try JSONSerialization.data(withJSONObject: params)
+            let paramsJSON = String(data: paramsData, encoding: .utf8) ?? "{}"
+            let raw = try bridge.invokeSync(method: "quickdrop.respond", paramsJSON: paramsJSON)
+            let result = try MobileCoreBridge.decodeEnvelopeOrDirect(
+                raw,
+                method: "quickdrop.respond",
+                as: QuickDropTransferResult.self
+            )
+            let st = result.status.lowercased()
+            if !result.ok || st == "failed" || (result.error?.isEmpty == false) {
+                let msg = result.error ?? "Tunnel quickdrop.respond failed (status=\(result.status))"
+                appendLog("Quick Drop respond(\(transferID.prefix(8)), accept=\(accept)) failed: \(msg)")
+                reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus(), quickDropResult: result))
+                return
+            }
+
+            if accept {
+                if st == "completed" {
+                    let hasSavedFile = !(result.savedPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    let hasText = result.text != nil
+                    guard hasSavedFile || hasText else {
+                        let msg = "Quick Drop completed without materialized file path or verified text"
+                        appendLog("Quick Drop accept(\(transferID.prefix(8))) rejected: \(msg)")
+                        reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus(), quickDropResult: result))
+                        return
+                    }
+                    try SharedSnapshotStore.shared.removePendingQuickDropRequest(transferID: transferID)
+                    postDarwinNotification(AppGroupConstants.darwinNotifyQuickDropUpdated)
+                    appendLog("Quick Drop offer \(transferID.prefix(8)) materialized in tunnel")
+                } else if st == "sending" {
+                    // Chunked transfer accepted and now awaiting chunks; keep pending record updated until terminal status.
+                    let existing = SharedSnapshotStore.shared
+                        .readPendingQuickDropRequests(forAccountID: tunnelAccID)
+                        .first(where: { $0.transferID == transferID })
+                    if var req = existing {
+                        req.status = "sending"
+                        try SharedSnapshotStore.shared.upsertPendingQuickDropRequest(req)
+                        postDarwinNotification(AppGroupConstants.darwinNotifyQuickDropUpdated)
+                    }
+                    appendLog("Quick Drop chunked offer \(transferID.prefix(8)) accepted; awaiting chunks")
+                } else {
+                    let msg = "Unexpected Quick Drop accept status '\(result.status)'"
+                    appendLog(msg)
+                    reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus(), quickDropResult: result))
+                    return
+                }
+            } else {
+                try SharedSnapshotStore.shared.removePendingQuickDropRequest(transferID: transferID)
+                postDarwinNotification(AppGroupConstants.darwinNotifyQuickDropUpdated)
+                appendLog("Quick Drop offer \(transferID.prefix(8)) rejected in tunnel")
+            }
+
+            reply(TunnelIPCResponse(ok: true, status: fetchLiveStatus(), quickDropResult: result))
+        } catch {
+            let msg = error.localizedDescription
+            appendLog("Quick Drop respond(\(transferID.prefix(8))) error: \(msg)")
+            reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus()))
+        }
+    }
+
     private func handleReloadSnapshot(reply: @escaping (TunnelIPCResponse) -> Void) {
-        guard let latest = SharedSnapshotStore.shared.readVpnSnapshot() else {
-            // Snapshot invalidated (e.g. logout) — stop tunnel cleanly.
-            appendLog("Snapshot invalidated; stopping tunnel")
+        guard let latest = SharedSnapshotStore.shared.readVpnSnapshot(),
+              latest.belongsStrictly(toAccountID: KeychainStore.shared.activeAccountID()) else {
+            // Snapshot invalidated or ownerless/foreign (e.g. logout) — stop tunnel cleanly.
+            appendLog("Snapshot invalidated or ownerless; stopping tunnel")
             reply(TunnelIPCResponse(ok: false, error: "VPN snapshot invalidated"))
             cancelTunnelWithError(nil)
             return
         }
+
+        guard let bridge = currentBridge() else {
+            reply(TunnelIPCResponse(ok: false, error: "VPN engine not running"))
+            return
+        }
+
+        let previousSnapshot = activeSnapshot
+        let (previousHadCompiledProfile, previousRollbackURL) = snapshotActiveRollbackState()
+        let previousSelectionSeq = lastSelectionSeqBySession
+        let previousSelectionProfileRev = lastSelectionProfileRev
+        let previousSelectionAccountID = lastSelectionAccountID
+        let previousTunnelAccountID = currentTunnelAccountID()
 
         let accountChanged = latest.activeAccountID != activeSnapshot.activeAccountID
         let routingChanged =
@@ -315,43 +763,225 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             || latest.vpnConfig.ipv6Policy != activeSnapshot.vpnConfig.ipv6Policy
             || latest.magicDomain != activeSnapshot.magicDomain
 
+        // Persist the incoming compiled profile on disk BEFORE updating the engine so
+        // any later rollback can always restore the full `compiledProfileJSON` with zero
+        // steady-state Swift RAM overhead (P1-09a).
+        let candidateGen = currentSettingsGen &+ 1
+        let newRollbackURL: URL?
+        do {
+            newRollbackURL = try persistRollbackCompiledProfile(
+                latest.vpnConfig.compiledProfileJSON,
+                gen: candidateGen
+            )
+        } catch {
+            let msg = "Failed to stage rollback VPN profile rev=\(latest.revision): \(error.localizedDescription)"
+            appendLog(msg)
+            reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus()))
+            return
+        }
+
+        do {
+            let cfgData = try JSONEncoder().encode(latest.vpnConfig)
+            let cfgJSON = String(data: cfgData, encoding: .utf8) ?? "{}"
+            let raw = try bridge.invokeSync(method: "vpn.update_config", paramsJSON: cfgJSON)
+            let decoded = try MobileCoreBridge.decodeEnvelopeOrDirect(
+                raw,
+                method: "vpn.update_config",
+                as: RpcOkResult.self
+            )
+            guard decoded.ok != false, decoded.updated == true else {
+                removeRollbackFileIfUnreferenced(newRollbackURL)
+                let msg = decoded.error ?? "Engine did not confirm vpn.update_config (updated != true)"
+                appendLog("Reload snapshot rev=\(latest.revision) rejected: \(msg)")
+                reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus()))
+                return
+            }
+        } catch {
+            removeRollbackFileIfUnreferenced(newRollbackURL)
+            appendLog("Reload snapshot rev=\(latest.revision) failed: \(error.localizedDescription)")
+            reply(TunnelIPCResponse(ok: false, error: error.localizedDescription, status: fetchLiveStatus()))
+            return
+        }
+
+        // Advance `currentSettingsGen` unconditionally on EVERY committed reload (including
+        // non-routing reloads) so an earlier pending `setTunnelNetworkSettings` failure can
+        // NEVER overwrite a newer successful configuration update (P1-09a).
+        currentSettingsGen = candidateGen
+        let gen = currentSettingsGen
+
         activeSnapshot = latest
+        activeSnapshot.vpnConfig.compiledProfileJSON = nil
+        setActiveRollbackState(hadCompiledProfile: newRollbackURL != nil, url: newRollbackURL)
         if accountChanged {
             lastSelectionSeqBySession.removeAll()
             lastSelectionProfileRev = 0
             lastSelectionAccountID = latest.activeAccountID
+            setTunnelAccountID(latest.activeAccountID)
         }
-
-        if let bridge = coreBridge,
-           let cfgData = try? JSONEncoder().encode(latest.vpnConfig),
-           let cfgJSON = String(data: cfgData, encoding: .utf8) {
-            _ = try? bridge.invokeSync(method: "vpn.update_config", paramsJSON: cfgJSON)
-            activeSnapshot.vpnConfig.compiledProfileJSON = nil
-            appendLog("Reloaded compiled VPN snapshot rev=\(latest.revision)")
-        }
+        appendLog("Reloaded compiled VPN snapshot rev=\(latest.revision)")
 
         if routingChanged {
-            currentSettingsGen &+= 1
-            let gen = currentSettingsGen
+            registerInFlightRollbackURL(previousRollbackURL, forGen: gen)
             let newSettings = buildNetworkSettings(overlayIP: currentOverlayIP, snapshot: latest)
             setTunnelNetworkSettings(newSettings) { [weak self] err in
                 guard let self else { return }
                 self.stateQueue.async { [weak self] in
                     guard let self else { return }
+                    self.unregisterInFlightRollbackURL(forGen: gen)
                     if let err {
-                        if gen == self.currentSettingsGen {
-                            self.appendLog("Failed to update network settings: \(err.localizedDescription)")
+                        let isCurrent = !self.isTunnelStopping() && gen == self.currentSettingsGen
+                        if isCurrent {
+                            // P1-09a: Load, encode, and submit the FULL previous `compiledProfileJSON`
+                            // inside a single `autoreleasepool` so peak temporary allocations stay
+                            // strictly bounded inside the 50 MiB PacketTunnel budget.
+                            let rollbackError: String? = autoreleasepool {
+                                var revertConfig = previousSnapshot.vpnConfig
+                                if previousHadCompiledProfile {
+                                    do {
+                                        revertConfig.compiledProfileJSON = try self.loadRollbackCompiledProfile(
+                                            from: previousRollbackURL
+                                        )
+                                    } catch {
+                                        return "Failed to load previous compiled VPN profile: \(error.localizedDescription)"
+                                    }
+                                }
+                                guard let liveBridge = self.currentBridge() else {
+                                    return "VPN engine unavailable during rollback"
+                                }
+                                do {
+                                    let revertData = try JSONEncoder().encode(revertConfig)
+                                    let revertJSON = String(data: revertData, encoding: .utf8) ?? "{}"
+                                    let revertRaw = try liveBridge.invokeSync(method: "vpn.update_config", paramsJSON: revertJSON)
+                                    let revertDecoded = try MobileCoreBridge.decodeEnvelopeOrDirect(
+                                        revertRaw,
+                                        method: "vpn.update_config",
+                                        as: RpcOkResult.self
+                                    )
+                                    if revertDecoded.ok == false || revertDecoded.updated != true {
+                                        return revertDecoded.error
+                                            ?? "Engine did not confirm rollback vpn.update_config (updated != true)"
+                                    }
+                                    return nil
+                                } catch {
+                                    return error.localizedDescription
+                                }
+                            }
+                            if let rollbackError {
+                                // Rollback did NOT confirm previous config in core; retain active
+                                // snapshot state honestly and surface the combined error.
+                                self.removeRollbackFileIfUnreferenced(previousRollbackURL)
+                                let combined = "Failed to update network settings: \(err.localizedDescription); core config rollback failed: \(rollbackError)"
+                                self.appendLog(combined)
+                                reply(TunnelIPCResponse(ok: false, error: combined, status: self.fetchLiveStatus()))
+                            } else {
+                                self.activeSnapshot = previousSnapshot
+                                self.setActiveRollbackState(
+                                    hadCompiledProfile: previousHadCompiledProfile,
+                                    url: previousRollbackURL
+                                )
+                                if accountChanged {
+                                    self.lastSelectionSeqBySession = previousSelectionSeq
+                                    self.lastSelectionProfileRev = previousSelectionProfileRev
+                                    self.lastSelectionAccountID = previousSelectionAccountID
+                                    self.setTunnelAccountID(previousTunnelAccountID)
+                                }
+                                self.removeRollbackFileIfUnreferenced(newRollbackURL)
+                                self.appendLog("Failed to update network settings: \(err.localizedDescription) (rolled back activeSnapshot & full core config to rev=\(previousSnapshot.revision))")
+                                reply(TunnelIPCResponse(ok: false, error: err.localizedDescription, status: self.fetchLiveStatus()))
+                            }
                         } else {
+                            self.removeRollbackFileIfUnreferenced(previousRollbackURL)
+                            self.removeRollbackFileIfUnreferenced(newRollbackURL)
                             self.appendLog("Stale reloadSnapshot settings error ignored (gen=\(gen), current=\(self.currentSettingsGen)): \(err.localizedDescription)")
+                            reply(TunnelIPCResponse(ok: false, error: err.localizedDescription, status: self.fetchLiveStatus()))
                         }
-                        reply(TunnelIPCResponse(ok: false, error: err.localizedDescription, status: self.fetchLiveStatus()))
                     } else {
+                        self.removeRollbackFileIfUnreferenced(previousRollbackURL)
                         reply(TunnelIPCResponse(ok: true, status: self.fetchLiveStatus()))
                     }
                 }
             }
         } else {
+            removeRollbackFileIfUnreferenced(previousRollbackURL)
             reply(TunnelIPCResponse(ok: true, status: fetchLiveStatus()))
+        }
+    }
+
+    private func snapshotActiveRollbackState() -> (Bool, URL?) {
+        rollbackLock.lock()
+        defer { rollbackLock.unlock() }
+        return (activeSnapshotHadCompiledProfile, activeRollbackProfileURL)
+    }
+
+    private func setActiveRollbackState(hadCompiledProfile: Bool, url: URL?) {
+        rollbackLock.lock()
+        activeSnapshotHadCompiledProfile = hadCompiledProfile
+        activeRollbackProfileURL = url
+        rollbackLock.unlock()
+    }
+
+    private func registerInFlightRollbackURL(_ url: URL?, forGen gen: UInt64) {
+        guard let url else { return }
+        rollbackLock.lock()
+        inFlightRollbackProfileURLs[gen] = url
+        rollbackLock.unlock()
+    }
+
+    private func unregisterInFlightRollbackURL(forGen gen: UInt64) {
+        rollbackLock.lock()
+        inFlightRollbackProfileURLs.removeValue(forKey: gen)
+        rollbackLock.unlock()
+    }
+
+    private func persistRollbackCompiledProfile(_ json: String?, gen: UInt64) throws -> URL? {
+        guard let json, !json.isEmpty else { return nil }
+        let dir = AppGroupConstants.coreStorageDirectory(scope: "tunnel")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("rollback-profile-\(gen).json", isDirectory: false)
+        let data = Data(json.utf8)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        return url
+    }
+
+    private func loadRollbackCompiledProfile(from url: URL?) throws -> String {
+        guard let url else {
+            throw NSError(
+                domain: AppGroupConstants.tunnelBundleID,
+                code: Int(ENOENT),
+                userInfo: [NSLocalizedDescriptionKey: "Missing rollback compiled VPN profile path"]
+            )
+        }
+        let data = try Data(contentsOf: url)
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+            throw NSError(
+                domain: AppGroupConstants.tunnelBundleID,
+                code: Int(EINVAL),
+                userInfo: [NSLocalizedDescriptionKey: "Rollback compiled VPN profile is empty or invalid UTF-8"]
+            )
+        }
+        return text
+    }
+
+    private func removeRollbackFileIfUnreferenced(_ url: URL?) {
+        guard let url else { return }
+        rollbackLock.lock()
+        let stillReferenced = (activeRollbackProfileURL == url) || inFlightRollbackProfileURLs.values.contains(url)
+        rollbackLock.unlock()
+        if stillReferenced { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func purgeAllRollbackProfileFiles() {
+        rollbackLock.lock()
+        activeRollbackProfileURL = nil
+        activeSnapshotHadCompiledProfile = false
+        inFlightRollbackProfileURLs.removeAll()
+        rollbackLock.unlock()
+        let dir = AppGroupConstants.coreStorageDirectory(scope: "tunnel")
+        if let entries = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for entry in entries where entry.lastPathComponent.hasPrefix("rollback-profile-") {
+                try? FileManager.default.removeItem(at: entry)
+            }
         }
     }
 
@@ -376,7 +1006,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func handleSetRouteMode(_ mode: RouteMode, reply: @escaping (TunnelIPCResponse) -> Void) {
-        guard let bridge = coreBridge else {
+        guard let bridge = currentBridge() else {
             reply(TunnelIPCResponse(ok: false, error: "Engine not running"))
             return
         }
@@ -415,13 +1045,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // can NEVER undo a newer successful route-mode change!
             self.stateQueue.async { [weak self] in
                 guard let self else { return }
-                let isCurrent = !self.isStopping && gen == self.currentSettingsGen
+                let isCurrent = !self.isTunnelStopping() && gen == self.currentSettingsGen
                 if let err {
                     if isCurrent {
                         self.activeSnapshot.vpnConfig.routeMode = prevMode
                         if let revertData = try? JSONEncoder().encode(SetRouteModeParams(routeMode: prevMode.rawValue)),
                            let revertJSON = String(data: revertData, encoding: .utf8) {
-                            _ = try? self.coreBridge?.invokeSync(method: "vpn.set_route_mode", paramsJSON: revertJSON)
+                            _ = try? self.currentBridge()?.invokeSync(method: "vpn.set_route_mode", paramsJSON: revertJSON)
                         }
                         self.appendLog("setRouteMode(\(mode.rawValue)) settings error: \(err.localizedDescription)")
                     } else {
@@ -495,7 +1125,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        guard let bridge = coreBridge else {
+        guard let bridge = currentBridge() else {
             reply(TunnelIPCResponse(ok: false, error: "Engine not running"))
             return
         }
@@ -583,7 +1213,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func handleUrlTest(group: String, reply: @escaping (TunnelIPCResponse) -> Void) {
-        guard let bridge = coreBridge else {
+        guard let bridge = currentBridge() else {
             reply(TunnelIPCResponse(ok: false, error: "Engine not running"))
             return
         }
@@ -600,16 +1230,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func fetchLiveStatus() -> EngineStatusSnapshot {
-        guard let bridge = coreBridge,
+        let bridge = currentBridge()
+        guard let bridge,
               let raw = try? bridge.invokeSync(method: "vpn.status", paramsJSON: "{}"),
               let decoded = try? MobileCoreBridge.decodeEnvelopeOrDirect(
                 raw,
                 method: "vpn.status",
                 as: EngineStatusSnapshot.self
               ) else {
+            let stopping = isTunnelStopping()
             return EngineStatusSnapshot(
-                connected: coreBridge != nil && !isStopping,
-                phase: isStopping ? "stopping" : "running",
+                connected: bridge != nil && !stopping,
+                phase: stopping ? "stopping" : "running",
                 selfOverlayIP: currentOverlayIP,
                 routeMode: activeSnapshot.vpnConfig.routeMode.rawValue,
                 activeExitOrProxy: activeSnapshot.vpnConfig.activeOutbound
@@ -663,7 +1295,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var shouldSchedule = false
 
         egressLock.lock()
-        if !isStopping {
+        if !isTunnelStopping() {
             while !egressPackets.isEmpty
                 && (egressPackets.count >= Self.maxOutboundQueuePackets
                     || (egressQueuedBytes + pktLen) > Self.maxOutboundQueueBytes) {
@@ -698,7 +1330,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         while true {
             egressLock.lock()
-            if isStopping || egressPackets.isEmpty {
+            if isTunnelStopping() || egressPackets.isEmpty {
                 egressPackets.removeAll(keepingCapacity: false)
                 egressProtocols.removeAll(keepingCapacity: false)
                 egressQueuedBytes = 0
@@ -744,8 +1376,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func beginReadPacketsLoop() {
         packetFlow.readPackets { [weak self] packets, _ in
-            guard let self, !self.isStopping else { return }
-            if let bridge = self.coreBridge {
+            guard let self, !self.isTunnelStopping() else { return }
+            if let bridge = self.currentBridge() {
                 autoreleasepool {
                     for packet in packets where !packet.isEmpty {
                         _ = bridge.pushTunnelPacket(packet)
@@ -894,7 +1526,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startPathMonitoring() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self, !self.isStopping else { return }
+            guard let self, !self.isTunnelStopping() else { return }
             let physical = path.availableInterfaces.first { iface in
                 let name = iface.name
                 let isTunnel = name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("lo")
@@ -930,7 +1562,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.lastPathStatus = path.status
                 self.lastPathLowPower = lowPower
                 self.appendLog("Network path changed: \(previousName) -> \(currentName) (status=\(path.status), lowPower=\(lowPower))")
-                _ = self.coreBridge?.rebindNetwork(lowPower: lowPower)
+                _ = self.currentBridge()?.rebindNetwork(lowPower: lowPower)
             }
         }
         monitor.start(queue: pathQueue)
@@ -980,60 +1612,568 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    // MARK: - ReplayKit Broadcast Agent-WS Ownership Coordination
+
+    private static let darwinBroadcastAcquireCallback: CFNotificationCallback = { _, observer, _, _, _ in
+        guard let observer else { return }
+        let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(observer).takeUnretainedValue()
+        provider.stateQueue.async { [weak provider] in
+            _ = provider?.yieldAgentWsForBroadcast()
+        }
+    }
+
+    private static let darwinBroadcastReleaseCallback: CFNotificationCallback = { _, observer, _, _, _ in
+        guard let observer else { return }
+        let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(observer).takeUnretainedValue()
+        provider.stateQueue.async { [weak provider] in
+            _ = provider?.resumeAgentWsAfterBroadcast()
+        }
+    }
+
+    private func registerBroadcastDarwinObservers() {
+        bridgeLock.lock()
+        guard !darwinObserversRegistered else {
+            bridgeLock.unlock()
+            return
+        }
+        darwinObserversRegistered = true
+        bridgeLock.unlock()
+
+        guard let center = CFNotificationCenterGetDarwinNotifyCenter() else { return }
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            Self.darwinBroadcastAcquireCallback,
+            AppGroupConstants.darwinNotifyBroadcastAcquireAgentWs as CFString,
+            nil,
+            .deliverImmediately
+        )
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            Self.darwinBroadcastReleaseCallback,
+            AppGroupConstants.darwinNotifyBroadcastReleaseAgentWs as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    private func unregisterBroadcastDarwinObservers() {
+        bridgeLock.lock()
+        guard darwinObserversRegistered else {
+            bridgeLock.unlock()
+            return
+        }
+        darwinObserversRegistered = false
+        bridgeLock.unlock()
+
+        guard let center = CFNotificationCenterGetDarwinNotifyCenter() else { return }
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterRemoveObserver(
+            center,
+            observer,
+            CFNotificationName(rawValue: AppGroupConstants.darwinNotifyBroadcastAcquireAgentWs as CFString),
+            nil
+        )
+        CFNotificationCenterRemoveObserver(
+            center,
+            observer,
+            CFNotificationName(rawValue: AppGroupConstants.darwinNotifyBroadcastReleaseAgentWs as CFString),
+            nil
+        )
+    }
+
+    private func postDarwinNotification(_ name: String) {
+        guard let center = CFNotificationCenterGetDarwinNotifyCenter() else { return }
+        CFNotificationCenterPostNotification(center, CFNotificationName(rawValue: name as CFString), nil, nil, true)
+    }
+
+    private enum BroadcastYieldOutcome {
+        case yielded
+        case leaseAlreadyEndedRestored
+        case failed(String)
+    }
+
+    private func startBroadcastLeaseExpiryTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: stateQueue)
+        timer.schedule(deadline: .now() + .seconds(5), repeating: .seconds(5), leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            self?.checkBroadcastLeaseExpiry()
+        }
+        bridgeLock.lock()
+        let old = broadcastLeaseExpiryTimer
+        let stopping = isStopping
+        if !stopping {
+            broadcastLeaseExpiryTimer = timer
+        }
+        bridgeLock.unlock()
+        old?.cancel()
+        if stopping {
+            timer.cancel()
+        } else {
+            timer.resume()
+        }
+    }
+
+    private func stopBroadcastLeaseExpiryTimer() {
+        bridgeLock.lock()
+        let timer = broadcastLeaseExpiryTimer
+        broadcastLeaseExpiryTimer = nil
+        bridgeLock.unlock()
+        timer?.cancel()
+    }
+
+    /// Periodic 5s watchdog (P1-07d) armed only while the tunnel overlay is yielded to ReplayKit.
+    /// Automatically restores `role=agent` WebSocket if ReplayKit crashed or exited without posting
+    /// a release notification once `leaseExpiresAtMs` elapses or `broadcastOwnerID` is cleared.
+    private func checkBroadcastLeaseExpiry() {
+        guard !isTunnelStopping(), currentBridge() != nil else {
+            stopBroadcastLeaseExpiryTimer()
+            return
+        }
+        let currentState: TunnelRuntimeState
+        do {
+            currentState = (try SharedSnapshotStore.shared.readTunnelRuntimeStateThrowing()) ?? TunnelRuntimeState()
+        } catch {
+            appendLog("Broadcast lease expiry check failed to read runtime state: \(error.localizedDescription)")
+            return
+        }
+        guard currentState.agentWsPausedForBroadcast else {
+            stopBroadcastLeaseExpiryTimer()
+            return
+        }
+        let nowMs = Self.nowMs()
+        if currentState.activeBroadcastLeaseID(nowMs: nowMs) == nil || currentState.broadcastOwnerID == nil {
+            appendLog("Broadcast lease expired or cleared without release notification — auto-resuming role=agent WebSocket")
+            if resumeAgentWsAfterBroadcast() {
+                stopBroadcastLeaseExpiryTimer()
+            }
+        }
+    }
+
+    private func yieldAgentWsForBroadcast(explicitLeaseID: String? = nil) -> Bool {
+        if case .yielded = yieldAgentWsForBroadcastOutcome(explicitLeaseID: explicitLeaseID) {
+            return true
+        }
+        return false
+    }
+
+    private func yieldAgentWsForBroadcastOutcome(explicitLeaseID: String? = nil) -> BroadcastYieldOutcome {
+        guard !isTunnelStopping(), let bridge = currentBridge() else {
+            return .failed("VPN engine not running")
+        }
+
+        let nowMs = Self.nowMs()
+        let currentState: TunnelRuntimeState
+        do {
+            currentState = (try SharedSnapshotStore.shared.readTunnelRuntimeStateThrowing()) ?? TunnelRuntimeState()
+        } catch {
+            let msg = "failed to read runtime state: \(error.localizedDescription)"
+            appendLog("yieldAgentWsForBroadcast \(msg)")
+            return .failed(msg)
+        }
+
+        let targetLeaseID: String
+        let requiresMatchingPendingRequest: Bool
+        if let explicit = explicitLeaseID?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            // P1-07c: Verify the explicit lease is still actively owned and unexpired before disconnecting overlay.
+            guard currentState.broadcastOwnerID == explicit,
+                  currentState.leaseExpiresAtMs > nowMs else {
+                appendLog("Explicit broadcast lease \(explicit.prefix(8)) already ended or expired before yield")
+                return .leaseAlreadyEndedRestored
+            }
+            targetLeaseID = explicit
+            requiresMatchingPendingRequest = false
+        } else {
+            guard currentState.broadcastRequestingAgentWs,
+                  let requested = currentState.requestedLeaseID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !requested.isEmpty,
+                  currentState.broadcastOwnerID == requested,
+                  currentState.leaseExpiresAtMs > nowMs else {
+                appendLog("Ignored stale or expired broadcast acquireAgentWs notification")
+                return .failed("stale or expired broadcast lease request")
+            }
+            targetLeaseID = requested
+            requiresMatchingPendingRequest = true
+        }
+
+        if currentState.agentWsPausedForBroadcast
+            && currentState.pausedForLeaseID == targetLeaseID
+            && currentState.broadcastOwnerID == targetLeaseID
+            && currentState.leaseExpiresAtMs > nowMs {
+            startBroadcastLeaseExpiryTimer()
+            postDarwinNotification(AppGroupConstants.darwinNotifyTunnelAgentWsYielded)
+            return .yielded
+        }
+
+        do {
+            let raw = try bridge.invokeSync(method: "overlay.disconnect", paramsJSON: "{}")
+            let decoded = try MobileCoreBridge.decodeEnvelopeOrDirect(
+                raw,
+                method: "overlay.disconnect",
+                as: OverlayDisconnectResult.self
+            )
+            guard decoded.ok != false, decoded.stopped == true else {
+                let msg = decoded.error ?? "overlay.disconnect did not confirm stopped=true"
+                appendLog("yieldAgentWsForBroadcast rejected by engine: \(msg)")
+                return .failed(msg)
+            }
+        } catch {
+            let msg = "overlay.disconnect failed: \(error.localizedDescription)"
+            appendLog("yieldAgentWsForBroadcast \(msg)")
+            return .failed(msg)
+        }
+
+        var leaseNoLongerValidInFlight = false
+        do {
+            _ = try SharedSnapshotStore.shared.mutateTunnelRuntimeStateThrowing { state in
+                let commitNow = Self.nowMs()
+                if requiresMatchingPendingRequest {
+                    let stillRequested = state.broadcastRequestingAgentWs
+                        && state.requestedLeaseID == targetLeaseID
+                        && state.broadcastOwnerID == targetLeaseID
+                        && state.leaseExpiresAtMs > commitNow
+                    if !stillRequested {
+                        leaseNoLongerValidInFlight = true
+                        return
+                    }
+                } else {
+                    // P1-07c: Re-validate lease ownership under lock at commit time even for
+                    // explicit startup/IPC leases so a finished broadcast lease is NEVER resurrected!
+                    let stillOwned = state.broadcastOwnerID == targetLeaseID
+                        && state.leaseExpiresAtMs > commitNow
+                    if !stillOwned {
+                        leaseNoLongerValidInFlight = true
+                        return
+                    }
+                }
+                state.tunnelActive = true
+                state.agentWsPausedForBroadcast = true
+                state.pausedForLeaseID = targetLeaseID
+                state.broadcastOwnerID = targetLeaseID
+                state.broadcastRequestingAgentWs = false
+                state.requestedLeaseID = nil
+            }
+        } catch {
+            let msg = "failed to commit lease state: \(error.localizedDescription)"
+            appendLog("yieldAgentWsForBroadcast \(msg)")
+            _ = reconnectOverlayWithKeychainCredentials(bridge: bridge)
+            return .failed(msg)
+        }
+
+        if leaseNoLongerValidInFlight {
+            appendLog("Broadcast lease \(targetLeaseID.prefix(8)) ended or expired before yield commit — restoring overlay immediately")
+            if reconnectOverlayWithKeychainCredentials(bridge: bridge) {
+                return .leaseAlreadyEndedRestored
+            }
+            return .failed("broadcast lease ended in flight and overlay reconnect failed")
+        }
+
+        startBroadcastLeaseExpiryTimer()
+        appendLog("Yielded role=agent WebSocket to ReplayKit Broadcast lease \(targetLeaseID.prefix(8))")
+        postDarwinNotification(AppGroupConstants.darwinNotifyTunnelAgentWsYielded)
+        return .yielded
+    }
+
+    private func resumeAgentWsAfterBroadcast(expectedLeaseID: String? = nil) -> Bool {
+        guard !isTunnelStopping(), let bridge = currentBridge() else { return false }
+
+        let currentState: TunnelRuntimeState
+        do {
+            currentState = (try SharedSnapshotStore.shared.readTunnelRuntimeStateThrowing()) ?? TunnelRuntimeState()
+        } catch {
+            appendLog("resumeAgentWsAfterBroadcast failed to read runtime state: \(error.localizedDescription)")
+            return false
+        }
+
+        guard currentState.agentWsPausedForBroadcast else {
+            stopBroadcastLeaseExpiryTimer()
+            return true
+        }
+
+        let nowMs = Self.nowMs()
+        if let activeLease = currentState.activeBroadcastLeaseID(nowMs: nowMs) {
+            if let expected = expectedLeaseID?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+                if activeLease != expected {
+                    appendLog("Ignored resumeAgentWs for non-owning lease \(expected.prefix(8)) while \(activeLease.prefix(8)) is active")
+                    return false
+                }
+            } else if currentState.broadcastOwnerID != nil && currentState.leaseExpiresAtMs > nowMs {
+                appendLog("Deferred resumeAgentWs while broadcast lease \(activeLease.prefix(8)) is still active")
+                return false
+            }
+        }
+
+        guard reconnectOverlayWithKeychainCredentials(bridge: bridge) else {
+            return false
+        }
+
+        do {
+            _ = try SharedSnapshotStore.shared.mutateTunnelRuntimeStateThrowing { state in
+                state.tunnelActive = true
+                state.agentWsPausedForBroadcast = false
+                state.pausedForLeaseID = nil
+                state.broadcastRequestingAgentWs = false
+                state.requestedLeaseID = nil
+                state.broadcastOwnerID = nil
+                state.leaseExpiresAtMs = 0
+                state.leaseHeartbeatMs = 0
+            }
+        } catch {
+            appendLog("resumeAgentWsAfterBroadcast failed to commit resumed state: \(error.localizedDescription)")
+            return false
+        }
+
+        stopBroadcastLeaseExpiryTimer()
+        appendLog("Resumed role=agent WebSocket after ReplayKit Broadcast finished")
+        return true
+    }
+
+    /// Reconnects `overlay.connect` passing verified Keychain overlay credentials in-memory
+    /// (never logged) because `control.rs:397-409` clears in-memory overlay credentials on
+    /// `overlay.disconnect`, and strictly validates `{ ok != false, started == true }`.
+    private func reconnectOverlayWithKeychainCredentials(bridge: MobileCoreBridge) -> Bool {
+        guard let tunnelAccID = currentTunnelAccountID(), !tunnelAccID.isEmpty else {
+            appendLog("overlay.connect aborted: missing active tunnel account ID")
+            return false
+        }
+        guard let account = KeychainStore.shared.loadActiveAccount(),
+              account.id == tunnelAccID,
+              let agentToken = account.agentToken, !agentToken.isEmpty,
+              let tenantID = account.tenantID, !tenantID.isEmpty,
+              let wgPriv = account.wgPrivateKeyB64, !wgPriv.isEmpty else {
+            appendLog("overlay.connect failed closed: Keychain overlay credentials unavailable or account changed")
+            return false
+        }
+
+        let params: [String: Any] = [
+            "account_id": account.id,
+            "server_url": account.serverURL,
+            "agent_token": agentToken,
+            "tenant_id": tenantID,
+            "wg_private_key_b64": wgPriv,
+            "device_name": account.deviceName,
+            "is_invite_only": account.isInviteOnly
+        ]
+        do {
+            let data = try JSONSerialization.data(withJSONObject: params)
+            let paramsJSON = String(data: data, encoding: .utf8) ?? "{}"
+            let raw = try bridge.invokeSync(method: "overlay.connect", paramsJSON: paramsJSON)
+            let decoded = try MobileCoreBridge.decodeEnvelopeOrDirect(
+                raw,
+                method: "overlay.connect",
+                as: OverlayConnectResult.self
+            )
+            guard decoded.ok != false, decoded.started == true else {
+                let msg = decoded.error ?? "overlay.connect did not confirm started=true"
+                appendLog("overlay.connect rejected by engine: \(msg)")
+                return false
+            }
+            return true
+        } catch {
+            appendLog("overlay.connect failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     // MARK: - Rust Core Event Handling & Diagnostics
 
     private func handleCoreEvent(_ eventJSON: String) {
-        guard let data = eventJSON.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return
-        }
-        let eventType = (obj["t"] as? String)
-            ?? (obj["type"] as? String)
-            ?? (obj["event"] as? String)
-            ?? "unknown"
+        guard !isTunnelStopping() else { return }
+        autoreleasepool {
+            guard let data = eventJSON.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return
+            }
+            let eventType = (obj["t"] as? String)
+                ?? (obj["type"] as? String)
+                ?? (obj["event"] as? String)
+                ?? "unknown"
 
-        if let newOverlayIP = (obj["self_overlay_ip"] as? String)
-            ?? (obj["overlay_ip"] as? String)
-            ?? (obj["self_ip"] as? String),
-           !newOverlayIP.isEmpty {
-            stateQueue.async { [weak self] in
-                guard let self, !self.isStopping, newOverlayIP != self.currentOverlayIP else { return }
-                self.currentOverlayIP = newOverlayIP
-                self.currentSettingsGen &+= 1
-                let gen = self.currentSettingsGen
-                self.appendLog("Overlay IP assigned: \(newOverlayIP) — updating tunnel settings")
-                let settings = self.buildNetworkSettings(overlayIP: newOverlayIP, snapshot: self.activeSnapshot)
-                self.setTunnelNetworkSettings(settings) { [weak self] err in
-                    guard let self else { return }
-                    self.stateQueue.async { [weak self] in
+            if eventType == "clipboard_synced_oversized" {
+                let rawBytes = (obj["raw_bytes"] as? NSNumber)?.intValue ?? 0
+                appendLog("Skipped oversized tunnel clipboard event (\(rawBytes) B > \(AppGroupConstants.tunnelClipboardEventWireLimit) B wire limit); Main App will pull on foreground")
+                return
+            }
+
+            if eventType == "extension_event_oversized" {
+                let rawBytes = (obj["raw_bytes"] as? NSNumber)?.intValue ?? 0
+                appendLog("Dropped oversized tunnel core event (\(rawBytes) B) to protect Jetsam budget")
+                return
+            }
+
+            if eventType == "clipboard_synced" || eventType == "clipboard.synced" {
+                guard let tunnelAccID = currentTunnelAccountID(),
+                      !tunnelAccID.isEmpty,
+                      KeychainStore.shared.activeAccountID() == tunnelAccID else {
+                    appendLog("Ignored late clipboard_synced event for non-active account")
+                    return
+                }
+                if let cached = UniversalClipboardCache.shared.ingestSyncedEventObject(
+                    obj,
+                    accountID: tunnelAccID,
+                    maxBytes: AppGroupConstants.tunnelClipboardCacheMaxBytes
+                ) {
+                    let prefix = String(cached.sha256.prefix(8))
+                    let source = cached.sourceDeviceName.isEmpty ? cached.sourceDeviceID : cached.sourceDeviceName
+                    appendLog("Universal Clipboard cached (\(cached.contentType), \(cached.sizeBytes) B, sha=\(prefix), from=\(source))")
+                } else {
+                    appendLog("Skipped tunnel clipboard hot-cache write (disabled, concealed, or > \(AppGroupConstants.tunnelClipboardCacheMaxBytes) B; Main App will pull on foreground)")
+                }
+                return
+            }
+
+            if eventType == "quickdrop_request" || eventType == "quickdrop.request" {
+                handleIncomingQuickDropEvent(obj)
+                return
+            }
+
+            if eventType == "quickdrop_status" || eventType == "quickdrop.status" {
+                handleIncomingQuickDropStatusEvent(obj)
+                return
+            }
+
+            if let newOverlayIP = (obj["self_overlay_ip"] as? String)
+                ?? (obj["overlay_ip"] as? String)
+                ?? (obj["self_ip"] as? String),
+               !newOverlayIP.isEmpty {
+                stateQueue.async { [weak self] in
+                    guard let self, !self.isTunnelStopping(), newOverlayIP != self.currentOverlayIP else { return }
+                    self.currentOverlayIP = newOverlayIP
+                    self.currentSettingsGen &+= 1
+                    let gen = self.currentSettingsGen
+                    self.appendLog("Overlay IP assigned: \(newOverlayIP) — updating tunnel settings")
+                    let settings = self.buildNetworkSettings(overlayIP: newOverlayIP, snapshot: self.activeSnapshot)
+                    self.setTunnelNetworkSettings(settings) { [weak self] err in
                         guard let self else { return }
-                        if let err {
-                            if gen == self.currentSettingsGen {
-                                self.appendLog("Overlay IP re-apply failed: \(err.localizedDescription)")
-                            } else {
-                                self.appendLog("Stale overlay IP settings error ignored (gen=\(gen), current=\(self.currentSettingsGen)): \(err.localizedDescription)")
+                        self.stateQueue.async { [weak self] in
+                            guard let self else { return }
+                            if let err {
+                                if gen == self.currentSettingsGen {
+                                    self.appendLog("Overlay IP re-apply failed: \(err.localizedDescription)")
+                                } else {
+                                    self.appendLog("Stale overlay IP settings error ignored (gen=\(gen), current=\(self.currentSettingsGen)): \(err.localizedDescription)")
+                                }
                             }
                         }
                     }
                 }
+            } else if eventType == "error" || eventType == "vpn_error" {
+                let msg = (obj["message"] as? String) ?? (obj["error"] as? String) ?? eventJSON
+                appendLog("Core error: \(msg)")
             }
-        } else if eventType == "error" || eventType == "vpn_error" {
-            let msg = (obj["message"] as? String) ?? (obj["error"] as? String) ?? eventJSON
-            appendLog("Core error: \(msg)")
+        }
+    }
+
+    private func handleIncomingQuickDropEvent(_ obj: [String: Any]) {
+        guard !isTunnelStopping(),
+              let tunnelAccID = currentTunnelAccountID(),
+              !tunnelAccID.isEmpty,
+              KeychainStore.shared.activeAccountID() == tunnelAccID else {
+            return
+        }
+        let payload = (obj["payload"] as? [String: Any]) ?? obj
+        guard let transferID = (payload["transfer_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !transferID.isEmpty else {
+            return
+        }
+        let status = ((payload["status"] as? String) ?? "awaiting_accept").lowercased()
+        if status == "completed" || status == "rejected" || status == "cancelled" || status == "failed" {
+            do {
+                try SharedSnapshotStore.shared.removePendingQuickDropRequest(transferID: transferID)
+                postDarwinNotification(AppGroupConstants.darwinNotifyQuickDropUpdated)
+            } catch {
+                appendLog("Failed to remove terminal Quick Drop request \(transferID.prefix(8)): \(error.localizedDescription)")
+            }
+            return
+        }
+
+        let isShared: Bool
+        if let own = payload["is_own_device"] as? Bool {
+            isShared = !own
+        } else {
+            isShared = (payload["is_shared_device"] as? Bool) ?? false
+        }
+        let senderID = (payload["sender_device_id"] as? String) ?? ""
+        let senderName = (payload["sender_device_name"] as? String) ?? "Peer"
+        let senderEmail = (payload["sender_email"] as? String) ?? (payload["sender_user_id"] as? String)
+        let kind = (payload["kind"] as? String) ?? "file"
+        let fileName = (payload["file_name"] as? String) ?? (payload["filename"] as? String)
+        let textPreview = (payload["text_preview"] as? String)
+            ?? (payload["text"] as? String).map { String($0.prefix(160)) }
+        let bytesTotal = (payload["bytes_total"] as? NSNumber)?.uint64Value
+            ?? (payload["size_bytes"] as? NSNumber)?.uint64Value
+            ?? 0
+        let sha256 = payload["sha256"] as? String
+        let createdAtMs = (payload["created_at_ms"] as? NSNumber)?.int64Value
+            ?? Int64(Date().timeIntervalSince1970 * 1000)
+
+        let req = QuickDropPendingRequest(
+            transferID: transferID,
+            accountID: tunnelAccID,
+            senderDeviceID: senderID,
+            senderDeviceName: senderName,
+            senderEmail: senderEmail,
+            isSharedDevice: isShared,
+            kind: kind,
+            fileName: fileName,
+            textPreview: textPreview,
+            bytesTotal: bytesTotal,
+            sha256: sha256,
+            status: status,
+            createdAtMs: createdAtMs
+        )
+        do {
+            try SharedSnapshotStore.shared.upsertPendingQuickDropRequest(req)
+            postDarwinNotification(AppGroupConstants.darwinNotifyQuickDropUpdated)
+            appendLog("Persisted incoming Quick Drop request \(transferID.prefix(8)) from \(senderName)")
+        } catch {
+            appendLog("Failed to persist incoming Quick Drop request \(transferID.prefix(8)): \(error.localizedDescription)")
+        }
+    }
+
+    private func handleIncomingQuickDropStatusEvent(_ obj: [String: Any]) {
+        let payload = (obj["payload"] as? [String: Any]) ?? obj
+        guard let transferID = (payload["transfer_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !transferID.isEmpty else {
+            return
+        }
+        let actionOrStatus = ((payload["status"] as? String)
+            ?? (payload["action"] as? String)
+            ?? (payload["signal_type"] as? String)
+            ?? "").lowercased()
+        if ["reject", "cancel", "completed", "rejected", "cancelled", "failed"].contains(actionOrStatus) {
+            do {
+                try SharedSnapshotStore.shared.removePendingQuickDropRequest(transferID: transferID)
+                postDarwinNotification(AppGroupConstants.darwinNotifyQuickDropUpdated)
+            } catch {
+                appendLog("Failed to remove Quick Drop request \(transferID.prefix(8)) on status '\(actionOrStatus)': \(error.localizedDescription)")
+            }
         }
     }
 
     private func teardownCore() {
+        markStoppingAndAdvanceStartGeneration()
+        stopBroadcastLeaseExpiryTimer()
+        unregisterBroadcastDarwinObservers()
         clearOutboundQueue()
-        if let bridge = coreBridge {
+        if let bridge = takeBridge() {
             bridge.setTunWriteHandler(nil)
             _ = bridge.stopVpn()
             bridge.shutdown()
-            coreBridge = nil
+        }
+        setTunnelAccountID(nil)
+        _ = try? SharedSnapshotStore.shared.mutateTunnelRuntimeStateThrowing { state in
+            state.tunnelActive = false
+            state.agentWsPausedForBroadcast = false
+            state.pausedForLeaseID = nil
+            state.activeAccountID = nil
         }
         KeychainStore.shared.scrubCoreRuntimeConfig(
             in: AppGroupConstants.coreStorageDirectory(scope: "tunnel")
         )
+        purgeAllRollbackProfileFiles()
     }
 
     private func collectDiagnostics() -> TunnelDiagnostics {

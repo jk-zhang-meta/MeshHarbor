@@ -21,11 +21,16 @@
 //!   since this split).
 
 pub mod acl;
+/// Per-destination serialized atomic file writer with unique exclusively created temp files.
+pub mod atomic_io;
 /// The companion's viewer window on macOS and Linux: which installed
 /// Chromium-family browser opens it as an app window, and with what command.
 pub mod app_window;
 pub mod appdirs;
 pub mod apps_config;
+/// MeshHarbor 8.0.0 Universal Encrypted Clipboard Sync models, concealed-content
+/// guard, SHA-256 loop guard, and bounded 20-item ring buffer.
+pub mod clipboard_sync;
 /// FR-84 D6 — the companion's login-start registration (Run value, XDG
 /// entry), shared so the daemon and the companion spell it identically.
 pub mod companion_autostart;
@@ -56,6 +61,8 @@ pub mod notify;
 /// Personal account login -> default machine-level (`root` / `SYSTEM`) promotion
 /// request IPC, zero-LPE temp file lifecycle, and OS elevation helpers.
 pub mod personal_system;
+/// MeshHarbor 8.0.0 Private Mesh Port Forward spec & strict loopback validator.
+pub mod port_forward;
 #[cfg(any(target_os = "macos", test))]
 mod privacy_cache;
 pub mod profiles;
@@ -63,7 +70,13 @@ pub mod profiles;
 /// local IPC framing (frozen `0x00 Terminate`), stateless HKDF/HMAC resume
 /// proofs, byte-offset replay ring, and VT100 snapshot/shadow engine.
 pub mod pty_resume;
+/// MeshHarbor 8.0.0 Cross-Platform Quick Drop models, path/filename safety,
+/// collision-safe allocator, and atomic `.part` + SHA-256 receive session.
+pub mod quick_drop;
 pub mod recording_dir;
+/// MeshHarbor 8.0.0 Unified RoutePlanner for loop-free VPN/TUN + HarborFabric
+/// + Dual-Stack IPv4/IPv6 coexistence and pre-existing route restoration.
+pub mod route_planner;
 /// macOS privacy-permission probes. Here rather than in `meshharbord`
 /// because the desktop companion needs them too and deliberately does NOT
 /// depend on the agent (P3e lever E) — the whole point of that split is that
@@ -79,3 +92,6 @@ pub mod token_slot;
 pub mod transfer_v2;
 pub mod two_factor;
 pub mod user_session;
+/// MeshHarbor 8.0.0 shared VPN App-Level split tunneling rules & typed
+/// revisioned `DeviceVPNService` envelope.
+pub mod vpn_policy;

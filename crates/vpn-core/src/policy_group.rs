@@ -5781,6 +5781,7 @@ mod tests {
         assert!(mgr.resolve_dial_plan("AUTO-LB", false, false).is_err());
     }
 
+    #[cfg(feature = "ingress-servers")]
     #[tokio::test]
     async fn udp_dial_shared_deadline_reaches_healthy_backup_past_three_stalled_primaries_p1_3() {
         use crate::OverlayTcpDialer;

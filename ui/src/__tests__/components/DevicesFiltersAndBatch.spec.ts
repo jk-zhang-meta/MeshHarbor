@@ -155,8 +155,24 @@ async function mountAgentsSection(opts: {
     display_name: 'Admin',
     is_platform_admin: Boolean(opts.platformAdmin),
   } as never
+  const isSuperAdminTest =
+    Boolean(opts.platformAdmin) &&
+    opts.platformActive !== false &&
+    opts.platformAdminActive !== false
   if (typeof opts.platformActive === 'boolean') {
     auth.platformActive = opts.platformActive
+  } else if (isSuperAdminTest) {
+    auth.platformActive = true
+  }
+  if (isSuperAdminTest) {
+    auth.platformAccess = {
+      eligible: true,
+      tenant_id: TID,
+      paired: true,
+      active: true,
+      expires_at: Math.floor(Date.now() / 1000) + 86_400,
+      trusted_workspace: true,
+    }
   }
 
   const tenantStore = useTenantStore()
@@ -215,6 +231,7 @@ async function mountAgentsSection(opts: {
     routes: [
       { path: '/tenant/:tenantId/devices', name: 'devices', component: { template: '<div />' } },
       { path: '/tenant/:tenantId/agent/:agentId/remote', name: 'agent-remote', component: { template: '<div />' } },
+      { path: '/tenant/:tenantId/devices/:agentId/vpn', name: 'device-vpn', component: { template: '<div />' } },
       { path: '/tenant/:tenantId/gpu', name: 'gpu', component: { template: '<div />' } },
     ],
   })
@@ -1123,6 +1140,7 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
       routes: [
         { path: '/tenant/:tenantId/devices', name: 'devices', component: { template: '<div />' } },
         { path: '/tenant/:tenantId/agent/:agentId/remote', name: 'agent-remote', component: { template: '<div />' } },
+        { path: '/tenant/:tenantId/devices/:agentId/vpn', name: 'device-vpn', component: { template: '<div />' } },
         { path: '/tenant/:tenantId/gpu', name: 'gpu', component: { template: '<div />' } },
       ],
     })

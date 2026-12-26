@@ -186,7 +186,13 @@ pub async fn plan(
     Json(spec): Json<ForwardSpec>,
 ) -> Result<Json<Plan>, ApiError> {
     let tid = gate(&state, &tenant_id, &auth).await?;
-    Ok(Json(managed_forward::plan(&state, tid, &spec, None).await))
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+    Ok(Json(
+        managed_forward::plan_with_opts(&state, tid, &spec, None, is_superadmin).await,
+    ))
 }
 
 pub async fn list(
@@ -234,7 +240,11 @@ pub async fn create(
     Json(spec): Json<ForwardSpec>,
 ) -> Result<(StatusCode, Json<MutationResponse>), ApiError> {
     let tid = gate(&state, &tenant_id, &auth).await?;
-    let plan = managed_forward::plan(&state, tid, &spec, None).await;
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+    let plan = managed_forward::plan_with_opts(&state, tid, &spec, None, is_superadmin).await;
     if !plan.ok {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -274,6 +284,14 @@ pub async fn create(
     .execute(state.core.db.pool())
     .await
     .map_err(internal)?;
+    if is_superadmin {
+        let _ = managed_forward::set_forward_superadmin_authorized(
+            state.core.db.pool(),
+            f.id,
+            true,
+        )
+        .await;
+    }
     managed_forward::audit(&state, tid, f.id, auth.user_id, "create", 1, Some(&plan)).await;
     push_ingress(&state, tid, &f.spec.ingress_agent_id);
     Ok((
@@ -309,7 +327,11 @@ pub async fn update(
             cur.revision
         )));
     }
-    let plan = managed_forward::plan(&state, tid, &body.spec, Some(id)).await;
+    let is_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+    let plan = managed_forward::plan_with_opts(&state, tid, &body.spec, Some(id), is_superadmin).await;
     if !plan.ok {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,

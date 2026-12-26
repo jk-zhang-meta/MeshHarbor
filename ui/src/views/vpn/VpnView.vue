@@ -3063,6 +3063,7 @@ import {
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { useVpnStore, type VpnDisplayedActivePath } from '@/stores/vpn'
+import { isSuperAdminBuildEnabled } from '@/platform'
 import { pairing } from '@/composables/useBrowserPairing'
 import VpnTemplateGroupsCard from '@/views/vpn/VpnTemplateGroupsCard.vue'
 import VpnGatewayTab from '@/views/vpn/VpnGatewayTab.vue'
@@ -3106,7 +3107,9 @@ const authStore = useAuthStore()
 const tenantStore = useTenantStore()
 const vpnStore = useVpnStore()
 
-const isSuperAdminConsole = computed(() => authStore.isSuperAdminWorkspace)
+const isSuperAdminConsole = computed(
+  () => isSuperAdminBuildEnabled() && authStore.isSuperAdminWorkspace,
+)
 const superAdminTab = ref<VpnSuperAdminTab>('matrix')
 const saMatrixSub = ref<'matrix' | 'nodes'>('matrix')
 const saPoliciesSub = ref<'groups' | 'templates' | 'transit'>('groups')

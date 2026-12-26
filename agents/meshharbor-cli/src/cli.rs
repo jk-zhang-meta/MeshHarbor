@@ -130,20 +130,23 @@ enum Command {
         #[arg(long)]
         name: String,
     },
-    /// Open one TCP forward: listen on `--local`, accept TCP connections,
-    /// dial `--remote` from the named agent's host. Stays in the
-    /// foreground; Ctrl-C tears down.
+    /// Manage private `127.0.0.1` mesh port forwards (`list`, `add`, `rm`), or
+    /// open one foreground/daemon TCP forward (`--agent`, `--local`, `--remote`).
+    #[command(args_conflicts_with_subcommands = true)]
     Forward {
+        /// Private mesh port-forward subcommand (`list`, `add`, `rm`).
+        #[command(subcommand)]
+        subcommand: Option<crate::forward::ForwardSubcommand>,
         /// Hex `agent_id` of the target agent (visible in the admin UI).
         #[arg(long)]
-        agent: String,
+        agent: Option<String>,
         /// Local TCP port to listen on (bound to 127.0.0.1).
         #[arg(long)]
-        local: u16,
+        local: Option<u16>,
         /// Remote destination `host:port` that the agent dials. Subject
         /// to the agent's allowlist + the tenant's tunnel_policies.
         #[arg(long)]
-        remote: String,
+        remote: Option<String>,
         /// Data-plane transport. `auto` (default) prefers QUIC and
         /// transparently falls back to WebRTC if QUIC setup fails;
         /// `quic` forces QUIC (no fallback); `webrtc` forces the proven
@@ -156,7 +159,7 @@ enum Command {
         /// running it in this process: the daemon opens it over its own agent
         /// WS (no tunnel-client token needed) + supervises it, and this command
         /// returns immediately. The flow survives this CLI's exit — manage it
-        /// with `flows` / `kill`. (Becomes the default at the P3d rename.)
+        /// with `flows` / `kill`.
         #[arg(long)]
         daemon: bool,
         /// FR-86 P2 TEST LEVER (`--daemon` only) — force the daemon's FIRST
@@ -599,13 +602,22 @@ enum Command {
         #[command(subcommand)]
         action: DiagAction,
     },
-    /// Control and inspect the local Smart Mesh VPN gateway (proxy, TUN, or OpenWrt Mix).
+    /// Control and inspect the local Smart Mesh VPN gateway and Game Boost (`proxy`, `tun`, `router-mix`, `game-boost`).
     Vpn {
         #[command(subcommand)]
         action: crate::vpncmd::VpnAction,
     },
-    /// Interactive zero-dependency router & Smart VPN management menu (`mh router`, `mh menu`).
-    #[command(visible_alias = "menu")]
+    /// Send a Wake-on-LAN magic packet via same-subnet server relay or local daemon (`mh wol`).
+    Wol(crate::wolcmd::WolArgs),
+    /// Send a file or text snippet to another device via encrypted Quick Drop (`mh drop`).
+    Drop(crate::quick_drop::DropArgs),
+    /// Universal Encrypted Clipboard sync (`push`, `pull`, `history`, `status`, `enable`, `disable`).
+    Clip {
+        #[command(subcommand)]
+        action: crate::clipcmd::ClipAction,
+    },
+    /// Unified 7-section terminal menu & OpenWrt router tools (`mh menu`, `mh router lan-policy`, `mh router shellcrash-preview`).
+    #[command(visible_aliases = ["menu", "router-menu"])]
     Router(crate::routermenu::RouterMenuArgs),
     /// Inspect overlay exit-node and Smart VPN exit-path status.
     Exit {
@@ -1247,6 +1259,7 @@ where
             name,
         } => enroll_cmd(cli.config, server, token, name).await,
         Command::Forward {
+            subcommand,
             agent,
             local,
             remote,
@@ -1255,36 +1268,53 @@ where
             start_transport,
             no_stream_v2,
         } => {
-            if daemon {
-                // Thin-client path: hand it to the local daemon over the
-                // LocalAPI (no config/token — the pipe ACL is the boundary).
-                // FR-86 P2 — the start-transport lever is a word ("" = none).
-                localclient::create_forward(
-                    &agent,
-                    local,
-                    &remote,
-                    transport.as_word(),
-                    start_transport.map(CliTransport::as_word).unwrap_or(""),
-                )
-                .await
+            if let Some(sub) = subcommand {
+                forward::run_subcommand(sub).await
             } else {
-                if start_transport.is_some() {
-                    anyhow::bail!(
-                        "--start-transport requires --daemon (it is a daemon re-upgrade test lever)"
+                let Some(agent) = agent else {
+                    bail!(
+                        "usage: `mh forward <list|add|rm>` or \
+                         `mh forward --agent <id> --local <port> --remote <host:port>`"
                     );
+                };
+                let Some(local) = local else {
+                    bail!("--local <port> is required when using `mh forward --agent`");
+                };
+                let Some(remote) = remote else {
+                    bail!("--remote <host:port> is required when using `mh forward --agent`");
+                };
+                if daemon {
+                    // Thin-client path: hand it to the local daemon over the
+                    // LocalAPI (no config/token — the pipe ACL is the boundary).
+                    // FR-86 P2 — the start-transport lever is a word ("" = none).
+                    localclient::create_forward(
+                        &agent,
+                        local,
+                        &remote,
+                        transport.as_word(),
+                        start_transport.map(CliTransport::as_word).unwrap_or(""),
+                    )
+                    .await
+                } else {
+                    if start_transport.is_some() {
+                        anyhow::bail!(
+                            "--start-transport requires --daemon (it is a daemon re-upgrade test lever)"
+                        );
+                    }
+                    let mut cfg =
+                        config::load(cli.config.clone()).context("loading tunnel config")?;
+                    // FR-103 — renew a token that is due before dialling with it.
+                    crate::credential::renew_if_due(&mut cfg, cli.config.as_deref()).await;
+                    forward::run_with_options(
+                        cfg,
+                        &agent,
+                        local,
+                        &remote,
+                        transport.into(),
+                        no_stream_v2,
+                    )
+                    .await
                 }
-                let mut cfg = config::load(cli.config.clone()).context("loading tunnel config")?;
-                // FR-103 — renew a token that is due before dialling with it.
-                crate::credential::renew_if_due(&mut cfg, cli.config.as_deref()).await;
-                forward::run_with_options(
-                    cfg,
-                    &agent,
-                    local,
-                    &remote,
-                    transport.into(),
-                    no_stream_v2,
-                )
-                .await
             }
         }
         Command::Socks5 {
@@ -1606,6 +1636,9 @@ where
             DiagAction::Pair { a, b, fmt } => localclient::diag_bundle(&[a, b], fmt.json).await,
         },
         Command::Vpn { action } => crate::vpncmd::run_vpn(action).await,
+        Command::Wol(args) => crate::wolcmd::run(args).await,
+        Command::Drop(args) => crate::quick_drop::run(args).await,
+        Command::Clip { action } => crate::clipcmd::run(action).await,
         Command::Router(args) => crate::routermenu::run(args).await,
         Command::Exit { action } => crate::vpncmd::run_exit(action).await,
     }
@@ -1718,6 +1751,7 @@ mod tests {
         .unwrap();
         match cli.command {
             Command::Forward {
+                subcommand,
                 agent,
                 local,
                 remote,
@@ -1726,9 +1760,10 @@ mod tests {
                 start_transport,
                 no_stream_v2,
             } => {
-                assert_eq!(agent, "507f1f77bcf86cd799439011");
-                assert_eq!(local, 5432);
-                assert_eq!(remote, "10.0.0.5:5432");
+                assert_eq!(subcommand, None);
+                assert_eq!(agent.as_deref(), Some("507f1f77bcf86cd799439011"));
+                assert_eq!(local, Some(5432));
+                assert_eq!(remote.as_deref(), Some("10.0.0.5:5432"));
                 // No --transport given → default is auto (prefer QUIC,
                 // fall back to WebRTC on setup failure).
                 assert_eq!(transport, CliTransport::Auto);
@@ -2992,6 +3027,347 @@ mod tests {
                 assert_eq!(args.action, Some(RouterMenuAction::Rollback));
             }
             other => panic!("expected Vpn::Menu, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "router-menu", "--no-color"])
+            .unwrap()
+            .command
+        {
+            Command::Router(args) => assert!(args.no_color),
+            other => panic!("expected Router via `router-menu` alias, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_8_0_wol_game_boost_router_drop_clip_forward_and_rejects_dropped_m5_m6() {
+        use crate::clipcmd::ClipAction;
+        use crate::forward::ForwardSubcommand;
+        use crate::routercmd::{LanPolicyAction, RouterSubcommand};
+        use crate::vpncmd::{VpnAction, VpnAppRulesAction, VpnGameBoostAction};
+
+        // User-dropped M5 (`vpn auto-switch`) & M6 (`doctor`) MUST NOT exist on CLI.
+        assert!(
+            Cli::try_parse_from(["mh", "doctor"]).is_err(),
+            "`mh doctor` must be removed"
+        );
+        assert!(
+            Cli::try_parse_from(["mh", "vpn", "auto-switch", "list"]).is_err(),
+            "`mh vpn auto-switch` must be removed"
+        );
+
+        // `mh wol` (server relay + local broadcast).
+        match Cli::try_parse_from([
+            "mh",
+            "wol",
+            "gpu-rig",
+            "--mac",
+            "aa:bb:cc:dd:ee:ff",
+            "--broadcast",
+            "192.168.31.255",
+            "--port",
+            "7",
+            "--local",
+            "--json",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Wol(args) => {
+                assert_eq!(args.device, "gpu-rig");
+                assert_eq!(args.mac.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+                assert_eq!(args.broadcast.as_deref(), Some("192.168.31.255"));
+                assert_eq!(args.port, 7);
+                assert!(args.local);
+                assert!(args.json);
+            }
+            other => panic!("expected Wol, got {other:?}"),
+        }
+
+        // `mh vpn game-boost` (`status`, `enable`, `disable`).
+        match Cli::try_parse_from([
+            "mh",
+            "vpn",
+            "game-boost",
+            "enable",
+            "--preset",
+            "cs2",
+            "--region",
+            "jp",
+            "--fec",
+            "xor4",
+            "--json",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Vpn {
+                action:
+                    VpnAction::GameBoost {
+                        action:
+                            Some(VpnGameBoostAction::Enable {
+                                preset,
+                                region,
+                                fec,
+                                json,
+                            }),
+                        ..
+                    },
+            } => {
+                assert_eq!(preset.as_deref(), Some("cs2"));
+                assert_eq!(region.as_deref(), Some("jp"));
+                assert_eq!(fec.as_deref(), Some("xor4"));
+                assert!(json);
+            }
+            other => panic!("expected Vpn::GameBoost::Enable, got {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "vpn", "game-boost", "status", "--json"])
+                .unwrap()
+                .command,
+            Command::Vpn {
+                action: VpnAction::GameBoost {
+                    action: Some(VpnGameBoostAction::Status { json: true }),
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "vpn", "game-boost", "disable"])
+                .unwrap()
+                .command,
+            Command::Vpn {
+                action: VpnAction::GameBoost {
+                    action: Some(VpnGameBoostAction::Disable { json: false }),
+                    ..
+                }
+            }
+        ));
+
+        // `mh router lan-policy` (`list`, `add`, `rm`) & `mh router shellcrash-preview`.
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "router", "lan-policy", "list", "--json"])
+                .unwrap()
+                .command,
+            Command::Router(args) if matches!(
+                args.subcommand,
+                Some(RouterSubcommand::LanPolicy {
+                    action: Some(LanPolicyAction::List { json: true }),
+                    ..
+                })
+            )
+        ));
+        match Cli::try_parse_from([
+            "mh",
+            "router",
+            "lan-policy",
+            "add",
+            "aa:bb:cc:dd:ee:01",
+            "game-nat-a",
+            "--kind",
+            "ps5",
+            "--region",
+            "jp",
+            "--label",
+            "PS5",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Router(args) => match args.subcommand {
+                Some(RouterSubcommand::LanPolicy {
+                    action:
+                        Some(LanPolicyAction::Add {
+                            mac,
+                            action,
+                            kind,
+                            region,
+                            label,
+                            ..
+                        }),
+                    ..
+                }) => {
+                    assert_eq!(mac, "aa:bb:cc:dd:ee:01");
+                    assert_eq!(action, "game-nat-a");
+                    assert_eq!(kind, "ps5");
+                    assert_eq!(region.as_deref(), Some("jp"));
+                    assert_eq!(label.as_deref(), Some("PS5"));
+                }
+                other => panic!("expected LanPolicy::Add, got {other:?}"),
+            },
+            other => panic!("expected Router, got {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "router", "lan-policy", "rm", "PS5"])
+                .unwrap()
+                .command,
+            Command::Router(args) if matches!(
+                args.subcommand,
+                Some(RouterSubcommand::LanPolicy {
+                    action: Some(LanPolicyAction::Rm { ref target, json: false }),
+                    ..
+                }) if target == "PS5"
+            )
+        ));
+        match Cli::try_parse_from([
+            "mh",
+            "router",
+            "shellcrash-preview",
+            "--others",
+            "/data/ShellCrash/yamls/others.yaml",
+            "--rules",
+            "/data/ShellCrash/yamls/rules.yaml",
+            "--json",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Router(args) => match args.subcommand {
+                Some(RouterSubcommand::ShellcrashPreview(sc)) => {
+                    assert_eq!(
+                        sc.others.as_deref(),
+                        Some(std::path::Path::new("/data/ShellCrash/yamls/others.yaml"))
+                    );
+                    assert_eq!(
+                        sc.rules.as_deref(),
+                        Some(std::path::Path::new("/data/ShellCrash/yamls/rules.yaml"))
+                    );
+                    assert!(sc.json);
+                }
+                other => panic!("expected ShellcrashPreview, got {other:?}"),
+            },
+            other => panic!("expected Router, got {other:?}"),
+        }
+
+        match Cli::try_parse_from(["mh", "drop", "macbook", "hello world", "--text", "--wait"])
+            .unwrap()
+            .command
+        {
+            Command::Drop(args) => {
+                assert_eq!(args.device, "macbook");
+                assert_eq!(args.file_or_text, "hello world");
+                assert!(args.text);
+                assert!(args.wait);
+            }
+            other => panic!("expected Drop, got {other:?}"),
+        }
+
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "clip", "push", "hello"])
+                .unwrap()
+                .command,
+            Command::Clip {
+                action: ClipAction::Push {
+                    ref text,
+                    stdin: false,
+                    json: false,
+                }
+            } if text.as_deref() == Some("hello")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "clip", "push", "--stdin"])
+                .unwrap()
+                .command,
+            Command::Clip {
+                action: ClipAction::Push {
+                    text: None,
+                    stdin: true,
+                    json: false,
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "clip", "pull", "--id", "clip-1"])
+                .unwrap()
+                .command,
+            Command::Clip {
+                action: ClipAction::Pull { ref id, json: false }
+            } if id.as_deref() == Some("clip-1")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "clip", "history", "--json"])
+                .unwrap()
+                .command,
+            Command::Clip {
+                action: ClipAction::History { json: true }
+            }
+        ));
+
+        match Cli::try_parse_from([
+            "mh", "forward", "add", "siat63", "8888", "--local", "18888", "--name", "Jupyter",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Forward {
+                subcommand:
+                    Some(ForwardSubcommand::Add {
+                        device,
+                        remote_port,
+                        local,
+                        name,
+                        ..
+                    }),
+                ..
+            } => {
+                assert_eq!(device, "siat63");
+                assert_eq!(remote_port, 8888);
+                assert_eq!(local, 18888);
+                assert_eq!(name.as_deref(), Some("Jupyter"));
+            }
+            other => panic!("expected Forward::Add, got {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "forward", "list", "--json"])
+                .unwrap()
+                .command,
+            Command::Forward {
+                subcommand: Some(ForwardSubcommand::List { json: true }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "forward", "rm", "fwd-1"])
+                .unwrap()
+                .command,
+            Command::Forward {
+                subcommand: Some(ForwardSubcommand::Rm { ref id, json: false }),
+                ..
+            } if id == "fwd-1"
+        ));
+
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "vpn", "app-rules", "add", "WeChat.exe", "DIRECT"])
+                .unwrap()
+                .command,
+            Command::Vpn {
+                action: VpnAction::AppRules {
+                    action: Some(VpnAppRulesAction::Add { .. }),
+                    ..
+                }
+            }
+        ));
+
+        // Verify zero user-facing v1/v2 labels and zero doctor/auto-switch in 8.0.0 subcommand help outputs.
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        assert!(cmd.find_subcommand("doctor").is_none());
+        let vpn_help = cmd
+            .find_subcommand("vpn")
+            .unwrap()
+            .clone()
+            .render_help()
+            .to_string()
+            .to_ascii_lowercase();
+        assert!(
+            !vpn_help.contains("auto-switch"),
+            "vpn help must not reference dropped auto-switch:\n{vpn_help}"
+        );
+        for name in ["wol", "drop", "clip", "router", "vpn"] {
+            let sub = cmd.find_subcommand(name).unwrap();
+            let help = sub.clone().render_help().to_string().to_ascii_lowercase();
+            assert!(
+                !help.contains("v1") && !help.contains("v2"),
+                "subcommand `{name}` help must not expose v1/v2 labels:\n{help}"
+            );
         }
     }
 }

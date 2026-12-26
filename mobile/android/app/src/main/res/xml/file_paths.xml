@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="share_staging" path="share-staging/" />
+    <files-path name="quickdrop_queue" path="quickdrop_queue/" />
     <files-path name="downloads" path="downloads/" />
     <external-path name="external_downloads" path="Download/MeshHarbor/" />
 </paths>

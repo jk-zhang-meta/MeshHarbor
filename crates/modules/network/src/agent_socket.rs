@@ -479,6 +479,16 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 content_type,
                 body,
             } => {
+                if status == 200
+                    && body.trim_start().starts_with('{')
+                    && (body.contains("\"revision_epoch\"")
+                        || body.contains("\"device_vpn_revision\"")
+                        || body.contains("\"command_revision\""))
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
+                {
+                    let (rev, epoch) = crate::vpn::extract_device_vpn_revision_from_json(&val);
+                    crate::vpn::record_device_vpn_revision(ctx.agent_id, rev, epoch);
+                }
                 let delivered = state.fleet.rc_hub.deliver_vpn_local_api_proxy_resp(
                     ctx.agent_id,
                     meshharbor_remote_control::models::VpnLocalApiProxyResponse {
@@ -493,6 +503,26 @@ impl AgentMsgHandler for NetworkAgentSocket {
                         agent_id = %ctx.agent_id,
                         %request_id,
                         "vpn: local API proxy response arrived with no awaiting caller or agent mismatch"
+                    );
+                }
+                None
+            }
+            ClientMsg::VpnCommandResult {
+                request_id,
+                response,
+            } => {
+                let (rev, epoch) = crate::vpn::extract_device_vpn_revision_from_json(&response);
+                crate::vpn::record_device_vpn_revision(ctx.agent_id, rev, epoch);
+                let delivered = state.fleet.rc_hub.deliver_vpn_command_result(
+                    ctx.agent_id,
+                    &request_id,
+                    response,
+                );
+                if !delivered {
+                    debug!(
+                        agent_id = %ctx.agent_id,
+                        %request_id,
+                        "vpn: command result arrived with no awaiting caller"
                     );
                 }
                 None

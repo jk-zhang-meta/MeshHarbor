@@ -256,6 +256,10 @@ export interface VpnDeviceSummaryItem {
   os: string
   version: string
   online: boolean
+  is_guest?: boolean
+  ephemeral?: boolean
+  is_temporary?: boolean
+  external_contained?: boolean
   supports_local_panel: boolean
   panel_block_reason?: string | null
   enabled: boolean
@@ -266,6 +270,10 @@ export interface VpnDeviceSummaryItem {
   grant_exit_node_ids?: string[]
   applied_rev: number
   apply_state: VpnGatewayApplyState
+  /** Authoritative `DeviceVPNService.revision` (distinct from Mihomo `applied_rev`). */
+  device_vpn_revision?: number | null
+  command_revision?: number | null
+  revision_epoch?: number | null
 }
 
 export interface VpnDeviceListResponse {
@@ -700,6 +708,10 @@ export interface VpnGatewayStatusResponse {
   grant_exit_node_ids?: string[]
   lkg_rev?: number | null
   can_rollback_lkg?: boolean
+  /** Authoritative `DeviceVPNService.revision` (distinct from Mihomo `applied_rev`). */
+  device_vpn_revision?: number | null
+  command_revision?: number | null
+  revision_epoch?: number | null
 }
 
 // ── 2D Ingress Line × Exit Node Matrix, Permission Groups & Multi-Format Subscriptions ──

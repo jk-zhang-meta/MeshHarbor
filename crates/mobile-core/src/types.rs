@@ -111,6 +111,10 @@ pub struct RcViewerConfig {
     pub target_agent_id: String,
     /// Explicit audio flag (must set BOTH Permissions::AUDIO and audio_enabled: true).
     pub audio_enabled: bool,
+    /// Optional explicit account-to-device share grant ID (`M3`/`M8`) forwarded
+    /// verbatim on `rc:session.request` when viewing a device shared by another account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_grant_id: Option<String>,
 }
 
 /// Meeting-style annotation message sent over `"control"` DC in `VIEW`-only sessions.

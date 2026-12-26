@@ -191,6 +191,15 @@ pub struct LiveQuery {
     /// `"all"` (default) | `"remote"` | `"ssh"`
     pub kind: Option<String>,
     pub q: Option<String>,
+    /// Optional `"all"` cross-tenant scope (trusted-workspace super-admin only).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Optional user filter (`<ObjectId>` or `"__guest__"`).
+    #[serde(default)]
+    pub user_id: Option<String>,
+    /// Optional target device filter (`<ObjectId>`).
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,6 +207,15 @@ pub struct HistoryQuery {
     /// `"all"` (default) | `"remote"` | `"ssh"`
     pub kind: Option<String>,
     pub q: Option<String>,
+    /// Optional `"all"` cross-tenant scope (trusted-workspace super-admin only).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Optional user filter (`<ObjectId>` or `"__guest__"`).
+    #[serde(default)]
+    pub user_id: Option<String>,
+    /// Optional target device filter (`<ObjectId>`).
+    #[serde(default)]
+    pub agent_id: Option<String>,
     /// Inclusive start date (`YYYY-MM-DD` or RFC3339).
     pub date_from: Option<String>,
     /// Inclusive end date (`YYYY-MM-DD` or RFC3339).
@@ -319,6 +337,7 @@ struct AgentBrief {
     display_name: Option<String>,
     os: String,
     owner_user_id: ObjectId,
+    is_guest: bool,
 }
 
 struct InviteBrief {
@@ -348,10 +367,12 @@ fn db_err(e: sqlx::Error) -> ApiError {
 }
 
 impl AttributionContext {
+    #[allow(clippy::too_many_arguments)]
     async fn load(
         state: &AppState,
         _fleet: &meshharbor_mod_fleet::FleetState,
         tenant_id: ObjectId,
+        scope_all: bool,
         agent_ids: HashSet<ObjectId>,
         mut user_ids: HashSet<ObjectId>,
         share_grant_ids: HashSet<ObjectId>,
@@ -363,20 +384,33 @@ impl AttributionContext {
         let mut agents = HashMap::new();
         if !agent_ids.is_empty() {
             let ids: Vec<ObjectId> = agent_ids.iter().copied().collect();
-            let rows = sqlx::query(
-                "SELECT id, name, display_name, os, owner_user_id, enrolled_by \
-                 FROM agents \
-                 WHERE tenant_id = $1 AND id = ANY($2)",
-            )
-            .bind(tenant_id)
-            .bind(&ids)
-            .fetch_all(pool)
-            .await
-            .map_err(db_err)?;
+            let rows = if scope_all {
+                sqlx::query(
+                    "SELECT id, name, display_name, os, owner_user_id, enrolled_by, is_guest \
+                     FROM agents \
+                     WHERE id = ANY($1)",
+                )
+                .bind(&ids)
+                .fetch_all(pool)
+                .await
+                .map_err(db_err)?
+            } else {
+                sqlx::query(
+                    "SELECT id, name, display_name, os, owner_user_id, enrolled_by, is_guest \
+                     FROM agents \
+                     WHERE tenant_id = $1 AND id = ANY($2)",
+                )
+                .bind(tenant_id)
+                .bind(&ids)
+                .fetch_all(pool)
+                .await
+                .map_err(db_err)?
+            };
             for row in rows {
                 let id: ObjectId = row.try_get("id").map_err(db_err)?;
                 let owner_user_id: ObjectId = row.try_get("owner_user_id").map_err(db_err)?;
                 let enrolled_by: Option<ObjectId> = row.try_get("enrolled_by").map_err(db_err)?;
+                let is_guest: bool = row.try_get("is_guest").unwrap_or(false);
                 user_ids.insert(owner_user_id);
                 if let Some(eb) = enrolled_by {
                     user_ids.insert(eb);
@@ -388,6 +422,7 @@ impl AttributionContext {
                         display_name: row.try_get("display_name").map_err(db_err)?,
                         os: row.try_get("os").map_err(db_err)?,
                         owner_user_id,
+                        is_guest,
                     },
                 );
             }
@@ -397,17 +432,29 @@ impl AttributionContext {
         let mut device_invites_by_agent: HashMap<ObjectId, InviteBrief> = HashMap::new();
         if !agent_ids.is_empty() {
             let ids: Vec<ObjectId> = agent_ids.iter().copied().collect();
-            if let Ok(rows) = sqlx::query(
-                "SELECT DISTINCT ON (agent_id) id, agent_id, inviter_user_id, label \
-                 FROM device_invites \
-                 WHERE tenant_id = $1 AND agent_id = ANY($2) \
-                 ORDER BY agent_id, created_at DESC",
-            )
-            .bind(tenant_id)
-            .bind(&ids)
-            .fetch_all(pool)
-            .await
-            {
+            let inv_res = if scope_all {
+                sqlx::query(
+                    "SELECT DISTINCT ON (agent_id) id, agent_id, inviter_user_id, label \
+                     FROM device_invites \
+                     WHERE agent_id = ANY($1) \
+                     ORDER BY agent_id, created_at DESC",
+                )
+                .bind(&ids)
+                .fetch_all(pool)
+                .await
+            } else {
+                sqlx::query(
+                    "SELECT DISTINCT ON (agent_id) id, agent_id, inviter_user_id, label \
+                     FROM device_invites \
+                     WHERE tenant_id = $1 AND agent_id = ANY($2) \
+                     ORDER BY agent_id, created_at DESC",
+                )
+                .bind(tenant_id)
+                .bind(&ids)
+                .fetch_all(pool)
+                .await
+            };
+            if let Ok(rows) = inv_res {
                 for row in rows {
                     if let (Ok(id), Ok(Some(aid)), Ok(inviter_user_id), Ok(label)) = (
                         row.try_get::<ObjectId, _>("id"),
@@ -436,20 +483,34 @@ impl AttributionContext {
             let ids: Vec<ObjectId> = share_grant_ids.iter().copied().collect();
             let dev_ids: Vec<ObjectId> = share_pairs.iter().map(|(d, _)| *d).collect();
             let rec_ids: Vec<ObjectId> = share_pairs.iter().map(|(_, u)| *u).collect();
-            if let Ok(rows) = sqlx::query(
-                "SELECT id, device_id, owner_user_id, recipient_user_id, ssh_account \
-                 FROM device_share_grants \
-                 WHERE tenant_id = $1 \
-                   AND (id = ANY($2) OR (device_id = ANY($3) AND recipient_user_id = ANY($4))) \
-                 ORDER BY created_at DESC",
-            )
-            .bind(tenant_id)
-            .bind(&ids)
-            .bind(&dev_ids)
-            .bind(&rec_ids)
-            .fetch_all(pool)
-            .await
-            {
+            let share_res = if scope_all {
+                sqlx::query(
+                    "SELECT id, device_id, owner_user_id, recipient_user_id, ssh_account \
+                     FROM device_share_grants \
+                     WHERE (id = ANY($1) OR (device_id = ANY($2) AND recipient_user_id = ANY($3))) \
+                     ORDER BY created_at DESC",
+                )
+                .bind(&ids)
+                .bind(&dev_ids)
+                .bind(&rec_ids)
+                .fetch_all(pool)
+                .await
+            } else {
+                sqlx::query(
+                    "SELECT id, device_id, owner_user_id, recipient_user_id, ssh_account \
+                     FROM device_share_grants \
+                     WHERE tenant_id = $1 \
+                       AND (id = ANY($2) OR (device_id = ANY($3) AND recipient_user_id = ANY($4))) \
+                     ORDER BY created_at DESC",
+                )
+                .bind(tenant_id)
+                .bind(&ids)
+                .bind(&dev_ids)
+                .bind(&rec_ids)
+                .fetch_all(pool)
+                .await
+            };
+            if let Ok(rows) = share_res {
                 for row in rows {
                     if let (Ok(id), Ok(device_id), Ok(owner_user_id), Ok(recipient_user_id), Ok(ssh_account)) = (
                         row.try_get::<ObjectId, _>("id"),
@@ -806,6 +867,74 @@ fn matches_query(q: Option<&str>, haystacks: &[&str]) -> bool {
     haystacks.iter().any(|h| h.to_lowercase().contains(&lower))
 }
 
+fn parse_monitoring_scope_filters(
+    raw_scope: Option<&str>,
+    raw_user_id: Option<&str>,
+    raw_agent_id: Option<&str>,
+    is_superadmin: bool,
+) -> Result<(bool, Option<ObjectId>, bool, Option<ObjectId>), ApiError> {
+    let scope_all = raw_scope
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    if scope_all && !is_superadmin {
+        return Err(ApiError::Forbidden(
+            "scope=all requires trusted-workspace super-admin".into(),
+        ));
+    }
+    let (user_filter, guest_only) = match raw_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("__guest__") => {
+            if !is_superadmin {
+                return Err(ApiError::Forbidden(
+                    "__guest__ monitoring filter requires trusted-workspace super-admin".into(),
+                ));
+            }
+            (None, true)
+        }
+        Some(raw) => (
+            Some(
+                ObjectId::parse_str(raw)
+                    .map_err(|_| ApiError::BadRequest("Invalid user_id".into()))?,
+            ),
+            false,
+        ),
+        None => (None, false),
+    };
+    let agent_filter = match raw_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            ObjectId::parse_str(raw)
+                .map_err(|_| ApiError::BadRequest("Invalid agent_id".into()))?,
+        ),
+        None => None,
+    };
+    Ok((scope_all, user_filter, guest_only, agent_filter))
+}
+
+fn matches_monitoring_entity_filters(
+    attr: &AttributionContext,
+    target_agent_id: ObjectId,
+    initiator_user_id: Option<ObjectId>,
+    agent_filter: Option<ObjectId>,
+    user_filter: Option<ObjectId>,
+    guest_only: bool,
+) -> bool {
+    if let Some(af) = agent_filter
+        && target_agent_id != af
+    {
+        return false;
+    }
+    let agent = attr.agents.get(&target_agent_id);
+    let is_guest = agent.is_some_and(|a| a.is_guest);
+    if guest_only {
+        return is_guest;
+    }
+    if let Some(uf) = user_filter {
+        let initiator_match = initiator_user_id == Some(uf);
+        let target_owner_match = !is_guest && agent.is_some_and(|a| a.owner_user_id == uf);
+        return initiator_match || target_owner_match;
+    }
+    true
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // GET /api/tenant/{tenant_id}/monitoring/live
 // ────────────────────────────────────────────────────────────────────────────
@@ -819,6 +948,15 @@ pub async fn live(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".into()))?;
     let caps = resolve_capabilities(&state, tid, auth.user_id).await?;
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
+    let (scope_all, user_filter, guest_only, agent_filter) = parse_monitoring_scope_filters(
+        query.scope.as_deref(),
+        query.user_id.as_deref(),
+        query.agent_id.as_deref(),
+        is_superadmin,
+    )?;
     let fleet = state
         .modules
         .fleet
@@ -830,12 +968,20 @@ pub async fn live(
     let want_ssh = caps.can_see_ssh && matches!(kind_filter, "all" | "ssh" | "");
 
     let rc_live = if want_rc {
-        fleet.rc_hub.live_rc_sessions(tid)
+        if scope_all {
+            fleet.rc_hub.live_rc_sessions_all()
+        } else {
+            fleet.rc_hub.live_rc_sessions(tid)
+        }
     } else {
         Vec::new()
     };
     let ssh_live = if want_ssh {
-        fleet.rc_hub.live_ssh_sessions(tid)
+        if scope_all {
+            fleet.rc_hub.live_ssh_sessions_all()
+        } else {
+            fleet.rc_hub.live_ssh_sessions(tid)
+        }
     } else {
         Vec::new()
     };
@@ -872,6 +1018,7 @@ pub async fn live(
         &state,
         fleet,
         tid,
+        scope_all,
         agent_ids,
         user_ids,
         share_ids,
@@ -883,6 +1030,16 @@ pub async fn live(
     let mut items = Vec::with_capacity(rc_live.len() + ssh_live.len());
 
     for r in rc_live {
+        if !matches_monitoring_entity_filters(
+            &attr,
+            r.agent_id,
+            Some(r.controller_user_id),
+            agent_filter,
+            user_filter,
+            guest_only,
+        ) {
+            continue;
+        }
         let start = r.started_at.unwrap_or(r.created_at);
         let start_ms = start.timestamp_millis();
         let duration_secs = ((now_ms - start_ms).max(0) / 1000) as u64;
@@ -940,6 +1097,16 @@ pub async fn live(
     }
 
     for s in ssh_live {
+        if !matches_monitoring_entity_filters(
+            &attr,
+            s.agent_id,
+            s.user_id,
+            agent_filter,
+            user_filter,
+            guest_only,
+        ) {
+            continue;
+        }
         let start_ms = s.started_at.timestamp_millis();
         let duration_secs = ((now_ms - start_ms).max(0) / 1000) as u64;
         let is_key_list = s.source == "key_list";
@@ -1015,6 +1182,15 @@ pub async fn history(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".into()))?;
     let caps = resolve_capabilities(&state, tid, auth.user_id).await?;
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
+    let (scope_all, user_filter, guest_only, agent_filter) = parse_monitoring_scope_filters(
+        query.scope.as_deref(),
+        query.user_id.as_deref(),
+        query.agent_id.as_deref(),
+        is_superadmin,
+    )?;
     let fleet = state
         .modules
         .fleet
@@ -1052,23 +1228,41 @@ pub async fn history(
     }
     #[cfg(feature = "remote")]
     let rc_rows: Vec<RcHistoryRow> = if want_rc && state.modules.remote.is_some() {
-        let rows = sqlx::query(
-            "SELECT id, agent_id, controller_user_id, phase, created_at, started_at, \
-                    ended_at, end_reason, stats, carrier, external \
-             FROM remote_sessions \
-             WHERE tenant_id = $1 \
-               AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
-               AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3) \
-             ORDER BY created_at DESC \
-             LIMIT $4",
-        )
-        .bind(tid)
-        .bind(from_dt)
-        .bind(to_dt)
-        .bind(FETCH_CAP)
-        .fetch_all(state.core.db.pool())
-        .await
-        .map_err(db_err)?;
+        let rows = if scope_all {
+            sqlx::query(
+                "SELECT id, agent_id, controller_user_id, phase, created_at, started_at, \
+                        ended_at, end_reason, stats, carrier, external \
+                 FROM remote_sessions \
+                 WHERE ($1::TIMESTAMPTZ IS NULL OR created_at >= $1) \
+                   AND ($2::TIMESTAMPTZ IS NULL OR created_at <= $2) \
+                 ORDER BY created_at DESC \
+                 LIMIT $3",
+            )
+            .bind(from_dt)
+            .bind(to_dt)
+            .bind(FETCH_CAP)
+            .fetch_all(state.core.db.pool())
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                "SELECT id, agent_id, controller_user_id, phase, created_at, started_at, \
+                        ended_at, end_reason, stats, carrier, external \
+                 FROM remote_sessions \
+                 WHERE tenant_id = $1 \
+                   AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
+                   AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3) \
+                 ORDER BY created_at DESC \
+                 LIMIT $4",
+            )
+            .bind(tid)
+            .bind(from_dt)
+            .bind(to_dt)
+            .bind(FETCH_CAP)
+            .fetch_all(state.core.db.pool())
+            .await
+            .map_err(db_err)?
+        };
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let phase_raw: String = row.try_get("phase").map_err(db_err)?;
@@ -1124,22 +1318,39 @@ pub async fn history(
         HashMap<(ObjectId, String), (Option<DateTime<Utc>>, Option<DateTime<Utc>>, u64)>,
     ) = if want_ssh && state.modules.network.is_some() {
         let pool = state.core.db.pool();
-        let raw_rows = sqlx::query(
-            "SELECT id, tenant_id, agent_id, user_id, at, payload \
-             FROM ssh_audit \
-             WHERE tenant_id = $1 \
-               AND ($2::TIMESTAMPTZ IS NULL OR at >= $2) \
-               AND ($3::TIMESTAMPTZ IS NULL OR at <= $3) \
-             ORDER BY at DESC \
-             LIMIT $4",
-        )
-        .bind(tid)
-        .bind(from_dt)
-        .bind(to_dt)
-        .bind(FETCH_CAP)
-        .fetch_all(pool)
-        .await
-        .map_err(db_err)?;
+        let raw_rows = if scope_all {
+            sqlx::query(
+                "SELECT id, tenant_id, agent_id, user_id, at, payload \
+                 FROM ssh_audit \
+                 WHERE ($1::TIMESTAMPTZ IS NULL OR at >= $1) \
+                   AND ($2::TIMESTAMPTZ IS NULL OR at <= $2) \
+                 ORDER BY at DESC \
+                 LIMIT $3",
+            )
+            .bind(from_dt)
+            .bind(to_dt)
+            .bind(FETCH_CAP)
+            .fetch_all(pool)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                "SELECT id, tenant_id, agent_id, user_id, at, payload \
+                 FROM ssh_audit \
+                 WHERE tenant_id = $1 \
+                   AND ($2::TIMESTAMPTZ IS NULL OR at >= $2) \
+                   AND ($3::TIMESTAMPTZ IS NULL OR at <= $3) \
+                 ORDER BY at DESC \
+                 LIMIT $4",
+            )
+            .bind(tid)
+            .bind(from_dt)
+            .bind(to_dt)
+            .bind(FETCH_CAP)
+            .fetch_all(pool)
+            .await
+            .map_err(db_err)?
+        };
 
         let mut rows = Vec::with_capacity(raw_rows.len());
         for row in raw_rows {
@@ -1190,17 +1401,29 @@ pub async fn history(
         > = HashMap::new();
         if !grant_ids.is_empty() {
             use meshharbor_remote_control::models::SshActivityKind;
-            if let Ok(act_rows) = sqlx::query(
-                "SELECT agent_id, grant_id, at, payload->>'kind' AS kind \
-                 FROM ssh_activity \
-                 WHERE tenant_id = $1 AND grant_id = ANY($2) \
-                 ORDER BY at ASC",
-            )
-            .bind(tid)
-            .bind(&grant_ids)
-            .fetch_all(pool)
-            .await
-            {
+            let act_res = if scope_all {
+                sqlx::query(
+                    "SELECT agent_id, grant_id, at, payload->>'kind' AS kind \
+                     FROM ssh_activity \
+                     WHERE grant_id = ANY($1) \
+                     ORDER BY at ASC",
+                )
+                .bind(&grant_ids)
+                .fetch_all(pool)
+                .await
+            } else {
+                sqlx::query(
+                    "SELECT agent_id, grant_id, at, payload->>'kind' AS kind \
+                     FROM ssh_activity \
+                     WHERE tenant_id = $1 AND grant_id = ANY($2) \
+                     ORDER BY at ASC",
+                )
+                .bind(tid)
+                .bind(&grant_ids)
+                .fetch_all(pool)
+                .await
+            };
+            if let Ok(act_rows) = act_res {
                 for ar in act_rows {
                     let (Ok(agent_id), Ok(Some(gid)), Ok(at), Ok(kind_raw)) = (
                         ar.try_get::<ObjectId, _>("agent_id"),
@@ -1248,18 +1471,22 @@ pub async fn history(
         (Vec::new(), HashMap::new())
     };
 
-    let live_ssh_keys: HashSet<(ObjectId, String)> = fleet
-        .rc_hub
-        .live_ssh_sessions(tid)
-        .into_iter()
-        .map(|s| (s.agent_id, s.key))
-        .collect();
-    let live_rc_ids: HashSet<ObjectId> = fleet
-        .rc_hub
-        .live_rc_sessions(tid)
-        .into_iter()
-        .map(|s| s.session_id)
-        .collect();
+    let live_ssh_keys: HashSet<(ObjectId, String)> = if scope_all {
+        fleet.rc_hub.live_ssh_sessions_all()
+    } else {
+        fleet.rc_hub.live_ssh_sessions(tid)
+    }
+    .into_iter()
+    .map(|s| (s.agent_id, s.key))
+    .collect();
+    let live_rc_ids: HashSet<ObjectId> = if scope_all {
+        fleet.rc_hub.live_rc_sessions_all()
+    } else {
+        fleet.rc_hub.live_rc_sessions(tid)
+    }
+    .into_iter()
+    .map(|s| s.session_id)
+    .collect();
 
     // Batch-resolve dual-party attribution for every referenced device/user/share.
     let mut agent_ids = HashSet::new();
@@ -1288,6 +1515,7 @@ pub async fn history(
         &state,
         fleet,
         tid,
+        scope_all,
         agent_ids,
         user_ids,
         HashSet::new(),
@@ -1300,6 +1528,16 @@ pub async fn history(
         Vec::with_capacity(rc_rows.len() + ssh_rows.len());
 
     for r in rc_rows {
+        if !matches_monitoring_entity_filters(
+            &attr,
+            r.agent_id,
+            Some(r.controller_user_id),
+            agent_filter,
+            user_filter,
+            guest_only,
+        ) {
+            continue;
+        }
         let sid = r.id;
         let start = r.started_at.unwrap_or(r.created_at);
         let start_ms = start.timestamp_millis();
@@ -1380,6 +1618,16 @@ pub async fn history(
     }
 
     for s in ssh_rows {
+        if !matches_monitoring_entity_filters(
+            &attr,
+            s.agent_id,
+            Some(s.user_id),
+            agent_filter,
+            user_filter,
+            guest_only,
+        ) {
+            continue;
+        }
         let row_id = s
             .id
             .map(|id| id.to_hex())
@@ -1678,6 +1926,9 @@ pub async fn disconnect(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".into()))?;
     let caps = resolve_capabilities(&state, tid, auth.user_id).await?;
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
     let fleet = state
         .modules
         .fleet
@@ -1694,12 +1945,27 @@ pub async fn disconnect(
             let sid = ObjectId::parse_str(&body.id)
                 .map_err(|_| ApiError::BadRequest("Invalid session_id".into()))?;
             let live = fleet.rc_hub.session_snapshot(sid);
-            if let Some((live_tid, _)) = live
-                && live_tid != tid
-            {
-                return Err(ApiError::NotFound("Session not found".into()));
+            let target_tid = match live {
+                Some((live_tid, _)) if live_tid != tid => {
+                    if !is_superadmin {
+                        return Err(ApiError::NotFound("Session not found".into()));
+                    }
+                    live_tid
+                }
+                Some((live_tid, _)) => live_tid,
+                None if is_superadmin => sqlx::query_scalar::<_, ObjectId>(
+                    "SELECT tenant_id FROM remote_sessions WHERE id = $1 LIMIT 1",
+                )
+                .bind(sid)
+                .fetch_optional(state.core.db.pool())
+                .await
+                .map_err(db_err)?
+                .unwrap_or(tid),
+                None => tid,
+            };
+            if !is_superadmin {
+                require_remote_admin(fleet, target_tid, auth.user_id, sid, false).await?;
             }
-            require_remote_admin(fleet, tid, auth.user_id, sid, false).await?;
             let delivered_local = live.is_some()
                 && fleet
                     .rc_hub
@@ -1709,7 +1975,7 @@ pub async fn disconnect(
             let row_end_written = if live.is_none()
                 && let Some(remote) = state.modules.remote.as_ref()
             {
-                let res = meshharbor_mod_remote::row_end::admin_end(remote, tid, sid).await;
+                let res = meshharbor_mod_remote::row_end::admin_end(remote, target_tid, sid).await;
                 if res == meshharbor_mod_remote::row_end::Written::Failed {
                     return Err(ApiError::ServiceUnavailable(
                         "Failed to record remote session termination; retry".into(),
@@ -1728,7 +1994,7 @@ pub async fn disconnect(
                     "terminate",
                     serde_json::json!({
                         "session_id": sid.to_hex(),
-                        "tenant_id": tid.to_hex(),
+                        "tenant_id": target_tid.to_hex(),
                     }),
                 )
                 .await
@@ -1768,15 +2034,15 @@ pub async fn disconnect(
                     "Requires ADMINISTRATOR or (VIEW_SSH_AUDIT + MANAGE_AGENTS)".into(),
                 ));
             }
-            let live = fleet.rc_hub.get_live_ssh(tid, &body.id);
+            let live = fleet
+                .rc_hub
+                .get_live_ssh(tid, &body.id)
+                .or_else(|| is_superadmin.then(|| fleet.rc_hub.get_live_ssh_any(&body.id)).flatten());
             let reason = body
                 .reason
                 .filter(|r| !r.trim().is_empty())
                 .unwrap_or_else(|| "admin_disconnect".to_string());
 
-            // Verify any caller-supplied (or keylist-encoded) agent_id belongs
-            // to `tid` so single-device disconnects never widen to tenant-wide
-            // revokes and cannot probe another tenant's device IDs.
             let is_keylist = body.id.starts_with("keylist:");
             let keylist_encoded_aid = body
                 .id
@@ -1788,17 +2054,30 @@ pub async fn disconnect(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .or(keylist_encoded_aid);
+            let mut target_tid = live.as_ref().map(|l| l.tenant_id).unwrap_or(tid);
             let verified_agent_id = match live.as_ref().map(|l| l.agent_id) {
                 Some(aid) => Some(aid),
                 None => match raw_agent_id {
                     Some(raw) => {
                         let aid = ObjectId::parse_str(raw)
                             .map_err(|_| ApiError::BadRequest("Invalid agent_id".into()))?;
-                        fleet
-                            .agents
-                            .find_any_in_tenant(tid, aid)
-                            .await
-                            .map_err(|_| ApiError::NotFound("Target device not found in tenant".into()))?;
+                        let found_agent = if is_superadmin {
+                            match fleet.agents.find_any_in_tenant(tid, aid).await {
+                                Ok(a) => a,
+                                Err(_) => fleet.agents.find_by_id(aid).await.map_err(|_| {
+                                    ApiError::NotFound("Target device not found".into())
+                                })?,
+                            }
+                        } else {
+                            fleet
+                                .agents
+                                .find_any_in_tenant(tid, aid)
+                                .await
+                                .map_err(|_| {
+                                    ApiError::NotFound("Target device not found in tenant".into())
+                                })?
+                        };
+                        target_tid = found_agent.tenant_id;
                         Some(aid)
                     }
                     None => None,
@@ -1809,45 +2088,42 @@ pub async fn disconnect(
                     "Key-list SSH disconnect requires a valid target agent_id".into(),
                 ));
             }
-            // A cross-pod grant without a local live entry could otherwise
-            // fall back to the org-wide revoke path. Resolve it and constrain
-            // the actual dispatch to the same authorized agent.
-            let verified_agent_id =
-                if verified_agent_id.is_none() && grants::configured(&state.core, tid).await {
-                    let aid = sqlx::query_scalar(
-                        "SELECT agent_id FROM ssh_audit \
+            let verified_agent_id = if verified_agent_id.is_none()
+                && !is_superadmin
+                && grants::configured(&state.core, target_tid).await
+            {
+                let aid = sqlx::query_scalar(
+                    "SELECT agent_id FROM ssh_audit \
                      WHERE tenant_id = $1 AND payload->>'grant_id' = $2 LIMIT 1",
-                    )
-                    .bind(tid)
-                    .bind(&body.id)
-                    .fetch_optional(state.core.db.pool())
-                    .await
-                    .map_err(db_err)?
-                    .ok_or_else(|| ApiError::NotFound("SSH grant not found in tenant".into()))?;
-                    Some(aid)
-                } else {
-                    verified_agent_id
-                };
-            if let Some(aid) = verified_agent_id {
-                grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+                )
+                .bind(target_tid)
+                .bind(&body.id)
+                .fetch_optional(state.core.db.pool())
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| ApiError::NotFound("SSH grant not found in tenant".into()))?;
+                Some(aid)
+            } else {
+                verified_agent_id
+            };
+            if !is_superadmin
+                && let Some(aid) = verified_agent_id
+            {
+                grants::require(&state.core, target_tid, auth.user_id, aid, Capability::Manage)
+                    .await?;
             }
 
-            // Only trust a shared SSH bridge ID when bound to the authoritative
-            // live SSH entry on this pod (never allow an arbitrary caller-supplied
-            // `shared_session_id` unbound to `body.id` to tear down another bridge).
             let shared_sid = live.as_ref().and_then(|l| l.shared_session_id);
 
-            // 1. Shared SSH bridge teardown if applicable.
             let mut closed_shared_bridge = false;
             #[cfg(feature = "network")]
             if let Some(network) = state.modules.network.as_ref()
                 && let Some(ssid) = shared_sid
-                && meshharbor_mod_network::shared_ssh::admin_terminate(network, tid, ssid)
+                && meshharbor_mod_network::shared_ssh::admin_terminate(network, target_tid, ssid)
             {
                 closed_shared_bridge = true;
             }
 
-            // 2. Determine target scope for `ServerMsg::SshRevoke`.
             let (scope, principal, sid) = if let Some(ref entry) = live {
                 if let Some(gid) = entry.grant_id.clone() {
                     ("session", None, Some(gid))
@@ -1858,9 +2134,8 @@ pub async fn disconnect(
                 }
             } else if is_keylist {
                 let caller = body.id.splitn(3, ':').nth(2).unwrap_or("");
-                let p = parse_keylist_principal(caller).or_else(|| {
-                    (!caller.is_empty()).then(|| caller.to_string())
-                });
+                let p = parse_keylist_principal(caller)
+                    .or_else(|| (!caller.is_empty()).then(|| caller.to_string()));
                 ("principal", p, None)
             } else {
                 ("session", None, Some(body.id.clone()))
@@ -1869,7 +2144,7 @@ pub async fn disconnect(
             let mut queued_to_agent = false;
             if let Some(aid) = verified_agent_id {
                 if fleet.rc_hub.push_ssh_revoke_agent(
-                    tid,
+                    target_tid,
                     aid,
                     scope,
                     principal.clone(),
@@ -1880,7 +2155,7 @@ pub async fn disconnect(
                 }
             } else {
                 let n = fleet.rc_hub.push_ssh_revoke_org_scoped(
-                    tid,
+                    target_tid,
                     scope,
                     principal.clone(),
                     sid.clone(),
@@ -1893,7 +2168,7 @@ pub async fn disconnect(
 
             let broadcast = if state.redis_pubsub.is_some() {
                 let mut payload = serde_json::json!({
-                    "tenant_id": tid.to_hex(),
+                    "tenant_id": target_tid.to_hex(),
                     "scope": scope,
                     "principal": principal,
                     "sid": sid,
@@ -1960,6 +2235,9 @@ pub async fn takeover(
             "Requires ADMINISTRATOR or (VIEW_REMOTE_AUDIT + REMOTE_CONTROL)".into(),
         ));
     }
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
     let fleet = state
         .modules
         .fleet
@@ -1968,14 +2246,22 @@ pub async fn takeover(
     let sid = ObjectId::parse_str(&body.session_id)
         .map_err(|_| ApiError::BadRequest("Invalid session_id".into()))?;
 
-    // Keep release available to the session owner after grants are revoked.
-    // The hub checks tenant, ownership, monitor status and input independently.
-    if body.active {
-        require_remote_admin(fleet, tid, auth.user_id, sid, true).await?;
+    let target_tid = if is_superadmin {
+        fleet
+            .rc_hub
+            .session_snapshot(sid)
+            .map(|(lt, _)| lt)
+            .unwrap_or(tid)
+    } else {
+        tid
+    };
+
+    if body.active && !is_superadmin {
+        require_remote_admin(fleet, target_tid, auth.user_id, sid, true).await?;
     }
     match fleet
         .rc_hub
-        .set_silent_monitor_takeover(tid, sid, auth.user_id, body.active)
+        .set_silent_monitor_takeover(target_tid, sid, auth.user_id, body.active)
     {
         Ok(agent_id) => Ok(Json(serde_json::json!({
             "ok": true,
@@ -1994,7 +2280,7 @@ pub async fn takeover(
                 &state,
                 "admin_takeover",
                 serde_json::json!({
-                    "tenant_id": tid.to_hex(),
+                    "tenant_id": target_tid.to_hex(),
                     "session_id": sid.to_hex(),
                     "user_id": auth.user_id.to_hex(),
                     "active": body.active,
@@ -2021,5 +2307,40 @@ pub async fn takeover(
             ApiError::ServiceUnavailable("Target device is offline".into()),
         ),
         Err(e) => Err(ApiError::Forbidden(e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitoring_scope_filters_gate_scope_all_and_guest_strictly_on_superadmin() {
+        // Non-superadmin MUST be denied `scope=all` and `user_id=__guest__`!
+        assert!(parse_monitoring_scope_filters(Some("all"), None, None, false).is_err());
+        assert!(parse_monitoring_scope_filters(None, Some("__guest__"), None, false).is_err());
+
+        // Super-admin CAN use `scope=all` and `user_id=__guest__` without ObjectId parse error!
+        let (scope_all, user_filter, guest_only, agent_filter) =
+            parse_monitoring_scope_filters(Some("all"), Some("__guest__"), None, true).unwrap();
+        assert!(scope_all);
+        assert!(user_filter.is_none());
+        assert!(guest_only);
+        assert!(agent_filter.is_none());
+
+        // Explicit ObjectId filters parse cleanly for both superadmin and non-superadmin.
+        let uid = ObjectId::new();
+        let aid = ObjectId::new();
+        let (s2, u2, g2, a2) = parse_monitoring_scope_filters(
+            None,
+            Some(&uid.to_hex()),
+            Some(&aid.to_hex()),
+            false,
+        )
+        .unwrap();
+        assert!(!s2);
+        assert_eq!(u2, Some(uid));
+        assert!(!g2);
+        assert_eq!(a2, Some(aid));
     }
 }

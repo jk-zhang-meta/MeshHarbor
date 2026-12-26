@@ -9,6 +9,13 @@ struct DashboardView: View {
     @Environment(AppState.self) private var appState
     private let l10n = L10n.shared
 
+    @State private var showGameBoostSheet = false
+    @State private var selectedRecentDevice: FleetDevice?
+    @State private var viewerDevice: FleetDevice?
+    @State private var fileTransferDevice: FleetDevice?
+    @State private var quickDropDevice: FleetDevice?
+    @State private var sshNavigationDevice: FleetDevice?
+
     var body: some View {
         NavigationStack {
             List {
@@ -34,6 +41,9 @@ struct DashboardView: View {
                 }
 
                 heroStatusSection
+                gameBoostQuickSection
+                universalClipboardSection
+                recentDevicesSection
                 routeModeSection
                 activeOutboundSection
                 trafficMetricsSection
@@ -41,11 +51,37 @@ struct DashboardView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("MeshHarbor")
+            .navigationDestination(item: $sshNavigationDevice) { device in
+                SshTerminalView(device: device)
+            }
             .refreshable {
                 await appState.tunnelManager.loadOrPrepareManager()
                 if appState.activeAccount?.hasUserIdentity == true {
                     await appState.refreshFleetAndServices()
+                    await appState.refreshGameBoost()
+                    await appState.refreshClipboardState()
                 }
+            }
+            .sheet(isPresented: $showGameBoostSheet) {
+                GameBoostSheet()
+            }
+            .sheet(item: $selectedRecentDevice) { device in
+                DeviceDetailSheet(
+                    device: device,
+                    onOpenScreenViewer: { viewerDevice = $0 },
+                    onOpenSSH: { sshNavigationDevice = $0 },
+                    onOpenFileTransfer: { fileTransferDevice = $0 },
+                    onOpenQuickDrop: { quickDropDevice = $0 }
+                )
+            }
+            .sheet(item: $fileTransferDevice) { device in
+                FileTransferSheet(device: device)
+            }
+            .sheet(item: $quickDropDevice) { device in
+                QuickDropSheet(device: device)
+            }
+            .fullScreenCover(item: $viewerDevice) { device in
+                ScreenViewerView(device: device)
             }
         }
     }
@@ -179,6 +215,249 @@ struct DashboardView: View {
         .labelsHidden()
         .tint(Color.accentColor)
         .disabled(appState.tunnelManager.isBusy || (appState.activeAccount == nil && appState.snapshot.vpnConfig.compiledProfileJSON == nil))
+    }
+
+    // MARK: - Independent Game Boost Quick Card (8.0.0)
+
+    private var gameBoostQuickSection: some View {
+        let cfg = appState.gameBoostConfig
+        let presetName = VpnGameBoostPreset.catalog.first(where: { $0.id == cfg.activePresetID })?.name ?? cfg.activePresetID
+        return Section(l10n.t("独立游戏加速", "Independent Game Boost")) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill((cfg.enabled ? Color.purple : Color.secondary).opacity(0.14))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "gamecontroller.fill")
+                        .font(.title3)
+                        .foregroundStyle(cfg.enabled ? Color.purple : Color.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(presetName)
+                            .font(.subheadline.weight(.semibold))
+                        Text(cfg.enabled ? l10n.t("加速中", "ACTIVE") : l10n.t("已关闭", "OFF"))
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((cfg.enabled ? Color.purple : Color.secondary).opacity(0.15), in: Capsule())
+                            .foregroundStyle(cfg.enabled ? Color.purple : Color.secondary)
+                    }
+
+                    let entryLabel: String = (cfg.entryMode == "manual")
+                        ? (cfg.primaryEntryID ?? l10n.t("手动入口", "Manual Entry"))
+                        : l10n.t("自动入口", "Auto Entry")
+                    let exitLabel = cfg.exitNodeID ?? cfg.exitRegion.uppercased()
+                    Text("\(entryLabel) → \(exitLabel) · FEC \(cfg.fecPolicy)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    if let tel = cfg.telemetry, let rtt = tel.rttMs {
+                        let lossText = (tel.effectiveLossPct ?? tel.lossPct).map { String(format: " · %.1f%% loss", $0) } ?? ""
+                        Text("RTT \(rtt) ms\(lossText)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.purple)
+                    }
+                }
+
+                Spacer()
+
+                Toggle(
+                    isOn: Binding(
+                        get: { appState.gameBoostConfig.enabled },
+                        set: { enabled in
+                            var next = appState.gameBoostConfig
+                            next.enabled = enabled
+                            Task { await appState.saveGameBoost(next) }
+                        }
+                    )
+                ) {
+                    EmptyView()
+                }
+                .labelsHidden()
+                .tint(.purple)
+                .disabled(appState.isSavingGameBoost || appState.activeAccount == nil)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                showGameBoostSheet = true
+            }
+
+            Button {
+                showGameBoostSheet = true
+            } label: {
+                Label(
+                    l10n.t("配置独立游戏入口与出口", "Configure Game Entry & Exit"),
+                    systemImage: "slider.horizontal.3"
+                )
+                .font(.subheadline)
+            }
+        }
+    }
+
+    // MARK: - Universal Encrypted Clipboard Quick Card (Apple-Compliant K-07)
+
+    private var universalClipboardSection: some View {
+        Section {
+            Toggle(
+                isOn: Binding(
+                    get: { appState.clipboardConfig.enabled },
+                    set: { enabled in
+                        Task { await appState.setUniversalClipboardEnabled(enabled) }
+                    }
+                )
+            ) {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l10n.t("通用加密剪贴板", "Universal Clipboard"))
+                            .font(.body.weight(.medium))
+                        Text(
+                            l10n.t(
+                                "PC 复制自动同步到本机缓存，回到应用免弹窗写入系统剪贴板",
+                                "PC copies sync via App Group cache and apply zero-prompt on foreground"
+                            )
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "doc.on.clipboard.fill")
+                        .foregroundStyle(appState.clipboardConfig.enabled ? Color.accentColor : Color.secondary)
+                }
+            }
+
+            if appState.clipboardConfig.enabled {
+                if let latest = appState.latestClipboardItem {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(
+                                latest.sourceDeviceName.isEmpty
+                                    ? l10n.t("最新同步内容", "Latest Synced Item")
+                                    : l10n.t("来自 \(latest.sourceDeviceName)", "From \(latest.sourceDeviceName)")
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(ByteFormat.bytes(UInt64(max(latest.sizeBytes, 0))))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+
+                        Text(latest.textPreview)
+                            .font(.footnote)
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+
+                        if let note = appState.lastClipboardSyncNote {
+                            Text(note)
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                HStack(spacing: 10) {
+                    PasteButton(payloadType: String.self) { items in
+                        if let text = items.first, !text.isEmpty {
+                            Task { await appState.pushClipboardText(text) }
+                        }
+                    }
+                    .buttonBorderShape(.capsule)
+                    .disabled(appState.activeAccount == nil)
+
+                    Spacer()
+
+                    if appState.latestClipboardItem != nil {
+                        Button {
+                            if appState.applyCachedClipboardToPasteboardIfNeeded(force: true) {
+                                appState.bannerNotice = l10n.t("已写入 iPhone 剪贴板", "Copied to iPhone clipboard")
+                            }
+                        } label: {
+                            Label(l10n.t("写入本机", "Copy"), systemImage: "arrow.down.doc")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Button {
+                        Task { await appState.refreshClipboardState() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.activeAccount == nil)
+                }
+            }
+        } header: {
+            Text(l10n.t("通用剪贴板", "Universal Clipboard"))
+        } footer: {
+            Text(
+                l10n.t(
+                    "支持通过系统“快捷指令 / 操作按钮 / 轻点背面”绑定 Sync Clipboard 快捷指令实现免切应用同步。",
+                    "Bind 'Sync Clipboard' in Apple Shortcuts, Action Button, or Back Tap for zero-app-switch sync."
+                )
+            )
+        }
+    }
+
+    // MARK: - Recent Devices Quick Access (8.0.0)
+
+    private var recentDevicesSection: some View {
+        let recent = Array(appState.devices.filter { !$0.isSelf }.prefix(4))
+        return Group {
+            if !recent.isEmpty {
+                Section(l10n.t("最近设备", "Recent Devices")) {
+                    ForEach(recent) { device in
+                        Button {
+                            selectedRecentDevice = device
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: device.sfSymbolName)
+                                    .font(.body)
+                                    .foregroundStyle(device.online ? Color.accentColor : Color.secondary)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(device.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(device.online ? Color.green : Color.secondary)
+                                            .frame(width: 6, height: 6)
+                                        Text(device.overlayIP ?? (device.online ? l10n.t("在线", "Online") : l10n.t("离线", "Offline")))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if !device.online && device.supportsWol {
+                                    Button {
+                                        Task { await appState.wakeDevice(device) }
+                                    } label: {
+                                        Label(l10n.t("唤醒", "Wake"), systemImage: "power.circle")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Route Mode Segmented Control

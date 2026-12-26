@@ -6575,8 +6575,118 @@ async fn run_cmd(
         .filter(|p| !p.as_os_str().is_empty())
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/meshharbor"));
+    // MeshHarbor 8.0.0 — LocalServicesHub (App Rules, Revisioned DeviceVPNService,
+    // Quick Drop, Universal Clipboard Sync, Loopback Forwards).
+    {
+        let vpn_data_dir = vpn_mgr.vpn_data_dir().to_path_buf();
+        let device_vpn_service = meshharbord::vpn::device_service::DeviceVpnService::new(
+            cfg.agent_id.clone(),
+            vpn_data_dir,
+            #[cfg(feature = "vpn-client")]
+            Some(vpn_mgr.clone()),
+        );
+        let quick_drop_mgr = meshharbord::quick_drop_mgr::QuickDropManager::new(
+            kwg_data_dir.clone(),
+            cfg.agent_id.clone(),
+            cfg.machine_name.clone(),
+            cfg.server_url.clone(),
+            cfg.agent_token.clone(),
+        );
+        // P1-R5-07: Derive authenticated HarborFabric overlay direct-transfer secret and start
+        // the production `MHQD1` direct binary TCP listener during daemon startup (gracefully
+        // falling back to central relay if the direct socket cannot bind).
+        let qd_direct_secret =
+            meshharbord::quick_drop_mgr::QuickDropManager::derive_overlay_direct_secret(
+                &cfg.tenant_id,
+                &cfg.server_url,
+            );
+        quick_drop_mgr.set_overlay_view(
+            overlay_view_tx.subscribe(),
+            Some(qd_direct_secret.clone()),
+        );
+        match quick_drop_mgr
+            .start_production_direct_listener(qd_direct_secret)
+            .await
+        {
+            Ok(bound) => {
+                tracing::info!(
+                    addr = %bound,
+                    "meshharbord: Quick Drop MHQD1 direct binary listener started"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    %e,
+                    "meshharbord: failed to start Quick Drop MHQD1 direct binary listener (relay fallback active)"
+                );
+            }
+        }
+        let clipboard_mgr = meshharbord::clipboard_sync_mgr::ClipboardSyncManager::new(
+            kwg_data_dir.clone(),
+            cfg.agent_id.clone(),
+            cfg.machine_name.clone(),
+            cfg.server_url.clone(),
+            cfg.agent_token.clone(),
+        );
+        let forwards_mgr = meshharbord::local_forwards::LocalForwardsManager::new(
+            tunnel_hub.clone(),
+            overlay_view_tx.subscribe(),
+        );
+        let local_hub = std::sync::Arc::new(meshharbord::local_http_api::LocalServicesHub {
+            vpn_service: device_vpn_service,
+            quick_drop: quick_drop_mgr,
+            clipboard: clipboard_mgr,
+            forwards: forwards_mgr,
+        });
+        meshharbord::vpn::set_primary_vpn_manager(vpn_mgr.clone());
+        meshharbord::local_http_api::set_primary_hub(local_hub.clone());
+        local_hub.start_background_tasks();
+        if let Err(e) = local_hub.spawn_loopback_http_server(&kwg_data_dir).await {
+            tracing::warn!(%e, "meshharbord: failed to bind 8.0.0 local loopback HTTP API");
+        }
+    }
     let kwg_fastlane_sup =
         meshharbord::kwg_fastlane::start(kwg_data_dir, shutdown_rx.clone()).await;
+    // P1-R5-10: Start host-side HarborFabric RC QUIC direct media listener (`meshharbor-rc-media/1`)
+    // during production daemon startup (non-router RC hosts unless `MESHHARBORD_RC_QUIC=0`),
+    // gracefully warning without crashing if UDP bind fails so WebRTC fallback remains live.
+    let rc_quic_host = if !cfg!(feature = "router")
+        && !matches!(
+            std::env::var("MESHHARBORD_RC_QUIC").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off")
+        )
+    {
+        let bind_addr: std::net::SocketAddr = std::env::var("MESHHARBORD_RC_QUIC_BIND")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or_else(|| std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)));
+        match meshharbord::rc_quic_host::RcQuicHostListener::start_production(
+            bind_addr,
+            overlay_view_tx.subscribe(),
+            shutdown_rx.clone(),
+        ) {
+            Ok(ctrl) => {
+                tracing::info!(
+                    addr = %ctrl.local_addr(),
+                    endpoint = %ctrl.advertised_endpoint(),
+                    cert_sha256 = %ctrl.cert_sha256(),
+                    "meshharbord: HarborFabric RC QUIC direct media listener started"
+                );
+                meshharbord::rc_quic_host::set_primary_rc_quic_host(ctrl.clone());
+                Some(ctrl)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    %e,
+                    %bind_addr,
+                    "meshharbord: failed to bind RC QUIC direct media listener; WebRTC fallback active"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut primary_ctx = signaling::OrgCtx::primary(primary_token.clone())
         .with_invite_cleanup(&cleanup_wake)
         .with_renewal(token_renewal)
@@ -6585,6 +6695,9 @@ async fn run_cmd(
         .with_active_rc_sessions(primary_rc_session_ids.clone())
         .with_vpn(vpn_mgr.clone())
         .unenrolled(unenrolled_worker);
+    if let Some(ref ctrl) = rc_quic_host {
+        primary_ctx = primary_ctx.with_rc_quic_host(ctrl.clone());
+    }
     if let Some(ref sup) = public_ingress_sup {
         primary_ctx = primary_ctx.with_public_ingress(sup.clone());
     }

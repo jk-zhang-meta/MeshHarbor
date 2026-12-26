@@ -207,6 +207,23 @@
                             <RemoveFile Id='RemoveDesktopOld' Name='meshharbor-desktop.exe.old' On='uninstall' />
                             <RemoveFile Id='RemoveDesktopNew' Name='meshharbor-desktop.exe.new' On='uninstall' />
                         </Component>
+                        <!-- Crash-isolated native GPU Remote Desktop viewer sibling binary
+                             (meshharbor-viewer.exe) resolved beside meshharbor-desktop.exe.
+                             HKCU KeyPath like siblings (ICE38, user-profile dir). -->
+                        <Component Id='ViewerExe' Guid='B8D4E6F2-9A3C-4B5D-8E7F-1C2D3E4F5A6B'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\MeshHarbor\Agent'
+                                Name='installed_viewer'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes' />
+                            <File
+                                Id='meshharbor_viewer_exe'
+                                Name='meshharbor-viewer.exe'
+                                DiskId='1'
+                                Source='target\release\meshharbor-viewer.exe' />
+                        </Component>
                         <Component Id='LicenseTxt' Guid='4B1D2E80-6F3C-4B2A-9E1D-7A2B3C4D5E6F'>
                             <RegistryValue
                                 Root='HKCU'
@@ -352,6 +369,7 @@
             <!-- P4b: tunnel CLI + user-PATH append. -->
             <ComponentRef Id='TunnelExe' />
             <ComponentRef Id='DesktopExe' />
+            <ComponentRef Id='ViewerExe' />
             <ComponentRef Id='LicenseTxt' />
             <ComponentRef Id='ReadmeTxt' />
             <ComponentRef Id='WintunDll' />

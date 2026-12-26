@@ -90,9 +90,21 @@ pub async fn list_for_agent(
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
 
+    // Reverse-isolation security fix: verify live agent access via shared helper
+    // (blocks non-superadmin home-tenant members from reading Guest device crashes,
+    // while allowing `trusted_superadmin_home` cross-tenant & Guest inspection).
+    let (agent, _is_superadmin) = meshharbor_core::guards::load_live_agent_for_caller(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+    )
+    .await?;
+
     let records = state
         .agent_crashes
-        .list_for_agent_in_tenant(tid, aid, 50)
+        .list_for_agent_in_tenant(agent.tenant_id, aid, 50)
         .await
         .map_err(|e| ApiError::Internal(format!("agent_crashes list: {e}")))?;
 

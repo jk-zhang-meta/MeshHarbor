@@ -23,7 +23,7 @@ const vuetify = createVuetify({ components, directives })
 const device = '222222222222222222222222'
 let wrapper: VueWrapper | undefined
 
-async function open(path: string, isOwner = true) {
+async function open(path: string, isOwner = true, mountDevicesView = false) {
   const pinia = createPinia()
   const tenants = useTenantStore(pinia)
   tenants.current = { id: 'org', name: 'Studio', slug: 'studio' }
@@ -33,13 +33,14 @@ async function open(path: string, isOwner = true) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/tenant/:tenantId/devices', component: DevicesView },
-      { path: '/device-shares', component: DeviceInvitations },
+      { path: '/tenant/:tenantId/devices', name: 'devices', component: DevicesView },
+      { path: '/tenant/:tenantId/sharing', name: 'sharing', component: { template: '<div data-testid="sharing-view" />' } },
+      { path: '/device-shares', name: 'device-shares', component: DeviceInvitations },
     ],
   })
   await router.push(path)
   await router.isReady()
-  const w = mount(path.startsWith('/tenant') ? DevicesView : DeviceInvitations, {
+  const w = mount(mountDevicesView ? DevicesView : DeviceInvitations, {
     global: { plugins: [vuetify, router, pinia], stubs: { VDialog: true } },
   })
   wrapper = w
@@ -87,16 +88,24 @@ describe('device invitations and one-device account sharing', () => {
     await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({ tab: 'temporary', invite: 'device' }))
     await flushPromises()
     expect(w.get('[data-testid="invite-device"]').attributes('aria-pressed')).toBe('true')
-
-    await w.get('[data-testid="devices-tab-fleet"]').trigger('click')
-    await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({}))
   })
 
-  it('opens the legacy organization link with the right tenant, then changes direction without creating anything', async () => {
+  it('opens the legacy organization link with the right tenant, redirects DevicesView to sharing, and changes direction without creating anything', async () => {
+    // Legacy `/tenant/org/devices?tab=temporary` redirects cleanly to the dedicated Sharing & Invitations module.
+    const { router: redirectRouter } = await open('/tenant/org/devices?tab=temporary', true, true)
+    await vi.waitFor(() => {
+      expect(redirectRouter.currentRoute.value.name).toBe('sharing')
+      expect(redirectRouter.currentRoute.value.params.tenantId).toBe('org')
+      expect(redirectRouter.currentRoute.value.query.tab).toBe('invitations')
+    })
+    wrapper?.unmount()
+    wrapper = undefined
+    vi.mocked(api.get).mockClear()
+
+    // DeviceInvitations itself opens with the right tenant and switches cleanly between device and account invites.
     const { w, router } = await open('/tenant/org/devices?tab=temporary')
     expect(w.get('[data-testid="invite-device"]').text()).toContain('Invite a device to Studio')
     expect(w.get('[data-testid="invite-device"]').attributes('aria-pressed')).toBe('true')
-    expect(w.get('[data-testid="devices-temp-count"]').text()).toBe('2')
     expect(w.find('[data-testid="temp-invite"]').exists()).toBe(true)
     expect(api.get).toHaveBeenCalledWith('/tenant/org/device-invite')
     expect(api.get).not.toHaveBeenCalledWith(expect.stringContaining('/device-shares'))
@@ -110,10 +119,6 @@ describe('device invitations and one-device account sharing', () => {
     expect(w.find('[data-testid="share-recipient-id"]').exists()).toBe(true)
     expect(api.get).toHaveBeenCalledWith('/device-shares?direction=sent&page=1&per_page=20')
     expect(api.post).not.toHaveBeenCalled()
-
-    await w.get('[data-testid="devices-tab-fleet"]').trigger('click')
-    await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({}))
-    expect(w.find('[data-testid="fleet"]').exists()).toBe(true)
   })
 
   it('preserves the native shortcut and device selection, and drops stale organization permissions', async () => {

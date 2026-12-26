@@ -30,17 +30,25 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DesktopMac
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.ModeNight
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -72,9 +80,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import fans.itachi.meshharbor.core.DeviceClass
 import fans.itachi.meshharbor.core.DeviceFilterState
 import fans.itachi.meshharbor.core.DeviceListFacets
 import fans.itachi.meshharbor.core.DeviceOwnerFacet
+import fans.itachi.meshharbor.core.DevicePowerAction
 import fans.itachi.meshharbor.core.FleetDevice
 import fans.itachi.meshharbor.core.MeshHarborCore
 import fans.itachi.meshharbor.core.RpcResult
@@ -96,9 +106,10 @@ import kotlinx.coroutines.launch
 @Composable
 fun DevicesScreen(
     core: MeshHarborCore,
-    onOpenScreenViewer: (agentId: String, deviceName: String) -> Unit,
+    onOpenScreenViewer: (agentId: String, deviceName: String, shareGrantId: String?) -> Unit,
     onOpenTerminal: (agentId: String, deviceName: String) -> Unit,
     onRequestSendFileToDevice: (FleetDevice) -> Unit,
+    onOpenSharing: () -> Unit,
 ) {
     val strings = LocalStrings.current
     val context = LocalContext.current
@@ -116,6 +127,11 @@ fun DevicesScreen(
     var filterState by remember { mutableStateOf(DeviceFilterState()) }
     var showMoreFiltersSheet by remember { mutableStateOf(false) }
     var selectedDevice by remember { mutableStateOf<FleetDevice?>(null) }
+    var pendingPowerConfirm by remember { mutableStateOf<Pair<FleetDevice, DevicePowerAction>?>(null) }
+
+    val availableTags = remember(allDevices) {
+        allDevices.flatMap { it.tags }.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+    }
 
     // Initial full fleet refresh.
     LaunchedEffect(Unit) {
@@ -196,17 +212,28 @@ fun DevicesScreen(
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
                 )
-                IconButton(
-                    onClick = {
-                        scope.launch {
-                            core.refreshFleet()
-                            if (!filterState.isEmpty || searchQuery.isNotBlank()) {
-                                core.refreshDevices(filterState, searchQuery.trim())
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = onOpenSharing,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = strings.sharingTitle, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.sharingTabShares, style = MaterialTheme.typography.labelLarge)
+                    }
+                    IconButton(
+                        onClick = {
+                            scope.launch {
+                                core.refreshFleet()
+                                if (!filterState.isEmpty || searchQuery.isNotBlank()) {
+                                    core.refreshDevices(filterState, searchQuery.trim())
+                                }
                             }
-                        }
-                    },
-                ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = strings.refresh)
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = strings.refresh)
+                    }
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -333,6 +360,46 @@ fun DevicesScreen(
                     )
                 }
             }
+
+            // Device Class & Custom Tags quick filter row (K-02)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val classChips = listOf(
+                    DeviceClass.DESKTOP to strings.classDesktop,
+                    DeviceClass.SERVER to strings.classServer,
+                    DeviceClass.ROUTER to strings.classRouter,
+                    DeviceClass.GPU to strings.classGpu,
+                    DeviceClass.MOBILE to strings.classMobile,
+                )
+                classChips.forEach { (cls, label) ->
+                    FilterChip(
+                        selected = filterState.deviceClass == cls,
+                        onClick = {
+                            filterState = filterState.copy(
+                                deviceClass = if (filterState.deviceClass == cls) null else cls,
+                            )
+                        },
+                        label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+                    )
+                }
+                availableTags.forEach { tag ->
+                    FilterChip(
+                        selected = filterState.tag.equals(tag, ignoreCase = true),
+                        onClick = {
+                            filterState = filterState.copy(
+                                tag = if (filterState.tag.equals(tag, ignoreCase = true)) null else tag,
+                            )
+                        },
+                        label = { Text("#$tag", style = MaterialTheme.typography.labelMedium) },
+                    )
+                }
+            }
         }
 
         // Mesh Devices Section
@@ -435,6 +502,21 @@ fun DevicesScreen(
                                 if (device.isInvited) {
                                     StatusPill(text = strings.filterInvited, color = MeshHarborAmber)
                                 }
+                                StatusPill(
+                                    text = deviceClassLabel(device.deviceClass, strings),
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+                            if (device.tags.isNotEmpty()) {
+                                Spacer(Modifier.height(4.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    device.tags.take(4).forEach { tag ->
+                                        StatusPill(text = "#$tag", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
                             }
                             Spacer(Modifier.height(2.dp))
                             Row(
@@ -470,6 +552,25 @@ fun DevicesScreen(
 
                         if (device.online) {
                             RttPill(rttMs = device.rttMs, alive = true)
+                        } else if (!device.isSelf) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        when (val res = core.wakeDeviceOnLan(device.agentId, device.macAddress)) {
+                                            is RpcResult.Ok -> core.emitToast(
+                                                res.value.message ?: if (strings.isZh) "已发送网络唤醒包到 ${device.name}" else "Wake-on-LAN sent to ${device.name}",
+                                            )
+                                            is RpcResult.Err -> core.emitToast(res.message)
+                                        }
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Icon(Icons.Rounded.PowerSettingsNew, contentDescription = strings.actionWakeOnLan, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("WoL", style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                         if (!device.overlayIp.isNullOrBlank()) {
                             IconButton(
@@ -620,6 +721,67 @@ fun DevicesScreen(
                     if (!filterState.isEmpty) {
                         TextButton(onClick = { filterState = DeviceFilterState() }) {
                             Text(strings.filterReset)
+                        }
+                    }
+                }
+
+                // Device Class Dimension (K-02)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = strings.filterDeviceClassLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val classOptions = listOf(
+                        null to strings.filterAll,
+                        DeviceClass.DESKTOP to strings.classDesktop,
+                        DeviceClass.SERVER to strings.classServer,
+                        DeviceClass.ROUTER to strings.classRouter,
+                        DeviceClass.GPU to strings.classGpu,
+                        DeviceClass.MOBILE to strings.classMobile,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        classOptions.forEach { (cls, label) ->
+                            FilterChip(
+                                selected = filterState.deviceClass == cls,
+                                onClick = { filterState = filterState.copy(deviceClass = cls) },
+                                label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+                            )
+                        }
+                    }
+                }
+
+                // Custom Tags Dimension (K-02)
+                if (availableTags.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = strings.filterTagLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = filterState.tag == null,
+                                onClick = { filterState = filterState.copy(tag = null) },
+                                label = { Text(strings.filterAll, style = MaterialTheme.typography.labelMedium) },
+                            )
+                            availableTags.forEach { tag ->
+                                FilterChip(
+                                    selected = filterState.tag.equals(tag, ignoreCase = true),
+                                    onClick = {
+                                        filterState = filterState.copy(
+                                            tag = if (filterState.tag.equals(tag, ignoreCase = true)) null else tag,
+                                        )
+                                    },
+                                    label = { Text("#$tag", style = MaterialTheme.typography.labelMedium) },
+                                )
+                            }
                         }
                     }
                 }
@@ -788,6 +950,26 @@ fun DevicesScreen(
                 Spacer(Modifier.height(4.dp))
 
                 if (!device.isSelf) {
+                    if (!device.online) {
+                        DeviceActionRow(
+                            icon = Icons.Rounded.PowerSettingsNew,
+                            title = strings.actionWakeOnLan,
+                            subtitle = device.macAddress ?: strings.actionWakeOnLanDesc,
+                            tint = MeshHarborGreen,
+                            enabled = true,
+                            onClick = {
+                                scope.launch {
+                                    when (val res = core.wakeDeviceOnLan(device.agentId, device.macAddress)) {
+                                        is RpcResult.Ok -> core.emitToast(
+                                            res.value.message ?: if (strings.isZh) "已发送网络唤醒包" else "Wake-on-LAN packet sent",
+                                        )
+                                        is RpcResult.Err -> core.emitToast(res.message)
+                                    }
+                                }
+                                selectedDevice = null
+                            },
+                        )
+                    }
                     DeviceActionRow(
                         icon = Icons.Rounded.Visibility,
                         title = strings.actionViewScreen,
@@ -796,7 +978,7 @@ fun DevicesScreen(
                         enabled = device.online,
                         onClick = {
                             selectedDevice = null
-                            onOpenScreenViewer(device.agentId, device.name)
+                            onOpenScreenViewer(device.agentId, device.name, device.shareGrantId)
                         },
                     )
                     DeviceActionRow(
@@ -860,6 +1042,56 @@ fun DevicesScreen(
                         },
                     )
                 }
+                if (device.online && device.isOwned && !device.isSelf) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = strings.actionPowerControlTitle,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                selectedDevice = null
+                                pendingPowerConfirm = device to DevicePowerAction.LOCK
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.powerLock, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                selectedDevice = null
+                                pendingPowerConfirm = device to DevicePowerAction.SLEEP
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.ModeNight, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.powerSleep, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                selectedDevice = null
+                                pendingPowerConfirm = device to DevicePowerAction.REBOOT
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MeshHarborRed),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.powerReboot, maxLines = 1)
+                        }
+                    }
+                }
                 if (!device.overlayIp.isNullOrBlank()) {
                     DeviceActionRow(
                         icon = Icons.Rounded.ContentCopy,
@@ -875,6 +1107,55 @@ fun DevicesScreen(
                 }
             }
         }
+    }
+
+    // Mandatory Safe Power Confirmation Dialog (K-02 / M16)
+    val powerReq = pendingPowerConfirm
+    if (powerReq != null) {
+        val (targetDev, action) = powerReq
+        val actionLabel = when (action) {
+            DevicePowerAction.LOCK -> strings.powerLock
+            DevicePowerAction.SLEEP -> strings.powerSleep
+            DevicePowerAction.REBOOT -> strings.powerReboot
+        }
+        AlertDialog(
+            onDismissRequest = { pendingPowerConfirm = null },
+            title = { Text(strings.powerConfirmTitle) },
+            text = {
+                Text(
+                    if (strings.isZh) {
+                        "确认对在线设备「${targetDev.name}」执行「$actionLabel」操作？"
+                    } else {
+                        "Are you sure you want to $actionLabel \"${targetDev.name}\"?"
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingPowerConfirm = null
+                        scope.launch {
+                            when (val res = core.controlDevicePower(targetDev.agentId, action, confirm = true)) {
+                                is RpcResult.Ok -> core.emitToast(
+                                    res.value.message ?: if (strings.isZh) "已向 ${targetDev.name} 发送 $actionLabel 指令" else "Sent $actionLabel to ${targetDev.name}",
+                                )
+                                is RpcResult.Err -> core.emitToast(res.message)
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        strings.powerConfirmAction,
+                        color = if (action == DevicePowerAction.REBOOT) MeshHarborRed else MaterialTheme.colorScheme.primary,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPowerConfirm = null }) {
+                    Text(strings.cancel)
+                }
+            },
+        )
     }
 }
 
@@ -926,6 +1207,14 @@ private fun DeviceActionRow(
             }
         }
     }
+}
+
+private fun deviceClassLabel(cls: DeviceClass, strings: fans.itachi.meshharbor.ui.i18n.AppStrings): String = when (cls) {
+    DeviceClass.DESKTOP -> strings.classDesktop
+    DeviceClass.SERVER -> strings.classServer
+    DeviceClass.ROUTER -> strings.classRouter
+    DeviceClass.GPU -> strings.classGpu
+    DeviceClass.MOBILE -> strings.classMobile
 }
 
 private fun iconForOs(os: String): ImageVector = when (os.lowercase()) {

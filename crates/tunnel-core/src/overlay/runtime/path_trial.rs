@@ -2778,7 +2778,7 @@ pub mod test_support {
             let d: Vec<_> = t.measurements.windows.iter().filter_map(|w| w.0).collect();
             let r: Vec<_> = t.measurements.windows.iter().filter_map(|w| w.1).collect();
             (
-                t.measurements.ready(Instant::now()),
+                t.measurements.rtt_ready(Instant::now()),
                 self.wg.path_trial_handshake_done(id),
                 t.measurements.windows.len(),
                 d.len(),

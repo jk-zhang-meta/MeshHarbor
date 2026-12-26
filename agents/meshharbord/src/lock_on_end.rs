@@ -285,7 +285,7 @@ fn probe_found() -> Found {
 }
 
 #[cfg(target_os = "windows")]
-fn lock_now() -> Result<(), String> {
+pub(crate) fn lock_now() -> Result<(), String> {
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     // SAFETY: no arguments; fails (FALSE) where there is no interactive
     // session to lock, which is reported, never retried.
@@ -340,7 +340,7 @@ fn probe_found() -> Found {
 }
 
 #[cfg(target_os = "linux")]
-fn lock_now() -> Result<(), String> {
+pub(crate) fn lock_now() -> Result<(), String> {
     let id = linux_active_session().ok_or("seat0 has no active session to lock")?;
     let out = std::process::Command::new("loginctl")
         .args(["lock-session", &id])
@@ -361,8 +361,24 @@ fn probe_found() -> Found {
     Found::default()
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn lock_now() -> Result<(), String> {
+#[cfg(target_os = "macos")]
+pub(crate) fn lock_now() -> Result<(), String> {
+    let out = std::process::Command::new("pmset")
+        .arg("displaysleepnow")
+        .output()
+        .map_err(|e| format!("pmset displaysleepnow: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "pmset displaysleepnow failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+pub(crate) fn lock_now() -> Result<(), String> {
     Err("locking the screen is not supported on this platform yet".into())
 }
 

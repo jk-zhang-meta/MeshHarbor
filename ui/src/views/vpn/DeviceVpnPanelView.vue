@@ -237,7 +237,22 @@
         </v-card>
       </div>
 
-      <!-- Ready: Fused Local VPN Panel Iframe (Authenticated via Central MeshHarbor Session) -->
+      <!-- Desktop (Tauri v2): ZERO remote iframes inside WebView (Codex P0 #3)!
+           Renders the exact same trusted bundled Vue 3 MetaCubeXD workspace over typed IPC. -->
+      <div
+        v-else-if="meta && isDesktopRuntime"
+        class="pa-3 pa-md-4 overflow-y-auto flex-grow-1"
+        data-testid="device-vpn-native-metacube"
+      >
+        <MetaCubeVpnWorkspace
+          mode="remote"
+          :tenant-id="meta.tenant_id || tenantId"
+          :agent-id="meta.agent_id"
+          :title="meta.agent_name"
+        />
+      </div>
+
+      <!-- Browser Mode: Fused Local VPN Panel Iframe (Authenticated via Central MeshHarbor Session) -->
       <iframe
         v-else-if="meta && panelIframeSrc"
         :key="`${meta.agent_id}:${iframeReloadKey}`"
@@ -251,7 +266,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
@@ -260,12 +275,16 @@ import { useAuthStore } from '@/stores/auth'
 import { useVpnStore } from '@/stores/vpn'
 import { formatDisplayVersion } from '@/utils/format'
 import { parseEmbedFlag } from '@/views/network/globeEmbedParams'
+import { getPlatformAdapter } from '@/platform'
+import MetaCubeVpnWorkspace from '@/components/vpn/MetaCubeVpnWorkspace.vue'
 
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
 const vpnStore = useVpnStore()
+
+const isDesktopRuntime = computed(() => getPlatformAdapter().runtime === 'desktop')
 
 const tenantId = computed(() => String(route.params.tenantId || ''))
 const agentId = computed(() => String(route.params.agentId || ''))
@@ -329,19 +348,34 @@ function goBack() {
   }
 }
 
+let loadSeq = 0
+let mutationGen = 0
+
 async function loadMeta() {
-  if (!tenantId.value || !agentId.value) return
+  const tid = tenantId.value
+  const aid = agentId.value
+  const reqSeq = ++loadSeq
+  if (!tid || !aid) {
+    meta.value = null
+    loading.value = false
+    return
+  }
   loading.value = true
   loadError.value = ''
   try {
-    meta.value = await vpnApi.getDevicePanelMeta(tenantId.value, agentId.value)
+    const nextMeta = await vpnApi.getDevicePanelMeta(tid, aid)
+    if (reqSeq !== loadSeq || tenantId.value !== tid || agentId.value !== aid) return
+    meta.value = nextMeta
     if (authStore.isSuperAdminWorkspace && vpnStore.exits.length === 0) {
-      void vpnStore.fetchTopology(tenantId.value).catch(() => {})
+      void vpnStore.fetchTopology(tid).catch(() => {})
     }
   } catch (e) {
+    if (reqSeq !== loadSeq || tenantId.value !== tid || agentId.value !== aid) return
     loadError.value = e instanceof Error ? e.message : String(e)
   } finally {
-    loading.value = false
+    if (reqSeq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -363,52 +397,83 @@ function toggleScopeExit(nodeId: string) {
 
 async function saveScope() {
   if (!meta.value || scopeSaving.value) return
+  // N-P1-09: Capture immutable target, draft, and mutation generation BEFORE awaiting
+  // so navigating to another device never mutates the new device's metadata or dialog!
+  const targetTenantId = meta.value.tenant_id || tenantId.value
+  const targetAgentId = meta.value.agent_id
+  const submittedDraft = [...scopeDraftIds.value]
+  const myGen = ++mutationGen
   scopeSaving.value = true
   scopeError.value = ''
   try {
-    await vpnApi.putDeviceExitScope(
-      meta.value.tenant_id || tenantId.value,
-      meta.value.agent_id,
-      scopeDraftIds.value,
-    )
+    await vpnApi.putDeviceExitScope(targetTenantId, targetAgentId, submittedDraft)
+    if (myGen !== mutationGen || agentId.value !== targetAgentId || meta.value?.agent_id !== targetAgentId) {
+      return
+    }
     meta.value = {
       ...meta.value,
-      allowed_exit_node_ids: [...scopeDraftIds.value],
+      allowed_exit_node_ids: submittedDraft,
     }
     scopeMenuOpen.value = false
   } catch (e) {
+    if (myGen !== mutationGen || agentId.value !== targetAgentId) return
     const msg = e instanceof Error ? e.message : String(e)
     scopeError.value = t('mh.vpn.devicePanel.scopeSaveFailed', { error: msg })
   } finally {
-    scopeSaving.value = false
+    if (myGen === mutationGen) {
+      scopeSaving.value = false
+    }
   }
 }
 
 async function triggerAgentUpdate() {
   if (!meta.value || updatingAgent.value) return
+  const targetTenantId = meta.value.tenant_id || tenantId.value
+  const targetAgentId = meta.value.agent_id
+  const myGen = ++mutationGen
   updatingAgent.value = true
   updateNotice.value = ''
   updateError.value = ''
   try {
     const res = await api.post<{ delivered?: boolean; refused?: string | null }>(
-      `/tenant/${encodeURIComponent(meta.value.tenant_id || tenantId.value)}/agent/${encodeURIComponent(meta.value.agent_id)}/update`,
+      `/tenant/${encodeURIComponent(targetTenantId)}/agent/${encodeURIComponent(targetAgentId)}/update`,
       {},
     )
+    if (myGen !== mutationGen || agentId.value !== targetAgentId) return
     if (res?.delivered === true) {
       updateNotice.value = t('mh.vpn.devicePanel.updateRequested')
     } else {
       updateError.value = res?.refused || t('mh.vpn.devicePanel.updateNotDelivered')
     }
   } catch (e) {
+    if (myGen !== mutationGen || agentId.value !== targetAgentId) return
     updateError.value = e instanceof Error ? e.message : String(e)
   } finally {
-    updatingAgent.value = false
+    if (myGen === mutationGen) {
+      updatingAgent.value = false
+    }
   }
 }
 
-onMounted(() => {
-  void loadMeta()
-})
+watch(
+  [tenantId, agentId],
+  ([nextTid, nextAid], [prevTid, prevAid]) => {
+    if (prevTid !== undefined && (nextTid !== prevTid || nextAid !== prevAid)) {
+      mutationGen += 1
+      meta.value = null
+      loadError.value = ''
+      scopeMenuOpen.value = false
+      scopeSaving.value = false
+      scopeError.value = ''
+      updatingAgent.value = false
+      updateNotice.value = ''
+      updateError.value = ''
+      iframeReloadKey.value += 1
+    }
+    void loadMeta()
+  },
+  { immediate: true },
+)
 </script>
 
 <style scoped>

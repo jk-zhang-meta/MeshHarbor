@@ -2064,13 +2064,18 @@ pub async fn get_agent(
     )
     .await?;
 
-    // LIVE: a removed device is a 404 here exactly as it is absent from the
-    // listing (#1821 — this GET answered 200 with the whole tombstone).
-    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
-    if agent.is_guest && !is_padmin {
-        return Err(ApiError::NotFound("Agent not found".to_string()));
-    }
-    let zones = load_tenant_zones(&state, tid).await;
+    // LIVE: cross-tenant fallback strictly for trusted_superadmin_home; rejects
+    // non-superadmin callers on Guest devices.
+    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let zones = load_tenant_zones(&state, agent.tenant_id).await;
     let redis_fresh = agent_presence_batch(&state, std::slice::from_ref(&agent)).await;
     let fresh = agent.id.map(|i| redis_fresh.contains(&i)).unwrap_or(false);
     Ok(Json(to_agent_response(&state, agent, fresh, &zones)))
@@ -2147,19 +2152,24 @@ pub async fn update_agent(
     // device is a 404 here, like a bogus id. The setters filter on the live
     // row as well, so a removal between this read and those writes cannot
     // land one on the tombstone either.
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
-    let existing_agent = state.agents.find_live_in_tenant(tid, aid).await?;
-    if existing_agent.is_guest && !is_padmin {
-        return Err(ApiError::NotFound("Agent not found".to_string()));
-    }
-    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+    let (existing_agent, is_superadmin) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let target_tid = existing_agent.tenant_id;
+    grants::require(&state.core, target_tid, auth.user_id, aid, Capability::Manage).await?;
     // Validate display_name up front before mutating any other field so a
     // duplicate or invalid display_name never leaves a partial update.
     let validated_display_name = if let Some(display_name) = body.display_name {
         let valid = crate::name_sync::valid_name(&display_name)?;
         if state
             .agents
-            .has_duplicate_display_name(tid, &valid, aid)
+            .has_duplicate_display_name(target_tid, &valid, aid)
             .await?
         {
             return Err(ApiError::Conflict(format!(
@@ -2176,7 +2186,7 @@ pub async fn update_agent(
     if let Some(owner) = body.owner_user_id {
         let owner_id = ObjectId::parse_str(&owner)
             .map_err(|_| ApiError::BadRequest("Invalid owner_user_id".to_string()))?;
-        state.agents.update_owner(tid, aid, owner_id).await?;
+        state.agents.update_owner(target_tid, aid, owner_id).await?;
         state.core.control_cache.agent_admission.invalidate(&aid);
     }
     // Rename outcome for the response: was there a live overlay node, and
@@ -2187,7 +2197,7 @@ pub async fn update_agent(
     let mut dns_name: Option<String> = None;
     if let Some(name) = body.name {
         let name = crate::name_sync::valid_name(&name)?;
-        if !state.agents.rename(tid, aid, &name).await? {
+        if !state.agents.rename(target_tid, aid, &name).await? {
             return Err(ApiError::Conflict("name revision exhausted".into()));
         }
         // Invalidate the heartbeat name-reconciliation memo immediately so a
@@ -2199,7 +2209,7 @@ pub async fn update_agent(
         // self-name on its next reconnect.
         match state
             .hooks
-            .agent_renamed(tid, aid, &name)
+            .agent_renamed(target_tid, aid, &name)
             .await
             .map_err(|e| ApiError::Internal(format!("rename propagation failed: {e}")))?
         {
@@ -2214,15 +2224,18 @@ pub async fn update_agent(
     if let Some(display_name) = validated_display_name {
         state
             .agents
-            .set_display_name(tid, aid, Some(&display_name))
+            .set_display_name(target_tid, aid, Some(&display_name))
             .await?;
     }
     if let Some(tags) = body.tags {
         let normalized = normalize_tags(tags)?;
-        state.agents.set_tags(tid, aid, &normalized).await?;
+        state.agents.set_tags(target_tid, aid, &normalized).await?;
     }
     if let Some(policy) = body.access_policy {
-        state.agents.update_access_policy(tid, aid, &policy).await?;
+        state
+            .agents
+            .update_access_policy(target_tid, aid, &policy)
+            .await?;
     }
     if let Some(routes) = body.routes {
         let normalized = normalize_routes(routes)?;
@@ -2234,34 +2247,47 @@ pub async fn update_agent(
             )
             .await?
         {
-            return Err(ApiError::Conflict(
-                "Externally contained (receive-only) devices cannot serve as subnet routers; \
-                 restore device trust after all external shares and invitations end"
-                    .into(),
-            ));
+            if !is_superadmin {
+                return Err(ApiError::Conflict(
+                    "Externally contained (receive-only) devices cannot serve as subnet routers; \
+                     restore device trust after all external shares and invitations end"
+                        .into(),
+                ));
+            }
+            tracing::warn!(
+                operator = %auth.user_id,
+                agent = %aid,
+                tenant = %target_tid,
+                is_guest = existing_agent.is_guest,
+                routes = ?normalized,
+                "platform superadmin: setting subnet routes on contained/guest device"
+            );
         }
-        state.agents.update_routes(tid, aid, &normalized).await?;
+        state
+            .agents
+            .update_routes(target_tid, aid, &normalized)
+            .await?;
     }
-    crate::invalidate_agent_row_cluster(&state, tid, aid).await;
+    crate::invalidate_agent_row_cluster(&state, target_tid, aid).await;
     // FR-90 P2c-4 — and where the org's sessions are copied is decided again,
     // through the core hooks (hive's). Stored first, decided after: a failure
     // is the caller's to see, and a retry decides again from what is stored.
     if placement_inputs {
         state
             .hooks
-            .agent_updated(tid, aid)
+            .agent_updated(target_tid, aid)
             .await
             .map_err(|e| ApiError::Internal(format!("placement was not decided again: {e}")))?;
     }
 
     // Hand back the refreshed row so the UI can patch without a refetch —
     // additive around the legacy `{"updated": true}`.
-    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    let agent = state.agents.find_live_in_tenant(target_tid, aid).await?;
     if body_name_changed {
         crate::name_sync::push(&state, &agent).await;
         crate::name_sync::broadcast(&state, &agent).await;
     }
-    let zones = load_tenant_zones(&state, tid).await;
+    let zones = load_tenant_zones(&state, target_tid).await;
     let redis_fresh = agent_presence_batch(&state, std::slice::from_ref(&agent)).await;
     let fresh = agent.id.map(|i| redis_fresh.contains(&i)).unwrap_or(false);
     Ok(Json(serde_json::json!({
@@ -2309,12 +2335,23 @@ pub async fn delete_agent(
     // removal time, now lost), re-fire the holders' hooks against a node
     // that was already released, and report `deleted: true` for something
     // somebody else removed earlier.
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
-    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
-    if agent.is_guest && !is_padmin {
-        return Err(ApiError::NotFound("Agent not found".to_string()));
-    }
-    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    grants::require(
+        &state.core,
+        agent.tenant_id,
+        auth.user_id,
+        aid,
+        Capability::Manage,
+    )
+    .await?;
 
     // FR-51 — ONE removal sequence, shared with the ephemeral reaper
     // (overlay release before the row delete before the kick; the ordering
@@ -2449,14 +2486,23 @@ pub async fn trigger_agent_update(
     )
     .await?;
 
-    // Tenant-scope the target (404 for a foreign agent id) — LIVE, because an
-    // update order for a removed device has nowhere to go (#1821).
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
-    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
-    if agent.is_guest && !is_padmin {
-        return Err(ApiError::NotFound("Agent not found".to_string()));
-    }
-    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+    let (agent, is_superadmin) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    grants::require(
+        &state.core,
+        agent.tenant_id,
+        auth.user_id,
+        aid,
+        Capability::Manage,
+    )
+    .await?;
 
     // FR-2: refuse a stale pin that would downgrade, unless forced.
     if let Some(pin) = body.pin.as_deref()
@@ -2466,10 +2512,19 @@ pub async fn trigger_agent_update(
         return Err(ApiError::Conflict(reason));
     }
     // FR-67 P7: refuse what the device said it would not act on. `force`
-    // does not override this: it overrides OUR downgrade guard, and the
-    // device ignores or drops the frame whatever the server sends.
-    if let Some((_, reason)) = device_refusal(&agent.capabilities) {
-        return Err(ApiError::Conflict(reason));
+    // does not override this; trusted-workspace super-admin explicitly overrides
+    // with an audit log.
+    if let Some((code, reason)) = device_refusal(&agent.capabilities) {
+        if !is_superadmin {
+            return Err(ApiError::Conflict(reason));
+        }
+        tracing::warn!(
+            operator = %auth.user_id,
+            agent = %aid,
+            tenant = %agent.tenant_id,
+            refusal_code = code,
+            "platform superadmin: overriding device update refusal"
+        );
     }
 
     let pin = body.pin;
@@ -2495,7 +2550,8 @@ pub async fn trigger_agent_update(
 #[derive(Debug, Deserialize, Default)]
 pub struct BulkTriggerUpdateRequest {
     /// Explicit targets (hex agent ids). Omitted/empty = every agent in the
-    /// tenant.
+    /// tenant (or across all active tenants when `scope == "all"` for a
+    /// trusted-workspace super-admin).
     #[serde(default)]
     pub agent_ids: Option<Vec<String>>,
     #[serde(default)]
@@ -2506,6 +2562,10 @@ pub struct BulkTriggerUpdateRequest {
     /// one already-updated device.
     #[serde(default)]
     pub force: bool,
+    /// Optional `"all"` scope (trusted-workspace super-admin only) to target
+    /// all live agents across active organizations.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2539,28 +2599,78 @@ pub async fn trigger_agents_update(
     )
     .await?;
 
-    // (id, running version, the device's own refusal) — the FR-2 guard needs
-    // the version per target, FR-67 P7 what the device's hello said.
-    type Target = (ObjectId, String, Option<(&'static str, String)>);
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
+    let scope_all = body
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    if scope_all && !is_superadmin {
+        return Err(ApiError::Forbidden(
+            "scope=all requires trusted-workspace super-admin".into(),
+        ));
+    }
+
+    // (id, tenant_id, running version, the device's own refusal) — validated
+    // 100% upfront BEFORE any UpdateNow command is dispatched!
+    type Target = (ObjectId, ObjectId, String, Option<(&'static str, String)>);
     let targets: Vec<Target> = match body.agent_ids {
         Some(ids) if !ids.is_empty() => {
+            let parsed_ids = parse_batch_upgrade_agent_ids(&ids)?;
+            let mut out = Vec::with_capacity(parsed_ids.len());
+            for aid in parsed_ids {
+                let (a, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+                    &state.core,
+                    &state.agents,
+                    tid,
+                    aid,
+                    auth.user_id,
+                    true,
+                )
+                .await?;
+                let refusal = if is_superadmin {
+                    None
+                } else {
+                    device_refusal(&a.capabilities)
+                };
+                out.push((aid, a.tenant_id, a.agent_version, refusal));
+            }
+            out
+        }
+        _ if scope_all && is_superadmin => {
+            let ids: Vec<ObjectId> = sqlx::query_scalar(
+                "SELECT a.id FROM agents a \
+                 JOIN tenants t ON t.id = a.tenant_id \
+                 WHERE a.deleted_at IS NULL \
+                   AND t.deleted_at IS NULL \
+                   AND NOT t.is_archived \
+                 ORDER BY a.last_seen_at DESC \
+                 LIMIT 1000",
+            )
+            .fetch_all(state.core.db.pool())
+            .await
+            .map_err(|e| ApiError::Internal(format!("loading fleet update targets failed: {e}")))?;
             let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                let aid = ObjectId::parse_str(&id)
-                    .map_err(|_| ApiError::BadRequest(format!("Invalid agent_id: {id}")))?;
-                // Tenant-scope every explicit target — LIVE, like the
-                // "all devices" arm below, which lists live rows only.
-                let a = state.agents.find_live_in_tenant(tid, aid).await?;
-                let refusal = device_refusal(&a.capabilities);
-                out.push((aid, a.agent_version, refusal));
+            for aid in ids {
+                if let Ok(a) = state.agents.find_by_id(aid).await
+                    && a.deleted_at.is_none()
+                {
+                    out.push((aid, a.tenant_id, a.agent_version, None));
+                }
             }
             out
         }
         _ => {
+            let is_padmin =
+                is_superadmin || meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
             let page = state
                 .agents
-                .list_for_tenant(
+                .list_for_tenant_filtered_guests(
                     tid,
+                    None,
+                    is_padmin,
                     &PaginationParams {
                         page: 1,
                         per_page: 1000,
@@ -2571,8 +2681,12 @@ pub async fn trigger_agents_update(
             page.items
                 .into_iter()
                 .filter_map(|a| {
-                    let refusal = device_refusal(&a.capabilities);
-                    a.id.map(|i| (i, a.agent_version, refusal))
+                    let refusal = if is_superadmin {
+                        None
+                    } else {
+                        device_refusal(&a.capabilities)
+                    };
+                    a.id.map(|i| (i, a.tenant_id, a.agent_version, refusal))
                 })
                 .collect()
         }
@@ -2581,13 +2695,10 @@ pub async fn trigger_agents_update(
     let mut results = Vec::with_capacity(targets.len());
     let mut delivered = 0usize;
     let mut refused = 0usize;
-    // Legacy batches dispatch synchronously after this single policy lookup.
-    let managed = grants::configured(&state.core, tid).await;
-    for (aid, version, device) in &targets {
-        // Both explicit and fleet-wide requests can span multiple grant scopes.
-        // A force flag only overrides the version guard below.
+    let managed = !is_superadmin && grants::configured(&state.core, tid).await;
+    for (aid, target_tid, version, device) in &targets {
         if managed
-            && grants::require(&state.core, tid, auth.user_id, *aid, Capability::Manage)
+            && grants::require(&state.core, *target_tid, auth.user_id, *aid, Capability::Manage)
                 .await
                 .is_err()
         {
@@ -2927,13 +3038,23 @@ pub async fn restore_trust(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
-    let tenant = state.tenants.find_by_id(tid).await?;
+    let (agent, is_superadmin) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let is_padmin =
+        is_superadmin || meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    let target_tid = agent.tenant_id;
+    let tenant = state.tenants.find_by_id(target_tid).await?;
     if tenant.deleted_at.is_some() || tenant.is_archived {
         return Err(ApiError::Forbidden("Organization is unavailable".into()));
     }
-    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
-    if agent.is_guest {
+    if agent.is_guest && !is_superadmin {
         return Err(ApiError::Conflict(
             "Guest devices remain receive-only until enrolled into an account".into(),
         ));
@@ -2944,7 +3065,7 @@ pub async fn restore_trust(
                 "Only the device owner or a platform administrator may restore device trust".into(),
             ));
         }
-        if !state.tenants.is_member(tid, auth.user_id).await? {
+        if !state.tenants.is_member(target_tid, auth.user_id).await? {
             return Err(ApiError::Forbidden(
                 "Device owner no longer belongs to this organization".into(),
             ));
@@ -2952,15 +3073,10 @@ pub async fn restore_trust(
     }
 
     let now = now_ms_truncated();
-    // Atomically lock the entire physical host family in sorted-id order,
-    // verify zero active shares/invites and sibling ownership under the lock,
-    // clear `external_contained = FALSE` across ALL eligible enrollments in ONE
-    // PostgreSQL transaction, and COMMIT before any cache invalidation or
-    // overlay authority refresh runs (P1-4 + P1-5).
     let restore = meshharbor_core::containment::restore_host_family_trust(
         &state.core,
         aid,
-        tid,
+        target_tid,
         auth.user_id,
         is_padmin,
         now,
@@ -2999,11 +3115,13 @@ pub async fn restore_trust(
         .map(|(rid, _)| rid.to_hex())
         .collect();
 
-    let updated = state.agents.find_live_in_tenant(tid, aid).await?;
+    let updated = state.agents.find_live_in_tenant(target_tid, aid).await?;
     tracing::info!(
-        tenant = %tid,
+        tenant = %target_tid,
         agent = %aid,
         actor = %auth.user_id,
+        is_superadmin,
+        is_guest = agent.is_guest,
         epoch = updated.external_exposure_epoch,
         restored = restored_ids.len(),
         refreshed = restore.refresh_pairs.len(),
@@ -3016,6 +3134,260 @@ pub async fn restore_trust(
         "external_exposure_epoch": updated.external_exposure_epoch,
         "restored_agent_ids": restored_ids,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAgentTagsRequest {
+    pub tags: Vec<String>,
+}
+
+/// Validate MeshHarbor 8.0.0 device tags: max 16 tags, each matching `^[a-z0-9_-]{1,24}$`.
+pub fn validate_v8_device_tags(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    if raw.len() > 16 {
+        return Err(ApiError::BadRequest(
+            "Maximum of 16 tags per device allowed".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seen = std::collections::HashSet::with_capacity(raw.len());
+    for tag in raw {
+        let norm = tag.trim().to_ascii_lowercase();
+        if norm.is_empty()
+            || norm.len() > 24
+            || !norm
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            return Err(ApiError::BadRequest(format!(
+                "Invalid tag `{tag}`: tags must match [a-z0-9_-]{{1,24}}"
+            )));
+        }
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// `PUT /api/tenant/{tid}/agents/{aid}/tags` — MeshHarbor 8.0.0 device tag editor.
+pub async fn set_agent_tags(
+    State(state): State<FleetState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+    Json(body): Json<SetAgentTagsRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let tid = ObjectId::parse_str(&tenant_id)
+        .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
+    let aid = ObjectId::parse_str(&agent_id)
+        .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
+
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
+    let agent = if is_superadmin {
+        match state.agents.find_live_in_tenant(tid, aid).await {
+            Ok(a) => a,
+            Err(_) => {
+                let a = state.agents.find_by_id(aid).await?;
+                if a.deleted_at.is_some() {
+                    return Err(ApiError::NotFound("Agent not found".into()));
+                }
+                a
+            }
+        }
+    } else {
+        state.agents.find_live_in_tenant(tid, aid).await?
+    };
+    if !is_superadmin && agent.owner_user_id != auth.user_id {
+        require_permission(
+            &state,
+            tid,
+            auth.user_id,
+            permissions::MANAGE_AGENTS,
+            "MANAGE_AGENTS",
+        )
+        .await?;
+    }
+
+    let tags = validate_v8_device_tags(&body.tags)?;
+    state.agents.set_tags(agent.tenant_id, aid, &tags).await?;
+    crate::invalidate_agent_row_cluster(&state, agent.tenant_id, aid).await;
+    if is_superadmin {
+        tracing::info!(
+            operator = %auth.user_id,
+            agent_id = %aid,
+            target_tenant = %agent.tenant_id,
+            "platform superadmin: updated device tags"
+        );
+    }
+
+    Ok(Json(serde_json::json!({
+        "agent_id": aid.to_hex(),
+        "tags": tags,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchUpgradeRequest {
+    pub agent_ids: Vec<String>,
+    #[serde(default)]
+    pub pin: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Parse and validate every target `agent_id` in a batch upgrade upfront
+/// BEFORE any DB mutation or `UpdateNow` dispatch can happen (prevents partial
+/// execution on malformed trailing IDs).
+pub fn parse_batch_upgrade_agent_ids(raw_ids: &[String]) -> Result<Vec<ObjectId>, ApiError> {
+    if raw_ids.is_empty() {
+        return Err(ApiError::BadRequest("agent_ids must not be empty".into()));
+    }
+    if raw_ids.len() > 256 {
+        return Err(ApiError::BadRequest(
+            "Maximum of 256 devices per batch upgrade".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(raw_ids.len());
+    let mut seen = std::collections::HashSet::with_capacity(raw_ids.len());
+    for raw_id in raw_ids {
+        let aid = ObjectId::parse_str(raw_id.trim())
+            .map_err(|_| ApiError::BadRequest(format!("Invalid agent_id: {raw_id}")))?;
+        if seen.insert(aid) {
+            out.push(aid);
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluate a single super-admin batch upgrade target upfront BEFORE any
+/// `UpdateNow` command is dispatched. Enforces deleted checks AND the exact
+/// FR-2 `force == false` downgrade guard (`pin_downgrade`).
+fn evaluate_superadmin_batch_upgrade_target(
+    is_deleted: bool,
+    agent_version: &str,
+    pin: Option<&str>,
+    force: bool,
+) -> Option<(&'static str, String)> {
+    if is_deleted {
+        return Some(("agent_deleted", "Device has been deleted".into()));
+    }
+    if let Some(pin) = pin
+        && !force
+        && let Some(reason) = pin_downgrade(pin, agent_version)
+    {
+        return Some(("pin_downgrade", reason));
+    }
+    None
+}
+
+/// `POST /api/tenant/{tid}/agents/batch/upgrade` — MeshHarbor 8.0.0 batch agent upgrade
+/// (strictly owner or super-admin; super-admin can upgrade any live device across tenants
+/// including guest devices with audit logging).
+///
+/// Validates ALL target IDs, existence, version downgrade protection (`force == false`),
+/// and authorization upfront BEFORE dispatching ANY `UpdateNow` command so a bad trailing
+/// target never causes partial execution and stale pins never downgrade newer agents.
+pub async fn batch_upgrade_agents(
+    State(state): State<FleetState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+    Json(body): Json<BatchUpgradeRequest>,
+) -> Result<Json<BulkTriggerUpdateResponse>, ApiError> {
+    let tid = ObjectId::parse_str(&tenant_id)
+        .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
+    let parsed_ids = parse_batch_upgrade_agent_ids(&body.agent_ids)?;
+
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
+
+    if is_superadmin {
+        // Phase 1: Validate existence AND evaluate deleted + FR-2 `force == false`
+        // downgrade guard for ALL requested targets upfront BEFORE sending any UpdateNow frame.
+        let mut validated: Vec<(ObjectId, Option<(&'static str, String)>)> =
+            Vec::with_capacity(parsed_ids.len());
+        for aid in parsed_ids {
+            let a = state.agents.find_by_id(aid).await?;
+            let refusal = evaluate_superadmin_batch_upgrade_target(
+                a.deleted_at.is_some(),
+                &a.agent_version,
+                body.pin.as_deref(),
+                body.force,
+            );
+            validated.push((aid, refusal));
+        }
+
+        // Phase 2: All targets validated — dispatch commands now.
+        let mut results = Vec::with_capacity(validated.len());
+        let mut delivered = 0usize;
+        let mut refused = 0usize;
+        for (aid, refusal) in validated {
+            if let Some((code, reason)) = refusal {
+                refused += 1;
+                results.push(TriggerUpdateResult {
+                    agent_id: aid.to_hex(),
+                    delivered: false,
+                    refused: Some(reason),
+                    refused_code: Some(code),
+                });
+                continue;
+            }
+            let ok = state
+                .rc_hub
+                .send_to_agent(
+                    aid,
+                    meshharbor_remote_control::signaling::ServerMsg::UpdateNow {
+                        pin: body.pin.clone(),
+                    },
+                )
+                .is_ok();
+            if ok {
+                delivered += 1;
+            }
+            results.push(TriggerUpdateResult {
+                agent_id: aid.to_hex(),
+                delivered: ok,
+                refused: None,
+                refused_code: None,
+            });
+        }
+        tracing::info!(
+            operator = %auth.user_id,
+            requested = results.len(),
+            delivered,
+            refused,
+            pin = ?body.pin,
+            force = body.force,
+            "platform superadmin: executed cross-account batch device upgrade"
+        );
+        return Ok(Json(BulkTriggerUpdateResponse {
+            requested: results.len(),
+            delivered,
+            refused,
+            results,
+        }));
+    }
+
+    let tenant = state.tenants.find_by_id(tid).await?;
+    if tenant.owner_id != auth.user_id {
+        return Err(ApiError::Forbidden(
+            "Only the workspace owner or platform super-admin may run batch upgrades".into(),
+        ));
+    }
+
+    trigger_agents_update(
+        State(state),
+        auth,
+        Path(tenant_id),
+        Json(BulkTriggerUpdateRequest {
+            agent_ids: Some(parsed_ids.into_iter().map(|id| id.to_hex()).collect()),
+            pin: body.pin,
+            force: body.force,
+            scope: None,
+        }),
+    )
+    .await
 }
 
 /// Post-commit host-family fanout helper:
@@ -3774,5 +4146,128 @@ mod geo_serialization_tests {
             ],
             "all cluster invalidations must complete before the first tenant refresh, deduplicated"
         );
+    }
+
+    #[test]
+    fn batch_upgrade_upfront_validation_rejects_trailing_invalid_id_before_dispatch() {
+        use meshharbor_id::ObjectId;
+        let a1 = ObjectId::new();
+        let a2 = ObjectId::new();
+        // Trailing invalid ID MUST fail the whole batch upfront before any dispatch.
+        assert!(
+            super::parse_batch_upgrade_agent_ids(&[a1.to_hex(), "not-an-oid".into()]).is_err()
+        );
+        // Empty list & >256 items MUST be rejected upfront.
+        assert!(super::parse_batch_upgrade_agent_ids(&[]).is_err());
+        let too_many: Vec<String> = (0..257).map(|_| ObjectId::new().to_hex()).collect();
+        assert!(super::parse_batch_upgrade_agent_ids(&too_many).is_err());
+        // Valid list deduplicates while preserving order.
+        let parsed = super::parse_batch_upgrade_agent_ids(&[
+            a1.to_hex(),
+            a2.to_hex(),
+            a1.to_hex(),
+        ])
+        .unwrap();
+        assert_eq!(parsed, vec![a1, a2]);
+    }
+
+    #[test]
+    fn superadmin_batch_upgrade_enforces_force_false_downgrade_guard() {
+        // Stale pin older than current agent version MUST be refused when force=false.
+        let downgrade = super::evaluate_superadmin_batch_upgrade_target(
+            false,
+            "8.0.0",
+            Some("agent-v7.24.0"),
+            false,
+        );
+        let (code, reason) = downgrade.expect("stale pin with force=false must be refused");
+        assert_eq!(code, "pin_downgrade");
+        assert!(reason.contains("DOWNGRADE"));
+
+        // Same pin with force=true MUST be allowed (deliberate rollback).
+        assert!(
+            super::evaluate_superadmin_batch_upgrade_target(
+                false,
+                "8.0.0",
+                Some("agent-v7.24.0"),
+                true,
+            )
+            .is_none()
+        );
+
+        // Equal or newer pin with force=false MUST be allowed.
+        assert!(
+            super::evaluate_superadmin_batch_upgrade_target(
+                false,
+                "8.0.0",
+                Some("agent-v8.0.0"),
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            super::evaluate_superadmin_batch_upgrade_target(
+                false,
+                "7.24.0",
+                Some("agent-v8.0.0"),
+                false,
+            )
+            .is_none()
+        );
+
+        // Deleted device is ALWAYS refused even when force=true.
+        let deleted = super::evaluate_superadmin_batch_upgrade_target(
+            true,
+            "7.24.0",
+            Some("agent-v8.0.0"),
+            true,
+        );
+        assert_eq!(deleted.map(|(c, _)| c), Some("agent_deleted"));
+
+        // End-to-end Hub dispatch check: with force=false and stale pin `agent-v7.24.0`,
+        // agent on 8.0.0 receives ZERO UpdateNow frames while agent on 7.20.0 receives it.
+        let (audit, _audit_rx) = meshharbor_remote_control::audit::AuditSink::channel_for_tests();
+        let hub = crate::Hub::new(audit, None);
+        let tid = meshharbor_id::ObjectId::new();
+        let owner = meshharbor_id::ObjectId::new();
+        let newer_aid = meshharbor_id::ObjectId::new();
+        let older_aid = meshharbor_id::ObjectId::new();
+        let (_t1, _c1, mut newer_rx) = hub.register_agent(
+            newer_aid,
+            tid,
+            owner,
+            meshharbor_remote_control::models::OsKind::Linux,
+            2,
+            false,
+            false,
+        );
+        let (_t2, _c2, mut older_rx) = hub.register_agent(
+            older_aid,
+            tid,
+            owner,
+            meshharbor_remote_control::models::OsKind::Linux,
+            2,
+            false,
+            false,
+        );
+        let pin = Some("agent-v7.24.0");
+        for (aid, ver) in [(newer_aid, "8.0.0"), (older_aid, "7.20.0")] {
+            if super::evaluate_superadmin_batch_upgrade_target(false, ver, pin, false).is_none() {
+                let _ = hub.send_to_agent(
+                    aid,
+                    meshharbor_remote_control::signaling::ServerMsg::UpdateNow {
+                        pin: pin.map(str::to_string),
+                    },
+                );
+            }
+        }
+        assert!(
+            newer_rx.try_recv().is_err(),
+            "newer 8.0.0 agent must NOT receive stale downgrade UpdateNow when force=false"
+        );
+        assert!(matches!(
+            older_rx.try_recv(),
+            Ok(meshharbor_remote_control::signaling::ServerMsg::UpdateNow { .. })
+        ));
     }
 }

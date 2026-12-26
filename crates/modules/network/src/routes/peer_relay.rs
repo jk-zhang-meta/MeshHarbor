@@ -373,10 +373,16 @@ pub async fn set_policy(
             .await?
     };
 
-    // Tenant-scoped, so an agent id from another org is a 404 rather than a
-    // cross-tenant read — and LIVE: an org-relay approval is a gate on a
-    // device that serves, and a removed one serves nothing (#1821).
-    let agent = state.fleet.agents.find_live_in_tenant(tid, aid).await?;
+    let (agent, is_superadmin) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.fleet.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let target_tid = agent.tenant_id;
     let preserve_same_zone_allowlist = body.allowed_same_zone_relay_ids.is_none();
     let allowed_same_zone_relay_ids = resolve_allowed_same_zone_relay_ids(
         aid,
@@ -393,11 +399,20 @@ pub async fn set_policy(
         && meshharbor_core::containment::is_agent_contained(&state.core, aid, now_ms_truncated())
             .await?
     {
-        return Err(ApiError::Conflict(
-            "Externally contained (receive-only) devices cannot serve as org or backbone relays; \
-             restore device trust after all external shares and invitations end"
-                .into(),
-        ));
+        if !is_superadmin {
+            return Err(ApiError::Conflict(
+                "Externally contained (receive-only) devices cannot serve as org or backbone relays; \
+                 restore device trust after all external shares and invitations end"
+                    .into(),
+            ));
+        }
+        warn!(
+            operator = %auth.user_id,
+            agent = %aid,
+            tenant = %target_tid,
+            is_guest = agent.is_guest,
+            "platform superadmin: enabling peer-relay serve on contained/guest device"
+        );
     }
     // Static endpoints are server-pushed probe targets that every device in
     // the tenant will dial as SYSTEM/root: public `ip:port` literals only
@@ -425,7 +440,7 @@ pub async fn set_policy(
     let overlay_cidr = if requested.approved_backbone_edges.is_empty() {
         None
     } else {
-        Some(state.overlay_networks.get_or_create(tid).await?.cidr)
+        Some(state.overlay_networks.get_or_create(target_tid).await?.cidr)
     };
     let mut seen = std::collections::HashSet::new();
     for edge in &requested.approved_backbone_edges {
@@ -442,7 +457,11 @@ pub async fn set_policy(
                 "backbone edges must be distinct other relays with a unicast ip:port".into(),
             ));
         }
-        let target = state.fleet.agents.find_live_in_tenant(tid, target).await?;
+        let target = state
+            .fleet
+            .agents
+            .find_live_in_tenant(target_tid, target)
+            .await?;
         if !target.peer_relay_policy.serve {
             return Err(ApiError::BadRequest(
                 "backbone target is not relay-approved".into(),
@@ -452,7 +471,7 @@ pub async fn set_policy(
     let verdict = decide_approval(perms, &agent.peer_relay_policy, &requested);
     let event = PeerRelayAuditEvent {
         id: None,
-        tenant_id: tid,
+        tenant_id: target_tid,
         action: PeerRelayAuditAction::Approve,
         agent_id: Some(aid),
         user_id: Some(auth.user_id),
@@ -478,7 +497,7 @@ pub async fn set_policy(
     let Some((_revision, persisted)) = state
         .fleet
         .agents
-        .update_peer_relay_policy_atomic(tid, aid, &requested, preserve_same_zone_allowlist)
+        .update_peer_relay_policy_atomic(target_tid, aid, &requested, preserve_same_zone_allowlist)
         .await?
     else {
         return Err(ApiError::NotFound("Agent not found".to_string()));
@@ -486,35 +505,37 @@ pub async fn set_policy(
     let serve_changed = agent.peer_relay_policy.serve != persisted.serve;
     let allowlist_changed = agent.peer_relay_policy.allowed_same_zone_relay_ids
         != persisted.allowed_same_zone_relay_ids;
-    let updated_net = state.overlay_networks.bump_zone_revision(tid).await?;
-    crate::network_zones::invalidate_tenant_cache(&state, tid);
-    crate::org_relay::invalidate_relay_approved_cache(tid);
+    let updated_net = state.overlay_networks.bump_zone_revision(target_tid).await?;
+    crate::network_zones::invalidate_tenant_cache(&state, target_tid);
+    crate::org_relay::invalidate_relay_approved_cache(target_tid);
     let zones_configured = !updated_net.zones.is_empty();
     state.org_relay.note_probe_policy_change(aid);
     // Remove all affected live multi-hop sessions/trials synchronously before audit IO;
     // adding an unrelated edge leaves existing paths and direct peers alone.
     let mut revoked = crate::org_relay::revoke_removed_backbone_edges_sync_with_zones(
         &state,
-        tid,
+        target_tid,
         aid,
         &persisted.approved_backbone_edges,
         zones_configured,
     );
     if !persisted.serve {
         // §7 trigger 3 — clearing the approval tears down what it carried.
-        let n = crate::org_relay::revoke_relay_agent(&state, tid, aid, "policy_revoked").await;
+        let n =
+            crate::org_relay::revoke_relay_agent(&state, target_tid, aid, "policy_revoked").await;
         if n > 0 {
-            warn!(tenant = %tenant_id, agent = %agent_id, revoked = n,
+            warn!(tenant = %target_tid, agent = %agent_id, revoked = n,
                 "peer-relay: live sessions revoked with the approval");
         }
     }
-    let snapshot = crate::network_zones::TenantZoneSnapshot::load_consistent(&state, tid).await;
+    let snapshot =
+        crate::network_zones::TenantZoneSnapshot::load_consistent(&state, target_tid).await;
     if (allowlist_changed || serve_changed)
-        && let Ok(relays) = crate::org_relay::list_relay_approved_cached(&state, tid).await
+        && let Ok(relays) = crate::org_relay::list_relay_approved_cached(&state, target_tid).await
     {
         revoked.extend(crate::org_relay::revoke_disallowed_same_zone_relays_sync(
             &state,
-            tid,
+            target_tid,
             &snapshot,
             &relays,
         ));

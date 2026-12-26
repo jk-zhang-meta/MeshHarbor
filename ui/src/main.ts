@@ -20,6 +20,9 @@ import { clearLegacyTokens } from '@/api/session'
 import { loadAnalytics } from '@/utils/analytics'
 import { installStaleBuildRecovery } from '@/utils/staleBuild'
 import { useCapabilitiesStore } from '@/stores/capabilities'
+import { usePlatformStore } from '@/stores/platform'
+import { currentBuildTarget } from '@/platform'
+import { appPath } from '@/utils/deployment'
 
 // Delete the tokens earlier versions kept in localStorage — an access token
 // (7 days) and, worse, a refresh token (30 days) that re-mints access tokens.
@@ -40,14 +43,27 @@ const app = createApp(App)
 app.use(i18n)
 app.use(vuetify)
 app.use(pinia)
+app.use(router)
+// Offline-first platform axes boot (LocalDaemon, VpnEngine, CloudSession,
+// ControlPlane, HarborFabric) + cold-start tray route/action dispatch.
+void usePlatformStore().bootOfflineFirst({ router })
 // FR-69 P9 — ask the server what it is composed of, once, before the first
 // navigation resolves: the router's module guard awaits this same request,
 // and the navigation hides the pillars the server does not mount. Never
 // blocks the mount and never throws — an unanswered server fails OPEN.
 void useCapabilitiesStore().load()
-app.use(router)
 // A tab left open across a promote asks for chunks the new image no longer
 // has: load the page the server serves now, once (utils/staleBuild.ts).
 installStaleBuildRecovery(window, router)
+
+// Static-assets-only PWA Service Worker on web targets (ZERO API/auth caching).
+if (
+  currentBuildTarget() !== 'desktop' &&
+  typeof navigator !== 'undefined' &&
+  'serviceWorker' in navigator &&
+  import.meta.env.PROD
+) {
+  navigator.serviceWorker.register(appPath('/sw.js')).catch(() => {})
+}
 
 app.mount('#app')

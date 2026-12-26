@@ -308,7 +308,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
   disconnectLiveSession,
@@ -322,6 +322,7 @@ import {
 } from '@/api/monitoring'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useVisibleClock } from '@/composables/useVisibleClock'
+import { useAuthStore } from '@/stores/auth'
 import PartyAttributionCell from './PartyAttributionCell.vue'
 
 const props = defineProps<{
@@ -329,8 +330,22 @@ const props = defineProps<{
 }>()
 
 const { t, locale } = useI18n()
+const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 const { showSuccess, showError } = useSnackbar()
+
+const scopeUserId = computed<string | undefined>(() => {
+  if (route.query.account_scope === 'guest_only' || route.query.user_id === '__guest__') {
+    return '__guest__'
+  }
+  const raw = route.query.user_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+})
+const scopeAgentId = computed<string | undefined>(() => {
+  const raw = route.query.agent_id ?? route.query.device_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+})
 
 const items = ref<LiveMonitoringItem[]>([])
 const counts = ref({ total: 0, remote: 0, ssh: 0 })
@@ -412,6 +427,9 @@ async function loadLive(showSpinner = false, force = false) {
     const res = await fetchLiveMonitoring(effectiveTenantId.value, {
       kind: kindFilter.value,
       q: searchQuery.value,
+      ...(auth.isSuperAdminWorkspace ? { scope: 'all' as const } : {}),
+      ...(scopeUserId.value ? { user_id: scopeUserId.value } : {}),
+      ...(scopeAgentId.value ? { agent_id: scopeAgentId.value } : {}),
     })
     if (seq !== requestSeq) return
     items.value = res.items
@@ -499,15 +517,18 @@ function onVisibilityChange() {
   }
 }
 
-watch([() => props.tenantId, kindFilter], ([newTid], [oldTid]) => {
-  if (newTid !== oldTid) {
-    items.value = []
-    counts.value = { total: 0, remote: 0, ssh: 0 }
-    disconnectDialog.value = false
-    pendingDisconnect.value = null
-  }
-  void loadLive(true, true)
-})
+watch(
+  [() => props.tenantId, kindFilter, scopeUserId, scopeAgentId, () => auth.isSuperAdminWorkspace],
+  ([newTid], [oldTid]) => {
+    if (newTid !== oldTid) {
+      items.value = []
+      counts.value = { total: 0, remote: 0, ssh: 0 }
+      disconnectDialog.value = false
+      pendingDisconnect.value = null
+    }
+    void loadLive(true, true)
+  },
+)
 
 onMounted(() => {
   void loadLive(true)

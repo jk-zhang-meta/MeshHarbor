@@ -327,6 +327,7 @@ async fn run_log_collector_loop(
                 backoff = INITIAL_RECONNECT_BACKOFF;
                 continue;
             }
+            // fr-134: allowed — localhost Mihomo controller log stream (127.0.0.1, never leaves host)
             res = tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req)) => res,
         };
 

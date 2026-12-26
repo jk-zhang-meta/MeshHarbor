@@ -23,12 +23,14 @@
 //!   idle-aware intervals (e.g. 15 s visible, 60 s hidden) while re-checking
 //!   periodically in case the daemon upgrades.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use meshharbor_localapi::{self as localapi, EventRevisions};
 use serde::Serialize;
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::Notify;
 
@@ -91,10 +93,201 @@ const DOMAIN_ALL_RECONNECTED: u8 = DOMAIN_STATUS
 
 static STREAM_STATE: AtomicU8 = AtomicU8::new(EventStreamState::Disconnected as u8);
 static CONNECTION_GEN: AtomicU64 = AtomicU64::new(0);
+static HUB_SUBSCRIPTION_GEN: AtomicU64 = AtomicU64::new(0);
+static HUB_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
 static PENDING_FRONTEND_DOMAINS: AtomicU8 = AtomicU8::new(0);
 static LAST_REVISIONS: LazyLock<Mutex<EventRevisions>> =
     LazyLock::new(|| Mutex::new(EventRevisions::default()));
 static RECONNECT_WAKE: Notify = Notify::const_new();
+
+const MAX_EVENT_HUB_RING: usize = 64;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventHubEntry {
+    pub seq: u64,
+    pub topic: String,
+    pub hub_gen: u64,
+    pub instance_id: u64,
+    pub timestamp_ms: u64,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventHubSnapshot {
+    pub generation: u64,
+    pub latest_seq: u64,
+    pub connected: bool,
+    pub instance_id: u64,
+    pub revisions: EventRevisions,
+    pub recent: Vec<EventHubEntry>,
+}
+
+static EVENT_HUB_RING: LazyLock<Mutex<VecDeque<EventHubEntry>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(MAX_EVENT_HUB_RING)));
+
+struct QueuedLiveEmission {
+    #[allow(dead_code)]
+    seq: u64,
+    emit: Box<dyn FnOnce() + Send + 'static>,
+}
+
+/// R5-P1-02: Ordered FIFO emission queue pushed STRICTLY while holding `EVENT_HUB_RING`
+/// and drained under `LIVE_EMIT_SERIALIZE_LOCK` (outside `EVENT_HUB_RING`) so live
+/// `app.emit_to(...)` delivery is ALWAYS serialized in strict `hub_seq` order without
+/// ever blocking ring producers or snapshot readers!
+static PENDING_LIVE_EMITS: LazyLock<Mutex<VecDeque<QueuedLiveEmission>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(MAX_EVENT_HUB_RING)));
+static LIVE_EMIT_SERIALIZE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn drain_live_emissions() {
+    let _guard = LIVE_EMIT_SERIALIZE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    loop {
+        let next = PENDING_LIVE_EMITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        let Some(item) = next else {
+            break;
+        };
+        (item.emit)();
+    }
+}
+
+pub fn current_hub_generation() -> u64 {
+    HUB_SUBSCRIPTION_GEN.load(Ordering::Acquire)
+}
+
+/// R4-P1-06 + R5-P1-02: Allocate `HUB_EVENT_SEQ`, read `hub_gen`, push into
+/// `EVENT_HUB_RING`, and enqueue any live emission into `PENDING_LIVE_EMITS`
+/// atomically under `EVENT_HUB_RING` so both ring entries AND live `app.emit_to`
+/// publication strictly preserve ascending `hub_seq` order across concurrent threads!
+fn enqueue_event_hub_ring<F>(
+    topic: &str,
+    hub_gen_override: Option<u64>,
+    instance_id: u64,
+    mut payload: Value,
+    build_emit: Option<F>,
+) -> (u64, Value)
+where
+    F: FnOnce(u64, &Value) -> Box<dyn FnOnce() + Send + 'static>,
+{
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut ring = EVENT_HUB_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let hub_gen = hub_gen_override.unwrap_or_else(current_hub_generation);
+    let seq = HUB_EVENT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("hub_seq".to_string(), Value::from(seq));
+        obj.insert("hub_gen".to_string(), Value::from(hub_gen));
+        obj.insert("instance_id".to_string(), Value::from(instance_id));
+    }
+    ring.push_back(EventHubEntry {
+        seq,
+        topic: topic.to_string(),
+        hub_gen,
+        instance_id,
+        timestamp_ms: ts,
+        payload: payload.clone(),
+    });
+    while ring.len() > MAX_EVENT_HUB_RING {
+        ring.pop_front();
+    }
+    if let Some(make_emit) = build_emit {
+        let emit = make_emit(seq, &payload);
+        PENDING_LIVE_EMITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(QueuedLiveEmission { seq, emit });
+    }
+    (seq, payload)
+}
+
+#[cfg(test)]
+fn allocate_and_push_event_hub_ring(
+    topic: &str,
+    hub_gen: u64,
+    instance_id: u64,
+    payload: Value,
+) -> (u64, Value) {
+    enqueue_event_hub_ring::<fn(u64, &Value) -> Box<dyn FnOnce() + Send + 'static>>(
+        topic,
+        Some(hub_gen),
+        instance_id,
+        payload,
+        None,
+    )
+}
+
+/// Generation-fenced EventHub subscription & snapshot resync invoked when the
+/// `"main"` WebView boots or recreates after Tier 2 eviction.
+#[tauri::command]
+pub fn cmd_event_hub_subscribe(instance_id: Option<u64>) -> EventHubSnapshot {
+    let effective_instance = instance_id.unwrap_or_else(crate::window_mgr::current_instance_id);
+    let revisions = *LAST_REVISIONS.lock().unwrap_or_else(|e| e.into_inner());
+    // Bump generation INSIDE `EVENT_HUB_RING` lock so every event tagged with an
+    // earlier `hub_gen` is guaranteed to be captured in `recent` and every subsequent
+    // event carries `>= generation`!
+    let (generation, recent) = {
+        let ring = EVENT_HUB_RING.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = HUB_SUBSCRIPTION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let recent: Vec<EventHubEntry> = ring.iter().cloned().collect();
+        (generation, recent)
+    };
+    let latest_seq = recent.last().map(|e| e.seq).unwrap_or(0);
+    EventHubSnapshot {
+        generation,
+        latest_seq,
+        connected: is_connected(),
+        instance_id: effective_instance,
+        revisions,
+        recent,
+    }
+}
+
+fn emit_hub_topic<R: Runtime>(app: &AppHandle<R>, event_name: &str, payload: Value) {
+    let instance_id = crate::window_mgr::current_instance_id();
+    let should_emit = crate::window_mgr::current_phase() == crate::window_mgr::MainPhase::Visible;
+    let app_clone = app.clone();
+    let topic_owned = event_name.to_string();
+    let _ = enqueue_event_hub_ring(
+        event_name,
+        None,
+        instance_id,
+        payload,
+        should_emit.then_some(move |_seq, enriched: &Value| {
+            let enriched_owned = enriched.clone();
+            Box::new(move || {
+                if crate::window_mgr::current_phase() == crate::window_mgr::MainPhase::Visible {
+                    let _ = app_clone.emit_to(
+                        crate::window_mgr::MAIN_LABEL,
+                        &topic_owned,
+                        &enriched_owned,
+                    );
+                }
+            }) as Box<dyn FnOnce() + Send + 'static>
+        }),
+    );
+    if should_emit {
+        drain_live_emissions();
+    }
+}
+
+pub fn emit_rc_state<R: Runtime>(app: &AppHandle<R>, payload: Value) {
+    emit_hub_topic(app, "meshharbor:rc-state", payload);
+}
+
+pub fn emit_quickdrop_progress<R: Runtime>(app: &AppHandle<R>, payload: Value) {
+    emit_hub_topic(app, "meshharbor:quickdrop-progress", payload);
+}
+
+#[allow(dead_code)]
+pub fn emit_clipboard_sync<R: Runtime>(app: &AppHandle<R>, payload: Value) {
+    emit_hub_topic(app, "meshharbor:clipboard-sync", payload);
+}
 
 /// Current state of the LocalAPI event-push stream.
 pub fn state() -> EventStreamState {
@@ -168,6 +361,9 @@ pub struct DaemonEventPayload {
     pub config: bool,
     pub update: bool,
     pub reconnected: bool,
+    pub hub_seq: u64,
+    pub hub_gen: u64,
+    pub instance_id: u64,
     pub revisions: EventRevisions,
 }
 
@@ -191,7 +387,13 @@ fn domain_bits_from_diff(diff: RevisionDiff) -> u8 {
     bits
 }
 
-fn payload_from_domain_bits(bits: u8, revisions: EventRevisions) -> DaemonEventPayload {
+fn payload_from_domain_bits_with_seq(
+    bits: u8,
+    revisions: EventRevisions,
+    hub_seq: u64,
+    hub_gen: u64,
+    instance_id: u64,
+) -> DaemonEventPayload {
     DaemonEventPayload {
         status: (bits & DOMAIN_STATUS) != 0,
         vpn: (bits & DOMAIN_VPN) != 0,
@@ -199,6 +401,9 @@ fn payload_from_domain_bits(bits: u8, revisions: EventRevisions) -> DaemonEventP
         config: (bits & DOMAIN_CONFIG) != 0,
         update: (bits & DOMAIN_UPDATE) != 0,
         reconnected: (bits & DOMAIN_RECONNECTED) != 0,
+        hub_seq,
+        hub_gen,
+        instance_id,
         revisions,
     }
 }
@@ -213,6 +418,57 @@ fn take_pending_frontend_domains() -> u8 {
     PENDING_FRONTEND_DOMAINS.swap(0, Ordering::AcqRel)
 }
 
+/// R4-P1-06 + R5-P1-02: Atomically allocate `HUB_EVENT_SEQ`, push the
+/// `DaemonEventPayload` into `EVENT_HUB_RING`, and enqueue any live emission into
+/// `PENDING_LIVE_EMITS` under ONE mutex acquisition so BOTH ring entries AND live
+/// `app.emit_to` delivery are strictly monotonically ordered across concurrent threads.
+fn build_and_push_daemon_event_with_emit<F>(
+    bits: u8,
+    revisions: EventRevisions,
+    build_emit: Option<F>,
+) -> DaemonEventPayload
+where
+    F: FnOnce(&DaemonEventPayload) -> Box<dyn FnOnce() + Send + 'static>,
+{
+    let instance_id = crate::window_mgr::current_instance_id();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut ring = EVENT_HUB_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let hub_gen = current_hub_generation();
+    let seq = HUB_EVENT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let payload = payload_from_domain_bits_with_seq(bits, revisions, seq, hub_gen, instance_id);
+    if let Ok(val) = serde_json::to_value(&payload) {
+        ring.push_back(EventHubEntry {
+            seq,
+            topic: "meshharbor:daemon-events".to_string(),
+            hub_gen,
+            instance_id,
+            timestamp_ms: ts,
+            payload: val,
+        });
+        while ring.len() > MAX_EVENT_HUB_RING {
+            ring.pop_front();
+        }
+    }
+    if let Some(make_emit) = build_emit {
+        let emit = make_emit(&payload);
+        PENDING_LIVE_EMITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(QueuedLiveEmission { seq, emit });
+    }
+    payload
+}
+
+#[cfg(test)]
+fn build_and_push_daemon_event(bits: u8, revisions: EventRevisions) -> DaemonEventPayload {
+    build_and_push_daemon_event_with_emit::<
+        fn(&DaemonEventPayload) -> Box<dyn FnOnce() + Send + 'static>,
+    >(bits, revisions, None)
+}
+
 /// Emit any domain invalidations accumulated while `"main"` was hidden once it
 /// returns to `Visible`, so warm-restored views (Settings, Overview, Recordings,
 /// VPN) reconcile stale caches while preserving unsaved user drafts.
@@ -225,12 +481,24 @@ pub fn flush_pending_to_main<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     let revisions = *LAST_REVISIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let payload = payload_from_domain_bits(bits, revisions);
-    let _ = app.emit_to(
-        crate::window_mgr::MAIN_LABEL,
-        "meshharbor:daemon-events",
-        &payload,
+    let app_clone = app.clone();
+    let _ = build_and_push_daemon_event_with_emit(
+        bits,
+        revisions,
+        Some(move |payload: &DaemonEventPayload| {
+            let payload_owned = payload.clone();
+            Box::new(move || {
+                if crate::window_mgr::current_phase() == crate::window_mgr::MainPhase::Visible {
+                    let _ = app_clone.emit_to(
+                        crate::window_mgr::MAIN_LABEL,
+                        "meshharbor:daemon-events",
+                        &payload_owned,
+                    );
+                }
+            }) as Box<dyn FnOnce() + Send + 'static>
+        }),
     );
+    drain_live_emissions();
 }
 
 fn emit_or_queue_frontend_domains<R: Runtime>(
@@ -244,12 +512,24 @@ fn emit_or_queue_frontend_domains<R: Runtime>(
     }
     if crate::window_mgr::current_phase() == crate::window_mgr::MainPhase::Visible {
         let combined = take_pending_frontend_domains() | bits;
-        let payload = payload_from_domain_bits(combined, revisions);
-        let _ = app.emit_to(
-            crate::window_mgr::MAIN_LABEL,
-            "meshharbor:daemon-events",
-            &payload,
+        let app_clone = app.clone();
+        let _ = build_and_push_daemon_event_with_emit(
+            combined,
+            revisions,
+            Some(move |payload: &DaemonEventPayload| {
+                let payload_owned = payload.clone();
+                Box::new(move || {
+                    if crate::window_mgr::current_phase() == crate::window_mgr::MainPhase::Visible {
+                        let _ = app_clone.emit_to(
+                            crate::window_mgr::MAIN_LABEL,
+                            "meshharbor:daemon-events",
+                            &payload_owned,
+                        );
+                    }
+                }) as Box<dyn FnOnce() + Send + 'static>
+            }),
         );
+        drain_live_emissions();
     } else {
         record_frontend_domains(bits);
     }
@@ -406,8 +686,9 @@ async fn run_event_stream_loop<R: Runtime>(app: AppHandle<R>) {
         let stream_res = tokio::time::timeout(HANDSHAKE_TIMEOUT, client.into_event_stream()).await;
         let mut stream = match stream_res {
             Ok(Ok(s)) => s,
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported
-                || localapi::is_unknown_verb(&e.to_string()) =>
+            Ok(Err(e))
+                if e.kind() == std::io::ErrorKind::Unsupported
+                    || localapi::is_unknown_verb(&e.to_string()) =>
             {
                 let prev = set_state(EventStreamState::Unsupported);
                 if prev != EventStreamState::Unsupported {
@@ -487,7 +768,9 @@ async fn run_event_stream_loop<R: Runtime>(app: AppHandle<R>) {
                     }
                 }
                 Ok(None) => {
-                    tracing::info!("localapi event stream: daemon closed stream (EOF); reconnecting");
+                    tracing::info!(
+                        "localapi event stream: daemon closed stream (EOF); reconnecting"
+                    );
                     break;
                 }
                 Err(e) => {
@@ -691,15 +974,29 @@ mod tests {
             ..Default::default()
         }));
         let drained = take_pending_frontend_domains();
-        let payload = payload_from_domain_bits(drained, EventRevisions::default());
+        let payload =
+            payload_from_domain_bits_with_seq(drained, EventRevisions::default(), 1, 0, 0);
         assert!(payload.config);
         assert!(payload.update);
         assert!(!payload.vpn);
         assert!(!payload.reconnected);
         assert_eq!(take_pending_frontend_domains(), 0);
 
-        let full = payload_from_domain_bits(DOMAIN_ALL_RECONNECTED, EventRevisions::default());
-        assert!(full.status && full.vpn && full.sessions && full.config && full.update && full.reconnected);
+        let full = payload_from_domain_bits_with_seq(
+            DOMAIN_ALL_RECONNECTED,
+            EventRevisions::default(),
+            2,
+            0,
+            0,
+        );
+        assert!(
+            full.status
+                && full.vpn
+                && full.sessions
+                && full.config
+                && full.update
+                && full.reconnected
+        );
     }
 
     #[test]
@@ -710,5 +1007,224 @@ mod tests {
         assert!(CONSENT_FALLBACK_HIDDEN_INTERVAL <= Duration::from_secs(8));
         assert!(CONSENT_RECONCILE_MAX_DELAY >= Duration::from_secs(5));
         assert!(CONSENT_RECONCILE_MAX_DELAY <= Duration::from_secs(8));
+    }
+
+    #[test]
+    fn event_hub_subscribe_bumps_generation_and_bounds_ring_buffer() {
+        let s1 = cmd_event_hub_subscribe(Some(7));
+        let s2 = cmd_event_hub_subscribe(Some(8));
+        assert!(s2.generation > s1.generation);
+        assert_eq!(s2.instance_id, 8);
+        for i in 0..(MAX_EVENT_HUB_RING + 12) {
+            let _ = allocate_and_push_event_hub_ring(
+                "meshharbor:rc-state",
+                s2.generation,
+                8,
+                serde_json::json!({"seq": i}),
+            );
+        }
+        let s3 = cmd_event_hub_subscribe(Some(8));
+        assert_eq!(s3.recent.len(), MAX_EVENT_HUB_RING);
+        assert_eq!(s3.latest_seq, s3.recent.last().map(|e| e.seq).unwrap_or(0));
+    }
+
+    #[test]
+    fn daemon_events_enter_hub_ring_and_resync_watermark_never_exceeds_recent_r3_p1_07() {
+        EVENT_HUB_RING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let empty_snap = cmd_event_hub_subscribe(Some(11));
+        assert!(empty_snap.recent.is_empty());
+        assert_eq!(empty_snap.latest_seq, 0);
+
+        // Daemon-domain notifications enter EVENT_HUB_RING and drive latest_seq accurately.
+        let payload = build_and_push_daemon_event(
+            DOMAIN_STATUS | DOMAIN_VPN,
+            EventRevisions {
+                status_rev: 2,
+                vpn_rev: 3,
+                ..Default::default()
+            },
+        );
+        let snap = cmd_event_hub_subscribe(Some(11));
+        assert!(
+            snap.recent
+                .iter()
+                .any(|e| e.topic == "meshharbor:daemon-events" && e.seq == payload.hub_seq)
+        );
+        assert_eq!(
+            snap.latest_seq,
+            snap.recent.last().map(|e| e.seq).unwrap_or(0)
+        );
+    }
+
+    #[test]
+    fn r4_p1_06_concurrent_event_hub_producers_keep_ring_strictly_monotonic() {
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            handles.push(std::thread::spawn(move || {
+                for i in 0..16usize {
+                    if (t + i) % 2 == 0 {
+                        let _ = allocate_and_push_event_hub_ring(
+                            "meshharbor:quickdrop-progress",
+                            1,
+                            99,
+                            serde_json::json!({ "worker": t, "iter": i }),
+                        );
+                    } else {
+                        let _ = build_and_push_daemon_event(
+                            DOMAIN_STATUS,
+                            EventRevisions {
+                                status_rev: (t * 100 + i) as u64,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let snap = cmd_event_hub_subscribe(Some(99));
+        assert_eq!(snap.recent.len(), MAX_EVENT_HUB_RING);
+        for win in snap.recent.windows(2) {
+            assert!(
+                win[0].seq < win[1].seq,
+                "EVENT_HUB_RING entries must be strictly monotonically ordered: {} !< {}",
+                win[0].seq,
+                win[1].seq
+            );
+        }
+        assert_eq!(
+            snap.latest_seq,
+            snap.recent.last().map(|e| e.seq).unwrap_or(0)
+        );
+    }
+
+    #[test]
+    fn r5_p1_02_concurrent_producers_serialize_live_publication_in_strict_hub_seq_order() {
+        use std::sync::{Arc, Barrier};
+
+        // 1. Deterministic preemption test: Producer A acquires `seq = N` and is paused
+        // BEFORE calling `drain_live_emissions()`, while Producer B acquires `seq = N + 1`
+        // and calls `drain_live_emissions()` FIRST. Publication MUST still emit `N` before `N+1`!
+        let emitted = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let a_enqueued = Arc::new(Barrier::new(2));
+        let b_done = Arc::new(Barrier::new(2));
+
+        let emitted_a = emitted.clone();
+        let a_enqueued_t = a_enqueued.clone();
+        let b_done_t = b_done.clone();
+        let handle_a = std::thread::spawn(move || {
+            let (seq_a, _) = enqueue_event_hub_ring(
+                "meshharbor:quickdrop-progress",
+                Some(1),
+                42,
+                serde_json::json!({ "producer": "A" }),
+                Some(move |seq: u64, _payload: &Value| {
+                    let log = emitted_a.clone();
+                    Box::new(move || {
+                        log.lock().unwrap().push(seq);
+                    }) as Box<dyn FnOnce() + Send + 'static>
+                }),
+            );
+            // Signal B that A has released EVENT_HUB_RING, then stall until B finishes draining!
+            a_enqueued_t.wait();
+            b_done_t.wait();
+            drain_live_emissions();
+            seq_a
+        });
+
+        let emitted_b = emitted.clone();
+        let handle_b = std::thread::spawn(move || {
+            a_enqueued.wait();
+            let payload_b = build_and_push_daemon_event_with_emit(
+                DOMAIN_STATUS,
+                EventRevisions {
+                    status_rev: 77,
+                    ..Default::default()
+                },
+                Some(move |payload: &DaemonEventPayload| {
+                    let seq = payload.hub_seq;
+                    let log = emitted_b.clone();
+                    Box::new(move || {
+                        log.lock().unwrap().push(seq);
+                    }) as Box<dyn FnOnce() + Send + 'static>
+                }),
+            );
+            // B wins LIVE_EMIT_SERIALIZE_LOCK ahead of A -> MUST drain A's seq_a FIRST!
+            drain_live_emissions();
+            b_done.wait();
+            payload_b.hub_seq
+        });
+
+        let seq_a = handle_a.join().unwrap();
+        let seq_b = handle_b.join().unwrap();
+        assert!(seq_a < seq_b);
+        let order = emitted.lock().unwrap().clone();
+        assert_eq!(
+            order,
+            vec![seq_a, seq_b],
+            "R5-P1-02: live publication MUST emit seq N strictly before N+1 even when producer N+1 drains first"
+        );
+
+        // 2. High-concurrency stress test across 8 threads mixing hub topics and daemon events.
+        let stress_log = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let log = stress_log.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..24usize {
+                    let log_inner = log.clone();
+                    if (t + i) % 2 == 0 {
+                        let _ = enqueue_event_hub_ring(
+                            "meshharbor:clipboard-sync",
+                            None,
+                            42,
+                            serde_json::json!({ "worker": t, "iter": i }),
+                            Some(move |seq: u64, _val: &Value| {
+                                Box::new(move || {
+                                    log_inner.lock().unwrap().push(seq);
+                                })
+                                    as Box<dyn FnOnce() + Send + 'static>
+                            }),
+                        );
+                    } else {
+                        let _ = build_and_push_daemon_event_with_emit(
+                            DOMAIN_VPN,
+                            EventRevisions {
+                                vpn_rev: (t * 100 + i) as u64,
+                                ..Default::default()
+                            },
+                            Some(move |payload: &DaemonEventPayload| {
+                                let seq = payload.hub_seq;
+                                Box::new(move || {
+                                    log_inner.lock().unwrap().push(seq);
+                                })
+                                    as Box<dyn FnOnce() + Send + 'static>
+                            }),
+                        );
+                    }
+                    // Yield right between releasing EVENT_HUB_RING and draining to maximize race pressure!
+                    std::thread::yield_now();
+                    drain_live_emissions();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let published = stress_log.lock().unwrap().clone();
+        assert_eq!(published.len(), 8 * 24);
+        for win in published.windows(2) {
+            assert!(
+                win[0] < win[1],
+                "R5-P1-02: live published hub_seq must be strictly monotonic: {} !< {}",
+                win[0],
+                win[1]
+            );
+        }
     }
 }

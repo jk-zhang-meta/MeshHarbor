@@ -143,10 +143,16 @@ pub async fn rotate_overlay_key(
     )
     .await?;
 
-    // Tenant-scoped: a foreign agent id is a 404, not a cross-tenant order —
-    // and LIVE: a rotation order on a removed device would be desired state
-    // written onto a tombstone, with nothing left to reconcile it (#1821).
-    let agent = state.fleet.agents.find_live_in_tenant(tid, aid).await?;
+    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.fleet.agents,
+        tid,
+        aid,
+        auth.user_id,
+        true,
+    )
+    .await?;
+    let target_tid = agent.tenant_id;
 
     let request_id = ObjectId::new().to_hex();
     let online = state.fleet.rc_hub.is_agent_online(aid);
@@ -181,7 +187,7 @@ pub async fn rotate_overlay_key(
             state
                 .fleet
                 .agents
-                .record_key_rotation_request(tid, aid, &request)
+                .record_key_rotation_request(target_tid, aid, &request)
                 .await?;
             let pushed = dispatch == Dispatch::Pushed
                 && state
@@ -198,7 +204,7 @@ pub async fn rotate_overlay_key(
                 if let Err(e) = state
                     .fleet
                     .agents
-                    .mark_key_rotation_delivered(tid, aid, &request_id)
+                    .mark_key_rotation_delivered(target_tid, aid, &request_id)
                     .await
                 {
                     tracing::warn!(%e, "key_rotation delivered_at write failed");

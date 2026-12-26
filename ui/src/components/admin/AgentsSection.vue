@@ -588,6 +588,7 @@
                 :node="nodeFor(item)"
                 :can-manage-agents="mayManageAgents"
                 :can-open-vpn-panel="canOpenDeviceVpnPanel(item)"
+                :can-power-control="canPowerControl(item)"
                 :network-mounted="caps.has('network')"
                 :update-busy="updateBusy === item.id"
                 :update-blocked="updateBlockedText(agentFor(item))"
@@ -1255,6 +1256,7 @@
                     :client="clientFor(item)"
                     :node="nodeFor(item)"
                     :can-manage-agents="mayManageAgents"
+                    :can-power-control="canPowerControl(item)"
                     :network-mounted="caps.has('network')"
                     :update-busy="updateBusy === item.id"
                     :update-blocked="updateBlockedText(agentFor(item))"
@@ -1665,6 +1667,7 @@
                   :node="nodeFor(item)"
                   :can-manage-agents="mayManageAgents"
                   :can-open-vpn-panel="canOpenDeviceVpnPanel(item)"
+                  :can-power-control="canPowerControl(item)"
                   :network-mounted="caps.has('network')"
                   :update-busy="updateBusy === item.id"
                   :update-blocked="updateBlockedText(agentFor(item))"
@@ -2225,6 +2228,36 @@
       </v-card-actions>
     </v-card>
   </v-dialog>
+
+  <!-- M16 Safe Power Action confirmation dialog (Owner or Super-Admin only) -->
+  <v-dialog v-model="powerConfirmDialogOpen" max-width="440">
+    <v-card v-if="powerConfirmTarget" data-testid="device-power-confirm-dialog">
+      <v-card-title>{{ tr('mh.power.confirmTitle') }}</v-card-title>
+      <v-card-text>
+        {{
+          tr('mh.power.confirmBody', {
+            action: tr(`mh.power.${powerConfirmTarget.action}`),
+            name: deviceLabel(powerConfirmTarget.row),
+          })
+        }}
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn variant="text" :disabled="powerBusy" @click="powerConfirmDialogOpen = false">
+          {{ $t('common.cancel') }}
+        </v-btn>
+        <v-btn
+          :color="powerConfirmTarget.action === 'reboot' ? 'error' : 'warning'"
+          variant="flat"
+          :loading="powerBusy"
+          data-testid="device-power-confirm-btn"
+          @click="executePowerAction"
+        >
+          {{ tr('mh.power.confirmBtn') }}
+        </v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
 </template>
 
 <script setup lang="ts">
@@ -2280,6 +2313,7 @@ import {
   type DeviceVersionStateFilter,
 } from '@/stores/devices'
 import { api } from '@/api/client'
+import { getPlatformAdapter, type DevicePowerAction } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { usePeerRelaysStore, type RelayDeviceView } from '@/stores/peerRelays'
@@ -2331,7 +2365,12 @@ const peerRelayStore = usePeerRelaysStore()
 const networkZonesStore = useNetworkZonesStore()
 const isPlatformAdmin = computed(() => auth.isSuperAdminWorkspace)
 const isPlatformAdminActive = computed(() => auth.isSuperAdminWorkspace)
-const guestFilterConfirmedDisallowed = computed(() => !auth.isSuperAdminWorkspace)
+const guestFilterConfirmedDisallowed = computed(() => {
+  if (auth.isSuperAdminWorkspace) return false
+  if (auth.user === null && deviceStore.platformAdminActive === null) return false
+  if (auth.platformAccess?.trusted_workspace === true && !auth.platformActive) return false
+  return true
+})
 const mayManageAgents = computed(() =>
   auth.isSuperAdminWorkspace || canManageAgents(tenantStore.myPermissions, tenantStore.isOwner),
 )
@@ -2339,10 +2378,24 @@ const isAdmin = computed(() =>
   auth.isSuperAdminWorkspace || canManageRelays(tenantStore.myPermissions, tenantStore.isOwner),
 )
 function canOpenDeviceVpnPanel(row: DeviceRow): boolean {
-  if (row.kind !== 'agent' || !caps.has('network') || row.is_guest || row.ephemeral) {
+  if (row.kind !== 'agent' || !caps.has('network')) {
     return false
   }
+  // Super-Admin Sovereignty (§8): Super-Admin can manage VPN on ALL devices
+  // including Guest and ephemeral devices.
   if (auth.isSuperAdminWorkspace) return true
+  if (row.is_guest || row.ephemeral) {
+    return false
+  }
+  const uid = auth.user?.id
+  if (!uid) return false
+  const ownerId = row.owner_user_id || agentFor(row)?.owner_user_id
+  return Boolean(ownerId && ownerId === uid)
+}
+function canPowerControl(row: DeviceRow): boolean {
+  if (row.kind !== 'agent') return false
+  if (auth.isSuperAdminWorkspace) return true
+  if (row.is_guest || row.ephemeral) return false
   const uid = auth.user?.id
   if (!uid) return false
   const ownerId = row.owner_user_id || agentFor(row)?.owner_user_id
@@ -2384,11 +2437,21 @@ const gridDir = ref<'asc' | 'desc' | undefined>(undefined)
  *  shareable. */
 const gridKind = ref<'agent' | 'tunnel_client' | 'both'>(kindFromQuery(route.query.type))
 /** Owner account filter (platform-admin cross-account view + multi-owner fleets).
- *  Mirrored to/from `?owner=` so the filtered view is shareable and survives reloads. */
-const gridOwner = ref<string | null>(ownerFromQuery(route.query.owner))
+ *  Mirrored to/from `?owner=` (and Super-Admin `?user_id=`) so the filtered view is shareable. */
+const initialGuestScope =
+  route.query.account_scope === 'guest_only' || route.query.user_id === '__guest__'
+const gridOwner = ref<string | null>(
+  initialGuestScope ? null : ownerFromQuery(route.query.owner ?? route.query.user_id),
+)
 /** Two-tier multi-dimensional filters — all mirrored bidirectionally with URL query params. */
 const gridPresence = ref<DevicePresenceFilter | null>(presenceFromQuery(route.query.presence))
-const gridAccess = ref<DeviceAccessFilter | null>(accessFromQuery(route.query.access))
+const gridAccess = ref<DeviceAccessFilter | null>(
+  initialGuestScope ? 'guest' : accessFromQuery(route.query.access),
+)
+const focusedAgentId = ref<string | null>(strFromQuery(route.query.agent_id))
+const powerConfirmDialogOpen = ref(false)
+const powerConfirmTarget = ref<{ row: DeviceRow; action: DevicePowerAction } | null>(null)
+const powerBusy = ref(false)
 const gridOs = ref<DeviceOsFilter | null>(osFromQuery(route.query.os))
 const gridRole = ref<DeviceRoleFilter | null>(roleFromQuery(route.query.role))
 const gridVersionState = ref<DeviceVersionStateFilter | null>(versionStateFromQuery(route.query.version_state))
@@ -2627,12 +2690,15 @@ watch(
     syncingFiltersFromRoute = true
     const k = kindFromQuery(q.type)
     if (k !== gridKind.value) gridKind.value = k
-    const own = ownerFromQuery(q.owner)
+    const guestScopeFromBar = q.account_scope === 'guest_only' || q.user_id === '__guest__'
+    const own = guestScopeFromBar ? null : ownerFromQuery(q.owner ?? q.user_id)
     if (own !== gridOwner.value) gridOwner.value = own
     const pres = presenceFromQuery(q.presence)
     if (pres !== gridPresence.value) gridPresence.value = pres
-    const acc = accessFromQuery(q.access)
+    const acc = guestScopeFromBar ? 'guest' : accessFromQuery(q.access)
     if (acc !== gridAccess.value) gridAccess.value = acc
+    const focused = strFromQuery(q.agent_id)
+    if (focused !== focusedAgentId.value) focusedAgentId.value = focused
     const os = osFromQuery(q.os)
     if (os !== gridOs.value) gridOs.value = os
     const role = roleFromQuery(q.role)
@@ -2700,6 +2766,10 @@ watch(
         ['tag', gridTag.value || undefined],
         ['scope', isPlatformAdminActive.value && gridScope.value === 'tenant' ? 'tenant' : undefined],
       ]
+      if (isPlatformAdminActive.value) {
+        pairs.push(['user_id', gridAccess.value === 'guest' ? undefined : gridOwner.value || undefined])
+        pairs.push(['account_scope', gridAccess.value === 'guest' ? 'guest_only' : undefined])
+      }
       let changed = false
       for (const [k, v] of pairs) {
         if ((route.query[k] ?? undefined) !== v) {
@@ -3324,13 +3394,58 @@ async function ensureAgentFor(row: DeviceRow): Promise<Agent | undefined> {
 /** The one place a menu pick becomes the settings drawer, a dialog, or a
  *  request — the grid and the cards render the same `DeviceActionsMenu`, so
  *  they cannot offer different things for the same device. */
+async function triggerWol(row: DeviceRow) {
+  if (!canPowerControl(row)) return
+  const sendWol = getPlatformAdapter().ops.sendWol
+  if (!sendWol) {
+    snackbar.showError(tr('mh.power.wolFailed'))
+    return
+  }
+  try {
+    const res = await sendWol(rowTenantId(row), row.id)
+    snackbar.showSuccess(
+      res.relay_name
+        ? tr('mh.power.wolSentVia', { relay: res.relay_name })
+        : tr('mh.power.wolSent'),
+    )
+  } catch (e) {
+    snackbar.showError((e as Error).message || tr('mh.power.wolFailed'))
+  }
+}
+
+async function executePowerAction() {
+  const target = powerConfirmTarget.value
+  if (!target || powerBusy.value || !canPowerControl(target.row)) return
+  const sendPower = getPlatformAdapter().ops.sendPower
+  if (!sendPower) {
+    snackbar.showError(tr('mh.power.powerFailed'))
+    return
+  }
+  powerBusy.value = true
+  try {
+    await sendPower(
+      rowTenantId(target.row),
+      target.row.id,
+      target.action,
+      true,
+    )
+    powerConfirmDialogOpen.value = false
+    powerConfirmTarget.value = null
+    snackbar.showSuccess(tr('mh.power.powerSent', { action: tr(`mh.power.${target.action}`) }))
+  } catch (e) {
+    snackbar.showError((e as Error).message || tr('mh.power.powerFailed'))
+  } finally {
+    powerBusy.value = false
+  }
+}
+
 async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
   const node = nodeFor(row)
   switch (action) {
     case 'settings': return void openSettingsDrawer(row)
     case 'edit': return openEdit(row)
     case 'vpn-panel':
-      return caps.has('network') && !row.is_guest && !row.ephemeral
+      return canOpenDeviceVpnPanel(row)
         ? void router.push({
             name: 'device-vpn',
             params: { tenantId: rowTenantId(row), agentId: row.id },
@@ -3344,6 +3459,18 @@ async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
             query: { device: row.id, new: '1' },
           })
         : undefined
+    case 'wol':
+      return void triggerWol(row)
+    case 'power-lock':
+    case 'power-sleep':
+    case 'power-reboot': {
+      if (!canPowerControl(row)) return
+      const powerAction: DevicePowerAction =
+        action === 'power-lock' ? 'lock' : action === 'power-sleep' ? 'sleep' : 'reboot'
+      powerConfirmTarget.value = { row, action: powerAction }
+      powerConfirmDialogOpen.value = true
+      return
+    }
     case 'evict': return node ? confirmEvict(node, rowTenantId(row)) : undefined
     case 'delete-tunnel': {
       const c = clientFor(row)
@@ -3419,7 +3546,12 @@ function rowStatusLabel(r: DeviceRow): string {
 }
 /** The row's left edge carries its presence (the flat theme's one signature). */
 function presenceRowProps({ item }: { item: DeviceRow }) {
-  return { class: `mh-row--${item.presence}` }
+  return {
+    class:
+      focusedAgentId.value && item.id === focusedAgentId.value
+        ? `mh-row--${item.presence} mh-row--focused`
+        : `mh-row--${item.presence}`,
+  }
 }
 /** An OS as people write it, not as the wire spells it. */
 function osName(os: string): string {
@@ -4703,5 +4835,8 @@ watch(() => props.tenantId, (tid) => {
 }
 .device-filters-popover {
   border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+}
+.agents-table :deep(tr.mh-row--focused) {
+  background: rgba(var(--v-theme-primary), 0.1) !important;
 }
 </style>

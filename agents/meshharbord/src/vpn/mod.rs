@@ -7,7 +7,11 @@
 //! - Control-plane WS handlers (`VpnTopology`, `VpnNodeAuthTable`, `VpnGatewayConfig`, `VpnGatewayProbe`)
 //! - LocalAPI handlers (`VpnStatus`, `VpnApply`, `VpnSelectGroup`, `VpnProbe`)
 
+pub mod app_rules;
+pub mod device_service;
 pub mod fabric_client;
+pub mod game_boost;
+pub mod game_udp;
 #[cfg(feature = "vpn-client")]
 pub mod local_web_ui;
 #[cfg(feature = "vpn-client")]
@@ -30,7 +34,20 @@ pub mod sys_proxy;
 pub mod xray_sidecar;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Process-wide singleton accessor for the primary enrollment's `VpnRuntimeManager`,
+/// enabling server-attested `superadmin_override` secondary-org frames to route to
+/// the host's single VPN runtime while keeping ordinary secondary admins blocked.
+static PRIMARY_VPN: OnceLock<Arc<VpnRuntimeManager>> = OnceLock::new();
+
+pub fn set_primary_vpn_manager(vpn: Arc<VpnRuntimeManager>) {
+    let _ = PRIMARY_VPN.set(vpn);
+}
+
+pub fn primary_vpn_manager() -> Option<Arc<VpnRuntimeManager>> {
+    PRIMARY_VPN.get().cloned()
+}
 
 use meshharbor_remote_control::models::{
     VpnGatewayApplyState, VpnGatewayConfigPayload, VpnNodeAuthTablePayload, VpnTopologyPayload,
@@ -1412,6 +1429,7 @@ mod runtime {
         agent_token: String,
         server_host: Option<String>,
         vpn_data_dir: PathBuf,
+        game_accel: Arc<game_udp::GameAccelRuntime>,
         template_cache_dir: Option<PathBuf>,
         overlay_rx: watch::Receiver<OverlayView>,
         bridge: Arc<DaemonOverlayBridge>,
@@ -1480,6 +1498,127 @@ mod runtime {
     }
 
     impl VpnRuntimeManager {
+        pub fn vpn_data_dir(&self) -> &std::path::Path {
+            &self.vpn_data_dir
+        }
+
+        pub fn game_accel(&self) -> Arc<game_udp::GameAccelRuntime> {
+            Arc::clone(&self.game_accel)
+        }
+
+        /// Return independent HarborFabric Entry & Exit candidates plus live daily VPN status
+        /// for the Pure-Rust Game Accelerator runtime (strictly decoupled from VPN exit groups).
+        pub async fn game_accel_topology_nodes(
+            &self,
+        ) -> (
+            Vec<game_udp::GameNodeDescriptor>,
+            Vec<game_udp::GameNodeDescriptor>,
+            bool,
+        ) {
+            let (topo_opt, vpn_running) = {
+                let st = self.state.lock().await;
+                (st.topology.clone(), st.running)
+            };
+            let Some(topo) = topo_opt else {
+                return (Vec::new(), Vec::new(), vpn_running);
+            };
+            let map_region = |raw: &str| -> String {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "hk" | "hongkong" | "hong_kong" => "hk".to_string(),
+                    "jp" | "japan" | "tokyo" | "osaka" => "jp".to_string(),
+                    "sg" | "singapore" => "sg".to_string(),
+                    "us" | "us_west" | "us-west" | "la" | "sjc" | "sea" => "us_west".to_string(),
+                    "eu" | "de" | "nl" | "uk" | "gb" | "fr" | "fra" => "eu".to_string(),
+                    other if !other.is_empty() => other.to_string(),
+                    _ => "auto".to_string(),
+                }
+            };
+            let entries = topo
+                .granted_entries
+                .iter()
+                .map(|e| {
+                    let rtt = e.rtt_ms.map(f64::from);
+                    let score = rtt.map(|r| game_udp::compute_game_path_score(r, 0.0, 0.0));
+                    let udp_endpoint = e
+                        .endpoints
+                        .iter()
+                        .find(|ep| ep.supports_udp && !ep.host.trim().is_empty() && ep.port > 0)
+                        .map(|ep| format!("{}:{}", ep.host.trim(), ep.port));
+                    game_udp::GameNodeDescriptor {
+                        id: e.node_id.clone(),
+                        name: e.name.clone(),
+                        region: map_region(&e.region_code),
+                        rtt_ms: rtt,
+                        jitter_ms: None,
+                        loss_pct: None,
+                        score,
+                        online: e.online && !e.schedule_hint.is_hard_exhausted(),
+                        carrier_group: (!e.region_code.trim().is_empty())
+                            .then(|| e.region_code.trim().to_ascii_lowercase()),
+                        udp_endpoint,
+                    }
+                })
+                .collect();
+            let exits = topo
+                .visible_exits
+                .iter()
+                .map(|ex| {
+                    let rtt = ex.rtt_ms.map(f64::from);
+                    let score = rtt.map(|r| game_udp::compute_game_path_score(r, 0.0, 0.0));
+                    let udp_endpoint = ex
+                        .direct_endpoints
+                        .iter()
+                        .find(|ep| ep.supports_udp && !ep.host.trim().is_empty() && ep.port > 0)
+                        .map(|ep| format!("{}:{}", ep.host.trim(), ep.port));
+                    game_udp::GameNodeDescriptor {
+                        id: ex.node_id.clone(),
+                        name: ex.name.clone(),
+                        region: map_region(&ex.region_code),
+                        rtt_ms: rtt,
+                        jitter_ms: None,
+                        loss_pct: None,
+                        score,
+                        online: ex.online && !ex.schedule_hint.is_hard_exhausted(),
+                        carrier_group: None,
+                        udp_endpoint,
+                    }
+                })
+                .collect();
+            (entries, exits, vpn_running)
+        }
+
+        /// Reconcile the standalone/coexisting Pure-Rust [`game_udp::GameAccelRuntime`] from
+        /// persisted Game Boost state and current daily VPN running status (`P1-03`, `P1-04`).
+        ///
+        /// Acquires `game_boost_op_lock` BEFORE reading persisted config so a delayed gateway
+        /// transition can never reapply an obsolete enabled config after a newer disable PUT.
+        pub async fn reconcile_game_accel_from_disk(&self) {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let op_lock = game_boost::game_boost_op_lock(&self.vpn_data_dir);
+            let _op_guard = op_lock.lock().await;
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let config_gen = game_boost::current_game_boost_config_gen(&self.vpn_data_dir);
+            let cfg = game_boost::load_game_boost(&self.vpn_data_dir);
+            let (entries, exits, vpn_running) = self.game_accel_topology_nodes().await;
+            if let Err(e) = self
+                .game_accel
+                .reconcile_at_config_gen(
+                    Some(config_gen),
+                    game_boost::to_runtime_config(&cfg),
+                    vpn_running,
+                    &entries,
+                    &exits,
+                )
+                .await
+            {
+                tracing::warn!(%e, "vpn: game_accel reconcile failed");
+            }
+        }
+
         pub fn new(
             cfg: &AgentConfig,
             overlay_rx: watch::Receiver<OverlayView>,
@@ -1522,6 +1661,7 @@ mod runtime {
                 .as_ref()
                 .and_then(|(p, _)| p.parent().map(|dir| dir.join("vpn-templates")));
             let vpn_data_dir = resolve_vpn_data_dir(config_persist.as_ref());
+            let game_accel = game_udp::GameAccelRuntime::for_data_dir(&vpn_data_dir);
             let tenant_key = if !cfg.tenant_id.trim().is_empty() {
                 cfg.tenant_id.trim().to_string()
             } else {
@@ -1559,7 +1699,7 @@ mod runtime {
                 xray_sidecar::XraySidecarConfig::new(vpn_data_dir.join("xray")),
             );
 
-            Arc::new_cyclic(|weak| Self {
+            let mgr = Arc::new_cyclic(|weak| Self {
                 self_weak: weak.clone(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 mihomo_recovery: Arc::new(std::sync::Mutex::new(MihomoRecoveryState::default())),
@@ -1582,6 +1722,7 @@ mod runtime {
                 agent_token,
                 server_host,
                 vpn_data_dir,
+                game_accel,
                 template_cache_dir,
                 overlay_rx,
                 bridge,
@@ -1676,7 +1817,17 @@ mod runtime {
                 last_reconcile_force_reapply_drift: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 force_sys_proxy_error: std::sync::Mutex::new(None),
-            })
+            });
+            // Auto-restore persisted enabled Game Accelerator on startup without waiting for HTTP (`P1-03`).
+            if game_boost::load_game_boost(&mgr.vpn_data_dir).enabled
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                let mgr_boot = Arc::clone(&mgr);
+                rt.spawn(async move {
+                    mgr_boot.reconcile_game_accel_from_disk().await;
+                });
+            }
+            mgr
         }
 
         /// Bind the active primary agent WS outbound channel for periodic
@@ -1975,6 +2126,8 @@ mod runtime {
                 st.cfg.enabled && st.cfg.gateway_mode != "off"
             };
             if !should_start {
+                // Restore standalone Pure-Rust Game Accelerator even when daily VPN is OFF (`P1-03`).
+                self.reconcile_game_accel_from_disk().await;
                 // On router hosts whose RAM `/tmp` was cleared on reboot, quietly pre-warm
                 // the managed Mihomo core in the background so it is ready before Start VPN.
                 self.maybe_spawn_router_core_prewarm("bootstrap");
@@ -2435,6 +2588,7 @@ mod runtime {
             }
             #[cfg(not(feature = "router"))]
             self.xray_sidecar.stop().await;
+            self.game_accel.shutdown().await;
             self.stop_mihomo_and_bridge().await;
             #[cfg(feature = "vpn-ingress")]
             {
@@ -2776,6 +2930,7 @@ mod runtime {
             if let Some(m) = removed {
                 m.stop_and_wait().await;
             }
+            self.reconcile_game_accel_from_disk().await;
             if should_recover {
                 self.maybe_trigger_pending_mihomo_recovery();
             }
@@ -2920,6 +3075,9 @@ mod runtime {
                 let _reconcile_guard = self.reconcile_lock.lock().await;
                 self.handle_topology_inner_locked(payload, true).await
             };
+            if res.is_ok() {
+                self.reconcile_game_accel_from_disk().await;
+            }
             // Server notifies connected agents via topology sync whenever Web/other clients
             // update subscriptions; trigger a non-blocking subscription refresh!
             if res.is_ok()
@@ -8366,6 +8524,20 @@ mod runtime {
             Ok(self.subscriptions.lock().await.view())
         }
 
+        /// Read the tenant's `__global__` override YAML while distinguishing
+        /// confirmed absence (`Ok(None)`) from I/O read failures (`Err(_)`).
+        pub async fn local_global_override_yaml_checked(&self) -> Result<Option<String>> {
+            let tenant_slug = {
+                let sub = self.subscriptions.lock().await;
+                sub.tenant_slug().to_string()
+            };
+            let global_ov_path = profile_overrides::global_override_yaml_path(
+                &self.vpn_data_dir,
+                &tenant_slug,
+            );
+            profile_overrides::load_text_file_checked(&global_ov_path)
+        }
+
         /// Read editable YAML source + per-profile `override_yaml` + compiled preview for `profile_id`
         /// (including reserved global override profile `"__global__"`).
         pub async fn local_profile_doc_get(&self, profile_id: &str) -> Result<LocalVpnProfileDoc> {
@@ -9263,6 +9435,12 @@ mod runtime {
         // ─────────────────────── Internal Reconciliation ───────────────────────
 
         async fn reconcile_gateway_locked(&self, epoch: u64) -> Result<()> {
+            let res = self.reconcile_gateway_inner_locked(epoch).await;
+            self.reconcile_game_accel_from_disk().await;
+            res
+        }
+
+        async fn reconcile_gateway_inner_locked(&self, epoch: u64) -> Result<()> {
             let (cfg_snap, topo_opt, mut cached_tpl, expected_sha) = {
                 let st = self.state.lock().await;
                 let tpl = st
@@ -17324,7 +17502,7 @@ mod runtime {
             );
 
             // Live HTTP endpoint responds cleanly with Bearer secret!
-            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let http = meshharbor_node_core::http_client::builder().build().unwrap();
             let resp = http
                 .get(format!("http://127.0.0.1:{port1}/api/local-vpn/status"))
                 .bearer_auth("s3cr3t")
@@ -19223,6 +19401,98 @@ prepend-rules:
         }
 
         #[tokio::test]
+        async fn game_accel_startup_restore_vpn_transition_and_shutdown_fence() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let vpn_dir = dir.path().join("vpn");
+            std::fs::create_dir_all(&vpn_dir).unwrap();
+
+            // Persist enabled standalone Game Boost BEFORE starting VpnRuntimeManager (`P1-03`).
+            let saved_gb = meshharbor_node_core::vpn_policy::GameBoostConfig {
+                enabled: true,
+                standalone_without_vpn: true,
+                active_preset_id: "cs2".into(),
+                region: "jp".into(),
+                exit_region: "jp".into(),
+                fec_policy: "rs_parity".into(),
+                rs_k: 4,
+                rs_r: 2,
+                ..Default::default()
+            }
+            .normalize();
+            game_boost::save_game_boost_atomic(&vpn_dir, &saved_gb).unwrap();
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".to_string();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path, write_lock)));
+
+            // 1. Startup bootstrap restores standalone Pure-Rust Game Accelerator with daily VPN OFF!
+            mgr.bootstrap_from_config().await;
+            let tel_boot = mgr.game_accel().telemetry_snapshot();
+            assert_eq!(tel_boot.engine_mode, "pure_rust_native");
+            assert!(!tel_boot.vpn_running);
+            assert!(tel_boot.local_udp_endpoint.is_some());
+
+            // 2. Topology descriptors MUST NOT carry synthetic jitter or zero loss (`P1-07`)!
+            mgr.handle_topology(sample_topology()).await.unwrap();
+            let (entries, exits, _) = mgr.game_accel_topology_nodes().await;
+            assert!(!entries.is_empty());
+            assert!(!exits.is_empty());
+            for node in entries.iter().chain(exits.iter()) {
+                assert_eq!(node.jitter_ms, None, "topology descriptor must not fabricate jitter");
+                assert_eq!(node.loss_pct, None, "topology descriptor must not fabricate 0 loss");
+            }
+
+            // 3. Starting daily VPN transitions Game Accelerator to `coexist_with_mihomo` (`P1-03`)!
+            let st_on = mgr
+                .local_apply(LocalVpnApplyReq {
+                    enabled: Some(true),
+                    gateway_mode: Some("proxy".into()),
+                    route_mode: Some("rule".into()),
+                    listen_port: Some(17993),
+                    system_proxy: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(st_on.running);
+            let tel_coexist = mgr.game_accel().telemetry_snapshot();
+            assert_eq!(tel_coexist.engine_mode, "coexist_with_mihomo");
+            assert!(tel_coexist.vpn_running);
+
+            // 4. Stopping daily VPN transitions Game Accelerator back to `pure_rust_native` (`P1-03`)!
+            let st_off = mgr
+                .local_apply(LocalVpnApplyReq {
+                    enabled: Some(false),
+                    gateway_mode: Some("off".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(!st_off.running);
+            let tel_standalone = mgr.game_accel().telemetry_snapshot();
+            assert_eq!(tel_standalone.engine_mode, "pure_rust_native");
+            assert!(!tel_standalone.vpn_running);
+
+            // 5. Daemon shutdown permanently fences Game Accelerator against delayed reconcile (`P1-04`)!
+            mgr.shutdown().await;
+            assert!(mgr.game_accel().is_shutdown());
+            assert_eq!(mgr.game_accel().telemetry_snapshot().engine_mode, "stopped");
+            let after = mgr
+                .game_accel()
+                .reconcile(game_boost::to_runtime_config(&saved_gb), false, &entries, &exits)
+                .await
+                .unwrap();
+            assert_eq!(after.engine_mode, "stopped");
+            assert!(after.local_udp_endpoint.is_none());
+        }
+
+        #[tokio::test]
         async fn router_core_prewarm_guard_serializes_and_respects_cooldown() {
             let mut cfg = crate::config::test_fixture();
             cfg.server_url = String::new();
@@ -19266,15 +19536,71 @@ mod stub {
     use anyhow::{Result, bail};
 
     /// Inert stub compiled when `meshharbord` is built without `vpn-client`.
-    pub struct VpnRuntimeManager;
+    pub struct VpnRuntimeManager {
+        vpn_data_dir: PathBuf,
+        game_accel: Arc<game_udp::GameAccelRuntime>,
+    }
 
     impl VpnRuntimeManager {
+        pub fn vpn_data_dir(&self) -> &std::path::Path {
+            &self.vpn_data_dir
+        }
+
+        pub fn game_accel(&self) -> Arc<game_udp::GameAccelRuntime> {
+            Arc::clone(&self.game_accel)
+        }
+
+        pub async fn game_accel_topology_nodes(
+            &self,
+        ) -> (
+            Vec<game_udp::GameNodeDescriptor>,
+            Vec<game_udp::GameNodeDescriptor>,
+            bool,
+        ) {
+            (Vec::new(), Vec::new(), false)
+        }
+
         pub fn new(
             _cfg: &AgentConfig,
             _overlay_rx: watch::Receiver<OverlayView>,
-            _config_persist: Option<(PathBuf, WriteLock)>,
+            config_persist: Option<(PathBuf, WriteLock)>,
         ) -> Arc<Self> {
-            Arc::new(Self)
+            let vpn_data_dir = config_persist
+                .as_ref()
+                .and_then(|(p, _)| p.parent().map(|d| d.join("vpn")))
+                .unwrap_or_else(|| std::env::temp_dir().join("meshharbor-vpn"));
+            let game_accel = game_udp::GameAccelRuntime::for_data_dir(&vpn_data_dir);
+            let mgr = Arc::new(Self {
+                vpn_data_dir,
+                game_accel,
+            });
+            if game_boost::load_game_boost(&mgr.vpn_data_dir).enabled
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                let mgr_boot = Arc::clone(&mgr);
+                rt.spawn(async move {
+                    mgr_boot.reconcile_game_accel_from_disk().await;
+                });
+            }
+            mgr
+        }
+
+        pub async fn reconcile_game_accel_from_disk(&self) {
+            let op_lock = game_boost::game_boost_op_lock(&self.vpn_data_dir);
+            let _op_guard = op_lock.lock().await;
+            let config_gen = game_boost::current_game_boost_config_gen(&self.vpn_data_dir);
+            let cfg = game_boost::load_game_boost(&self.vpn_data_dir);
+            let (entries, exits, vpn_running) = self.game_accel_topology_nodes().await;
+            let _ = self
+                .game_accel
+                .reconcile_at_config_gen(
+                    Some(config_gen),
+                    game_boost::to_runtime_config(&cfg),
+                    vpn_running,
+                    &entries,
+                    &exits,
+                )
+                .await;
         }
 
         pub fn attach_ws_sink(
@@ -19284,11 +19610,15 @@ mod stub {
             VpnWsSinkGuard {}
         }
 
-        pub async fn bootstrap_from_config(&self) {}
+        pub async fn bootstrap_from_config(&self) {
+            self.reconcile_game_accel_from_disk().await;
+        }
 
         pub async fn handle_network_roam(&self, _summary: &str) {}
 
-        pub async fn shutdown(&self) {}
+        pub async fn shutdown(&self) {
+            self.game_accel.shutdown().await;
+        }
 
         pub async fn handle_topology(&self, _payload: VpnTopologyPayload) -> Result<()> {
             Ok(())
@@ -19477,6 +19807,10 @@ mod stub {
 
         pub async fn local_connections_fast(&self) -> LocalVpnConnectionsFast {
             LocalVpnConnectionsFast::default()
+        }
+
+        pub async fn local_global_override_yaml_checked(&self) -> Result<Option<String>> {
+            bail!("smart VPN is not compiled into this build")
         }
 
         pub async fn local_profile_doc_get(&self, _profile_id: &str) -> Result<LocalVpnProfileDoc> {

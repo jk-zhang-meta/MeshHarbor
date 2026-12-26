@@ -1,0 +1,4354 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! Native OS window & framebuffer presentation host.
+//!
+//! - On **macOS & Windows** (and Linux with `--features native-window-gtk`): uses
+//!   `tao` + `softbuffer` (both already in workspace `Cargo.lock`).
+//! - On **Linux default**: uses pure-Rust `x11rb` (already in workspace `Cargo.lock`,
+//!   zero GTK/libX11 C `-dev` headers) so X11 / XWayland displays present natively
+//!   while headless Linux builds compile cleanly everywhere.
+//! - Wires full physical-key-to-HID keyboard dispatch, independent left/right
+//!   modifier key tracking, and local escape hotkey (`Ctrl+Alt+Shift+Q`) in BOTH
+//!   backends.
+//! - Submits ALL input through the session's single-owner ordered input actor (zero
+//!   lock-split reordering, zero per-event `tokio::spawn`) and coordinates teardown
+//!   through the single bounded shutdown coordinator (`<= 350 ms`).
+//! - Integrates the serialized OS [`ClipboardBridge`] + generation-fenced
+//!   [`ClipboardWatcherGuard`] for bidirectional clipboard sync with normalized
+//!   SHA-256 echo suppression and backpressure coalescing.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use meshharbor_rc_viewer_core::clipboard::{
+    ClipboardBridge, ClipboardOutboundEvent, ClipboardWatcherGuard, SessionClipboardSender,
+    SystemClipboardBridge, clipboard_sha256,
+};
+use meshharbor_rc_viewer_core::datachannels::{
+    ControlOutMsg, MouseButton, ResolutionMode, normalize_clipboard_lf,
+};
+use meshharbor_rc_viewer_core::input_state::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
+use meshharbor_rc_viewer_core::session::{
+    SHUTDOWN_TOTAL_DEADLINE, ViewerEvent, ViewerEventReceiver, ViewerSessionHandle, ViewerState,
+};
+use meshharbor_rc_viewer_core::{Permissions, ViewerError};
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+
+use crate::ipc::{STDOUT_FINAL_FLUSH_TIMEOUT, StdoutEmitter, ViewerStdoutEvent};
+use crate::presenter::{RgbaCompositor, VideoPresenter, ViewportMapping};
+
+const LOCAL_CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Bounded exponential backoff retries for transient remote OS clipboard `write_text`
+/// failures before executing terminal recovery (R7-P1-01).
+const REMOTE_WRITE_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(40),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+];
+const WINDOW_SHUTDOWN_WAIT: Duration = SHUTDOWN_TOTAL_DEADLINE;
+/// End-to-end exit budget (`<= 450 ms`, strictly inside the `500 ms` parent-death SLA)
+/// covering cancellation observation, live blocking X11 operations, bounded session
+/// shutdown, terminal lifecycle drain, final stdout flush, and optional X11 cleanup
+/// (R6-P1-09, R7-P1-02).
+const PARENT_DEATH_EXIT_BUDGET: Duration = Duration::from_millis(450);
+/// Bounded per-tick event budgets preventing sustained video bursts from starving
+/// native window keyboard, redraw, or cancellation responsiveness.
+const MAX_LIFECYCLE_EVENTS_PER_TICK: usize = 32;
+const MAX_MEDIA_EVENTS_PER_TICK: usize = 4;
+
+/// Return the MeshHarbor modifier bit (`MOD_CTRL`..`MOD_META`) for a USB HID
+/// Usage Page 0x07 modifier key code (`224..=231`), or `0` for non-modifiers.
+#[inline]
+pub fn hid_modifier_bit(hid: u32) -> u8 {
+    match hid {
+        224 | 228 => MOD_CTRL,
+        225 | 229 => MOD_SHIFT,
+        226 | 230 => MOD_ALT,
+        227 | 231 => MOD_META,
+        _ => 0,
+    }
+}
+
+/// Physical left/right modifier key tracker preventing lossy modifier clearing when
+/// one side (e.g. Left Ctrl) is released while its opposite-side counterpart (Right Ctrl)
+/// remains pressed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ModifierKeyTracker {
+    /// Bit `hid - 224` (`0..=7`) for each physical HID modifier key (`224..=231`).
+    physical_bits: u8,
+    /// Fallback OS modifier mask bits observed as already held before our window saw
+    /// their physical key-press (e.g., modifier pressed prior to window focus).
+    external_os_mods: u8,
+}
+
+impl ModifierKeyTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.physical_bits = 0;
+        self.external_os_mods = 0;
+    }
+
+    /// Derive the combined 4-bit wire modifier mask (`MOD_CTRL | MOD_SHIFT | MOD_ALT | MOD_META`).
+    #[inline]
+    pub fn mask(&self) -> u8 {
+        let mut out = self.external_os_mods;
+        if (self.physical_bits & ((1 << 0) | (1 << 4))) != 0 {
+            out |= MOD_CTRL;
+        }
+        if (self.physical_bits & ((1 << 1) | (1 << 5))) != 0 {
+            out |= MOD_SHIFT;
+        }
+        if (self.physical_bits & ((1 << 2) | (1 << 6))) != 0 {
+            out |= MOD_ALT;
+        }
+        if (self.physical_bits & ((1 << 3) | (1 << 7))) != 0 {
+            out |= MOD_META;
+        }
+        out
+    }
+
+    #[inline]
+    fn physical_has_class(&self, mod_bit: u8) -> bool {
+        match mod_bit {
+            MOD_CTRL => (self.physical_bits & ((1 << 0) | (1 << 4))) != 0,
+            MOD_SHIFT => (self.physical_bits & ((1 << 1) | (1 << 5))) != 0,
+            MOD_ALT => (self.physical_bits & ((1 << 2) | (1 << 6))) != 0,
+            MOD_META => (self.physical_bits & ((1 << 3) | (1 << 7))) != 0,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn clear_physical_class(&mut self, mod_bit: u8) {
+        match mod_bit {
+            MOD_CTRL => self.physical_bits &= !((1 << 0) | (1 << 4)),
+            MOD_SHIFT => self.physical_bits &= !((1 << 1) | (1 << 5)),
+            MOD_ALT => self.physical_bits &= !((1 << 2) | (1 << 6)),
+            MOD_META => self.physical_bits &= !((1 << 3) | (1 << 7)),
+            _ => {}
+        }
+    }
+
+    /// Record a physical HID key press/release and return the updated combined mask.
+    pub fn on_key(&mut self, hid: u32, down: bool) -> u8 {
+        if (224..=231).contains(&hid) {
+            let side_bit = 1u8 << (hid - 224);
+            let class_bit = hid_modifier_bit(hid);
+            if down {
+                self.physical_bits |= side_bit;
+                self.external_os_mods &= !class_bit;
+            } else {
+                self.physical_bits &= !side_bit;
+                if !self.physical_has_class(class_bit) {
+                    self.external_os_mods &= !class_bit;
+                }
+            }
+        }
+        self.mask()
+    }
+
+    /// Reconcile against an OS-reported modifier bitmask (post-event state, e.g. `tao`
+    /// `ModifiersChanged`), clearing released classes without clobbering independent
+    /// physical side tracking while a class remains active.
+    #[allow(dead_code)]
+    pub fn sync_os_modifiers(&mut self, os_mask: u8) {
+        for bit in [MOD_CTRL, MOD_SHIFT, MOD_ALT, MOD_META] {
+            if (os_mask & bit) == 0 {
+                self.clear_physical_class(bit);
+                self.external_os_mods &= !bit;
+            } else if !self.physical_has_class(bit) {
+                self.external_os_mods |= bit;
+            }
+        }
+    }
+
+    /// Reconcile against X11's pre-event `KeyButMask` (`k.state` reflects modifiers
+    /// *before* the current KeyPress/KeyRelease): skips re-adding the modifier class
+    /// of a key currently being released so single-key release clears accurately.
+    #[allow(dead_code)]
+    pub fn sync_x11_pre_event_state(&mut self, os_mask: u8, released_hid: Option<u32>) {
+        let skip_class = released_hid.map(hid_modifier_bit).unwrap_or(0);
+        for bit in [MOD_CTRL, MOD_SHIFT, MOD_ALT, MOD_META] {
+            if bit == skip_class {
+                continue;
+            }
+            if (os_mask & bit) == 0 {
+                self.clear_physical_class(bit);
+                self.external_os_mods &= !bit;
+            } else if !self.physical_has_class(bit) {
+                self.external_os_mods |= bit;
+            }
+        }
+    }
+}
+
+/// Map a Linux X11/XWayland evdev keycode (`evdev + 8`) to a USB HID Usage Page 0x07
+/// key code matching `meshharbor_rc_viewer_core::input_state` and `meshharbord`.
+pub fn x11_keycode_to_hid(x11_keycode: u8) -> Option<u32> {
+    let evdev = x11_keycode.checked_sub(8)?;
+    match evdev {
+        1 => Some(41),  // KEY_ESC
+        2 => Some(30),  // KEY_1
+        3 => Some(31),  // KEY_2
+        4 => Some(32),  // KEY_3
+        5 => Some(33),  // KEY_4
+        6 => Some(34),  // KEY_5
+        7 => Some(35),  // KEY_6
+        8 => Some(36),  // KEY_7
+        9 => Some(37),  // KEY_8
+        10 => Some(38), // KEY_9
+        11 => Some(39), // KEY_0
+        12 => Some(45), // KEY_MINUS
+        13 => Some(46), // KEY_EQUAL
+        14 => Some(42), // KEY_BACKSPACE
+        15 => Some(43), // KEY_TAB
+        16 => Some(20), // KEY_Q
+        17 => Some(26), // KEY_W
+        18 => Some(8),  // KEY_E
+        19 => Some(21), // KEY_R
+        20 => Some(23), // KEY_T
+        21 => Some(28), // KEY_Y
+        22 => Some(24), // KEY_U
+        23 => Some(12), // KEY_I
+        24 => Some(18), // KEY_O
+        25 => Some(19), // KEY_P
+        26 => Some(47), // KEY_LEFTBRACE
+        27 => Some(48), // KEY_RIGHTBRACE
+        28 => Some(40), // KEY_ENTER
+        29 => Some(224), // KEY_LEFTCTRL
+        30 => Some(4),  // KEY_A
+        31 => Some(22), // KEY_S
+        32 => Some(7),  // KEY_D
+        33 => Some(9),  // KEY_F
+        34 => Some(10), // KEY_G
+        35 => Some(11), // KEY_H
+        36 => Some(13), // KEY_J
+        37 => Some(14), // KEY_K
+        38 => Some(15), // KEY_L
+        39 => Some(51), // KEY_SEMICOLON
+        40 => Some(52), // KEY_APOSTROPHE
+        41 => Some(53), // KEY_GRAVE
+        42 => Some(225), // KEY_LEFTSHIFT
+        43 => Some(49), // KEY_BACKSLASH
+        44 => Some(29), // KEY_Z
+        45 => Some(27), // KEY_X
+        46 => Some(6),  // KEY_C
+        47 => Some(25), // KEY_V
+        48 => Some(5),  // KEY_B
+        49 => Some(17), // KEY_N
+        50 => Some(16), // KEY_M
+        51 => Some(54), // KEY_COMMA
+        52 => Some(55), // KEY_DOT
+        53 => Some(56), // KEY_SLASH
+        54 => Some(229), // KEY_RIGHTSHIFT
+        55 => Some(85), // KEY_KPASTERISK
+        56 => Some(226), // KEY_LEFTALT
+        57 => Some(44), // KEY_SPACE
+        58 => Some(57), // KEY_CAPSLOCK
+        59 => Some(58), // KEY_F1
+        60 => Some(59), // KEY_F2
+        61 => Some(60), // KEY_F3
+        62 => Some(61), // KEY_F4
+        63 => Some(62), // KEY_F5
+        64 => Some(63), // KEY_F6
+        65 => Some(64), // KEY_F7
+        66 => Some(65), // KEY_F8
+        67 => Some(66), // KEY_F9
+        68 => Some(67), // KEY_F10
+        69 => Some(83), // KEY_NUMLOCK
+        70 => Some(71), // KEY_SCROLLLOCK
+        71 => Some(95), // KEY_KP7
+        72 => Some(96), // KEY_KP8
+        73 => Some(97), // KEY_KP9
+        74 => Some(86), // KEY_KPMINUS
+        75 => Some(92), // KEY_KP4
+        76 => Some(93), // KEY_KP5
+        77 => Some(94), // KEY_KP6
+        78 => Some(87), // KEY_KPPLUS
+        79 => Some(89), // KEY_KP1
+        80 => Some(90), // KEY_KP2
+        81 => Some(91), // KEY_KP3
+        82 => Some(98), // KEY_KP0
+        83 => Some(99), // KEY_KPDOT
+        86 => Some(100), // KEY_102ND
+        87 => Some(68), // KEY_F11
+        88 => Some(69), // KEY_F12
+        96 => Some(88), // KEY_KPENTER
+        97 => Some(228), // KEY_RIGHTCTRL
+        98 => Some(84), // KEY_KPSLASH
+        99 => Some(70), // KEY_SYSRQ / PrintScreen
+        100 => Some(230), // KEY_RIGHTALT
+        102 => Some(74), // KEY_HOME
+        103 => Some(82), // KEY_UP
+        104 => Some(75), // KEY_PAGEUP
+        105 => Some(80), // KEY_LEFT
+        106 => Some(79), // KEY_RIGHT
+        107 => Some(77), // KEY_END
+        108 => Some(81), // KEY_DOWN
+        109 => Some(78), // KEY_PAGEDOWN
+        110 => Some(73), // KEY_INSERT
+        111 => Some(76), // KEY_DELETE
+        119 => Some(72), // KEY_PAUSE
+        125 => Some(227), // KEY_LEFTMETA
+        126 => Some(231), // KEY_RIGHTMETA
+        127 => Some(101), // KEY_COMPOSE / ContextMenu
+        _ => None,
+    }
+}
+
+/// Queued inbound remote clipboard write with bounded retry backoff state (R7-P1-01).
+struct PendingRemoteWrite {
+    norm: String,
+    digest: String,
+    target_seq: u64,
+    /// Number of failed attempts already executed for this remote write (`0` = fresh).
+    retries_done: usize,
+    /// Earliest instant at which the next attempt may execute (`None` = immediately).
+    retry_after: Option<Instant>,
+}
+
+/// Fast in-memory clipboard sync state — NEVER held across blocking OS clipboard calls!
+struct ClipboardWorkerState {
+    /// Digest of the most recent content either successfully written from remote OR
+    /// successfully queued onto the session's outbound clipboard channel.
+    applied_digest: Option<String>,
+    /// Latest locally observed copy waiting to be queued `(text, digest, session_epoch)`
+    /// (retained & coalesced across `TrySendError::Full` backpressure so watcher never
+    /// exits permanently or loses updates, while clearing on A->B->A or remote epoch advance!).
+    pending_local: Option<(String, String, u64)>,
+    /// Latest remote text waiting to be written (or retried after transient OS failure)
+    /// by the dedicated worker (R6-P1-08, R7-P1-01).
+    pending_remote_write: Option<PendingRemoteWrite>,
+    /// Monotonic count of inbound `ClipboardText` events handed to `apply_remote_text`
+    /// (clamped to `sender.remote_clipboard_pending_seq()`), ensuring coalesced remote
+    /// updates advance `remote_clipboard_applied_seq` to the exact applied seq (R6-P1-08).
+    received_remote_seq: u64,
+    /// Monotonic generation bumped on every remote write request so an in-flight local
+    /// OS read that raced with a remote write is safely discarded instead of echoing!
+    remote_epoch: u64,
+    /// Set when terminal remote-write recovery could not read a reliable OS clipboard snapshot;
+    /// the next successful local OS poll captures that snapshot into `applied_digest` without
+    /// broadcasting it, suppressing stale pre-remote text across transient read failures (R8-P1-01).
+    needs_recovery_baseline: bool,
+    busy: bool,
+    stop: bool,
+}
+
+/// Bidirectional OS clipboard helper shared by both `tao` and `x11rb` native backends.
+///
+/// Serializes all potentially blocking OS clipboard bridge calls (`read_text` /
+/// `write_text`) on ONE dedicated background worker thread WITHOUT holding the shared
+/// state mutex across platform IPC calls (P2 #19), while preserving:
+/// 1. Strict serialization between OS reads and OS writes (zero stale-read echo races);
+/// 2. `applied_digest` committed ONLY AFTER `bridge.write_text` or `try_send_checked` succeeds,
+///    with rollback support on terminal connected-session delivery failure (R3-P1-10);
+/// 3. Shared remote-apply barrier (`remote_clipboard_pending_seq` vs `remote_clipboard_applied_seq`)
+///    skipping local OS polling while a coordinator remote update has not yet been written to the
+///    OS clipboard (R6-P1-08), with bounded exponential-backoff retries on transient OS write
+///    failure and safe terminal recovery so local sync is never permanently disabled (R7-P1-01);
+/// 4. Channel `Full` backpressure coalescing & retries;
+/// 5. Generation-fenced [`ClipboardWatcherGuard`] preventing retiring sessions from
+///    deactivating a newer replacement session.
+pub struct WindowClipboardSync {
+    state: Arc<StdMutex<ClipboardWorkerState>>,
+    cvar: Arc<Condvar>,
+    sender: SessionClipboardSender,
+    supported: bool,
+    permitted: Arc<AtomicBool>,
+    watcher_guard: Arc<ClipboardWatcherGuard>,
+    watcher_gen: u64,
+    stop_token: CancellationToken,
+}
+
+impl WindowClipboardSync {
+    pub fn start(
+        bridge: Arc<dyn ClipboardBridge>,
+        sender: SessionClipboardSender,
+        watcher_guard: Arc<ClipboardWatcherGuard>,
+        initially_permitted: bool,
+        cancel: CancellationToken,
+        rt_handle: &tokio::runtime::Handle,
+    ) -> Self {
+        let supported = bridge.is_supported();
+        let state = Arc::new(StdMutex::new(ClipboardWorkerState {
+            applied_digest: None,
+            pending_local: None,
+            pending_remote_write: None,
+            received_remote_seq: 0,
+            remote_epoch: 0,
+            needs_recovery_baseline: false,
+            busy: false,
+            stop: false,
+        }));
+        let cvar = Arc::new(Condvar::new());
+        let permitted = Arc::new(AtomicBool::new(initially_permitted));
+        let watcher_gen = watcher_guard.acquire();
+        let stop_token = cancel.child_token();
+
+        if supported {
+            let state_bg = state.clone();
+            let cvar_bg = cvar.clone();
+            let sender_bg = sender.clone();
+            let perm_flag = permitted.clone();
+            let guard_bg = watcher_guard.clone();
+            let c = stop_token.clone();
+
+            // Wake the worker condvar immediately on parent cancel or drop so backoff
+            // sleeps abort without waiting for the next poll slice (R7-P1-01).
+            let c_wake = stop_token.clone();
+            let st_wake = state.clone();
+            let cv_wake = cvar.clone();
+            rt_handle.spawn(async move {
+                c_wake.cancelled().await;
+                let _g = st_wake.lock().unwrap_or_else(|e| e.into_inner());
+                cv_wake.notify_all();
+            });
+
+            let _ = std::thread::Builder::new()
+                .name("mh-viewer-clipboard".to_string())
+                .spawn(move || {
+                    // Snapshot initial OS clipboard text OUTSIDE any lock so startup never
+                    // holds the state mutex across platform clipboard IPC (skipped if a
+                    // remote apply is already pending — R6-P1-08).
+                    if !sender_bg.remote_apply_pending()
+                        && let Ok(Some(initial_text)) = bridge.read_text()
+                    {
+                        let norm = normalize_clipboard_lf(&initial_text);
+                        let initial_digest = clipboard_sha256(norm.as_bytes());
+                        let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.applied_digest.is_none()
+                            && st.pending_remote_write.is_none()
+                            && !sender_bg.remote_apply_pending()
+                        {
+                            st.applied_digest = Some(initial_digest);
+                        }
+                    }
+
+                    let mut seq: u64 = 1;
+                    let mut next_poll = Instant::now() + LOCAL_CLIPBOARD_POLL_INTERVAL;
+                    loop {
+                        if c.is_cancelled() || !guard_bg.is_owner(watcher_gen) {
+                            break;
+                        }
+
+                        // Step 1: Check for due remote write OR wait until retry backoff / next poll.
+                        let (maybe_remote, should_stop, do_poll, poll_epoch) = {
+                            let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            st.busy = false;
+                            cvar_bg.notify_all();
+
+                            loop {
+                                if st.stop || c.is_cancelled() || !guard_bg.is_owner(watcher_gen) {
+                                    break (None, true, false, st.remote_epoch);
+                                }
+                                let now = Instant::now();
+                                let next_wake = if let Some(ref rem_item) = st.pending_remote_write {
+                                    match rem_item.retry_after {
+                                        None => {
+                                            let taken = st.pending_remote_write.take().unwrap();
+                                            st.busy = true;
+                                            break (Some(taken), false, false, st.remote_epoch);
+                                        }
+                                        Some(at) if now >= at => {
+                                            let taken = st.pending_remote_write.take().unwrap();
+                                            st.busy = true;
+                                            break (Some(taken), false, false, st.remote_epoch);
+                                        }
+                                        Some(at) => at,
+                                    }
+                                } else {
+                                    if now >= next_poll {
+                                        next_poll = now + LOCAL_CLIPBOARD_POLL_INTERVAL;
+                                        // R6-P1-08: While the coordinator has a pending remote
+                                        // clipboard update not yet written to the OS clipboard
+                                        // (`pending_seq > applied_seq`), SKIP polling local OS
+                                        // clipboard so stale pre-apply OS contents can NEVER be
+                                        // stamped with the newly advanced `clipboard_epoch`!
+                                        if sender_bg.remote_apply_pending() {
+                                            st.pending_local = None;
+                                            continue;
+                                        }
+                                        st.busy = true;
+                                        break (None, false, true, st.remote_epoch);
+                                    }
+                                    next_poll
+                                };
+                                let wait_for = next_wake
+                                    .saturating_duration_since(now)
+                                    .min(Duration::from_millis(50));
+                                let (next_st, _) = cvar_bg
+                                    .wait_timeout(st, wait_for)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st = next_st;
+                            }
+                        };
+
+                        if should_stop {
+                            break;
+                        }
+
+                        // Step 2: Apply remote clipboard write OUTSIDE the state mutex!
+                        if let Some(mut rem_item) = maybe_remote {
+                            if !perm_flag.load(Ordering::Acquire) {
+                                let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                if st.pending_remote_write.is_none() {
+                                    st.pending_local = None;
+                                }
+                                sender_bg.mark_remote_applied_up_to(rem_item.target_seq);
+                                continue;
+                            }
+                            let write_res = bridge.write_text(&rem_item.norm);
+                            match write_res {
+                                Ok(()) => {
+                                    let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                    // Commit applied_digest ONLY if no newer remote write superseded us,
+                                    // and advance `remote_clipboard_applied_seq` ONLY AFTER the OS
+                                    // clipboard write succeeded (R6-P1-08, R7-P1-01)!
+                                    if st.pending_remote_write.is_none() {
+                                        st.applied_digest = Some(rem_item.digest);
+                                        st.pending_local = None;
+                                        st.needs_recovery_baseline = false;
+                                    }
+                                    sender_bg.mark_remote_applied_up_to(rem_item.target_seq);
+                                }
+                                Err(ViewerError::ClipboardUnsupported(msg)) => {
+                                    debug!(
+                                        %msg,
+                                        "OS clipboard bridge unsupported during write_text; clearing barrier and stopping watcher"
+                                    );
+                                    let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.pending_remote_write = None;
+                                    st.pending_local = None;
+                                    sender_bg.mark_remote_applied_up_to(rem_item.target_seq);
+                                    break;
+                                }
+                                Err(e) => {
+                                    // R7-P1-01: Never discard a failed remote write and leave
+                                    // `applied_seq < pending_seq` permanently stuck! Requeue with
+                                    // bounded exponential backoff (40 ms -> 100 ms -> 200 ms),
+                                    // immediately superseding with any newer incoming remote write
+                                    // and aborting immediately on cancel.
+                                    let target_seq = rem_item.target_seq;
+                                    let terminal_exhausted = {
+                                        let mut st =
+                                            state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                        if st.stop
+                                            || c.is_cancelled()
+                                            || !guard_bg.is_owner(watcher_gen)
+                                        {
+                                            false
+                                        } else if st.pending_remote_write.is_some() {
+                                            debug!(
+                                                %e,
+                                                "OS clipboard write_text failed; superseded by newer remote write"
+                                            );
+                                            false
+                                        } else if let Some(&backoff) =
+                                            REMOTE_WRITE_RETRY_BACKOFFS.get(rem_item.retries_done)
+                                        {
+                                            rem_item.retries_done += 1;
+                                            rem_item.retry_after = Some(Instant::now() + backoff);
+                                            debug!(
+                                                %e,
+                                                retry = rem_item.retries_done,
+                                                backoff_ms = backoff.as_millis() as u64,
+                                                "OS clipboard write_text failed; scheduling bounded backoff retry"
+                                            );
+                                            st.pending_remote_write = Some(rem_item);
+                                            false
+                                        } else {
+                                            debug!(
+                                                %e,
+                                                attempts = rem_item.retries_done + 1,
+                                                "OS clipboard write_text exhausted retries; running terminal recovery"
+                                            );
+                                            true
+                                        }
+                                    };
+
+                                    if terminal_exhausted {
+                                        // Terminal recovery OUTSIDE state mutex: snapshot current
+                                        // OS clipboard digest (if readable) into `applied_digest`
+                                        // so stale pre-remote OS contents are NEVER broadcast back
+                                        // over the host's newer clipboard, then advance
+                                        // `applied_seq` so subsequent genuine NEW local copies
+                                        // synchronize normally!
+                                        let (current_os_digest, snapshot_reliable, unsupported) =
+                                            match bridge.read_text() {
+                                                Ok(Some(raw)) => {
+                                                    let norm = normalize_clipboard_lf(&raw);
+                                                    if norm.is_empty() {
+                                                        (None, true, false)
+                                                    } else {
+                                                        (
+                                                            Some(clipboard_sha256(norm.as_bytes())),
+                                                            true,
+                                                            false,
+                                                        )
+                                                    }
+                                                }
+                                                Ok(None) => (None, true, false),
+                                                Err(ViewerError::ClipboardUnsupported(msg)) => {
+                                                    debug!(
+                                                        %msg,
+                                                        "OS clipboard bridge unsupported during terminal recovery; stopping watcher"
+                                                    );
+                                                    (None, false, true)
+                                                }
+                                                Err(read_err) => {
+                                                    debug!(
+                                                        %read_err,
+                                                        "OS clipboard read_text failed during terminal recovery; deferring baseline capture"
+                                                    );
+                                                    (None, false, false)
+                                                }
+                                            };
+
+                                        let mut st =
+                                            state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                        if st.pending_remote_write.is_none()
+                                            && !st.stop
+                                            && !c.is_cancelled()
+                                            && guard_bg.is_owner(watcher_gen)
+                                        {
+                                            if snapshot_reliable {
+                                                st.applied_digest = current_os_digest;
+                                                st.needs_recovery_baseline = false;
+                                            } else {
+                                                // R8-P1-01: Never clear suppression on transient
+                                                // read failure — capture the next reliable OS
+                                                // snapshot as baseline without broadcasting it!
+                                                st.needs_recovery_baseline = true;
+                                            }
+                                            st.pending_local = None;
+                                            sender_bg.mark_remote_applied_up_to(target_seq);
+                                        }
+                                        if unsupported {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Step 3: Poll local OS clipboard OUTSIDE the state mutex!
+                        if do_poll && perm_flag.load(Ordering::Acquire) {
+                            let poll_clip_epoch = sender_bg.clipboard_epoch();
+                            // R6-P1-08: Re-check remote-apply barrier AFTER reading `clipboard_epoch`
+                            // (Acquire paired with coordinator's Release `begin_remote_apply()` ->
+                            // `advance_remote_epoch()`) so a newly bumped epoch with unapplied
+                            // remote text is always caught before calling `read_text()`!
+                            if sender_bg.remote_apply_pending() {
+                                let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                st.pending_local = None;
+                                continue;
+                            }
+                            let read_res = bridge.read_text();
+                            let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            // Discard read if a remote write arrived concurrently or is still pending
+                            // so we never echo stale OS text back to the host (R5-P1-09, R6-P1-08).
+                            if st.remote_epoch != poll_epoch
+                                || st.pending_remote_write.is_some()
+                                || sender_bg.remote_apply_pending()
+                                || sender_bg.clipboard_epoch() != poll_clip_epoch
+                            {
+                                st.pending_local = None;
+                                continue;
+                            }
+                            match read_res {
+                                Ok(Some(raw)) => {
+                                    let norm = normalize_clipboard_lf(&raw);
+                                    if st.needs_recovery_baseline {
+                                        // R8-P1-01: First reliable OS clipboard read after a
+                                        // terminal write failure with transient read error —
+                                        // absorb as baseline without broadcasting stale text!
+                                        st.applied_digest = if norm.is_empty() {
+                                            None
+                                        } else {
+                                            Some(clipboard_sha256(norm.as_bytes()))
+                                        };
+                                        st.needs_recovery_baseline = false;
+                                        st.pending_local = None;
+                                    } else if !norm.is_empty() {
+                                        let digest = clipboard_sha256(norm.as_bytes());
+                                        if st.applied_digest.as_deref() == Some(digest.as_str()) {
+                                            // R5-P1-10: Local OS clipboard returned to already-applied
+                                            // `A` while an unsent `B` sat in `pending_local` under
+                                            // backpressure -> ALWAYS clear `pending_local` so
+                                            // obsolete `B` can NEVER flush later and overwrite `A`!
+                                            st.pending_local = None;
+                                        } else if st
+                                            .pending_local
+                                            .as_ref()
+                                            .map(|(_, d, _)| d.as_str())
+                                            != Some(digest.as_str())
+                                        {
+                                            st.pending_local =
+                                                Some((norm, digest, poll_clip_epoch));
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    if st.needs_recovery_baseline {
+                                        st.applied_digest = None;
+                                        st.needs_recovery_baseline = false;
+                                        st.pending_local = None;
+                                    }
+                                }
+                                Err(ViewerError::ClipboardUnsupported(msg)) => {
+                                    debug!(%msg, "OS clipboard bridge unsupported; stopping local watcher");
+                                    break;
+                                }
+                                Err(e) => {
+                                    debug!(%e, "OS clipboard read_text error");
+                                }
+                            }
+
+                            if let Some((text, digest, ev_epoch)) = st.pending_local.clone() {
+                                if sender_bg.remote_apply_pending()
+                                    || sender_bg.clipboard_epoch() != ev_epoch
+                                {
+                                    // Superseded by a newer remote clipboard update (R5-P1-09, R6-P1-08).
+                                    st.pending_local = None;
+                                } else {
+                                    let id = format!("local-{}-{seq}", sender_bg.session_conn_id);
+                                    match sender_bg.try_send_checked_at_epoch(
+                                        ClipboardOutboundEvent::WriteText { id, text },
+                                        ev_epoch,
+                                    ) {
+                                        Ok(()) => {
+                                            seq = seq.wrapping_add(1);
+                                            st.applied_digest = Some(digest);
+                                            st.pending_local = None;
+                                        }
+                                        Err(TrySendError::Full(_)) => {
+                                            // Backpressure: retain latest `pending_local` & retry next tick!
+                                        }
+                                        Err(TrySendError::Closed(_)) => {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    {
+                        let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        st.busy = false;
+                        cvar_bg.notify_all();
+                    }
+                    guard_bg.release(watcher_gen);
+                });
+        }
+
+        Self {
+            state,
+            cvar,
+            sender,
+            supported,
+            permitted,
+            watcher_guard,
+            watcher_gen,
+            stop_token,
+        }
+    }
+
+    pub fn set_permitted(&self, allowed: bool) {
+        self.permitted.store(allowed, Ordering::Release);
+    }
+
+    /// Enqueue inbound remote clipboard text to the dedicated serialized OS clipboard
+    /// worker without blocking the UI thread or holding a mutex across platform IPC!
+    ///
+    /// Tracks the monotonic remote-apply barrier sequence so `remote_clipboard_applied_seq`
+    /// advances ONLY AFTER the OS clipboard write finishes or completes terminal recovery
+    /// (R6-P1-08, R7-P1-01).
+    pub fn apply_remote_text(&self, text: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_now = self.sender.remote_clipboard_pending_seq();
+        if st.received_remote_seq < pending_now {
+            st.received_remote_seq += 1;
+        }
+        let target_seq = st.received_remote_seq;
+        if !self.permitted.load(Ordering::Acquire) || !self.supported {
+            st.pending_remote_write = None;
+            st.pending_local = None;
+            self.sender.mark_remote_applied_up_to(target_seq);
+            self.cvar.notify_all();
+            return;
+        }
+        let norm = normalize_clipboard_lf(text);
+        let digest = clipboard_sha256(norm.as_bytes());
+        st.remote_epoch = st.remote_epoch.wrapping_add(1);
+        st.pending_remote_write = Some(PendingRemoteWrite {
+            norm,
+            digest,
+            target_seq,
+            retries_done: 0,
+            retry_after: None,
+        });
+        st.pending_local = None;
+        self.cvar.notify_all();
+    }
+
+    /// Roll back `applied_digest` after terminal connected-session clipboard delivery
+    /// failure (R3-P1-10) so unchanged local OS clipboard text is never permanently suppressed.
+    pub fn rollback_failed_local_digest(&self, failed_digest: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.applied_digest.as_deref() == Some(failed_digest) {
+            st.applied_digest = None;
+            self.cvar.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.busy || st.pending_remote_write.is_some() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next_st, wait_res) = self
+                .cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WindowClipboardSync {
+    fn drop(&mut self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+        }
+        self.stop_token.cancel();
+        self.cvar.notify_all();
+        self.watcher_guard.release(self.watcher_gen);
+    }
+}
+
+fn ewma_present_ms(slot: &mut Option<f64>, elapsed: Duration) {
+    let sample = (elapsed.as_secs_f64() * 1000.0).min(60_000.0);
+    *slot = Some(match *slot {
+        Some(prev) => prev * 0.75 + sample * 0.25,
+        None => sample,
+    });
+}
+
+/// Outcome of draining one bounded batch of viewer events on the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventDrainOutcome {
+    Continue,
+    /// Session ended cleanly (`ViewerState::Closed`), reported terminal `Error`,
+    /// or disconnected its lifecycle channel -> window must finalize bounded shutdown and exit.
+    Terminate,
+}
+
+/// Tracks the earliest instant at which parent-death cancellation was observed (or
+/// normal exit began) so EVERY shutdown stage shares ONE absolute `exit_deadline`
+/// (`anchor + PARENT_DEATH_EXIT_BUDGET`, `<= 450 ms`) — even when cancellation fires
+/// mid-tick or during a stalled live X11 operation (R7-P1-02).
+struct ExitDeadlineTracker {
+    observed_at: Arc<StdMutex<Option<Instant>>>,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl ExitDeadlineTracker {
+    fn start(cancel: &CancellationToken, rt_handle: &tokio::runtime::Handle) -> Self {
+        let initial = if cancel.is_cancelled() {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let observed_at = Arc::new(StdMutex::new(initial));
+        let slot = observed_at.clone();
+        let c = cancel.clone();
+        let watcher = rt_handle.spawn(async move {
+            c.cancelled().await;
+            let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(Instant::now());
+            }
+        });
+        Self {
+            observed_at,
+            watcher,
+        }
+    }
+
+    /// Return the shared absolute `exit_deadline = anchor + PARENT_DEATH_EXIT_BUDGET`,
+    /// anchoring `now` if exit started without prior external cancellation.
+    fn exit_deadline(&self) -> Instant {
+        let mut g = self.observed_at.lock().unwrap_or_else(|e| e.into_inner());
+        let anchor = *g.get_or_insert_with(Instant::now);
+        anchor + PARENT_DEATH_EXIT_BUDGET
+    }
+}
+
+impl Drop for ExitDeadlineTracker {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+/// Compute the bounded `shutdown_and_wait` budget from a shared absolute `exit_deadline`,
+/// strictly reserving `STDOUT_FINAL_FLUSH_TIMEOUT` (100 ms) for terminal lifecycle drain
+/// and confirmed stdout `Closed` flush (R7-P1-02).
+fn compute_shutdown_wait_budget(exit_deadline: Instant) -> Duration {
+    exit_deadline
+        .saturating_duration_since(Instant::now())
+        .saturating_sub(STDOUT_FINAL_FLUSH_TIMEOUT)
+        .min(WINDOW_SHUTDOWN_WAIT)
+}
+
+/// Compute the terminal lifecycle drain deadline from a shared absolute `exit_deadline`:
+/// reserves the full `STDOUT_FINAL_FLUSH_TIMEOUT` (100 ms) whenever more than 100 ms
+/// remains, or caps scanning to a tiny bounded slice (`<= min(remaining / 4, 15 ms)`)
+/// inside the final 100 ms so huge backlogs never blow past `exit_deadline` while
+/// preserving stdout flush headroom (R7-P1-02).
+fn compute_lifecycle_drain_deadline(exit_deadline: Instant) -> Instant {
+    let now = Instant::now();
+    let remaining = exit_deadline.saturating_duration_since(now);
+    if remaining > STDOUT_FINAL_FLUSH_TIMEOUT {
+        exit_deadline - STDOUT_FINAL_FLUSH_TIMEOUT
+    } else {
+        now + (remaining / 4).min(Duration::from_millis(15))
+    }
+}
+
+struct LifecycleDrainSummary {
+    saw_shutdown_error_event: bool,
+    saw_shutdown_error_closed: bool,
+}
+
+/// Drain remaining queued lifecycle events strictly bounded by `drain_deadline` (R7-P1-02):
+/// - Caps direct non-terminal `State` / overflow `Error` emission and coalesces `Stats`
+///   so even a massive pre-exit backlog (e.g., 50,000 queued events) scans in single-digit
+///   milliseconds without saturating JSON serialization or stdout flushing;
+/// - Checks `drain_deadline` periodically so the drain loop NEVER outruns `exit_deadline`;
+/// - Retains and emits genuine `Error` and terminal `ViewerState::Closed` events in order
+///   (in `shutdown_error_mode`, suppresses ordinary non-`shutdown_error` `Closed` events so
+///   a shutdown failure is never disguised as an ordinary exit).
+fn drain_lifecycle_events_until(
+    event_rx: &mut ViewerEventReceiver,
+    emitter: &StdoutEmitter,
+    clipboard_sync: Option<&WindowClipboardSync>,
+    present_ms: Option<f64>,
+    drain_deadline: Instant,
+    shutdown_error_mode: bool,
+) -> LifecycleDrainSummary {
+    const DEADLINE_CHECK_STRIDE: usize = 256;
+    const MAX_DIRECT_NON_TERMINAL_STATES: usize = 16;
+    const MAX_DIRECT_ERRORS: usize = 16;
+
+    let mut summary = LifecycleDrainSummary {
+        saw_shutdown_error_event: false,
+        saw_shutdown_error_closed: false,
+    };
+    let mut latest_stats: Option<meshharbor_rc_viewer_core::session::ViewerStatsSnapshot> = None;
+    let mut latest_non_terminal_state: Option<(ViewerState, String)> = None;
+    let mut non_terminal_states_emitted: usize = 0;
+    let mut errors_emitted: usize = 0;
+    let mut latest_overflow_error: Option<(String, String)> = None;
+    let mut retained_shutdown_error: Option<(String, String)> = None;
+    let mut terminal_closed: Option<String> = None;
+    let mut latest_clipboard_text: Option<String> = None;
+    let mut latest_clipboard_sync_failed: Option<String> = None;
+    let mut latest_clipboard_permitted: Option<bool> = None;
+    let mut drained: usize = 0;
+
+    loop {
+        if drained.is_multiple_of(DEADLINE_CHECK_STRIDE) && Instant::now() >= drain_deadline {
+            break;
+        }
+        drained = drained.saturating_add(1);
+        match event_rx.try_recv_lifecycle() {
+            Ok(ViewerEvent::State { state, detail }) => {
+                if state == ViewerState::Closed {
+                    if shutdown_error_mode {
+                        if detail.starts_with("shutdown_error") {
+                            summary.saw_shutdown_error_closed = true;
+                            terminal_closed = Some(detail);
+                        }
+                    } else {
+                        terminal_closed = Some(detail);
+                    }
+                } else if non_terminal_states_emitted < MAX_DIRECT_NON_TERMINAL_STATES {
+                    non_terminal_states_emitted += 1;
+                    emitter.emit(&ViewerStdoutEvent::state(state, detail));
+                } else {
+                    latest_non_terminal_state = Some((state, detail));
+                }
+            }
+            Ok(ViewerEvent::Stats(s)) => {
+                latest_stats = Some(s);
+            }
+            Ok(ViewerEvent::Error { code, message }) => {
+                let is_shutdown_err = code == "shutdown_error";
+                if is_shutdown_err {
+                    summary.saw_shutdown_error_event = true;
+                }
+                if errors_emitted < MAX_DIRECT_ERRORS {
+                    if let Some((st_state, st_detail)) = latest_non_terminal_state.take() {
+                        emitter.emit(&ViewerStdoutEvent::state(st_state, st_detail));
+                    }
+                    errors_emitted += 1;
+                    emitter.emit(&ViewerStdoutEvent::error(code, message));
+                } else if is_shutdown_err {
+                    retained_shutdown_error = Some((code, message));
+                } else {
+                    latest_overflow_error = Some((code, message));
+                }
+            }
+            Ok(ViewerEvent::ClipboardText(text)) => {
+                latest_clipboard_text = Some(text);
+            }
+            Ok(ViewerEvent::ClipboardSyncFailed { failed_digest }) => {
+                latest_clipboard_sync_failed = Some(failed_digest);
+            }
+            Ok(ViewerEvent::PermissionsChanged(perms)) => {
+                latest_clipboard_permitted = Some(perms.contains(Permissions::CLIPBOARD));
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        }
+    }
+
+    if let Some(cs) = clipboard_sync {
+        if let Some(allowed) = latest_clipboard_permitted {
+            cs.set_permitted(allowed);
+        }
+        if let Some(failed_digest) = latest_clipboard_sync_failed {
+            cs.rollback_failed_local_digest(&failed_digest);
+        }
+        if let Some(text) = latest_clipboard_text {
+            cs.apply_remote_text(&text);
+        }
+    }
+    if let Some(stats) = latest_stats {
+        emitter.emit(&ViewerStdoutEvent::from_stats_with_present(&stats, present_ms));
+    }
+    if let Some((state, detail)) = latest_non_terminal_state {
+        emitter.emit(&ViewerStdoutEvent::state(state, detail));
+    }
+    if let Some((code, message)) = latest_overflow_error {
+        emitter.emit(&ViewerStdoutEvent::error(code, message));
+    }
+    if let Some((code, message)) = retained_shutdown_error {
+        emitter.emit(&ViewerStdoutEvent::error(code, message));
+    }
+    if let Some(detail) = terminal_closed {
+        emitter.emit(&ViewerStdoutEvent::state(ViewerState::Closed, detail));
+    }
+    summary
+}
+
+/// Drain remaining queued lifecycle events bounded by the non-flush portion of
+/// `PARENT_DEATH_EXIT_BUDGET`, preserving genuine `Error` and `ViewerState::Closed`
+/// reasons even behind large pre-exit backlogs (R4-P1-15, R7-P1-02).
+#[cfg(test)]
+pub fn drain_all_lifecycle_events(
+    event_rx: &mut ViewerEventReceiver,
+    emitter: &StdoutEmitter,
+    clipboard_sync: Option<&WindowClipboardSync>,
+    present_ms: Option<f64>,
+) {
+    let drain_deadline =
+        Instant::now() + PARENT_DEATH_EXIT_BUDGET.saturating_sub(STDOUT_FINAL_FLUSH_TIMEOUT);
+    let _ = drain_lifecycle_events_until(
+        event_rx,
+        emitter,
+        clipboard_sync,
+        present_ms,
+        drain_deadline,
+        false,
+    );
+}
+
+/// Complete final lifecycle drain within `exit_deadline` (reserving stdout flush headroom),
+/// emit fallback `Closed` ONLY if no genuine `Closed` event was produced by the session
+/// coordinator, and synchronously confirm stdout flush within the remaining budget before
+/// returning or exiting (R4-P1-15, R5-P1-13, R7-P1-02).
+pub fn drain_and_flush_terminal_events_with_deadline(
+    event_rx: &mut ViewerEventReceiver,
+    emitter: &StdoutEmitter,
+    clipboard_sync: Option<&WindowClipboardSync>,
+    present_ms: Option<f64>,
+    fallback_detail: &str,
+    exit_deadline: Instant,
+) -> anyhow::Result<()> {
+    let drain_deadline = compute_lifecycle_drain_deadline(exit_deadline);
+    let _ = drain_lifecycle_events_until(
+        event_rx,
+        emitter,
+        clipboard_sync,
+        present_ms,
+        drain_deadline,
+        false,
+    );
+    if !emitter.has_queued_closed() {
+        emitter.emit(&ViewerStdoutEvent::state(
+            ViewerState::Closed,
+            fallback_detail,
+        ));
+    }
+    let flush_budget = exit_deadline
+        .saturating_duration_since(Instant::now())
+        .min(STDOUT_FINAL_FLUSH_TIMEOUT);
+    emitter.finish_and_flush(flush_budget)?;
+    if !emitter.has_emitted_closed() {
+        anyhow::bail!("terminal Closed stdout event was not confirmed flushed");
+    }
+    Ok(())
+}
+
+/// Complete final lifecycle drain, emit fallback `Closed` ONLY if no genuine `Closed`
+/// event was produced by the session coordinator, and synchronously confirm stdout flush
+/// within `PARENT_DEATH_EXIT_BUDGET` BEFORE returning or exiting (R4-P1-15, R5-P1-13, R7-P1-02).
+#[cfg(test)]
+pub fn drain_and_flush_terminal_events(
+    event_rx: &mut ViewerEventReceiver,
+    emitter: &StdoutEmitter,
+    clipboard_sync: Option<&WindowClipboardSync>,
+    present_ms: Option<f64>,
+    fallback_detail: &str,
+) -> anyhow::Result<()> {
+    drain_and_flush_terminal_events_with_deadline(
+        event_rx,
+        emitter,
+        clipboard_sync,
+        present_ms,
+        fallback_detail,
+        Instant::now() + PARENT_DEATH_EXIT_BUDGET,
+    )
+}
+
+/// Propagate `shutdown_and_wait()` `Result<()>`, emit a non-ordinary `"shutdown_error: ..."`
+/// closure reason & error event on shutdown failure, drain remaining lifecycle events strictly
+/// within `exit_deadline`, and perform ONE bounded stdout flush confirming delivery of terminal
+/// `Closed` within the remaining budget before `exit_deadline` (R5-P1-12/13, R7-P1-02).
+pub fn finalize_viewer_shutdown_with_deadline(
+    shutdown_res: meshharbor_rc_viewer_core::Result<()>,
+    event_rx: &mut ViewerEventReceiver,
+    emitter: &StdoutEmitter,
+    clipboard_sync: Option<&WindowClipboardSync>,
+    present_ms: Option<f64>,
+    fallback_detail: &str,
+    exit_deadline: Instant,
+) -> anyhow::Result<()> {
+    match shutdown_res {
+        Ok(()) => drain_and_flush_terminal_events_with_deadline(
+            event_rx,
+            emitter,
+            clipboard_sync,
+            present_ms,
+            fallback_detail,
+            exit_deadline,
+        ),
+        Err(shutdown_err) => {
+            // Drain remaining lifecycle events strictly bounded by `exit_deadline` while
+            // suppressing any ordinary (non-shutdown_error) Closed event so a shutdown
+            // failure is NEVER disguised as an ordinary exit!
+            let drain_deadline = compute_lifecycle_drain_deadline(exit_deadline);
+            let summary = drain_lifecycle_events_until(
+                event_rx,
+                emitter,
+                clipboard_sync,
+                present_ms,
+                drain_deadline,
+                true,
+            );
+            if !summary.saw_shutdown_error_event {
+                emitter.emit(&ViewerStdoutEvent::error(
+                    "shutdown_error",
+                    shutdown_err.to_string(),
+                ));
+            }
+            if !summary.saw_shutdown_error_closed && !emitter.has_queued_closed() {
+                emitter.emit(&ViewerStdoutEvent::state(
+                    ViewerState::Closed,
+                    format!("shutdown_error: {shutdown_err}"),
+                ));
+            }
+            let flush_budget = exit_deadline
+                .saturating_duration_since(Instant::now())
+                .min(STDOUT_FINAL_FLUSH_TIMEOUT);
+            let _ = emitter.finish_and_flush(flush_budget);
+            Err(anyhow::anyhow!("viewer shutdown failed: {shutdown_err}"))
+        }
+    }
+}
+
+/// Propagate `shutdown_and_wait()` `Result<()>` and finalize terminal lifecycle drain +
+/// confirmed stdout flush within the remaining post-shutdown budget (`STDOUT_FINAL_FLUSH_TIMEOUT`,
+/// `<= 100 ms`, keeping `350 ms shutdown + <= 100 ms finalize <= 450 ms`) (R5-P1-12/13, R7-P1-02).
+pub fn finalize_viewer_shutdown(
+    shutdown_res: meshharbor_rc_viewer_core::Result<()>,
+    event_rx: &mut ViewerEventReceiver,
+    emitter: &StdoutEmitter,
+    clipboard_sync: Option<&WindowClipboardSync>,
+    present_ms: Option<f64>,
+    fallback_detail: &str,
+) -> anyhow::Result<()> {
+    finalize_viewer_shutdown_with_deadline(
+        shutdown_res,
+        event_rx,
+        emitter,
+        clipboard_sync,
+        present_ms,
+        fallback_detail,
+        Instant::now() + STDOUT_FINAL_FLUSH_TIMEOUT,
+    )
+}
+
+/// Execute bounded session shutdown + terminal lifecycle drain + confirmed stdout flush
+/// strictly inside one shared absolute `exit_deadline` (R7-P1-02).
+#[allow(clippy::too_many_arguments)]
+fn run_shutdown_and_finalize_within_deadline(
+    session_handle: &ViewerSessionHandle,
+    rt_handle: &tokio::runtime::Handle,
+    event_rx: &mut ViewerEventReceiver,
+    emitter: &StdoutEmitter,
+    clipboard_sync: Option<&WindowClipboardSync>,
+    present_ms: Option<f64>,
+    fallback_detail: &str,
+    exit_deadline: Instant,
+) -> anyhow::Result<()> {
+    let shutdown_budget = compute_shutdown_wait_budget(exit_deadline);
+    let shutdown_res = rt_handle.block_on(session_handle.shutdown_and_wait(shutdown_budget));
+    finalize_viewer_shutdown_with_deadline(
+        shutdown_res,
+        event_rx,
+        emitter,
+        clipboard_sync,
+        present_ms,
+        fallback_detail,
+        exit_deadline,
+    )
+}
+
+/// Drain bounded batches of lifecycle + media events, coalescing consecutive video
+/// frames so sustained media traffic can NEVER starve local window input or cancellation.
+fn drain_viewer_events_bounded(
+    event_rx: &mut ViewerEventReceiver,
+    compositor: &mut RgbaCompositor,
+    dirty: &mut bool,
+    present_ms: &mut Option<f64>,
+    emitter: &StdoutEmitter,
+    clipboard_sync: &WindowClipboardSync,
+) -> EventDrainOutcome {
+    let mut should_terminate = false;
+    for _ in 0..MAX_LIFECYCLE_EVENTS_PER_TICK {
+        match event_rx.try_recv_lifecycle() {
+            Ok(ViewerEvent::State { state, detail }) => {
+                emitter.emit(&ViewerStdoutEvent::state(state, detail));
+                if state == ViewerState::Closed {
+                    should_terminate = true;
+                }
+            }
+            Ok(ViewerEvent::Stats(s)) => {
+                emitter.emit(&ViewerStdoutEvent::from_stats_with_present(&s, *present_ms));
+            }
+            Ok(ViewerEvent::Error { code, message }) => {
+                emitter.emit(&ViewerStdoutEvent::error(code, message));
+                should_terminate = true;
+            }
+            Ok(ViewerEvent::ClipboardText(text)) => {
+                clipboard_sync.apply_remote_text(&text);
+            }
+            Ok(ViewerEvent::ClipboardSyncFailed { failed_digest }) => {
+                clipboard_sync.rollback_failed_local_digest(&failed_digest);
+            }
+            Ok(ViewerEvent::PermissionsChanged(perms)) => {
+                clipboard_sync.set_permitted(perms.contains(Permissions::CLIPBOARD));
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                should_terminate = true;
+                break;
+            }
+        }
+    }
+    if should_terminate {
+        return EventDrainOutcome::Terminate;
+    }
+
+    let mut latest_frame = None;
+    for _ in 0..MAX_MEDIA_EVENTS_PER_TICK {
+        match event_rx.try_recv_media() {
+            Ok(ViewerEvent::Frame(frame)) => {
+                // Coalesce back-to-back frames unless lossless tiles intervene.
+                latest_frame = Some(frame);
+            }
+            Ok(ViewerEvent::LosslessTiles(batch)) => {
+                if let Some(frame) = latest_frame.take() {
+                    let t0 = Instant::now();
+                    compositor.present_frame(&frame);
+                    ewma_present_ms(present_ms, t0.elapsed());
+                    *dirty = true;
+                }
+                compositor.apply_lossless_tiles(&batch);
+                *dirty = true;
+            }
+            Ok(ViewerEvent::Cursor(c)) => {
+                compositor.update_cursor(c);
+                *dirty = true;
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    if let Some(frame) = latest_frame {
+        let t0 = Instant::now();
+        compositor.present_frame(&frame);
+        ewma_present_ms(present_ms, t0.elapsed());
+        *dirty = true;
+    }
+
+    EventDrainOutcome::Continue
+}
+
+/// Run the viewer presentation loop on the best available native display backend,
+/// forwarding lifecycle/stats/error events to `emitter` and terminating cleanly when
+/// `cancel` fires (e.g. parent-death stdin EOF) or the user closes the window.
+pub fn run_native_window_loop(
+    window_title: String,
+    initial_size: (u32, u32),
+    session_handle: Arc<ViewerSessionHandle>,
+    event_rx: ViewerEventReceiver,
+    emitter: StdoutEmitter,
+    cancel: CancellationToken,
+    rt_handle: tokio::runtime::Handle,
+) -> anyhow::Result<()> {
+    let clipboard_bridge: Arc<dyn ClipboardBridge> = Arc::new(SystemClipboardBridge::new());
+    let watcher_guard = Arc::new(ClipboardWatcherGuard::new());
+    let clipboard_permitted = session_handle
+        .initial_permissions()
+        .contains(Permissions::CLIPBOARD);
+    let clipboard_sync = WindowClipboardSync::start(
+        clipboard_bridge,
+        session_handle.clipboard_sender.clone(),
+        watcher_guard,
+        clipboard_permitted,
+        cancel.clone(),
+        &rt_handle,
+    );
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", feature = "native-window-gtk")
+    ))]
+    {
+        tao_backend::run(
+            window_title,
+            initial_size,
+            session_handle,
+            event_rx,
+            emitter,
+            clipboard_sync,
+            cancel,
+            rt_handle,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "native-window-gtk")))]
+    {
+        x11_backend::run(
+            window_title,
+            initial_size,
+            session_handle,
+            event_rx,
+            emitter,
+            clipboard_sync,
+            cancel,
+            rt_handle,
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (window_title, initial_size);
+        let exit_tracker = ExitDeadlineTracker::start(&cancel, &rt_handle);
+        let mut event_rx = event_rx;
+        run_shutdown_and_finalize_within_deadline(
+            &session_handle,
+            &rt_handle,
+            &mut event_rx,
+            &emitter,
+            Some(&clipboard_sync),
+            None,
+            "exited",
+            exit_tracker.exit_deadline(),
+        )
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", feature = "native-window-gtk")
+))]
+mod tao_backend {
+    use super::*;
+    use std::num::NonZeroU32;
+    use tao::dpi::LogicalSize;
+    use tao::event::{ElementState, Event, MouseButton as TaoMouseButton, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::keyboard::{KeyCode, ModifiersState};
+    use tao::platform::run_return::EventLoopExtRunReturn;
+    use tao::window::WindowBuilder;
+
+    fn tao_mods_to_mask(m: ModifiersState) -> u8 {
+        let mut mask = 0u8;
+        if m.control_key() {
+            mask |= MOD_CTRL;
+        }
+        if m.shift_key() {
+            mask |= MOD_SHIFT;
+        }
+        if m.alt_key() {
+            mask |= MOD_ALT;
+        }
+        if m.super_key() {
+            mask |= MOD_META;
+        }
+        mask
+    }
+
+    fn tao_keycode_to_hid(code: KeyCode) -> Option<u32> {
+        match code {
+            KeyCode::KeyA => Some(4),
+            KeyCode::KeyB => Some(5),
+            KeyCode::KeyC => Some(6),
+            KeyCode::KeyD => Some(7),
+            KeyCode::KeyE => Some(8),
+            KeyCode::KeyF => Some(9),
+            KeyCode::KeyG => Some(10),
+            KeyCode::KeyH => Some(11),
+            KeyCode::KeyI => Some(12),
+            KeyCode::KeyJ => Some(13),
+            KeyCode::KeyK => Some(14),
+            KeyCode::KeyL => Some(15),
+            KeyCode::KeyM => Some(16),
+            KeyCode::KeyN => Some(17),
+            KeyCode::KeyO => Some(18),
+            KeyCode::KeyP => Some(19),
+            KeyCode::KeyQ => Some(20),
+            KeyCode::KeyR => Some(21),
+            KeyCode::KeyS => Some(22),
+            KeyCode::KeyT => Some(23),
+            KeyCode::KeyU => Some(24),
+            KeyCode::KeyV => Some(25),
+            KeyCode::KeyW => Some(26),
+            KeyCode::KeyX => Some(27),
+            KeyCode::KeyY => Some(28),
+            KeyCode::KeyZ => Some(29),
+            KeyCode::Digit1 => Some(30),
+            KeyCode::Digit2 => Some(31),
+            KeyCode::Digit3 => Some(32),
+            KeyCode::Digit4 => Some(33),
+            KeyCode::Digit5 => Some(34),
+            KeyCode::Digit6 => Some(35),
+            KeyCode::Digit7 => Some(36),
+            KeyCode::Digit8 => Some(37),
+            KeyCode::Digit9 => Some(38),
+            KeyCode::Digit0 => Some(39),
+            KeyCode::Enter => Some(40),
+            KeyCode::Escape => Some(41),
+            KeyCode::Backspace => Some(42),
+            KeyCode::Tab => Some(43),
+            KeyCode::Space => Some(44),
+            KeyCode::Minus => Some(45),
+            KeyCode::Equal => Some(46),
+            KeyCode::BracketLeft => Some(47),
+            KeyCode::BracketRight => Some(48),
+            KeyCode::Backslash => Some(49),
+            KeyCode::Semicolon => Some(51),
+            KeyCode::Quote => Some(52),
+            KeyCode::Backquote => Some(53),
+            KeyCode::Comma => Some(54),
+            KeyCode::Period => Some(55),
+            KeyCode::Slash => Some(56),
+            KeyCode::CapsLock => Some(57),
+            KeyCode::F1 => Some(58),
+            KeyCode::F2 => Some(59),
+            KeyCode::F3 => Some(60),
+            KeyCode::F4 => Some(61),
+            KeyCode::F5 => Some(62),
+            KeyCode::F6 => Some(63),
+            KeyCode::F7 => Some(64),
+            KeyCode::F8 => Some(65),
+            KeyCode::F9 => Some(66),
+            KeyCode::F10 => Some(67),
+            KeyCode::F11 => Some(68),
+            KeyCode::F12 => Some(69),
+            KeyCode::PrintScreen => Some(70),
+            KeyCode::ScrollLock => Some(71),
+            KeyCode::Pause => Some(72),
+            KeyCode::Insert => Some(73),
+            KeyCode::Home => Some(74),
+            KeyCode::PageUp => Some(75),
+            KeyCode::Delete => Some(76),
+            KeyCode::End => Some(77),
+            KeyCode::PageDown => Some(78),
+            KeyCode::ArrowRight => Some(79),
+            KeyCode::ArrowLeft => Some(80),
+            KeyCode::ArrowDown => Some(81),
+            KeyCode::ArrowUp => Some(82),
+            KeyCode::NumLock => Some(83),
+            KeyCode::NumpadDivide => Some(84),
+            KeyCode::NumpadMultiply => Some(85),
+            KeyCode::NumpadSubtract => Some(86),
+            KeyCode::NumpadAdd => Some(87),
+            KeyCode::NumpadEnter => Some(88),
+            KeyCode::Numpad1 => Some(89),
+            KeyCode::Numpad2 => Some(90),
+            KeyCode::Numpad3 => Some(91),
+            KeyCode::Numpad4 => Some(92),
+            KeyCode::Numpad5 => Some(93),
+            KeyCode::Numpad6 => Some(94),
+            KeyCode::Numpad7 => Some(95),
+            KeyCode::Numpad8 => Some(96),
+            KeyCode::Numpad9 => Some(97),
+            KeyCode::Numpad0 => Some(98),
+            KeyCode::NumpadDecimal => Some(99),
+            KeyCode::IntlBackslash => Some(100),
+            KeyCode::ContextMenu => Some(101),
+            KeyCode::ControlLeft => Some(224),
+            KeyCode::ShiftLeft => Some(225),
+            KeyCode::AltLeft => Some(226),
+            KeyCode::SuperLeft => Some(227),
+            KeyCode::ControlRight => Some(228),
+            KeyCode::ShiftRight => Some(229),
+            KeyCode::AltRight => Some(230),
+            KeyCode::SuperRight => Some(231),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        window_title: String,
+        initial_size: (u32, u32),
+        session_handle: Arc<ViewerSessionHandle>,
+        mut event_rx: ViewerEventReceiver,
+        emitter: StdoutEmitter,
+        clipboard_sync: WindowClipboardSync,
+        cancel: CancellationToken,
+        rt_handle: tokio::runtime::Handle,
+    ) -> anyhow::Result<()> {
+        let exit_tracker = ExitDeadlineTracker::start(&cancel, &rt_handle);
+        if cancel.is_cancelled() {
+            return run_shutdown_and_finalize_within_deadline(
+                &session_handle,
+                &rt_handle,
+                &mut event_rx,
+                &emitter,
+                Some(&clipboard_sync),
+                None,
+                "parent_eof",
+                exit_tracker.exit_deadline(),
+            );
+        }
+        let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
+        let window = match WindowBuilder::new()
+            .with_title(window_title)
+            .with_inner_size(LogicalSize::new(initial_size.0, initial_size.1))
+            .build(&event_loop)
+        {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                emitter.emit(&ViewerStdoutEvent::error(
+                    "window_create_failed",
+                    e.to_string(),
+                ));
+                let _ = run_shutdown_and_finalize_within_deadline(
+                    &session_handle,
+                    &rt_handle,
+                    &mut event_rx,
+                    &emitter,
+                    Some(&clipboard_sync),
+                    None,
+                    "window_create_failed",
+                    exit_tracker.exit_deadline(),
+                );
+                return Err(anyhow::anyhow!("window_create_failed: {e}"));
+            }
+        };
+
+        let context = match softbuffer::Context::new(window.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                emitter.emit(&ViewerStdoutEvent::error(
+                    "surface_context_failed",
+                    e.to_string(),
+                ));
+                let _ = run_shutdown_and_finalize_within_deadline(
+                    &session_handle,
+                    &rt_handle,
+                    &mut event_rx,
+                    &emitter,
+                    Some(&clipboard_sync),
+                    None,
+                    "surface_context_failed",
+                    exit_tracker.exit_deadline(),
+                );
+                return Err(anyhow::anyhow!("surface_context_failed: {e}"));
+            }
+        };
+        let mut surface = match softbuffer::Surface::new(&context, window.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                emitter.emit(&ViewerStdoutEvent::error(
+                    "surface_create_failed",
+                    e.to_string(),
+                ));
+                let _ = run_shutdown_and_finalize_within_deadline(
+                    &session_handle,
+                    &rt_handle,
+                    &mut event_rx,
+                    &emitter,
+                    Some(&clipboard_sync),
+                    None,
+                    "surface_create_failed",
+                    exit_tracker.exit_deadline(),
+                );
+                return Err(anyhow::anyhow!("surface_create_failed: {e}"));
+            }
+        };
+
+        let mut compositor = RgbaCompositor::new();
+        let mut dirty = false;
+        let mut present_ms: Option<f64> = None;
+        let mut last_cursor_norm: (f32, f32) = (0.5, 0.5);
+        let mut mod_tracker = ModifierKeyTracker::new();
+        let mut shutdown_result: Option<anyhow::Result<()>> = None;
+
+        let finalize_shutdown =
+            |shutdown_result: &mut Option<anyhow::Result<()>>,
+             event_rx: &mut ViewerEventReceiver,
+             present_ms: Option<f64>,
+             fallback_detail: &str| -> ControlFlow {
+                if shutdown_result.is_none() {
+                    // R5-P1-12/13, R7-P1-02: Enforce one shared absolute `exit_deadline` across
+                    // shutdown wait, terminal lifecycle drain, and confirmed stdout flush!
+                    let res = run_shutdown_and_finalize_within_deadline(
+                        &session_handle,
+                        &rt_handle,
+                        event_rx,
+                        &emitter,
+                        Some(&clipboard_sync),
+                        present_ms,
+                        fallback_detail,
+                        exit_tracker.exit_deadline(),
+                    );
+                    *shutdown_result = Some(res);
+                }
+                if shutdown_result.as_ref().is_some_and(Result::is_ok) {
+                    ControlFlow::ExitWithCode(0)
+                } else {
+                    ControlFlow::ExitWithCode(1)
+                }
+            };
+
+        let exit_code = event_loop.run_return(|event, _, control_flow| {
+            *control_flow =
+                ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(8));
+
+            // R3-P1-13: ALWAYS drain lifecycle events BEFORE checking `cancel.is_cancelled()`!
+            if matches!(
+                drain_viewer_events_bounded(
+                    &mut event_rx,
+                    &mut compositor,
+                    &mut dirty,
+                    &mut present_ms,
+                    &emitter,
+                    &clipboard_sync,
+                ),
+                EventDrainOutcome::Terminate
+            ) || cancel.is_cancelled()
+            {
+                *control_flow =
+                    finalize_shutdown(&mut shutdown_result, &mut event_rx, present_ms, "exited");
+                return;
+            }
+
+            match event {
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    ..
+                } => {
+                    mod_tracker.clear();
+                    session_handle.notify_focus_lost();
+                    *control_flow = finalize_shutdown(
+                        &mut shutdown_result,
+                        &mut event_rx,
+                        present_ms,
+                        "exited",
+                    );
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::Destroyed,
+                    ..
+                } => {
+                    mod_tracker.clear();
+                    session_handle.notify_focus_lost();
+                    *control_flow = finalize_shutdown(
+                        &mut shutdown_result,
+                        &mut event_rx,
+                        present_ms,
+                        "window_destroyed",
+                    );
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::Focused(focused),
+                    ..
+                } => {
+                    if focused {
+                        session_handle.notify_focus_gained();
+                    } else {
+                        mod_tracker.clear();
+                        session_handle.notify_focus_lost();
+                    }
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::ModifiersChanged(m),
+                    ..
+                } => {
+                    mod_tracker.sync_os_modifiers(tao_mods_to_mask(m));
+                }
+                Event::WindowEvent {
+                    event:
+                        WindowEvent::KeyboardInput {
+                            event: key_ev,
+                            is_synthetic: false,
+                            ..
+                        },
+                    ..
+                } => {
+                    if let Some(hid) = tao_keycode_to_hid(key_ev.physical_key) {
+                        let down = key_ev.state == ElementState::Pressed;
+                        let mods = mod_tracker.on_key(hid, down);
+                        if down && session_handle.is_escape_hotkey(hid, mods) {
+                            let _ = window.set_cursor_grab(false);
+                            if window.fullscreen().is_some() {
+                                window.set_fullscreen(None);
+                            }
+                        }
+                        session_handle.notify_key_event(hid, down, mods);
+                    }
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::CursorMoved { position, .. },
+                    ..
+                } => {
+                    let size = window.inner_size();
+                    let (fw, fh) = compositor.dimensions();
+                    let map = ViewportMapping::compute(size.width, size.height, fw, fh);
+                    if let Some((nx, ny)) =
+                        map.window_to_remote_norm(position.x as f32, position.y as f32)
+                    {
+                        last_cursor_norm = (nx, ny);
+                        session_handle.notify_mouse_move(nx, ny, 0);
+                    }
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::MouseInput { state, button, .. },
+                    ..
+                } => {
+                    let btn = match button {
+                        TaoMouseButton::Left => Some(MouseButton::Left),
+                        TaoMouseButton::Right => Some(MouseButton::Right),
+                        TaoMouseButton::Middle => Some(MouseButton::Middle),
+                        _ => None,
+                    };
+                    if let Some(btn) = btn {
+                        let down = state == ElementState::Pressed;
+                        session_handle.notify_mouse_button(
+                            btn,
+                            down,
+                            last_cursor_norm.0,
+                            last_cursor_norm.1,
+                            0,
+                        );
+                    }
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::Resized(size),
+                    ..
+                } => {
+                    dirty = true;
+                    session_handle.enqueue_control(ControlOutMsg::Resolution {
+                        mode: ResolutionMode::Fit,
+                        width: Some(size.width),
+                        height: Some(size.height),
+                    });
+                }
+                Event::RedrawRequested(_) | Event::MainEventsCleared => {
+                    if dirty {
+                        let t0 = Instant::now();
+                        let size = window.inner_size();
+                        if let (Some(w), Some(h)) =
+                            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                            && surface.resize(w, h).is_ok()
+                            && let Ok(mut buf) = surface.buffer_mut()
+                        {
+                            compositor.blit_scaled_xrgb(&mut buf, size.width, size.height);
+                            let _ = buf.present();
+                            ewma_present_ms(&mut present_ms, t0.elapsed());
+                        }
+                        dirty = false;
+                    }
+                }
+                Event::LoopDestroyed => {
+                    let _ = finalize_shutdown(
+                        &mut shutdown_result,
+                        &mut event_rx,
+                        present_ms,
+                        "exited",
+                    );
+                }
+                _ => {}
+            }
+        });
+
+        // If the platform event loop exited early (e.g. display server disconnection) before
+        // running `finalize_shutdown`, finalize now and propagate any shutdown or exit error!
+        if shutdown_result.is_none() {
+            mod_tracker.clear();
+            session_handle.notify_focus_lost();
+            let _ = finalize_shutdown(
+                &mut shutdown_result,
+                &mut event_rx,
+                present_ms,
+                if exit_code != 0 {
+                    "display_disconnected"
+                } else {
+                    "exited"
+                },
+            );
+        }
+        let res = shutdown_result.unwrap_or(Ok(()));
+        if exit_code != 0 && res.is_ok() {
+            Err(anyhow::anyhow!(
+                "native window event loop exited with status {exit_code}"
+            ))
+        } else {
+            res
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(feature = "native-window-gtk")))]
+mod x11_backend {
+    use super::*;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event as XEvent;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ClientMessageEvent, ConnectionExt as XprotoExt, CreateGCAux, CreateWindowAux,
+        EventMask, ImageFormat, KeyButMask, PropMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+    /// Outcome of inspecting one `conn.poll_for_event()` call (R5-P1-04).
+    #[derive(Debug, Clone)]
+    pub(super) enum X11PollOutcome {
+        Empty,
+        Event(Box<XEvent>),
+        WindowDestroyed,
+        ConnectionLost(String),
+    }
+
+    /// Distinguish `poll_for_event()` connection errors (`Err(_)`) from an empty queue
+    /// (`Ok(None)`), and recognize `DestroyNotify` targeting our window `win_id` (R5-P1-04).
+    pub(super) fn classify_x11_poll<E: std::fmt::Display>(
+        poll_res: std::result::Result<Option<XEvent>, E>,
+        win_id: u32,
+    ) -> X11PollOutcome {
+        match poll_res {
+            Ok(None) => X11PollOutcome::Empty,
+            Ok(Some(XEvent::DestroyNotify(d))) if d.window == win_id => {
+                X11PollOutcome::WindowDestroyed
+            }
+            Ok(Some(ev)) => X11PollOutcome::Event(Box::new(ev)),
+            Err(err) => X11PollOutcome::ConnectionLost(err.to_string()),
+        }
+    }
+
+    fn map_x11_button(detail: u8) -> Option<MouseButton> {
+        match detail {
+            1 => Some(MouseButton::Left),
+            2 => Some(MouseButton::Middle),
+            3 => Some(MouseButton::Right),
+            8 => Some(MouseButton::Back),
+            9 => Some(MouseButton::Forward),
+            _ => None,
+        }
+    }
+
+    fn x11_state_to_mods(state: KeyButMask) -> u8 {
+        let mut mods = 0u8;
+        if state.contains(KeyButMask::CONTROL) {
+            mods |= MOD_CTRL;
+        }
+        if state.contains(KeyButMask::SHIFT) {
+            mods |= MOD_SHIFT;
+        }
+        if state.contains(KeyButMask::MOD1) {
+            mods |= MOD_ALT;
+        }
+        if state.contains(KeyButMask::MOD4) {
+            mods |= MOD_META;
+        }
+        mods
+    }
+
+    /// Outcome of executing a potentially blocking X11 setup/teardown operation while
+    /// strictly racing against parent-death `cancel` and/or a hard timeout (R6-P1-09).
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum CancelableOpOutcome<T> {
+        Completed(T),
+        Cancelled,
+        TimedOut,
+    }
+
+    /// Execute a blocking X11 I/O closure on a dedicated helper thread while immediately
+    /// waking if `cancel` fires (via `rt_handle` notifier) or `max_wait` expires so a
+    /// stalled X11 display can NEVER violate the `<= 500 ms` parent-death SLA (R6-P1-09).
+    pub(super) fn run_blocking_cancelable<T, F>(
+        cancel: &CancellationToken,
+        max_wait: Option<Duration>,
+        rt_handle: &tokio::runtime::Handle,
+        op: F,
+    ) -> CancelableOpOutcome<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        if cancel.is_cancelled() {
+            return CancelableOpOutcome::Cancelled;
+        }
+        let deadline = max_wait.map(|d| Instant::now() + d);
+        let pair: Arc<(StdMutex<Option<T>>, Condvar)> =
+            Arc::new((StdMutex::new(None), Condvar::new()));
+        let done_flag = Arc::new(AtomicBool::new(false));
+
+        let pair_cancel = pair.clone();
+        let done_cancel = done_flag.clone();
+        let c_watch = cancel.clone();
+        let cancel_notifier = rt_handle.spawn(async move {
+            c_watch.cancelled().await;
+            if !done_cancel.load(Ordering::Acquire) {
+                let _g = pair_cancel.0.lock().unwrap_or_else(|e| e.into_inner());
+                pair_cancel.1.notify_all();
+            }
+        });
+
+        let pair_worker = pair.clone();
+        let _ = std::thread::Builder::new()
+            .name("mh-viewer-x11-io".to_string())
+            .spawn(move || {
+                let res = op();
+                let mut slot = pair_worker.0.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(res);
+                pair_worker.1.notify_all();
+            });
+
+        let mut slot = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(val) = slot.take() {
+                done_flag.store(true, Ordering::Release);
+                cancel_notifier.abort();
+                return CancelableOpOutcome::Completed(val);
+            }
+            if cancel.is_cancelled() {
+                done_flag.store(true, Ordering::Release);
+                cancel_notifier.abort();
+                return CancelableOpOutcome::Cancelled;
+            }
+            let wait_for = match deadline {
+                Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                    Some(rem) if !rem.is_zero() => rem.min(Duration::from_millis(10)),
+                    _ => {
+                        done_flag.store(true, Ordering::Release);
+                        cancel_notifier.abort();
+                        return CancelableOpOutcome::TimedOut;
+                    }
+                },
+                None => Duration::from_millis(10),
+            };
+            let (next_slot, _) = pair
+                .1
+                .wait_timeout(slot, wait_for)
+                .unwrap_or_else(|e| e.into_inner());
+            slot = next_slot;
+        }
+    }
+
+    /// Persistent single-thread worker for live blocking X11 I/O (`put_image`, escape-hotkey
+    /// ungrab, and `conn.flush`) so normal 60 FPS presentation pays ZERO per-frame thread or
+    /// tokio task spawn overhead while parent-death `cancel` immediately breaks out of any
+    /// stalled X11 socket write without hanging the window thread (R7-P1-02).
+    pub(super) struct CancelableIoWorker {
+        shared: Arc<StdMutex<CancelableIoShared>>,
+        job_cvar: Arc<Condvar>,
+        done_cvar: Arc<Condvar>,
+        cancel: CancellationToken,
+        cancel_watcher: tokio::task::JoinHandle<()>,
+        next_job_id: u64,
+    }
+
+    struct CancelableIoShared {
+        jobs: std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>,
+        completed_id: u64,
+        stop: bool,
+    }
+
+    impl CancelableIoWorker {
+        pub(super) fn new(
+            name: &str,
+            cancel: CancellationToken,
+            rt_handle: &tokio::runtime::Handle,
+        ) -> std::io::Result<Self> {
+            let shared = Arc::new(StdMutex::new(CancelableIoShared {
+                jobs: std::collections::VecDeque::new(),
+                completed_id: 0,
+                stop: false,
+            }));
+            let job_cvar = Arc::new(Condvar::new());
+            let done_cvar = Arc::new(Condvar::new());
+
+            let sh_bg = shared.clone();
+            let job_bg = job_cvar.clone();
+            std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut st = sh_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(j) = st.jobs.pop_front() {
+                                    break Some(j);
+                                }
+                                if st.stop {
+                                    break None;
+                                }
+                                st = job_bg.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let Some(job) = job else {
+                            break;
+                        };
+                        job();
+                    }
+                })?;
+
+            let sh_cancel = shared.clone();
+            let done_cancel = done_cvar.clone();
+            let c_watch = cancel.clone();
+            let cancel_watcher = rt_handle.spawn(async move {
+                c_watch.cancelled().await;
+                let _g = sh_cancel.lock().unwrap_or_else(|e| e.into_inner());
+                done_cancel.notify_all();
+            });
+
+            Ok(Self {
+                shared,
+                job_cvar,
+                done_cvar,
+                cancel,
+                cancel_watcher,
+                next_job_id: 0,
+            })
+        }
+
+        pub(super) fn run_cancelable<T, F>(
+            &mut self,
+            max_wait: Option<Duration>,
+            op: F,
+        ) -> CancelableOpOutcome<T>
+        where
+            T: Send + 'static,
+            F: FnOnce() -> T + Send + 'static,
+        {
+            if self.cancel.is_cancelled() {
+                return CancelableOpOutcome::Cancelled;
+            }
+            let deadline = max_wait.map(|d| Instant::now() + d);
+            let result_slot: Arc<StdMutex<Option<T>>> = Arc::new(StdMutex::new(None));
+            let result_bg = result_slot.clone();
+            let shared_bg = self.shared.clone();
+            let done_bg = self.done_cvar.clone();
+            self.next_job_id = self.next_job_id.wrapping_add(1);
+            let job_id = self.next_job_id;
+
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.jobs.push_back(Box::new(move || {
+                let res = op();
+                *result_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                let mut sh = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                sh.completed_id = job_id;
+                done_bg.notify_all();
+            }));
+            self.job_cvar.notify_one();
+
+            loop {
+                if st.completed_id == job_id {
+                    drop(st);
+                    let val = result_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .expect("worker populated result before advancing completed_id");
+                    return CancelableOpOutcome::Completed(val);
+                }
+                if self.cancel.is_cancelled() {
+                    return CancelableOpOutcome::Cancelled;
+                }
+                let wait_for = match deadline {
+                    Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                        Some(rem) if !rem.is_zero() => rem.min(Duration::from_millis(10)),
+                        _ => return CancelableOpOutcome::TimedOut,
+                    },
+                    None => Duration::from_millis(10),
+                };
+                let (next_st, _) = self
+                    .done_cvar
+                    .wait_timeout(st, wait_for)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next_st;
+            }
+        }
+
+        /// Sleep up to `dur` on the window loop tick while waking immediately on `cancel`!
+        pub(super) fn sleep_or_cancel(&self, dur: Duration) {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let _ = self.done_cvar.wait_timeout(st, dur);
+        }
+    }
+
+    impl Drop for CancelableIoWorker {
+        fn drop(&mut self) {
+            {
+                let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.stop = true;
+            }
+            self.job_cvar.notify_all();
+            self.cancel_watcher.abort();
+        }
+    }
+
+    /// Outcome of executing a live cancelable X11 operation (escape-hotkey ungrab/flush or
+    /// frame presentation `put_image` + `flush`) via [`CancelableIoWorker`] (R7-P1-02).
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum X11LiveOpOutcome<T> {
+        Ok(T),
+        FlushError(T),
+        Cancelled,
+    }
+
+    /// Execute a live blocking X11 presentation or escape-hotkey flush on the persistent
+    /// cancelable X11 I/O worker, unifying flush errors (`handle_x11_flush_failure`) and
+    /// immediate parent-death cancellation exit (R6-P1-04, R7-P1-02).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_cancelable_x11_live_op<T, F>(
+        x11_io: &mut CancelableIoWorker,
+        op: F,
+        mod_tracker: &mut ModifierKeyTracker,
+        on_focus_lost: impl FnOnce(),
+        emitter: &StdoutEmitter,
+        x11_connection_lost: &mut bool,
+        exit_fallback_detail: &mut &'static str,
+        cancel: &CancellationToken,
+    ) -> X11LiveOpOutcome<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> (T, std::result::Result<(), String>) + Send + 'static,
+    {
+        match x11_io.run_cancelable(None, op) {
+            CancelableOpOutcome::Completed((val, Ok(()))) => X11LiveOpOutcome::Ok(val),
+            CancelableOpOutcome::Completed((val, Err(err))) => {
+                handle_x11_flush_failure(
+                    err,
+                    mod_tracker,
+                    on_focus_lost,
+                    emitter,
+                    x11_connection_lost,
+                    exit_fallback_detail,
+                    cancel,
+                );
+                X11LiveOpOutcome::FlushError(val)
+            }
+            CancelableOpOutcome::Cancelled | CancelableOpOutcome::TimedOut => {
+                mod_tracker.clear();
+                on_focus_lost();
+                if *exit_fallback_detail == "exited" {
+                    *exit_fallback_detail = "parent_eof";
+                }
+                X11LiveOpOutcome::Cancelled
+            }
+        }
+    }
+
+    fn flush_x11_escape_hotkey(
+        conn: &x11rb::rust_connection::RustConnection,
+        win_id: u32,
+        screen_root: u32,
+        net_wm_state: Option<u32>,
+        net_wm_state_fullscreen: Option<u32>,
+    ) -> std::result::Result<(), String> {
+        XprotoExt::ungrab_pointer(conn, x11rb::CURRENT_TIME).map_err(|e| e.to_string())?;
+        XprotoExt::ungrab_keyboard(conn, x11rb::CURRENT_TIME).map_err(|e| e.to_string())?;
+        if let (Some(state_atom), Some(fs_atom)) = (net_wm_state, net_wm_state_fullscreen) {
+            // _NET_WM_STATE_REMOVE = 0
+            let ev = ClientMessageEvent::new(32, win_id, state_atom, [0, fs_atom, 0, 1, 0]);
+            XprotoExt::send_event(
+                conn,
+                false,
+                screen_root,
+                EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+                ev,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_x11_bgrx_strips(
+        conn: &x11rb::rust_connection::RustConnection,
+        win_id: u32,
+        gc_id: u32,
+        cur_w: u16,
+        cur_h: u16,
+        screen_root_depth: u8,
+        bgrx: &[u8],
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(), String> {
+        let w = cur_w as usize;
+        let h = cur_h as usize;
+        let rows_per_strip = (65536 / (w * 4).max(1)).max(1).min(h);
+        let mut y = 0usize;
+        while y < h {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let strip_h = (h - y).min(rows_per_strip);
+            let start = y * w * 4;
+            let end = (y + strip_h) * w * 4;
+            XprotoExt::put_image(
+                conn,
+                ImageFormat::Z_PIXMAP,
+                win_id,
+                gc_id,
+                cur_w,
+                strip_h as u16,
+                0,
+                y as i16,
+                0,
+                screen_root_depth,
+                &bgrx[start..end],
+            )
+            .map_err(|e| e.to_string())?;
+            y += strip_h;
+        }
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    /// Execute optional final X11 teardown (`destroy_window` + `conn.flush`) ONLY when
+    /// `skip_flush == false` AND remaining budget before `exit_deadline` permits, strictly
+    /// bounding any wait inside that remaining window so total parent-death exit NEVER
+    /// exceeds `exit_deadline` (`<= 450 ms`) (R6-P1-09, R7-P1-02).
+    pub(super) fn run_x11_teardown_within_deadline<F>(
+        exit_deadline: Instant,
+        skip_flush: bool,
+        op: F,
+    ) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if skip_flush {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= exit_deadline {
+            return false;
+        }
+        // R8-P1-03: Clamp the teardown wait deadline strictly against the original
+        // absolute `exit_deadline` BEFORE spawning so thread creation time can NEVER
+        // push the wait past `exit_deadline`!
+        let dl = (now + Duration::from_millis(20)).min(exit_deadline);
+        let pair: Arc<(StdMutex<bool>, Condvar)> =
+            Arc::new((StdMutex::new(false), Condvar::new()));
+        let pair_bg = pair.clone();
+        if std::thread::Builder::new()
+            .name("mh-viewer-x11-teardown".to_string())
+            .spawn(move || {
+                op();
+                let mut done = pair_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                *done = true;
+                pair_bg.1.notify_all();
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let mut done = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (next_done, wait_res) = pair
+                .1
+                .wait_timeout(done, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            done = next_done;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        *done
+    }
+
+    /// Convenience wrapper computing `exit_deadline = exit_started + total_budget` for
+    /// [`run_x11_teardown_within_deadline`] (R6-P1-09, R7-P1-02).
+    #[cfg(test)]
+    pub(super) fn run_x11_teardown_within_budget<F>(
+        exit_started: Instant,
+        total_budget: Duration,
+        skip_flush: bool,
+        op: F,
+    ) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        run_x11_teardown_within_deadline(exit_started + total_budget, skip_flush, op)
+    }
+
+    /// Uniform handler for EVERY live X11 `conn.flush()` error (initial window-map flush,
+    /// escape-hotkey ungrab flush, and presentation blit flush — R6-P1-04):
+    /// clears `mod_tracker`, invokes `on_focus_lost`, emits structured `x11_connection_lost`
+    /// error, marks connection lost, and cancels the session immediately!
+    pub(super) fn handle_x11_flush_failure<E: std::fmt::Display>(
+        err: E,
+        mod_tracker: &mut ModifierKeyTracker,
+        on_focus_lost: impl FnOnce(),
+        emitter: &StdoutEmitter,
+        x11_connection_lost: &mut bool,
+        exit_fallback_detail: &mut &'static str,
+        cancel: &CancellationToken,
+    ) {
+        mod_tracker.clear();
+        on_focus_lost();
+        emitter.emit(&ViewerStdoutEvent::error(
+            "x11_connection_lost",
+            format!("X11 display flush failed: {err}"),
+        ));
+        *x11_connection_lost = true;
+        *exit_fallback_detail = "x11_connection_lost";
+        cancel.cancel();
+    }
+
+    struct X11WindowSetup {
+        conn: x11rb::rust_connection::RustConnection,
+        screen_num: usize,
+        win_id: u32,
+        gc_id: u32,
+        cur_w: u16,
+        cur_h: u16,
+        wm_delete: Option<u32>,
+        net_wm_state: Option<u32>,
+        net_wm_state_fullscreen: Option<u32>,
+    }
+
+    enum X11InitError {
+        NoDisplay,
+        WindowCreateFailed(&'static str),
+        FlushFailed(String),
+        Cancelled,
+    }
+
+    fn init_x11_window(
+        window_title: String,
+        initial_size: (u32, u32),
+        cancel: CancellationToken,
+    ) -> std::result::Result<X11WindowSetup, X11InitError> {
+        if cancel.is_cancelled() {
+            return Err(X11InitError::Cancelled);
+        }
+        let Ok((conn, screen_num)) = x11rb::connect(None) else {
+            return Err(X11InitError::NoDisplay);
+        };
+        if cancel.is_cancelled() {
+            return Err(X11InitError::Cancelled);
+        }
+
+        let screen = &conn.setup().roots[screen_num];
+        let Ok(win_id) = conn.generate_id() else {
+            return Err(X11InitError::WindowCreateFailed(
+                "X11 generate_id for window failed",
+            ));
+        };
+        let Ok(gc_id) = conn.generate_id() else {
+            return Err(X11InitError::WindowCreateFailed(
+                "X11 generate_id for GC failed",
+            ));
+        };
+
+        let cur_w = initial_size.0.clamp(160, 4096) as u16;
+        let cur_h = initial_size.1.clamp(90, 2160) as u16;
+
+        let values = CreateWindowAux::default()
+            .background_pixel(screen.black_pixel)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::STRUCTURE_NOTIFY
+                    | EventMask::FOCUS_CHANGE
+                    | EventMask::KEY_PRESS
+                    | EventMask::KEY_RELEASE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION,
+            );
+        if XprotoExt::create_window(
+            &conn,
+            screen.root_depth,
+            win_id,
+            screen.root,
+            0,
+            0,
+            cur_w,
+            cur_h,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &values,
+        )
+        .is_err()
+        {
+            return Err(X11InitError::WindowCreateFailed("X11 create_window failed"));
+        }
+        let _ = XprotoExt::create_gc(&conn, gc_id, win_id, &CreateGCAux::default());
+        let _ = WrapperExt::change_property8(
+            &conn,
+            PropMode::REPLACE,
+            win_id,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            window_title.as_bytes(),
+        );
+        if cancel.is_cancelled() {
+            return Err(X11InitError::Cancelled);
+        }
+
+        // Pipeline all 4 atom requests into a single round-trip and check `cancel` before each reply!
+        let wm_protocols_cookie = XprotoExt::intern_atom(&conn, false, b"WM_PROTOCOLS").ok();
+        let wm_delete_cookie = XprotoExt::intern_atom(&conn, false, b"WM_DELETE_WINDOW").ok();
+        let net_wm_state_cookie = XprotoExt::intern_atom(&conn, false, b"_NET_WM_STATE").ok();
+        let net_wm_state_fs_cookie =
+            XprotoExt::intern_atom(&conn, false, b"_NET_WM_STATE_FULLSCREEN").ok();
+
+        let wm_protocols = if cancel.is_cancelled() {
+            return Err(X11InitError::Cancelled);
+        } else {
+            wm_protocols_cookie
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+        };
+        let wm_delete = if cancel.is_cancelled() {
+            return Err(X11InitError::Cancelled);
+        } else {
+            wm_delete_cookie
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+        };
+        let net_wm_state = if cancel.is_cancelled() {
+            return Err(X11InitError::Cancelled);
+        } else {
+            net_wm_state_cookie
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+        };
+        let net_wm_state_fullscreen = if cancel.is_cancelled() {
+            return Err(X11InitError::Cancelled);
+        } else {
+            net_wm_state_fs_cookie
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+        };
+
+        if let (Some(proto), Some(del)) = (wm_protocols, wm_delete) {
+            let _ = WrapperExt::change_property32(
+                &conn,
+                PropMode::REPLACE,
+                win_id,
+                proto,
+                AtomEnum::ATOM,
+                &[del],
+            );
+        }
+
+        if cancel.is_cancelled() {
+            return Err(X11InitError::Cancelled);
+        }
+        if let Err(err) = XprotoExt::map_window(&conn, win_id) {
+            return Err(X11InitError::FlushFailed(err.to_string()));
+        }
+        // R6-P1-04: Never discard initial window-map flush failures!
+        if let Err(err) = conn.flush() {
+            return Err(X11InitError::FlushFailed(err.to_string()));
+        }
+
+        Ok(X11WindowSetup {
+            conn,
+            screen_num,
+            win_id,
+            gc_id,
+            cur_w,
+            cur_h,
+            wm_delete,
+            net_wm_state,
+            net_wm_state_fullscreen,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        window_title: String,
+        initial_size: (u32, u32),
+        session_handle: Arc<ViewerSessionHandle>,
+        mut event_rx: ViewerEventReceiver,
+        emitter: StdoutEmitter,
+        clipboard_sync: WindowClipboardSync,
+        cancel: CancellationToken,
+        rt_handle: tokio::runtime::Handle,
+    ) -> anyhow::Result<()> {
+        // R6-P1-09 & R7-P1-02: Anchor ONE shared absolute `exit_deadline` the exact instant
+        // cancellation fires (even mid-init or during stalled live X11 I/O), check `cancel`
+        // BEFORE touching X11, and run ALL blocking X11 setup & live I/O cancelably so total
+        // parent-death exit stays strictly within `PARENT_DEATH_EXIT_BUDGET` (<= 450 ms)!
+        let exit_tracker = ExitDeadlineTracker::start(&cancel, &rt_handle);
+        let mut mod_tracker = ModifierKeyTracker::new();
+        let mut x11_connection_lost = false;
+        let mut exit_fallback_detail = "exited";
+
+        if cancel.is_cancelled() {
+            return run_shutdown_and_finalize_within_deadline(
+                &session_handle,
+                &rt_handle,
+                &mut event_rx,
+                &emitter,
+                Some(&clipboard_sync),
+                None,
+                "parent_eof",
+                exit_tracker.exit_deadline(),
+            );
+        }
+
+        let cancel_init = cancel.clone();
+        let setup = match run_blocking_cancelable(&cancel, None, &rt_handle, move || {
+            init_x11_window(window_title, initial_size, cancel_init)
+        }) {
+            CancelableOpOutcome::Completed(Ok(s)) => s,
+            CancelableOpOutcome::Cancelled
+            | CancelableOpOutcome::TimedOut
+            | CancelableOpOutcome::Completed(Err(X11InitError::Cancelled)) => {
+                return run_shutdown_and_finalize_within_deadline(
+                    &session_handle,
+                    &rt_handle,
+                    &mut event_rx,
+                    &emitter,
+                    Some(&clipboard_sync),
+                    None,
+                    "parent_eof",
+                    exit_tracker.exit_deadline(),
+                );
+            }
+            CancelableOpOutcome::Completed(Err(X11InitError::NoDisplay)) => {
+                emitter.emit(&ViewerStdoutEvent::error(
+                    "no_display",
+                    "unable to connect to X11 DISPLAY; use --headless-test in displayless CI",
+                ));
+                let _ = run_shutdown_and_finalize_within_deadline(
+                    &session_handle,
+                    &rt_handle,
+                    &mut event_rx,
+                    &emitter,
+                    Some(&clipboard_sync),
+                    None,
+                    "no_display",
+                    exit_tracker.exit_deadline(),
+                );
+                return Err(anyhow::anyhow!("unable to connect to X11 DISPLAY"));
+            }
+            CancelableOpOutcome::Completed(Err(X11InitError::WindowCreateFailed(msg))) => {
+                emitter.emit(&ViewerStdoutEvent::error("window_create_failed", msg));
+                let _ = run_shutdown_and_finalize_within_deadline(
+                    &session_handle,
+                    &rt_handle,
+                    &mut event_rx,
+                    &emitter,
+                    Some(&clipboard_sync),
+                    None,
+                    "window_create_failed",
+                    exit_tracker.exit_deadline(),
+                );
+                return Err(anyhow::anyhow!("{msg}"));
+            }
+            CancelableOpOutcome::Completed(Err(X11InitError::FlushFailed(err_msg))) => {
+                // R6-P1-04: Handle initial window-map flush error identically to live flushes!
+                handle_x11_flush_failure(
+                    &err_msg,
+                    &mut mod_tracker,
+                    || session_handle.notify_focus_lost(),
+                    &emitter,
+                    &mut x11_connection_lost,
+                    &mut exit_fallback_detail,
+                    &cancel,
+                );
+                let final_res = run_shutdown_and_finalize_within_deadline(
+                    &session_handle,
+                    &rt_handle,
+                    &mut event_rx,
+                    &emitter,
+                    Some(&clipboard_sync),
+                    None,
+                    exit_fallback_detail,
+                    exit_tracker.exit_deadline(),
+                );
+                return if final_res.is_ok() {
+                    Err(anyhow::anyhow!("X11 display connection lost: {err_msg}"))
+                } else {
+                    final_res
+                };
+            }
+        };
+
+        let X11WindowSetup {
+            conn,
+            screen_num,
+            win_id,
+            gc_id,
+            mut cur_w,
+            mut cur_h,
+            wm_delete,
+            net_wm_state,
+            net_wm_state_fullscreen,
+        } = setup;
+        let conn = Arc::new(conn);
+        let screen_root = conn.setup().roots[screen_num].root;
+        let screen_root_depth = conn.setup().roots[screen_num].root_depth;
+        let mut x11_io = match CancelableIoWorker::new("mh-viewer-x11-io", cancel.clone(), &rt_handle) {
+            Ok(worker) => worker,
+            Err(err) => {
+                // R8-P1-02: Treat worker creation failure as a terminal initialization error
+                // and enter bounded shutdown instead of falling back to unbounded blocking I/O.
+                let msg = format!("failed to spawn cancelable X11 I/O worker: {err}");
+                emitter.emit(&ViewerStdoutEvent::error("window_create_failed", &msg));
+                cancel.cancel();
+                let final_res = run_shutdown_and_finalize_within_deadline(
+                    &session_handle,
+                    &rt_handle,
+                    &mut event_rx,
+                    &emitter,
+                    Some(&clipboard_sync),
+                    None,
+                    "window_create_failed",
+                    exit_tracker.exit_deadline(),
+                );
+                return if final_res.is_ok() {
+                    Err(anyhow::anyhow!("{msg}"))
+                } else {
+                    final_res
+                };
+            }
+        };
+
+        let mut compositor = RgbaCompositor::new();
+        let mut scratch_xrgb: Vec<u32> = Vec::new();
+        let mut scratch_bgrx: Vec<u8> = Vec::new();
+        let mut dirty = false;
+        let mut present_ms: Option<f64> = None;
+        let mut x11_window_destroyed = false;
+
+        loop {
+            // R3-P1-13: ALWAYS drain lifecycle events BEFORE checking `cancel.is_cancelled()`!
+            if matches!(
+                drain_viewer_events_bounded(
+                    &mut event_rx,
+                    &mut compositor,
+                    &mut dirty,
+                    &mut present_ms,
+                    &emitter,
+                    &clipboard_sync,
+                ),
+                EventDrainOutcome::Terminate
+            ) {
+                cancel.cancel();
+                break;
+            }
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            // Bound X11 event batching per tick so continuous pointer motion cannot starve
+            // cancellation checks or frame presentation.
+            for _ in 0..64 {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let xev = match classify_x11_poll(conn.poll_for_event(), win_id) {
+                    X11PollOutcome::Empty => break,
+                    X11PollOutcome::Event(ev) => *ev,
+                    X11PollOutcome::WindowDestroyed => {
+                        // R5-P1-04: Window destruction immediately emits FocusLost and triggers
+                        // clean shutdown so held-key heartbeats stop and remote inputs release!
+                        mod_tracker.clear();
+                        session_handle.notify_focus_lost();
+                        x11_window_destroyed = true;
+                        exit_fallback_detail = "window_destroyed";
+                        cancel.cancel();
+                        break;
+                    }
+                    X11PollOutcome::ConnectionLost(err_msg) => {
+                        // R5-P1-04: X11 display connection loss immediately emits FocusLost,
+                        // reports error, and triggers clean shutdown!
+                        mod_tracker.clear();
+                        session_handle.notify_focus_lost();
+                        emitter.emit(&ViewerStdoutEvent::error(
+                            "x11_connection_lost",
+                            format!("X11 display connection lost: {err_msg}"),
+                        ));
+                        x11_connection_lost = true;
+                        exit_fallback_detail = "x11_connection_lost";
+                        cancel.cancel();
+                        break;
+                    }
+                };
+                match xev {
+                    XEvent::ClientMessage(cm) if Some(cm.data.as_data32()[0]) == wm_delete => {
+                        mod_tracker.clear();
+                        session_handle.notify_focus_lost();
+                        cancel.cancel();
+                        break;
+                    }
+                    XEvent::FocusIn(_) => {
+                        session_handle.notify_focus_gained();
+                    }
+                    XEvent::FocusOut(_) => {
+                        mod_tracker.clear();
+                        session_handle.notify_focus_lost();
+                    }
+                    XEvent::KeyPress(k) => {
+                        if let Some(hid) = x11_keycode_to_hid(k.detail) {
+                            mod_tracker.sync_x11_pre_event_state(x11_state_to_mods(k.state), None);
+                            let mods = mod_tracker.on_key(hid, true);
+                            if session_handle.is_escape_hotkey(hid, mods) {
+                                // R6-P1-04 & R7-P1-02: Run escape-hotkey ungrab + flush through
+                                // the cancelable X11 I/O worker so a stalled display breaks out
+                                // immediately on parent-death `cancel` AND flush errors invoke
+                                // `handle_x11_flush_failure` BEFORE `notify_key_event`!
+                                let conn_io = conn.clone();
+                                match execute_cancelable_x11_live_op(
+                                    &mut x11_io,
+                                    move || {
+                                        let res = flush_x11_escape_hotkey(
+                                            conn_io.as_ref(),
+                                            win_id,
+                                            screen_root,
+                                            net_wm_state,
+                                            net_wm_state_fullscreen,
+                                        );
+                                        ((), res)
+                                    },
+                                    &mut mod_tracker,
+                                    || session_handle.notify_focus_lost(),
+                                    &emitter,
+                                    &mut x11_connection_lost,
+                                    &mut exit_fallback_detail,
+                                    &cancel,
+                                ) {
+                                    X11LiveOpOutcome::Ok(()) => {}
+                                    X11LiveOpOutcome::FlushError(())
+                                    | X11LiveOpOutcome::Cancelled => break,
+                                }
+                            }
+                            session_handle.notify_key_event(hid, true, mods);
+                        }
+                    }
+                    XEvent::KeyRelease(k) => {
+                        if let Some(hid) = x11_keycode_to_hid(k.detail) {
+                            mod_tracker
+                                .sync_x11_pre_event_state(x11_state_to_mods(k.state), Some(hid));
+                            let mods = mod_tracker.on_key(hid, false);
+                            session_handle.notify_key_event(hid, false, mods);
+                        }
+                    }
+                    XEvent::MotionNotify(m) => {
+                        let (fw, fh) = compositor.dimensions();
+                        let map = ViewportMapping::compute(cur_w as u32, cur_h as u32, fw, fh);
+                        if let Some((nx, ny)) =
+                            map.window_to_remote_norm(m.event_x as f32, m.event_y as f32)
+                        {
+                            session_handle.notify_mouse_move(nx, ny, 0);
+                        }
+                    }
+                    XEvent::ButtonPress(b) => {
+                        if let Some(btn) = map_x11_button(b.detail) {
+                            let (fw, fh) = compositor.dimensions();
+                            let map = ViewportMapping::compute(cur_w as u32, cur_h as u32, fw, fh);
+                            if let Some((nx, ny)) =
+                                map.window_to_remote_norm(b.event_x as f32, b.event_y as f32)
+                            {
+                                session_handle.notify_mouse_button(btn, true, nx, ny, 0);
+                            }
+                        }
+                    }
+                    XEvent::ButtonRelease(b) => {
+                        if let Some(btn) = map_x11_button(b.detail) {
+                            let (fw, fh) = compositor.dimensions();
+                            let map = ViewportMapping::compute(cur_w as u32, cur_h as u32, fw, fh);
+                            if let Some((nx, ny)) =
+                                map.window_to_remote_norm(b.event_x as f32, b.event_y as f32)
+                            {
+                                session_handle.notify_mouse_button(btn, false, nx, ny, 0);
+                            }
+                        }
+                    }
+                    XEvent::ConfigureNotify(cfg) if cfg.width != cur_w || cfg.height != cur_h => {
+                        cur_w = cfg.width.max(1);
+                        cur_h = cfg.height.max(1);
+                        dirty = true;
+                        session_handle.enqueue_control(ControlOutMsg::Resolution {
+                            mode: ResolutionMode::Fit,
+                            width: Some(cur_w as u32),
+                            height: Some(cur_h as u32),
+                        });
+                    }
+                    XEvent::Expose(_) => {
+                        dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            if cancel.is_cancelled() {
+                break;
+            }
+            if matches!(
+                drain_viewer_events_bounded(
+                    &mut event_rx,
+                    &mut compositor,
+                    &mut dirty,
+                    &mut present_ms,
+                    &emitter,
+                    &clipboard_sync,
+                ),
+                EventDrainOutcome::Terminate
+            ) {
+                cancel.cancel();
+                break;
+            }
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            if dirty && screen_root_depth >= 24 {
+                let t0 = Instant::now();
+                let w = cur_w as usize;
+                let h = cur_h as usize;
+                scratch_xrgb.resize(w * h, 0);
+                compositor.blit_scaled_xrgb(&mut scratch_xrgb, cur_w as u32, cur_h as u32);
+                scratch_bgrx.resize(w * h * 4, 0);
+                for (px, dst) in scratch_xrgb.iter().zip(scratch_bgrx.chunks_exact_mut(4)) {
+                    dst[0] = (*px & 0xFF) as u8;
+                    dst[1] = ((*px >> 8) & 0xFF) as u8;
+                    dst[2] = ((*px >> 16) & 0xFF) as u8;
+                    dst[3] = 0xFF;
+                }
+                // R7-P1-02: Execute blocking `put_image` strips + `conn.flush()` on the
+                // persistent cancelable X11 I/O worker so parent-death `cancel` breaks out
+                // immediately if the X11 display stalls mid-presentation!
+                let buf = std::mem::take(&mut scratch_bgrx);
+                let conn_io = conn.clone();
+                let cancel_io = cancel.clone();
+                match execute_cancelable_x11_live_op(
+                    &mut x11_io,
+                    move || {
+                        let res = present_x11_bgrx_strips(
+                            conn_io.as_ref(),
+                            win_id,
+                            gc_id,
+                            cur_w,
+                            cur_h,
+                            screen_root_depth,
+                            &buf,
+                            &cancel_io,
+                        );
+                        (buf, res)
+                    },
+                    &mut mod_tracker,
+                    || session_handle.notify_focus_lost(),
+                    &emitter,
+                    &mut x11_connection_lost,
+                    &mut exit_fallback_detail,
+                    &cancel,
+                ) {
+                    X11LiveOpOutcome::Ok(returned_buf) => {
+                        scratch_bgrx = returned_buf;
+                        ewma_present_ms(&mut present_ms, t0.elapsed());
+                        dirty = false;
+                    }
+                    X11LiveOpOutcome::FlushError(_) | X11LiveOpOutcome::Cancelled => {
+                        break;
+                    }
+                }
+            }
+
+            if cancel.is_cancelled() {
+                break;
+            }
+            x11_io.sleep_or_cancel(Duration::from_millis(8));
+        }
+
+        // Single bounded shutdown coordinator enforces ONE shared absolute `exit_deadline`
+        // (`anchor + PARENT_DEATH_EXIT_BUDGET <= 450 ms`) across session shutdown, deadline-bounded
+        // terminal lifecycle drain, confirmed stdout `Closed` flush, and optional X11 teardown
+        // (R5-P1-12, R5-P1-13, R6-P1-09, R7-P1-02)!
+        let exit_deadline = exit_tracker.exit_deadline();
+        let was_cancelled = cancel.is_cancelled();
+        let final_res = run_shutdown_and_finalize_within_deadline(
+            &session_handle,
+            &rt_handle,
+            &mut event_rx,
+            &emitter,
+            Some(&clipboard_sync),
+            present_ms,
+            exit_fallback_detail,
+            exit_deadline,
+        );
+        // R6-P1-09 & R7-P1-02: Skip blocking X11 `destroy_window + conn.flush()` on cancel/
+        // connection-loss/window-destroyed (process exit closes the X11 fd cleanly), and bound
+        // any remaining cleanup strictly inside `exit_deadline` (<= 450 ms)!
+        let _ = run_x11_teardown_within_deadline(
+            exit_deadline,
+            was_cancelled || cancel.is_cancelled() || x11_connection_lost || x11_window_destroyed,
+            move || {
+                let _ = XprotoExt::destroy_window(conn.as_ref(), win_id);
+                let _ = conn.flush();
+            },
+        );
+        if x11_connection_lost && final_res.is_ok() {
+            Err(anyhow::anyhow!("X11 display connection lost"))
+        } else {
+            final_res
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshharbor_rc_viewer_core::clipboard::{ClipboardSessionRegistry, InMemoryClipboardBridge};
+    use meshharbor_rc_viewer_core::input_state::{
+        EscapeHotkey, InputFocusState, InputStateMachine,
+    };
+
+    #[test]
+    fn x11_evdev_hid_mapping_and_independent_left_right_modifier_tracking_trigger_escape_hotkey() {
+        // X11 evdev keycodes = linux_evdev + 8:
+        // LeftCtrl = 29 + 8 = 37 -> HID 224, RightCtrl = 97 + 8 = 105 -> HID 228
+        // LeftShift = 42 + 8 = 50 -> HID 225, RightShift = 54 + 8 = 62 -> HID 229
+        // LeftAlt = 56 + 8 = 64 -> HID 226
+        // Q = 16 + 8 = 24 -> HID 20
+        assert_eq!(x11_keycode_to_hid(37), Some(224));
+        assert_eq!(x11_keycode_to_hid(105), Some(228));
+        assert_eq!(x11_keycode_to_hid(50), Some(225));
+        assert_eq!(x11_keycode_to_hid(62), Some(229));
+        assert_eq!(x11_keycode_to_hid(64), Some(226));
+        assert_eq!(x11_keycode_to_hid(24), Some(20));
+        assert_eq!(x11_keycode_to_hid(38), Some(4)); // 'A' = evdev 30 + 8 = 38
+
+        // Left & right physical modifiers track independently: releasing Left Ctrl while
+        // Right Ctrl stays held MUST preserve MOD_CTRL!
+        let mut tracker = ModifierKeyTracker::new();
+        assert_eq!(tracker.on_key(224, true), MOD_CTRL);
+        assert_eq!(tracker.on_key(228, true), MOD_CTRL);
+        assert_eq!(tracker.on_key(224, false), MOD_CTRL);
+        assert_eq!(tracker.on_key(228, false), 0);
+
+        assert_eq!(tracker.on_key(225, true), MOD_SHIFT);
+        assert_eq!(tracker.on_key(229, true), MOD_SHIFT);
+        assert_eq!(tracker.on_key(229, false), MOD_SHIFT);
+        assert_eq!(tracker.on_key(225, false), 0);
+
+        let mut sm = InputStateMachine::new(
+            Permissions::VIEW | Permissions::INPUT,
+            EscapeHotkey::default(),
+        );
+        sm.on_focus_gained();
+        sm.on_enter_fullscreen();
+
+        for kc in [37u8, 50, 64] {
+            let hid = x11_keycode_to_hid(kc).unwrap();
+            let mods = tracker.on_key(hid, true);
+            let tr = sm.on_key_event(hid, true, mods);
+            assert!(!tr.escaped_capture);
+            assert_eq!(tr.outbound.len(), 1);
+        }
+        assert_eq!(tracker.mask(), MOD_CTRL | MOD_SHIFT | MOD_ALT);
+
+        // Press 'Q' while Ctrl+Alt+Shift held -> intercepts locally and releases all 3 held modifiers!
+        let q_hid = x11_keycode_to_hid(24).unwrap();
+        let esc = sm.on_key_event(q_hid, true, tracker.mask());
+        assert!(esc.escaped_capture);
+        assert_eq!(sm.state(), InputFocusState::Focused);
+        assert_eq!(esc.outbound.len(), 3);
+        assert!(sm.held_keys().is_empty());
+        // Releasing 'Q' MUST be suppressed locally (never forwarded to remote)!
+        assert!(sm.on_key_event(q_hid, false, tracker.mask()).outbound.is_empty());
+    }
+
+    #[tokio::test]
+    async fn window_clipboard_sync_applies_remote_without_echo_survives_backpressure_and_handles_a_b_a() {
+        let bridge = Arc::new(InMemoryClipboardBridge::new());
+        let registry = ClipboardSessionRegistry::new();
+        let (tx, mut handle) = registry.register("agent-clip");
+        let guard = Arc::new(ClipboardWatcherGuard::new());
+        let cancel = CancellationToken::new();
+
+        let sync = WindowClipboardSync::start(
+            bridge.clone(),
+            tx.clone(),
+            guard.clone(),
+            true,
+            cancel.clone(),
+            &tokio::runtime::Handle::current(),
+        );
+
+        // 1. Remote text written to OS bridge must NOT echo back to outbound channel!
+        sync.apply_remote_text("remote-hello\r\nline2");
+        sync.wait_idle(Duration::from_secs(1));
+        assert_eq!(bridge.current().as_deref(), Some("remote-hello\nline2"));
+        assert_eq!(bridge.write_count(), 1);
+
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            handle.rx.try_recv().is_err(),
+            "remote clipboard write must not echo back"
+        );
+
+        // 2. Genuine local edit on OS bridge MUST be picked up and forwarded!
+        bridge.set_local("copy-A\r\n");
+        let ev = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv())
+            .await
+            .expect("watcher should forward local clipboard edit")
+            .expect("channel open");
+        match ev {
+            ClipboardOutboundEvent::WriteText { text, .. } => {
+                assert_eq!(text, "copy-A\n");
+                assert!(handle.accept_local_change(&text));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 3. Remote applies "copy-B", then user copies "copy-A" again -> MUST NOT be suppressed!
+        sync.apply_remote_text("copy-B");
+        sync.wait_idle(Duration::from_secs(1));
+        handle.note_remote_applied("copy-B");
+        bridge.set_local("copy-A\n");
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv())
+            .await
+            .expect("A -> B -> A local copy must be forwarded")
+            .expect("channel open");
+        match ev2 {
+            ClipboardOutboundEvent::WriteText { text, .. } => {
+                assert_eq!(text, "copy-A\n");
+                assert!(handle.should_send_local(&text));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 4. Fill outbound channel to capacity to simulate backpressure -> watcher MUST coalesce
+        //    & retry once drained instead of exiting permanently!
+        for i in 0..64 {
+            let _ = tx.try_send_checked(ClipboardOutboundEvent::ReadRequest { req_id: i });
+        }
+        bridge.set_local("coalesced-under-backpressure");
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(guard.is_active(), "watcher must NOT exit on channel Full backpressure");
+        // Drain channel -> coalesced local update arrives automatically!
+        while handle.rx.try_recv().is_ok() {}
+        let ev3 = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv())
+            .await
+            .expect("watcher must deliver retained copy after backpressure clears")
+            .expect("channel open");
+        match ev3 {
+            ClipboardOutboundEvent::WriteText { text, .. } => {
+                assert_eq!(text, "coalesced-under-backpressure");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        cancel.cancel();
+        drop(sync);
+        assert!(!guard.is_active());
+    }
+
+    #[test]
+    fn failed_remote_clipboard_write_does_not_commit_applied_digest_and_worker_never_holds_lock_across_os_call() {
+        struct BlockingFailingBridge {
+            cur: parking_lot::Mutex<Option<String>>,
+            delay: Duration,
+        }
+        impl ClipboardBridge for BlockingFailingBridge {
+            fn read_text(&self) -> meshharbor_rc_viewer_core::Result<Option<String>> {
+                Ok(self.cur.lock().clone())
+            }
+            fn write_text(&self, _text: &str) -> meshharbor_rc_viewer_core::Result<()> {
+                std::thread::sleep(self.delay);
+                Err(ViewerError::Clipboard("simulated OS write failure".into()))
+            }
+        }
+
+        let bridge = Arc::new(BlockingFailingBridge {
+            cur: parking_lot::Mutex::new(Some("initial".into())),
+            delay: Duration::from_millis(120),
+        });
+        let registry = ClipboardSessionRegistry::new();
+        let (tx, _handle) = registry.register("agent-fail-write");
+        let guard = Arc::new(ClipboardWatcherGuard::new());
+        let cancel = CancellationToken::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sync = WindowClipboardSync::start(
+            bridge,
+            tx,
+            guard,
+            true,
+            cancel.clone(),
+            rt.handle(),
+        );
+        // Wait briefly for initial digest snapshot to finish.
+        std::thread::sleep(Duration::from_millis(30));
+        let before = sync.state.lock().unwrap().applied_digest.clone();
+
+        // P2 #19: apply_remote_text MUST return immediately without blocking UI thread
+        // AND state mutex MUST stay unlocked while bridge.write_text sleeps 120ms!
+        let t0 = Instant::now();
+        sync.apply_remote_text("failed-remote-text");
+        assert!(
+            t0.elapsed() < Duration::from_millis(30),
+            "apply_remote_text must not block UI thread during slow OS write"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        // Trying to acquire state mutex while OS write is sleeping MUST succeed immediately!
+        assert!(
+            sync.state.try_lock().is_ok(),
+            "shared clipboard mutex must NOT be held across blocking OS write_text"
+        );
+
+        sync.wait_idle(Duration::from_secs(2));
+        let after = sync.state.lock().unwrap().applied_digest.clone();
+        assert_eq!(
+            before, after,
+            "applied_digest must NOT advance to failed remote digest when bridge.write_text fails"
+        );
+
+        // R3-P1-10: rollback_failed_local_digest clears matching applied_digest so
+        // local clipboard text is never permanently suppressed after terminal retry failure!
+        if let Some(ref d) = after {
+            sync.rollback_failed_local_digest(d);
+            assert!(sync.state.lock().unwrap().applied_digest.is_none());
+        }
+        cancel.cancel();
+    }
+
+    #[test]
+    fn terminal_lifecycle_events_are_drained_even_when_cancel_is_already_set() {
+        // R3-P1-13 regression test!
+        use std::io::Write;
+        let shared = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        struct BufWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let emitter = StdoutEmitter::from_writer(BufWriter(shared.clone()));
+        let (ev_tx, mut ev_rx) = meshharbor_rc_viewer_core::session::ViewerEventSender::channel();
+        let cancel = CancellationToken::new();
+
+        // Simulate session publishing Error + Closed AND immediately cancelling the root token!
+        ev_tx.send_lifecycle(ViewerEvent::Error {
+            code: "half_open_silence_timeout".into(),
+            message: "no media".into(),
+        });
+        ev_tx.send_lifecycle(ViewerEvent::State {
+            state: ViewerState::Closed,
+            detail: "half_open_silence_timeout".into(),
+        });
+        cancel.cancel();
+
+        // Even though `cancel.is_cancelled() == true`, draining lifecycle events emits BOTH
+        // the Error and the real Closed reason, and marks `has_emitted_closed() == true` so
+        // `main.rs` NEVER overwrites it with generic `"exited"`!
+        assert!(cancel.is_cancelled());
+        drain_all_lifecycle_events(&mut ev_rx, &emitter, None, None);
+        assert!(emitter.has_queued_closed());
+        emitter
+            .finish_and_flush(Duration::from_millis(500))
+            .expect("flush must succeed");
+        assert!(emitter.has_emitted_closed());
+
+        let output = String::from_utf8(shared.lock().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = output
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["event"], "error");
+        assert_eq!(lines[0]["code"], "half_open_silence_timeout");
+        assert_eq!(lines[1]["event"], "state");
+        assert_eq!(lines[1]["state"], "closed");
+        assert_eq!(lines[1]["detail"], "half_open_silence_timeout");
+    }
+
+    #[test]
+    fn final_lifecycle_drain_is_unbounded_past_1024_backlog_and_flushes_real_closed_reason() {
+        // R4-P1-15 regression test: > 1,024 queued lifecycle events MUST NOT truncate the
+        // genuine terminal Closed reason or fall back to "exited"!
+        use std::io::Write;
+        let shared = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        struct BufWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let emitter = StdoutEmitter::from_writer(BufWriter(shared.clone()));
+        let (ev_tx, mut ev_rx) = meshharbor_rc_viewer_core::session::ViewerEventSender::channel();
+
+        // Enqueue 1,500 non-terminal lifecycle events ahead of the terminal Error + Closed!
+        for i in 0..1500u32 {
+            ev_tx.send_lifecycle(ViewerEvent::State {
+                state: ViewerState::Connected,
+                detail: format!("backlog-{i}"),
+            });
+        }
+        ev_tx.send_lifecycle(ViewerEvent::Error {
+            code: "video_stream_stalled".into(),
+            message: "no frames".into(),
+        });
+        ev_tx.send_lifecycle(ViewerEvent::State {
+            state: ViewerState::Closed,
+            detail: "video_stream_stalled".into(),
+        });
+        drop(ev_tx);
+
+        // Unbounded drain + synchronous flush BEFORE exit delivers the genuine Closed reason
+        // and NEVER substitutes the "exited" fallback!
+        drain_and_flush_terminal_events(&mut ev_rx, &emitter, None, None, "exited")
+            .expect("terminal Closed flush must succeed");
+        assert!(emitter.has_emitted_closed());
+
+        let output = String::from_utf8(shared.lock().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = output
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let closed_lines: Vec<&serde_json::Value> = lines
+            .iter()
+            .filter(|v| v["event"] == "state" && v["state"] == "closed")
+            .collect();
+        assert_eq!(closed_lines.len(), 1);
+        assert_eq!(closed_lines[0]["detail"], "video_stream_stalled");
+        assert!(
+            lines
+                .iter()
+                .any(|v| v["event"] == "error" && v["code"] == "video_stream_stalled"),
+            "terminal error behind >1024 backlog must be preserved and flushed"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "native-window-gtk")))]
+    #[test]
+    fn r5_p1_04_x11_connection_loss_and_destroy_notify_release_held_inputs_and_cancel() {
+        use x11rb::protocol::Event as XEvent;
+        use x11rb::protocol::xproto::DestroyNotifyEvent;
+
+        let our_win: u32 = 42;
+        let other_win: u32 = 99;
+
+        // 1. Ok(None) is an empty event queue -> NOT an error!
+        assert!(matches!(
+            x11_backend::classify_x11_poll::<&str>(Ok(None), our_win),
+            x11_backend::X11PollOutcome::Empty
+        ));
+
+        // 2. Err(_) is X11 connection loss (strictly distinct from Ok(None))!
+        assert!(matches!(
+            x11_backend::classify_x11_poll(Err("x11 connection reset"), our_win),
+            x11_backend::X11PollOutcome::ConnectionLost(ref msg) if msg == "x11 connection reset"
+        ));
+
+        // 3. DestroyNotify for OUR window triggers WindowDestroyed; other windows do NOT!
+        let destroy_ours = XEvent::DestroyNotify(DestroyNotifyEvent {
+            response_type: 17,
+            sequence: 1,
+            event: our_win,
+            window: our_win,
+        });
+        assert!(matches!(
+            x11_backend::classify_x11_poll::<&str>(Ok(Some(destroy_ours)), our_win),
+            x11_backend::X11PollOutcome::WindowDestroyed
+        ));
+
+        let destroy_other = XEvent::DestroyNotify(DestroyNotifyEvent {
+            response_type: 17,
+            sequence: 2,
+            event: our_win,
+            window: other_win,
+        });
+        assert!(matches!(
+            x11_backend::classify_x11_poll::<&str>(Ok(Some(destroy_other)), our_win),
+            x11_backend::X11PollOutcome::Event(_)
+        ));
+
+        // 4. Verify FocusLost immediately releases held keys & clears heartbeat held_keys!
+        let mut sm = InputStateMachine::new(
+            Permissions::VIEW | Permissions::INPUT,
+            EscapeHotkey::default(),
+        );
+        let mut mod_tracker = ModifierKeyTracker::new();
+        sm.on_focus_gained();
+        let mods = mod_tracker.on_key(224, true);
+        let _ = sm.on_key_event(224, true, mods);
+        let _ = sm.on_key_event(4, true, mods);
+        assert_eq!(sm.held_keys().len(), 2);
+
+        // Simulate X11 ConnectionLost / WindowDestroyed handler:
+        mod_tracker.clear();
+        let focus_lost = sm.on_focus_lost();
+        assert_eq!(focus_lost.outbound.len(), 2);
+        assert!(sm.held_keys().is_empty());
+        let hb = sm.next_heartbeat(1_000).expect("heartbeat");
+        match hb {
+            meshharbor_rc_viewer_core::datachannels::InputMsg::Heartbeat { held_keys, .. } => {
+                assert!(
+                    held_keys.is_none(),
+                    "R5-P1-04: held-key heartbeats must stop immediately after X11 loss/destroy"
+                );
+            }
+            other => panic!("expected Heartbeat, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn r5_p1_10_ui_clipboard_watcher_clears_pending_local_on_a_b_a_under_backpressure() {
+        // R5-P1-10 regression test: when local OS clipboard transitions A (synced) ->
+        // B (buffered in pending_local under channel Full backpressure) -> A (matches
+        // applied_digest), `pending_local` MUST be cleared so obsolete B NEVER flushes
+        // once channel capacity frees up!
+        let bridge = Arc::new(InMemoryClipboardBridge::new());
+        bridge.write_text("A").unwrap();
+        let reg = ClipboardSessionRegistry::new();
+        let (tx, mut handle) = reg.register("agent-r5-p1-10");
+        let guard = Arc::new(ClipboardWatcherGuard::new());
+        let cancel = CancellationToken::new();
+
+        let _sync = WindowClipboardSync::start(
+            bridge.clone(),
+            tx.clone(),
+            guard,
+            true,
+            cancel.clone(),
+            &tokio::runtime::Handle::current(),
+        );
+
+        // Wait for startup snapshot ("A" -> applied_digest = sha256("A")).
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Saturate outbound clipboard channel completely (`TrySendError::Full`).
+        for i in 0..128u64 {
+            let _ = tx.try_send_checked(ClipboardOutboundEvent::ReadRequest { req_id: i });
+        }
+
+        // User copies B while channel is full -> watcher buffers B in `pending_local`.
+        bridge.write_text("B").unwrap();
+        tokio::time::sleep(Duration::from_millis(320)).await;
+
+        // User copies A again BEFORE channel frees -> `current_digest == applied_digest`
+        // MUST clear `pending_local`!
+        bridge.write_text("A").unwrap();
+        tokio::time::sleep(Duration::from_millis(320)).await;
+
+        // Now free all channel capacity and wait 2 poll intervals -> obsolete B MUST NEVER be sent!
+        while handle.rx.try_recv().is_ok() {}
+        let leaked = tokio::time::timeout(Duration::from_millis(600), handle.rx.recv()).await;
+        assert!(
+            leaked.is_err(),
+            "R5-P1-10: obsolete B must NEVER flush after local clipboard returned to A under backpressure, got {leaked:?}"
+        );
+        cancel.cancel();
+    }
+
+    #[test]
+    fn r5_p1_12_finalize_viewer_shutdown_propagates_error_and_emits_non_ordinary_closed_reason() {
+        // R5-P1-12 regression test: shutdown errors MUST propagate Err AND emit a
+        // non-ordinary `"shutdown_error: ..."` Closed reason + `error(shutdown_error)`
+        // (suppressing any ordinary `"cancelled"`/`"exited"` Closed detail)!
+        use std::io::Write;
+        let shared = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        struct BufWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let emitter = StdoutEmitter::from_writer(BufWriter(shared.clone()));
+        let (ev_tx, mut ev_rx) = meshharbor_rc_viewer_core::session::ViewerEventSender::channel();
+        // Simulate an ordinary Closed("cancelled") sitting in the queue when shutdown_and_wait fails.
+        ev_tx.send_lifecycle(ViewerEvent::State {
+            state: ViewerState::Closed,
+            detail: "cancelled".into(),
+        });
+        drop(ev_tx);
+
+        let res = finalize_viewer_shutdown(
+            Err(ViewerError::Timeout("shutdown release flush timed out".into())),
+            &mut ev_rx,
+            &emitter,
+            None,
+            None,
+            "exited",
+        );
+        assert!(
+            res.is_err(),
+            "R5-P1-12: shutdown_and_wait error must propagate Err to main.rs for non-zero exit code"
+        );
+        assert!(emitter.has_emitted_closed());
+
+        let output = String::from_utf8(shared.lock().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = output
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|v| v["event"] == "error" && v["code"] == "shutdown_error"),
+            "R5-P1-12: shutdown failure must emit structured shutdown_error event: {lines:?}"
+        );
+        let closed_lines: Vec<&serde_json::Value> = lines
+            .iter()
+            .filter(|v| v["event"] == "state" && v["state"] == "closed")
+            .collect();
+        assert_eq!(closed_lines.len(), 1);
+        let detail = closed_lines[0]["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with("shutdown_error:"),
+            "R5-P1-12: Closed detail must be non-ordinary shutdown_error reason, got {detail:?}"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "native-window-gtk")))]
+    #[test]
+    fn r6_p1_04_x11_flush_failures_at_map_and_escape_hotkey_emit_focus_lost_and_cancel() {
+        // R6-P1-04 regression test:
+        // Shared X11 flush-error handler (used by initial window-map flush, escape-hotkey
+        // ungrab flush, and presentation blit flush) MUST clear `mod_tracker`, emit
+        // `FocusLost`, emit `x11_connection_lost`, set flags, and cancel immediately!
+        use std::io::Write;
+        let shared = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        struct BufWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let emitter = StdoutEmitter::from_writer(BufWriter(shared.clone()));
+        let mut mod_tracker = ModifierKeyTracker::new();
+        mod_tracker.on_key(224, true); // Left Ctrl
+        mod_tracker.on_key(225, true); // Left Shift
+        assert_ne!(mod_tracker.mask(), 0);
+
+        let mut focus_lost_called = false;
+        let mut x11_connection_lost = false;
+        let mut exit_fallback_detail = "exited";
+        let cancel = CancellationToken::new();
+
+        x11_backend::handle_x11_flush_failure(
+            "broken X11 socket during escape-hotkey ungrab flush",
+            &mut mod_tracker,
+            || {
+                focus_lost_called = true;
+            },
+            &emitter,
+            &mut x11_connection_lost,
+            &mut exit_fallback_detail,
+            &cancel,
+        );
+
+        assert_eq!(mod_tracker.mask(), 0, "R6-P1-04: modifiers must be cleared");
+        assert!(focus_lost_called, "R6-P1-04: FocusLost must be emitted on X11 flush failure");
+        assert!(x11_connection_lost);
+        assert_eq!(exit_fallback_detail, "x11_connection_lost");
+        assert!(cancel.is_cancelled(), "R6-P1-04: cancel must trigger immediately on flush failure");
+
+        emitter.finish_and_flush(Duration::from_millis(200)).unwrap();
+        let output = String::from_utf8(shared.lock().clone()).unwrap();
+        assert!(
+            output.contains("\"code\":\"x11_connection_lost\"")
+                && output.contains("escape-hotkey ungrab flush"),
+            "R6-P1-04: structured x11_connection_lost error must be emitted, got {output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r6_p1_08_remote_apply_barrier_suppresses_stale_os_poll_until_remote_written_then_resumes() {
+        // R6-P1-08 regression test:
+        // 1. OS clipboard initially contains stale local text `"stale-pre-apply"`.
+        // 2. Coordinator receives newer remote text `"remote-winner"` -> increments
+        //    `remote_clipboard_pending_seq` BEFORE advancing `clipboard_epoch`, while UI has
+        //    not yet processed `ViewerEvent::ClipboardText`.
+        // 3. Multiple local watcher poll ticks execute while `pending_seq > applied_seq` ->
+        //    stale OS text MUST be suppressed (NEVER read/stamped with the new epoch!).
+        // 4. UI calls `sync.apply_remote_text("remote-winner")` -> worker writes to OS bridge,
+        //    updates `applied_digest`, and advances `remote_clipboard_applied_seq`.
+        // 5. Subsequent poll does NOT echo `"remote-winner"`, and a genuine later local copy
+        //    `"fresh-local-after-remote"` IS forwarded cleanly with the new epoch!
+        let bridge = Arc::new(InMemoryClipboardBridge::new());
+        bridge.set_local("initial-synced");
+        let registry = ClipboardSessionRegistry::new();
+        let (tx, mut handle) = registry.register("agent-r6-p1-08-ui");
+        let guard = Arc::new(ClipboardWatcherGuard::new());
+        let cancel = CancellationToken::new();
+
+        let sync = WindowClipboardSync::start(
+            bridge.clone(),
+            tx.clone(),
+            guard,
+            true,
+            cancel.clone(),
+            &tokio::runtime::Handle::current(),
+        );
+        // Let startup snapshot capture "initial-synced".
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Place stale unsent local text in OS clipboard right before coordinator receives remote!
+        bridge.set_local("stale-pre-apply");
+
+        // Coordinator raises remote-apply barrier BEFORE advancing `clipboard_epoch`!
+        let pending_seq = handle.begin_remote_apply();
+        assert_eq!(pending_seq, 1);
+        handle.note_remote_applied("remote-winner");
+        assert_eq!(handle.clipboard_epoch(), 1);
+        assert!(tx.remote_apply_pending());
+
+        // Wait past > 1 full poll interval (LOCAL_CLIPBOARD_POLL_INTERVAL = 250 ms) BEFORE UI
+        // calls `apply_remote_text` -> stale OS text MUST NOT be forwarded!
+        tokio::time::sleep(Duration::from_millis(360)).await;
+        assert!(
+            handle.rx.try_recv().is_err(),
+            "R6-P1-08: stale pre-apply OS text must NEVER be polled or stamped with new epoch while remote apply is pending"
+        );
+        assert!(tx.remote_apply_pending());
+
+        // Now UI applies the remote text -> OS bridge receives "remote-winner" and barrier opens!
+        sync.apply_remote_text("remote-winner");
+        sync.wait_idle(Duration::from_secs(1));
+        assert_eq!(bridge.current().as_deref(), Some("remote-winner"));
+        assert!(!tx.remote_apply_pending());
+        assert_eq!(tx.remote_clipboard_applied_seq(), 1);
+
+        // Next poll must NOT echo "remote-winner" back!
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            handle.rx.try_recv().is_err(),
+            "R6-P1-08: newly applied remote text must not echo back"
+        );
+
+        // Genuine new local copy after remote apply MUST be forwarded cleanly at epoch 1!
+        bridge.set_local("fresh-local-after-remote");
+        let (ev_epoch, ev) = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv_with_epoch())
+            .await
+            .expect("R6-P1-08: watcher must resume cleanly after remote apply completes")
+            .expect("channel open");
+        assert_eq!(ev_epoch, 1);
+        match ev {
+            ClipboardOutboundEvent::WriteText { text, .. } => {
+                assert_eq!(text, "fresh-local-after-remote");
+            }
+            other => panic!("unexpected clipboard event: {other:?}"),
+        }
+
+        cancel.cancel();
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "native-window-gtk")))]
+    #[tokio::test]
+    async fn r6_p1_09_x11_cancel_before_and_during_stalled_startup_and_teardown_respects_450ms_sla() {
+        // R6-P1-09 regression test:
+        // 1. Combined budget invariant: shutdown + stdout flush <= PARENT_DEATH_EXIT_BUDGET (450 ms).
+        assert!(
+            WINDOW_SHUTDOWN_WAIT + STDOUT_FINAL_FLUSH_TIMEOUT <= PARENT_DEATH_EXIT_BUDGET,
+            "combined shutdown + flush budget must fit inside 450 ms exit SLA"
+        );
+
+        let rt_handle = tokio::runtime::Handle::current();
+
+        // 2. Pre-cancelled token immediately short-circuits X11 startup without running op!
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_bg = ran.clone();
+        let pre_out = x11_backend::run_blocking_cancelable(
+            &pre_cancel,
+            None,
+            &rt_handle,
+            move || {
+                ran_bg.store(true, Ordering::Release);
+                42u32
+            },
+        );
+        assert_eq!(pre_out, x11_backend::CancelableOpOutcome::Cancelled);
+        assert!(
+            !ran.load(Ordering::Acquire),
+            "R6-P1-09: pre-cancelled startup must not execute blocking X11 setup"
+        );
+
+        // 3. Stalled synchronous X11 startup (e.g. hung `intern_atom().reply()` sleeping 5s)
+        //    aborts promptly on parent-death cancel strictly inside the 450 ms SLA!
+        let mid_cancel = CancellationToken::new();
+        let c_trig = mid_cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            c_trig.cancel();
+        });
+        let t0 = Instant::now();
+        let mid_out = x11_backend::run_blocking_cancelable(
+            &mid_cancel,
+            None,
+            &rt_handle,
+            || {
+                std::thread::sleep(Duration::from_secs(5));
+                99u32
+            },
+        );
+        let startup_abort_elapsed = t0.elapsed();
+        assert_eq!(mid_out, x11_backend::CancelableOpOutcome::Cancelled);
+        assert!(
+            startup_abort_elapsed < Duration::from_millis(120),
+            "R6-P1-09: stalled X11 startup must abort immediately on cancel (took {startup_abort_elapsed:?})"
+        );
+
+        // 4. Stalled final X11 teardown flush (5s hang):
+        //    (a) Skipped with ~0 ms delay when `skip_flush == true` (cancel/parent-death);
+        //    (b) Strictly capped inside remaining 450 ms budget when `skip_flush == false`;
+        //    (c) Skipped with ~0 ms delay when 450 ms budget is already exhausted!
+        let t_skip = Instant::now();
+        let skipped = x11_backend::run_x11_teardown_within_budget(
+            t_skip,
+            PARENT_DEATH_EXIT_BUDGET,
+            true,
+            || std::thread::sleep(Duration::from_secs(5)),
+        );
+        assert!(!skipped);
+        assert!(
+            t_skip.elapsed() < Duration::from_millis(20),
+            "R6-P1-09: cancelled teardown must skip blocking X11 flush immediately"
+        );
+
+        let t_cap = Instant::now();
+        let completed = x11_backend::run_x11_teardown_within_budget(
+            t_cap,
+            PARENT_DEATH_EXIT_BUDGET,
+            false,
+            || std::thread::sleep(Duration::from_secs(5)),
+        );
+        assert!(!completed);
+        assert!(
+            t_cap.elapsed() < Duration::from_millis(100),
+            "R6-P1-09: hung final X11 flush must remain strictly bounded inside 450 ms SLA (took {:?})",
+            t_cap.elapsed()
+        );
+
+        let t_exhausted = Instant::now() - Duration::from_millis(450);
+        let t_check = Instant::now();
+        let exhausted = x11_backend::run_x11_teardown_within_budget(
+            t_exhausted,
+            PARENT_DEATH_EXIT_BUDGET,
+            false,
+            || std::thread::sleep(Duration::from_secs(5)),
+        );
+        assert!(!exhausted);
+        assert!(
+            t_check.elapsed() < Duration::from_millis(20),
+            "R6-P1-09: teardown with exhausted 450 ms budget must skip X11 flush immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn r7_p1_01_transient_remote_clipboard_write_failure_recovers_via_backoff_and_resumes_local_sync() {
+        // R7-P1-01 (a) regression test:
+        // 1. Coordinator raises shared remote-apply barrier (`pending_seq = 1`) and advances
+        //    `clipboard_epoch = 1` while stale local text sits in the OS clipboard.
+        // 2. First 2 `bridge.write_text()` calls fail transiently; worker retains & retries with
+        //    bounded exponential backoff (40 ms -> 100 ms) while keeping the barrier raised so
+        //    stale pre-remote OS text is NEVER broadcast back.
+        // 3. 3rd `bridge.write_text()` attempt succeeds -> OS bridge gets remote text,
+        //    `applied_digest` commits, `remote_clipboard_applied_seq` advances to 1 (barrier clears).
+        // 4. Subsequent poll does NOT echo remote text, and a genuine later local copy transmits
+        //    cleanly at `epoch == 1`!
+        use std::sync::atomic::AtomicUsize;
+
+        struct TransientFailBridge {
+            cur: parking_lot::Mutex<Option<String>>,
+            failures_remaining: AtomicUsize,
+            write_attempts: AtomicUsize,
+            attempt_times: parking_lot::Mutex<Vec<Instant>>,
+        }
+        impl ClipboardBridge for TransientFailBridge {
+            fn read_text(&self) -> meshharbor_rc_viewer_core::Result<Option<String>> {
+                Ok(self.cur.lock().clone())
+            }
+            fn write_text(&self, text: &str) -> meshharbor_rc_viewer_core::Result<()> {
+                self.write_attempts.fetch_add(1, Ordering::AcqRel);
+                self.attempt_times.lock().push(Instant::now());
+                let prev = self.failures_remaining.load(Ordering::Acquire);
+                if prev > 0
+                    && self
+                        .failures_remaining
+                        .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    return Err(ViewerError::Clipboard("transient OS clipboard lock".into()));
+                }
+                *self.cur.lock() = Some(text.to_string());
+                Ok(())
+            }
+        }
+
+        let bridge = Arc::new(TransientFailBridge {
+            cur: parking_lot::Mutex::new(Some("initial-synced".into())),
+            failures_remaining: AtomicUsize::new(2),
+            write_attempts: AtomicUsize::new(0),
+            attempt_times: parking_lot::Mutex::new(Vec::new()),
+        });
+        let registry = ClipboardSessionRegistry::new();
+        let (tx, mut handle) = registry.register("agent-r7-p1-01-transient");
+        let guard = Arc::new(ClipboardWatcherGuard::new());
+        let cancel = CancellationToken::new();
+
+        let sync = WindowClipboardSync::start(
+            bridge.clone(),
+            tx.clone(),
+            guard.clone(),
+            true,
+            cancel.clone(),
+            &tokio::runtime::Handle::current(),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Place stale unsent local text in OS clipboard right before coordinator receives remote!
+        *bridge.cur.lock() = Some("stale-pre-remote".into());
+
+        // Coordinator raises barrier BEFORE advancing clipboard_epoch.
+        assert_eq!(handle.begin_remote_apply(), 1);
+        handle.note_remote_applied("remote-after-retry");
+        assert_eq!(handle.clipboard_epoch(), 1);
+        assert!(tx.remote_apply_pending());
+
+        // Trigger remote write -> fails twice (40ms, 100ms backoff), succeeds on attempt 3!
+        sync.apply_remote_text("remote-after-retry");
+        sync.wait_idle(Duration::from_secs(2));
+
+        assert_eq!(
+            bridge.write_attempts.load(Ordering::Acquire),
+            3,
+            "R7-P1-01: expected 1 initial + 2 backoff retries before succeeding"
+        );
+        {
+            let times = bridge.attempt_times.lock();
+            assert_eq!(times.len(), 3);
+            assert!(
+                times[1].duration_since(times[0]) >= Duration::from_millis(30),
+                "R7-P1-01: first retry must observe ~40 ms backoff"
+            );
+            assert!(
+                times[2].duration_since(times[1]) >= Duration::from_millis(80),
+                "R7-P1-01: second retry must observe ~100 ms backoff"
+            );
+        }
+        assert_eq!(bridge.cur.lock().as_deref(), Some("remote-after-retry"));
+        assert_eq!(tx.remote_clipboard_applied_seq(), 1);
+        assert!(!tx.remote_apply_pending());
+        assert!(
+            handle.rx.try_recv().is_err(),
+            "R7-P1-01: stale pre-remote text must NEVER transmit while retrying"
+        );
+
+        // Next poll must NOT echo "remote-after-retry".
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            handle.rx.try_recv().is_err(),
+            "R7-P1-01: recovered remote write must not echo back"
+        );
+
+        // Subsequent genuine local copy MUST transmit cleanly at epoch 1!
+        *bridge.cur.lock() = Some("fresh-local-after-transient-recovery".into());
+        let (ev_epoch, ev) = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv_with_epoch())
+            .await
+            .expect("R7-P1-01: local clipboard sync must resume after backoff retry succeeds")
+            .expect("channel open");
+        assert_eq!(ev_epoch, 1);
+        match ev {
+            ClipboardOutboundEvent::WriteText { text, .. } => {
+                assert_eq!(text, "fresh-local-after-transient-recovery");
+            }
+            other => panic!("unexpected clipboard event: {other:?}"),
+        }
+
+        // Verify newer remote write immediately supersedes a retrying failed write AND
+        // `cancel` immediately aborts pending retry backoff!
+        bridge.failures_remaining.store(1, Ordering::Release);
+        assert_eq!(handle.begin_remote_apply(), 2);
+        handle.note_remote_applied("remote-old-fail");
+        sync.apply_remote_text("remote-old-fail");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(handle.begin_remote_apply(), 3);
+        handle.note_remote_applied("remote-newer-wins");
+        sync.apply_remote_text("remote-newer-wins");
+        sync.wait_idle(Duration::from_secs(2));
+        assert_eq!(bridge.cur.lock().as_deref(), Some("remote-newer-wins"));
+        assert_eq!(tx.remote_clipboard_applied_seq(), 3);
+        assert!(!tx.remote_apply_pending());
+
+        // Trigger a failing write entering backoff, then fire `cancel` immediately:
+        // worker MUST abort backoff without running remaining retries!
+        bridge.failures_remaining.store(10, Ordering::Release);
+        let attempts_before = bridge.write_attempts.load(Ordering::Acquire);
+        assert_eq!(handle.begin_remote_apply(), 4);
+        handle.note_remote_applied("remote-cancelled-during-backoff");
+        sync.apply_remote_text("remote-cancelled-during-backoff");
+        let wait_dl = Instant::now() + Duration::from_secs(1);
+        while bridge.write_attempts.load(Ordering::Acquire) == attempts_before
+            && Instant::now() < wait_dl
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let attempts_at_cancel = bridge.write_attempts.load(Ordering::Acquire);
+        let cancel_t0 = Instant::now();
+        cancel.cancel();
+        let exit_dl = Instant::now() + Duration::from_millis(150);
+        while guard.is_active() && Instant::now() < exit_dl {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            !guard.is_active(),
+            "R7-P1-01: cancel must abort pending retry backoff immediately (elapsed {:?})",
+            cancel_t0.elapsed()
+        );
+        assert_eq!(
+            bridge.write_attempts.load(Ordering::Acquire),
+            attempts_at_cancel,
+            "R7-P1-01: no further clipboard write retries may run after cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn r7_p1_01_terminal_remote_clipboard_write_failure_suppresses_stale_os_and_resumes_new_local_copy() {
+        // R7-P1-01 (b) regression test:
+        // 1. OS clipboard contains `"stale-pre-remote"` (distinct from initial snapshot).
+        // 2. Coordinator raises barrier (`pending_seq = 1`) and advances `clipboard_epoch = 1`.
+        // 3. `bridge.write_text()` fails permanently across initial + all 3 backoff retries
+        //    (40 ms -> 100 ms -> 200 ms = 4 total attempts).
+        // 4. Terminal recovery reads current OS clipboard (`"stale-pre-remote"`), records its
+        //    digest into `applied_digest`, and advances `remote_clipboard_applied_seq` to 1!
+        // 5. Subsequent poll suppresses `"stale-pre-remote"` (NEVER broadcasts stale local text
+        //    over the host's newer clipboard!), while a genuine NEW local copy
+        //    `"brand-new-local-copy"` transmits cleanly at `epoch == 1`!
+        use std::sync::atomic::AtomicUsize;
+
+        struct AlwaysFailWriteBridge {
+            cur: parking_lot::Mutex<Option<String>>,
+            write_attempts: AtomicUsize,
+        }
+        impl ClipboardBridge for AlwaysFailWriteBridge {
+            fn read_text(&self) -> meshharbor_rc_viewer_core::Result<Option<String>> {
+                Ok(self.cur.lock().clone())
+            }
+            fn write_text(&self, _text: &str) -> meshharbor_rc_viewer_core::Result<()> {
+                self.write_attempts.fetch_add(1, Ordering::AcqRel);
+                Err(ViewerError::Clipboard("permanent OS clipboard write error".into()))
+            }
+        }
+
+        let bridge = Arc::new(AlwaysFailWriteBridge {
+            cur: parking_lot::Mutex::new(Some("initial-synced".into())),
+            write_attempts: AtomicUsize::new(0),
+        });
+        let registry = ClipboardSessionRegistry::new();
+        let (tx, mut handle) = registry.register("agent-r7-p1-01-terminal");
+        let guard = Arc::new(ClipboardWatcherGuard::new());
+        let cancel = CancellationToken::new();
+
+        let sync = WindowClipboardSync::start(
+            bridge.clone(),
+            tx.clone(),
+            guard,
+            true,
+            cancel.clone(),
+            &tokio::runtime::Handle::current(),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Place stale pre-remote text on local OS clipboard (different from "initial-synced").
+        *bridge.cur.lock() = Some("stale-pre-remote".into());
+
+        // Coordinator raises barrier & advances epoch.
+        assert_eq!(handle.begin_remote_apply(), 1);
+        handle.note_remote_applied("remote-unwritable");
+        assert_eq!(handle.clipboard_epoch(), 1);
+        assert!(tx.remote_apply_pending());
+
+        // Remote write fails all 1 + 3 attempts -> terminal recovery runs!
+        sync.apply_remote_text("remote-unwritable");
+        sync.wait_idle(Duration::from_secs(2));
+
+        assert_eq!(
+            bridge.write_attempts.load(Ordering::Acquire),
+            1 + REMOTE_WRITE_RETRY_BACKOFFS.len(),
+            "R7-P1-01: terminal failure must execute initial + all bounded backoff retries"
+        );
+        assert_eq!(tx.remote_clipboard_applied_seq(), 1);
+        assert!(
+            !tx.remote_apply_pending(),
+            "R7-P1-01: barrier must clear after terminal recovery so local sync is not permanently disabled"
+        );
+        assert_eq!(
+            sync.state.lock().unwrap().applied_digest.as_deref(),
+            Some(clipboard_sha256(b"stale-pre-remote").as_str()),
+            "R7-P1-01: terminal recovery must snapshot current OS clipboard digest to suppress stale pre-remote text"
+        );
+
+        // Wait past > 1 full poll interval -> stale pre-remote OS text MUST be suppressed!
+        tokio::time::sleep(Duration::from_millis(340)).await;
+        assert!(
+            handle.rx.try_recv().is_err(),
+            "R7-P1-01: stale pre-remote OS text must NEVER broadcast back over host's newer clipboard"
+        );
+
+        // Genuine NEW local copy MUST transmit cleanly at epoch 1!
+        *bridge.cur.lock() = Some("brand-new-local-copy".into());
+        let (ev_epoch, ev) = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv_with_epoch())
+            .await
+            .expect("R7-P1-01: genuine new local copy must synchronize cleanly after terminal recovery")
+            .expect("channel open");
+        assert_eq!(ev_epoch, 1);
+        match ev {
+            ClipboardOutboundEvent::WriteText { text, .. } => {
+                assert_eq!(text, "brand-new-local-copy");
+            }
+            other => panic!("unexpected clipboard event: {other:?}"),
+        }
+
+        cancel.cancel();
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "native-window-gtk")))]
+    #[tokio::test]
+    async fn r7_p1_02_parent_cancel_during_stalled_live_x11_presentation_and_escape_hotkey_exits_within_450ms() {
+        // R7-P1-02 (a) regression test:
+        // Exercises the full live X11 cancelable path (`ExitDeadlineTracker` + `CancelableIoWorker` +
+        // `execute_cancelable_x11_live_op` + `finalize_viewer_shutdown_with_deadline` +
+        // `run_x11_teardown_within_deadline`) when parent-death `cancel` fires mid-stall during:
+        //   1. Live X11 presentation (`put_image` + `conn.flush()`), AND
+        //   2. Live X11 escape-hotkey flush (`ungrab` + `_NET_WM_STATE` + `conn.flush()`).
+        // Both MUST break out immediately, emit FocusLost, flush terminal `Closed`, skip hung
+        // teardown, and complete end-to-end strictly inside `PARENT_DEATH_EXIT_BUDGET` (< 450 ms)!
+        use std::io::Write;
+
+        struct SharedBuf(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let rt_handle = tokio::runtime::Handle::current();
+
+        for scenario in ["stalled_live_presentation", "stalled_escape_hotkey_flush"] {
+            let cancel = CancellationToken::new();
+            let exit_tracker = ExitDeadlineTracker::start(&cancel, &rt_handle);
+            let mut x11_io = x11_backend::CancelableIoWorker::new(
+                "mh-test-x11-io",
+                cancel.clone(),
+                &rt_handle,
+            )
+            .expect("spawn test x11 io worker");
+            let shared_out = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+            let emitter = StdoutEmitter::from_writer(SharedBuf(shared_out.clone()));
+            let (ev_tx, mut ev_rx) =
+                meshharbor_rc_viewer_core::session::ViewerEventSender::channel();
+            let mut mod_tracker = ModifierKeyTracker::new();
+            mod_tracker.on_key(224, true);
+            let mut focus_lost = false;
+            let mut x11_connection_lost = false;
+            let mut exit_fallback_detail = "exited";
+
+            // Gate simulating a stalled X11 socket write (5 s stall, released after assertions
+            // so worker thread cleans up cleanly during stress runs).
+            let stall_gate: Arc<(StdMutex<bool>, Condvar)> =
+                Arc::new((StdMutex::new(false), Condvar::new()));
+            let stall_bg = stall_gate.clone();
+            let op_started = Arc::new(AtomicBool::new(false));
+            let op_started_bg = op_started.clone();
+
+            // Parent-death cancel fires 25 ms after the live X11 op stalls.
+            let cancel_at = Arc::new(StdMutex::new(None::<Instant>));
+            let cancel_at_bg = cancel_at.clone();
+            let c_trig = cancel.clone();
+            let started_watch = op_started.clone();
+            let trig_thread = std::thread::spawn(move || {
+                let wait_dl = Instant::now() + Duration::from_secs(1);
+                while !started_watch.load(Ordering::Acquire) && Instant::now() < wait_dl {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                *cancel_at_bg.lock().unwrap() = Some(Instant::now());
+                c_trig.cancel();
+            });
+
+            let outcome = x11_backend::execute_cancelable_x11_live_op(
+                &mut x11_io,
+                move || {
+                    op_started_bg.store(true, Ordering::Release);
+                    let mut released = stall_bg.0.lock().unwrap();
+                    let dl = Instant::now() + Duration::from_secs(5);
+                    while !*released {
+                        let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        let (next, res) = stall_bg.1.wait_timeout(released, rem).unwrap();
+                        released = next;
+                        if res.timed_out() {
+                            break;
+                        }
+                    }
+                    ((), Ok(()))
+                },
+                &mut mod_tracker,
+                || focus_lost = true,
+                &emitter,
+                &mut x11_connection_lost,
+                &mut exit_fallback_detail,
+                &cancel,
+            );
+
+            assert_eq!(
+                outcome,
+                x11_backend::X11LiveOpOutcome::Cancelled,
+                "R7-P1-02 ({scenario}): parent cancel must interrupt stalled live X11 I/O immediately"
+            );
+            assert!(focus_lost, "R7-P1-02 ({scenario}): FocusLost must fire on cancelled stall");
+            assert_eq!(mod_tracker.mask(), 0, "R7-P1-02 ({scenario}): modifiers must clear");
+            assert_eq!(exit_fallback_detail, "parent_eof");
+
+            // Now run the complete post-loop exit sequence anchored to ONE shared `exit_deadline`!
+            let exit_deadline = exit_tracker.exit_deadline();
+            let shutdown_budget = compute_shutdown_wait_budget(exit_deadline);
+            assert!(
+                shutdown_budget <= WINDOW_SHUTDOWN_WAIT,
+                "R7-P1-02 ({scenario}): shutdown budget must stay <= 350 ms"
+            );
+            // Simulate coordinator completing shutdown + pushing terminal Closed within budget.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            ev_tx.send_lifecycle(ViewerEvent::State {
+                state: ViewerState::Closed,
+                detail: "parent_eof".into(),
+            });
+            drop(ev_tx);
+
+            let final_res = finalize_viewer_shutdown_with_deadline(
+                Ok(()),
+                &mut ev_rx,
+                &emitter,
+                None,
+                None,
+                exit_fallback_detail,
+                exit_deadline,
+            );
+            assert!(final_res.is_ok(), "R7-P1-02 ({scenario}): finalize failed: {final_res:?}");
+            assert!(emitter.has_emitted_closed());
+
+            // Teardown MUST skip blocking flush when cancelled!
+            let teardown_ran = x11_backend::run_x11_teardown_within_deadline(
+                exit_deadline,
+                cancel.is_cancelled(),
+                || std::thread::sleep(Duration::from_secs(5)),
+            );
+            assert!(!teardown_ran);
+
+            let _ = trig_thread.join();
+            let cancel_instant = cancel_at.lock().unwrap().expect("cancel fired");
+            let total_from_cancel = cancel_instant.elapsed();
+            assert!(
+                total_from_cancel < PARENT_DEATH_EXIT_BUDGET,
+                "R7-P1-02 ({scenario}): complete exit from parent cancel must finish strictly < 450 ms (took {total_from_cancel:?})"
+            );
+
+            // Release simulated X11 stall so worker thread exits cleanly.
+            {
+                let mut g = stall_gate.0.lock().unwrap();
+                *g = true;
+                stall_gate.1.notify_all();
+            }
+            drop(x11_io);
+        }
+    }
+
+    #[tokio::test]
+    async fn r7_p1_02_parent_cancel_with_50k_lifecycle_backlog_finishes_within_450ms_and_preserves_closed() {
+        // R7-P1-02 (b) regression test:
+        // 1. Success shutdown path with 50,000 queued non-terminal lifecycle events + terminal
+        //    `Error` + terminal `Closed`: finishes strictly within `<= 450 ms` under ONE shared
+        //    `exit_deadline` while preserving genuine `Error` and `Closed` reporting!
+        // 2. Failure shutdown path with 50,000 queued non-terminal events + ordinary `Closed`
+        //    and only `100 ms` remaining before `exit_deadline` (simulating a full 350 ms
+        //    shutdown wait already elapsed): finishes strictly within the remaining budget
+        //    while emitting `shutdown_error` and suppressing ordinary `Closed`!
+        // 3. Budget-exhausted drain guard: an already-expired `exit_deadline` breaks in < 20 ms!
+        use std::io::Write;
+
+        struct SharedBuf(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let rt_handle = tokio::runtime::Handle::current();
+
+        // --- Case 1: Success path with 50,000 non-terminal events + terminal Error + Closed ---
+        {
+            let cancel = CancellationToken::new();
+            let exit_tracker = ExitDeadlineTracker::start(&cancel, &rt_handle);
+            let shared = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+            let emitter = StdoutEmitter::from_writer(SharedBuf(shared.clone()));
+            let (ev_tx, mut ev_rx) =
+                meshharbor_rc_viewer_core::session::ViewerEventSender::channel();
+
+            for i in 0..50_000u32 {
+                ev_tx.send_lifecycle(ViewerEvent::State {
+                    state: ViewerState::Connected,
+                    detail: format!("backlog-{i}"),
+                });
+            }
+            ev_tx.send_lifecycle(ViewerEvent::Error {
+                code: "peer_closed".into(),
+                message: "remote host closed".into(),
+            });
+            ev_tx.send_lifecycle(ViewerEvent::State {
+                state: ViewerState::Closed,
+                detail: "peer_closed".into(),
+            });
+            drop(ev_tx);
+
+            let t0 = Instant::now();
+            cancel.cancel();
+            let exit_deadline = exit_tracker.exit_deadline();
+            let res = finalize_viewer_shutdown_with_deadline(
+                Ok(()),
+                &mut ev_rx,
+                &emitter,
+                None,
+                None,
+                "exited",
+                exit_deadline,
+            );
+            let elapsed = t0.elapsed();
+            assert!(res.is_ok(), "R7-P1-02: 50k backlog success finalize failed: {res:?}");
+            assert!(emitter.has_emitted_closed());
+            assert!(
+                elapsed < PARENT_DEATH_EXIT_BUDGET,
+                "R7-P1-02: 50k lifecycle backlog drain + flush must finish strictly <= 450 ms (took {elapsed:?})"
+            );
+
+            let output = String::from_utf8(shared.lock().clone()).unwrap();
+            let lines: Vec<serde_json::Value> = output
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let closed_lines: Vec<&serde_json::Value> = lines
+                .iter()
+                .filter(|v| v["event"] == "state" && v["state"] == "closed")
+                .collect();
+            assert_eq!(closed_lines.len(), 1);
+            assert_eq!(
+                closed_lines[0]["detail"], "peer_closed",
+                "R7-P1-02: genuine Closed reason behind 50k backlog must be preserved"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|v| v["event"] == "error" && v["code"] == "peer_closed"),
+                "R7-P1-02: terminal Error behind 50k backlog must be preserved"
+            );
+        }
+
+        // --- Case 2: Failure path with 50,000 events and ONLY 100 ms remaining before exit_deadline ---
+        {
+            let shared = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+            let emitter = StdoutEmitter::from_writer(SharedBuf(shared.clone()));
+            let (ev_tx, mut ev_rx) =
+                meshharbor_rc_viewer_core::session::ViewerEventSender::channel();
+
+            for i in 0..50_000u32 {
+                ev_tx.send_lifecycle(ViewerEvent::State {
+                    state: ViewerState::Connected,
+                    detail: format!("err-backlog-{i}"),
+                });
+            }
+            ev_tx.send_lifecycle(ViewerEvent::State {
+                state: ViewerState::Closed,
+                detail: "cancelled".into(),
+            });
+            drop(ev_tx);
+
+            // Simulate 350 ms shutdown wait already consumed -> exactly 100 ms remaining!
+            let t0 = Instant::now();
+            let exit_deadline = t0 + STDOUT_FINAL_FLUSH_TIMEOUT;
+            let res = finalize_viewer_shutdown_with_deadline(
+                Err(ViewerError::Timeout("shutdown timed out".into())),
+                &mut ev_rx,
+                &emitter,
+                None,
+                None,
+                "exited",
+                exit_deadline,
+            );
+            let elapsed = t0.elapsed();
+            assert!(res.is_err(), "R7-P1-02: shutdown error must propagate Err");
+            assert!(emitter.has_emitted_closed());
+            assert!(
+                elapsed <= STDOUT_FINAL_FLUSH_TIMEOUT + Duration::from_millis(20),
+                "R7-P1-02: failure drain + flush inside final 100 ms budget took {elapsed:?}"
+            );
+
+            let output = String::from_utf8(shared.lock().clone()).unwrap();
+            let lines: Vec<serde_json::Value> = output
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|v| v["event"] == "error" && v["code"] == "shutdown_error"),
+                "R7-P1-02: shutdown_error event must be emitted"
+            );
+            let closed_lines: Vec<&serde_json::Value> = lines
+                .iter()
+                .filter(|v| v["event"] == "state" && v["state"] == "closed")
+                .collect();
+            assert_eq!(closed_lines.len(), 1);
+            assert!(
+                closed_lines[0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("shutdown_error:"),
+                "R7-P1-02: ordinary Closed must be suppressed on shutdown error"
+            );
+        }
+
+        // --- Case 3: Budget arithmetic & already-expired deadline immediate cutoff ---
+        {
+            let full_dl = Instant::now() + PARENT_DEATH_EXIT_BUDGET;
+            let budget = compute_shutdown_wait_budget(full_dl);
+            assert!(budget <= WINDOW_SHUTDOWN_WAIT);
+            assert!(budget + STDOUT_FINAL_FLUSH_TIMEOUT <= PARENT_DEATH_EXIT_BUDGET);
+
+            let expired_dl = Instant::now();
+            assert_eq!(compute_shutdown_wait_budget(expired_dl), Duration::ZERO);
+
+            let shared = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+            let emitter = StdoutEmitter::from_writer(SharedBuf(shared));
+            let (ev_tx, mut ev_rx) =
+                meshharbor_rc_viewer_core::session::ViewerEventSender::channel();
+            for i in 0..50_000u32 {
+                ev_tx.send_lifecycle(ViewerEvent::State {
+                    state: ViewerState::Connected,
+                    detail: format!("expired-{i}"),
+                });
+            }
+            drop(ev_tx);
+
+            let t0 = Instant::now();
+            let _ = drain_lifecycle_events_until(&mut ev_rx, &emitter, None, None, expired_dl, false);
+            assert!(
+                t0.elapsed() < Duration::from_millis(20),
+                "R7-P1-02: already-expired drain deadline must stop immediately (took {:?})",
+                t0.elapsed()
+            );
+        }
+    }
+}

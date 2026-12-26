@@ -124,6 +124,10 @@ pub struct BulkExecRequestBody {
     /// fleet-sweep the feature exists for.
     #[serde(default)]
     pub agent_ids: Vec<String>,
+    /// Optional `"all"` scope (trusted-workspace super-admin only) to sweep
+    /// across all active organizations.
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(flatten)]
     pub exec: ExecRequestBody,
 }
@@ -1132,12 +1136,22 @@ async fn load_agent(
     state: &FleetState,
     tenant_id: ObjectId,
     agent_id: &str,
+    user_id: ObjectId,
 ) -> Result<Agent, ApiError> {
     let aid = ObjectId::parse_str(agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".into()))?;
-    // LIVE: the exec target, the cancel target and the policy write all come
-    // through here, and none of them has a meaning for a removed device.
-    Ok(state.agents.find_live_in_tenant(tenant_id, aid).await?)
+    // LIVE: cross-tenant fallback strictly for trusted_superadmin_home; rejects
+    // non-superadmin callers on Guest devices.
+    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+        &state.core,
+        &state.agents,
+        tenant_id,
+        aid,
+        user_id,
+        true,
+    )
+    .await?;
+    Ok(agent)
 }
 
 /// Resolve the acting principal for a browser/API caller.
@@ -1171,9 +1185,11 @@ pub async fn exec(
     if body.command.trim().is_empty() {
         return Err(ApiError::BadRequest("command must not be empty".into()));
     }
-    let agent = load_agent(&state, tid, &agent_id).await?;
+    let agent = load_agent(&state, tid, &agent_id, auth.user_id).await?;
     let caller = http_caller(&state, &auth).await;
-    Ok(Json(dispatch(&state, tid, &agent, &caller, &body).await))
+    Ok(Json(
+        dispatch(&state, agent.tenant_id, &agent, &caller, &body).await,
+    ))
 }
 
 /// `POST /api/tenant/{tenant_id}/agent/exec` — the fleet sweep.
@@ -1192,34 +1208,74 @@ pub async fn exec_bulk(
         return Err(ApiError::BadRequest("command must not be empty".into()));
     }
 
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
+    let scope_all = body
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    if scope_all && !is_superadmin {
+        return Err(ApiError::Forbidden(
+            "scope=all requires trusted-workspace super-admin".into(),
+        ));
+    }
+
     let agents: Vec<Agent> = if body.agent_ids.is_empty() {
-        // One page wide enough to cover any fleet we'd sweep in a single
-        // request — the MAX_BULK_TARGETS check below is the real bound, and
-        // silently paginating here would make "--all" quietly mean "the first
-        // 20 devices", which is exactly the kind of unannounced cap that
-        // makes a sweep look complete when it isn't.
-        let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
-        let page = state
-            .agents
-            .list_for_tenant_filtered_guests(
-                tid,
-                None,
-                is_padmin,
-                &PaginationParams {
-                    page: 1,
-                    per_page: (MAX_BULK_TARGETS + 1) as u64,
-                    before: None,
-                },
+        if scope_all && is_superadmin {
+            let ids: Vec<ObjectId> = sqlx::query_scalar(
+                "SELECT a.id FROM agents a \
+                 JOIN tenants t ON t.id = a.tenant_id \
+                 WHERE a.deleted_at IS NULL \
+                   AND t.deleted_at IS NULL \
+                   AND NOT t.is_archived \
+                 ORDER BY a.last_seen_at DESC \
+                 LIMIT $1",
             )
-            .await?;
-        page.items
-            .into_iter()
-            .filter(|a| a.exec_policy.mode == ExecMode::On)
-            .collect()
+            .bind((MAX_BULK_TARGETS + 1) as i64)
+            .fetch_all(state.core.db.pool())
+            .await
+            .map_err(|e| ApiError::Internal(format!("loading fleet exec targets failed: {e}")))?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Ok(a) = state.agents.find_by_id(id).await
+                    && a.deleted_at.is_none()
+                {
+                    out.push(a);
+                }
+            }
+            out
+        } else {
+            // One page wide enough to cover any fleet we'd sweep in a single
+            // request — the MAX_BULK_TARGETS check below is the real bound, and
+            // silently paginating here would make "--all" quietly mean "the first
+            // 20 devices", which is exactly the kind of unannounced cap that
+            // makes a sweep look complete when it isn't.
+            let is_padmin =
+                is_superadmin || meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+            let page = state
+                .agents
+                .list_for_tenant_filtered_guests(
+                    tid,
+                    None,
+                    is_padmin,
+                    &PaginationParams {
+                        page: 1,
+                        per_page: (MAX_BULK_TARGETS + 1) as u64,
+                        before: None,
+                    },
+                )
+                .await?;
+            page.items
+                .into_iter()
+                .filter(|a| is_superadmin || a.exec_policy.mode == ExecMode::On)
+                .collect()
+        }
     } else {
         let mut out = Vec::new();
         for id in &body.agent_ids {
-            out.push(load_agent(&state, tid, id).await?);
+            out.push(load_agent(&state, tid, id, auth.user_id).await?);
         }
         out
     };
@@ -1242,7 +1298,7 @@ pub async fn exec_bulk(
     for chunk in agents.chunks(BULK_CONCURRENCY) {
         let runs = chunk
             .iter()
-            .map(|a| dispatch(&state, tid, a, &caller, exec_body));
+            .map(|a| dispatch(&state, a.tenant_id, a, &caller, exec_body));
         results.extend(futures::future::join_all(runs).await);
     }
     Ok(Json(BulkExecResponse { results }))
@@ -1328,17 +1384,18 @@ pub async fn cancel(
         "EXEC_DEVICE",
     )
     .await?;
-    let agent = load_agent(&state, tid, &agent_id).await?;
+    let agent = load_agent(&state, tid, &agent_id, auth.user_id).await?;
     let aid = agent.id.unwrap_or_default();
-    grants::require(&state.core, tid, auth.user_id, aid, Capability::Exec).await?;
+    let target_tid = agent.tenant_id;
+    grants::require(&state.core, target_tid, auth.user_id, aid, Capability::Exec).await?;
     // FR-94 — withdraw a command no SYSTEM service has claimed yet, so a late
     // doorbell can never start it. A claimed one is the device's to stop,
     // through the `rc:rpc.cancel` below. Best-effort: there is no row unless
     // the command took the service path.
-    if let Err(e) = state.exec_pending.cancel(&request_id, tid).await {
+    if let Err(e) = state.exec_pending.cancel(&request_id, target_tid).await {
         warn!(%aid, %request_id, %e, "fleet-rpc: could not withdraw a pending command");
     }
-    match state.rc_hub.cancel_exec(aid, tid, request_id) {
+    match state.rc_hub.cancel_exec(aid, target_tid, request_id) {
         Ok(()) => Ok(Json(serde_json::json!({ "ok": true }))),
         Err(e) => Err(ApiError::BadRequest(e.to_string())),
     }
@@ -1364,11 +1421,15 @@ pub async fn set_policy(
         "MANAGE_AGENTS",
     )
     .await?;
-    let agent = load_agent(&state, tid, &agent_id).await?;
+    let agent = load_agent(&state, tid, &agent_id, auth.user_id).await?;
+    let target_tid = agent.tenant_id;
+    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some();
 
     grants::require(
         &state.core,
-        tid,
+        target_tid,
         auth.user_id,
         agent.id.unwrap_or_default(),
         Capability::Manage,
@@ -1408,11 +1469,20 @@ pub async fn set_policy(
         )
         .await?
         {
-            return Err(ApiError::Conflict(
-                "Cannot enable Exec origination on an externally contained (receive-only) device; \
-                 restore device trust after all external shares and invitations end"
-                    .into(),
-            ));
+            if !is_superadmin {
+                return Err(ApiError::Conflict(
+                    "Cannot enable Exec origination on an externally contained (receive-only) device; \
+                     restore device trust after all external shares and invitations end"
+                        .into(),
+                ));
+            }
+            warn!(
+                operator = %auth.user_id,
+                agent = %target_aid,
+                tenant = %target_tid,
+                is_guest = agent.is_guest,
+                "platform superadmin: enabling exec can_originate on contained/guest device"
+            );
         }
     }
     let policy = ExecPolicy {
@@ -1427,9 +1497,9 @@ pub async fn set_policy(
     let target_aid = agent.id.unwrap_or_default();
     state
         .agents
-        .update_exec_policy(tid, target_aid, &policy)
+        .update_exec_policy(target_tid, target_aid, &policy)
         .await?;
-    crate::invalidate_agent_row_cluster(&state, tid, target_aid).await;
+    crate::invalidate_agent_row_cluster(&state, target_tid, target_aid).await;
     info!(
         agent = %agent_id, admin = %auth.user_id, mode = ?policy.mode, run_as = run_as.wire(),
         "fleet-rpc: exec policy updated"

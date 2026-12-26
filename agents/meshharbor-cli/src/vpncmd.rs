@@ -190,6 +190,198 @@ pub enum VpnSubAction {
     },
 }
 
+/// Subcommands under `mh vpn app-rules` (`/api/local/vpn/app-rules`).
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum VpnAppRulesAction {
+    /// List per-process split-tunneling rules (`PROCESS-NAME`).
+    #[command(visible_alias = "ls")]
+    List {
+        /// Emit raw JSON instead of a human-readable table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or update a per-process split-tunneling rule.
+    Add {
+        /// Process executable name (e.g. `WeChat.exe`, `curl`, `firefox`).
+        process_name: String,
+        /// Routing action: `DIRECT`, `PROXY`, `REJECT`, or a policy group name.
+        action: String,
+        /// Optional friendly display name (defaults to `process_name`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Create the rule in disabled state.
+        #[arg(long)]
+        disabled: bool,
+        /// Emit raw JSON instead of a human-readable table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a per-process split-tunneling rule by ID or process name.
+    #[command(visible_alias = "remove", visible_alias = "delete")]
+    Rm {
+        /// Rule ID or process name to remove.
+        target: String,
+        /// Emit raw JSON instead of a human-readable table.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands under `mh vpn game-boost` (`/api/local/vpn/game-boost`).
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum VpnGameBoostAction {
+    /// Show Game Boost configuration, active preset/region/FEC mode, and live latency telemetry.
+    Status {
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable Game Boost (optionally selecting preset, region, and UDP FEC anti-loss mode).
+    Enable {
+        /// Game preset: `cs2`, `valorant`, `apex`, `lol`, `steam`, `overwatch`, `discord`, `epic`, or `custom`.
+        #[arg(long, value_name = "PRESET")]
+        preset: Option<String>,
+        /// Target region: `auto`, `hk`, `jp`, `sg`, `us_west`, or `eu`.
+        #[arg(long, value_name = "REGION")]
+        region: Option<String>,
+        /// HarborFabric UDP FEC anti-loss mode: `off`, `dual`, or `xor4`.
+        #[arg(long, value_name = "FEC")]
+        fec: Option<String>,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable Game Boost and restore standard routing rules.
+    Disable {
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Wire contract: HarborFabric UDP FEC anti-loss strategy inside [`VpnGameBoostConfig`]
+/// (matches `meshharbor_vpn_core::game_fec::GameFecMode` byte-for-byte).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum VpnGameBoostFecMode {
+    #[default]
+    Off,
+    DualDuplicate,
+    XorParity {
+        group_size: u8,
+    },
+}
+
+impl VpnGameBoostFecMode {
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Off => "off".to_string(),
+            Self::DualDuplicate => "dual_duplicate (2x)".to_string(),
+            Self::XorParity { group_size } => format!("xor_parity (k={group_size})"),
+        }
+    }
+}
+
+/// Wire contract: live Game Boost latency, jitter, NAT, and FEC telemetry.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct VpnGameBoostTelemetry {
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub jitter_ms: Option<f64>,
+    #[serde(default)]
+    pub loss_pct: f64,
+    #[serde(default = "default_nat_unknown")]
+    pub nat_type: String,
+    #[serde(default)]
+    pub direct_rtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_loss_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_loss_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec_recovered_packets: Option<u64>,
+}
+
+fn default_nat_unknown() -> String {
+    "unknown".to_string()
+}
+
+fn default_game_boost_preset() -> String {
+    "cs2".to_string()
+}
+
+fn default_game_boost_region() -> String {
+    "auto".to_string()
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
+/// Wire contract: `GET/PUT /api/local/vpn/game-boost` (including Wave-2 FEC extension).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VpnGameBoostConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_game_boost_preset")]
+    pub active_preset_id: String,
+    #[serde(default = "default_game_boost_region")]
+    pub region: String,
+    #[serde(default)]
+    pub target_proxy: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub udp_passthrough: bool,
+    #[serde(default = "default_true_bool")]
+    pub bypass_fake_ip: bool,
+    #[serde(default)]
+    pub custom_processes: Vec<String>,
+    #[serde(default)]
+    pub custom_cidrs: Vec<String>,
+    #[serde(default)]
+    pub presets: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec_mode: Option<VpnGameBoostFecMode>,
+    #[serde(default)]
+    pub telemetry: VpnGameBoostTelemetry,
+}
+
+impl Default for VpnGameBoostConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active_preset_id: default_game_boost_preset(),
+            region: default_game_boost_region(),
+            target_proxy: None,
+            udp_passthrough: true,
+            bypass_fake_ip: true,
+            custom_processes: Vec::new(),
+            custom_cidrs: Vec::new(),
+            presets: Vec::new(),
+            fec_mode: Some(VpnGameBoostFecMode::Off),
+            telemetry: VpnGameBoostTelemetry::default(),
+        }
+    }
+}
+
+/// Wire contract: single process split-tunneling rule inside [`VpnAppRulesPayload`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct VpnAppRule {
+    pub id: String,
+    pub process_name: String,
+    #[serde(default)]
+    pub display_name: String,
+    pub action: String,
+    pub enabled: bool,
+}
+
+/// Wire contract: `GET/PUT /api/local/vpn/app-rules`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct VpnAppRulesPayload {
+    #[serde(default)]
+    pub rules: Vec<VpnAppRule>,
+}
+
 /// Subcommands under `mh vpn web`.
 #[derive(Debug, Subcommand)]
 pub enum VpnWebAction {
@@ -411,6 +603,24 @@ pub enum VpnAction {
         #[arg(long)]
         json: bool,
     },
+    /// Manage per-app process split-tunneling rules (`list`, `add`, `rm`).
+    #[command(name = "app-rules")]
+    AppRules {
+        #[command(subcommand)]
+        action: Option<VpnAppRulesAction>,
+        /// Emit raw JSON when invoked without a subcommand (`mh vpn app-rules --json`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Control Game Accelerator presets, region routing, and HarborFabric UDP FEC (`status`, `enable`, `disable`).
+    #[command(name = "game-boost")]
+    GameBoost {
+        #[command(subcommand)]
+        action: Option<VpnGameBoostAction>,
+        /// Emit raw JSON when invoked without a subcommand (`mh vpn game-boost --json`).
+        #[arg(long)]
+        json: bool,
+    },
     /// Interactive zero-dependency router & Smart VPN management menu (`mh vpn menu`).
     Menu(crate::routermenu::RouterMenuArgs),
     /// Emit raw `LocalVpnStatus` JSON (shorthand for `mh vpn status --json`).
@@ -590,12 +800,11 @@ pub fn compute_rules_after_rm(status: &LocalVpnStatus, raw_rule: &str) -> Result
             if rt == target {
                 return false;
             }
-            if let Some(ref norm) = normalized_target {
-                if rt == norm.as_str()
-                    || normalize_custom_rule(rt).ok().as_deref() == Some(norm.as_str())
-                {
-                    return false;
-                }
+            if let Some(ref norm) = normalized_target
+                && (rt == norm.as_str()
+                    || normalize_custom_rule(rt).ok().as_deref() == Some(norm.as_str()))
+            {
+                return false;
             }
             true
         })
@@ -1180,7 +1389,415 @@ pub async fn run_vpn(action: VpnAction) -> Result<()> {
                 print_vpn_web_status(&status, j || json)
             }
         },
+        VpnAction::AppRules { action, json } => {
+            let client = crate::local_http::LocalHttpClient::discover().await?;
+            let sub = action.unwrap_or(VpnAppRulesAction::List { json });
+            let mut out = std::io::stdout();
+            run_app_rules_with_client(&client, sub, json, &mut out).await
+        }
+        VpnAction::GameBoost { action, json } => {
+            let client = crate::local_http::LocalHttpClient::discover().await?;
+            let sub = action.unwrap_or(VpnGameBoostAction::Status { json });
+            let mut out = std::io::stdout();
+            run_game_boost_with_client(&client, sub, json, &mut out).await
+        }
     }
+}
+
+/// Validate and normalize a Game Boost preset ID.
+pub fn normalize_game_boost_preset(raw: &str) -> Result<String> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "cs2" | "valorant" | "apex" | "lol" | "steam" | "overwatch" | "discord" | "epic"
+        | "custom" => Ok(low),
+        other => bail!(
+            "invalid game-boost preset {other:?}: expected cs2, valorant, apex, lol, steam, \
+             overwatch, discord, epic, or custom"
+        ),
+    }
+}
+
+/// Validate and normalize a Game Boost region (`auto | hk | jp | sg | us_west | eu`).
+pub fn normalize_game_boost_region(raw: &str) -> Result<String> {
+    let low = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match low.as_str() {
+        "auto" | "hk" | "jp" | "sg" | "us_west" | "eu" => Ok(low),
+        other => bail!(
+            "invalid game-boost region {other:?}: expected auto, hk, jp, sg, us_west, or eu"
+        ),
+    }
+}
+
+/// Validate and parse a HarborFabric Game Boost UDP FEC mode (`off | dual | xor4`,
+/// also accepting `dual_duplicate` and `xor2..=xor8`).
+pub fn parse_game_boost_fec(raw: &str) -> Result<VpnGameBoostFecMode> {
+    let low = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match low.as_str() {
+        "off" | "none" => Ok(VpnGameBoostFecMode::Off),
+        "dual" | "dual_duplicate" => Ok(VpnGameBoostFecMode::DualDuplicate),
+        "xor4" | "xor_parity" => Ok(VpnGameBoostFecMode::XorParity { group_size: 4 }),
+        s if s.starts_with("xor") => {
+            let suffix = s.trim_start_matches("xor");
+            let k = suffix.parse::<u8>().map_err(|_| {
+                anyhow::anyhow!("invalid --fec mode {raw:?}: expected off, dual, or xor4")
+            })?;
+            if !(2..=8).contains(&k) {
+                bail!("invalid XOR FEC group size {k}: expected 2..=8 (e.g. xor4)");
+            }
+            Ok(VpnGameBoostFecMode::XorParity { group_size: k })
+        }
+        other => bail!("invalid --fec mode {other:?}: expected off, dual, or xor4"),
+    }
+}
+
+/// Normalize and validate `(process_name, action)` for `mh vpn app-rules add`.
+pub fn normalize_app_rule_input(
+    process_name: &str,
+    action: &str,
+    display_name: Option<&str>,
+) -> Result<(String, String, String)> {
+    let proc_clean = process_name.trim();
+    if proc_clean.is_empty()
+        || proc_clean.len() > 128
+        || proc_clean.contains(',')
+        || proc_clean.chars().any(char::is_control)
+    {
+        bail!(
+            "invalid process_name {process_name:?}: must be 1..=128 printable characters without commas"
+        );
+    }
+    let act_trim = action.trim();
+    if act_trim.is_empty()
+        || act_trim.len() > 128
+        || act_trim.contains(',')
+        || act_trim.chars().any(char::is_control)
+    {
+        bail!(
+            "invalid app-rule action {action:?}: expected DIRECT, PROXY, REJECT, or a policy group name"
+        );
+    }
+    let act_clean = match act_trim.to_ascii_uppercase().as_str() {
+        "DIRECT" => "DIRECT".to_string(),
+        "PROXY" => "PROXY".to_string(),
+        "REJECT" => "REJECT".to_string(),
+        _ => act_trim.to_string(),
+    };
+    let disp = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(proc_clean)
+        .to_string();
+    Ok((proc_clean.to_string(), act_clean, disp))
+}
+
+/// Fetch VPN app-level split-tunneling rules (`GET /api/local/vpn/app-rules`).
+pub async fn vpn_app_rules_get_raw(
+    client: &crate::local_http::LocalHttpClient,
+) -> Result<VpnAppRulesPayload> {
+    client.get_json("/api/local/vpn/app-rules").await
+}
+
+/// Persist VPN app-level split-tunneling rules (`PUT /api/local/vpn/app-rules`).
+pub async fn vpn_app_rules_put_raw(
+    client: &crate::local_http::LocalHttpClient,
+    payload: &VpnAppRulesPayload,
+) -> Result<VpnAppRulesPayload> {
+    client.put_json("/api/local/vpn/app-rules", payload).await
+}
+
+/// Fetch Game Boost configuration & live telemetry (`GET /api/local/vpn/game-boost`).
+pub async fn vpn_game_boost_get_raw(
+    client: &crate::local_http::LocalHttpClient,
+) -> Result<VpnGameBoostConfig> {
+    client.get_json("/api/local/vpn/game-boost").await
+}
+
+/// Persist Game Boost configuration (`PUT /api/local/vpn/game-boost`).
+pub async fn vpn_game_boost_put_raw(
+    client: &crate::local_http::LocalHttpClient,
+    cfg: &VpnGameBoostConfig,
+) -> Result<VpnGameBoostConfig> {
+    client.put_json("/api/local/vpn/game-boost", cfg).await
+}
+
+/// Execute `mh vpn game-boost` against an explicit [`crate::local_http::LocalHttpClient`].
+pub async fn run_game_boost_with_client<W: std::io::Write>(
+    client: &crate::local_http::LocalHttpClient,
+    action: VpnGameBoostAction,
+    parent_json: bool,
+    out: &mut W,
+) -> Result<()> {
+    match action {
+        VpnGameBoostAction::Status { json } => {
+            let cfg = vpn_game_boost_get_raw(client).await?;
+            if json || parent_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&cfg)?)?;
+            } else {
+                write!(out, "{}", format_game_boost_status(&cfg))?;
+            }
+            Ok(())
+        }
+        VpnGameBoostAction::Enable {
+            preset,
+            region,
+            fec,
+            json,
+        } => {
+            let norm_preset = preset
+                .as_deref()
+                .map(normalize_game_boost_preset)
+                .transpose()?;
+            let norm_region = region
+                .as_deref()
+                .map(normalize_game_boost_region)
+                .transpose()?;
+            let norm_fec = fec.as_deref().map(parse_game_boost_fec).transpose()?;
+
+            let mut cfg = vpn_game_boost_get_raw(client).await?;
+            cfg.enabled = true;
+            if let Some(p) = norm_preset {
+                cfg.active_preset_id = p;
+            }
+            if let Some(r) = norm_region {
+                cfg.region = r;
+            }
+            if let Some(f) = norm_fec {
+                cfg.fec_mode = Some(f);
+            }
+            let updated = vpn_game_boost_put_raw(client, &cfg).await?;
+            if json || parent_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&updated)?)?;
+            } else {
+                write!(out, "{}", format_game_boost_status(&updated))?;
+            }
+            Ok(())
+        }
+        VpnGameBoostAction::Disable { json } => {
+            let mut cfg = vpn_game_boost_get_raw(client).await?;
+            cfg.enabled = false;
+            let updated = vpn_game_boost_put_raw(client, &cfg).await?;
+            if json || parent_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&updated)?)?;
+            } else {
+                write!(out, "{}", format_game_boost_status(&updated))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Pure human-readable formatter for [`VpnGameBoostConfig`].
+pub fn format_game_boost_status(cfg: &VpnGameBoostConfig) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "game boost:      {}",
+        if cfg.enabled { "enabled" } else { "disabled" }
+    );
+    let _ = writeln!(
+        out,
+        "preset:          {}",
+        if cfg.active_preset_id.is_empty() {
+            "cs2"
+        } else {
+            cfg.active_preset_id.as_str()
+        }
+    );
+    let region = if cfg.region.is_empty() {
+        "auto"
+    } else {
+        cfg.region.as_str()
+    };
+    match cfg.target_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(tp) => {
+            let _ = writeln!(out, "region / proxy:  {region} -> {tp}");
+        }
+        None => {
+            let _ = writeln!(out, "region:          {region}");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "fec mode:        {}",
+        cfg.fec_mode.unwrap_or_default().display_label()
+    );
+    let _ = writeln!(
+        out,
+        "udp / fake-ip:   udp_passthrough={}  bypass_fake_ip={}",
+        if cfg.udp_passthrough { "on" } else { "off" },
+        if cfg.bypass_fake_ip { "on" } else { "off" }
+    );
+
+    let rtt = cfg
+        .telemetry
+        .rtt_ms
+        .map(|v| format!("{v:.1}ms"))
+        .unwrap_or_else(|| DASH.to_string());
+    let jitter = cfg
+        .telemetry
+        .jitter_ms
+        .map(|v| format!("{v:.1}ms"))
+        .unwrap_or_else(|| DASH.to_string());
+    let direct = cfg
+        .telemetry
+        .direct_rtt_ms
+        .map(|v| format!("{v:.1}ms"))
+        .unwrap_or_else(|| DASH.to_string());
+    let nat = if cfg.telemetry.nat_type.trim().is_empty() {
+        "unknown"
+    } else {
+        cfg.telemetry.nat_type.as_str()
+    };
+    let _ = writeln!(
+        out,
+        "telemetry:       rtt={rtt}  jitter={jitter}  direct={direct}  nat={nat}"
+    );
+    let raw_loss = cfg.telemetry.raw_loss_pct.unwrap_or(cfg.telemetry.loss_pct);
+    let eff_loss = cfg
+        .telemetry
+        .effective_loss_pct
+        .unwrap_or(cfg.telemetry.loss_pct);
+    let recovered = cfg.telemetry.fec_recovered_packets.unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "loss / fec:      raw={raw_loss:.1}%  effective={eff_loss:.1}%  recovered={recovered} pkts"
+    );
+    if !cfg.custom_processes.is_empty() {
+        let _ = writeln!(out, "custom procs:    {}", cfg.custom_processes.join(", "));
+    }
+    if !cfg.custom_cidrs.is_empty() {
+        let _ = writeln!(out, "custom cidrs:    {}", cfg.custom_cidrs.join(", "));
+    }
+    out
+}
+
+/// Execute `mh vpn app-rules` against an explicit [`crate::local_http::LocalHttpClient`].
+pub async fn run_app_rules_with_client<W: std::io::Write>(
+    client: &crate::local_http::LocalHttpClient,
+    action: VpnAppRulesAction,
+    parent_json: bool,
+    out: &mut W,
+) -> Result<()> {
+    match action {
+        VpnAppRulesAction::List { json } => {
+            let payload = vpn_app_rules_get_raw(client).await?;
+            if json || parent_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+            } else {
+                write!(out, "{}", format_app_rules(&payload.rules))?;
+            }
+            Ok(())
+        }
+        VpnAppRulesAction::Add {
+            process_name,
+            action,
+            name,
+            disabled,
+            json,
+        } => {
+            let (proc_clean, act_clean, disp) =
+                normalize_app_rule_input(&process_name, &action, name.as_deref())?;
+            let mut payload = vpn_app_rules_get_raw(client).await?;
+            if let Some(existing) = payload
+                .rules
+                .iter_mut()
+                .find(|r| r.process_name.eq_ignore_ascii_case(&proc_clean))
+            {
+                existing.action = act_clean;
+                existing.display_name = disp;
+                existing.enabled = !disabled;
+            } else {
+                payload.rules.push(VpnAppRule {
+                    id: crate::local_http::generate_client_uuid(),
+                    process_name: proc_clean,
+                    display_name: disp,
+                    action: act_clean,
+                    enabled: !disabled,
+                });
+            }
+            let updated = vpn_app_rules_put_raw(client, &payload).await?;
+            if json || parent_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&updated)?)?;
+            } else {
+                write!(out, "{}", format_app_rules(&updated.rules))?;
+            }
+            Ok(())
+        }
+        VpnAppRulesAction::Rm { target, json } => {
+            let needle = target.trim();
+            if needle.is_empty() {
+                bail!("rule id or process name cannot be empty");
+            }
+            let mut payload = vpn_app_rules_get_raw(client).await?;
+            let before = payload.rules.len();
+            payload
+                .rules
+                .retain(|r| r.id != needle && !r.process_name.eq_ignore_ascii_case(needle));
+            if payload.rules.len() == before {
+                bail!("app split-tunneling rule {needle:?} not found");
+            }
+            let updated = vpn_app_rules_put_raw(client, &payload).await?;
+            if json || parent_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&updated)?)?;
+            } else {
+                write!(out, "{}", format_app_rules(&updated.rules))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Pure human-readable formatter for `mh vpn app-rules`.
+pub fn format_app_rules(rules: &[VpnAppRule]) -> String {
+    let mut out = String::new();
+    if rules.is_empty() {
+        let _ = writeln!(out, "No app split-tunneling rules configured.");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "{:<10} {:<4} {:<22} {:<18} ACTION",
+        "ID", "EN", "PROCESS", "DISPLAY"
+    );
+    for r in rules {
+        let short_id: String = r.id.chars().take(8).collect();
+        let disp = if r.display_name.is_empty() {
+            r.process_name.as_str()
+        } else {
+            r.display_name.as_str()
+        };
+        let _ = writeln!(
+            out,
+            "{:<10} {:<4} {:<22} {:<18} {}",
+            short_id,
+            if r.enabled { "yes" } else { "no" },
+            r.process_name.chars().take(22).collect::<String>(),
+            disp.chars().take(18).collect::<String>(),
+            r.action
+        );
+    }
+    out
+}
+
+pub(crate) async fn vpn_flush_fakeip_raw() -> Result<tunnel_core::localapi::LocalVpnActionResult> {
+    let mut client = tunnel_core::localapi::connect()
+        .await
+        .map_err(localclient::daemon_err)?;
+    client.vpn_flush_fakeip().await.map_err(localclient::daemon_err)
+}
+
+pub(crate) async fn vpn_update_geodata_raw() -> Result<tunnel_core::localapi::LocalVpnActionResult> {
+    let mut client = tunnel_core::localapi::connect()
+        .await
+        .map_err(localclient::daemon_err)?;
+    client.vpn_update_geodata().await.map_err(localclient::daemon_err)
+}
+
+pub(crate) async fn vpn_restart_core_raw() -> Result<tunnel_core::localapi::LocalVpnActionResult> {
+    let mut client = tunnel_core::localapi::connect()
+        .await
+        .map_err(localclient::daemon_err)?;
+    client.vpn_restart_core().await.map_err(localclient::daemon_err)
 }
 
 /// Parse an `on`/`off`/`true`/`false` toggle flag.
@@ -2882,8 +3499,8 @@ mod tests {
             VpnAction::Web { action: Some(VpnWebAction::ClearSecret { .. }), .. }
         ));
 
-        assert_eq!(parse_on_off_flag("on").unwrap(), true);
-        assert_eq!(parse_on_off_flag("off").unwrap(), false);
+        assert!(parse_on_off_flag("on").unwrap());
+        assert!(!parse_on_off_flag("off").unwrap());
         assert!(parse_on_off_flag("maybe").is_err());
 
         let st = LocalVpnStatus {
@@ -2905,5 +3522,311 @@ mod tests {
 
         let status_txt = format_vpn_status(&st);
         assert!(status_txt.contains("web panel:      http://192.168.1.1:19090/, http://127.0.0.1:19090/ [secret]"));
+    }
+
+    #[test]
+    fn game_boost_and_app_rules_validation_and_parsing() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct TestVpnCli {
+            #[command(subcommand)]
+            action: VpnAction,
+        }
+
+        // Retired M5 `auto-switch` MUST be rejected!
+        assert!(TestVpnCli::try_parse_from(["vpn", "auto-switch", "list"]).is_err());
+
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "game-boost", "status"])
+                .unwrap()
+                .action,
+            VpnAction::GameBoost {
+                action: Some(VpnGameBoostAction::Status { json: false }),
+                ..
+            }
+        ));
+        match TestVpnCli::try_parse_from([
+            "vpn",
+            "game-boost",
+            "enable",
+            "--preset",
+            "cs2",
+            "--region",
+            "jp",
+            "--fec",
+            "xor4",
+            "--json",
+        ])
+        .unwrap()
+        .action
+        {
+            VpnAction::GameBoost {
+                action:
+                    Some(VpnGameBoostAction::Enable {
+                        preset,
+                        region,
+                        fec,
+                        json,
+                    }),
+                ..
+            } => {
+                assert_eq!(preset.as_deref(), Some("cs2"));
+                assert_eq!(region.as_deref(), Some("jp"));
+                assert_eq!(fec.as_deref(), Some("xor4"));
+                assert!(json);
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "game-boost", "disable"])
+                .unwrap()
+                .action,
+            VpnAction::GameBoost {
+                action: Some(VpnGameBoostAction::Disable { json: false }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "app-rules", "add", "WeChat.exe", "DIRECT"])
+                .unwrap()
+                .action,
+            VpnAction::AppRules {
+                action: Some(VpnAppRulesAction::Add { .. }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "app-rules", "rm", "WeChat.exe"])
+                .unwrap()
+                .action,
+            VpnAction::AppRules {
+                action: Some(VpnAppRulesAction::Rm { .. }),
+                ..
+            }
+        ));
+
+        for p in [
+            "cs2", "valorant", "apex", "lol", "steam", "overwatch", "discord", "epic", "custom",
+        ] {
+            assert_eq!(normalize_game_boost_preset(p).unwrap(), p);
+        }
+        assert!(normalize_game_boost_preset("tetris").is_err());
+
+        for r in ["auto", "hk", "jp", "sg", "us_west", "eu"] {
+            assert_eq!(normalize_game_boost_region(r).unwrap(), r);
+        }
+        assert_eq!(normalize_game_boost_region("us-west").unwrap(), "us_west");
+        assert!(normalize_game_boost_region("mars").is_err());
+
+        assert_eq!(parse_game_boost_fec("off").unwrap(), VpnGameBoostFecMode::Off);
+        assert_eq!(
+            parse_game_boost_fec("dual").unwrap(),
+            VpnGameBoostFecMode::DualDuplicate
+        );
+        assert_eq!(
+            parse_game_boost_fec("xor4").unwrap(),
+            VpnGameBoostFecMode::XorParity { group_size: 4 }
+        );
+        assert!(parse_game_boost_fec("xor1").is_err());
+        assert!(parse_game_boost_fec("xor9").is_err());
+        assert!(parse_game_boost_fec("bogus").is_err());
+
+        // Verify exact Wave-2 FEC Serde wire representation.
+        assert_eq!(
+            serde_json::to_value(VpnGameBoostFecMode::Off).unwrap(),
+            serde_json::json!({ "mode": "off" })
+        );
+        assert_eq!(
+            serde_json::to_value(VpnGameBoostFecMode::DualDuplicate).unwrap(),
+            serde_json::json!({ "mode": "dual_duplicate" })
+        );
+        assert_eq!(
+            serde_json::to_value(VpnGameBoostFecMode::XorParity { group_size: 4 }).unwrap(),
+            serde_json::json!({ "mode": "xor_parity", "group_size": 4 })
+        );
+
+        // App-rule normalization & validation.
+        let (p, a, d) = normalize_app_rule_input("WeChat.exe", "direct", Some("WeChat")).unwrap();
+        assert_eq!(
+            (p.as_str(), a.as_str(), d.as_str()),
+            ("WeChat.exe", "DIRECT", "WeChat")
+        );
+        assert!(normalize_app_rule_input("bad,proc", "DIRECT", None).is_err());
+        assert!(normalize_app_rule_input("curl", "", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn game_boost_and_app_rules_http_roundtrip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            // 1. GET /api/local/vpn/game-boost
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&buf[..n]).starts_with("GET /api/local/vpn/game-boost")
+            );
+            let body1 = r#"{"enabled":false,"active_preset_id":"cs2","region":"auto","udp_passthrough":true,"bypass_fake_ip":true,"custom_processes":[],"custom_cidrs":[],"presets":[],"fec_mode":{"mode":"off"},"telemetry":{"rtt_ms":null,"jitter_ms":null,"loss_pct":0.0,"nat_type":"unknown","direct_rtt_ms":null}}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body1}",
+                    body1.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 2. PUT /api/local/vpn/game-boost (enabled=true, valorant, jp, xor4)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("PUT /api/local/vpn/game-boost"), "{req}");
+            assert!(req.contains("\"enabled\":true"), "{req}");
+            assert!(req.contains("\"active_preset_id\":\"valorant\""), "{req}");
+            assert!(req.contains("\"region\":\"jp\""), "{req}");
+            assert!(req.contains("\"mode\":\"xor_parity\""), "{req}");
+            assert!(req.contains("\"group_size\":4"), "{req}");
+            let body2 = r#"{"enabled":true,"active_preset_id":"valorant","region":"jp","udp_passthrough":true,"bypass_fake_ip":true,"custom_processes":[],"custom_cidrs":[],"presets":[],"fec_mode":{"mode":"xor_parity","group_size":4},"telemetry":{"rtt_ms":24.5,"jitter_ms":1.2,"loss_pct":0.0,"nat_type":"full_cone","direct_rtt_ms":49.0,"raw_loss_pct":3.5,"effective_loss_pct":0.0,"fec_recovered_packets":14}}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                    body2.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 3. GET /api/local/vpn/game-boost (before disable)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                    body2.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 4. PUT /api/local/vpn/game-boost (enabled=false while preserving preset/region/fec)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("PUT /api/local/vpn/game-boost"), "{req}");
+            assert!(req.contains("\"enabled\":false"), "{req}");
+            assert!(req.contains("\"active_preset_id\":\"valorant\""), "{req}");
+            assert!(req.contains("\"mode\":\"xor_parity\""), "{req}");
+            let body_off = r#"{"enabled":false,"active_preset_id":"valorant","region":"jp","udp_passthrough":true,"bypass_fake_ip":true,"custom_processes":[],"custom_cidrs":[],"presets":[],"fec_mode":{"mode":"xor_parity","group_size":4},"telemetry":{"rtt_ms":null,"jitter_ms":null,"loss_pct":0.0,"nat_type":"unknown","direct_rtt_ms":null}}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_off}",
+                    body_off.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 5. GET /api/local/vpn/app-rules
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /api/local/vpn/app-rules"));
+            let body3 = r#"{"rules":[]}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body3}",
+                    body3.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 6. PUT /api/local/vpn/app-rules
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("PUT /api/local/vpn/app-rules"), "{req}");
+            assert!(req.contains("WeChat.exe"), "{req}");
+            let body4 = r#"{"rules":[{"id":"r-1","process_name":"WeChat.exe","display_name":"WeChat","action":"DIRECT","enabled":true}]}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body4}",
+                    body4.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client =
+            crate::local_http::LocalHttpClient::with_base_url(format!("http://{addr}"), None)
+                .unwrap();
+
+        let mut out = Vec::new();
+        run_game_boost_with_client(
+            &client,
+            VpnGameBoostAction::Enable {
+                preset: Some("valorant".into()),
+                region: Some("jp".into()),
+                fec: Some("xor4".into()),
+                json: false,
+            },
+            false,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let gb_txt = String::from_utf8(out).unwrap();
+        assert!(gb_txt.contains("game boost:      enabled"), "{gb_txt}");
+        assert!(gb_txt.contains("preset:          valorant"), "{gb_txt}");
+        assert!(gb_txt.contains("region:          jp"), "{gb_txt}");
+        assert!(gb_txt.contains("xor_parity (k=4)"), "{gb_txt}");
+        assert!(gb_txt.contains("raw=3.5%  effective=0.0%  recovered=14 pkts"), "{gb_txt}");
+
+        let mut off_out = Vec::new();
+        run_game_boost_with_client(
+            &client,
+            VpnGameBoostAction::Disable { json: false },
+            false,
+            &mut off_out,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8(off_out)
+                .unwrap()
+                .contains("game boost:      disabled")
+        );
+
+        let mut app_out = Vec::new();
+        run_app_rules_with_client(
+            &client,
+            VpnAppRulesAction::Add {
+                process_name: "WeChat.exe".into(),
+                action: "direct".into(),
+                name: Some("WeChat".into()),
+                disabled: false,
+                json: false,
+            },
+            false,
+            &mut app_out,
+        )
+        .await
+        .unwrap();
+        let app_rendered = String::from_utf8(app_out).unwrap();
+        assert!(app_rendered.contains("WeChat.exe"), "{app_rendered}");
+        assert!(app_rendered.contains("DIRECT"), "{app_rendered}");
+        srv.await.unwrap();
     }
 }

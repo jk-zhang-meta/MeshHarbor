@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.UploadFile
@@ -39,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,7 +48,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,32 +60,48 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import fans.itachi.meshharbor.core.FleetDevice
+import fans.itachi.meshharbor.core.QuickDropJob
+import fans.itachi.meshharbor.core.QuickDropJobStatus
 import fans.itachi.meshharbor.core.RpcResult
 import fans.itachi.meshharbor.core.formatBytes
+import fans.itachi.meshharbor.service.QuickDropTransferService
 import fans.itachi.meshharbor.ui.theme.MeshHarborGreen
 import fans.itachi.meshharbor.ui.theme.MeshHarborRed
 import fans.itachi.meshharbor.ui.theme.MeshHarborTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.util.UUID
 
 /**
  * Handles Android `ACTION_SEND` and `ACTION_SEND_MULTIPLE` share intents from Gallery, WeChat,
- * Files, etc. Copies content URIs cleanly into app cache, displays a sleek bottom-sheet peer
- * picker, and uploads to the chosen online MeshHarbor device via `sftp.upload`.
+ * Files, Browser, etc.
+ *
+ * Hard K-03 Ownership Invariant:
+ * - NEVER deletes staging files in `onDestroy()`!
+ * - Incoming items are staged directly into `core.quickDropQueueStore` (`filesDir/quickdrop_queue/`)
+ *   and handed to `QuickDropTransferService` (ForegroundService), which owns file cleanup strictly
+ *   after terminal `COMPLETED` / `FAILED` / `CANCELLED` confirmation.
+ * - Also offers one-tap "Send to MeshHarbor Clipboard" whenever shared text is present (K-04).
  */
 class ShareReceiverActivity : ComponentActivity() {
 
-    private data class StagedFile(
-        val file: File,
-        val displayName: String,
-        val sizeBytes: Long,
-    )
+    private data class IncomingSharePayload(
+        val uris: List<Pair<Uri, Pair<String, Long>>>,
+        val sharedText: String?,
+        val isSensitive: Boolean = false,
+    ) {
+        val itemCount: Int
+            get() = uris.size + if (!sharedText.isNullOrBlank() && uris.isEmpty()) 1 else 0
+
+        val totalSizeBytes: Long
+            get() = if (uris.isNotEmpty()) {
+                uris.sumOf { it.second.second }
+            } else {
+                sharedText?.toByteArray(Charsets.UTF_8)?.size?.toLong() ?: 0L
+            }
+    }
 
     private val core get() = MeshHarborApplication.instance.core
-    private val stagedFiles = mutableListOf<StagedFile>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,33 +109,62 @@ class ShareReceiverActivity : ComponentActivity() {
         setContent {
             val prefs by core.preferences.collectAsState()
             val devices by core.devices.collectAsState()
+            val allJobs by core.quickDropJobs.collectAsState()
             val isZh = prefs.language.wire == "zh"
 
             MeshHarborTheme(themeMode = prefs.themeMode) {
                 SharePickerSheet(
                     isZh = isZh,
                     devices = devices.filter { it.online && !it.isSelf },
-                    onLoadFiles = { stageIncomingIntent(intent) },
+                    allJobs = allJobs,
+                    onInspectIntent = { inspectIncomingIntent(intent) },
                     onRefreshDevices = { core.refreshFleet() },
-                    onUpload = { device, files, onProgress ->
-                        var okCount = 0
-                        var lastErr: String? = null
-                        files.forEachIndexed { index, item ->
-                            onProgress(index, files.size, item.displayName)
+                    onSendToClipboard = { text, isSensitive ->
+                        val capturedEpoch = core.currentAccountEpoch()
+                        val capturedAccountId = core.activeAccount.value?.id
+                        val decision = core.universalClipboard.evaluateLocalPush(
+                            config = core.clipboardConfig.value,
+                            text = text,
+                            isSensitive = isSensitive,
+                            forcePush = true,
+                            expectedEpoch = capturedEpoch,
+                            fromSystemClipboard = false,
+                        )
+                        if (!decision.shouldPush) {
+                            val msg = when (decision.skipReason) {
+                                "sensitive_skipped" -> if (isZh) "已跳过敏感剪贴板内容" else "Skipped sensitive clipboard content"
+                                "exceeds_max_bytes" -> if (isZh) "剪贴板文本超过大小限制" else "Clipboard text exceeds size limit"
+                                "stale_account_epoch" -> if (isZh) "账号已切换，请重试" else "Account changed, please retry"
+                                else -> if (isZh) "没有可发送的文本内容" else "No text to send to clipboard"
+                            }
+                            false to msg
+                        } else {
                             when (
-                                val res = core.sftpUpload(
-                                    agentId = device.agentId,
-                                    peerName = device.name,
-                                    localPath = item.file.absolutePath,
-                                    remoteName = item.displayName,
-                                    sizeBytes = item.sizeBytes,
+                                val res = core.pushClipboardText(
+                                    text = text,
+                                    concealed = isSensitive,
+                                    sha256 = decision.sha256,
+                                    expectedEpoch = capturedEpoch,
+                                    expectedAccountId = capturedAccountId,
+                                    replacesSystemClipboard = false,
                                 )
                             ) {
-                                is RpcResult.Ok -> okCount++
-                                is RpcResult.Err -> lastErr = res.message
+                                is RpcResult.Ok -> {
+                                    if (res.value.skippedConcealed) {
+                                        false to if (isZh) "已跳过敏感剪贴板内容" else "Skipped sensitive clipboard content"
+                                    } else {
+                                        true to if (isZh) "已发送到 MeshHarbor 剪贴板" else "Sent to MeshHarbor Clipboard"
+                                    }
+                                }
+                                is RpcResult.Err -> false to res.message
                             }
                         }
-                        okCount to lastErr
+                    },
+                    onEnqueueToDevice = { device, payload ->
+                        enqueuePayloadForService(device, payload)
+                    },
+                    onCancelJob = { jobId ->
+                        QuickDropTransferService.cancelJob(this@ShareReceiverActivity, jobId)
                     },
                     onDismiss = { finish() },
                 )
@@ -126,17 +172,14 @@ class ShareReceiverActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        cleanupStagedFiles()
-        super.onDestroy()
-    }
+    // Intentionally NO staging file deletion in onDestroy(): `QuickDropTransferService` owns
+    // all files under `filesDir/quickdrop_queue/` until terminal confirmation!
 
-    private suspend fun stageIncomingIntent(incoming: Intent?): List<StagedFile> = withContext(Dispatchers.IO) {
-        if (incoming == null) return@withContext emptyList()
-        val stagingDir = File(cacheDir, "share-staging").apply { mkdirs() }
-        val result = mutableListOf<StagedFile>()
-
+    private suspend fun inspectIncomingIntent(incoming: Intent?): IncomingSharePayload = withContext(Dispatchers.IO) {
+        if (incoming == null) return@withContext IncomingSharePayload(emptyList(), null)
         val uris = mutableListOf<Uri>()
+        var text: String? = null
+
         when (incoming.action) {
             Intent.ACTION_SEND -> {
                 val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -147,16 +190,8 @@ class ShareReceiverActivity : ComponentActivity() {
                 }
                 if (uri != null) {
                     uris.add(uri)
-                } else {
-                    val sharedText = incoming.getStringExtra(Intent.EXTRA_TEXT)
-                    if (!sharedText.isNullOrBlank()) {
-                        val name = "shared-${System.currentTimeMillis()}.txt"
-                        val batchDir = File(stagingDir, UUID.randomUUID().toString()).apply { mkdirs() }
-                        val dst = File(batchDir, name)
-                        dst.writeText(sharedText)
-                        result.add(StagedFile(dst, name, dst.length()))
-                    }
                 }
+                text = incoming.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
                 val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -166,81 +201,100 @@ class ShareReceiverActivity : ComponentActivity() {
                     incoming.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
                 if (list != null) uris.addAll(list)
+                text = incoming.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
             }
         }
 
-        for (uri in uris) {
-            val displayName = resolveDisplayName(uri) ?: "file-${System.currentTimeMillis()}"
-            val safeName = displayName.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
-            val batchDir = File(stagingDir, UUID.randomUUID().toString()).apply { mkdirs() }
-            val dst = File(batchDir, safeName)
-            try {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    dst.outputStream().use { output ->
-                        input.copyTo(output, bufferSize = 64 * 1024)
-                    }
-                }
-                if (dst.exists()) {
-                    result.add(StagedFile(dst, displayName, dst.length()))
-                }
-            } catch (t: Throwable) {
-                core.appendLog("WARN", "ShareReceiver", "Failed staging URI $uri: ${t.message}")
-            }
+        val resolved = uris.map { uri ->
+            uri to resolveDisplayNameAndSize(uri)
         }
-
-        stagedFiles.clear()
-        stagedFiles.addAll(result)
-        result
+        val sensitive = core.isIntentSensitive(incoming)
+        IncomingSharePayload(uris = resolved, sharedText = text, isSensitive = sensitive)
     }
 
-    private fun resolveDisplayName(uri: Uri): String? {
+    private suspend fun enqueuePayloadForService(
+        device: FleetDevice,
+        payload: IncomingSharePayload,
+    ): List<String> {
+        // Run staging, queue publication, and service start inside Application-scoped NonCancellable
+        // execution so Activity dismissal/destruction mid-staging NEVER strands files (P1-09).
+        if (payload.uris.isNotEmpty()) {
+            val items = payload.uris.map { (uri, meta) -> uri to meta.first }
+            return core.stageAndEnqueueUrisAsync(
+                targetDeviceId = device.agentId,
+                targetDeviceName = device.name,
+                items = items,
+            ).await()
+        }
+        if (!payload.sharedText.isNullOrBlank()) {
+            val job = core.enqueueQuickDropText(
+                targetDeviceId = device.agentId,
+                targetDeviceName = device.name,
+                text = payload.sharedText,
+                displayName = payload.sharedText.lineSequence().firstOrNull()?.take(36)?.ifBlank { "Text" } ?: "Text",
+            )
+            return if (job != null) listOf(job.jobId) else emptyList()
+        }
+        return emptyList()
+    }
+
+    private fun resolveDisplayNameAndSize(uri: Uri): Pair<String, Long> {
+        var name: String? = null
+        var size = 0L
         runCatching {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) return cursor.getString(idx)
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) name = cursor.getString(nameIdx)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
                 }
             }
         }
-        return uri.lastPathSegment?.substringAfterLast('/')
-    }
-
-    private fun cleanupStagedFiles() {
-        stagedFiles.forEach {
-            runCatching { it.file.delete() }
-            runCatching { it.file.parentFile?.delete() }
-        }
-        stagedFiles.clear()
+        val finalName = name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file-${System.currentTimeMillis()}"
+        return finalName to size
     }
 
     @Composable
     private fun SharePickerSheet(
         isZh: Boolean,
         devices: List<FleetDevice>,
-        onLoadFiles: suspend () -> List<StagedFile>,
+        allJobs: List<QuickDropJob>,
+        onInspectIntent: suspend () -> IncomingSharePayload,
         onRefreshDevices: suspend () -> Unit,
-        onUpload: suspend (FleetDevice, List<StagedFile>, (Int, Int, String) -> Unit) -> Pair<Int, String?>,
+        onSendToClipboard: suspend (String, Boolean) -> Pair<Boolean, String>,
+        onEnqueueToDevice: suspend (FleetDevice, IncomingSharePayload) -> List<String>,
+        onCancelJob: (String) -> Unit,
         onDismiss: () -> Unit,
     ) {
         val scope = rememberCoroutineScope()
-        var files by remember { mutableStateOf<List<StagedFile>>(emptyList()) }
+        var payload by remember { mutableStateOf<IncomingSharePayload?>(null) }
         var loading by remember { mutableStateOf(true) }
-        var uploading by remember { mutableStateOf(false) }
-        var progressIndex by remember { mutableIntStateOf(0) }
-        var currentFileName by remember { mutableStateOf("") }
-        var doneSummary by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+        var staging by remember { mutableStateOf(false) }
+        var trackedJobIds by remember { mutableStateOf<List<String>>(emptyList()) }
+        var clipboardDone by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
         LaunchedEffect(Unit) {
             launch { onRefreshDevices() }
-            files = onLoadFiles()
+            payload = onInspectIntent()
             loading = false
+        }
+
+        val trackedJobs = remember(allJobs, trackedJobIds) {
+            if (trackedJobIds.isEmpty()) emptyList() else allJobs.filter { it.jobId in trackedJobIds }
         }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.45f))
-                .clickable(enabled = !uploading, onClick = onDismiss),
+                .clickable(enabled = !staging, onClick = onDismiss),
             contentAlignment = Alignment.BottomCenter,
         ) {
             Surface(
@@ -272,23 +326,25 @@ class ShareReceiverActivity : ComponentActivity() {
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(
-                                    text = if (isZh) "通过 MeshHarbor 发送" else "Send via MeshHarbor",
+                                    text = if (isZh) "通过 MeshHarbor 快传" else "Quick Drop via MeshHarbor",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                 )
-                                val totalBytes = files.sumOf { it.sizeBytes }
+                                val p = payload
+                                val count = p?.itemCount ?: 0
+                                val totalBytes = p?.totalSizeBytes ?: 0L
                                 Text(
                                     text = if (isZh) {
-                                        "${files.size} 个文件 · ${formatBytes(totalBytes)}"
+                                        "$count 项 · ${formatBytes(totalBytes)}"
                                     } else {
-                                        "${files.size} file(s) · ${formatBytes(totalBytes)}"
+                                        "$count item(s) · ${formatBytes(totalBytes)}"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
-                        IconButton(onClick = onDismiss, enabled = !uploading) {
+                        IconButton(onClick = onDismiss, enabled = !staging) {
                             Icon(Icons.Rounded.Close, contentDescription = "Close")
                         }
                     }
@@ -298,7 +354,7 @@ class ShareReceiverActivity : ComponentActivity() {
                     Spacer(Modifier.height(12.dp))
 
                     when {
-                        loading -> {
+                        loading || staging -> {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -308,15 +364,21 @@ class ShareReceiverActivity : ComponentActivity() {
                             ) {
                                 CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
                                 Spacer(Modifier.width(12.dp))
-                                Text(if (isZh) "正在准备文件…" else "Preparing shared files…")
+                                Text(
+                                    if (staging) {
+                                        if (isZh) "正在加入后台传输队列…" else "Staging to background queue…"
+                                    } else {
+                                        if (isZh) "正在读取分享内容…" else "Preparing shared content…"
+                                    },
+                                )
                             }
                         }
-                        doneSummary != null -> {
-                            val (ok, msg) = doneSummary!!
+                        clipboardDone != null -> {
+                            val (ok, msg) = clipboardDone!!
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 24.dp),
+                                    .padding(vertical = 20.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
                                 Icon(
@@ -327,140 +389,199 @@ class ShareReceiverActivity : ComponentActivity() {
                                 )
                                 Spacer(Modifier.height(10.dp))
                                 Text(msg, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                                Spacer(Modifier.height(14.dp))
+                                Spacer(Modifier.height(12.dp))
                                 TextButton(onClick = onDismiss) {
                                     Text(if (isZh) "完成" else "Done")
                                 }
                             }
                         }
-                        uploading -> {
+                        trackedJobs.isNotEmpty() -> {
                             Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 20.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Text(
                                     text = if (isZh) {
-                                        "正在发送 (${progressIndex + 1}/${files.size}): $currentFileName"
+                                        "已交由后台服务传输，可随时关闭此窗口"
                                     } else {
-                                        "Sending (${progressIndex + 1}/${files.size}): $currentFileName"
+                                        "Uploading in background service — safe to close"
                                     },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                Spacer(Modifier.height(10.dp))
-                                LinearProgressIndicator(
-                                    progress = {
-                                        if (files.isEmpty()) 0f else (progressIndex + 1f) / files.size.toFloat()
-                                    },
+                                trackedJobs.forEach { job ->
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = job.displayName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (!job.status.isTerminal) {
+                                                TextButton(onClick = { onCancelJob(job.jobId) }) {
+                                                    Text(if (isZh) "取消" else "Cancel", color = MeshHarborRed)
+                                                }
+                                            } else {
+                                                Icon(
+                                                    imageVector = if (job.status == QuickDropJobStatus.COMPLETED) {
+                                                        Icons.Rounded.CheckCircle
+                                                    } else {
+                                                        Icons.Rounded.ErrorOutline
+                                                    },
+                                                    contentDescription = null,
+                                                    tint = if (job.status == QuickDropJobStatus.COMPLETED) MeshHarborGreen else MeshHarborRed,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                        }
+                                        LinearProgressIndicator(
+                                            progress = { job.progressFraction },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        Text(
+                                            text = "${formatBytes(job.bytesSent)} / ${formatBytes(job.sizeBytes)}" +
+                                                (job.error?.let { " · $it" } ?: ""),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (job.status == QuickDropJobStatus.FAILED) MeshHarborRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                )
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    TextButton(onClick = onDismiss) {
+                                        Text(if (isZh) "后台继续 / 关闭" else "Run in Background")
+                                    }
+                                }
                             }
                         }
-                        files.isEmpty() -> {
+                        payload == null || payload!!.itemCount == 0 -> {
                             Text(
-                                text = if (isZh) "未找到可发送的文件" else "No shareable files found",
-                                modifier = Modifier.padding(vertical = 24.dp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        devices.isEmpty() -> {
-                            Text(
-                                text = if (isZh) {
-                                    "当前没有在线的 MeshHarbor 设备。请先打开应用连接网络。"
-                                } else {
-                                    "No online MeshHarbor peers found. Open MeshHarbor and connect first."
-                                },
+                                text = if (isZh) "未找到可发送的文件或文本" else "No shareable files or text found",
                                 modifier = Modifier.padding(vertical = 24.dp),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         else -> {
-                            Text(
-                                text = if (isZh) "选择接收设备" else "Select recipient device",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(bottom = 8.dp),
-                            )
-                            LazyColumn(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 320.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                items(devices, key = { it.agentId }) { device ->
-                                    Surface(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .clickable {
-                                                uploading = true
-                                                scope.launch {
-                                                    val (okCount, err) = onUpload(device, files) { idx, _, fname ->
-                                                        progressIndex = idx
-                                                        currentFileName = fname
-                                                    }
-                                                    uploading = false
-                                                    doneSummary = if (err == null && okCount == files.size) {
-                                                        true to if (isZh) {
-                                                            "已发送 $okCount 个文件到 ${device.name}"
-                                                        } else {
-                                                            "Sent $okCount file(s) to ${device.name}"
-                                                        }
-                                                    } else {
-                                                        false to (err ?: "Upload failed ($okCount/${files.size})")
-                                                    }
-                                                }
-                                            },
-                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                        shape = RoundedCornerShape(14.dp),
-                                    ) {
-                                        Row(
+                            val currentPayload = payload!!
+                            // Quick Universal Clipboard action whenever shared text is available (K-04)
+                            if (!currentPayload.sharedText.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            clipboardDone = onSendToClipboard(currentPayload.sharedText, currentPayload.isSensitive)
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        if (isZh) "发送到 MeshHarbor 剪贴板" else "Send to MeshHarbor Clipboard",
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                Spacer(Modifier.height(12.dp))
+                            }
+
+                            if (devices.isEmpty()) {
+                                Text(
+                                    text = if (isZh) {
+                                        "当前没有在线的 MeshHarbor 设备。请先打开应用连接网络。"
+                                    } else {
+                                        "No online MeshHarbor peers found. Open MeshHarbor and connect first."
+                                    },
+                                    modifier = Modifier.padding(vertical = 18.dp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Text(
+                                    text = if (isZh) "选择接收设备" else "Select recipient device",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(bottom = 8.dp),
+                                )
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 320.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    items(devices, key = { it.agentId }) { device ->
+                                        Surface(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .clickable {
+                                                    staging = true
+                                                    scope.launch {
+                                                        val ids = onEnqueueToDevice(device, currentPayload)
+                                                        staging = false
+                                                        if (ids.isEmpty()) {
+                                                            clipboardDone = false to if (isZh) "文件准备失败" else "Failed to stage file"
+                                                        } else {
+                                                            trackedJobIds = ids
+                                                        }
+                                                    }
+                                                },
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                            shape = RoundedCornerShape(14.dp),
                                         ) {
-                                            Box(
+                                            Row(
                                                 modifier = Modifier
-                                                    .size(38.dp)
-                                                    .clip(CircleShape)
-                                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                                                contentAlignment = Alignment.Center,
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
                                             ) {
-                                                val isMobile = device.os.lowercase() in setOf("android", "ios")
-                                                Icon(
-                                                    imageVector = if (isMobile) Icons.Rounded.PhoneAndroid else Icons.Rounded.Computer,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(20.dp),
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(38.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    val isMobile = device.os.lowercase() in setOf("android", "ios")
+                                                    Icon(
+                                                        imageVector = if (isMobile) Icons.Rounded.PhoneAndroid else Icons.Rounded.Computer,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(20.dp),
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(12.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = device.name,
+                                                        style = MaterialTheme.typography.bodyLarge,
+                                                        fontWeight = FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        text = listOfNotNull(
+                                                            device.overlayIp,
+                                                            device.rttMs?.let { "${it}ms" },
+                                                        ).joinToString(" · "),
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MeshHarborGreen),
                                                 )
                                             }
-                                            Spacer(Modifier.width(12.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = device.name,
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                Text(
-                                                    text = listOfNotNull(
-                                                        device.overlayIp,
-                                                        device.rttMs?.let { "${it}ms" },
-                                                    ).joinToString(" · "),
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(8.dp)
-                                                    .clip(CircleShape)
-                                                    .background(MeshHarborGreen),
-                                            )
                                         }
                                     }
                                 }

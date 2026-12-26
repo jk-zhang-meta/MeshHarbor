@@ -15,7 +15,7 @@
 //!   native Android `MediaCodec` / iOS `VideoToolbox` frame callback.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
@@ -58,6 +58,16 @@ use crate::types::{AnnotateCommand, RcViewerConfig};
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_CREATED_TIMEOUT: Duration = Duration::from_secs(15);
+const VIEWER_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Wait for a viewer background task to exit cleanly within `timeout`, aborting and awaiting
+/// its cancellation if it exceeds the deadline so a wedged session can never linger (P1-03).
+async fn await_or_abort_viewer_task(mut task: JoinHandle<()>, timeout: Duration) {
+    if tokio::time::timeout(timeout, &mut task).await.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+}
 const MAX_PENDING_ICE: usize = 64;
 const WS_OUT_CHANNEL_CAPACITY: usize = 128;
 const MIN_PLI_INTERVAL: Duration = Duration::from_millis(500);
@@ -214,18 +224,36 @@ pub fn viewer_permissions(audio_enabled: bool) -> Permissions {
 /// - `permissions` is `"VIEW"` or `"VIEW | AUDIO"` (NEVER contains `"INPUT"`).
 /// - `audio_enabled` explicitly matches `cfg.audio_enabled`.
 /// - `browser_caps` advertises `["h264"]`.
+/// - When `cfg.share_grant_id` is set, validates it as a canonical 24-hex `ObjectId`
+///   and forwards `"share_grant_id"` verbatim for shared-device sessions (`M8`).
 pub fn build_viewer_session_request(cfg: &RcViewerConfig) -> Result<serde_json::Value> {
     let agent_oid = ObjectId::parse_str(cfg.target_agent_id.trim())
         .map_err(|e| anyhow::anyhow!("invalid target_agent_id {:?}: {e}", cfg.target_agent_id))?;
+    let share_grant_oid = match cfg
+        .share_grant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            ObjectId::parse_str(raw)
+                .map_err(|e| anyhow::anyhow!("invalid share_grant_id {raw:?}: {e}"))?,
+        ),
+        None => None,
+    };
     let perms = viewer_permissions(cfg.audio_enabled);
 
-    Ok(serde_json::json!({
+    let mut req = serde_json::json!({
         "t": "rc:session.request",
         "agent_id": agent_oid.to_hex(),
         "permissions": perms.wire_names(),
         "browser_caps": ["h264"],
         "audio_enabled": cfg.audio_enabled,
-    }))
+    });
+    if let Some(gid) = share_grant_oid {
+        req["share_grant_id"] = serde_json::json!(gid.to_hex());
+    }
+    Ok(req)
 }
 
 struct ActiveViewerPeer {
@@ -242,7 +270,19 @@ impl ActiveViewerPeer {
     }
 }
 
+/// Outcome of a session-scoped or unconditional `rc.stop_viewer` call (P1-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopViewerOutcome {
+    /// Active viewer session (if any) was stopped.
+    Stopped { session_id: Option<String> },
+    /// A newer/different viewer session is currently active; left untouched.
+    SessionMismatch { active_session_id: String },
+    /// Caller supplied a specific `session_id`, but no viewer session is currently active.
+    NotRunning,
+}
+
 struct RunningViewer {
+    session_id: String,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -251,6 +291,7 @@ struct RunningViewer {
 pub(crate) struct ViewerController {
     control_dc: Arc<SyncMutex<Option<Arc<RTCDataChannel>>>>,
     active: Arc<AtomicBool>,
+    active_gen: Arc<AtomicU64>,
     keyframe_req_tx: watch::Sender<u64>,
     running: AsyncMutex<Option<RunningViewer>>,
 }
@@ -261,9 +302,18 @@ impl ViewerController {
         Self {
             control_dc: Arc::new(SyncMutex::new(None)),
             active: Arc::new(AtomicBool::new(false)),
+            active_gen: Arc::new(AtomicU64::new(0)),
             keyframe_req_tx,
             running: AsyncMutex::new(None),
         }
+    }
+
+    pub(crate) async fn active_session_id(&self) -> Option<String> {
+        self.running
+            .lock()
+            .await
+            .as_ref()
+            .map(|r| r.session_id.clone())
     }
 
     /// Trigger a coalesced keyframe request (RTCP PLI + `rc:keyframe`) on the active viewer.
@@ -379,6 +429,7 @@ impl ViewerController {
                 "session_id": session_id,
                 "agent_id": cfg.target_agent_id,
                 "audio_enabled": cfg.audio_enabled,
+                "share_grant_id": cfg.share_grant_id,
             }),
         );
 
@@ -386,6 +437,8 @@ impl ViewerController {
         let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<String>(WS_OUT_CHANNEL_CAPACITY);
         let control_dc_slot = self.control_dc.clone();
         let active_flag = self.active.clone();
+        let active_gen = self.active_gen.clone();
+        let my_gen = active_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let keyframe_req_rx = self.keyframe_req_tx.subscribe();
         let sid_for_loop = session_id.clone();
 
@@ -434,6 +487,8 @@ impl ViewerController {
                                     &event_cb,
                                     &frame_cb_slot,
                                     &control_dc_slot,
+                                    &active_gen,
+                                    my_gen,
                                     &keyframe_req_rx,
                                     &mut active_peer,
                                     &mut early_ice,
@@ -461,8 +516,13 @@ impl ViewerController {
                 }
             }
 
-            active_flag.store(false, Ordering::SeqCst);
-            *control_dc_slot.lock() = None;
+            {
+                let mut dc_slot = control_dc_slot.lock();
+                if active_gen.load(Ordering::SeqCst) == my_gen {
+                    active_flag.store(false, Ordering::SeqCst);
+                    *dc_slot = None;
+                }
+            }
             if let Some(peer) = active_peer.take() {
                 peer.shutdown().await;
             }
@@ -478,19 +538,83 @@ impl ViewerController {
             }
         });
 
-        let mut running = self.running.lock().await;
-        *running = Some(RunningViewer { shutdown_tx, task });
+        let prev = {
+            let mut running = self.running.lock().await;
+            running.replace(RunningViewer {
+                session_id: session_id.clone(),
+                shutdown_tx,
+                task,
+            })
+        };
+        if let Some(old_viewer) = prev {
+            let _ = old_viewer.shutdown_tx.send(true);
+            await_or_abort_viewer_task(old_viewer.task, VIEWER_TEARDOWN_TIMEOUT).await;
+        }
 
         Ok(session_id)
     }
 
     pub(crate) async fn stop(&self) {
-        self.active.store(false, Ordering::SeqCst);
-        let prev = self.running.lock().await.take();
-        *self.control_dc.lock() = None;
-        if let Some(viewer) = prev {
+        let _ = self.stop_session(None).await;
+    }
+
+    /// Stop the active viewer either unconditionally (`expected_session_id == None`)
+    /// or only when `active_session_id == expected_session_id` (`Some(sid)`), leaving
+    /// any newer replacement session completely untouched (P1-16, P1-03).
+    pub(crate) async fn stop_session(
+        &self,
+        expected_session_id: Option<&str>,
+    ) -> StopViewerOutcome {
+        self.stop_session_with_timeout(expected_session_id, VIEWER_TEARDOWN_TIMEOUT)
+            .await
+    }
+
+    async fn stop_session_with_timeout(
+        &self,
+        expected_session_id: Option<&str>,
+        teardown_timeout: Duration,
+    ) -> StopViewerOutcome {
+        let viewer_to_stop = {
+            let mut running = self.running.lock().await;
+            match expected_session_id {
+                Some(raw_expected) => {
+                    let expected = raw_expected.trim();
+                    match running.as_ref() {
+                        None => return StopViewerOutcome::NotRunning,
+                        Some(cur) if cur.session_id != expected => {
+                            return StopViewerOutcome::SessionMismatch {
+                                active_session_id: cur.session_id.clone(),
+                            };
+                        }
+                        Some(_) => {
+                            let mut dc_slot = self.control_dc.lock();
+                            self.active_gen.fetch_add(1, Ordering::SeqCst);
+                            self.active.store(false, Ordering::SeqCst);
+                            *dc_slot = None;
+                            drop(dc_slot);
+                            running.take()
+                        }
+                    }
+                }
+                None => {
+                    let mut dc_slot = self.control_dc.lock();
+                    self.active_gen.fetch_add(1, Ordering::SeqCst);
+                    self.active.store(false, Ordering::SeqCst);
+                    *dc_slot = None;
+                    drop(dc_slot);
+                    running.take()
+                }
+            }
+        };
+        if let Some(viewer) = viewer_to_stop {
+            let stopped_sid = viewer.session_id;
             let _ = viewer.shutdown_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(3), viewer.task).await;
+            await_or_abort_viewer_task(viewer.task, teardown_timeout).await;
+            StopViewerOutcome::Stopped {
+                session_id: Some(stopped_sid),
+            }
+        } else {
+            StopViewerOutcome::Stopped { session_id: None }
         }
     }
 
@@ -526,6 +650,8 @@ async fn handle_viewer_server_msg(
     event_cb: &Arc<dyn Fn(String) + Send + Sync>,
     frame_cb_slot: &Arc<SyncMutex<Option<ViewerFrameCb>>>,
     control_dc_slot: &Arc<SyncMutex<Option<Arc<RTCDataChannel>>>>,
+    active_gen: &Arc<AtomicU64>,
+    expected_gen: u64,
     keyframe_req_rx: &watch::Receiver<u64>,
     active_peer: &mut Option<ActiveViewerPeer>,
     early_ice: &mut Vec<RTCIceCandidateInit>,
@@ -585,6 +711,8 @@ async fn handle_viewer_server_msg(
                 event_cb.clone(),
                 frame_cb_slot.clone(),
                 control_dc_slot.clone(),
+                active_gen.clone(),
+                expected_gen,
                 keyframe_req_rx.clone(),
             )
             .await
@@ -743,6 +871,8 @@ async fn build_viewer_peer(
     event_cb: Arc<dyn Fn(String) + Send + Sync>,
     frame_cb_slot: Arc<SyncMutex<Option<ViewerFrameCb>>>,
     control_dc_slot: Arc<SyncMutex<Option<Arc<RTCDataChannel>>>>,
+    active_gen: Arc<AtomicU64>,
+    expected_gen: u64,
     keyframe_req_rx: watch::Receiver<u64>,
 ) -> Result<(ActiveViewerPeer, String, SharedLocalIceGate)> {
     let mut engine = MediaEngine::default();
@@ -809,7 +939,24 @@ async fn build_viewer_peer(
         )
         .await
         .map_err(anyhow::Error::from)?;
-    *control_dc_slot.lock() = Some(control_dc.clone());
+    // Fence shared control DataChannel assignment against `active_gen` under the slot lock
+    // so a stale peer setup can NEVER overwrite a replacement viewer's DataChannel (P1-03).
+    let assigned = {
+        let mut slot = control_dc_slot.lock();
+        if active_gen.load(Ordering::SeqCst) == expected_gen {
+            *slot = Some(control_dc.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if !assigned {
+        let _ = pc.close().await;
+        return Err(anyhow::anyhow!(
+            "viewer session generation superseded before control DataChannel assignment"
+        )
+        .into());
+    }
 
     {
         let dc_for_open = control_dc.clone();
@@ -1144,6 +1291,7 @@ mod tests {
             tenant_id: "65f100000000000000000001".to_string(),
             target_agent_id: agent_id.clone(),
             audio_enabled: false,
+            share_grant_id: None,
         };
         let req_silent = build_viewer_session_request(&cfg_silent).expect("valid silent request");
         assert_eq!(req_silent["t"], "rc:session.request");
@@ -1198,14 +1346,44 @@ mod tests {
             ClientMsg::SessionRequest {
                 permissions,
                 audio_enabled,
+                share_grant_id,
                 ..
             } => {
                 assert_eq!(permissions, Permissions::VIEW | Permissions::AUDIO);
                 assert!(!permissions.contains(Permissions::INPUT));
                 assert!(audio_enabled);
+                assert!(share_grant_id.is_none());
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+
+        // 3. Shared device mode forwards validated `share_grant_id` verbatim.
+        let grant_id = ObjectId::new();
+        let cfg_shared = RcViewerConfig {
+            server_url: "https://www.itachi.fans/meshharbor".to_string(),
+            user_access_token: "user-jwt".to_string(),
+            tenant_id: "65f100000000000000000001".to_string(),
+            target_agent_id: agent_id.clone(),
+            audio_enabled: false,
+            share_grant_id: Some(grant_id.to_hex()),
+        };
+        let req_shared = build_viewer_session_request(&cfg_shared).expect("valid shared request");
+        assert_eq!(req_shared["share_grant_id"], grant_id.to_hex());
+        let parsed_shared: ClientMsg =
+            serde_json::from_value(req_shared).expect("shared SessionRequest deserializes");
+        match parsed_shared {
+            ClientMsg::SessionRequest { share_grant_id, .. } => {
+                assert_eq!(share_grant_id, Some(grant_id));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Invalid share_grant_id is rejected fail-closed.
+        let cfg_bad_grant = RcViewerConfig {
+            share_grant_id: Some("not-an-object-id".to_string()),
+            ..cfg_shared
+        };
+        assert!(build_viewer_session_request(&cfg_bad_grant).is_err());
     }
 
     #[test]
@@ -1261,6 +1439,7 @@ mod tests {
         let event_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
         let frame_slot = Arc::new(SyncMutex::new(None));
         let control_slot = Arc::new(SyncMutex::new(None));
+        let active_gen = Arc::new(AtomicU64::new(1));
         let (_kf_tx, kf_rx) = watch::channel(0u64);
 
         let (peer, offer_sdp, ice_gate) = build_viewer_peer(
@@ -1271,6 +1450,8 @@ mod tests {
             event_cb,
             frame_slot,
             control_slot,
+            active_gen,
+            1,
             kf_rx,
         )
         .await
@@ -1402,5 +1583,143 @@ mod tests {
         let mut rx = ctrl.keyframe_req_tx.subscribe();
         assert!(ctrl.request_keyframe());
         assert_eq!(*rx.borrow_and_update(), 1);
+    }
+
+    #[tokio::test]
+    async fn viewer_controller_session_scoped_stop_leaves_newer_session_intact() {
+        let ctrl = ViewerController::new();
+
+        // Stopping a specific session when idle returns NotRunning.
+        assert_eq!(
+            ctrl.stop_session(Some("sess-0")).await,
+            StopViewerOutcome::NotRunning
+        );
+
+        // Install a simulated active replacement session `sess-new`.
+        let (tx, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = rx.changed().await;
+        });
+        ctrl.active.store(true, Ordering::SeqCst);
+        *ctrl.running.lock().await = Some(RunningViewer {
+            session_id: "sess-new".to_string(),
+            shutdown_tx: tx,
+            task,
+        });
+
+        // Stale session teardown MUST NOT touch `sess-new`!
+        assert_eq!(
+            ctrl.stop_session(Some("sess-stale")).await,
+            StopViewerOutcome::SessionMismatch {
+                active_session_id: "sess-new".to_string(),
+            }
+        );
+        assert!(ctrl.active.load(Ordering::SeqCst));
+        assert_eq!(ctrl.active_session_id().await.as_deref(), Some("sess-new"));
+
+        // Matching session_id cleanly stops `sess-new`.
+        assert_eq!(
+            ctrl.stop_session(Some("sess-new")).await,
+            StopViewerOutcome::Stopped {
+                session_id: Some("sess-new".to_string()),
+            }
+        );
+        assert!(!ctrl.active.load(Ordering::SeqCst));
+        assert_eq!(ctrl.active_session_id().await, None);
+    }
+
+    #[tokio::test]
+    async fn r3_p1_03_timed_out_teardown_aborts_task_and_gen_fences_control_dc() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Part A: Wedged viewer task that ignores shutdown MUST be aborted when teardown times out.
+        let ctrl = ViewerController::new();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let guard = DropFlag(Arc::clone(&aborted));
+        let (tx, _rx) = watch::channel(false);
+        let wedged_task = tokio::spawn(async move {
+            let _keep = guard;
+            std::future::pending::<()>().await;
+        });
+        ctrl.active.store(true, Ordering::SeqCst);
+        *ctrl.running.lock().await = Some(RunningViewer {
+            session_id: "sess-wedged".to_string(),
+            shutdown_tx: tx,
+            task: wedged_task,
+        });
+
+        let out = ctrl
+            .stop_session_with_timeout(Some("sess-wedged"), Duration::from_millis(30))
+            .await;
+        assert_eq!(
+            out,
+            StopViewerOutcome::Stopped {
+                session_id: Some("sess-wedged".to_string()),
+            }
+        );
+        assert!(
+            aborted.load(Ordering::SeqCst),
+            "timed-out viewer teardown MUST abort the hung task"
+        );
+
+        // Part B: Stale `build_viewer_peer` with superseded `expected_gen` MUST NOT overwrite
+        // the replacement viewer's `control_dc_slot`!
+        let (ws_tx, _ws_rx) = mpsc::channel::<String>(WS_OUT_CHANNEL_CAPACITY);
+        let event_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+        let frame_slot = Arc::new(SyncMutex::new(None));
+        let control_slot = Arc::new(SyncMutex::new(None));
+        let active_gen = Arc::new(AtomicU64::new(2));
+        let (_kf_tx, kf_rx) = watch::channel(0u64);
+
+        // Install replacement session (gen=2) first.
+        let (new_peer, _sdp, _gate) = build_viewer_peer(
+            "sess-new".into(),
+            false,
+            &[],
+            ws_tx.clone(),
+            event_cb.clone(),
+            frame_slot.clone(),
+            control_slot.clone(),
+            active_gen.clone(),
+            2,
+            kf_rx.clone(),
+        )
+        .await
+        .expect("replacement peer gen=2 succeeds");
+        let replacement_dc = control_slot
+            .lock()
+            .clone()
+            .expect("replacement control DC installed");
+
+        // Stale gen=1 peer creation MUST fail and leave gen=2's control DC untouched!
+        let stale_res = build_viewer_peer(
+            "sess-stale".into(),
+            false,
+            &[],
+            ws_tx,
+            event_cb,
+            frame_slot,
+            control_slot.clone(),
+            active_gen,
+            1,
+            kf_rx,
+        )
+        .await;
+        assert!(stale_res.is_err());
+        let current_dc = control_slot
+            .lock()
+            .clone()
+            .expect("replacement control DC must remain intact");
+        assert!(
+            Arc::ptr_eq(&replacement_dc, &current_dc),
+            "stale peer setup must NEVER overwrite replacement viewer's control DataChannel"
+        );
+
+        new_peer.shutdown().await;
     }
 }

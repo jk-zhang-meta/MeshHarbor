@@ -5,6 +5,10 @@ import vue from '@vitejs/plugin-vue'
 import { resolve } from 'path'
 
 export default defineConfig({
+  define: {
+    __MH_BUILD_TARGET__: JSON.stringify('workspace-web'),
+    __MH_ENABLE_SUPERADMIN__: JSON.stringify(true),
+  },
   plugins: [vue()],
   resolve: {
     alias: {
