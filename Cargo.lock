@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "derp-relay"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4862,7 +4862,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-api"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4912,7 +4912,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-cli"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4958,7 +4958,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-cli-shim"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "embed-resource",
  "libc",
@@ -4967,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-config"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "config",
  "serde",
@@ -4977,7 +4977,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-core"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5011,7 +5011,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-db"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5028,7 +5028,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-desktop"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "gethostname 0.5.0",
@@ -5059,7 +5059,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-id"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "chrono",
  "hex",
@@ -5071,7 +5071,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-localapi"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -5084,7 +5084,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-mobile-core"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5133,7 +5133,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-mod-fleet"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5166,7 +5166,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-mod-network"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5208,7 +5208,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-mod-remote"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5230,7 +5230,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-node-core"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5269,7 +5269,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-rc-viewer-core"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5305,7 +5305,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-remote-control"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
@@ -5331,7 +5331,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-services"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -5374,7 +5374,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-tests"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5420,7 +5420,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-tunnel-core"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5468,7 +5468,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-viewer"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5493,7 +5493,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-vpn-core"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbord"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -9923,7 +9923,7 @@ dependencies = [
 
 [[package]]
 name = "tcp-turn-conn"
-version = "8.0.0"
+version = "8.1.0"
 dependencies = [
  "async-trait",
  "log",
