@@ -441,22 +441,56 @@ pub fn parse_local_http_endpoint_json(raw: &str) -> Option<(u16, String)> {
     Some((port, token))
 }
 
+fn push_endpoint_dir_candidates(candidates: &mut Vec<PathBuf>, base: &std::path::Path) {
+    let direct = base.join("local-http-api.json");
+    if !candidates.contains(&direct) {
+        candidates.push(direct);
+    }
+    // Also check 1-level named profile subdirectories (e.g. `~/.config/meshharbor/siat-63/local-http-api.json`,
+    // `C:\ProgramData\MeshHarbor\meshharbor\local-http-api.json`, `/Library/Application Support/MeshHarbor/*/local-http-api.json`).
+    if let Ok(entries) = std::fs::read_dir(base) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                p.is_dir().then_some(p)
+            })
+            .collect();
+        subdirs.sort();
+        for sub in subdirs.into_iter().take(32) {
+            let p = sub.join("local-http-api.json");
+            if !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        }
+    }
+}
+
 async fn discover_loopback_http_endpoint() -> Option<(String, String)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dirs) = meshharbor_node_core::appdirs::project_dirs() {
-        candidates.push(dirs.config_dir().join("local-http-api.json"));
+        push_endpoint_dir_candidates(&mut candidates, dirs.config_dir());
     }
     #[cfg(target_os = "windows")]
     {
-        candidates.push(
-            meshharbor_node_core::appdirs::machine_global_dir().join("local-http-api.json"),
+        let mg = meshharbor_node_core::appdirs::machine_global_dir();
+        push_endpoint_dir_candidates(&mut candidates, &mg);
+        if let Some(parent) = mg.parent() {
+            push_endpoint_dir_candidates(&mut candidates, parent);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        push_endpoint_dir_candidates(
+            &mut candidates,
+            std::path::Path::new("/Library/Application Support/MeshHarbor"),
         );
     }
     #[cfg(unix)]
     {
-        candidates.push(PathBuf::from("/etc/meshharbor/local-http-api.json"));
-        candidates.push(PathBuf::from("/data/meshharbor/local-http-api.json"));
-        candidates.push(PathBuf::from("/var/lib/meshharbor/local-http-api.json"));
+        for dir in ["/etc/meshharbor", "/data/meshharbor", "/var/lib/meshharbor"] {
+            push_endpoint_dir_candidates(&mut candidates, std::path::Path::new(dir));
+        }
     }
     for path in candidates {
         let Ok(raw) = std::fs::read_to_string(&path) else {

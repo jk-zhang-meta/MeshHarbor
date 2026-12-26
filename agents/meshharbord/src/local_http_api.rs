@@ -614,6 +614,36 @@ pub async fn dispatch_local_api(
             serde_json::to_value(hub.clipboard.history()).unwrap_or_default(),
         );
     }
+    if method == Method::GET {
+        if let Some(id) = path.strip_prefix("/api/local/clipboard/item/") {
+            if !id.is_empty() && !id.contains('/') {
+                return match hub.clipboard.get_item_payload(id) {
+                    Some((meta, raw)) => {
+                        use base64::Engine as _;
+                        let content_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+                        (
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "id": meta.id,
+                                "source_device_id": meta.source_device_id,
+                                "source_device_name": meta.source_device_name,
+                                "kind": meta.kind,
+                                "preview": meta.preview,
+                                "size_bytes": meta.size_bytes,
+                                "sha256": meta.sha256,
+                                "created_at_ms": meta.created_at_ms,
+                                "content_b64": content_b64,
+                            }),
+                        )
+                    }
+                    None => (
+                        StatusCode::NOT_FOUND,
+                        serde_json::json!({ "error": format!("clipboard history item `{id}` not found") }),
+                    ),
+                };
+            }
+        }
+    }
     if method == Method::POST && path == "/api/local/clipboard/push" {
         let req: ClipboardPushRequest = match serde_json::from_slice(body) {
             Ok(v) => v,

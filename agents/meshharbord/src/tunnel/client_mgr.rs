@@ -1440,8 +1440,9 @@ async fn run_flow_supervisor(
                     *live.fatal.lock().unwrap() = Some(reason);
                     return;
                 }
-                warn!(flow = %flow_id, %e, backoff_s = backoff.as_secs(), "tunnel session failed; retrying");
-                live.note_failure(session_error_summary(&e));
+                let detail = session_error_summary(&e);
+                warn!(flow = %flow_id, error = %detail, backoff_s = backoff.as_secs(), "tunnel session failed; retrying");
+                live.note_failure(detail);
             }
         }
         // #1685 — publish the countdown the route's `next_retry_secs` shows.

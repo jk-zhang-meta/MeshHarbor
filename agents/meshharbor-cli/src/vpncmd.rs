@@ -257,6 +257,21 @@ pub enum VpnGameBoostAction {
         #[arg(long)]
         json: bool,
     },
+    /// Run a real native `MHGP` UDP Echo RTT/jitter/loss probe and RFC 5780 STUN NAT discovery.
+    Probe {
+        /// Optional explicit UDP echo target (`host:port` or `ip:port`).
+        #[arg(long, value_name = "HOST:PORT")]
+        target: Option<String>,
+        /// Number of UDP probe datagrams to send (default 10).
+        #[arg(long, value_name = "N")]
+        count: Option<u32>,
+        /// Optional explicit STUN server (`host:port`).
+        #[arg(long, value_name = "HOST:PORT")]
+        stun: Option<String>,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Wire contract: HarborFabric UDP FEC anti-loss strategy inside [`VpnGameBoostConfig`]
@@ -1580,6 +1595,68 @@ pub async fn run_game_boost_with_client<W: std::io::Write>(
                 writeln!(out, "{}", serde_json::to_string_pretty(&updated)?)?;
             } else {
                 write!(out, "{}", format_game_boost_status(&updated))?;
+            }
+            Ok(())
+        }
+        VpnGameBoostAction::Probe {
+            target,
+            count,
+            stun,
+            json,
+        } => {
+            let mut req_body = serde_json::Map::new();
+            if let Some(t) = target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                req_body.insert("udp_target".into(), serde_json::Value::String(t.into()));
+            }
+            if let Some(c) = count {
+                req_body.insert("count".into(), serde_json::Value::from(c));
+            }
+            if let Some(s) = stun.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                req_body.insert("stun_server".into(), serde_json::Value::String(s.into()));
+            }
+            let res: serde_json::Value = client
+                .post_json("/api/local/vpn/game-boost/probe", &serde_json::Value::Object(req_body))
+                .await?;
+            if json || parent_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&res)?)?;
+            } else {
+                let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let target_used = res
+                    .get("udp_target")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("—");
+                let tel = res.get("telemetry");
+                let rtt = tel
+                    .and_then(|t| t.get("rtt_ms"))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| format!("{v:.1} ms"))
+                    .unwrap_or_else(|| "—".to_string());
+                let jitter = tel
+                    .and_then(|t| t.get("jitter_ms"))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| format!("{v:.1} ms"))
+                    .unwrap_or_else(|| "—".to_string());
+                let loss = tel
+                    .and_then(|t| t.get("loss_pct"))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "—".to_string());
+                let nat = tel
+                    .and_then(|t| t.get("nat_label"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Unknown");
+                writeln!(out, "game boost probe: {}", if ok { "ok" } else { "unreachable" })?;
+                writeln!(out, "udp target:       {target_used}")?;
+                writeln!(out, "rtt / jitter:     {rtt} / {jitter}")?;
+                writeln!(out, "loss:             {loss}")?;
+                writeln!(out, "nat type:         {nat}")?;
+                if let Some(notes) = res.get("notes").and_then(|v| v.as_array()) {
+                    for n in notes {
+                        if let Some(s) = n.as_str() {
+                            writeln!(out, "note:             {s}")?;
+                        }
+                    }
+                }
             }
             Ok(())
         }

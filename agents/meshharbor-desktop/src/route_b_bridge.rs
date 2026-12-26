@@ -181,30 +181,53 @@ fn parse_local_http_endpoint_json(raw: &str) -> Option<LocalDaemonHttpEndpoint> 
 
 fn local_http_endpoint_candidate_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
-    let mut push_unique = |path: PathBuf| {
-        if !paths.contains(&path) {
-            paths.push(path);
+    let mut push_dir = |base: &std::path::Path| {
+        let direct = base.join(LOCAL_HTTP_ENDPOINT_FILE);
+        if !paths.contains(&direct) {
+            paths.push(direct);
+        }
+        if let Ok(entries) = std::fs::read_dir(base) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    p.is_dir().then_some(p)
+                })
+                .collect();
+            subdirs.sort();
+            for sub in subdirs.into_iter().take(32) {
+                let p = sub.join(LOCAL_HTTP_ENDPOINT_FILE);
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
         }
     };
     if let Ok(cfg_path) = meshharbor_node_core::config::default_config_path()
         && let Some(dir) = cfg_path.parent()
     {
-        push_unique(dir.join(LOCAL_HTTP_ENDPOINT_FILE));
+        push_dir(dir);
     }
     if let Some(dirs) = meshharbor_node_core::appdirs::project_dirs() {
-        push_unique(dirs.config_dir().join(LOCAL_HTTP_ENDPOINT_FILE));
+        push_dir(dirs.config_dir());
     }
     #[cfg(target_os = "windows")]
     {
-        push_unique(
-            meshharbor_node_core::appdirs::machine_global_dir().join(LOCAL_HTTP_ENDPOINT_FILE),
-        );
+        let mg = meshharbor_node_core::appdirs::machine_global_dir();
+        push_dir(&mg);
+        if let Some(parent) = mg.parent() {
+            push_dir(parent);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        push_dir(std::path::Path::new("/Library/Application Support/MeshHarbor"));
     }
     #[cfg(unix)]
     {
-        push_unique(PathBuf::from("/etc/meshharbor").join(LOCAL_HTTP_ENDPOINT_FILE));
-        push_unique(PathBuf::from("/data/meshharbor").join(LOCAL_HTTP_ENDPOINT_FILE));
-        push_unique(PathBuf::from("/var/lib/meshharbor").join(LOCAL_HTTP_ENDPOINT_FILE));
+        for dir in ["/etc/meshharbor", "/data/meshharbor", "/var/lib/meshharbor"] {
+            push_dir(std::path::Path::new(dir));
+        }
     }
     paths
 }

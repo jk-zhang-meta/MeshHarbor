@@ -147,6 +147,7 @@ mod runtime {
         meshharbor_vpn_core::ingress::{
             IngressNodeRole, IngressRouter, IngressServerHandle,
             flow_server::MeshFlowServer,
+            game_relay::{GameRelayHandle, GameRelayServer},
             hysteria2::{Hysteria2Server, Hysteria2ServerConfig},
             reality::{VlessRealityServer, VlessRealityServerConfig},
             ss2022::{Shadowsocks2022Server, Shadowsocks2022ServerConfig},
@@ -165,6 +166,11 @@ mod runtime {
     const DEFAULT_HY2_PORT: u16 = 18444;
     #[cfg(feature = "vpn-ingress")]
     const DEFAULT_SS2022_PORT: u16 = 18388;
+    /// Default public UDP port for Pure-Rust Game Accelerator (`MHGP` echo + `MHGS1`/`MHG1` FEC).
+    /// Chosen inside the existing MeshHarbor UDP relay range (`43648..=44671`) so entry firewalls
+    /// admit Game Boost traffic without extra port rules.
+    #[cfg(feature = "vpn-ingress")]
+    const DEFAULT_GAME_RELAY_PORT: u16 = 43650;
     #[cfg(feature = "vpn-ingress")]
     const DEFAULT_REALITY_DEST_SNI: &str = "www.cloudflare.com";
     #[cfg(feature = "vpn-ingress")]
@@ -1245,6 +1251,7 @@ mod runtime {
         reality_handle: Option<IngressServerHandle>,
         hy2_handle: Option<IngressServerHandle>,
         ss2022_handle: Option<IngressServerHandle>,
+        game_relay_handle: Option<GameRelayHandle>,
         reported_endpoints: Vec<VpnIngressEndpointSpec>,
         reported_flow_port: Option<u16>,
         /// Periodic 30 s usage-report task — strictly spawned ONLY while at least one
@@ -1267,6 +1274,7 @@ mod runtime {
                 || self.reality_handle.is_some()
                 || self.hy2_handle.is_some()
                 || self.ss2022_handle.is_some()
+                || self.game_relay_handle.is_some()
         }
 
         async fn stop_all(
@@ -1291,6 +1299,9 @@ mod runtime {
                 h.stop().await;
             }
             if let Some(h) = self.ss2022_handle.take() {
+                h.stop().await;
+            }
+            if let Some(h) = self.game_relay_handle.take() {
                 h.stop().await;
             }
             *fabric_client_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1533,17 +1544,56 @@ mod runtime {
                     _ => "auto".to_string(),
                 }
             };
+            let is_overlay_host = |host: &str| -> bool {
+                match host.trim().parse::<std::net::IpAddr>() {
+                    Ok(std::net::IpAddr::V4(v4)) => {
+                        let o = v4.octets();
+                        o[0] == 100 && (64..=127).contains(&o[1])
+                    }
+                    Ok(std::net::IpAddr::V6(v6)) => {
+                        let s = v6.segments();
+                        s[0] == 0xfd72 && s[1] == 0x6f6f && s[2] == 0x6d6c
+                    }
+                    Err(_) => false,
+                }
+            };
+            let pick_game_udp_endpoint =
+                |eps: &[meshharbor_vpn_core::topology::VpnProtocolEndpoint]| -> Option<String> {
+                    let valid = |ep: &&meshharbor_vpn_core::topology::VpnProtocolEndpoint| {
+                        !ep.host.trim().is_empty() && ep.port > 0
+                    };
+                    eps.iter()
+                        .find(|ep| {
+                            valid(ep)
+                                && ep.protocol.eq_ignore_ascii_case("mhgame1")
+                                && !is_overlay_host(&ep.host)
+                        })
+                        .or_else(|| {
+                            eps.iter().find(|ep| {
+                                valid(ep)
+                                    && ep.supports_udp
+                                    && !ep.protocol.eq_ignore_ascii_case("mhvf1")
+                                    && !is_overlay_host(&ep.host)
+                            })
+                        })
+                        .or_else(|| {
+                            eps.iter()
+                                .find(|ep| valid(ep) && ep.protocol.eq_ignore_ascii_case("mhgame1"))
+                        })
+                        .or_else(|| {
+                            eps.iter()
+                                .find(|ep| valid(ep) && ep.supports_udp && !is_overlay_host(&ep.host))
+                        })
+                        .or_else(|| eps.iter().find(|ep| valid(ep) && ep.supports_udp))
+                        .map(|ep| format!("{}:{}", ep.host.trim(), ep.port))
+                };
             let entries = topo
                 .granted_entries
                 .iter()
                 .map(|e| {
                     let rtt = e.rtt_ms.map(f64::from);
                     let score = rtt.map(|r| game_udp::compute_game_path_score(r, 0.0, 0.0));
-                    let udp_endpoint = e
-                        .endpoints
-                        .iter()
-                        .find(|ep| ep.supports_udp && !ep.host.trim().is_empty() && ep.port > 0)
-                        .map(|ep| format!("{}:{}", ep.host.trim(), ep.port));
+                    let udp_endpoint = pick_game_udp_endpoint(&e.endpoints);
                     game_udp::GameNodeDescriptor {
                         id: e.node_id.clone(),
                         name: e.name.clone(),
@@ -1565,11 +1615,7 @@ mod runtime {
                 .map(|ex| {
                     let rtt = ex.rtt_ms.map(f64::from);
                     let score = rtt.map(|r| game_udp::compute_game_path_score(r, 0.0, 0.0));
-                    let udp_endpoint = ex
-                        .direct_endpoints
-                        .iter()
-                        .find(|ep| ep.supports_udp && !ep.host.trim().is_empty() && ep.port > 0)
-                        .map(|ep| format!("{}:{}", ep.host.trim(), ep.port));
+                    let udp_endpoint = pick_game_udp_endpoint(&ex.direct_endpoints);
                     game_udp::GameNodeDescriptor {
                         id: ex.node_id.clone(),
                         name: ex.name.clone(),
@@ -4251,6 +4297,61 @@ mod runtime {
                     }
                     Err(e) => {
                         tracing::warn!(%e, "vpn-ingress: failed to start Shadowsocks2022Server");
+                    }
+                }
+            }
+
+            // 5. Pure-Rust Native UDP Game Accelerator Relay (`MHGP` echo + `MHGS1`/`MHG1` FEC)
+            // Always co-hosted on active Entry/Exit/Both VPN nodes unless explicitly disabled via
+            // `MESHHARBORD_VPN_GAME_RELAY=0`.
+            let game_relay_disabled = matches!(
+                std::env::var("MESHHARBORD_VPN_GAME_RELAY")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("0" | "false" | "off")
+            );
+            if ing.has_any_active_server() && !game_relay_disabled {
+                let port = env_port("MESHHARBORD_VPN_GAME_RELAY_PORT", DEFAULT_GAME_RELAY_PORT);
+                let primary_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+                let started = match GameRelayServer::start(
+                    primary_addr,
+                    Arc::clone(&self.auth_table),
+                    Arc::clone(&router),
+                )
+                .await
+                {
+                    Ok(h) => Ok(h),
+                    Err(_) => {
+                        GameRelayServer::start(
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                            Arc::clone(&self.auth_table),
+                            Arc::clone(&router),
+                        )
+                        .await
+                    }
+                };
+                match started {
+                    Ok(h) => {
+                        let bound_port = h.local_addr().port();
+                        tracing::info!(
+                            addr = %h.local_addr(),
+                            "vpn-ingress: GameRelayServer (MHGP/MHGS1/MHG1) listening"
+                        );
+                        reported.push(VpnIngressEndpointSpec {
+                            protocol: "mhgame1".to_string(),
+                            port: bound_port,
+                            public_key: None,
+                            short_id: None,
+                            sni: None,
+                            obfs: None,
+                            obfs_password: None,
+                            cipher: None,
+                        });
+                        ing.game_relay_handle = Some(h);
+                    }
+                    Err(e) => {
+                        tracing::warn!(%e, "vpn-ingress: failed to start GameRelayServer");
                     }
                 }
             }

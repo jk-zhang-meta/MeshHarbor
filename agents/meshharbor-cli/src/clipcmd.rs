@@ -43,6 +43,9 @@ pub enum ClipAction {
         /// Specific clipboard history item ID (defaults to most recent item).
         #[arg(long, value_name = "ID")]
         id: Option<String>,
+        /// Print the pulled UTF-8 text payload to stdout instead of writing to the OS clipboard.
+        #[arg(long)]
+        stdout: bool,
         /// Emit machine-readable JSON instead of a summary.
         #[arg(long)]
         json: bool,
@@ -285,6 +288,44 @@ pub async fn push_clipboard(
     Ok(ack)
 }
 
+/// Full clipboard item payload returned by `GET /api/local/clipboard/item/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipboardItemPayload {
+    pub id: String,
+    #[serde(default)]
+    pub source_device_id: String,
+    #[serde(default)]
+    pub source_device_name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub preview: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    pub content_b64: String,
+}
+
+/// Fetch full clipboard item payload (`GET /api/local/clipboard/item/{id}`).
+pub async fn fetch_item_payload(
+    client: &LocalHttpClient,
+    item_id: &str,
+) -> Result<ClipboardItemPayload> {
+    let clean = item_id.trim();
+    if clean.is_empty() {
+        bail!("clipboard item id cannot be empty");
+    }
+    let encoded = crate::local_http::percent_encode_path_segment(clean);
+    client
+        .get_json_bounded(
+            &format!("/api/local/clipboard/item/{encoded}"),
+            MAX_CLIPBOARD_RESPONSE_BYTES,
+        )
+        .await
+}
+
 /// Apply a clipboard history item locally (`POST /api/local/clipboard/apply`).
 pub async fn apply_clipboard(
     client: &LocalHttpClient,
@@ -405,32 +446,111 @@ pub async fn run_with_io<R: Read, W: std::io::Write>(
             }
             Ok(())
         }
-        ClipAction::Pull { id, json } => {
-            let (chosen_id, resp) = match id {
+        ClipAction::Pull { id, stdout, json } => {
+            // Resolve the target item ID ONCE when `--stdout` or no explicit `--id` is given,
+            // so a headless 503 fallback always prints the exact same item instead of racing
+            // a newly arrived clipboard broadcast.
+            if stdout {
+                let chosen_id = match id.as_deref() {
+                    Some(explicit) => {
+                        let t = explicit.trim();
+                        if t.is_empty() {
+                            bail!("--id cannot be empty");
+                        }
+                        let hist = fetch_history(client).await?;
+                        resolve_history_item_id(&hist.items, t)?.unwrap_or_else(|| t.to_string())
+                    }
+                    None => {
+                        let hist = fetch_history(client).await?;
+                        let Some(latest) = pick_latest_item(&hist.items) else {
+                            bail!("mesh clipboard history is empty");
+                        };
+                        latest.id.clone()
+                    }
+                };
+                let payload = fetch_item_payload(client, &chosen_id).await?;
+                if json {
+                    writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                } else if payload.kind.eq_ignore_ascii_case("text") {
+                    let raw = base64::engine::general_purpose::STANDARD
+                        .decode(payload.content_b64.trim())
+                        .context("decoding pulled clipboard text payload")?;
+                    out.write_all(&raw)?;
+                    if !raw.ends_with(b"\n") {
+                        writeln!(out)?;
+                    }
+                } else {
+                    bail!(
+                        "clipboard item {chosen_id} is `{}` (binary); use `--json` to inspect base64 content",
+                        payload.kind
+                    );
+                }
+                return Ok(());
+            }
+
+            let (pinned_id, apply_res) = match id.as_deref() {
                 Some(explicit) => {
-                    let t = explicit.trim().to_string();
+                    let t = explicit.trim();
                     if t.is_empty() {
                         bail!("--id cannot be empty");
                     }
-                    apply_clipboard_id_or_prefix(client, &t).await?
+                    (
+                        None,
+                        apply_clipboard_id_or_prefix(client, t).await,
+                    )
                 }
                 None => {
                     let hist = fetch_history(client).await?;
                     let Some(latest) = pick_latest_item(&hist.items) else {
                         bail!("mesh clipboard history is empty");
                     };
-                    let ack = apply_clipboard(client, &latest.id).await?;
-                    (latest.id.clone(), ack)
+                    let chosen = latest.id.clone();
+                    let res = apply_clipboard(client, &chosen)
+                        .await
+                        .map(|ack| (chosen.clone(), ack));
+                    (Some(chosen), res)
                 }
             };
-            if json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
+            match apply_res {
+                Ok((chosen_id, resp)) => {
+                    if json {
+                        writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
+                    }
+                    resp.ensure_ok("clipboard pull")?;
+                    if !json {
+                        writeln!(out, "Applied clipboard item {chosen_id}.")?;
+                    }
+                    Ok(())
+                }
+                Err(err) if err.to_string().contains("OS clipboard backend unavailable") => {
+                    // Headless fallback: print pulled text directly instead of failing with 503.
+                    let chosen_id = match pinned_id {
+                        Some(cid) => cid,
+                        None => {
+                            let t = id.as_deref().unwrap_or("").trim();
+                            let hist = fetch_history(client).await?;
+                            resolve_history_item_id(&hist.items, t)?.unwrap_or_else(|| t.to_string())
+                        }
+                    };
+                    let payload = fetch_item_payload(client, &chosen_id).await?;
+                    if json {
+                        writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                        return Ok(());
+                    }
+                    if payload.kind.eq_ignore_ascii_case("text") {
+                        let raw = base64::engine::general_purpose::STANDARD
+                            .decode(payload.content_b64.trim())
+                            .context("decoding pulled clipboard text payload")?;
+                        out.write_all(&raw)?;
+                        if !raw.ends_with(b"\n") {
+                            writeln!(out)?;
+                        }
+                        return Ok(());
+                    }
+                    Err(err)
+                }
+                Err(err) => Err(err),
             }
-            resp.ensure_ok("clipboard pull")?;
-            if !json {
-                writeln!(out, "Applied clipboard item {chosen_id}.")?;
-            }
-            Ok(())
         }
         ClipAction::History { json } => {
             let hist = fetch_history(client).await?;
@@ -706,6 +826,7 @@ mod tests {
             &client,
             ClipAction::Pull {
                 id: None,
+                stdout: false,
                 json: false,
             },
             &mut empty,
@@ -886,6 +1007,7 @@ mod tests {
             &client,
             ClipAction::Pull {
                 id: Some("clip-abc".into()),
+                stdout: false,
                 json: false,
             },
             &mut empty,

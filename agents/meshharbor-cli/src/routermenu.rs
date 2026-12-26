@@ -5211,6 +5211,8 @@ mod tests {
                 local_port: lp,
                 active: true,
                 open_url: format!("http://127.0.0.1:{lp}"),
+                transport: None,
+                last_error: None,
             };
             self.forwards.lock().unwrap().push(item.clone());
             Ok(item)

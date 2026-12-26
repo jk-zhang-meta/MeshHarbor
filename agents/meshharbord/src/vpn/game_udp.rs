@@ -2458,8 +2458,9 @@ impl GameAccelRuntime {
                 Vec::new()
             } else {
                 vec![
-                    "stun.stunprotocol.org:3478".to_string(),
                     "stun.miwifi.com:3478".to_string(),
+                    "stun.cloudflare.com:3478".to_string(),
+                    "stun.l.google.com:19302".to_string(),
                 ]
             };
             let mut found = None;

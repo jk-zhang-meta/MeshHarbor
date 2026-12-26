@@ -2372,7 +2372,13 @@ impl SmartPathSelector {
                         .map(|(_, p)| p.clone())
                         .or_else(|| a.best_any_proto.as_ref().map(|(_, p)| p.clone()))
                 })
-                .or_else(|| entry.endpoints.first().map(|ep| ep.protocol.clone()))
+                .or_else(|| {
+                    entry
+                        .endpoints
+                        .iter()
+                        .find(|ep| !ep.protocol.eq_ignore_ascii_case("mhgame1"))
+                        .map(|ep| ep.protocol.clone())
+                })
                 .unwrap_or_default();
             let rtt_ms = agg.and_then(|a| a.best_healthy_rtt.or(a.best_any_rtt));
             let (active_interactive, active_bulk, active_udp, total_flows) = g
@@ -2661,6 +2667,9 @@ fn build_candidates_for_exit(
             let tier = chain.priority.min(u32::MAX - 1);
 
             for ep in &hop0.endpoints {
+                if ep.protocol.eq_ignore_ascii_case("mhgame1") {
+                    continue;
+                }
                 if !policy.protocol_order.is_empty()
                     && policy.mode == TransitPolicyMode::PinChain
                     && !policy
@@ -2777,6 +2786,9 @@ fn build_candidates_for_exit(
         }
 
         for ep in &exit.direct_endpoints {
+            if ep.protocol.eq_ignore_ascii_case("mhgame1") {
+                continue;
+            }
             let pr = protocol_rank(&ep.protocol, &policy.protocol_order);
             out.push(CandidatePath {
                 id: format!("direct:{}:{}:{}", exit.node_id, ep.protocol, ep.port),
@@ -2829,6 +2841,9 @@ fn build_candidates_for_exit(
                 };
 
                 for ep in &entry.endpoints {
+                    if ep.protocol.eq_ignore_ascii_case("mhgame1") {
+                        continue;
+                    }
                     if !policy.protocol_order.is_empty()
                         && policy.mode == TransitPolicyMode::PinChain
                         && !policy

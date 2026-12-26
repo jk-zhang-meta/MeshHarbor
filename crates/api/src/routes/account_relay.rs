@@ -2771,6 +2771,9 @@ impl FromRequestParts<AppState> for AccountOrAgentCaller {
             .map(|g| g.is_some())
             .unwrap_or(true);
             // Strictly reject guest or temporary invited devices.
+            // Use canonical admission check so bootstrap owner (`jk.zhang.meta@gmail.com`)
+            // and deployments with optional approval disabled are authorized consistently
+            // with HTTP/WS login (`meshharbor_core::admission::require_user`).
             if !auth_agent.agent.is_guest
                 && !is_temp
                 && let Ok(owner) = state
@@ -2778,7 +2781,7 @@ impl FromRequestParts<AppState> for AccountOrAgentCaller {
                     .users
                     .find_by_id(auth_agent.agent.owner_user_id)
                     .await
-                && owner.account_approval.state == AccountApprovalState::Approved
+                && meshharbor_core::admission::require_user(&state.core, &owner, None).is_ok()
             {
                 return Ok(Self {
                     user_id: auth_agent.agent.owner_user_id,
@@ -3558,9 +3561,7 @@ pub async fn account_quick_drop_relay(
     let (inline_decoded_len, chunk_decoded_len) = validate_quick_drop_relay_payloads(action, &body)?;
 
     let caller_user = state.core.users.find_by_id(caller.user_id).await?;
-    if caller_user.account_approval.state != AccountApprovalState::Approved {
-        return Err(ApiError::Forbidden("Account is not active".into()));
-    }
+    meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
 
     let is_superadmin = !caller.is_agent_token
         && grants::platform::trusted_superadmin_home(&state.core, caller.user_id)
@@ -3946,9 +3947,7 @@ pub async fn account_quick_drop_status(
         return Err(ApiError::NotFound("Quick Drop transfer not found".into()));
     }
     let caller_user = state.core.users.find_by_id(caller.user_id).await?;
-    if caller_user.account_approval.state != AccountApprovalState::Approved {
-        return Err(ApiError::Forbidden("Account is not active".into()));
-    }
+    meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
     let is_superadmin = !caller.is_agent_token
         && grants::platform::trusted_superadmin_home(&state.core, caller.user_id)
             .await

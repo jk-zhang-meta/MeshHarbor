@@ -7218,6 +7218,23 @@ pub async fn cmd_files_dir_view() -> FilesDirView {
     };
     let entries = match client.config_entries().await {
         Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+            || e.to_string().contains("NOT_ALLOWED")
+            || e.to_string().contains("person-at-the-device") =>
+        {
+            // System installs (e.g. macOS root LaunchDaemon) intentionally deny
+            // administrative `config_entries` on the person-at-the-device socket.
+            // Surface `status.files_dir` cleanly without spamming refresh error logs.
+            refresh_ok(SURFACE);
+            return FilesDirView {
+                available: true,
+                reason: None,
+                supported: false,
+                effective: status.files_dir,
+                configured: None,
+                configured_resolved: None,
+            };
+        }
         Err(e) => {
             return FilesDirView::unavailable(refresh_failed(
                 SURFACE,

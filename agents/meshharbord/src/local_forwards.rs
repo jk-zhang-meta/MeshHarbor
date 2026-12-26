@@ -79,10 +79,14 @@ impl LocalForwardsManager {
                     })
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| entry.target_device_id.clone());
-                let active = self
-                    .hub
-                    .flow_report(&entry.flow_id)
+                let report = self.hub.flow_report(&entry.flow_id);
+                let active = report
+                    .as_ref()
                     .is_some_and(|r| r.listening && r.fatal.is_none());
+                let transport = self.hub.negotiated_transport(&entry.flow_id);
+                let last_error = report
+                    .as_ref()
+                    .and_then(|r| r.fatal.clone().or_else(|| if active { None } else { r.last_error.clone() }));
                 PortForwardView {
                     id: entry.id.clone(),
                     name: entry.name.clone(),
@@ -93,6 +97,8 @@ impl LocalForwardsManager {
                     local_port: entry.local_port,
                     active,
                     open_url: build_open_url(entry.local_port),
+                    transport,
+                    last_error,
                 }
             })
             .collect();
@@ -119,9 +125,20 @@ impl LocalForwardsManager {
                 }
             })?;
 
-        // Check immediate flow readiness truthfully — never claim `active: true` before
-        // a carrier is actually serving behind the listener!
-        let report = self.hub.flow_report(&flow_id);
+        // Briefly observe immediate carrier establishment or early server rejection
+        // (e.g. `business_isolation` / `management_direction_denied`, which arrives in ~50 ms)
+        // without blocking unenrolled/disconnected hubs.
+        let mut report = self.hub.flow_report(&flow_id);
+        for _ in 0..8 {
+            if report
+                .as_ref()
+                .is_some_and(|r| r.listening || r.fatal.is_some() || r.last_error.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            report = self.hub.flow_report(&flow_id);
+        }
         if let Some(fatal) = report.as_ref().and_then(|r| r.fatal.clone()) {
             let _ = self
                 .hub
@@ -131,7 +148,13 @@ impl LocalForwardsManager {
                 "forward failed to start: {fatal}"
             )));
         }
-        let active = report.is_some_and(|r| r.listening);
+        let active = report.as_ref().is_some_and(|r| r.listening);
+        let transport = self.hub.negotiated_transport(&flow_id);
+        let last_error = if active {
+            None
+        } else {
+            report.as_ref().and_then(|r| r.last_error.clone())
+        };
 
         let id = new_uuid_v4();
         let entry = ActiveForward {
@@ -170,6 +193,8 @@ impl LocalForwardsManager {
             local_port,
             active,
             open_url: build_open_url(local_port),
+            transport,
+            last_error,
         })
     }
 

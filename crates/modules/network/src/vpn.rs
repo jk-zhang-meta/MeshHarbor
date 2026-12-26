@@ -4829,29 +4829,71 @@ async fn build_topology_for_user_inner(
         Some(&NODE_CARRIER_TELEMETRY),
     );
 
-    // Backfill Entry region from live agent GeoIP when admin left `vpn_region` unset
-    // so zone-aware smart path selection recognizes same-zone Entries reliably.
-    if payload
+    // Backfill Entry region (GeoIP) and Entry/Exit `public_host` (physical_public_ip / public_ip)
+    // when admin left those fields unset so zone-aware routing and direct public UDP Game Boost
+    // endpoints (`mhgame1`) resolve to reachable public IPs instead of unroutable overlay IPs.
+    let need_region = payload
         .entries
         .iter()
-        .any(|e| e.region.as_deref().map(str::trim).unwrap_or("").is_empty())
-    {
+        .any(|e| e.region.as_deref().map(str::trim).unwrap_or("").is_empty());
+    let need_public_host = payload
+        .entries
+        .iter()
+        .chain(payload.exits.iter())
+        .any(|n| n.public_host.as_deref().map(str::trim).unwrap_or("").is_empty());
+    if need_region || need_public_host {
         let agent_by_hex: HashMap<String, &Agent> = active_agents
             .iter()
             .filter_map(|a| a.id.map(|id| (id.to_hex(), a)))
             .collect();
         for entry in &mut payload.entries {
-            if entry
-                .region
+            if let Some(aid_hex) = entry.agent_id.as_deref()
+                && let Some(agent) = agent_by_hex.get(aid_hex)
+            {
+                if entry
+                    .region
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    entry.region =
+                        meshharbor_mod_fleet::socket::agent_effective_country(&state.fleet, agent);
+                }
+                if entry
+                    .public_host
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    entry.public_host = agent
+                        .physical_public_ip
+                        .as_deref()
+                        .or(agent.public_ip.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+        }
+        for exit in &mut payload.exits {
+            if exit
+                .public_host
                 .as_deref()
                 .map(str::trim)
                 .unwrap_or("")
                 .is_empty()
-                && let Some(aid_hex) = entry.agent_id.as_deref()
+                && let Some(aid_hex) = exit.agent_id.as_deref()
                 && let Some(agent) = agent_by_hex.get(aid_hex)
             {
-                entry.region =
-                    meshharbor_mod_fleet::socket::agent_effective_country(&state.fleet, agent);
+                exit.public_host = agent
+                    .physical_public_ip
+                    .as_deref()
+                    .or(agent.public_ip.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
         }
     }

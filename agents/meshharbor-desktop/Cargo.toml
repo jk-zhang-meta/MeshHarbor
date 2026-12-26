@@ -87,6 +87,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Globalization",
     # Companion singleton version handover: scan stale per-user tray processes.
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_RemoteDesktop",
     # Event-driven directory change watch for quit-sentinel + handover PID files.
     "Win32_Storage_FileSystem",
 ] }

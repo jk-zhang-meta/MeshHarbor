@@ -1168,7 +1168,7 @@ async fn refreshed_io(
             set_badge(badge_state, &normalize_server(server), None, None, false);
             return Err("Stored desktop session belongs to a different account or device enrollment; sign in again.".into());
         }
-        tracing::info!(
+        tracing::debug!(
             server = %normalize_server(server),
             profile_id = ?binding.bound_profile_id,
             "desktop session derived from the daemon's active profile"

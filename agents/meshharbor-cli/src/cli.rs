@@ -3279,7 +3279,7 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Clip {
-                action: ClipAction::Pull { ref id, json: false }
+                action: ClipAction::Pull { ref id, stdout: false, json: false }
             } if id.as_deref() == Some("clip-1")
         ));
         assert!(matches!(

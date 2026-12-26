@@ -3774,11 +3774,61 @@ fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CONFIG_FILE)
 }
 
+/// Resolve a user-accessible default Quick Drop download directory even when
+/// `meshharbord` runs as a Windows `SYSTEM` service or Unix `root` LaunchDaemon
+/// (preventing dropped files from vanishing into `systemprofile\Downloads` or
+/// `/var/root/Downloads`).
+fn resolve_default_quick_drop_dir() -> PathBuf {
+    #[cfg(all(feature = "system-context", target_os = "windows"))]
+    {
+        use crate::system_context::{user_profile, worker_role};
+        if matches!(
+            worker_role::probe_self(),
+            Ok(worker_role::WorkerRole::SystemContext)
+        ) && let Some(dl) = user_profile::active_user_downloads_path()
+        {
+            return dl.join("MeshHarbor");
+        }
+    }
+    #[cfg(all(unix, not(feature = "router")))]
+    {
+        if unsafe { libc::geteuid() } == 0
+            && let Ok(user) = crate::companion::seat0_user()
+            && !user.is_empty()
+            && user != "root"
+            && let Ok(home) = crate::exec::account_home(&user)
+        {
+            return home.join("Downloads").join("MeshHarbor");
+        }
+    }
+    meshharbor_node_core::quick_drop::default_quick_drop_dir()
+}
+
+fn is_system_service_profile_download_dir(raw: &str) -> bool {
+    let norm = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    norm.contains("\\windows\\system32\\config\\systemprofile\\")
+        || norm.starts_with("\\var\\root\\")
+        || raw.trim().starts_with("/var/root/")
+}
+
 fn load_config(data_dir: &Path) -> QuickDropConfig {
-    let Ok(raw) = std::fs::read_to_string(config_path(data_dir)) else {
-        return QuickDropConfig::default();
+    let default_dir = resolve_default_quick_drop_dir();
+    let mut cfg = match std::fs::read_to_string(config_path(data_dir)) {
+        Ok(raw) => serde_json::from_str::<QuickDropConfig>(&raw).unwrap_or_else(|_| QuickDropConfig {
+            download_dir: default_dir.to_string_lossy().to_string(),
+            ..QuickDropConfig::default()
+        }),
+        Err(_) => QuickDropConfig {
+            download_dir: default_dir.to_string_lossy().to_string(),
+            ..QuickDropConfig::default()
+        },
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    if is_system_service_profile_download_dir(&cfg.download_dir)
+        && !is_system_service_profile_download_dir(&default_dir.to_string_lossy())
+    {
+        cfg.download_dir = default_dir.to_string_lossy().to_string();
+    }
+    cfg
 }
 
 fn save_config_atomic(data_dir: &Path, cfg: &QuickDropConfig) -> anyhow::Result<()> {

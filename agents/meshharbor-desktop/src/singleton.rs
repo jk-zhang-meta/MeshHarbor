@@ -38,6 +38,7 @@ pub fn prepare_takeover(my_version: &str) {
 
     // Candidate targets: `(pid, expected_exe, came_from_instance_file)`.
     let mut targets: Vec<(u32, PathBuf, bool)> = Vec::new();
+    let mut live_same_or_newer_owner = false;
 
     if let Some(ref path) = instance_path
         && let Some(rec) = load_instance_from(path)
@@ -62,6 +63,8 @@ pub fn prepare_takeover(my_version: &str) {
             );
             if decision == HandoverDecision::TakeOver {
                 targets.push((rec.pid, running_exe, true));
+            } else {
+                live_same_or_newer_owner = true;
             }
         } else {
             // Stale crash residue — drop only if it still names that dead PID.
@@ -70,8 +73,9 @@ pub fn prepare_takeover(my_version: &str) {
     }
 
     // Windows: also catch legacy pre-T11 companions running out of
-    // `%LOCALAPPDATA%\Programs\MeshHarbor\` that never wrote
-    // `companion-instance.json`.
+    // `%LOCALAPPDATA%\Programs\MeshHarbor\` — AND untracked older companions
+    // still running from `Program Files\MeshHarbor\` after an MSI in-place
+    // upgrade when no live same-or-newer `companion-instance.json` owner exists.
     #[cfg(windows)]
     if windows_scope_for_exe(&my_exe, &pf) == InstallScope::Machine {
         for (pid, proc_exe) in
@@ -96,6 +100,20 @@ pub fn prepare_takeover(my_version: &str) {
                     "singleton handover taking over from legacy per-user companion"
                 );
                 targets.push((pid, proc_exe, false));
+            }
+        }
+        if !live_same_or_newer_owner {
+            for (pid, proc_exe) in win_proc::find_same_session_machine_companion_procs(my_pid, &pf) {
+                if targets.iter().any(|(existing, _, _)| *existing == pid) {
+                    continue;
+                }
+                tracing::info!(
+                    my_version,
+                    stale_pid = pid,
+                    stale_exe = %proc_exe.display(),
+                    "singleton handover replacing untracked same-session Program Files companion"
+                );
+                targets.push((pid, proc_exe, true));
             }
         }
     }
@@ -203,6 +221,7 @@ mod win_proc {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
@@ -307,6 +326,65 @@ mod win_proc {
                             && is_per_user_companion_path(&path.to_string_lossy(), local_app_data)
                         {
                             found.push((pid, path));
+                        }
+                    }
+                }
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Find other `meshharbor-desktop.exe` processes in the SAME Windows logon
+    /// session running out of `Program Files` (catches legacy pre-T11 / upgraded
+    /// trays that never wrote `companion-instance.json`).
+    pub fn find_same_session_machine_companion_procs(
+        own_pid: u32,
+        program_files: &[PathBuf],
+    ) -> Vec<(u32, PathBuf)> {
+        let mut own_session: u32 = 0;
+        if unsafe { ProcessIdToSessionId(own_pid, &mut own_session) } == 0 {
+            return Vec::new();
+        }
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let _snap = OwnedHandle(snap);
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid != 0 && pid != own_pid {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let image = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                if image.starts_with("meshharbor-desktop.exe") {
+                    let mut proc_session: u32 = u32::MAX;
+                    if unsafe { ProcessIdToSessionId(pid, &mut proc_session) } != 0
+                        && proc_session == own_session
+                    {
+                        let h =
+                            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+                        if !h.is_null() {
+                            let h = OwnedHandle(h);
+                            if let Some(path) = query_full_image_name(h.0)
+                                && meshharbor_node_core::companion_autostart::windows_scope_for_exe(
+                                    &path,
+                                    program_files,
+                                ) == meshharbor_node_core::companion_autostart::InstallScope::Machine
+                            {
+                                found.push((pid, path));
+                            }
                         }
                     }
                 }

@@ -973,6 +973,10 @@ pub struct LocalForwardItem {
     pub active: bool,
     #[serde(default)]
     pub open_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Wire contract: `POST /api/local/forwards` request body.
@@ -1194,7 +1198,7 @@ pub async fn run_subcommand_with_client<W: std::io::Write>(
                 let url = validated_loopback_open_url(created.local_port);
                 writeln!(
                     out,
-                    "Forward added: {} ({})  127.0.0.1:{} -> {} ({}:{})  {}",
+                    "Forward added: {} ({})  127.0.0.1:{} -> {} ({}:{})  {}{}",
                     created.id,
                     created.name,
                     created.local_port,
@@ -1205,7 +1209,19 @@ pub async fn run_subcommand_with_client<W: std::io::Write>(
                     },
                     created.remote_host,
                     created.remote_port,
-                    url
+                    url,
+                    if created.active {
+                        created
+                            .transport
+                            .as_deref()
+                            .map(|t| format!("  [{t}]"))
+                            .unwrap_or_default()
+                    } else if let Some(err) = created.last_error.as_deref().filter(|s| !s.is_empty())
+                    {
+                        format!("  [inactive: {}]", crate::local_http::redact_secrets(err))
+                    } else {
+                        "  [connecting]".to_string()
+                    }
                 )?;
             }
             Ok(())
@@ -1261,6 +1277,11 @@ pub fn format_forwards_list(items: &[LocalForwardItem]) -> String {
             truncate_ascii_col(&remote_raw, 12),
             state
         );
+        if !f.active
+            && let Some(err) = f.last_error.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let _ = writeln!(out, "         error: {}", crate::local_http::redact_secrets(err));
+        }
     }
     out
 }
@@ -1312,6 +1333,8 @@ mod local_forwards_tests {
             local_port: 18888,
             active: true,
             open_url: "http://127.0.0.1:18888".into(),
+            transport: Some("quic-v1".into()),
+            last_error: None,
         }]);
         assert!(table.contains("Jupyter"), "{table}");
         assert!(table.contains("127.0.0.1:18888"), "{table}");
@@ -1438,6 +1461,8 @@ mod local_forwards_tests {
             local_port: 65535,
             active: true,
             open_url: "https://evil.example.com/phish".into(),
+            transport: None,
+            last_error: None,
         }]);
         assert!(!table.contains("evil.example.com"), "untrusted open_url leaked: {table}");
         assert!(table.contains("http://127.0.0.1:65535"), "{table}");

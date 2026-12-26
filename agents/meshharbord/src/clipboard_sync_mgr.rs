@@ -138,6 +138,10 @@ impl ClipboardSyncManager {
         }
         #[cfg(feature = "clipboard")]
         {
+            #[cfg(target_os = "macos")]
+            if unsafe { libc::geteuid() } == 0 {
+                return false;
+            }
             tokio::task::spawn_blocking(crate::clipboard::is_os_clipboard_concealed)
                 .await
                 .unwrap_or(false)
@@ -189,6 +193,14 @@ impl ClipboardSyncManager {
         ClipboardHistoryResponse {
             items: g.ring.history(),
         }
+    }
+
+    /// Retrieve raw decoded bytes + metadata for an in-memory history item (used by
+    /// loopback-authenticated `GET /api/local/clipboard/item/{id}` for headless CLI
+    /// `--stdout` pull and interactive user-session desktop clipboard bridges).
+    pub fn get_item_payload(&self, item_id: &str) -> Option<(ClipboardItem, Vec<u8>)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.ring.get_payload(item_id.trim())
     }
 
     /// Stop and join the background desktop monitor BEFORE clearing in-memory history
@@ -470,6 +482,20 @@ impl ClipboardSyncManager {
             let mgr_for_store = Arc::clone(self);
 
             let handle = tokio::spawn(async move {
+                // On macOS root LaunchDaemon (outside Aqua GUI session), `NSPasteboard` /
+                // `CFPasteboard` XPC is permanently unreachable and fails with
+                // `Connection invalid` on every poll. Skip daemon-side OS polling cleanly
+                // (user-session `meshharbor-desktop` bridges Aqua clipboard <-> LocalAPI).
+                #[cfg(target_os = "macos")]
+                if unsafe { libc::geteuid() } == 0 {
+                    tracing::info!(
+                        "clipboard-sync: running as root LaunchDaemon outside Aqua session; deferring OS pasteboard bridge to user-session meshharbor-desktop"
+                    );
+                    return;
+                }
+
+                #[cfg(target_os = "linux")]
+                let mut logged_headless_skip = false;
                 let mut interval = tokio::time::interval(Duration::from_millis(900));
                 loop {
                     tokio::select! {
@@ -492,6 +518,27 @@ impl ClipboardSyncManager {
                             let cfg = mgr.get_config();
                             if !cfg.enabled {
                                 continue;
+                            }
+                            // On headless Linux (no DISPLAY/WAYLAND_DISPLAY and no active virtual
+                            // desktop), skip arboard init cleanly so servers never spam
+                            // `WARN clipboard: shared worker init failed` every 5 seconds.
+                            #[cfg(target_os = "linux")]
+                            {
+                                let has_gui_env = std::env::var_os("DISPLAY")
+                                    .is_some_and(|v| !v.is_empty())
+                                    || std::env::var_os("WAYLAND_DISPLAY")
+                                        .is_some_and(|v| !v.is_empty());
+                                let has_vd = crate::virtual_desktop::current_target().is_some();
+                                if !has_gui_env && !has_vd {
+                                    if !logged_headless_skip {
+                                        logged_headless_skip = true;
+                                        tracing::info!(
+                                            "clipboard-sync: headless Linux session (no DISPLAY/WAYLAND_DISPLAY); skipping OS clipboard monitor (CLI/HTTP relay remains active)"
+                                        );
+                                    }
+                                    continue;
+                                }
+                                logged_headless_skip = false;
                             }
                             let max_bytes = cfg.max_bytes.min(CLIPBOARD_MAX_BYTES);
                             let to_push: Option<(ClipboardItemKind, Vec<u8>)> = {
