@@ -263,9 +263,52 @@ mod win_proc {
         Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
     }
 
-    fn path_matches_expected(actual: &Path, expected: &Path) -> bool {
+    fn is_msi_rollback_backup_image(path: &Path) -> bool {
+        let norm = normalize(path);
+        // Windows Installer relocates locked running `.exe` files into
+        // `<drive>:\Config.Msi\<hex>.rbf` during an in-place MSI upgrade while
+        // ToolHelp32 retains the original `meshharbor-desktop.exe` process name.
+        norm.contains("\\config.msi\\") && norm.ends_with(".rbf")
+    }
+
+    fn toolhelp_image_name(target_pid: u32) -> Option<String> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _snap = OwnedHandle(snap);
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
+            return None;
+        }
+        loop {
+            if entry.th32ProcessID == target_pid {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                return Some(
+                    String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase(),
+                );
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+        None
+    }
+
+    fn path_matches_expected(pid: u32, actual: &Path, expected: &Path) -> bool {
         let actual_norm = normalize(actual);
         let expected_norm = normalize(expected);
+        if is_msi_rollback_backup_image(actual)
+            && toolhelp_image_name(pid)
+                .is_some_and(|n| n.starts_with("meshharbor-desktop.exe"))
+        {
+            return true;
+        }
         if expected_norm.is_empty() {
             return actual
                 .file_name()
@@ -378,10 +421,11 @@ mod win_proc {
                         if !h.is_null() {
                             let h = OwnedHandle(h);
                             if let Some(path) = query_full_image_name(h.0)
-                                && meshharbor_node_core::companion_autostart::windows_scope_for_exe(
+                                && (meshharbor_node_core::companion_autostart::windows_scope_for_exe(
                                     &path,
                                     program_files,
                                 ) == meshharbor_node_core::companion_autostart::InstallScope::Machine
+                                    || is_msi_rollback_backup_image(&path))
                             {
                                 found.push((pid, path));
                             }
@@ -415,7 +459,7 @@ mod win_proc {
         }
         let h = OwnedHandle(h);
         if !query_full_image_name(h.0)
-            .is_some_and(|actual| path_matches_expected(&actual, expected_exe))
+            .is_some_and(|actual| path_matches_expected(pid, &actual, expected_exe))
         {
             return false;
         }
