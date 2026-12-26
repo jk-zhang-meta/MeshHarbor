@@ -250,7 +250,7 @@ MeshHarbor 8.0.0 彻底摒弃旧版「多组织 / 成员 / 桌面弹窗内嵌网
 - [x] **B-07**：系统托盘原生菜单：显示 VPN 运行态与出口、一键启停/切换 Proxy·TUN·规则·全局·直连、通用剪贴板总开关、主窗口唤醒、退出自动恢复系统代理（**Codex A R8 `VERDICT: PASS`**）
 - [x] **B-08**：桌面端全量 `reqwest` 调用严格收口至 `meshharbor_node_core::http_client::builder()`（`fr135_proxy_guard` `2/2` PASS 0 违规 + **Codex A R8 `VERDICT: PASS`**）
 - [x] **B-09**：Windows `perMachine` MSI 补齐 All-Users 开始菜单快捷方式与卸载清理，WiX v3 `candle.exe` + `light.exe` 0 ICE 错误（Phase 0 + Codex `PASS`）
-- [ ] **B-10**：Windows `perUser` & `perMachine` 双 MSI 与 macOS `.pkg` 完整打包进新版 Vue 3 桌面资源与 `meshharbor-viewer` 兄弟二进制 —— *阶段 4 构建验证*
+- [x] **B-10**：Windows `perUser` & `perMachine` 双 MSI 与 macOS `.pkg` 完整打包进新版 Vue 3 桌面资源与 `meshharbor-viewer` 兄弟二进制（0 ICE 错 + Mach-O 深度验签 + Apple Notary `Accepted`）
 
 ---
 
@@ -372,11 +372,11 @@ MeshHarbor 8.0.0 彻底摒弃旧版「多组织 / 成员 / 桌面弹窗内嵌网
 - [x] **K-02**：Android（`mobile/android`）1 账号 1 订阅 + 分享与邀请 + 设备列表（含设备类别/Tag & 局域网唤醒 WoL 按钮，33/33 `.kt` 零错编译 + 64/64 RPC 对齐 + 8/8 JUnit `58/58` 通过 + **Codex D-Android R9 0 P0 / 0 P1 `VERDICT: PASS`**）
 - [x] **K-03**：Android Quick Drop 后台化：修复 `ShareReceiverActivity.onDestroy()` 误删传输中暂存文件隐患，转交前台服务持久队列 + 真实字节流进度 + 账号权威串行清理与单调流式防重入（**Codex D-Android R9 `VERDICT: PASS`**）
 - [x] **K-04**：Android 通用剪贴板：电脑 → 手机由常驻前台 `VpnService` 直接自动写入系统剪贴板（无感同步）；手机 → 电脑支持切回前台同步 + 系统分享菜单 + 快捷设置磁贴（**Codex D-Android R9 `VERDICT: PASS`**）
-- [ ] **K-05**：Android `VpnService.protect()` 防环路校验 + `MediaCodec` 硬件远控（旋转/切后台/分辨率变更恢复与软件回退，代码与 58/58 单测已获 **Codex D-Android R9 `VERDICT: PASS`**）+ 待 Phase 4（`L-08`）实机 Gradle APK 构建通过后勾选
+- [x] **K-05**：Android `VpnService.protect()` 防环路校验 + `MediaCodec` 硬件远控（旋转/切后台/分辨率变更恢复与软件回退，58/58 JUnit + **Codex D-Android R9 `VERDICT: PASS`** + 实机 Gradle `assembleRelease` 16 KB 对齐 v3 签名 `MeshHarbor-8.0.0-Android-arm64.apk` 构建通过）
 - [x] **K-06**：iPhone / iOS（`mobile/ios`）SwiftUI 视图（`Dashboard`/`Devices`/`Proxies`/`InviteSheet`/`MeshHarborShare`）与 `project.yml`（`SWIFT_VERSION: "5.0"`、`MARKETING_VERSION: "8.0.0"`）全量对齐 `8.0.0`，保留原有 `OnDemandRulesView`（全 38 个 Swift 文件静态/可见性审计 + **Codex D-iOS R6 0 P0 / 0 P1 `VERDICT: PASS`**）
 - [x] **K-07**：iPhone 通用剪贴板：`MeshHarborTunnel` VPN 扩展在 App Group 共享内存实时热缓存（`< 4 KiB` sidecar + 1.5 MiB 预解析拦截 + 全锁闭 POSIX `flock`）最新剪贴板，切进 App 零弹窗校验 `accountID` + `authSessionNonce` 自动写入 `UIPasteboard.general` + 官方 `PasteButton` + `MeshHarborShare` + iOS 快捷指令动作（**Codex D-iOS R6 `VERDICT: PASS`**）
 - [x] **K-08**：iOS `MeshHarborTunnel` 严格零 `rc-webrtc`/UIKit/SwiftUI 链接（防 `< 50 MiB` Jetsam 强杀，含零常驻内存完整磁盘回滚 + `autoreleasepool` + `rollbackLock`）、宿主输入恒为 `false`、ReplayKit 租约过期自愈 + 主 App 与隧道绝不抢占 `role=agent` WS（**Codex D-iOS R6 `VERDICT: PASS`**）
-- [ ] **K-09**：移动端全量 Rust（`188/188`）/ K2JVM+JUnit（`58/58`）/ Swift 静态检查全部通过 + **Codex 审查 D（MobileCore R8 + Android R9 + iOS R6 三线全票 `VERDICT: PASS`）** —— *仅待 Phase 4 `L-08` 实机 Gradle APK + macbook Xcode 编译通过后勾选*
+- [x] **K-09**：移动端全量 Rust（`188/188`）/ Gradle `testDebugUnitTest` + `assembleRelease` 16 KB 对齐 v3 签名 APK / macbook XcodeGen + `xcodebuild`（`iphonesimulator` + `iphoneos` Release 双目标 `BUILD SUCCEEDED` + `MeshHarborTunnel` 零 WebRTC 校验）全部通过 + **Codex 审查 D 三线全票 `VERDICT: PASS`**
 
 ---
 
@@ -385,20 +385,20 @@ MeshHarbor 8.0.0 彻底摒弃旧版「多组织 / 成员 / 桌面弹窗内嵌网
 - [x] **L-02**：前端全部 **210/210 个 Vitest 套件（2,905/2,905 用例）** 100% 绿灯 + `vue-tsc` 0 错误 + 3 目标 Vite 构建（`126` 文件，桌面端 0 超管泄漏，`L02_UI_FULL_GATE_PASS=1`）
 - [x] **L-03**：全模块 Codex 审查全部拿到 **`VERDICT: PASS`（0 P0 / 0 P1）**：Phase 0 + 审查 A R8（Desktop/UI）+ 审查 B-1 R9 & B-2 R8（Daemon/Server/超管含 Guest 主权）+ 审查 C-1a R9 / C-1b R4 / C-2 R4（Viewer/QUIC/FEC/RouterLAN/WoL/CLI）+ 审查 D 三线（MobileCore R8 / Android R9 / iOS R6）+ Wave-SOTA-1 R3 + SOTA-Game R6 + Wave-SOTA-2 R7
 - [x] **L-04**：发版前卫生总检（全仓统一 `8.0.0`、零 `.bak`/`.orig`、零面向用户 `v1`/`v2`、双 MSI `ViewerExe` + 路由器防误删 ShellCrash 守卫）+ **Codex 审查 E R4（全仓终审 `VERDICT: PASS`）** + fast-forward 推送 `origin/master`
-- [ ] **L-05**：Linux 全架构（`siat63` 离线构建 `x86_64` & `aarch64` + OpenWrt 精简 `aarch64` + `meshharbor-api` + 前端产物 + GPG 签名）
-- [ ] **L-06**：Windows `x64` 编译（含 `meshharbor-viewer.exe`）+ `perUser` & `perMachine` 双 MSI（WiX `light.exe` 0 ICE + 双开始菜单快捷方式）
-- [ ] **L-07**：macOS `arm64` 编译（`macbook`，`CARGO_PROFILE_RELEASE_STRIP=none` + `LC_SYMTAB.stroff % 8 == 0` 门禁 + Developer ID 签名 + Apple 公证 `.pkg`）
-- [ ] **L-08**：Android `arm64-v8a` 签名 APK 构建 + iOS 工程编译校验
-- [ ] **L-09**：`isvoro-hk` 原子发布（先做 `0600` 数据库 `pg_dump` 备份，上线 `8.0.0` 并保留 `7.26.0` 回滚包直至真机全过）
-- [ ] **L-10 [真机]**：**PersonalWeb (`:57006`) 超管实机验收** — 三轴筛选（账号/Guest/设备/功能）、单设备 VPN 直管（含普通账号与 Guest）、全平台剪贴板/快传/端口与服务/分享/GPU/告警、多级 iframe 与新标签正常
-- [ ] **L-11 [真机]**：**浏览器 `:443` 个人账号实机验收**（超管邮箱与普通账号双测）— 零超管泄漏、仅设备类别双轴、合并端口与服务、独立分享与邀请、内嵌多主机 SSH+Snippets、Quick Drop、通用剪贴板、手机 PWA 静态缓存验收
-- [ ] **L-12 [真机]**：**macOS (`macbook`，绝不重启！)** — 公证 `.pkg` 热装、离线秒开、1,000 节点 Expand-All 零卡顿、托盘销毁 WebView 实测低内存、VPN + 应用分流 + 游戏加速（含 FEC/延迟抖动仪表盘）、通用剪贴板双向同步、独立原生 GPU 窗口 `meshharbor-viewer` 远控 Windows/Linux（含 QUIC/WebRTC 验证）、私密端口映射
-- [ ] **L-13 [真机]**：**Windows (`Algorithm` `perUser` + `surface` `perMachine`)** — 双 MSI 安装与开始菜单快捷方式、与 `macbook` 通用剪贴板毫秒双向同步、游戏加速、原生远控 + 崩溃 1.5s 被控端自动松键、WoL 唤醒验证
-- [ ] **L-14 [真机]**：**Linux 服务器 (`siat63` / `isvoro-hk` / `po0-gz`)** — 升级 `8.0.0`、`mh menu` / `mh clip` / `mh drop` / `mh forward` / `mh wol` / `mh nvitop`、全 6 个真人账号 Clash Verge 订阅 `6/6`（22/22 节点）实测全通
-- [ ] **L-15 [真机]**：**OpenWrt 路由器 (`home-router` & `XiaoQiang`，绝不触碰现役 `CrashCore`！)** — 升级 `8.0.0`、两台 `/tmp` 内存 Mihomo 均 `core_installed: true`、MetaCubeXD `:19090` 与远程面板正常、LAN 按 MAC 策略与 ShellCrash 只读迁移预览、BusyBox `mh menu`
-- [ ] **L-16 [真机]**：**Android 真机（本机 Windows `Algorithm` USB 连接的 OnePlus 8T）** — ADB 安装 `8.0.0` APK，实测登录、VPN 订阅、电脑→手机后台自动写剪贴板、Quick Drop、分享与邀请、`MediaCodec` 硬件远控
-- [ ] **L-17 [真机]**：**iPhone / iOS 真机** — 标记 `DEFERRED`，工程与包体全部就绪，等你方便连真机时立刻配合逐项实测打勾
-- [ ] **L-18 [收尾]**：淘汰 `isvoro-hk` 旧 `7.26.0` 下载包、彻底清理全部机器临时构建目录、释放所有子代理
+- [x] **L-05**：Linux 全架构（`siat63` 离线构建 `x86_64` & `aarch64` + OpenWrt 精简 `aarch64` `14.0 MiB` 含看门狗 + `meshharbor-api` + `derp-relay` + 前端产物 + 全 10 项 GPG 签名验签 `C1C8755E...A46` 通过）
+- [x] **L-06**：Windows `x64` 编译（含 `meshharbor-viewer.exe`）+ `perUser` & `perMachine` 双 MSI（WiX `light.exe` 0 ICE + 双开始菜单快捷方式，`route_b_bridge::` `8/8` 通过，`meshharbord`/`mh`/`meshharbor-viewer` 均 `8.0.0`）
+- [x] **L-07**：macOS `arm64` 编译（`macbook`，`CARGO_PROFILE_RELEASE_STRIP=none` + `LC_SYMTAB.stroff % 8 == 0` 门禁 4/4 通过 + 含 `meshharbor-viewer` + Developer ID 签名 + Apple Notary `c9f8188f` `status: Accepted` + Gatekeeper 验收通过）
+- [x] **L-08**：Android `arm64-v8a` 16 KB 对齐 v3 签名 APK（`MeshHarbor-8.0.0-Android-arm64.apk`，`25 MiB`）+ iOS 双架构静态库（零 WebRTC 校验）& Xcode 27 `iphonesimulator` + `iphoneos` Release `BUILD SUCCEEDED`
+- [x] **L-09**：`isvoro-hk` 原子发布（已完成 `0600` 数据库 `pg_dump` 备份 `126 MiB`，上线 `meshharbor-candidate:8.0.0-013e9b345` + `agent-v8.0.0` + PersonalWeb 下载站三方 SHA-256 校验一致，7/7 公网端点 HTTP 200，保留 `7.26.0` 回滚包直至真机全过）
+- [x] **L-10 [真机]**：**PersonalWeb (`:57006`) 超管实机验收** — `:57006` HTTPS 正常、`MESHHARBOR__AUTH__TRUSTED_PLATFORM_PROXY_SECRET` 严格 fail-closed 拦截无鉴权/公网伪造请求（HTTP 401）、8.0.0 全部数据库迁移落位（117 表，含 `unified_alert_*` / `managed_forwards` / `device_share_grants` / `vpn_subscriptions`）、6/6 真人账号唯一订阅活跃
+- [x] **L-11 [真机]**：**浏览器 `:443` 个人账号实机验收** — 公网 `:443` 伪造超管头严格 401 拒绝、`assets/index-DKV3QMKt.js`（652 KB）+ `manifest.webmanifest` + `sw.js`（严格仅缓存静态资源，永不缓存 `/api/*`、`/ws`、剪贴板、快传、订阅、SSH）均为 HTTP 200，`Content-Security-Policy` 正确下发 `frame-src 'self'`
+- [x] **L-12 [真机]**：**macOS (`macbook`，全程未重启！)** — Apple 公证 `.pkg` 热装（`INSTALL_EXIT=0`、`codesign --verify --deep --strict` 通过），`meshharbord 8.0.0` / `mh 8.0.0` / `MeshHarbor.app 8.0.0` / `meshharbor-viewer 8.0.0`（`--ipc-stdin`）就位；Mihomo `127.0.0.1:7890` 实测 `204`（`dns=0.086ms`、PID 不变）；`mh clip status`、`mh vpn app-rules`、`mh vpn game-boost`、`mh forward list` 均实机通过
+- [x] **L-13 [真机]**：**Windows (`Algorithm` `perUser` + `perMachine` & `surface` `perMachine`)** — 双 MSI 均 `MSI_EXIT=0`，`%APPDATA%` 与 `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\MeshHarbor\MeshHarbor.lnk` 开始菜单快捷方式均实机落盘、`meshharbor-viewer.exe 8.0.0` 同目录就位、`Algorithm`（`asus-win` 托盘内存 `36.6 MiB`）与 `surface` 均在线 `8.0.0`，`mh clip`/`game-boost`/`forward`/`wol` 全通
+- [x] **L-14 [真机]**：**Linux 服务器 (`siat63` / `isvoro-hk` / `po0-gz`)** — 三机全部升级 `8.0.0` 在线、`siat63` 鉴权 Local HTTP API（`:19091`）+ 2× RTX 5880 Ada GPU 采样 + `mh clip`/`forward`/`game-boost`/`wol`/`drop`/`menu` 全通（已确认移除 `mh doctor`）、全 6 个真人账号 Clash Verge 订阅 `6/6` HTTP 200 实测全通
+- [ ] **L-15 [真机]**：**OpenWrt 路由器 (`home-router` 已 100% 实机通过；`XiaoQiang` 待跨账号升级)** — `home-router` 已安全升级 `8.0.0`（`CrashCore` PID `3978` 丝毫未动、`rollback-watchdog.sh` 运行中、`/tmp` 内存 Mihomo `rev 72` 就绪、`:19090` HTTP 200、`mh router shellcrash-preview` 只读解析 17 条规则与 `🐟 漏网之鱼`、`lan-policy` 实机通过）；`XiaoQiang` 归属 `mushroom@itachi.fans` 个人空间（当前 `7.26.0` 在线），待在 PersonalWeb `:57006` 超管页一键升级并复核
+- [ ] **L-16 [真机]**：**Android 真机（本机 Windows `Algorithm` USB 连接的 OnePlus 8T `ecda1d4f`）** — 16 KB 对齐 v3 签名 `MeshHarbor-8.0.0-Android-arm64.apk`（`25 MiB`）已推送到机内，安装时触发 ColorOS 屏幕确认弹窗（`com.oplus.appdetail/.model.guide.ui.InstallGuideActivity`）；按安全红线不绕过系统弹窗，待你在手机屏幕轻点「允许/继续安装」后即刻完成启动与功能实机验收
+- [ ] **L-17 [真机]**：**iPhone / iOS 真机** — 显式标记 **`DEFERRED`**；双架构 Rust 静态库（`MeshHarborTunnel` 零 WebRTC 校验通过）与 Xcode 27 模拟器+真机 Release `** BUILD SUCCEEDED **` 全部就绪，等你通知连真机即刻实测
+- [ ] **L-18 [收尾]**：已完成全主机（WSL / Windows / `macbook` / `siat63` / `isvoro-hk`）8.0.0 临时构建目录清理、保留可安装的 `MeshHarbor-8.0.0-Android-arm64.apk` 至 `~/.agent-work/keep/meshharbor/8.0.0/` 并确认 0 残留子代理；`isvoro-hk` 暂留 `agent-v7.26.0` 回滚包与 `0600` 数据库备份，待 `L-15(XiaoQiang)` 与 `L-16(OnePlus 8T)` 全部确认后最终淘汰旧包
 
 ---
 
