@@ -3790,7 +3790,7 @@ fn resolve_default_quick_drop_dir() -> PathBuf {
             return dl.join("MeshHarbor");
         }
     }
-    #[cfg(all(unix, not(feature = "router")))]
+    #[cfg(all(target_os = "linux", not(feature = "router")))]
     {
         if unsafe { libc::geteuid() } == 0
             && let Ok(user) = crate::companion::seat0_user()
@@ -3799,6 +3799,39 @@ fn resolve_default_quick_drop_dir() -> PathBuf {
             && let Ok(home) = crate::exec::account_home(&user)
         {
             return home.join("Downloads").join("MeshHarbor");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if unsafe { libc::geteuid() } == 0
+            && let Ok(meta) = std::fs::metadata("/dev/console")
+        {
+            let uid = meta.uid();
+            if uid != 0 {
+                let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+                let mut buf = vec![0u8; 4096];
+                let mut res: *mut libc::passwd = std::ptr::null_mut();
+                let rc = unsafe {
+                    libc::getpwuid_r(
+                        uid,
+                        pwd.as_mut_ptr(),
+                        buf.as_mut_ptr() as *mut libc::c_char,
+                        buf.len(),
+                        &mut res,
+                    )
+                };
+                if rc == 0 && !res.is_null() {
+                    let pw_dir = unsafe { (*res).pw_dir };
+                    if !pw_dir.is_null()
+                        && let Ok(dir_str) = unsafe { std::ffi::CStr::from_ptr(pw_dir) }.to_str()
+                        && !dir_str.is_empty()
+                        && dir_str != "/var/root"
+                    {
+                        return PathBuf::from(dir_str).join("Downloads").join("MeshHarbor");
+                    }
+                }
+            }
         }
     }
     meshharbor_node_core::quick_drop::default_quick_drop_dir()
