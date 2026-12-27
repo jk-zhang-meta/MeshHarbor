@@ -55,6 +55,10 @@ use crate::clipboard_sync_mgr::{ClipboardMgrError, ClipboardSyncManager};
 use crate::local_forwards::{LocalForwardsError, LocalForwardsManager};
 use crate::power::{HostPowerAction, HostPowerError, execute_host_power_action};
 use crate::quick_drop_mgr::{QuickDropManager, QuickDropMgrError};
+use crate::safe_browser::{
+    AttachSafeBrowserPidRequest, CreateSafeBrowserSessionRequest, SafeBrowserError,
+    SafeBrowserSessionManager,
+};
 use crate::vpn::device_service::{DeviceVpnService, DeviceVpnServiceError};
 
 const MAX_LOCAL_API_BODY_BYTES: usize = 8 * 1024 * 1024; // Accommodates 5 MiB base64 clipboard push
@@ -78,6 +82,7 @@ pub struct LocalServicesHub {
     pub quick_drop: Arc<QuickDropManager>,
     pub clipboard: Arc<ClipboardSyncManager>,
     pub forwards: Arc<LocalForwardsManager>,
+    pub safe_browser: Arc<SafeBrowserSessionManager>,
 }
 
 impl LocalServicesHub {
@@ -230,6 +235,123 @@ fn map_power_err(err: HostPowerError) -> (StatusCode, serde_json::Value) {
         HostPowerError::ExecutionFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, serde_json::json!({ "error": err.to_string() }))
+}
+
+fn map_safe_browser_err(err: SafeBrowserError) -> (StatusCode, serde_json::Value) {
+    let status = match &err {
+        SafeBrowserError::Validation(_) => StatusCode::BAD_REQUEST,
+        SafeBrowserError::NotFound(_) => StatusCode::NOT_FOUND,
+        SafeBrowserError::Forbidden(_) => StatusCode::FORBIDDEN,
+        SafeBrowserError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        SafeBrowserError::Conflict(_) => StatusCode::CONFLICT,
+        SafeBrowserError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, serde_json::json!({ "error": err.to_string() }))
+}
+
+/// Desktop-only authenticated loopback endpoints strictly excluded from `local_web_ui.rs`.
+pub async fn dispatch_desktop_only_local_api(
+    hub: &LocalServicesHub,
+    method: &Method,
+    path: &str,
+    _query: Option<&str>,
+    body: &[u8],
+) -> Option<(StatusCode, serde_json::Value)> {
+    if !path.starts_with("/api/local/safe-browser") {
+        return None;
+    }
+    if method == Method::GET && path == "/api/local/safe-browser/exits" {
+        return Some(match hub.safe_browser.list_exits().await {
+            Ok(exits) => (
+                StatusCode::OK,
+                serde_json::json!({ "ok": true, "exits": exits }),
+            ),
+            Err(e) => map_safe_browser_err(e),
+        });
+    }
+    if method == Method::POST && path == "/api/local/safe-browser/sessions" {
+        let req: CreateSafeBrowserSessionRequest = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some((
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": format!("invalid safe-browser session payload: {e}") }),
+                ));
+            }
+        };
+        return Some(match hub.safe_browser.create_session(req).await {
+            Ok(info) => (
+                StatusCode::OK,
+                serde_json::to_value(info).unwrap_or_default(),
+            ),
+            Err(e) => map_safe_browser_err(e),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/api/local/safe-browser/sessions/") {
+        if let Some(id) = rest.strip_suffix("/attach") {
+            if method == Method::POST {
+                let req: AttachSafeBrowserPidRequest = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Some((
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({ "error": format!("invalid attach payload: {e}") }),
+                        ));
+                    }
+                };
+                return Some(match hub.safe_browser.attach_pid(id, req.pid).await {
+                    Ok(info) => (
+                        StatusCode::OK,
+                        serde_json::to_value(info).unwrap_or_default(),
+                    ),
+                    Err(e) => map_safe_browser_err(e),
+                });
+            }
+        } else if let Some(id) = rest.strip_suffix("/renew") {
+            if method == Method::POST {
+                return Some(match hub.safe_browser.renew_session(id).await {
+                    Ok(info) => (
+                        StatusCode::OK,
+                        serde_json::to_value(info).unwrap_or_default(),
+                    ),
+                    Err(e) => map_safe_browser_err(e),
+                });
+            }
+        } else if let Some(id) = rest.strip_suffix("/probe-exit") {
+            if method == Method::POST {
+                return Some(match hub.safe_browser.probe_exit(id).await {
+                    Ok(res) => (
+                        StatusCode::OK,
+                        serde_json::to_value(res).unwrap_or_default(),
+                    ),
+                    Err(e) => map_safe_browser_err(e),
+                });
+            }
+        } else if !rest.contains('/') {
+            if method == Method::GET {
+                return Some(match hub.safe_browser.get_session(rest).await {
+                    Ok(info) => (
+                        StatusCode::OK,
+                        serde_json::to_value(info).unwrap_or_default(),
+                    ),
+                    Err(e) => map_safe_browser_err(e),
+                });
+            }
+            if method == Method::DELETE {
+                return Some(match hub.safe_browser.delete_session(rest).await {
+                    Ok(removed) => (
+                        StatusCode::OK,
+                        serde_json::json!({ "ok": true, "removed": removed }),
+                    ),
+                    Err(e) => map_safe_browser_err(e),
+                });
+            }
+        }
+    }
+    Some((
+        StatusCode::NOT_FOUND,
+        serde_json::json!({ "error": format!("unknown safe-browser endpoint: {method} {path}") }),
+    ))
 }
 
 /// Core `/api/local/*` dispatcher shared by both the dedicated loopback HTTP endpoint and
@@ -1149,7 +1271,18 @@ async fn handle_authenticated_local_request(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let (status, val) = dispatch_local_api(&hub, &method, &path, query.as_deref(), &body).await;
+    let (status, val) = match dispatch_desktop_only_local_api(
+        &hub,
+        &method,
+        &path,
+        query.as_deref(),
+        &body,
+    )
+    .await
+    {
+        Some(res) => res,
+        None => dispatch_local_api(&hub, &method, &path, query.as_deref(), &body).await,
+    };
     json_response(status, &val)
 }
 
@@ -1255,12 +1388,57 @@ mod tests {
         );
         let (_tx, rx) = watch::channel(OverlayView::default());
         let forwards = LocalForwardsManager::new(TunnelClientHub::new("test".into()), rx);
+        let safe_browser = SafeBrowserSessionManager::new();
         Arc::new(LocalServicesHub {
             vpn_service,
             quick_drop,
             clipboard,
             forwards,
+            safe_browser,
         })
+    }
+
+    #[tokio::test]
+    async fn safe_browser_routes_are_strictly_desktop_only_and_excluded_from_web_ui_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+
+        // Web-panel shared dispatcher (`dispatch_local_api`) MUST NOT expose Safe Browser routes!
+        let (st_web, _) = dispatch_local_api(
+            &hub,
+            &Method::GET,
+            "/api/local/safe-browser/exits",
+            None,
+            b"",
+        )
+        .await;
+        assert_eq!(st_web, StatusCode::NOT_FOUND);
+
+        // Authenticated Desktop-only loopback dispatcher serves `/api/local/safe-browser/*`.
+        let desktop_res = dispatch_desktop_only_local_api(
+            &hub,
+            &Method::GET,
+            "/api/local/safe-browser/exits",
+            None,
+            b"",
+        )
+        .await
+        .expect("desktop-only dispatcher must handle safe-browser routes");
+        #[cfg(feature = "vpn-client")]
+        assert_eq!(desktop_res.0, StatusCode::OK);
+        #[cfg(not(feature = "vpn-client"))]
+        assert_eq!(desktop_res.0, StatusCode::SERVICE_UNAVAILABLE);
+
+        let missing = dispatch_desktop_only_local_api(
+            &hub,
+            &Method::GET,
+            "/api/local/safe-browser/sessions/sb-missing",
+            None,
+            b"",
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

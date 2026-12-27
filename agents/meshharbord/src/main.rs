@@ -6632,11 +6632,14 @@ async fn run_cmd(
             tunnel_hub.clone(),
             overlay_view_tx.subscribe(),
         );
+        let safe_browser_mgr = meshharbord::safe_browser::SafeBrowserSessionManager::new();
+        meshharbord::safe_browser::set_primary_safe_browser_manager(safe_browser_mgr.clone());
         let local_hub = std::sync::Arc::new(meshharbord::local_http_api::LocalServicesHub {
             vpn_service: device_vpn_service,
             quick_drop: quick_drop_mgr,
             clipboard: clipboard_mgr,
             forwards: forwards_mgr,
+            safe_browser: safe_browser_mgr,
         });
         meshharbord::vpn::set_primary_vpn_manager(vpn_mgr.clone());
         meshharbord::local_http_api::set_primary_hub(local_hub.clone());

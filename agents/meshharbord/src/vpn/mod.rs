@@ -1401,10 +1401,21 @@ mod runtime {
 
     type WsSinkSlot = Arc<std::sync::RwLock<Option<(u64, tokio::sync::mpsc::Sender<ClientMsg>)>>>;
 
+    /// Read-only topology & overlay snapshot handed to `safe_browser` for independent
+    /// fixed-Exit session creation (completely decoupled from daily VPN running state).
+    #[derive(Clone)]
+    pub struct SafeBrowserTopologyContext {
+        pub topology: VpnTopologySnapshot,
+        pub overlay_bridge: meshharbor_vpn_core::types::SharedOverlayBridge,
+        pub memory_profile: MemoryProfile,
+        pub domestic_dns: Vec<String>,
+    }
+
     /// Top-level Smart Mesh VPN daemon runtime shared by `signaling`, `LocalAPI`, and `main`.
     pub struct VpnRuntimeManager {
         self_weak: std::sync::Weak<Self>,
         shutting_down: std::sync::atomic::AtomicBool,
+        extra_tun_exclude_ips: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
         mihomo_recovery: Arc<std::sync::Mutex<MihomoRecoveryState>>,
         core_prewarm: Arc<std::sync::Mutex<CorePrewarmState>>,
         netwatch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1515,6 +1526,51 @@ mod runtime {
 
         pub fn game_accel(&self) -> Arc<game_udp::GameAccelRuntime> {
             Arc::clone(&self.game_accel)
+        }
+
+        /// Register a carrier endpoint IP (e.g. Safe Browser pinned Exit/Entry) in the
+        /// daily TUN exclude set so TUN never double-tunnels Safe Browser traffic.
+        pub fn add_extra_tun_exclude_ip(&self, ip: String) {
+            let trimmed = ip.trim();
+            if !trimmed.is_empty() {
+                let mut set = self
+                    .extra_tun_exclude_ips
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                set.insert(trimmed.to_string());
+            }
+        }
+
+        /// Remove a carrier endpoint IP from the daily TUN exclude set.
+        pub fn remove_extra_tun_exclude_ip(&self, ip: &str) {
+            let mut set = self
+                .extra_tun_exclude_ips
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.remove(ip.trim());
+        }
+
+        /// Snapshot all currently registered extra TUN exclude IPs.
+        pub fn extra_tun_exclude_ips_snapshot(&self) -> Vec<String> {
+            self.extra_tun_exclude_ips
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect()
+        }
+
+        /// Return a read-only topology + overlay snapshot for Safe Browser fixed-Exit
+        /// sessions without touching or starting the daily VPN runtime.
+        pub async fn safe_browser_topology_snapshot(&self) -> Option<SafeBrowserTopologyContext> {
+            let topo = self.state.lock().await.topology.clone()?;
+            Some(SafeBrowserTopologyContext {
+                topology: topo,
+                overlay_bridge: Arc::clone(&self.bridge)
+                    as meshharbor_vpn_core::types::SharedOverlayBridge,
+                memory_profile: select_memory_profile(),
+                domestic_dns: vec!["223.5.5.5:53".into(), "119.29.29.29:53".into()],
+            })
         }
 
         /// Return independent HarborFabric Entry & Exit candidates plus live daily VPN status
@@ -1748,6 +1804,9 @@ mod runtime {
             let mgr = Arc::new_cyclic(|weak| Self {
                 self_weak: weak.clone(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
+                extra_tun_exclude_ips: Arc::new(std::sync::Mutex::new(
+                    std::collections::BTreeSet::new(),
+                )),
                 mihomo_recovery: Arc::new(std::sync::Mutex::new(MihomoRecoveryState::default())),
                 core_prewarm: Arc::new(std::sync::Mutex::new(CorePrewarmState::default())),
                 netwatch_task: std::sync::Mutex::new(None),
@@ -2635,6 +2694,7 @@ mod runtime {
             #[cfg(not(feature = "router"))]
             self.xray_sidecar.stop().await;
             self.game_accel.shutdown().await;
+            crate::safe_browser::shutdown_primary_safe_browser_manager().await;
             self.stop_mihomo_and_bridge().await;
             #[cfg(feature = "vpn-ingress")]
             {
@@ -3122,6 +3182,9 @@ mod runtime {
                 self.handle_topology_inner_locked(payload, true).await
             };
             if res.is_ok() {
+                if let Some(topo) = self.state.lock().await.topology.clone() {
+                    crate::safe_browser::notify_topology_changed(&topo).await;
+                }
                 self.reconcile_game_accel_from_disk().await;
             }
             // Server notifies connected agents via topology sync whenever Web/other clients
@@ -4985,6 +5048,7 @@ mod runtime {
             #[cfg(not(target_os = "linux"))]
             let routing_mark: Option<u32> = None;
 
+            let extra_exclude_ips = self.extra_tun_exclude_ips_snapshot();
             let rendered = mihomo_config::compile_candidate_with_options(
                 &mihomo_config::MihomoConfigInput {
                     gateway_mode: &cfg_snap.gateway_mode,
@@ -5007,7 +5071,7 @@ mod runtime {
                     bridge_secret,
                     ctrl_port,
                     ctrl_secret,
-                    extra_exclude_ips: &[],
+                    extra_exclude_ips: &extra_exclude_ips,
                 },
                 Some(&cfg_snap.advanced),
                 parsed_global_override.as_ref(),
@@ -19628,7 +19692,8 @@ prepend-rules:
 pub use runtime::{
     DEFAULT_EXIT_IP_OBSERVERS, DEFAULT_ROUTER_ROLLBACK_WINDOW, ExitIpProbeResult,
     LastKnownGoodSnapshot, RouterApplyTransaction, RouterPreflightReport, RouterRollbackWatchdog,
-    VpnRuntimeManager, is_valid_public_exit_ip, probe_real_outbound_exit_ip,
+    SafeBrowserTopologyContext, VpnRuntimeManager, is_valid_public_exit_ip,
+    probe_real_outbound_exit_ip,
 };
 
 #[cfg(not(feature = "vpn-client"))]
@@ -19719,6 +19784,7 @@ mod stub {
 
         pub async fn shutdown(&self) {
             self.game_accel.shutdown().await;
+            crate::safe_browser::shutdown_primary_safe_browser_manager().await;
         }
 
         pub async fn handle_topology(&self, _payload: VpnTopologyPayload) -> Result<()> {
