@@ -204,6 +204,13 @@
             </div>
 
             <div class="d-flex align-center ga-1 flex-shrink-0" @click.stop>
+              <span
+                v-if="dev.is_online && !dev.is_self && deviceRttMs(dev) != null"
+                class="dov-ping-tag mh-mono mh-tabular"
+                :class="deviceRttTone(deviceRttMs(dev)!)"
+              >
+                {{ formatOverviewPing(deviceRttMs(dev)!) }}
+              </span>
               <v-btn
                 v-if="dev.is_online && !dev.is_self"
                 size="x-small"
@@ -289,11 +296,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   invokeDesktop,
   refreshDesktopDevices,
+  refreshDesktopDeviceView,
   refreshDesktopMesh,
   refreshDesktopStatus,
   useDesktopContext,
@@ -308,7 +316,7 @@ import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInsp
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
 
-const { status, deviceView, devices, contextEpoch, loadingStatus, deviceName, accountEmail, isSignedIn } =
+const { status, deviceView, devices, mesh, contextEpoch, loadingStatus, deviceName, accountEmail, isSignedIn } =
   useDesktopContext()
 const platformStore = usePlatformStore()
 
@@ -374,6 +382,53 @@ const prioritizedDevices = computed(() =>
     })
     .slice(0, 30),
 )
+
+const peerRttLookup = computed(() => {
+  const byAgent = new Map<string, number>()
+  const byNode = new Map<string, number>()
+  const byIp = new Map<string, number>()
+  for (const p of deviceView.value?.peers ?? []) {
+    if (typeof p.rtt_ms !== 'number' || !Number.isFinite(p.rtt_ms)) continue
+    if (p.agent_id) byAgent.set(p.agent_id, p.rtt_ms)
+    if (p.node_id) byNode.set(p.node_id, p.rtt_ms)
+    if (p.overlay_ip) byIp.set(p.overlay_ip, p.rtt_ms)
+  }
+  const selfId = mesh.value?.self_node_id
+  if (selfId && mesh.value?.edges?.length) {
+    for (const e of mesh.value.edges) {
+      const other = e.from === selfId ? e.to : e.to === selfId ? e.from : null
+      if (!other || byNode.has(other)) continue
+      const ownEnd = e.ends?.find((end) => end.node === selfId)
+      const rtt =
+        typeof ownEnd?.rtt_ms === 'number' && Number.isFinite(ownEnd.rtt_ms)
+          ? ownEnd.rtt_ms
+          : typeof e.rtt_ms === 'number' && Number.isFinite(e.rtt_ms)
+            ? e.rtt_ms
+            : null
+      if (rtt != null) byNode.set(other, rtt)
+    }
+  }
+  return { byAgent, byNode, byIp }
+})
+
+function deviceRttMs(dev: DesktopDeviceItem): number | null {
+  const lut = peerRttLookup.value
+  const hit =
+    lut.byAgent.get(dev.id) ??
+    (dev.overlay_node_id ? lut.byNode.get(dev.overlay_node_id) : undefined) ??
+    (dev.overlay_ip ? lut.byIp.get(dev.overlay_ip) : undefined)
+  return typeof hit === 'number' && Number.isFinite(hit) ? hit : null
+}
+
+function formatOverviewPing(ms: number): string {
+  return ms < 1 ? `${ms.toFixed(1)} ms` : `${Math.round(ms)} ms`
+}
+
+function deviceRttTone(ms: number): string {
+  if (ms < 60) return 'is-good'
+  if (ms < 150) return 'is-warn'
+  return 'is-high'
+}
 
 function osIcon(os?: string): string {
   const low = (os || '').toLowerCase()
@@ -498,8 +553,21 @@ watch(contextEpoch, () => {
   void refreshAll()
 })
 
+let overviewPeerTimer: ReturnType<typeof setInterval> | null = null
+
 onMounted(() => {
   void refreshAll()
+  overviewPeerTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
+    void refreshDesktopDeviceView()
+  }, 5000)
+})
+
+onBeforeUnmount(() => {
+  if (overviewPeerTimer) {
+    clearInterval(overviewPeerTimer)
+    overviewPeerTimer = null
+  }
 })
 </script>
 
@@ -663,6 +731,25 @@ onMounted(() => {
   border-radius: 999px;
   background: rgba(var(--v-theme-primary), 0.12);
   color: rgb(var(--v-theme-primary));
+}
+.dov-ping-tag {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  margin-right: 2px;
+}
+.dov-ping-tag.is-good {
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.11);
+}
+.dov-ping-tag.is-warn {
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.12);
+}
+.dov-ping-tag.is-high {
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.11);
 }
 .dov-empty-panel {
   flex: 1;

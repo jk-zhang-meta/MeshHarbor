@@ -32,6 +32,17 @@
             {{ tr('地球视图', 'Map') }}
           </v-btn>
         </v-btn-toggle>
+        <v-btn
+          size="small"
+          variant="outlined"
+          prepend-icon="mdi-radar"
+          :loading="pingingAll"
+          :disabled="onlineCount === 0"
+          data-testid="desktop-devices-ping-all"
+          @click="pingAllOnline(true)"
+        >
+          {{ tr('测速', 'Ping All') }}
+        </v-btn>
         <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" :loading="loadingDevices" @click="reload">
           {{ t('common.refresh') }}
         </v-btn>
@@ -127,6 +138,28 @@
           </div>
 
           <div class="ddv-right flex-shrink-0" @click.stop>
+            <button
+              v-if="dev.is_online && !dev.is_self && dev.overlay_ip"
+              type="button"
+              class="ddv-ping-pill mh-mono mh-tabular"
+              :class="[
+                pingToneClass(dev),
+                { 'is-probing': Boolean(probingIds[dev.id]) },
+              ]"
+              :title="pingTooltip(dev)"
+              :data-testid="`desktop-device-ping-${dev.id}`"
+              @click="pingOne(dev)"
+            >
+              <v-icon
+                size="12"
+                :class="{ 'ddv-spin': Boolean(probingIds[dev.id]) && peerLatency(dev).rttMs == null }"
+              >
+                {{ probingIds[dev.id] && peerLatency(dev).rttMs == null ? 'mdi-loading' : 'mdi-radar' }}
+              </v-icon>
+              <span v-if="peerLatency(dev).pathLabel" class="ddv-ping-path">{{ peerLatency(dev).pathLabel }}</span>
+              <span class="ddv-ping-ms">{{ formatPingLabel(dev) }}</span>
+            </button>
+
             <span
               class="mh-presence ddv-status"
               :class="dev.is_online ? 'mh-presence--online' : 'mh-presence--offline'"
@@ -192,11 +225,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   invokeDesktop,
   refreshDesktopDevices,
+  refreshDesktopDeviceView,
   refreshDesktopMesh,
   useDesktopContext,
   type DesktopDeviceItem,
@@ -205,9 +239,26 @@ import { formatDisplayVersion } from '@/utils/format'
 import DesktopMeshGlobeCard from '@/components/desktop/DesktopMeshGlobeCard.vue'
 import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInspectorDrawer.vue'
 
+interface LivePingSample {
+  rttMs: number | null
+  failed: boolean
+  at: number
+}
+
+interface ResolvedPeerLatency {
+  rttMs: number | null
+  pathLabel: string
+  stalled: boolean
+  failed: boolean
+}
+
+const LIVE_PING_FRESH_MS = 45_000
+const PEER_POLL_MS = 4_000
+const AUTO_PING_SWEEP_MS = 12_000
+
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
-const { devices, loadingDevices, isSignedIn, desktopTenantId } = useDesktopContext()
+const { devices, deviceView, mesh, contextEpoch, loadingDevices, isSignedIn, desktopTenantId } = useDesktopContext()
 
 const viewMode = ref<'list' | 'map'>('list')
 const search = ref('')
@@ -216,12 +267,190 @@ const notice = ref('')
 const error = ref('')
 const inspectorOpen = ref(false)
 const inspectedDeviceId = ref<string | null>(null)
+const pingingAll = ref(false)
+const livePings = reactive<Record<string, LivePingSample>>({})
+const probingIds = reactive<Record<string, boolean>>({})
+
+let unmounted = false
+let sweepInFlight = false
+let peerPollTimer: ReturnType<typeof setInterval> | null = null
+let pingSweepTimer: ReturnType<typeof setInterval> | null = null
 
 const inspectedDevice = computed(
   () => devices.value.find((d) => d.id === inspectedDeviceId.value) ?? null,
 )
 
 const onlineCount = computed(() => devices.value.filter((d) => d.is_online).length)
+
+const peerByAgentId = computed(() => {
+  const map = new Map<string, NonNullable<NonNullable<typeof deviceView.value>['peers']>[number]>()
+  for (const p of deviceView.value?.peers ?? []) {
+    if (p.agent_id) map.set(p.agent_id, p)
+  }
+  return map
+})
+
+const peerByNodeId = computed(() => {
+  const map = new Map<string, NonNullable<NonNullable<typeof deviceView.value>['peers']>[number]>()
+  for (const p of deviceView.value?.peers ?? []) {
+    if (p.node_id) map.set(p.node_id, p)
+  }
+  return map
+})
+
+const peerByOverlayIp = computed(() => {
+  const map = new Map<string, NonNullable<NonNullable<typeof deviceView.value>['peers']>[number]>()
+  for (const p of deviceView.value?.peers ?? []) {
+    if (p.overlay_ip) map.set(p.overlay_ip, p)
+  }
+  return map
+})
+
+const meshSelfEdgeByNodeId = computed(() => {
+  const map = new Map<string, { carrier: string; rttMs: number | null; stalled: boolean }>()
+  const m = mesh.value
+  const selfId = m?.self_node_id
+  if (!m?.edges?.length || !selfId) return map
+  for (const e of m.edges) {
+    let other: string | null = null
+    if (e.from === selfId) other = e.to
+    else if (e.to === selfId) other = e.from
+    if (!other) continue
+    const ownEnd = e.ends?.find((end) => end.node === selfId)
+    const rtt =
+      typeof ownEnd?.rtt_ms === 'number' && Number.isFinite(ownEnd.rtt_ms)
+        ? ownEnd.rtt_ms
+        : typeof e.rtt_ms === 'number' && Number.isFinite(e.rtt_ms)
+          ? e.rtt_ms
+          : null
+    map.set(other, {
+      carrier: ownEnd?.carrier || e.carrier || '',
+      rttMs: rtt,
+      stalled: Boolean(ownEnd?.stalled || e.stalled),
+    })
+  }
+  return map
+})
+
+function humanCarrierLabel(raw?: string | null): string {
+  const low = (raw || '').toLowerCase()
+  if (low === 'direct') return tr('直连', 'Direct')
+  if (low === 'tunnel') return tr('隧道', 'Tunnel')
+  if (low === 'relay' || low === 'derp' || low.startsWith('relay')) return tr('中继', 'Relay')
+  return ''
+}
+
+function peerLatency(dev: DesktopDeviceItem): ResolvedPeerLatency {
+  const peer =
+    peerByAgentId.value.get(dev.id) ??
+    (dev.overlay_node_id ? peerByNodeId.value.get(dev.overlay_node_id) : undefined) ??
+    (dev.overlay_ip ? peerByOverlayIp.value.get(dev.overlay_ip) : undefined)
+  const edge = dev.overlay_node_id ? meshSelfEdgeByNodeId.value.get(dev.overlay_node_id) : undefined
+  const pathLabel = humanCarrierLabel(peer?.connection || edge?.carrier)
+  const stalled = Boolean(peer?.stalled || edge?.stalled)
+
+  const sample = livePings[dev.id]
+  const now = Date.now()
+  if (sample && now - sample.at <= LIVE_PING_FRESH_MS) {
+    if (sample.rttMs != null && Number.isFinite(sample.rttMs)) {
+      return { rttMs: sample.rttMs, pathLabel, stalled, failed: false }
+    }
+    if (sample.failed && peer?.rtt_ms == null && edge?.rttMs == null) {
+      return { rttMs: null, pathLabel, stalled, failed: true }
+    }
+  }
+
+  if (typeof peer?.rtt_ms === 'number' && Number.isFinite(peer.rtt_ms)) {
+    return { rttMs: peer.rtt_ms, pathLabel, stalled, failed: false }
+  }
+  if (typeof edge?.rttMs === 'number' && Number.isFinite(edge.rttMs)) {
+    return { rttMs: edge.rttMs, pathLabel, stalled, failed: false }
+  }
+  return { rttMs: null, pathLabel, stalled, failed: Boolean(sample?.failed) }
+}
+
+function formatPingMs(ms: number): string {
+  if (ms < 1) return `${ms.toFixed(1)} ms`
+  return `${Math.round(ms)} ms`
+}
+
+function formatPingLabel(dev: DesktopDeviceItem): string {
+  const info = peerLatency(dev)
+  if (info.rttMs != null) return formatPingMs(info.rttMs)
+  if (probingIds[dev.id]) return tr('测速中…', 'Pinging…')
+  if (info.stalled) return tr('异常', 'Stalled')
+  if (info.failed) return tr('超时', 'Timeout')
+  return '— ms'
+}
+
+function pingToneClass(dev: DesktopDeviceItem): string {
+  const info = peerLatency(dev)
+  if (info.stalled) return 'is-warn'
+  if (info.rttMs == null) return info.failed ? 'is-high' : 'is-muted'
+  if (info.rttMs < 60) return 'is-good'
+  if (info.rttMs < 150) return 'is-warn'
+  return 'is-high'
+}
+
+function pingTooltip(dev: DesktopDeviceItem): string {
+  const info = peerLatency(dev)
+  const parts: string[] = []
+  if (info.pathLabel) parts.push(info.pathLabel)
+  if (info.rttMs != null) parts.push(`${info.rttMs.toFixed(1)} ms`)
+  parts.push(tr('点击立即重测延迟', 'Click to ping now'))
+  return parts.join(' · ')
+}
+
+async function pingOne(dev: DesktopDeviceItem): Promise<void> {
+  if (!dev.is_online || dev.is_self || !dev.overlay_ip || probingIds[dev.id]) return
+  const startEpoch = contextEpoch.value
+  probingIds[dev.id] = true
+  try {
+    const res = await invokeDesktop<{ overlay_ip?: string; rtt_ms?: number }>('cmd_ping', {
+      target: dev.overlay_ip,
+      timeoutMs: 2500,
+    })
+    if (unmounted || contextEpoch.value !== startEpoch) return
+    const rtt = typeof res?.rtt_ms === 'number' && Number.isFinite(res.rtt_ms) ? res.rtt_ms : null
+    livePings[dev.id] = { rttMs: rtt, failed: rtt == null, at: Date.now() }
+  } catch {
+    if (unmounted || contextEpoch.value !== startEpoch) return
+    const prev = livePings[dev.id]
+    livePings[dev.id] = {
+      rttMs: prev && Date.now() - prev.at <= LIVE_PING_FRESH_MS ? prev.rttMs : null,
+      failed: true,
+      at: Date.now(),
+    }
+  } finally {
+    delete probingIds[dev.id]
+  }
+}
+
+async function pingAllOnline(userTriggered = false): Promise<void> {
+  if (unmounted || sweepInFlight) return
+  if (!userTriggered && typeof document !== 'undefined' && document.hidden) return
+  const targets = devices.value.filter((d) => d.is_online && !d.is_self && Boolean(d.overlay_ip))
+  if (targets.length === 0) return
+
+  const startEpoch = contextEpoch.value
+  sweepInFlight = true
+  if (userTriggered) pingingAll.value = true
+  const concurrency = userTriggered ? 6 : 4
+  let cursor = 0
+  try {
+    const workers = Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
+      while (!unmounted && contextEpoch.value === startEpoch) {
+        const idx = cursor++
+        if (idx >= targets.length) break
+        await pingOne(targets[idx])
+      }
+    })
+    await Promise.all(workers)
+  } finally {
+    sweepInFlight = false
+    if (userTriggered) pingingAll.value = false
+  }
+}
 
 const filteredDevices = computed(() => {
   const q = search.value.trim().toLowerCase()
@@ -260,7 +489,8 @@ function openInspector(dev: DesktopDeviceItem) {
 
 async function reload() {
   error.value = ''
-  await Promise.allSettled([refreshDesktopDevices(), refreshDesktopMesh()])
+  await Promise.allSettled([refreshDesktopDevices(), refreshDesktopMesh(), refreshDesktopDeviceView()])
+  void pingAllOnline(false)
 }
 
 async function openRemote(dev: DesktopDeviceItem) {
@@ -285,8 +515,36 @@ async function wakeDevice(dev: DesktopDeviceItem) {
   }
 }
 
+watch(contextEpoch, () => {
+  for (const k of Object.keys(livePings)) delete livePings[k]
+  for (const k of Object.keys(probingIds)) delete probingIds[k]
+  inspectorOpen.value = false
+  inspectedDeviceId.value = null
+  void reload()
+})
+
 onMounted(() => {
   void reload()
+  peerPollTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
+    void refreshDesktopDeviceView()
+  }, PEER_POLL_MS)
+  pingSweepTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
+    void pingAllOnline(false)
+  }, AUTO_PING_SWEEP_MS)
+})
+
+onBeforeUnmount(() => {
+  unmounted = true
+  if (peerPollTimer) {
+    clearInterval(peerPollTimer)
+    peerPollTimer = null
+  }
+  if (pingSweepTimer) {
+    clearInterval(pingSweepTimer)
+    pingSweepTimer = null
+  }
 })
 </script>
 
@@ -340,6 +598,70 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+.ddv-ping-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.24));
+  background: rgba(var(--v-theme-on-surface), 0.04);
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+.ddv-ping-pill:hover {
+  border-color: rgba(var(--v-theme-primary), 0.55);
+  background: rgba(var(--v-theme-primary), 0.08);
+}
+.ddv-ping-pill.is-probing {
+  opacity: 0.8;
+}
+.ddv-ping-pill.is-good {
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.24);
+}
+.ddv-ping-pill.is-warn {
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.11);
+  border-color: rgba(245, 158, 11, 0.28);
+}
+.ddv-ping-pill.is-high {
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(239, 68, 68, 0.26);
+}
+.ddv-ping-pill.is-muted {
+  color: rgba(var(--v-theme-on-surface), 0.58);
+}
+.ddv-ping-path {
+  font-family: var(--mh-font-sans, system-ui, sans-serif);
+  font-weight: 500;
+  opacity: 0.85;
+}
+.ddv-ping-path::after {
+  content: '·';
+  margin-left: 4px;
+  opacity: 0.55;
+}
+.ddv-ping-ms {
+  min-width: 42px;
+  text-align: right;
+}
+.ddv-spin {
+  animation: ddv-spin 900ms linear infinite;
+}
+@keyframes ddv-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 .ddv-status {
   font-size: 0.74rem;

@@ -136,10 +136,14 @@ export interface DesktopDeviceView {
   } | null
   peers?: Array<{
     node_id?: string
+    agent_id?: string | null
     name?: string
     overlay_ip?: string | null
     online?: boolean
     connection?: string | null
+    stalled?: boolean
+    upgrading?: boolean
+    relay_kind?: string | null
     rtt_ms?: number | null
   }>
 }
@@ -176,6 +180,7 @@ const contextEpoch = ref(0)
 
 let observedAuthEpoch: number | null = null
 let statusSeq = 0
+let deviceViewSeq = 0
 let devicesSeq = 0
 let meshSeq = 0
 let initialized = false
@@ -188,6 +193,7 @@ let listenersInstalled = false
 export function clearDesktopAccountCaches(nextAuthEpoch?: number | null): void {
   contextEpoch.value += 1
   statusSeq += 1
+  deviceViewSeq += 1
   devicesSeq += 1
   meshSeq += 1
   if (typeof nextAuthEpoch === 'number' && Number.isFinite(nextAuthEpoch) && nextAuthEpoch > 0) {
@@ -347,6 +353,25 @@ export async function refreshDesktopStatus(): Promise<void> {
   }
 }
 
+/**
+ * Lightweight local-only refresh of `cmd_device_view` (daemon peer RTT & carrier).
+ * Safe to call on a short live-telemetry interval without touching the cloud API.
+ */
+export async function refreshDesktopDeviceView(): Promise<DesktopDeviceView | null> {
+  if (!isTauriRuntime()) return null
+  ensureAccountResetListeners()
+  const startEpoch = contextEpoch.value
+  const reqSeq = ++deviceViewSeq
+  try {
+    const view = await invokeDesktop<DesktopDeviceView>('cmd_device_view')
+    if (contextEpoch.value !== startEpoch || reqSeq !== deviceViewSeq) return null
+    if (view) deviceView.value = view
+    return deviceView.value
+  } catch {
+    return deviceView.value
+  }
+}
+
 export async function refreshDesktopDevices(): Promise<DesktopDeviceItem[]> {
   if (!isTauriRuntime()) return []
   ensureAccountResetListeners()
@@ -465,6 +490,7 @@ export function useDesktopContext() {
     isSignedIn,
     desktopTenantId,
     refreshDesktopStatus,
+    refreshDesktopDeviceView,
     refreshDesktopDevices,
     refreshDesktopMesh,
     refreshDesktopEncoderCaps,

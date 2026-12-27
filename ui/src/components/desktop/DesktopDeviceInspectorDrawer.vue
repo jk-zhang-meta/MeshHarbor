@@ -414,11 +414,18 @@ async function pingDevice() {
   busy.value = 'ping'
   error.value = ''
   try {
-    pingResult.value = await invokeDesktop<{ reachable?: boolean; rtt_ms?: number; path?: string }>('cmd_ping', {
+    const raw = await invokeDesktop<{ reachable?: boolean; overlay_ip?: string; rtt_ms?: number; path?: string }>('cmd_ping', {
       target: props.device.overlay_ip,
       timeoutMs: 3000,
     })
+    const rtt = typeof raw?.rtt_ms === 'number' && Number.isFinite(raw.rtt_ms) ? raw.rtt_ms : undefined
+    pingResult.value = {
+      reachable: raw?.reachable ?? rtt !== undefined,
+      rtt_ms: rtt,
+      path: raw?.path,
+    }
   } catch (e) {
+    pingResult.value = { reachable: false }
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
     busy.value = null

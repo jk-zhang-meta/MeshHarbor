@@ -9,6 +9,10 @@
           <v-chip v-if="hosts.length > 0" size="x-small" variant="tonal" color="primary" class="mh-tabular">
             {{ tr(`${summary.gpus_free} / ${summary.gpus_total} 卡空闲`, `${summary.gpus_free} / ${summary.gpus_total} free`) }}
           </v-chip>
+          <span v-if="tab === 'fleet' && hosts.length > 0" class="dgpu-live-badge mh-mono">
+            <span class="dgpu-live-dot" />
+            {{ tr('实时 · 3s', 'Live · 3s') }}
+          </span>
         </div>
         <p class="text-caption text-medium-emphasis mt-1 mb-0">
           {{ tr('实时查看宿主机负载、每张卡的显存 / 利用率 / 温度 / 功耗 / 占用进程与用户统计。', 'Monitor host resources, per-GPU VRAM, utilization, temperature, power, processes, and user usage.') }}
@@ -112,12 +116,21 @@
       </v-btn-toggle>
     </div>
 
-    <!-- TAB 1: FLEET -->
+    <!-- TAB 1: FLEET (Authentic nvitop-aligned full-width rack bays with thick 20px segmented gauges) -->
     <template v-if="tab === 'fleet'">
-      <div v-if="filteredHosts.length > 0" class="dgpu-hosts-grid">
-        <section v-for="h in filteredHosts" :key="h.agent_id" class="dgpu-host-card" :data-testid="`desktop-gpu-host-${h.agent_id}`">
-          <!-- Host Header -->
-          <div class="dgpu-host-head">
+      <div v-if="filteredHosts.length > 0" class="dgpu-fleet">
+        <section
+          v-for="h in filteredHosts"
+          :key="h.agent_id"
+          class="dgpu-host"
+          :class="{
+            'dgpu-host--offline': !h.is_online,
+            'dgpu-host--fault': h.is_online && hostHasFault(h),
+          }"
+          :data-testid="`desktop-gpu-host-${h.agent_id}`"
+        >
+          <!-- Rack Bay Header -->
+          <header class="dgpu-host-head">
             <div class="d-flex align-center flex-wrap ga-2 min-width-0">
               <span class="mh-presence" :class="h.is_online ? 'mh-presence--online' : 'mh-presence--offline'">
                 <span class="mh-presence__dot" />
@@ -125,17 +138,31 @@
               <h2 class="text-subtitle-1 font-weight-semibold text-truncate mb-0">
                 {{ h.display_name || h.name }}
               </h2>
-              <v-chip size="x-small" variant="tonal" :color="hostStatusColor(h)">
+              <span class="dgpu-pill mh-mono" :class="hostPillClass(h)">
                 {{ hostStatusLabel(h) }}
-              </v-chip>
-              <v-chip v-if="h.driver_version" size="x-small" variant="outlined" class="mh-mono">
-                {{ h.driver_version }}
-              </v-chip>
-            </div>
-            <div class="d-flex align-center ga-1 flex-shrink-0">
-              <span v-if="h.freshness" class="text-caption text-medium-emphasis mr-1">
-                {{ freshnessLabel(h) }}
               </span>
+              <span v-if="h.driver_version" class="dgpu-pill dgpu-pill--vendor mh-mono">
+                {{ vendorLabel(h) }} · {{ h.driver_version }}
+              </span>
+            </div>
+
+            <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
+              <span
+                class="dgpu-free-counter mh-mono mh-tabular"
+                :class="{ 'has-free': hostFreeCount(h) > 0 && h.is_online }"
+              >
+                {{ hostFreeCount(h) }}/{{ (h.gpus || []).length }} {{ tr('空闲', 'free') }}
+              </span>
+              <v-btn
+                v-if="hostFreeExportCmd(h)"
+                size="x-small"
+                variant="tonal"
+                color="success"
+                :prepend-icon="copiedHostId === h.agent_id ? 'mdi-check' : 'mdi-content-copy'"
+                @click="copyHostFree(h)"
+              >
+                {{ copiedHostId === h.agent_id ? tr('已复制', 'Copied') : tr('复制空闲卡', 'Copy Free') }}
+              </v-btn>
               <v-btn
                 v-if="matchingDevice(h.agent_id)"
                 size="x-small"
@@ -146,91 +173,199 @@
                 {{ tr('设备详情', 'Inspect') }}
               </v-btn>
             </div>
+          </header>
+
+          <!-- nvitop Host Resource Mini-Bars (CPU / RAM / Disk / Net — honest Unavailable when absent) -->
+          <div class="dgpu-host-strip mh-mono">
+            <div class="dgpu-mini-gauge">
+              <span class="dgpu-mini-k">CPU</span>
+              <div class="dgpu-mini-track">
+                <div
+                  class="dgpu-mini-fill"
+                  :class="loadTone(h.host?.cpu_pct)"
+                  :style="{ width: `${clampPct(h.host?.cpu_pct)}%` }"
+                />
+              </div>
+              <span class="dgpu-mini-v mh-tabular">
+                <template v-if="h.host?.cpu_pct != null">
+                  {{ Math.round(h.host.cpu_pct) }}%<template v-if="h.host?.load1 != null"> · {{ h.host.load1.toFixed(1) }}</template>
+                </template>
+                <template v-else>{{ tr('不可用', 'Unavailable') }}</template>
+              </span>
+            </div>
+
+            <div class="dgpu-mini-gauge">
+              <span class="dgpu-mini-k">{{ tr('内存', 'MEM') }}</span>
+              <div class="dgpu-mini-track">
+                <div
+                  class="dgpu-mini-fill"
+                  :class="loadTone(ratioPct(h.host?.mem_used_mb, h.host?.mem_total_mb))"
+                  :style="{ width: `${ratioPct(h.host?.mem_used_mb, h.host?.mem_total_mb) ?? 0}%` }"
+                />
+              </div>
+              <span class="dgpu-mini-v mh-tabular">
+                {{ formatMemCompact(h.host?.mem_used_mb, h.host?.mem_total_mb) }}
+              </span>
+            </div>
+
+            <div class="dgpu-mini-gauge">
+              <span class="dgpu-mini-k">{{ tr('磁盘', 'DSK') }}</span>
+              <div class="dgpu-mini-track">
+                <div
+                  class="dgpu-mini-fill"
+                  :class="loadTone(ratioPct(h.host?.disk_root_used_gb, h.host?.disk_root_total_gb))"
+                  :style="{ width: `${ratioPct(h.host?.disk_root_used_gb, h.host?.disk_root_total_gb) ?? 0}%` }"
+                />
+              </div>
+              <span class="dgpu-mini-v mh-tabular">
+                {{ formatDiskCompact(h.host?.disk_root_used_gb, h.host?.disk_root_total_gb) }}
+              </span>
+            </div>
+
+            <div
+              v-if="h.host?.net_rx_bps != null || h.host?.net_tx_bps != null"
+              class="dgpu-mini-net mh-tabular"
+            >
+              ↓{{ fmtRate(h.host?.net_rx_bps ?? 0) }} ↑{{ fmtRate(h.host?.net_tx_bps ?? 0) }}
+            </div>
           </div>
 
-          <!-- Host CPU / RAM / Disk Strip (Never fakes 0 when unavailable!) -->
-          <div class="dgpu-host-load">
-            <div class="dgpu-load-item">
-              <span class="dgpu-load-k">CPU</span>
-              <span class="dgpu-load-v mh-tabular">
-                {{ h.host?.cpu_pct != null ? `${Math.round(h.host.cpu_pct)}%` : tr('不可用', 'Unavailable') }}
-              </span>
-            </div>
-            <div class="dgpu-load-item">
-              <span class="dgpu-load-k">{{ tr('内存', 'RAM') }}</span>
-              <span class="dgpu-load-v mh-tabular">
-                {{ formatMemGb(h.host?.mem_used_mb, h.host?.mem_total_mb) }}
-              </span>
-            </div>
-            <div class="dgpu-load-item">
-              <span class="dgpu-load-k">{{ tr('根磁盘', 'Disk') }}</span>
-              <span class="dgpu-load-v mh-tabular">
-                {{ formatDiskGb(h.host?.disk_root_used_gb, h.host?.disk_root_total_gb) }}
-              </span>
-            </div>
-          </div>
-
-          <!-- Per-GPU Cards -->
-          <div v-if="(h.gpus || []).length > 0" class="d-flex flex-column ga-2 mt-3">
-            <div v-for="g in h.gpus" :key="g.uuid || g.idx" class="dgpu-card-row">
-              <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-1">
-                <div class="d-flex align-center flex-wrap ga-2 min-width-0">
-                  <span class="mh-mono text-caption font-weight-bold">#{{ g.idx }}</span>
-                  <span class="text-body-2 font-weight-medium text-truncate">{{ g.name || 'GPU' }}</span>
-                  <v-chip size="x-small" variant="tonal" :color="cardStateColor(g)">
+          <!-- Per-GPU Thick Segmented nvitop Instrument Rows -->
+          <div v-if="(h.gpus || []).length > 0" class="dgpu-cards">
+            <div
+              v-for="g in h.gpus"
+              :key="g.uuid || g.idx"
+              class="dgpu-card"
+              :class="`state-${cardHasFault(g) ? 'fault' : g.state}`"
+            >
+              <div class="dgpu-card-main">
+                <!-- Col 1: Slot + Model + State Badge -->
+                <div class="dgpu-card-id">
+                  <span class="dgpu-idx mh-mono">#{{ g.idx }}</span>
+                  <div class="dgpu-model-wrap">
+                    <span class="dgpu-model" :title="g.name || 'GPU'">{{ shortModel(g.name) }}</span>
+                    <span v-if="g.mig || g.unified" class="dgpu-submeta mh-mono">
+                      <span v-if="g.mig" class="dgpu-tag">MIG</span>
+                      <span v-if="g.unified" class="dgpu-tag">{{ tr('统一内存', 'Unified') }}</span>
+                    </span>
+                  </div>
+                  <span class="dgpu-state-badge mh-mono" :class="`badge-${cardHasFault(g) ? 'fault' : g.state}`">
                     {{ cardStateLabel(g) }}
-                  </v-chip>
+                  </span>
                 </div>
 
-                <div class="d-flex align-center flex-wrap ga-2 text-caption mh-tabular">
-                  <span>{{ tr('算力', 'Util') }} {{ g.util_pct != null ? `${g.util_pct}%` : tr('不可用', 'N/A') }}</span>
-                  <span>·</span>
-                  <span>{{ tr('显存', 'VRAM') }} {{ formatMemGb(g.mem_used_mb, g.mem_total_mb) }}</span>
-                  <template v-if="g.temp_c != null">
-                    <span>·</span>
-                    <span :class="g.temp_c >= 82 ? 'text-error font-weight-semibold' : ''">{{ g.temp_c }}°C</span>
-                  </template>
-                  <template v-if="g.power_w != null">
-                    <span>·</span>
-                    <span>
-                      {{ Math.round(g.power_w) }}W<template v-if="g.power_limit_w">/{{ Math.round(g.power_limit_w) }}W</template>
+                <!-- Col 2: Dual THICK 20px Segmented nvitop Progress Bars (MEM/HBM + UTL/AIC) -->
+                <div class="dgpu-bars mh-mono">
+                  <div class="dgpu-bar-group">
+                    <span class="dgpu-bar-lbl">{{ cardRuntimeKind(h, g) === 'ascend' ? 'HBM' : 'MEM' }}</span>
+                    <div class="dgpu-bar-track">
+                      <div
+                        class="dgpu-bar-fill"
+                        :class="cardHasFault(g) ? 'tone-fault' : loadTone(memPct(g))"
+                        :style="{ width: `${memPct(g) ?? 0}%` }"
+                      />
+                      <div class="dgpu-bar-ticks" aria-hidden="true" />
+                      <span class="dgpu-bar-overlay">
+                        <span class="dgpu-bar-chip mh-tabular">
+                          {{ formatVramBarChip(g) }}
+                        </span>
+                      </span>
+                    </div>
+                    <span class="dgpu-bar-pct mh-tabular">
+                      {{ memPct(g) != null ? `${memPct(g)}%` : '—' }}
                     </span>
-                  </template>
+                  </div>
+
+                  <div class="dgpu-bar-group">
+                    <span class="dgpu-bar-lbl">{{ cardRuntimeKind(h, g) === 'ascend' ? 'AIC' : 'UTL' }}</span>
+                    <div class="dgpu-bar-track">
+                      <div
+                        class="dgpu-bar-fill"
+                        :class="cardHasFault(g) ? 'tone-fault' : loadTone(g.util_pct)"
+                        :style="{ width: `${clampPct(g.util_pct)}%` }"
+                      />
+                      <div class="dgpu-bar-ticks" aria-hidden="true" />
+                    </div>
+                    <span class="dgpu-bar-pct mh-tabular">
+                      {{ g.util_pct != null ? `${Math.round(g.util_pct)}%` : '—' }}
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Col 3: Fixed-Width Aligned Thermal / Power / Fan / Copy -->
+                <div class="dgpu-card-env mh-mono mh-tabular">
+                  <span class="dgpu-temp" :class="tempTone(g.temp_c)">
+                    {{ g.temp_c != null ? `${Math.round(g.temp_c)}°C` : '—' }}
+                  </span>
+                  <span class="dgpu-power">
+                    <template v-if="g.power_w != null && g.power_limit_w != null">
+                      {{ Math.round(g.power_w) }}/{{ Math.round(g.power_limit_w) }}W
+                    </template>
+                    <template v-else-if="g.power_w != null">
+                      {{ Math.round(g.power_w) }}W
+                    </template>
+                    <template v-else>—</template>
+                  </span>
+                  <span v-if="g.fan_pct != null" class="dgpu-fan">
+                    {{ Math.round(g.fan_pct) }}%
+                  </span>
                   <v-btn
-                    v-if="g.state === 'free' && exportCmd(h, g)"
+                    v-if="exportCmd(h, g)"
                     size="x-small"
                     variant="text"
-                    color="primary"
-                    icon="mdi-content-copy"
-                    :title="tr('复制 CUDA_VISIBLE_DEVICES 命令', 'Copy export command')"
+                    density="compact"
+                    :color="copiedCardKey === cardKey(h, g) ? 'success' : undefined"
+                    :icon="copiedCardKey === cardKey(h, g) ? 'mdi-check' : 'mdi-content-copy'"
+                    :title="exportCmd(h, g) || tr('复制环境变量命令', 'Copy export command')"
                     @click="copyExportCmd(h, g)"
                   />
                 </div>
               </div>
 
-              <v-progress-linear
-                :model-value="memPct(g)"
-                :color="cardBarColor(g)"
-                height="6"
-                rounded
-              />
-
-              <!-- Active Processes on This GPU -->
-              <div v-if="g.procs && g.procs.length > 0" class="dgpu-procs mt-2">
-                <div v-for="p in g.procs.slice(0, 4)" :key="`${p.pid}-${p.name}`" class="dgpu-proc-pill mh-mono">
-                  <span class="font-weight-semibold">{{ p.user || 'unknown' }}</span>
-                  <span>·</span>
-                  <span class="text-truncate">{{ p.name || `pid ${p.pid}` }}</span>
-                  <span v-if="p.mem_mb != null" class="mh-tabular">{{ formatGbValue(p.mem_mb) }}</span>
+              <!-- Aligned Tree-Branch Process Sub-Rows (like nvitop) -->
+              <div v-if="g.procs && g.procs.length > 0" class="dgpu-procs mh-mono">
+                <div
+                  v-for="p in visibleProcs(h, g)"
+                  :key="`${p.pid}-${p.name}`"
+                  class="dgpu-proc-row"
+                  :class="{ 'is-graphics-idle': isIdleGraphicsProc(p) }"
+                >
+                  <span class="dgpu-proc-branch">└</span>
+                  <span class="dgpu-proc-dot" :style="{ background: userColor(p.user) }" />
+                  <span class="dgpu-proc-user">{{ p.user || 'unknown' }}</span>
+                  <span class="dgpu-proc-pid mh-tabular">#{{ p.pid }}</span>
+                  <span class="dgpu-proc-name" :title="p.name || ''">
+                    {{ p.name || `pid ${p.pid}` }}
+                    <span v-if="p.container" class="dgpu-proc-ctr">{{ p.container }}</span>
+                  </span>
+                  <div class="dgpu-proc-bar">
+                    <div
+                      class="dgpu-proc-bar-fill"
+                      :style="{
+                        width: `${procMemPct(g, p)}%`,
+                        background: userColor(p.user),
+                      }"
+                    />
+                  </div>
+                  <span class="dgpu-proc-mem mh-tabular">
+                    {{ p.mem_mb != null ? formatGbCompact(p.mem_mb) : '—' }}
+                  </span>
                 </div>
-                <span v-if="g.procs.length > 4" class="text-caption text-medium-emphasis">
-                  +{{ g.procs.length - 4 }}
-                </span>
+                <button
+                  v-if="g.procs.length > 4"
+                  type="button"
+                  class="dgpu-more-procs"
+                  @click="toggleExpandProcs(h, g)"
+                >
+                  {{ expandedProcs.has(cardKey(h, g))
+                    ? tr('收起进程', 'Show fewer')
+                    : tr(`展开其余 ${g.procs.length - 4} 个进程`, `Show ${g.procs.length - 4} more`) }}
+                </button>
               </div>
             </div>
           </div>
 
-          <div v-else class="text-caption text-medium-emphasis mt-3">
+          <div v-else class="text-caption text-medium-emphasis pa-4">
             {{ tr('该主机当前未上报 GPU 设备。', 'No GPU cards reported on this host.') }}
           </div>
         </section>
@@ -288,16 +423,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   cardExportCmd,
   cardHasFault,
+  cardRuntimeKind,
   computeFleetSummary,
   hostHasFault,
   type GpuCardView,
   type GpuFleetSummary,
   type GpuHostView,
+  type GpuProc,
   type GpuRange,
   type GpuUserRow,
 } from '@/api/gpu'
@@ -305,6 +442,7 @@ import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContex
 import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInspectorDrawer.vue'
 
 const RANGES: GpuRange[] = ['1h', '24h', '7d', '30d']
+const USER_PALETTE = ['#0ea5e9', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316', '#6366f1']
 
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
@@ -324,9 +462,13 @@ const usersError = ref('')
 const notice = ref('')
 const inspectorOpen = ref(false)
 const inspectedDeviceId = ref<string | null>(null)
+const copiedCardKey = ref<string | null>(null)
+const copiedHostId = ref<string | null>(null)
+const expandedProcs = reactive(new Set<string>())
 
 let loadSeq = 0
 let usersSeq = 0
+let fleetPollTimer: ReturnType<typeof setInterval> | null = null
 
 const inspectedDevice = computed(
   () => devices.value.find((d) => d.id === inspectedDeviceId.value) ?? null,
@@ -346,6 +488,10 @@ const filteredHosts = computed(() => {
   })
 })
 
+function cardKey(h: GpuHostView, g: GpuCardView): string {
+  return `${h.agent_id}:${g.uuid || g.idx}`
+}
+
 function matchingDevice(agentId: string) {
   return devices.value.find((d) => d.id === agentId) ?? null
 }
@@ -356,34 +502,94 @@ function openHostInspector(agentId: string) {
   inspectorOpen.value = true
 }
 
+function hostFreeCount(h: GpuHostView): number {
+  return (h.gpus || []).filter((g) => g.state === 'free' && !cardHasFault(g)).length
+}
+
+function vendorLabel(h: GpuHostView): string {
+  const b = (h.backend || '').toLowerCase()
+  if (b.includes('ascend')) return 'Ascend'
+  if (b.includes('amd') || b.includes('rocm')) return 'AMD'
+  if (b.includes('apple')) return 'Apple'
+  if (b.includes('tpu')) return 'TPU'
+  return 'NVIDIA'
+}
+
+function shortModel(name?: string | null): string {
+  if (!name) return 'GPU'
+  return name.replace(/^NVIDIA\s+GeForce\s+/i, '').replace(/^NVIDIA\s+/i, '').trim()
+}
+
+function clampPct(v?: number | null): number {
+  if (v == null || !Number.isFinite(v)) return 0
+  return Math.min(100, Math.max(0, Math.round(v)))
+}
+
+function ratioPct(used?: number | null, total?: number | null): number | null {
+  if (used == null || total == null || !Number.isFinite(total) || total <= 0) return null
+  return Math.min(100, Math.max(0, Math.round((used / total) * 100)))
+}
+
+function loadTone(pct?: number | null): string {
+  if (pct == null || !Number.isFinite(pct)) return 'tone-idle'
+  if (pct >= 85) return 'tone-hot'
+  if (pct >= 55) return 'tone-warm'
+  return 'tone-cool'
+}
+
+function tempTone(temp?: number | null): string {
+  if (temp == null || !Number.isFinite(temp)) return ''
+  if (temp >= 80) return 'temp-hot'
+  if (temp >= 65) return 'temp-warm'
+  return 'temp-cool'
+}
+
 function formatGbValue(mb?: number | null): string {
   if (mb == null || !Number.isFinite(mb)) return tr('不可用', 'Unavailable')
   return `${(mb / 1024).toFixed(1)} GB`
 }
 
-function formatMemGb(used?: number | null, total?: number | null): string {
+function formatGbCompact(mb?: number | null): string {
+  if (mb == null || !Number.isFinite(mb)) return '—'
+  return `${(mb / 1024).toFixed(1)}G`
+}
+
+function formatMemCompact(used?: number | null, total?: number | null): string {
   if (used == null || total == null || !Number.isFinite(total) || total <= 0) {
     return tr('不可用', 'Unavailable')
   }
-  return `${(used / 1024).toFixed(1)} / ${(total / 1024).toFixed(1)} GB`
+  return `${(used / 1024).toFixed(1)}/${(total / 1024).toFixed(0)}G`
 }
 
-function formatDiskGb(used?: number | null, total?: number | null): string {
+function formatDiskCompact(used?: number | null, total?: number | null): string {
   if (used == null || total == null || !Number.isFinite(total) || total <= 0) {
     return tr('不可用', 'Unavailable')
   }
-  return `${Math.round(used)} / ${Math.round(total)} GB`
+  const pct = Math.round((used / total) * 100)
+  return `${Math.round(used)}/${Math.round(total)}G (${pct}%)`
 }
 
-function memPct(g: GpuCardView): number {
-  if (!g.mem_total_mb || g.mem_total_mb <= 0 || g.mem_used_mb == null) return 0
-  return Math.min(100, Math.max(0, Math.round((g.mem_used_mb / g.mem_total_mb) * 100)))
+function fmtRate(bps: number): string {
+  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)}M/s`
+  if (bps >= 1024) return `${Math.round(bps / 1024)}K/s`
+  return `${Math.round(bps)}B/s`
 }
 
-function hostStatusColor(h: GpuHostView): string {
-  if (!h.is_online) return 'default'
-  if (hostHasFault(h)) return 'error'
-  return h.status === 'ok' ? 'success' : 'warning'
+function memPct(g: GpuCardView): number | null {
+  return ratioPct(g.mem_used_mb, g.mem_total_mb)
+}
+
+function formatVramBarChip(g: GpuCardView): string {
+  if (g.mem_used_mb == null || g.mem_total_mb == null || g.mem_total_mb <= 0) {
+    return tr('显存不可用', 'N/A')
+  }
+  return `${(g.mem_used_mb / 1024).toFixed(1)} / ${(g.mem_total_mb / 1024).toFixed(1)}G`
+}
+
+function hostPillClass(h: GpuHostView): string {
+  if (!h.is_online) return 'dgpu-pill--off'
+  if (hostHasFault(h)) return 'dgpu-pill--err'
+  return h.status === 'ok' ? 'dgpu-pill--ok' : 'dgpu-pill--warn'
 }
 
 function hostStatusLabel(h: GpuHostView): string {
@@ -393,37 +599,52 @@ function hostStatusLabel(h: GpuHostView): string {
   return h.status || tr('未知', 'Unknown')
 }
 
-function freshnessLabel(h: GpuHostView): string {
-  if (h.freshness === 'fresh') return tr('实时', 'Live')
-  if (h.freshness === 'stale') return tr('数据较旧', 'Stale')
-  return tr('离线', 'Offline')
-}
-
-function cardStateColor(g: GpuCardView): string {
-  if (cardHasFault(g)) return 'error'
-  if (g.state === 'free') return 'success'
-  if (g.state === 'held_idle') return 'warning'
-  if (g.state === 'busy' || g.state === 'unattributed') return 'primary'
-  return 'default'
-}
-
 function cardStateLabel(g: GpuCardView): string {
-  if (cardHasFault(g)) return tr('异常', 'Fault')
-  if (g.state === 'free') return tr('空闲', 'Free')
-  if (g.state === 'held_idle') return tr('占卡空转', 'Held Idle')
-  if (g.state === 'busy' || g.state === 'unattributed') return tr('运行中', 'Busy')
-  return tr('未知', 'Unknown')
+  if (cardHasFault(g)) return tr('异常', 'FAULT')
+  if (g.state === 'free') return tr('空闲', 'FREE')
+  if (g.state === 'held_idle') return tr('占卡空转', 'HELD')
+  if (g.state === 'busy' || g.state === 'unattributed') return tr('运行中', 'BUSY')
+  return tr('未知', 'N/A')
 }
 
-function cardBarColor(g: GpuCardView): string {
-  if (cardHasFault(g)) return 'error'
-  if (g.state === 'held_idle') return 'warning'
-  if (memPct(g) > 85) return 'warning'
-  return g.state === 'free' ? 'success' : 'primary'
+function userColor(user?: string | null): string {
+  const s = user || 'unknown'
+  let h = 0
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0
+  return USER_PALETTE[h % USER_PALETTE.length]
+}
+
+function isIdleGraphicsProc(p: GpuProc): boolean {
+  const n = (p.name || '').toLowerCase()
+  return (p.kind === 'graphics' || n.includes('xorg') || n.includes('gnome')) && (p.mem_mb ?? 0) < 64
+}
+
+function procMemPct(g: GpuCardView, p: GpuProc): number {
+  if (!g.mem_total_mb || g.mem_total_mb <= 0 || p.mem_mb == null) return 0
+  return Math.min(100, Math.max(2, Math.round((p.mem_mb / g.mem_total_mb) * 100)))
+}
+
+function visibleProcs(h: GpuHostView, g: GpuCardView): GpuProc[] {
+  const list = [...(g.procs || [])].sort((a, b) => (b.mem_mb ?? 0) - (a.mem_mb ?? 0))
+  return expandedProcs.has(cardKey(h, g)) ? list : list.slice(0, 4)
+}
+
+function toggleExpandProcs(h: GpuHostView, g: GpuCardView) {
+  const k = cardKey(h, g)
+  if (expandedProcs.has(k)) expandedProcs.delete(k)
+  else expandedProcs.add(k)
 }
 
 function exportCmd(h: GpuHostView, g: GpuCardView): string | null {
   return cardExportCmd(h, g)
+}
+
+function hostFreeExportCmd(h: GpuHostView): string | null {
+  const freeCards = (h.gpus || []).filter((g) => g.state === 'free' && !cardHasFault(g))
+  if (freeCards.length === 0) return null
+  const isAscend = cardRuntimeKind(h, freeCards[0]) === 'ascend'
+  const envVar = isAscend ? 'ASCEND_RT_VISIBLE_DEVICES' : 'CUDA_VISIBLE_DEVICES'
+  return `export ${envVar}=${freeCards.map((g) => g.idx).join(',')}`
 }
 
 async function copyExportCmd(h: GpuHostView, g: GpuCardView) {
@@ -431,32 +652,54 @@ async function copyExportCmd(h: GpuHostView, g: GpuCardView) {
   if (!cmd) return
   try {
     await navigator.clipboard?.writeText(cmd)
+    copiedCardKey.value = cardKey(h, g)
+    setTimeout(() => {
+      if (copiedCardKey.value === cardKey(h, g)) copiedCardKey.value = null
+    }, 1800)
     notice.value = tr(`已复制 #${g.idx} 环境变量命令`, `Copied export command for #${g.idx}`)
   } catch {
     notice.value = cmd
   }
 }
 
-async function loadFleet() {
+async function copyHostFree(h: GpuHostView) {
+  const cmd = hostFreeExportCmd(h)
+  if (!cmd) return
+  try {
+    await navigator.clipboard?.writeText(cmd)
+    copiedHostId.value = h.agent_id
+    setTimeout(() => {
+      if (copiedHostId.value === h.agent_id) copiedHostId.value = null
+    }, 1800)
+    notice.value = tr(`已复制 ${h.display_name || h.name} 空闲卡命令`, `Copied free GPUs command for ${h.display_name || h.name}`)
+  } catch {
+    notice.value = cmd
+  }
+}
+
+async function loadFleet(silent = false) {
   const startEpoch = contextEpoch.value
   const reqSeq = ++loadSeq
-  loading.value = true
-  error.value = ''
+  if (!silent) loading.value = true
+  if (!silent) error.value = ''
   try {
     const res = await invokeDesktop<{ hosts?: GpuHostView[]; summary?: GpuFleetSummary }>('cmd_gpu_fleet', {
       org: null,
-      live: false,
+      live: true,
     })
     if (contextEpoch.value !== startEpoch || reqSeq !== loadSeq) return
     hosts.value = Array.isArray(res?.hosts) ? res.hosts : []
     apiSummary.value = res?.summary ?? null
+    error.value = ''
   } catch (e) {
     if (contextEpoch.value !== startEpoch || reqSeq !== loadSeq) return
-    hosts.value = []
-    apiSummary.value = null
-    error.value = e instanceof Error ? e.message : String(e)
+    if (!silent) {
+      hosts.value = []
+      apiSummary.value = null
+      error.value = e instanceof Error ? e.message : String(e)
+    }
   } finally {
-    if (contextEpoch.value === startEpoch && reqSeq === loadSeq) {
+    if (!silent && contextEpoch.value === startEpoch && reqSeq === loadSeq) {
       loading.value = false
     }
   }
@@ -487,7 +730,7 @@ async function loadUsers() {
 
 function refreshActive() {
   if (tab.value === 'users') void loadUsers()
-  else void loadFleet()
+  else void loadFleet(false)
 }
 
 async function openGpuWeb() {
@@ -512,33 +755,78 @@ watch(contextEpoch, () => {
   usersError.value = ''
   inspectorOpen.value = false
   inspectedDeviceId.value = null
-  void loadFleet()
+  void loadFleet(false)
 })
 
 onMounted(() => {
-  void loadFleet()
+  void loadFleet(false)
+  fleetPollTimer = setInterval(() => {
+    if (tab.value !== 'fleet') return
+    if (typeof document !== 'undefined' && document.hidden) return
+    void loadFleet(true)
+  }, 3000)
+})
+
+onBeforeUnmount(() => {
+  if (fleetPollTimer) {
+    clearInterval(fleetPollTimer)
+    fleetPollTimer = null
+  }
 })
 </script>
 
 <style scoped>
 .dgpu-root {
   min-width: 0;
+  --nv-cool: #16a34a;
+  --nv-cool-soft: rgba(22, 163, 74, 0.13);
+  --nv-warm: #d97706;
+  --nv-warm-soft: rgba(217, 119, 6, 0.14);
+  --nv-held: #ea580c;
+  --nv-hot: #dc2626;
+  --nv-hot-soft: rgba(220, 38, 38, 0.13);
+  --nv-muted: rgba(var(--v-theme-on-surface), 0.6);
+  --nv-track: rgba(var(--v-theme-on-surface), 0.09);
+  --nv-track-inset: inset 0 1px 2px rgba(15, 23, 42, 0.09);
 }
+
+.dgpu-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--nv-cool-soft);
+  color: var(--nv-cool);
+}
+
+.dgpu-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--nv-cool);
+}
+
 .dgpu-kpi-ribbon {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
 }
+
 @media (max-width: 900px) {
   .dgpu-kpi-ribbon {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
+
 @media (max-width: 560px) {
   .dgpu-kpi-ribbon {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
 .dgpu-kpi {
   display: flex;
   flex-direction: column;
@@ -552,103 +840,565 @@ onMounted(() => {
   cursor: pointer;
   transition: border-color 150ms ease, background 150ms ease;
 }
+
 .dgpu-kpi:hover,
 .dgpu-kpi.is-active {
   border-color: rgb(var(--v-theme-primary));
   background: rgba(var(--v-theme-primary), 0.06);
 }
+
 .dgpu-kpi-lbl {
   font-size: 0.74rem;
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  color: var(--nv-muted);
 }
+
 .dgpu-kpi-val {
   font-size: 1.15rem;
   font-weight: 700;
 }
+
 .dgpu-kpi-dim {
   font-size: 0.85rem;
   font-weight: 500;
   opacity: 0.55;
 }
+
 .dgpu-kpi--free .dgpu-kpi-val {
   color: #10b981;
 }
+
 .dgpu-kpi--warn .dgpu-kpi-val {
   color: #f59e0b;
 }
+
 .dgpu-kpi--fault .dgpu-kpi-val {
   color: #ef4444;
 }
-.dgpu-hosts-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+
+/* Full-width nvitop Rack Bay Stack */
+.dgpu-fleet {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
-@media (max-width: 1080px) {
-  .dgpu-hosts-grid {
-    grid-template-columns: 1fr;
-  }
-}
-.dgpu-host-card {
+
+.dgpu-host {
   min-width: 0;
-  padding: 16px 18px;
   border-radius: 14px;
   border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
   background: rgb(var(--v-theme-surface));
+  overflow: hidden;
+  box-shadow: 0 1px 6px rgba(15, 23, 42, 0.04);
 }
+
+.dgpu-host--offline {
+  opacity: 0.68;
+}
+
+.dgpu-host--fault {
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
 .dgpu-host-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 10px;
+  gap: 8px 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
 }
-.dgpu-host-load {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  padding: 9px 12px;
-  border-radius: 10px;
-  background: rgba(var(--v-theme-on-surface), 0.035);
+
+.dgpu-pill {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
 }
-.dgpu-load-item {
+
+.dgpu-pill--ok {
+  background: var(--nv-cool-soft);
+  color: var(--nv-cool);
+}
+
+.dgpu-pill--warn {
+  background: var(--nv-warm-soft);
+  color: var(--nv-warm);
+}
+
+.dgpu-pill--err {
+  background: var(--nv-hot-soft);
+  color: var(--nv-hot);
+}
+
+.dgpu-pill--off {
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: var(--nv-muted);
+}
+
+.dgpu-pill--vendor {
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  color: rgb(var(--v-theme-on-surface));
+  opacity: 0.85;
+}
+
+.dgpu-free-counter {
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  color: var(--nv-muted);
+}
+
+.dgpu-free-counter.has-free {
+  background: var(--nv-cool-soft);
+  color: var(--nv-cool);
+}
+
+/* Host Resource Mini-Bars (nvitop style) */
+.dgpu-host-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+  padding: 9px 16px;
+  background: rgba(var(--v-theme-on-surface), 0.025);
+  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  font-size: 0.74rem;
+}
+
+.dgpu-mini-gauge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 185px;
+  flex: 1 1 185px;
+  max-width: 310px;
+}
+
+.dgpu-mini-k {
+  font-size: 0.69rem;
+  font-weight: 700;
+  color: var(--nv-muted);
+  letter-spacing: 0.04em;
+  width: 30px;
+  flex-shrink: 0;
+}
+
+.dgpu-mini-track {
+  position: relative;
+  flex: 1;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--nv-track);
+  overflow: hidden;
+}
+
+.dgpu-mini-fill {
+  height: 100%;
+  border-radius: 4px;
+  transition: width 260ms ease, background-color 200ms ease;
+}
+
+.dgpu-mini-v {
+  font-size: 0.73rem;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dgpu-mini-net {
+  margin-left: auto;
+  font-size: 0.72rem;
+  color: var(--nv-muted);
+  white-space: nowrap;
+}
+
+/* Per-Card nvitop Instrument Rows */
+.dgpu-cards {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+}
+
+.dgpu-card {
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.13));
+  border-left: 3px solid transparent;
+  transition: background 140ms ease;
+}
+
+.dgpu-card:last-child {
+  border-bottom: none;
+}
+
+.dgpu-card:hover {
+  background: rgba(var(--v-theme-primary), 0.025);
+}
+
+.dgpu-card.state-free {
+  border-left-color: var(--nv-cool);
+}
+
+.dgpu-card.state-busy,
+.dgpu-card.state-unattributed {
+  border-left-color: var(--nv-warm);
+}
+
+.dgpu-card.state-held_idle {
+  border-left-color: var(--nv-held);
+}
+
+.dgpu-card.state-fault {
+  border-left-color: var(--nv-hot);
+  background: rgba(220, 38, 38, 0.03);
+}
+
+.dgpu-card-main {
+  display: grid;
+  grid-template-columns: minmax(215px, 1.05fr) minmax(320px, 2.35fr) minmax(168px, auto);
+  align-items: center;
+  gap: 10px 16px;
+}
+
+.dgpu-card-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
-.dgpu-load-k {
-  font-size: 0.7rem;
-  color: rgba(var(--v-theme-on-surface), 0.6);
+
+.dgpu-idx {
+  font-size: 0.74rem;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  flex-shrink: 0;
 }
-.dgpu-load-v {
-  font-size: 0.8rem;
-  font-weight: 600;
+
+.dgpu-model-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.dgpu-model {
+  font-size: 0.85rem;
+  font-weight: 650;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.dgpu-card-row {
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.16));
-  background: rgba(var(--v-theme-on-surface), 0.024);
-}
-.dgpu-procs {
+
+.dgpu-submeta {
   display: flex;
-  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 1px;
+}
+
+.dgpu-tag {
+  font-size: 0.64rem;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: var(--nv-muted);
+}
+
+.dgpu-state-badge {
+  font-size: 0.67rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 5px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.badge-free {
+  background: var(--nv-cool-soft);
+  color: var(--nv-cool);
+}
+
+.badge-busy {
+  background: var(--nv-warm-soft);
+  color: var(--nv-warm);
+}
+
+.badge-held_idle,
+.badge-unattributed {
+  background: rgba(234, 88, 12, 0.16);
+  color: var(--nv-held);
+}
+
+.badge-fault {
+  background: var(--nv-hot-soft);
+  color: var(--nv-hot);
+}
+
+.badge-unknown {
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: var(--nv-muted);
+}
+
+/* Signature THICK 20px Segmented nvitop Progress Bars */
+.dgpu-bars {
+  display: grid;
+  grid-template-columns: minmax(190px, 1.55fr) minmax(120px, 1fr);
+  gap: 12px;
+  align-items: center;
+}
+
+.dgpu-bar-group {
+  display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
-.dgpu-proc-pill {
+
+.dgpu-bar-lbl {
+  font-size: 0.69rem;
+  font-weight: 700;
+  color: var(--nv-muted);
+  letter-spacing: 0.04em;
+  width: 30px;
+  flex-shrink: 0;
+}
+
+.dgpu-bar-track {
+  position: relative;
+  flex: 1;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--nv-track);
+  box-shadow: var(--nv-track-inset);
+  overflow: hidden;
+}
+
+.dgpu-bar-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 4px;
+  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1), background-color 220ms ease;
+}
+
+.dgpu-bar-ticks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: repeating-linear-gradient(
+    to right,
+    transparent,
+    transparent calc(10% - 1px),
+    rgba(var(--v-theme-surface), 0.24) calc(10% - 1px),
+    rgba(var(--v-theme-surface), 0.24) 10%
+  );
+}
+
+.dgpu-bar-overlay {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  padding: 0 5px;
+  display: flex;
+  align-items: center;
+  font-size: 0.72rem;
+  font-weight: 650;
+}
+
+.dgpu-bar-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  max-width: 100%;
+  padding: 0 5px;
+  border-radius: 3px;
+  line-height: 15px;
+  background: rgba(var(--v-theme-surface), 0.8);
+  color: rgb(var(--v-theme-on-surface));
+}
+
+.dgpu-bar-pct {
+  font-size: 0.74rem;
+  font-weight: 700;
+  min-width: 36px;
+  text-align: right;
+  flex-shrink: 0;
+  color: rgb(var(--v-theme-on-surface));
+  opacity: 0.88;
+}
+
+.tone-cool {
+  background: linear-gradient(90deg, #16a34a 0%, #22c55e 100%);
+}
+
+.tone-warm {
+  background: linear-gradient(90deg, #d97706 0%, #f59e0b 100%);
+}
+
+.tone-hot {
+  background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+}
+
+.tone-fault {
+  background: linear-gradient(90deg, #991b1b 0%, #dc2626 100%);
+}
+
+.tone-idle {
+  background: #64748b;
+}
+
+/* Fixed-Width Aligned Thermal / Power / Fan Columns */
+.dgpu-card-env {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  font-size: 0.76rem;
+}
+
+.dgpu-temp {
+  min-width: 38px;
+  text-align: right;
+  font-weight: 650;
+}
+
+.temp-cool {
+  color: var(--nv-cool);
+}
+
+.temp-warm {
+  color: var(--nv-warm);
+}
+
+.temp-hot {
+  color: var(--nv-hot);
+  font-weight: 700;
+}
+
+.dgpu-power {
+  min-width: 72px;
+  text-align: right;
+  color: var(--nv-muted);
+}
+
+.dgpu-fan {
+  min-width: 32px;
+  text-align: right;
+  color: var(--nv-muted);
   font-size: 0.72rem;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+}
+
+/* Aligned Tree-Branch Process Sub-Rows */
+.dgpu-procs {
+  margin-top: 7px;
+  padding-left: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dgpu-proc-row {
+  display: grid;
+  grid-template-columns: 12px 7px minmax(78px, 120px) 62px minmax(120px, 1fr) 72px 56px;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.73rem;
+  line-height: 1.35;
+}
+
+.dgpu-proc-row.is-graphics-idle {
+  opacity: 0.52;
+}
+
+.dgpu-proc-branch {
+  color: var(--nv-muted);
+  opacity: 0.55;
+}
+
+.dgpu-proc-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.dgpu-proc-user {
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dgpu-proc-pid {
+  color: var(--nv-muted);
+}
+
+.dgpu-proc-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dgpu-proc-ctr {
+  margin-left: 5px;
+  font-size: 0.66rem;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(var(--v-theme-on-surface), 0.07);
+  color: var(--nv-muted);
+}
+
+.dgpu-proc-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--nv-track);
+  overflow: hidden;
+}
+
+.dgpu-proc-bar-fill {
+  height: 100%;
+  border-radius: 3px;
+  opacity: 0.85;
+}
+
+.dgpu-proc-mem {
+  text-align: right;
+  font-weight: 600;
+}
+
+.dgpu-more-procs {
+  align-self: flex-start;
+  margin-left: 20px;
+  background: none;
+  border: none;
+  padding: 1px 4px;
+  font-size: 0.7rem;
+  color: var(--nv-muted);
+  cursor: pointer;
+}
+
+.dgpu-more-procs:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 1020px) {
+  .dgpu-card-main {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .dgpu-card-env {
+    justify-content: flex-start;
+  }
+  .dgpu-proc-row {
+    grid-template-columns: 12px 7px 90px 56px 1fr 54px;
+  }
+  .dgpu-proc-bar {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .dgpu-bars {
+    grid-template-columns: 1fr;
+  }
 }
 </style>
