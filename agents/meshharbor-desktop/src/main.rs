@@ -366,9 +366,7 @@ fn main() {
                     if window.label() == window_mgr::MAIN_LABEL =>
                 {
                     api.prevent_close();
-                    hide_attached_webviews(window);
-                    let _ = window.hide();
-                    window_mgr::notify_close_requested(window.app_handle());
+                    window_mgr::handle_main_close_requested(window);
                 }
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true) => {
                     if window.is_minimized().unwrap_or(false) {
@@ -454,17 +452,21 @@ fn main() {
                 }
             }
             // P2-9: clicking the macOS Dock icon after Tier 0 silent boot or
-            // Tier 2 eviction must reopen the lazy `"main"` window.
+            // Tier 2 eviction must reopen the lazy `"main"` window — and if a
+            // fullscreen close-to-hide is currently mid-exit, synchronously
+            // cancel it BEFORE checking window visibility!
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {
                 has_visible_windows,
                 ..
             } => {
-                if !has_visible_windows || window_mgr::is_main_window_hidden() {
+                let cancelled_close = window_mgr::invalidate_pending_fullscreen_close();
+                if cancelled_close || !has_visible_windows || window_mgr::is_main_window_hidden() {
                     window_mgr::request_show(app, window_mgr::OpenIntent::raise());
                 }
             }
             tauri::RunEvent::Exit => {
+                window_mgr::on_app_exit_cleanup();
                 native_viewer::stop_all_viewers();
                 route_b_bridge::clear_sensitive_session_caches();
                 singleton::clear_own_instance_record();
@@ -553,7 +555,7 @@ fn on_webview_shown<R: tauri::Runtime>(label: &str, wv: &tauri::Webview<R>) {
     }
 }
 
-fn hide_attached_webviews<R: tauri::Runtime>(window: &tauri::Window<R>) {
+pub(crate) fn hide_attached_webviews<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let mut all_ok = true;
     for wv in window.webviews() {
         if let Err(err) = wv.hide() {
@@ -568,10 +570,11 @@ fn hide_attached_webviews<R: tauri::Runtime>(window: &tauri::Window<R>) {
     }
 }
 
-/// Hide both the embedded webview (`ICoreWebView2Controller::SetIsVisible(FALSE)`
-/// + `SetMemoryUsageTargetLevel(LOW)` on Windows, `WKWebView.setHidden(true)` on
-/// macOS, GTK `hide()` on Linux) and the outer OS window.
-pub(crate) fn hide_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+/// Raw webview + OS window hide (used directly for panels and by `window_mgr`
+/// once the macOS native-fullscreen gate has confirmed the window is windowed).
+pub(crate) fn hide_webview_window_raw<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> bool {
     let wv = AsRef::<tauri::Webview<R>>::as_ref(window);
     match wv.hide() {
         Ok(()) => {
@@ -582,7 +585,20 @@ pub(crate) fn hide_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWind
             tracing::warn!(label = %window.label(), %err, "failed to hide embedded webview");
         }
     }
-    let _ = window.hide();
+    window.hide().is_ok()
+}
+
+/// Hide both the embedded webview (`ICoreWebView2Controller::SetIsVisible(FALSE)`
+/// + `SetMemoryUsageTargetLevel(LOW)` on Windows, `WKWebView.setHidden(true)` on
+/// macOS, GTK `hide()` on Linux) and the outer OS window. For `"main"`, routes
+/// through `window_mgr`'s fullscreen-safe gate so `orderOut:` is never called
+/// while in a macOS native Fullscreen Space.
+pub(crate) fn hide_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    if window.label() == window_mgr::MAIN_LABEL {
+        window_mgr::handle_main_webview_hide_requested(window);
+        return;
+    }
+    let _ = hide_webview_window_raw(window);
 }
 
 /// Show only the embedded webview (used by panel presentation paths such as
@@ -600,6 +616,9 @@ pub(crate) fn show_embedded_webview<R: tauri::Runtime>(window: &tauri::WebviewWi
 
 /// Show both the embedded webview and the outer OS window.
 pub(crate) fn show_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    if window.label() == window_mgr::MAIN_LABEL {
+        window_mgr::invalidate_pending_fullscreen_close();
+    }
     show_embedded_webview(window);
     let _ = window.show();
 }

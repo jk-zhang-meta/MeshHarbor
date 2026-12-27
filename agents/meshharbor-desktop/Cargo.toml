@@ -111,7 +111,12 @@ objc2-app-kit = { version = "0.3", features = [
     "NSView",
     "NSWindow",
 ] }
-objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
+objc2-foundation = { version = "0.3", features = [
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+] }
 
 # #2286 — KWin's scripting interface over D-Bus, to pin the banner to the top
 # on KDE. The same gio GTK already links (`libgio-2.0` is in the .rpm's

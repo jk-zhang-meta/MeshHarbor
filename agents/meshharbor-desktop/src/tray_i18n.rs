@@ -321,43 +321,6 @@ pub const fn sign_in_ellipsis(lang: Lang) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
-pub const fn switch_account(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Switch account…",
-        Lang::ZhCn => "切换账号…",
-    }
-}
-
-pub const fn accounts_submenu(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Accounts",
-        Lang::ZhCn => "账号",
-    }
-}
-
-#[allow(dead_code)]
-pub const fn active_label(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Active",
-        Lang::ZhCn => "当前",
-    }
-}
-
-pub const fn add_account_ellipsis(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Add Account…",
-        Lang::ZhCn => "添加账号…",
-    }
-}
-
-pub const fn manage_profiles_ellipsis(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Manage Profiles…",
-        Lang::ZhCn => "管理账号资料…",
-    }
-}
-
 pub const fn sign_out_account(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Sign Out",
@@ -745,68 +708,10 @@ pub fn reauth_status_org(lang: Lang, org: &str) -> String {
     }
 }
 
-pub const fn profile_signed_out_caption(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Signed out",
-        Lang::ZhCn => "已退出登录",
-    }
-}
-
-pub const fn no_saved_accounts(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "No saved accounts",
-        Lang::ZhCn => "暂无已保存账号",
-    }
-}
-
-#[allow(dead_code)]
-pub fn switching_to(lang: Lang, account: &str) -> String {
-    match lang {
-        Lang::En => format!("Switching to {account}…"),
-        Lang::ZhCn => format!("正在切换到 {account}…"),
-    }
-}
-
 pub const fn signed_out_reload_pending(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Signed out locally; device service reload is still pending.",
         Lang::ZhCn => "已在本地退出登录；设备服务仍在等待重新加载。",
-    }
-}
-
-pub fn profile_menu_label(
-    lang: Lang,
-    display: &str,
-    server_host: Option<&str>,
-    active: bool,
-    credential_state: &str,
-) -> String {
-    profile_menu_label_with_tenant(lang, display, server_host, None, active, credential_state)
-}
-
-pub fn profile_menu_label_with_tenant(
-    lang: Lang,
-    display: &str,
-    server_host: Option<&str>,
-    tenant_or_org: Option<&str>,
-    active: bool,
-    credential_state: &str,
-) -> String {
-    let mut base = match server_host.map(str::trim).filter(|h| !h.is_empty()) {
-        Some(h) => format!("{display} ({h})"),
-        None => display.to_string(),
-    };
-    if let Some(org) = tenant_or_org.map(str::trim).filter(|o| !o.is_empty()) {
-        base = format!("{base} · {org}");
-    }
-    if active {
-        format!("✓ {base} — {}", active_label(lang))
-    } else if credential_state == "reauthRequired" {
-        format!("{base} — {}", reauth_required_plain(lang))
-    } else if credential_state == "signedOut" {
-        format!("{base} — {}", profile_signed_out_caption(lang))
-    } else {
-        base
     }
 }
 
@@ -1395,34 +1300,9 @@ mod tests {
                 sign_in_again_ellipsis(Lang::ZhCn).into(),
             ),
             (
-                "accounts_submenu",
-                accounts_submenu(Lang::En).into(),
-                accounts_submenu(Lang::ZhCn).into(),
-            ),
-            (
-                "active_label",
-                active_label(Lang::En).into(),
-                active_label(Lang::ZhCn).into(),
-            ),
-            (
-                "add_account_ellipsis",
-                add_account_ellipsis(Lang::En).into(),
-                add_account_ellipsis(Lang::ZhCn).into(),
-            ),
-            (
-                "manage_profiles_ellipsis",
-                manage_profiles_ellipsis(Lang::En).into(),
-                manage_profiles_ellipsis(Lang::ZhCn).into(),
-            ),
-            (
                 "signed_out_reload_pending",
                 signed_out_reload_pending(Lang::En).into(),
                 signed_out_reload_pending(Lang::ZhCn).into(),
-            ),
-            (
-                "switch_account",
-                switch_account(Lang::En).into(),
-                switch_account(Lang::ZhCn).into(),
             ),
             (
                 "sign_out_account",
@@ -1859,14 +1739,6 @@ mod tests {
         assert_eq!(login_ellipsis(Lang::ZhCn), "登录…");
         assert_eq!(sign_in_again_ellipsis(Lang::En), "Sign in again…");
         assert_eq!(sign_in_again_ellipsis(Lang::ZhCn), "需要重新登录…");
-        assert_eq!(accounts_submenu(Lang::En), "Accounts");
-        assert_eq!(accounts_submenu(Lang::ZhCn), "账号");
-        assert_eq!(active_label(Lang::En), "Active");
-        assert_eq!(active_label(Lang::ZhCn), "当前");
-        assert_eq!(add_account_ellipsis(Lang::En), "Add Account…");
-        assert_eq!(add_account_ellipsis(Lang::ZhCn), "添加账号…");
-        assert_eq!(manage_profiles_ellipsis(Lang::En), "Manage Profiles…");
-        assert_eq!(manage_profiles_ellipsis(Lang::ZhCn), "管理账号资料…");
         assert_eq!(sign_out_account(Lang::En), "Sign Out");
         assert_eq!(sign_out_account(Lang::ZhCn), "退出登录");
         assert_eq!(invited_only(Lang::En), "Guest Access");
@@ -1895,21 +1767,6 @@ mod tests {
         let zh_err = format_tray_error(Lang::ZhCn, "record_toggle", "this is the person-at-the-device socket sudo mh");
         assert_eq!(zh_err, "此处无法执行此操作。");
 
-        assert_eq!(
-            profile_menu_label(Lang::En, "alice@example.com", Some("mesh.example"), true, "active"),
-            "✓ alice@example.com (mesh.example) — Active"
-        );
-        assert_eq!(
-            profile_menu_label_with_tenant(
-                Lang::ZhCn,
-                "alice@example.com",
-                Some("mesh.example/org"),
-                Some("Acme"),
-                false,
-                "reauthRequired"
-            ),
-            "alice@example.com (mesh.example/org) · Acme — 需要重新登录"
-        );
         // P1-33: generation-style version formatting.
         assert_eq!(format_display_version("7.0.0"), "v7");
         assert_eq!(format_display_version("agent-v7.0.0"), "v7");

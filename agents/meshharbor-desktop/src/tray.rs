@@ -39,7 +39,6 @@ use crate::tray_i18n::{self, Lang};
 
 /// Static tray menu items whose text updates immediately on language switch.
 struct TrayStaticItems<R: Runtime> {
-    accounts: Submenu<R>,
     sign_out: MenuItem<R>,
     join: MenuItem<R>,
     devices: Submenu<R>,
@@ -124,7 +123,6 @@ fn should_publish_tray_gpu_update(
 pub fn refresh_language<R: Runtime>(app: &AppHandle<R>) {
     let lang = tray_i18n::current_lang();
     if let Some(items) = app.try_state::<TrayStaticItems<R>>() {
-        let _ = items.accounts.set_text(tray_i18n::accounts_submenu(lang));
         let _ = items.sign_out.set_text(tray_i18n::sign_out_account(lang));
         let _ = items.join.set_text(tray_i18n::join_invite(lang));
         let _ = items.devices.set_text(tray_i18n::network_devices(lang));
@@ -250,6 +248,7 @@ pub(crate) fn wake_on_update_event() {
 }
 
 /// Surface a non-fatal auth/viewer error in the tray status line immediately.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn report_ui_error(error: String) {
     report_ui_error_for("tray", error);
 }
@@ -263,8 +262,8 @@ pub(crate) fn report_ui_error_for(operation: &str, error: String) {
 pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let lang = tray_i18n::current_lang();
     // Build the menu. IDs are inspected in `on_menu` below.
-    // Account rows first, Tailscale-style: status header, primary auth row,
-    // `Accounts ▸` saved profiles submenu, Sign Out, invitations, and devices.
+    // Single-account rows first: status header, primary auth row, Sign Out,
+    // temporary invitations (multiple concurrent invites supported), and devices.
     let account_status = MenuItem::with_id(
         app,
         "account_status",
@@ -278,12 +277,6 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         tray_i18n::login_ellipsis(lang),
         false,
         None::<&str>,
-    )?;
-    let accounts = Submenu::with_id(
-        app,
-        ACCOUNTS_SUBMENU_ID,
-        tray_i18n::accounts_submenu(lang),
-        true,
     )?;
     let sign_out = MenuItem::with_id(
         app,
@@ -385,7 +378,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     )?;
     // Pillar 2 — Native OS Tray Quick-Control VPN block (built once, updated
     // strictly in-place via `muda` setters with ZERO `TrayIcon::set_menu()` calls
-    // after install). Inserted AFTER `sep` so indices 0–6 (and GPU `MENU_INSERT_POS = 7`)
+    // after install). Inserted AFTER `sep` so indices 0–5 (and GPU `MENU_INSERT_POS = 6`)
     // remain completely untouched.
     let vpn_status = MenuItem::with_id(
         app,
@@ -526,7 +519,6 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
     let quit = MenuItem::with_id(app, "quit", tray_i18n::quit(lang), true, None::<&str>)?;
     app.manage(TrayStaticItems {
-        accounts: accounts.clone(),
         sign_out: sign_out.clone(),
         join: join.clone(),
         devices: devices.clone(),
@@ -546,7 +538,6 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         &[
             &account_status,
             &login,
-            &accounts,
             &sign_out,
             &join,
             &invites,
@@ -590,9 +581,6 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         VPN_ALL_GROUPS_ITEM_ID => show_window(app, "/vpn?tab=proxies"),
         id if id.starts_with(VPN_PROFILE_ITEM_PREFIX) => handle_vpn_profile_select(app, id),
         id if id.starts_with(VPN_GROUP_MEMBER_PREFIX) => handle_vpn_group_member(app, id),
-        ADD_ACCOUNT_ITEM_ID => start_add_account_from_tray(app),
-        MANAGE_PROFILES_ITEM_ID => open_manage_profiles_modal(app),
-        SWITCH_ACCOUNT_ITEM_ID => start_switch_account(app),
         SIGN_OUT_ITEM_ID => start_sign_out(app),
         RECORD_ITEM_ID => toggle_recording(app),
         KEEP_BUSY_ITEM_ID => toggle_keep_busy(app),
@@ -612,12 +600,6 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         LOGIN_ITEM_ID => start_login(app),
         JOIN_ITEM_ID => show_window(app, "/onboarding?focus=join"),
         "invite-features" => show_window(app, "/onboarding?focus=held"),
-        id if id.starts_with(PROFILE_ITEM_PREFIX) => {
-            let profile_id = id[PROFILE_ITEM_PREFIX.len()..].trim().to_string();
-            if !profile_id.is_empty() && profile_id != "none" {
-                crate::commands::switch_profile_from_tray(app, profile_id);
-            }
-        }
         id if id.starts_with(INVITE_ITEM_PREFIX) => {
             let invite_id = &id[INVITE_ITEM_PREFIX.len()..];
             // Open the invitation card with an explicit confirmation prompt
@@ -649,7 +631,6 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         AccountMenuItems {
             status: account_status,
             login,
-            accounts,
             sign_out,
             join,
             invites,
@@ -1326,12 +1307,6 @@ fn show_window<R: Runtime>(app: &AppHandle<R>, path: &str) {
     crate::window_mgr::request_show(app, crate::window_mgr::OpenIntent::route(path));
 }
 
-/// Raise and focus the main desktop window without altering its current route
-/// (lazily creating `"main"` on its last remembered route if absent/evicted).
-fn raise_main_window<R: Runtime>(app: &AppHandle<R>) {
-    crate::window_mgr::request_show(app, crate::window_mgr::OpenIntent::raise());
-}
-
 /// T8b — open the primary org's 3D network map from the tray menu using the
 /// active persisted UI language (with OS fallback) and persisted appearance.
 fn open_network_globe<R: Runtime>(app: &AppHandle<R>) {
@@ -1468,7 +1443,7 @@ fn gpu_menu_state(
 /// hiding the entry for 5 minutes. Never polls or displays GPU status when
 /// this device holds only temporary invitation access.
 fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
-    const MENU_INSERT_POS: usize = 7; // immediately after `devices`, before `sep`
+    const MENU_INSERT_POS: usize = 6; // immediately after `devices`, before `sep`
     tauri::async_runtime::spawn(async move {
         let mut inserted = false;
         let mut last_label: Option<String> = None;
@@ -2148,29 +2123,11 @@ static LOGIN_UI: Mutex<LoginUi> = Mutex::new(LoginUi {
 static ACCOUNT_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub(crate) const LOGIN_ITEM_ID: &str = "login";
-pub(crate) const ACCOUNTS_SUBMENU_ID: &str = "accounts";
-pub(crate) const ADD_ACCOUNT_ITEM_ID: &str = "accounts:add";
-pub(crate) const MANAGE_PROFILES_ITEM_ID: &str = "accounts:manage";
-pub(crate) const SWITCH_ACCOUNT_ITEM_ID: &str = "user_switch_account";
 pub(crate) const SIGN_OUT_ITEM_ID: &str = "user_sign_out";
 pub(crate) const JOIN_ITEM_ID: &str = "join";
-const PROFILE_ITEM_PREFIX: &str = "prof:";
 const DEVICE_ITEM_PREFIX: &str = "dev:";
 /// `inv:<invitation id>` — leave that invitation.
 const INVITE_ITEM_PREFIX: &str = "inv:";
-
-fn start_add_account_from_tray<R: Runtime>(app: &AppHandle<R>) {
-    let state = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
-    if matches!(state, TRAY_ACCOUNT_SIGNED_IN | TRAY_ACCOUNT_REAUTH_REQUIRED) {
-        start_switch_account(app);
-    } else {
-        start_login(app);
-    }
-}
-
-fn open_manage_profiles_modal<R: Runtime>(app: &AppHandle<R>) {
-    crate::window_mgr::request_show(app, crate::window_mgr::OpenIntent::open_manage_profiles());
-}
 
 /// `Log in…` / `Sign in…`: start a device login through the unified coordinator,
 /// open the approval page in the browser, wait for approval, and commit.
@@ -2243,72 +2200,6 @@ fn start_login<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-/// `Switch account…`: start an `EnrollmentAndUserSession` browser approval
-/// flow through the unified coordinator and replace the primary enrollment.
-fn start_switch_account<R: Runtime>(app: &AppHandle<R>) {
-    {
-        let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
-        let waiting_in_coordinator = crate::commands::active_auth_operation()
-            .is_some_and(|op| op.stage == "awaiting_browser");
-        if ui.login_waiting || waiting_in_coordinator {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = crate::commands::login_cancel_impl(&app, None).await;
-                wake_account_watch();
-            });
-            return;
-        }
-        if ui.busy || crate::commands::active_auth_operation().is_some() {
-            return;
-        }
-        ui.busy = true;
-        ui.login_waiting = true;
-        ui.code = None;
-        ui.error = None;
-    }
-    wake_account_watch();
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let name = crate::commands::cmd_default_device_name();
-        let outcome =
-            match crate::commands::switch_account_start_impl(&app, name.clone()).await {
-                Ok(started) => {
-                    LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).code =
-                        Some(started.user_code.clone());
-                    wake_account_watch();
-                    if !started.opened {
-                        // Browser failed to open: raise and focus the main
-                        // desktop window so the sidebar immediately surfaces
-                        // the verification code + copyable manual URL from
-                        // shared `AccountStateSnapshot`.
-                        raise_main_window(&app);
-                    }
-                    crate::commands::switch_account_wait_impl(&app, name, Some(started.op_id))
-                        .await
-                        .map(|_| ())
-                }
-                Err(e) => Err(e),
-            };
-        {
-            let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
-            ui.busy = false;
-            ui.login_waiting = false;
-            ui.code = None;
-            match outcome {
-                Ok(()) => tracing::info!("tray: switched account"),
-                Err(e) if e == meshharbor_node_core::device_login::CANCELLED_ERROR => {
-                    tracing::info!("tray: account switch cancelled");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "tray: account switch did not complete");
-                    ui.error = Some(("switch_account".to_string(), e, std::time::Instant::now()));
-                }
-            }
-        }
-        wake_account_watch();
-    });
-}
-
 /// `Sign out…`: retire the personal enrollment locally and clear the OS vault
 /// through the unified coordinator (same path as the Desktop UI).
 fn start_sign_out<R: Runtime>(app: &AppHandle<R>) {
@@ -2353,26 +2244,16 @@ fn start_sign_out<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct TrayProfileRow {
-    profile_id: String,
-    label: String,
-    active: bool,
-    enabled: bool,
-}
-
-/// One poll's view of the account, for the account rows.
+/// One poll's view of the single primary account and concurrent temporary
+/// invitations, for the tray account rows.
 #[derive(Clone, PartialEq, Eq)]
 struct AccountView {
     status: String,
     login_text: String,
     login_enabled: bool,
-    switch_account_enabled: bool,
     sign_out_enabled: bool,
     admin_enabled: bool,
     join_enabled: bool,
-    add_account_enabled: bool,
-    manage_profiles_enabled: bool,
     /// Confirmed personal account enrollment (signed in and not guest/reauth).
     personal: bool,
     /// The machine holds only invitations (no account of its own): Guest Access.
@@ -2382,8 +2263,6 @@ struct AccountView {
     devices: Vec<String>,
     /// (invitation id, menu text), soonest end first.
     invitations: Vec<(String, String)>,
-    /// Saved profiles rendered inside `Accounts ▸`.
-    profiles: Vec<TrayProfileRow>,
 }
 
 fn apply_account_menu_gates(
@@ -2397,19 +2276,10 @@ fn apply_account_menu_gates(
         view.reauth_required = false;
         view.devices.clear();
     }
-    view.switch_account_enabled =
-        !busy_now && !sign_out_in_progress && (view.personal || view.reauth_required);
     view.sign_out_enabled = !busy_now
         && !sign_out_in_progress
         && (view.personal || view.reauth_required || (!view.temporary && has_vault_identity));
     view.admin_enabled = view.personal && !sign_out_in_progress && has_vault_identity;
-    view.add_account_enabled = !busy_now && !sign_out_in_progress;
-    view.manage_profiles_enabled = !busy_now && !sign_out_in_progress;
-    if busy_now || sign_out_in_progress {
-        for row in &mut view.profiles {
-            row.enabled = false;
-        }
-    }
 }
 
 fn tray_account_state_for(view: &AccountView) -> u8 {
@@ -2422,148 +2292,6 @@ fn tray_account_state_for(view: &AccountView) -> u8 {
     } else {
         TRAY_ACCOUNT_IDLE
     }
-}
-
-fn server_endpoint_label(server_url: &str, server_host: &str) -> String {
-    let trimmed_url = server_url.trim();
-    if let Ok(parsed) = tauri::Url::parse(trimmed_url)
-        && let Some(host) = parsed.host_str()
-    {
-        let host_port = match parsed.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_string(),
-        };
-        let path = parsed.path().trim_end_matches('/');
-        if !path.is_empty() {
-            return format!("{host_port}{path}");
-        }
-        return host_port;
-    }
-    server_host.trim().to_string()
-}
-
-fn short_tenant_id(tenant_id: &str) -> String {
-    let t = tenant_id.trim();
-    let count = t.chars().count();
-    if count <= 10 {
-        return t.to_string();
-    }
-    let head: String = t.chars().take(4).collect();
-    let tail: String = t
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    format!("{head}…{tail}")
-}
-
-fn profile_rows_for(
-    saved_profiles: &[crate::commands::SavedProfileSummary],
-    lang: Lang,
-    busy_ui: bool,
-) -> Vec<TrayProfileRow> {
-    let mut name_counts = std::collections::HashMap::<String, usize>::new();
-    let mut host_counts = std::collections::HashMap::<String, usize>::new();
-    let mut name_endpoint_org_counts =
-        std::collections::HashMap::<(String, String, String), usize>::new();
-
-    for p in saved_profiles {
-        let display = p
-            .email
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(p.label.as_str())
-            .to_ascii_lowercase();
-        let endpoint = server_endpoint_label(&p.server_url, &p.server_host).to_ascii_lowercase();
-        let host_key = p.server_host.trim().to_ascii_lowercase();
-        let org_key = p
-            .org_name
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        *name_counts.entry(display.clone()).or_insert(0) += 1;
-        if !host_key.is_empty() {
-            *host_counts.entry(host_key).or_insert(0) += 1;
-        }
-        *name_endpoint_org_counts
-            .entry((display, endpoint, org_key))
-            .or_insert(0) += 1;
-    }
-
-    saved_profiles
-        .iter()
-        .map(|p| {
-            let display = p
-                .email
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(p.label.as_str());
-            let name_key = display.to_ascii_lowercase();
-            let host_key = p.server_host.trim().to_ascii_lowercase();
-            let endpoint = server_endpoint_label(&p.server_url, &p.server_host);
-            let endpoint_key = endpoint.to_ascii_lowercase();
-            let org = p
-                .org_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let org_key = org.unwrap_or("").to_ascii_lowercase();
-
-            let duplicate_name = name_counts.get(&name_key).copied().unwrap_or(0) > 1;
-            let duplicate_host =
-                !host_key.is_empty() && host_counts.get(&host_key).copied().unwrap_or(0) > 1;
-            let disambiguate = duplicate_name || duplicate_host;
-
-            let server_hint = if disambiguate && !endpoint.is_empty() {
-                Some(endpoint.as_str())
-            } else {
-                None
-            };
-            let tenant_hint = if disambiguate {
-                let duplicate_org_at_endpoint = name_endpoint_org_counts
-                    .get(&(name_key, endpoint_key, org_key))
-                    .copied()
-                    .unwrap_or(0)
-                    > 1;
-                let tid = p.tenant_id.trim();
-                match org {
-                    Some(org_name) if duplicate_org_at_endpoint && !tid.is_empty() => {
-                        Some(format!("{org_name} ({})", short_tenant_id(tid)))
-                    }
-                    Some(org_name) => Some(org_name.to_string()),
-                    None if !tid.is_empty() => Some(short_tenant_id(tid)),
-                    None => p
-                        .device_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                }
-            } else {
-                None
-            };
-
-            TrayProfileRow {
-                profile_id: p.profile_id.clone(),
-                label: tray_i18n::profile_menu_label_with_tenant(
-                    lang,
-                    display,
-                    server_hint,
-                    tenant_hint.as_deref(),
-                    p.active,
-                    &p.credential_state,
-                ),
-                active: p.active,
-                enabled: !p.active && !busy_ui,
-            }
-        })
-        .collect()
 }
 
 fn now_ms() -> i64 {
@@ -2626,17 +2354,7 @@ fn account_view_at_in(
     now_ms: i64,
     lang: Lang,
 ) -> AccountView {
-    account_view_at_with_profiles(
-        enrolled,
-        node,
-        peers,
-        invitations,
-        now_ms,
-        lang,
-        None,
-        None,
-        &[],
-    )
+    account_view_at_with_identity(enrolled, node, peers, invitations, now_ms, lang, None, None)
 }
 
 fn resolve_reauth_org_label(
@@ -2666,7 +2384,7 @@ fn resolve_reauth_org_label(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn account_view_at_with_profiles(
+fn account_view_at_with_identity(
     enrolled: bool,
     node: Option<&meshharbor_localapi::NodeStatus>,
     peers: &[meshharbor_localapi::PeerInfo],
@@ -2675,7 +2393,6 @@ fn account_view_at_with_profiles(
     lang: Lang,
     active_email: Option<&str>,
     reauth_org: Option<&str>,
-    saved_profiles: &[crate::commands::SavedProfileSummary],
 ) -> AccountView {
     let standby = node.is_some_and(crate::commands::is_daemon_standby);
     let daemon_enrolled = node.is_some_and(|n| {
@@ -2798,30 +2515,24 @@ fn account_view_at_with_profiles(
             })
             .collect()
     };
-    let profiles = profile_rows_for(saved_profiles, lang, busy_ui);
     AccountView {
         status,
         login_text,
         login_enabled,
-        switch_account_enabled: !busy_ui && (personal || reauth_required),
         sign_out_enabled: false,
         admin_enabled: false,
         join_enabled: !busy_ui,
-        add_account_enabled: !busy_ui,
-        manage_profiles_enabled: !busy_ui,
         personal,
         temporary,
         reauth_required,
         devices,
         invitations,
-        profiles,
     }
 }
 
 struct AccountMenuItems<R: Runtime> {
     status: MenuItem<R>,
     login: MenuItem<R>,
-    accounts: Submenu<R>,
     sign_out: MenuItem<R>,
     join: MenuItem<R>,
     invites: Submenu<R>,
@@ -2931,28 +2642,6 @@ fn observed_state_changed_identity(prev: &ObservedTrayState, next: &ObservedTray
     false
 }
 
-struct AccountsSubmenuCache<R: Runtime> {
-    initialized: bool,
-    profile_ids: Vec<String>,
-    empty_item: Option<MenuItem<R>>,
-    profile_items: Vec<(MenuItem<R>, String, bool)>,
-    add_item: Option<MenuItem<R>>,
-    manage_item: Option<MenuItem<R>>,
-}
-
-impl<R: Runtime> Default for AccountsSubmenuCache<R> {
-    fn default() -> Self {
-        Self {
-            initialized: false,
-            profile_ids: Vec::new(),
-            empty_item: None,
-            profile_items: Vec::new(),
-            add_item: None,
-            manage_item: None,
-        }
-    }
-}
-
 struct InvitesSubmenuCache<R: Runtime> {
     initialized: bool,
     invite_ids: Vec<String>,
@@ -2991,7 +2680,6 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
     let AccountMenuItems {
         status,
         login,
-        accounts,
         sign_out,
         join,
         invites,
@@ -3004,7 +2692,6 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
         let mut shown_lang: Option<Lang> = None;
         let mut last_observed: Option<ObservedTrayState> = None;
         let mut last_epoch = crate::commands::current_auth_epoch();
-        let mut accounts_cache = AccountsSubmenuCache::<R>::default();
         let mut invites_cache = InvitesSubmenuCache::<R>::default();
         let mut devices_cache = DevicesSubmenuCache::<R>::default();
         loop {
@@ -3140,7 +2827,7 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
             let initial_email = active_profile_email.clone().or_else(|| {
                 crate::user_account::cached_email_for(Some(&server), active_device_id.as_deref())
             });
-            let mut view = account_view_at_with_profiles(
+            let mut view = account_view_at_with_identity(
                 enrolled,
                 node.as_ref(),
                 &peers,
@@ -3149,7 +2836,6 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                 lang,
                 initial_email.as_deref(),
                 reauth_org.as_deref(),
-                &saved_profiles,
             );
             let sign_out_in_progress = crate::commands::is_sign_out_in_progress();
             let busy_now = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).busy
@@ -3285,119 +2971,6 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                 let _ = open_globe.set_enabled(view.personal);
                 let _ = admin.set_enabled(view.admin_enabled);
                 let _ = invites.set_enabled(!view.invitations.is_empty());
-
-                let profiles_changed = shown.as_ref().map(|s| &s.profiles) != Some(&view.profiles)
-                    || shown
-                        .as_ref()
-                        .map(|s| (s.add_account_enabled, s.manage_profiles_enabled))
-                        != Some((view.add_account_enabled, view.manage_profiles_enabled));
-                if profiles_changed || lang_changed {
-                    let next_profile_ids: Vec<String> = view
-                        .profiles
-                        .iter()
-                        .map(|r| r.profile_id.clone())
-                        .collect();
-                    let same_structure = accounts_cache.initialized
-                        && accounts_cache.profile_ids == next_profile_ids
-                        && (next_profile_ids.is_empty() == accounts_cache.empty_item.is_some());
-                    if same_structure {
-                        // P1-22: mutate existing native items in place (0 WM_COMMAND ID allocations).
-                        if let Some(ref empty) = accounts_cache.empty_item {
-                            let _ = empty.set_text(tray_i18n::no_saved_accounts(lang));
-                        }
-                        for ((item, prev_label, prev_en), row) in accounts_cache
-                            .profile_items
-                            .iter_mut()
-                            .zip(view.profiles.iter())
-                        {
-                            if *prev_label != row.label {
-                                let _ = item.set_text(&row.label);
-                                *prev_label = row.label.clone();
-                            }
-                            if *prev_en != row.enabled {
-                                let _ = item.set_enabled(row.enabled);
-                                *prev_en = row.enabled;
-                            }
-                        }
-                        if let Some(ref add_item) = accounts_cache.add_item {
-                            if lang_changed {
-                                let _ = add_item.set_text(tray_i18n::add_account_ellipsis(lang));
-                            }
-                            let _ = add_item.set_enabled(view.add_account_enabled);
-                        }
-                        if let Some(ref manage_item) = accounts_cache.manage_item {
-                            if lang_changed {
-                                let _ =
-                                    manage_item.set_text(tray_i18n::manage_profiles_ellipsis(lang));
-                            }
-                            let _ = manage_item.set_enabled(view.manage_profiles_enabled);
-                        }
-                    } else {
-                        if let Ok(existing) = accounts.items() {
-                            for item in existing {
-                                let _ = accounts.remove(&item);
-                            }
-                        }
-                        accounts_cache.empty_item = None;
-                        accounts_cache.profile_items.clear();
-                        accounts_cache.add_item = None;
-                        accounts_cache.manage_item = None;
-                        if view.profiles.is_empty() {
-                            if let Ok(empty_row) = MenuItem::with_id(
-                                &app,
-                                "prof:none",
-                                tray_i18n::no_saved_accounts(lang),
-                                false,
-                                None::<&str>,
-                            ) && accounts.append(&empty_row).is_ok()
-                            {
-                                accounts_cache.empty_item = Some(empty_row);
-                            }
-                        } else {
-                            for row in &view.profiles {
-                                if let Ok(item) = MenuItem::with_id(
-                                    &app,
-                                    format!("{PROFILE_ITEM_PREFIX}{}", row.profile_id),
-                                    &row.label,
-                                    row.enabled,
-                                    None::<&str>,
-                                ) && accounts.append(&item).is_ok()
-                                {
-                                    accounts_cache.profile_items.push((
-                                        item,
-                                        row.label.clone(),
-                                        row.enabled,
-                                    ));
-                                }
-                            }
-                        }
-                        if let Ok(sub_sep) = PredefinedMenuItem::separator(&app) {
-                            let _ = accounts.append(&sub_sep);
-                        }
-                        if let Ok(add_item) = MenuItem::with_id(
-                            &app,
-                            ADD_ACCOUNT_ITEM_ID,
-                            tray_i18n::add_account_ellipsis(lang),
-                            view.add_account_enabled,
-                            None::<&str>,
-                        ) && accounts.append(&add_item).is_ok()
-                        {
-                            accounts_cache.add_item = Some(add_item);
-                        }
-                        if let Ok(manage_item) = MenuItem::with_id(
-                            &app,
-                            MANAGE_PROFILES_ITEM_ID,
-                            tray_i18n::manage_profiles_ellipsis(lang),
-                            view.manage_profiles_enabled,
-                            None::<&str>,
-                        ) && accounts.append(&manage_item).is_ok()
-                        {
-                            accounts_cache.manage_item = Some(manage_item);
-                        }
-                        accounts_cache.profile_ids = next_profile_ids;
-                        accounts_cache.initialized = true;
-                    }
-                }
 
                 if shown.as_ref().map(|s| &s.invitations) != Some(&view.invitations) || lang_changed
                 {
@@ -4085,33 +3658,29 @@ mod account_tests {
         assert!(!signed_out.personal);
         assert!(!signed_out.temporary);
         assert_eq!(signed_out.status, "Not signed in");
-        assert!(!signed_out.switch_account_enabled);
         assert!(!signed_out.sign_out_enabled);
         assert!(!signed_out.admin_enabled);
         assert!(signed_out.devices.is_empty());
 
-        // Personal signed in WITH vault identity enables switch, sign-out, and admin.
+        // Personal signed in WITH vault identity enables sign-out and admin.
         let mut personal = account_view_at(true, None, &[], None, 0);
         apply_account_menu_gates(&mut personal, false, false, true);
         assert!(personal.personal);
-        assert!(personal.switch_account_enabled);
         assert!(personal.sign_out_enabled);
         assert!(personal.admin_enabled);
 
         // Personal signed in WITHOUT vault identity gates admin closed while
-        // still allowing switch account and sign out.
+        // still allowing sign out.
         let mut no_vault = account_view_at(true, None, &[], None, 0);
         apply_account_menu_gates(&mut no_vault, false, false, false);
         assert!(no_vault.personal);
-        assert!(no_vault.switch_account_enabled);
         assert!(no_vault.sign_out_enabled);
         assert!(!no_vault.admin_enabled);
 
-        // Sign-out in progress hides personal surfaces and disables all three.
+        // Sign-out in progress hides personal surfaces and disables actions.
         let mut signing_out = account_view_at(true, None, &[], None, 0);
         apply_account_menu_gates(&mut signing_out, true, true, true);
         assert!(!signing_out.personal);
-        assert!(!signing_out.switch_account_enabled);
         assert!(!signing_out.sign_out_enabled);
         assert!(!signing_out.admin_enabled);
         assert!(signing_out.devices.is_empty());
@@ -4226,7 +3795,7 @@ mod account_tests {
         let mut rejected_node = personal_node.clone();
         rejected_node.connected = false;
         rejected_node.attention_reason = Some("auth_rejected".into());
-        let mut rejected_view = account_view_at_with_profiles(
+        let mut rejected_view = account_view_at_with_identity(
             true,
             Some(&rejected_node),
             &[],
@@ -4235,7 +3804,6 @@ mod account_tests {
             Lang::En,
             Some("alice@example.com"),
             Some("Acme Org"),
-            &[],
         );
         apply_account_menu_gates(&mut rejected_view, false, false, false);
         assert!(rejected_view.reauth_required);
@@ -4266,7 +3834,7 @@ mod account_tests {
     }
 
     #[test]
-    fn signed_in_status_and_accounts_submenu_rows_follow_tailscale_layout() {
+    fn single_account_tray_shows_status_and_preserves_multiple_invitations() {
         let _guard = LoginUiTestGuard::acquire();
         let personal_node: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
             "node_id": "65f000000000000000000011",
@@ -4290,102 +3858,32 @@ mod account_tests {
             }]
         }))
         .unwrap();
-        let profiles = vec![
-            crate::commands::SavedProfileSummary {
-                profile_id: "p1".into(),
-                label: "alice@example.com".into(),
-                email: Some("alice@example.com".into()),
-                tenant_id: "t1".into(),
-                org_name: Some("Acme".into()),
-                server_url: "https://mesh.example".into(),
-                server_host: "mesh.example".into(),
-                node_id: Some("n1".into()),
-                device_name: Some("studio-mac".into()),
-                overlay_ip: Some("100.64.0.15".into()),
-                credential_state: "active".into(),
-                last_used_at_ms: 200,
-                has_saved_credentials: true,
-                active: true,
-            },
-            crate::commands::SavedProfileSummary {
-                profile_id: "p2".into(),
-                label: "alice@example.com".into(),
-                email: Some("alice@example.com".into()),
-                tenant_id: "t2".into(),
-                org_name: Some("Beta".into()),
-                server_url: "https://beta.example".into(),
-                server_host: "beta.example".into(),
-                node_id: Some("n2".into()),
-                device_name: Some("studio-mac".into()),
-                overlay_ip: None,
-                credential_state: "signedOut".into(),
-                last_used_at_ms: 100,
-                has_saved_credentials: false,
-                active: false,
-            },
-        ];
-        let view = account_view_at_with_profiles(
+        let invites = crate::commands::Invitations {
+            own_account: true,
+            grants: vec![
+                grant("inv-a", "Alex", 3_600_000),
+                grant("inv-b", "Bo", 50 * 3_600_000),
+            ],
+        };
+        let mut view = account_view_at_with_identity(
             true,
             Some(&personal_node),
             &[],
-            None,
+            Some(invites),
             0,
             Lang::En,
             Some("alice@example.com"),
             Some("Acme"),
-            &profiles,
         );
+        apply_account_menu_gates(&mut view, false, false, true);
         assert_eq!(view.status, "alice@example.com · studio-mac (100.64.0.15)");
-        assert_eq!(view.profiles.len(), 2);
-        assert!(view.profiles[0].label.starts_with("✓ alice@example.com (mesh.example)"));
-        assert!(!view.profiles[0].enabled);
-        assert!(view.profiles[1].label.contains("beta.example"));
-        assert!(view.profiles[1].label.contains("Signed out"));
-        assert!(view.profiles[1].enabled);
-    }
-
-    #[test]
-    fn accounts_submenu_disambiguates_same_email_and_host_across_tenants_and_paths() {
-        let mk = |id: &str, org: Option<&str>, tenant: &str, url: &str, host: &str| {
-            crate::commands::SavedProfileSummary {
-                profile_id: id.into(),
-                label: "alice@example.com".into(),
-                email: Some("alice@example.com".into()),
-                tenant_id: tenant.into(),
-                org_name: org.map(str::to_string),
-                server_url: url.into(),
-                server_host: host.into(),
-                node_id: Some(format!("node-{id}")),
-                device_name: Some("mac-pro".into()),
-                overlay_ip: None,
-                credential_state: "active".into(),
-                last_used_at_ms: 100,
-                has_saved_credentials: true,
-                active: id == "p1",
-            }
-        };
-
-        // Case 1: Same email AND same host, different tenants.
-        let same_host = vec![
-            mk("p1", Some("Acme"), "65f000000000000000000001", "https://mesh.example", "mesh.example"),
-            mk("p2", Some("Beta"), "65f000000000000000000002", "https://mesh.example", "mesh.example"),
-        ];
-        let rows_same_host = profile_rows_for(&same_host, Lang::En, false);
-        assert_ne!(rows_same_host[0].label, rows_same_host[1].label);
-        assert!(rows_same_host[0].label.contains("mesh.example") && rows_same_host[0].label.contains("Acme"));
-        assert!(rows_same_host[1].label.contains("mesh.example") && rows_same_host[1].label.contains("Beta"));
-
-        // Case 2: Same email AND same host, different deployment paths & no org_name.
-        let diff_paths = vec![
-            mk("p1", None, "65f000000000000000000001", "https://portal.example/acme", "portal.example"),
-            mk("p2", None, "65f000000000000000000002", "https://portal.example/beta", "portal.example"),
-        ];
-        let rows_diff_paths = profile_rows_for(&diff_paths, Lang::En, false);
-        assert_ne!(rows_diff_paths[0].label, rows_diff_paths[1].label);
-        assert!(rows_diff_paths[0].label.contains("portal.example/acme"));
-        assert!(rows_diff_paths[1].label.contains("portal.example/beta"));
-        assert!(rows_diff_paths[0].label.contains("65f0…0001"));
-        assert!(rows_diff_paths[1].label.contains("65f0…0002"));
+        assert!(view.personal);
+        assert!(view.sign_out_enabled);
+        assert!(view.join_enabled);
+        assert!(view.admin_enabled);
+        assert_eq!(view.invitations.len(), 2);
+        assert_eq!(view.invitations[0].0, "inv-a");
+        assert_eq!(view.invitations[1].0, "inv-b");
     }
 
     #[test]

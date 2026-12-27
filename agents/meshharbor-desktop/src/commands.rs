@@ -1074,7 +1074,8 @@ pub async fn cmd_enroll(
             .await
             .map_err(|e| gui_text_err("enroll", &e))?;
     }
-    let _ = upsert_active_profile_from_desktop(None, None, None, None).await;
+    let active_profile_id = upsert_active_profile_from_desktop(None, None, None, None).await;
+    purge_stale_profiles_except(active_profile_id.as_deref(), &[]).await;
     clear_reload_pending();
     bump_auth_epoch();
     bump_auth_revision();
@@ -1858,23 +1859,25 @@ pub(crate) fn build_account_state_snapshot_detailed(
 
     if signing_out || status.is_guest {
         active_profile_id = None;
-    }
-    if active_profile_id.is_none() && !signing_out && !status.is_guest {
-        active_profile_id = saved_profiles
-            .iter()
-            .find(|p| p.active)
-            .map(|p| p.profile_id.clone());
-    }
-    if mode == "reauthRequired"
-        && let Some(ref active_id) = active_profile_id
-    {
-        for p in &mut saved_profiles {
-            if &p.profile_id == active_id && p.credential_state == "active" {
-                p.credential_state = "reauthRequired".to_string();
+        saved_profiles.clear();
+    } else {
+        if active_profile_id.is_none() {
+            active_profile_id = saved_profiles
+                .iter()
+                .find(|p| p.active)
+                .map(|p| p.profile_id.clone());
+        }
+        if mode == "reauthRequired"
+            && let Some(ref active_id) = active_profile_id
+        {
+            for p in &mut saved_profiles {
+                if &p.profile_id == active_id && p.credential_state == "active" {
+                    p.credential_state = "reauthRequired".to_string();
+                }
             }
         }
+        saved_profiles = filter_single_active_profile(saved_profiles, active_profile_id.as_deref());
     }
-    sort_saved_profiles(&mut saved_profiles);
 
     // Keep AccountIdentity display metadata populated during BOTH `signedIn` AND
     // `reauthRequired` so the recovery card shows which org/email lost access.
@@ -2305,11 +2308,137 @@ fn can_use_stopped_user_local_fallback_kind(kind: std::io::ErrorKind) -> bool {
     !is_machine_global(&path) && is_user_owned_config_dir(&path)
 }
 
+/// Enforce single-account hygiene on profile summaries: return at most the
+/// single active non-signed-out primary account (empty when signed out or guest).
+/// Preserves rolling-upgrade compatibility with UI callers while preventing
+/// multi-account switcher state from leaking.
+pub(crate) fn filter_single_active_profile(
+    mut profiles_list: Vec<SavedProfileSummary>,
+    active_id: Option<&str>,
+) -> Vec<SavedProfileSummary> {
+    sort_saved_profiles(&mut profiles_list);
+    let chosen = active_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|aid| {
+            profiles_list
+                .iter()
+                .find(|p| p.profile_id == aid && p.credential_state != "signedOut")
+                .cloned()
+        })
+        .or_else(|| {
+            profiles_list
+                .into_iter()
+                .find(|p| p.active && p.credential_state != "signedOut")
+        });
+    match chosen {
+        Some(mut active) => {
+            active.active = true;
+            vec![active]
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Purge all saved profile entries from a local writable `profiles.v1.json`
+/// manifest except `keep_profile_id` (or ALL entries when `keep_profile_id` is
+/// `None`). Never touches `temporary.json` invitations or `config.toml`.
+fn purge_local_manifest_profiles_except(
+    config_path: &std::path::Path,
+    keep_profile_id: Option<&str>,
+) -> usize {
+    let keep = keep_profile_id.map(str::trim).filter(|s| !s.is_empty());
+    let Ok(manifest) = profiles::load_manifest_for_config(config_path) else {
+        return 0;
+    };
+    if keep.is_none() && manifest.active_profile_id.is_some() {
+        let _ = profiles::mark_active_signed_out(config_path, true);
+    }
+    let Ok(manifest) = profiles::load_manifest_for_config(config_path) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for rec in manifest.profiles {
+        if keep == Some(rec.profile_id.as_str()) {
+            continue;
+        }
+        if manifest.active_profile_id.as_deref() == Some(rec.profile_id.as_str()) {
+            continue;
+        }
+        if profiles::delete_saved_profile(config_path, &rec.profile_id).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Single-account hygiene sweep: purge stale/non-active saved profiles from the
+/// daemon (via LocalAPI `profile_delete`), local writable manifest (if any), and
+/// OS vault sessions, WITHOUT touching temporary invitations or device shares.
+async fn purge_stale_profiles_except(
+    keep_profile_id: Option<&str>,
+    known_profiles: &[SavedProfileSummary],
+) {
+    let keep = keep_profile_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (daemon_active_id, _, live_profiles) = load_profiles_state_best_effort().await;
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for p in live_profiles.iter().chain(known_profiles.iter()) {
+        let pid = p.profile_id.trim();
+        if pid.is_empty() || keep.as_deref() == Some(pid) {
+            continue;
+        }
+        if keep.is_some() && daemon_active_id.as_deref() == Some(pid) {
+            continue;
+        }
+        if !candidates.iter().any(|(existing, _)| existing == pid) {
+            candidates.push((pid.to_string(), p.server_url.clone()));
+        }
+    }
+
+    if !candidates.is_empty()
+        && let Ok(mut client) = localapi::connect().await
+    {
+        for (pid, _) in &candidates {
+            let _ = client.profile_delete(pid).await;
+        }
+    }
+
+    let keep_local = keep.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let is_scm = probe_service_state().0 == "scmService";
+        if let Ok(path) = active_config_path(is_scm) {
+            let _ = purge_local_manifest_profiles_except(&path, keep_local.as_deref());
+        }
+    })
+    .await;
+
+    for (pid, server_url) in &candidates {
+        if !server_url.trim().is_empty() {
+            let _ = crate::user_account::clear_profile_vault_session(server_url, pid).await;
+        }
+    }
+}
+
+fn single_account_profile_switch_error() -> String {
+    gui_err(
+        crate::error_map::CODE_NOT_ALLOWED,
+        "profile_switch",
+        false,
+        Some("Multiple saved accounts are not supported. Sign out first to sign in with another account."),
+    )
+}
+
 #[tauri::command]
 pub async fn cmd_profiles_list() -> Result<Vec<SavedProfileSummary>, String> {
     match localapi::connect().await {
         Ok(mut client) => match load_profiles_state_from_client(&mut client).await {
-            Ok((_, _, items)) => return Ok(items),
+            Ok((active_id, _, items)) => {
+                return Ok(filter_single_active_profile(items, active_id.as_deref()));
+            }
             Err(e) if is_unknown_variant_error(&e) => {}
             Err(e) => return Err(gui_io_err("profiles_list", &e)),
         },
@@ -2325,307 +2454,20 @@ pub async fn cmd_profiles_list() -> Result<Vec<SavedProfileSummary>, String> {
             }
         }
     }
-    let (_, _, items) = tokio::task::spawn_blocking(load_profiles_from_local_manifest_blocking)
-        .await
-        .map_err(|e| gui_text_err("profiles_list", &e.to_string()))?;
-    Ok(items)
-}
-
-async fn wait_after_profile_switch_settled(
-    old_instance: Option<(u32, Option<u64>)>,
-    expected_node_id: Option<&str>,
-) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(6);
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    while Instant::now() < deadline {
-        if let Some(st) = daemon_node_status().await {
-            let pid_changed = daemon_instance_changed(&st, old_instance);
-            let node_matches = expected_node_id
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .is_none_or(|want| {
-                    active_personal_device_id(&st).as_deref() == Some(want) || st.node_id == want
-                });
-            if pid_changed && node_matches && !is_daemon_standby(&st) {
-                return true;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    false
-}
-
-pub(crate) async fn profile_switch_impl<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    profile_id: String,
-    expected_epoch: Option<u64>,
-) -> Result<ProfileSwitchResponse, String> {
-    let clean_id = profile_id.trim().to_string();
-    if clean_id.is_empty() {
-        return Err(gui_err(
-            crate::error_map::CODE_PROFILE_STALE,
-            "profile_switch",
-            false,
-            Some("empty profile_id"),
-        ));
-    }
-    if is_sign_out_in_progress()
-        || active_auth_operation().is_some_and(|op| op.stage == "applying")
-    {
-        return Err(gui_err(
-            crate::error_map::CODE_PROFILE_BUSY,
-            "profile_switch",
-            true,
-            Some("another profile transition is applying"),
-        ));
-    }
-
-    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
-    let _transition_lease =
-        crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::AccountTransition);
-    if expected_epoch.is_some_and(|exp| exp != current_auth_epoch()) {
-        return Err(gui_err(
-            crate::error_map::CODE_PROFILE_STALE,
-            "profile_switch",
-            true,
-            Some("expected_epoch mismatch"),
-        ));
-    }
-
-    let (_, generation, profiles_list) = load_profiles_state_best_effort().await;
-    let Some(target) = profiles_list.into_iter().find(|p| p.profile_id == clean_id) else {
-        return Err(gui_err(
-            crate::error_map::CODE_PROFILE_STALE,
-            "profile_switch",
-            false,
-            Some("target profile not found"),
-        ));
-    };
-
-    if !target.has_saved_credentials || target.credential_state != "active" {
-        let snapshot = build_account_state_snapshot().await;
-        return Ok(ProfileSwitchResponse {
-            switched: false,
-            requires_browser_login: true,
-            active_profile_id: Some(target.profile_id),
-            server_url: Some(target.server_url),
-            reload_pending: false,
-            reload_error: None,
-            snapshot,
-        });
-    }
-
-    if target.active && target.credential_state == "active" {
-        let snapshot = build_account_state_snapshot().await;
-        return Ok(ProfileSwitchResponse {
-            switched: false,
-            requires_browser_login: false,
-            active_profile_id: Some(target.profile_id),
-            server_url: Some(target.server_url),
-            reload_pending: is_reload_pending(),
-            reload_error: None,
-            snapshot,
-        });
-    }
-
-    let op_id = next_auth_op_seq();
-    let op = AuthOperationState {
-        op_id,
-        id: format!("switch-{op_id}"),
-        kind: "switch".to_string(),
-        stage: "applying".to_string(),
-    };
-    let mut op_guard = OperationGuard::acquire(op);
-    bump_auth_revision();
-    let applying_snap = build_account_state_snapshot().await;
-    emit_auth_changed(app, &applying_snap);
-    crate::tray::wake_account_watch();
-    // A restore that began before the mark finishes (checked and first used)
-    // before the daemon hears of the switch; one that begins after it sees
-    // the switch applying and restores nothing.
-    crate::user_account::drain_session_users().await;
-
-    let old_instance = daemon_node_status()
-        .await
-        .and_then(|st| st.pid.map(|p| (p, st.started_at_ms)));
-
-    let switch_res: Result<bool, String> = match localapi::connect().await {
-        Ok(mut client) => match client.profile_switch(&target.profile_id, Some(generation)).await {
-            Ok(res) => Ok(res.restart_triggered),
-            Err(e) if is_localapi_transport_disconnect(&e) => {
-                drop(client);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let confirmed = load_profiles_state_best_effort()
-                    .await
-                    .0
-                    .as_deref()
-                    == Some(target.profile_id.as_str());
-                if confirmed {
-                    Ok(true)
-                } else {
-                    Err(gui_io_err("profile_switch", &e))
-                }
-            }
-            Err(e) => {
-                let raw = format_localapi_error(&e);
-                if is_invite_elevation_required_error(&raw) {
-                    Err(gui_err(
-                        crate::error_map::CODE_ADMIN_REQUIRED,
-                        "profile_switch",
-                        false,
-                        Some(&raw),
-                    ))
-                } else {
-                    Err(gui_io_err("profile_switch", &e))
-                }
-            }
-        },
-        Err(e) => {
-            let kind = e.kind();
-            let pid_local = target.profile_id.clone();
-            let activated = tokio::task::spawn_blocking(move || -> Result<(), Option<String>> {
-                if !can_use_stopped_user_local_fallback_kind(kind) {
-                    return Err(None);
-                }
-                let path = active_config_path(false).map_err(Some)?;
-                let (_manifest, _secret) =
-                    profiles::activate_profile_in_config(&path, &pid_local, Some(generation))
-                        .map_err(|err| Some(err.to_string()))?;
-                let _ = run_service_start();
-                Ok(())
-            })
+    let (active_id, _, items) =
+        tokio::task::spawn_blocking(load_profiles_from_local_manifest_blocking)
             .await
-            .map_err(|err| gui_text_err("profile_switch", &err.to_string()))?;
-            match activated {
-                Ok(()) => Ok(true),
-                Err(Some(local_err)) => Err(gui_text_err("profile_switch", &local_err)),
-                Err(None) => Err(gui_io_err("profile_switch", &e)),
-            }
-        }
-    };
-
-    let restart_triggered = match switch_res {
-        Ok(rt) => rt,
-        Err(err) => {
-            op_guard.clear_now();
-            bump_auth_revision();
-            let snap = build_account_state_snapshot().await;
-            emit_auth_changed(app, &snap);
-            crate::tray::wake_account_watch();
-            return Err(err);
-        }
-    };
-
-    invalidate_pending_login_op();
-    let _ = LOGIN.lock().await.take();
-    clear_retired_personal_guard();
-    bump_auth_epoch();
-    crate::account_window::close_all_auth_windows(app);
-    let _ = crate::user_account::activate_profile_session(
-        &target.server_url,
-        &target.profile_id,
-        target.node_id.as_deref(),
-    )
-    .await;
-
-    let (reload_pending, reload_error) = reconcile_profile_switch_reload_with(
-        restart_triggered,
-        old_instance,
-        target.node_id.clone(),
-        || reload_running_daemon("switching active profile"),
-        || wait_after_profile_switch_settled(old_instance, target.node_id.as_deref()),
-    )
-    .await;
-
-    let _ = op_guard.clear_now();
-    bump_auth_revision();
-    crate::tray::wake_account_watch();
-    let snapshot = build_account_state_snapshot().await;
-    emit_auth_changed(app, &snapshot);
-    Ok(ProfileSwitchResponse {
-        switched: true,
-        requires_browser_login: false,
-        active_profile_id: Some(target.profile_id),
-        server_url: Some(target.server_url),
-        reload_pending,
-        reload_error,
-        snapshot,
-    })
-}
-
-async fn reconcile_profile_switch_reload_with<TriggerF, TriggerFut, WaitF, WaitFut>(
-    restart_triggered: bool,
-    old_instance: Option<(u32, Option<u64>)>,
-    expected_agent_id: Option<String>,
-    trigger_restart: TriggerF,
-    wait_settled: WaitF,
-) -> (bool, Option<String>)
-where
-    TriggerF: FnOnce() -> TriggerFut,
-    TriggerFut: std::future::Future<Output = Result<(), String>>,
-    WaitF: FnOnce() -> WaitFut,
-    WaitFut: std::future::Future<Output = bool>,
-{
-    let exp = PendingReloadExpectation {
-        old_pid: old_instance.map(|(p, _)| p),
-        old_started_at_ms: old_instance.and_then(|(_, s)| s),
-        expected_agent_id,
-        ..PendingReloadExpectation::default()
-    };
-    set_reload_pending(exp);
-
-    if !restart_triggered
-        && let Err(err) = trigger_restart().await
-    {
-        return (true, Some(err));
-    }
-
-    if wait_settled().await {
-        clear_reload_pending();
-        (false, None)
-    } else {
-        (
-            true,
-            Some(
-                "Profile switched on disk, but the device service has not finished reloading yet."
-                    .to_string(),
-            ),
-        )
-    }
+            .map_err(|e| gui_text_err("profiles_list", &e.to_string()))?;
+    Ok(filter_single_active_profile(items, active_id.as_deref()))
 }
 
 #[tauri::command]
 pub async fn cmd_profile_switch(
-    app: tauri::AppHandle,
-    profile_id: String,
-    expected_epoch: Option<u64>,
+    _app: tauri::AppHandle,
+    _profile_id: String,
+    _expected_epoch: Option<u64>,
 ) -> Result<ProfileSwitchResponse, String> {
-    profile_switch_impl(&app, profile_id, expected_epoch).await
-}
-
-/// Tray-callable entrypoint for 1-click Tailscale-style account switching.
-pub(crate) fn switch_profile_from_tray<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    profile_id: String,
-) {
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        match profile_switch_impl(&app_handle, profile_id, None).await {
-            Ok(resp) if resp.requires_browser_login => {
-                crate::window_mgr::request_show(
-                    &app_handle,
-                    crate::window_mgr::OpenIntent::profile_requires_signin(
-                        resp.active_profile_id,
-                        resp.server_url,
-                    ),
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                crate::tray::report_ui_error(err);
-            }
-        }
-    });
+    Err(single_account_profile_switch_error())
 }
 
 #[tauri::command]
@@ -4317,9 +4159,9 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
     let outgoing_profile_id = active_profile_id.or_else(|| {
         old_agent_id.as_deref().and_then(|did| {
             profiles_list
-                .into_iter()
+                .iter()
                 .find(|p| p.node_id.as_deref() == Some(did))
-                .map(|p| p.profile_id)
+                .map(|p| p.profile_id.clone())
         })
     });
 
@@ -4524,24 +4366,16 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
     }
     let epoch = bump_auth_epoch();
     crate::account_window::close_all_auth_windows(app);
-    // Mark active profile SignedOut locally if writable (and daemon hasn't already)
-    // while keeping every other saved profile intact, and clear ONLY the outgoing
-    // profile's OS vault entry.
-    let _ = tokio::task::spawn_blocking(|| {
-        let is_scm = probe_service_state().0 == "scmService";
-        if let Ok(path) = active_config_path(is_scm)
-            && let Ok(manifest) = profiles::load_manifest_for_config(&path)
-            && manifest.active_profile_id.is_some()
-        {
-            let _ = profiles::mark_active_signed_out(&path, true);
-        }
-    })
-    .await;
+    // Single-account hygiene: clear the active profile locally if writable,
+    // sign out the outgoing OS vault session, and purge ALL leftover saved
+    // profile entries (manifest + secrets + vault) without touching temporary
+    // invitations or device shares.
     let _ = crate::user_account::sign_out_profile(
         server_hint.as_deref(),
         outgoing_profile_id.as_deref(),
     )
     .await;
+    purge_stale_profiles_except(None, &profiles_list).await;
     let rev_committed = bump_auth_revision();
     let immediate = build_account_state_snapshot_from(
         initial_status,
@@ -4584,6 +4418,9 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
     if !reload_pending {
         clear_retired_personal_guard();
         clear_reload_pending();
+        // Second best-effort sweep after replacement daemon settles so any
+        // daemon-owned profile entries left over during restart are removed.
+        purge_stale_profiles_except(None, &profiles_list).await;
     }
 
     // 5. Clear active op (before emitting final snapshot), bump revision,
@@ -5387,6 +5224,7 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                 overlay_ip,
             )
             .await;
+            purge_stale_profiles_except(profile_id.as_deref(), &[]).await;
             crate::user_account::save_login_for_profile(
                 server_for_save,
                 profile_id,
@@ -16949,66 +16787,151 @@ mod system_login_purpose_tests {
         assert!(!should_skip_consent_poll_for_mode(APP_MODE_UNKNOWN));
     }
 
-    #[tokio::test]
-    async fn profile_switch_reload_triggers_restart_when_untriggered_and_marks_reload_pending_on_timeout()
-    {
-        let _lock = COORD_TEST_LOCK.lock().await;
-        let _ = clear_reload_pending();
+    #[test]
+    fn single_account_hygiene_filters_profiles_rejects_switch_and_purges_without_touching_invitations() {
+        let mk = |id: &str, active: bool, cred_state: &str, last_used_at_ms: u64| SavedProfileSummary {
+            profile_id: id.to_string(),
+            label: id.to_string(),
+            email: Some(format!("{id}@example.com")),
+            tenant_id: "t1".to_string(),
+            org_name: Some("Org".to_string()),
+            server_url: "https://mesh.example".to_string(),
+            server_host: "mesh.example".to_string(),
+            node_id: Some("n1".to_string()),
+            device_name: Some("mac".to_string()),
+            overlay_ip: Some("100.64.0.1".to_string()),
+            credential_state: cred_state.to_string(),
+            last_used_at_ms,
+            has_saved_credentials: cred_state == "active",
+            active,
+        };
 
-        // 1. restart_triggered = false -> invokes trigger_restart, clears reload_pending when confirmed.
-        let triggered = std::sync::Arc::new(AtomicBool::new(false));
-        let trig_clone = triggered.clone();
-        let (pending, err) = reconcile_profile_switch_reload_with(
-            false,
-            Some((100, Some(1000))),
-            Some("aid-b".to_string()),
-            move || async move {
-                trig_clone.store(true, Ordering::Release);
-                Ok(())
-            },
-            || async { true },
-        )
-        .await;
-        assert!(triggered.load(Ordering::Acquire));
-        assert!(!pending);
-        assert_eq!(err, None);
-        assert!(!is_reload_pending());
-
-        // 2. restart_triggered = false + trigger_restart fails -> reload_pending = true and stays armed.
-        let (pending_err, err_msg) = reconcile_profile_switch_reload_with(
-            false,
-            Some((100, Some(1000))),
-            Some("aid-b".to_string()),
-            || async { Err("restart refused".to_string()) },
-            || async { panic!("wait must not run if trigger_restart failed") },
-        )
-        .await;
-        assert!(pending_err);
-        assert_eq!(err_msg.as_deref(), Some("restart refused"));
-        assert!(is_reload_pending());
-        let _ = clear_reload_pending();
-
-        // 3. Confirmation times out (even when old_instance was None) -> reload_pending = true!
-        let (pending_timeout, timeout_msg) = reconcile_profile_switch_reload_with(
-            true,
-            None,
-            Some("aid-b".to_string()),
-            || async { panic!("trigger_restart must not run when restart_triggered=true") },
-            || async { false },
-        )
-        .await;
-        assert!(pending_timeout);
-        assert!(timeout_msg.is_some());
-        assert!(is_reload_pending());
-        let snap = build_account_state_snapshot_from(
-            sample_status("aid-a", Some("gen-a")),
-            None,
-            1,
-            1,
-            None,
+        // 1. Multiple saved profiles collapse to ONLY the single active non-signed-out profile.
+        let filtered = filter_single_active_profile(
+            vec![
+                mk("old-signed-out", false, "signedOut", 900),
+                mk("other-inactive", false, "active", 800),
+                mk("current-active", true, "active", 500),
+            ],
+            Some("current-active"),
         );
-        assert!(snap.reload_pending);
-        let _ = clear_reload_pending();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].profile_id, "current-active");
+
+        // Signed-out active profile yields empty list.
+        let none_when_signed_out = filter_single_active_profile(
+            vec![mk("current-active", true, "signedOut", 500)],
+            Some("current-active"),
+        );
+        assert!(none_when_signed_out.is_empty());
+
+        // 2. cmd_profile_switch returns structured CODE_NOT_ALLOWED single-account error.
+        let sw_err = single_account_profile_switch_error();
+        let parsed = crate::error_map::parse_wire_string(&sw_err)
+            .expect("profile_switch error must be structured GuiError");
+        assert_eq!(parsed.operation, "profile_switch");
+        assert_eq!(parsed.code, crate::error_map::CODE_NOT_ALLOWED);
+
+        // 3. Purging local manifest removes stale profiles while keeping temporary invitations intact.
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let cfg_a: meshharbor_node_core::config::AgentConfig =
+            serde_json::from_value(serde_json::json!({
+                "server_url": "https://a.example",
+                "ws_url": "wss://a.example/ws",
+                "tenant_id": "tenant-a",
+                "agent_id": "agent-a",
+                "agent_token": "tok-a",
+                "machine_id": "m-1",
+                "machine_name": "mac"
+            }))
+            .unwrap();
+        let cfg_b: meshharbor_node_core::config::AgentConfig =
+            serde_json::from_value(serde_json::json!({
+                "server_url": "https://b.example",
+                "ws_url": "wss://b.example/ws",
+                "tenant_id": "tenant-b",
+                "agent_id": "agent-b",
+                "agent_token": "tok-b",
+                "machine_id": "m-1",
+                "machine_name": "mac"
+            }))
+            .unwrap();
+
+        let m1 = profiles::upsert_active_from_config(
+            &cfg_path,
+            &cfg_a,
+            Some("a@example.com".into()),
+            None,
+            Some("OrgA".into()),
+            None,
+        )
+        .unwrap();
+        let pid_a = m1.active_profile_id.clone().unwrap();
+        let m2 = profiles::upsert_active_from_config(
+            &cfg_path,
+            &cfg_b,
+            Some("b@example.com".into()),
+            None,
+            Some("OrgB".into()),
+            None,
+        )
+        .unwrap();
+        let pid_b = m2.active_profile_id.clone().unwrap();
+        assert_eq!(m2.profiles.len(), 2);
+
+        // Write two concurrent temporary invitation markers beside config.toml.
+        let invite_a = meshharbor_node_core::device_invite::TemporaryInfo {
+            access_until_ms: 9_999_999,
+            inviter: "Alex".into(),
+            org: "Org1".into(),
+            grants: vec![meshharbor_node_core::device_invite::GrantInfo {
+                invite_id: "inv111".into(),
+                inviter: "Alex".into(),
+                org: "Org1".into(),
+                access_until_ms: 9_999_999,
+                features: None,
+                features_revision: 0,
+                revocation_pending: false,
+            }],
+        };
+        let invite_b = meshharbor_node_core::device_invite::TemporaryInfo {
+            access_until_ms: 9_999_999,
+            inviter: "Bo".into(),
+            org: "Org2".into(),
+            grants: vec![meshharbor_node_core::device_invite::GrantInfo {
+                invite_id: "inv222".into(),
+                inviter: "Bo".into(),
+                org: "Org2".into(),
+                access_until_ms: 9_999_999,
+                features: None,
+                features_revision: 0,
+                revocation_pending: false,
+            }],
+        };
+        meshharbor_node_core::device_invite::write_marker_for(&cfg_path, "temp-1", true, Some(&invite_a))
+            .unwrap();
+        meshharbor_node_core::device_invite::write_marker_for(&cfg_path, "temp-2", true, Some(&invite_b))
+            .unwrap();
+
+        // Fresh login purge keeps ONLY pid_b and deletes pid_a.
+        assert_eq!(purge_local_manifest_profiles_except(&cfg_path, Some(&pid_b)), 1);
+        let after_login = profiles::load_manifest_for_config(&cfg_path).unwrap();
+        assert_eq!(after_login.profiles.len(), 1);
+        assert_eq!(after_login.profiles[0].profile_id, pid_b);
+        assert_ne!(after_login.profiles[0].profile_id, pid_a);
+
+        // Sign-out purge removes ALL remaining profiles (0 left).
+        assert_eq!(purge_local_manifest_profiles_except(&cfg_path, None), 1);
+        let after_signout = profiles::load_manifest_for_config(&cfg_path).unwrap();
+        assert!(after_signout.profiles.is_empty());
+        assert!(after_signout.active_profile_id.is_none());
+
+        // Both concurrent temporary invitations survived untouched!
+        let markers = meshharbor_node_core::device_invite::read_markers(&cfg_path);
+        assert_eq!(markers.len(), 2);
+        assert!(markers.contains_key("temp-1"));
+        assert!(markers.contains_key("temp-2"));
     }
 
     #[test]
