@@ -77,8 +77,8 @@ export const useTunnelClientStore = defineStore('tunnelClients', () => {
       const resp = await api.get<TunnelClientListResponse>(
         `/tenant/${tenantId}/tunnel-client?per_page=100`,
       )
-      clients.value = resp.items
-      total.value = resp.total
+      clients.value = Array.isArray(resp.items) ? resp.items : []
+      total.value = typeof resp.total === 'number' ? resp.total : clients.value.length
     } catch (e) {
       error.value = (e as Error).message
       clients.value = []

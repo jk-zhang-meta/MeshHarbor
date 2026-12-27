@@ -3039,13 +3039,14 @@ function isSharedToSelectedOwner(row: DeviceRow): boolean {
 }
 
 function ownerPrimaryLabel(row: DeviceRow): string {
+  if (row.is_guest) return tr('mh.dev.guestBadge')
   if (row.owner_display_name?.trim()) return row.owner_display_name.trim()
   if (row.owner_email?.trim()) return row.owner_email.trim()
   if (row.owner_username?.trim()) return row.owner_username.trim()
   const m = agentStore.membersForTenant(rowTenantId(row)).find((x) => x.user_id === row.owner_user_id)
   if (m) return m.display_name || m.nickname || m.user_id
   if (row.owner_user_id) return shortId(row.owner_user_id)
-  return row.is_guest ? tr('mh.dev.guestBadge') : '—'
+  return '—'
 }
 
 function ownerEmailSubtext(row: DeviceRow): string | null {

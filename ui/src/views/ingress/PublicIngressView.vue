@@ -77,7 +77,7 @@
     </v-tabs>
 
     <div v-if="serviceTab === 'forwards'" data-testid="ingress-private-forwards-pane">
-      <ForwardsView />
+      <ForwardsView embedded />
     </div>
 
     <template v-else>

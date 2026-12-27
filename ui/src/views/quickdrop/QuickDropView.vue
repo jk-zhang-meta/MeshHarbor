@@ -16,16 +16,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import QuickDropDrawer from '@/components/quickdrop/QuickDropDrawer.vue'
 import { isSuperAdminBuildEnabled } from '@/platform'
+import { isDesktopApp, useDesktopContext } from '@/composables/useDesktopContext'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
 const auth = useAuthStore()
 const agentStore = useAgentStore()
+const desktopCtx = useDesktopContext()
 
 const showScopeBar = computed(() => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace)
 const SuperAdminScopeBar = isSuperAdminBuildEnabled()
@@ -52,8 +54,17 @@ watch(
   },
 )
 
-const targets = computed(() =>
-  agentStore.agents
+const targets = computed(() => {
+  if (isDesktopApp() && agentStore.agents.length === 0) {
+    return desktopCtx.devices.value
+      .filter((d) => !scopeAgentId.value || d.id === scopeAgentId.value)
+      .map((d) => ({
+        id: d.id,
+        name: d.display_name || d.name,
+        online: Boolean(d.is_online || d.presence === 'online'),
+      }))
+  }
+  return agentStore.agents
     .filter((a) => {
       if (scopeAgentId.value && a.id !== scopeAgentId.value) return false
       if (scopeUserId.value) {
@@ -81,6 +92,12 @@ const targets = computed(() =>
       id: a.id,
       name: a.display_name || a.name,
       online: Boolean(a.is_online || a.presence === 'online'),
-    })),
-)
+    }))
+})
+
+onMounted(() => {
+  if (isDesktopApp() && desktopCtx.devices.value.length === 0) {
+    void desktopCtx.refreshDesktopDevices()
+  }
+})
 </script>

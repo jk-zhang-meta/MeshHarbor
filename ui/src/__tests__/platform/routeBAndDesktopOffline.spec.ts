@@ -269,6 +269,21 @@ describe('Route-B PlatformAdapter, 5-Axis Offline Boot, EventHub Fencing & Zero-
       expect(
         bad.violations.some((v: { file: string; marker: string }) => v.marker === '/api/platform/clipboard'),
       ).toBe(true)
+
+      // Placeholder blank HTML without script/assets must fail closed!
+      const blankDir = mkdtempSync(join(tmpdir(), 'mh-desktop-blank-test-'))
+      try {
+        writeFileSync(join(blankDir, 'index.html'), '<!doctype html><html><body><div id="app"></div></body></html>')
+        const blank = verifyDesktopBundle(blankDir)
+        expect(blank.ok).toBe(false)
+        expect(
+          blank.violations.some(
+            (v: { file: string; marker: string }) => v.marker === 'placeholder_or_missing_script_assets',
+          ),
+        ).toBe(true)
+      } finally {
+        rmSync(blankDir, { recursive: true, force: true })
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

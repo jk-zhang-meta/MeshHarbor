@@ -43,8 +43,19 @@
 
       <v-divider />
 
+      <!-- Desktop Local Device & Account Card (replaces Web Organization Switcher) -->
+      <v-list v-if="!railActive && isDesktopLocalNav" density="compact">
+        <v-list-item
+          to="/onboarding"
+          :title="desktopCtx.deviceName.value"
+          :subtitle="desktopCtx.accountEmail.value || (desktopCtx.status.value?.is_guest ? t('mh.dev.guestBadge') : t('mh.nav.overview'))"
+          prepend-icon="mdi-laptop"
+          data-testid="desktop-device-header"
+        />
+      </v-list>
+
       <!-- Organization switcher: plain title when only 1 org; dropdown switcher when > 1 orgs exist. -->
-      <v-list v-if="!railActive" density="compact">
+      <v-list v-else-if="!railActive" density="compact">
         <v-menu
           v-if="tenantStore.tenants.length > 1"
           @update:model-value="(open: boolean) => open && orgBadges.fetchSummary()"
@@ -121,8 +132,27 @@
 
       <v-divider />
 
+      <!-- Complete Offline-First Desktop Sidebar -->
+      <v-list v-if="isDesktopLocalNav" density="compact" nav class="nav-main-list" data-testid="nav-desktop-offline">
+        <v-list-subheader v-if="!railActive" class="nav-section-header">
+          {{ t('nav.sectionWorkspace') }}
+        </v-list-subheader>
+        <v-list-item to="/overview" prepend-icon="mdi-view-dashboard-outline" :title="t('mh.nav.overview')" data-testid="nav-desktop-overview" />
+        <v-list-item to="/devices" prepend-icon="mdi-monitor-multiple" :title="t('mh.nav.devices')" data-testid="nav-desktop-devices" />
+        <v-list-item to="/vpn" prepend-icon="mdi-shield-lock-outline" :title="t('nav.vpn')" data-testid="nav-desktop-vpn" />
+        <v-list-item to="/sharing" prepend-icon="mdi-share-variant-outline" :title="t('mh.nav.sharing')" data-testid="nav-desktop-sharing" />
+        <v-list-item to="/forwards" prepend-icon="mdi-transit-connection-variant" :title="t('mh.nav.servicesAndTunnels')" data-testid="nav-desktop-forwards" />
+        <v-list-item to="/quickdrop" prepend-icon="mdi-send-circle-outline" :title="t('mh.quickDrop.title')" data-testid="nav-desktop-quickdrop" />
+        <v-list-item to="/clipboard" prepend-icon="mdi-clipboard-text-multiple-outline" :title="t('mh.clipboard.title')" data-testid="nav-desktop-clipboard" />
+        <v-list-item to="/gpu" prepend-icon="mdi-expansion-card" :title="t('nav.gpuServers')" data-testid="nav-desktop-gpu" />
+        <v-divider class="my-2" />
+        <v-list-item to="/alerts" prepend-icon="mdi-bell-alert-outline" :title="t('mh.alerts.title')" data-testid="nav-desktop-alerts" />
+        <v-list-item to="/onboarding" prepend-icon="mdi-account-circle-outline" :title="t('mh.nav.accounts')" data-testid="nav-desktop-onboarding" />
+        <v-list-item to="/settings" prepend-icon="mdi-cog-outline" :title="t('nav.settings')" data-testid="nav-desktop-settings" />
+      </v-list>
+
       <!-- Calm, flat 7–8 item sidebar IA: zero collapsible sub-trees. -->
-      <v-list v-if="tenantId" density="compact" nav class="nav-main-list">
+      <v-list v-else-if="tenantId" density="compact" nav class="nav-main-list">
         <!-- 1. Workspace -->
         <v-list-subheader v-if="!railActive" class="nav-section-header">
           {{ t('nav.sectionWorkspace') }}
@@ -214,14 +244,6 @@
         </template>
       </v-list>
 
-      <!-- Offline-First Desktop Local Sidebar when no cloud tenant is active yet -->
-      <v-list v-else-if="isDesktopLocalNav" density="compact" nav class="nav-main-list" data-testid="nav-desktop-offline">
-        <v-list-item to="/vpn" prepend-icon="mdi-shield-lock-outline" :title="t('nav.vpn')" />
-        <v-list-item to="/forwards" prepend-icon="mdi-transit-connection-variant" :title="t('mh.nav.servicesAndTunnels')" />
-        <v-list-item to="/quickdrop" prepend-icon="mdi-send-circle-outline" :title="t('mh.quickDrop.title')" />
-        <v-list-item to="/clipboard" prepend-icon="mdi-clipboard-text-multiple-outline" :title="t('mh.clipboard.title')" />
-      </v-list>
-
       <!-- 3. Platform Super-Admin Console (PersonalWeb trusted_workspace ONLY) -->
       <template v-if="superAdminBuild && auth.isSuperAdminWorkspace">
         <v-divider class="my-1" />
@@ -267,7 +289,7 @@
       </v-app-bar-title>
 
       <template #append>
-        <v-btn icon="mdi-magnify" size="small" :aria-label="t('common.search')" @click="showSearch = true" />
+        <v-btn v-if="!isDesktopLocalNav" icon="mdi-magnify" size="small" :aria-label="t('common.search')" @click="showSearch = true" />
         <v-btn
           :icon="isDark ? 'mdi-weather-sunny' : 'mdi-weather-night'"
           size="small"
@@ -293,11 +315,11 @@
               :title="l.label"
               :active="currentLocale === l.code"
               :data-testid="`language-${l.code}`"
-              @click="setLocale(l.code)"
+              @click="onPickLocale(l.code)"
             />
           </v-list>
         </v-menu>
-        <v-menu v-model="showNotifications" :close-on-content-click="false">
+        <v-menu v-if="!isDesktopLocalNav" v-model="showNotifications" :close-on-content-click="false">
           <template #activator="{ props: menuProps }">
             <v-btn icon size="small" v-bind="menuProps">
               <v-badge
@@ -354,7 +376,7 @@
       :class="{ 'app-main--embed': embedChromeHidden }"
     >
       <v-alert
-        v-if="!embedChromeHidden && wsStore.status === 'connecting'"
+        v-if="!embedChromeHidden && !isDesktopLocalNav && wsStore.status === 'connecting'"
         type="warning"
         density="compact"
         variant="tonal"
@@ -364,7 +386,7 @@
         {{ t('mh.layout.connecting') }}
       </v-alert>
       <v-alert
-        v-else-if="!embedChromeHidden && wsStore.status === 'disconnected'"
+        v-else-if="!embedChromeHidden && !isDesktopLocalNav && wsStore.status === 'disconnected'"
         type="error"
         density="compact"
         variant="tonal"
@@ -450,9 +472,11 @@ import { useValidation } from '@/composables/useValidation'
 import { immersiveViewer } from '@/composables/useImmersiveViewer'
 import { isEmbedChromeHidden } from '@/views/network/globeEmbedParams'
 import { currentBuildTarget, isSuperAdminBuildEnabled, isTauriRuntime } from '@/platform'
+import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
 
 const superAdminBuild = isSuperAdminBuildEnabled()
 const isDesktopLocalNav = computed(() => currentBuildTarget() === 'desktop' || isTauriRuntime())
+const desktopCtx = useDesktopContext()
 
 const { mobile, xs } = useDisplay()
 const { showError: showCreateOrgError } = useSnackbar()
@@ -531,6 +555,16 @@ function toggleTheme() {
   const next = isDark.value ? 'light' : 'dark'
   theme.global.name.value = next
   localStorage.setItem('meshharbor-theme', next)
+  if (isTauriRuntime()) {
+    void invokeDesktop('cmd_ui_appearance_set', { mode: next }).catch(() => {})
+  }
+}
+
+function onPickLocale(code: (typeof LOCALES)[number]['code']) {
+  setLocale(code)
+  if (isTauriRuntime()) {
+    void invokeDesktop('set_ui_language', { lang: code }).catch(() => {})
+  }
 }
 
 const tenantId = computed(
@@ -667,7 +701,7 @@ interface Tenant {
 }
 
 function goHome() {
-  router.push('/')
+  router.push(isDesktopLocalNav.value ? '/overview' : '/')
 }
 
 function selectTenant(t: Tenant) {
@@ -765,6 +799,9 @@ onMounted(async () => {
     const query = { ...route.query }
     delete query.platformExit
     void router.replace({ query })
+  }
+  if (isDesktopLocalNav.value) {
+    return
   }
   await tenantStore.fetchTenants()
   if (disposed) return

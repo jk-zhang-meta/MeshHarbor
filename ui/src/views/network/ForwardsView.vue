@@ -16,18 +16,23 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import PortForwardPanel from '@/components/network/PortForwardPanel.vue'
 import { isSuperAdminBuildEnabled } from '@/platform'
+import { isDesktopApp, useDesktopContext } from '@/composables/useDesktopContext'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
 
+const props = defineProps<{ embedded?: boolean }>()
 const route = useRoute()
 const auth = useAuthStore()
 const agentStore = useAgentStore()
+const desktopCtx = useDesktopContext()
 
-const showScopeBar = computed(() => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace)
+const showScopeBar = computed(
+  () => !props.embedded && isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace,
+)
 const SuperAdminScopeBar = isSuperAdminBuildEnabled()
   ? defineAsyncComponent(() => import('@/components/workspace/SuperAdminScopeBar.vue'))
   : null
@@ -52,8 +57,16 @@ watch(
   },
 )
 
-const devices = computed(() =>
-  agentStore.agents
+const devices = computed(() => {
+  if (isDesktopApp() && agentStore.agents.length === 0) {
+    return desktopCtx.devices.value
+      .filter((d) => !scopeAgentId.value || d.id === scopeAgentId.value)
+      .map((d) => ({
+        id: d.id,
+        name: d.display_name || d.name,
+      }))
+  }
+  return agentStore.agents
     .filter((a) => {
       if (scopeAgentId.value && a.id !== scopeAgentId.value) return false
       if (scopeUserId.value) {
@@ -80,6 +93,12 @@ const devices = computed(() =>
     .map((a) => ({
       id: a.id,
       name: a.display_name || a.name,
-    })),
-)
+    }))
+})
+
+onMounted(() => {
+  if (isDesktopApp() && desktopCtx.devices.value.length === 0) {
+    void desktopCtx.refreshDesktopDevices()
+  }
+})
 </script>

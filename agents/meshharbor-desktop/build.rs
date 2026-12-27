@@ -61,12 +61,31 @@ fn main() {
     write_if_missing(Path::new("icons/icon.ico"), PLACEHOLDER_ICO);
     write_if_missing(Path::new("icons/icon.png"), PLACEHOLDER_PNG);
     write_if_missing(Path::new("icons/tray.png"), PLACEHOLDER_PNG);
-    // Ensure `../../ui/dist-desktop` exists even when running standalone Rust
-    // `cargo check` / `cargo test` before `bun run build:desktop` runs in CI.
-    write_if_missing(
-        Path::new("../../ui/dist-desktop/index.html"),
-        b"<!doctype html><html><head><meta charset=\"utf-8\"><title>MeshHarbor</title></head><body><div id=\"app\"></div></body></html>",
-    );
+    let dist_index = Path::new("../../ui/dist-desktop/index.html");
+    let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
+    let allow_placeholder = std::env::var("MESHHARBOR_ALLOW_PLACEHOLDER_DIST").as_deref() == Ok("1");
+    if is_release && !allow_placeholder {
+        let html = fs::read_to_string(dist_index).unwrap_or_else(|e| {
+            panic!(
+                "Release build of meshharbor-desktop requires built frontend at {}: {e}. \
+                 Run `bun run build:desktop` inside ui/ first.",
+                dist_index.display()
+            )
+        });
+        if !html.contains("<script") || !html.contains("assets/") {
+            panic!(
+                "Refusing to bundle placeholder/empty {} in release build! \
+                 Run `bun run build:desktop` inside ui/ before `cargo build --release -p meshharbor-desktop`.",
+                dist_index.display()
+            );
+        }
+    } else {
+        // Ensure `../../ui/dist-desktop` exists for standalone debug `cargo check` / `cargo test`.
+        write_if_missing(
+            dist_index,
+            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>MeshHarbor</title></head><body><div id=\"app\"></div></body></html>",
+        );
+    }
     // FR-85 — the tray's two icons are embedded by `tauri::include_image!`
     // (tray.rs), which cargo cannot see as inputs: without these a
     // regenerated icon ships its old pixels on an incremental build.

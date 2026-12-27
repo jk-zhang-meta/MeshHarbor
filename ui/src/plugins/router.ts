@@ -44,10 +44,11 @@ const TabRouteSlot = { render: () => null }
 const isDesktopBuild = currentBuildTarget() === 'desktop'
 const superAdminBuild = isSuperAdminBuildEnabled()
 
-const loadVpnView = () =>
-  isDesktopBuild
-    ? import('@/views/vpn/DesktopVpnView.vue')
-    : import('@/views/vpn/VpnView.vue')
+const loadDesktopVpnView = () => import('@/views/vpn/DesktopVpnView.vue')
+const loadWebVpnView = () => import('@/views/vpn/VpnView.vue')
+const loadVpnView = isDesktopBuild ? loadDesktopVpnView : loadWebVpnView
+const loadDesktopOverview = () => import('@/views/desktop/DesktopOverviewView.vue')
+const loadWebDashboard = () => import('@/views/dashboard/DashboardView.vue')
 
 const superAdminRootChildren: RouteRecordRaw[] = superAdminBuild
   ? [
@@ -219,8 +220,49 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'overview',
         name: 'desktop-overview',
-        component: () => import('@/views/dashboard/DashboardView.vue'),
+        component: isDesktopBuild ? loadDesktopOverview : loadWebDashboard,
         meta: { offlineLocal: true, titleKey: 'mh.nav.overview' },
+      },
+      {
+        path: 'devices',
+        name: 'desktop-devices',
+        component: () => import('@/views/desktop/DesktopDevicesView.vue'),
+        meta: { offlineLocal: true, titleKey: 'mh.nav.devices' },
+      },
+      {
+        path: 'sharing',
+        name: 'desktop-sharing',
+        component: () => import('@/views/desktop/DesktopSharingView.vue'),
+        meta: { offlineLocal: true, titleKey: 'mh.nav.sharing' },
+      },
+      {
+        path: 'gpu',
+        name: 'desktop-gpu',
+        component: () => import('@/views/desktop/DesktopGpuView.vue'),
+        meta: { offlineLocal: true, titleKey: 'nav.gpuServers' },
+      },
+      {
+        path: 'onboarding',
+        name: 'desktop-onboarding',
+        component: () => import('@/views/desktop/DesktopOnboardingView.vue'),
+        meta: { offlineLocal: true, titleKey: 'mh.nav.accounts' },
+      },
+      {
+        path: 'account',
+        redirect: { name: 'desktop-onboarding' },
+        meta: { offlineLocal: true, titleKey: 'mh.nav.accounts' },
+      },
+      {
+        path: 'welcome',
+        name: 'desktop-welcome',
+        component: () => import('@/views/desktop/DesktopOnboardingView.vue'),
+        meta: { offlineLocal: true, titleKey: 'mh.nav.overview' },
+      },
+      {
+        path: 'settings',
+        name: 'desktop-settings',
+        component: () => import('@/views/desktop/DesktopSettingsView.vue'),
+        meta: { offlineLocal: true, titleKey: 'nav.settings' },
       },
       {
         path: 'quickdrop',
@@ -244,7 +286,7 @@ const routes: RouteRecordRaw[] = [
         path: 'alerts',
         name: 'alerts-shortcut',
         component: () => import('@/views/monitoring/AlertsView.vue'),
-        meta: { titleKey: 'mh.alerts.title' },
+        meta: { offlineLocal: true, titleKey: 'mh.alerts.title' },
       },
       {
         // `mh login` / the tray's sign-in lands here (`?code=XXXXX-XXXXX`).
@@ -503,8 +545,11 @@ router.beforeEach((to) => {
   // request is still authorised by the server, and a stale hint just means the
   // first API call 401s and bounces back here.
   const signedIn = looksSignedIn()
-  const desktopOfflineAllowed =
-    (isDesktopBuild || isTauriRuntime()) && Boolean(to.meta.offlineLocal)
+  const isDesktop = isDesktopBuild || isTauriRuntime()
+  if (isDesktop && (to.fullPath === '/' || to.fullPath === '')) {
+    return { name: 'desktop-overview' }
+  }
+  const desktopOfflineAllowed = isDesktop && Boolean(to.meta.offlineLocal)
   if (to.meta.auth && !signedIn && !desktopOfflineAllowed) {
     if (to.fullPath === '/' || to.fullPath === '') {
       // Bare root: first-visit marketing page, nothing to return to.
@@ -563,6 +608,7 @@ router.beforeEach(async (to, from) => {
     return false
   }
   if (!to.meta.auth) return
+  if ((isDesktopBuild || isTauriRuntime()) && to.meta.offlineLocal) return
   const hint = !view && !from.name && !personal && to.query.platform !== '1' ? platformHistoryHint() : null
 
   const ensureAuthAndPlatform = async () => {

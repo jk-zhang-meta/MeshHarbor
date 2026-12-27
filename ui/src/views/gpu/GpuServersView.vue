@@ -81,16 +81,16 @@
       {{ t('mh.gpu.disabledNotice') }}
     </v-alert>
 
-    <component
-      :is="SuperAdminScopeBar"
-      v-if="showSuperAdminScopeBar && !gpuStore.disabled"
-      :user-id="scopeUserId"
-      :agent-id="scopeAgentId"
-      @update:user-id="(v: string | null) => (scopeUserId = v)"
-      @update:agent-id="(v: string | null) => (scopeAgentId = v)"
-    />
-
     <template v-else>
+      <component
+        :is="SuperAdminScopeBar"
+        v-if="showSuperAdminScopeBar"
+        :user-id="scopeUserId"
+        :agent-id="scopeAgentId"
+        @update:user-id="(v: string | null) => (scopeUserId = v)"
+        @update:agent-id="(v: string | null) => (scopeAgentId = v)"
+      />
+
       <!-- Clickable Instrument Telemetry KPI Ribbon -->
       <div class="nvitop-kpi-ribbon mb-3">
         <button

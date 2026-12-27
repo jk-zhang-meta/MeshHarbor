@@ -312,7 +312,7 @@ async function load() {
   } catch (e) { if (attempt === generation && alive) error.value = (e as Error).message }
   finally { if (attempt === generation && alive) loading.value = false }
 }
-function serviceLabel(s: DeviceShare) { return [s.permissions.desktop_view ? t('mh.shares.svc.desktop') : '', s.permissions.desktop_control ? t('mh.shares.svc.control') : '', s.permissions.files_read && s.permissions.files_write ? t('mh.shares.svc.filesRw') : s.permissions.files_read ? t('mh.shares.svc.filesRo') : '', s.permissions.ssh ? (s.ssh_account ? t('mh.shares.svc.sshAs', { account: s.ssh_account }) : 'SSH') : '', ...s.tcp_ports.map(p => `TCP ${p}`)].filter(Boolean).join(' · ') }
+function serviceLabel(s: DeviceShare) { const p = s.permissions ?? ({} as DeviceShare['permissions']); return [p.desktop_view ? t('mh.shares.svc.desktop') : '', p.desktop_control ? t('mh.shares.svc.control') : '', p.files_read && p.files_write ? t('mh.shares.svc.filesRw') : p.files_read ? t('mh.shares.svc.filesRo') : '', p.ssh ? (s.ssh_account ? t('mh.shares.svc.sshAs', { account: s.ssh_account }) : 'SSH') : '', ...(Array.isArray(s.tcp_ports) ? s.tcp_ports : []).map(port => `TCP ${port}`)].filter(Boolean).join(' · ') }
 const RECORD_STATE_KEYS = { 'Revoked': 'mh.shares.record.revoked', 'Expired': 'mh.shares.record.expired', 'Unrevoked / unexpired': 'mh.shares.record.live' } as const
 function recordStateLabel(state: keyof typeof RECORD_STATE_KEYS) { return t(RECORD_STATE_KEYS[state]) }
 async function create() {

@@ -28,7 +28,7 @@
 
     <component
       :is="SuperAdminScopeBar"
-      v-if="showScopeBar"
+      v-if="showScopeBar && !embeddedInMonitoring"
       :user-id="scopeUserId"
       :agent-id="scopeAgentId"
       @update:user-id="(v: string | null) => (scopeUserId = v)"
@@ -225,15 +225,18 @@ import {
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
+import { useDesktopContext } from '@/composables/useDesktopContext'
 
 const props = defineProps<{ tenantId?: string }>()
 const route = useRoute()
 const auth = useAuthStore()
 const tenantStore = useTenantStore()
 const agentStore = useAgentStore()
-const { t } = useI18n()
+const desktopCtx = useDesktopContext()
+const { t, te } = useI18n()
 
 const showScopeBar = computed(() => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace)
+const embeddedInMonitoring = computed(() => route.name === 'monitoring-alerts')
 const SuperAdminScopeBar = isSuperAdminBuildEnabled()
   ? defineAsyncComponent(() => import('@/components/workspace/SuperAdminScopeBar.vue'))
   : null
@@ -251,7 +254,9 @@ const scopeUserId = ref<string | null>(resolveScopeUser(route.query as Record<st
 const scopeAgentId = ref<string | null>(resolveScopeAgent(route.query as Record<string, unknown>))
 
 const effectiveTenantId = computed(
-  () => props.tenantId || String(route.params.tenantId || tenantStore.current?.id || ''),
+  () =>
+    props.tenantId ||
+    String(route.params.tenantId || tenantStore.current?.id || desktopCtx.desktopTenantId.value || ''),
 )
 
 const rules = ref<AlertRule[]>([])
@@ -319,7 +324,8 @@ const kindChoices = computed<Array<{ value: AlertRuleKind; title: string }>>(() 
 ])
 
 function kindLabel(kind: AlertRuleKind): string {
-  return t(`mh.alerts.kinds.${kind}`)
+  const key = `mh.alerts.kinds.${kind}`
+  return te(key) ? t(key) : String(kind)
 }
 
 function severityColor(sev: string): string {

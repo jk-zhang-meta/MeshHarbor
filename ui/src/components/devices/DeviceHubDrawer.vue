@@ -46,7 +46,7 @@
           color="primary"
           size="small"
           prepend-icon="mdi-shield-lock-outline"
-          :to="`/tenant/${effectiveTenantId}/vpn/device/${device.id}`"
+          :to="`/tenant/${effectiveTenantId}/devices/${device.id}/vpn`"
           data-testid="device-hub-vpn"
         >
           {{ t('nav.vpn') }}

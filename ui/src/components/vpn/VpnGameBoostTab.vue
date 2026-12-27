@@ -531,7 +531,7 @@ const props = withDefaults(
   },
 )
 
-const { t, locale } = useI18n()
+const { t, te, locale } = useI18n()
 const loading = ref(false)
 const saving = ref(false)
 const probing = ref(false)
@@ -1030,16 +1030,26 @@ const rttDeltaText = computed(() => {
   return t('mh.vpn.gameBoost.rttImproved', { ms: diff })
 })
 
+function normalizeNatKey(raw?: string | null): string {
+  const s = String(raw || '').trim().toLowerCase()
+  if (!s) return 'unknown'
+  if (s === 'nat-a' || s === 'nat_a' || s === 'open' || s === 'full_cone') return 'full_cone'
+  if (s === 'nat-b' || s === 'nat_b' || s === 'restricted' || s === 'moderate') return 'restricted'
+  if (s === 'nat-c' || s === 'nat_c' || s === 'port_restricted') return 'port_restricted'
+  if (s === 'nat-d' || s === 'nat_d' || s === 'symmetric' || s === 'strict') return 'symmetric'
+  return s
+}
+
 const natDisplayLabel = computed(() => {
   const tel = config.value.telemetry
   if (tel?.nat_label && tel.nat_label.trim()) return tel.nat_label.trim()
-  const nat = tel?.nat_type
-  if (!nat) return t('mh.vpn.gameBoost.nat.unknown')
-  return t(`mh.vpn.gameBoost.nat.${nat}`)
+  const key = normalizeNatKey(tel?.nat_type)
+  const i18nKey = `mh.vpn.gameBoost.nat.${key}`
+  return te(i18nKey) ? t(i18nKey) : (tel?.nat_type || t('mh.vpn.gameBoost.nat.unknown'))
 })
 
 const natBadgeColor = computed(() => {
-  const nat = config.value.telemetry?.nat_type
+  const nat = normalizeNatKey(config.value.telemetry?.nat_type)
   if (nat === 'full_cone') return 'success'
   if (nat === 'restricted' || nat === 'port_restricted') return 'warning'
   if (nat === 'symmetric') return 'error'

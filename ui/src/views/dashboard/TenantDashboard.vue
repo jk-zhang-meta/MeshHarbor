@@ -111,24 +111,35 @@
           </v-card-text>
         </v-card>
       </v-col>
-      <v-col cols="12" sm="6" md="3">
-        <v-card :to="`/tenant/${tenantId}/admin/members`" hover>
+      <v-col v-if="caps.has('network')" cols="12" sm="6" md="3">
+        <v-card :to="`/tenant/${tenantId}/vpn`" hover data-testid="dash-vpn-tile">
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-account-group</v-icon></span>
-            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.membersRoles') }}</span>
+            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-shield-lock-outline</v-icon></span>
+            <span class="text-subtitle-1 font-weight-medium">{{ t('nav.vpn') }}</span>
             <div class="text-body-2 text-medium-emphasis mt-1">
-              {{ t('mh.dash.membersHint') }}
+              {{ t('mh.vpn.subtitle') }}
             </div>
           </v-card-text>
         </v-card>
       </v-col>
-      <v-col v-if="canInvite" cols="12" sm="6" md="3">
-        <v-card :to="`/tenant/${tenantId}/invites`" hover>
+      <v-col v-if="caps.has('fleet')" cols="12" sm="6" md="3">
+        <v-card :to="`/tenant/${tenantId}/sharing`" hover data-testid="dash-sharing-tile">
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-email-plus</v-icon></span>
-            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.invites') }}</span>
+            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-share-variant-outline</v-icon></span>
+            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.nav.sharing') }}</span>
             <div class="text-body-2 text-medium-emphasis mt-1">
-              {{ t('mh.dash.invitesHint') }}
+              {{ t('mh.sharing.subtitle') }}
+            </div>
+          </v-card-text>
+        </v-card>
+      </v-col>
+      <v-col v-if="auth.isSuperAdminWorkspace" cols="12" sm="6" md="3">
+        <v-card to="/accounts" hover>
+          <v-card-text>
+            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-account-group</v-icon></span>
+            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.nav.accounts') }}</span>
+            <div class="text-body-2 text-medium-emphasis mt-1">
+              {{ t('mh.accounts.subtitle') }}
             </div>
           </v-card-text>
         </v-card>
@@ -140,6 +151,7 @@
 <script setup lang="ts">
 import { computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { useAgentStore } from '@/stores/agents'
 import { useTunnelClientStore } from '@/stores/tunnelClients'
@@ -155,6 +167,7 @@ const { t } = useI18n()
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 const tenantStore = useTenantStore()
 const agentStore = useAgentStore()
 const tunnelClientStore = useTunnelClientStore()

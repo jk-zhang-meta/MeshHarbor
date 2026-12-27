@@ -3,6 +3,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { api } from '@/api/client'
+import { currentBuildTarget, isTauriRuntime } from '@/platform'
 import { BUILT_MODULES, DEFAULT_OFF, isModuleId, type ModuleId } from '@/modules/registry'
 
 /** `GET /api/capabilities` (FR-69 D10) — unauthenticated, one request per page load. */
@@ -71,6 +72,13 @@ export const useCapabilitiesStore = defineStore('capabilities', () => {
   /** Fetch once; concurrent callers share the request. Never throws. */
   function load(): Promise<void> {
     if (loaded.value) return Promise.resolve()
+    if (currentBuildTarget() === 'desktop' || isTauriRuntime()) {
+      modules.value = [...BUILT_MODULES]
+      compiled.value = [...BUILT_MODULES]
+      loaded.value = true
+      failed.value = false
+      return Promise.resolve()
+    }
     if (inflight) return inflight
     inflight = api
       .get<ServerCapabilities>('/capabilities')

@@ -91,6 +91,53 @@ export function verifyDesktopBundle(distDir) {
       }
     }
   }
+  const indexPath = join(distDir, 'index.html')
+  if (!existsSync(indexPath)) {
+    violations.push({ file: 'index.html', marker: 'missing:index.html' })
+  } else {
+    const indexHtml = readFileSync(indexPath, 'utf8')
+    if (!indexHtml.includes('<script') || !indexHtml.includes('assets/')) {
+      violations.push({ file: 'index.html', marker: 'placeholder_or_missing_script_assets' })
+    }
+  }
+  const hasAnyJs = files.some((f) => /\.(js|mjs|cjs)$/i.test(f))
+  if (!hasAnyJs) {
+    violations.push({ file: 'assets/', marker: 'missing:js_bundle' })
+  }
+  const metaCubeCss = files.find((f) => /assets[\\/]+MetaCubeVpnWorkspace-[^\\/]+\.css$/.test(f))
+  if (metaCubeCss) {
+    const cssName = metaCubeCss.slice(distDir.length + 1).replace(/\\/g, '/')
+    const entryJs = files.find((f) => /assets[\\/]+index-[^\\/]+\.js$/.test(f))
+    if (entryJs) {
+      const entryText = readFileSync(entryJs, 'utf8')
+      const depMatch = entryText.match(/__vite__mapDeps\([^)]*\)/g) || []
+      if (!entryText.includes(cssName) || depMatch.length === 0) {
+        violations.push({ file: entryJs.slice(distDir.length + 1), marker: `missing_css_preload:${cssName}` })
+      }
+      // Verify that DesktopVpnView's own __vite__mapDeps([...]) preload call includes
+      // MetaCubeVpnWorkspace-*.css (prevents Rollup ternary CSS-preload drop).
+      const mapArrayMatch = entryText.match(/__vite__mapDeps[\s\S]{0,60}?m\.f=\[([^\]]+)\]/)
+      const dvCallMatch = entryText.match(
+        /import\("\.\/DesktopVpnView-[^"]+\.js"\),\s*__vite__mapDeps\(\[([0-9,\s]+)\]\)/,
+      )
+      if (mapArrayMatch && dvCallMatch) {
+        const deps = mapArrayMatch[1].split(',').map((s) => s.trim().replace(/^"|"$/g, ''))
+        const cssIdx = deps.indexOf(cssName)
+        const dvIdxs = dvCallMatch[1].split(',').map((s) => Number(s.trim()))
+        if (cssIdx === -1 || !dvIdxs.includes(cssIdx)) {
+          violations.push({
+            file: entryJs.slice(distDir.length + 1),
+            marker: `desktop_vpn_missing_css_preload:${cssName}`,
+          })
+        }
+      } else {
+        violations.push({
+          file: entryJs.slice(distDir.length + 1),
+          marker: 'desktop_vpn_unwrapped_dynamic_import',
+        })
+      }
+    }
+  }
   return {
     ok: violations.length === 0 && files.length > 0,
     scannedFiles: files.length,
