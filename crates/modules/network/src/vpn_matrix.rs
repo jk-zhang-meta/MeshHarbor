@@ -53,7 +53,7 @@ use crate::vpn::{
 
 const VPN_MATRIX_DDL: &str = include_str!("../../../db/migrations/0010_vpn_matrix.sql");
 const VPN_FABRIC_OVERRIDES_DDL: &str =
-    include_str!("../../../db/migrations/0011_vpn_fabric_overrides.sql");
+    include_str!("../../../db/migrations/0012_vpn_fabric_overrides.sql");
 const SEALED_TOKEN_PREFIX: &str = "enc:v1:";
 const SEAL_KEY_CONTEXT: &str = "meshharbor vpn subscription token seal v1";
 const MAX_USAGE_BATCH_LEN: usize = 2048;
