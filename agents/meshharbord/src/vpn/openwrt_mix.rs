@@ -32,7 +32,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
@@ -41,13 +41,103 @@ pub const TPROXY_UDP_PORT: u16 = 7893;
 pub const DEFAULT_DNS_PORT: u16 = 1053;
 pub const TPROXY_FWMARK: u32 = 0x1ed4;
 pub const TPROXY_ROUTE_TABLE: u32 = 100;
+pub const TPROXY_IPV6_ROUTE_TABLE: u32 = 101;
 pub const BYPASS_SO_MARK: u32 = 0x1ed8;
+pub const DEFAULT_TUN_DEVICE: &str = "utun";
 
 pub const RECONCILE_SCRIPT_PATH: &str = "/tmp/meshharbor/gateway-reconcile.sh";
 pub const CLEANUP_SCRIPT_PATH: &str = "/tmp/meshharbor/gateway-cleanup.sh";
 pub const FIREWALL_LOCK_DIR: &str = "/tmp/meshharbor/gateway-fw.lock";
 pub const NFT_TABLE_NAME: &str = "mh_vpn_mix";
+pub const NFT_TABLE_IPV6_NAME: &str = "mh_vpn_mix6";
 pub const NFT_STAGED_PATH: &str = "/tmp/meshharbor/gateway-staged.nft";
+
+/// UDP transparent interception mode for `router_mix`:
+/// - `Tproxy`: native kernel `xt_TPROXY` + `ip route replace local 0.0.0.0/0 dev lo table 100`
+/// - `TunMark`: ShellCrash Mix fallback for kernels without `xt_TPROXY` (e.g. OpenWrt 18.06 / XiaoQiang):
+///   `mangle` `MARK 0x1ed4` + `ip rule fwmark 0x1ed4 lookup 100` + `ip route replace default dev utun table 100`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RouterUdpMode {
+    #[default]
+    Tproxy,
+    TunMark,
+}
+
+impl RouterUdpMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tproxy => "tproxy",
+            Self::TunMark => "tun_mark",
+        }
+    }
+}
+
+/// Pure parser for `/proc/net/ip_tables_targets` or `/proc/net/ip6_tables_targets`.
+pub fn parse_iptables_targets_has_tproxy(content: &str) -> bool {
+    content.lines().any(|line| line.trim() == "TPROXY")
+}
+
+/// Probe whether the running Linux kernel supports the IPv4 `xt_TPROXY` target.
+pub fn kernel_supports_ipv4_tproxy() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/net/ip_tables_targets")
+            .ok()
+            .is_some_and(|s| parse_iptables_targets_has_tproxy(&s))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Probe whether the running Linux kernel supports the IPv6 `ip6t_TPROXY` target.
+pub fn kernel_supports_ipv6_tproxy() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/net/ip6_tables_targets")
+            .ok()
+            .is_some_and(|s| parse_iptables_targets_has_tproxy(&s))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn sanitize_tun_device(raw: &str) -> String {
+    let s = raw.trim();
+    if !s.is_empty()
+        && s.len() <= 15
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        s.to_string()
+    } else {
+        DEFAULT_TUN_DEVICE.to_string()
+    }
+}
+
+/// Effective IPv6 firewall strategy resolved from `OpenWrtMixConfig::ipv6_policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouterIpv6FirewallMode {
+    /// Legacy default (unset `ipv6_policy`): IPv4-only firewall rules.
+    LegacyUnset,
+    /// Full IPv6 transparent proxy (`mh_vpn6_dns`, `mh_vpn6_tcp`, `mh_vpn6_udp` + table 101).
+    DualStack,
+    /// IPv6 DNS hijack `:53 -> :dns_port` + forwarded raw ISP IPv6 leak guard (`mh_vpn6_leak`).
+    DnsHijackAndLeakGuard,
+}
+
+fn resolve_ipv6_firewall_mode(policy: &str) -> RouterIpv6FirewallMode {
+    match policy.trim().to_ascii_lowercase().as_str() {
+        "" => RouterIpv6FirewallMode::LegacyUnset,
+        "dual_stack" | "dual-stack" | "proxy" => RouterIpv6FirewallMode::DualStack,
+        "disable" | "disabled" | "prefer_ipv4" | "prefer-ipv4" | "allow_direct"
+        | "block_on_v4_only" => RouterIpv6FirewallMode::DnsHijackAndLeakGuard,
+        _ => RouterIpv6FirewallMode::LegacyUnset,
+    }
+}
 
 #[cfg(any(target_os = "linux", test))]
 const NFT_BIN_CANDIDATES: &[&str] = &["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
@@ -267,12 +357,15 @@ pub fn resolve_lan_interfaces_for_host(configured: &[String]) -> anyhow::Result<
 }
 
 /// Validate an [`OpenWrtMixConfig`] before applying firewall rules.
-/// Fails closed if `lan_interfaces` is empty or unsupported IPv6 device CIDRs are present.
+/// Fails closed if `lan_interfaces` is empty or unsupported IPv6 device CIDRs are present
+/// while IPv6 dual-stack mode is not enabled.
 pub fn validate_mix_config_for_apply(cfg: &OpenWrtMixConfig) -> anyhow::Result<()> {
     if sanitize_lan_interfaces(&cfg.lan_interfaces).is_empty() {
         anyhow::bail!("{EMPTY_LAN_IFACES_ERROR}");
     }
-    if !cfg.device_ipv6_cidrs.is_empty() {
+    if !cfg.device_ipv6_cidrs.is_empty()
+        && resolve_ipv6_firewall_mode(&cfg.ipv6_policy) != RouterIpv6FirewallMode::DualStack
+    {
         anyhow::bail!(
             "IPv6 router device CIDRs ({}) are not yet supported by IPv4 router firewall rules",
             cfg.device_ipv6_cidrs.join(", ")
@@ -337,6 +430,101 @@ fn sanitize_ipv4_cidrs(raw: &[String]) -> Vec<String> {
     out
 }
 
+fn sanitize_ipv6_cidrs(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::new();
+    for item in raw {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let norm = if let Some((ip_s, pfx_s)) = s.split_once('/') {
+            let Ok(ip) = ip_s.parse::<Ipv6Addr>() else {
+                continue;
+            };
+            let Ok(pfx) = pfx_s.parse::<u8>() else {
+                continue;
+            };
+            if pfx > 128 {
+                continue;
+            }
+            format!("{ip}/{pfx}")
+        } else {
+            let Ok(ip) = s.parse::<Ipv6Addr>() else {
+                continue;
+            };
+            format!("{ip}/128")
+        };
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Combine legacy global device MAC/CIDR lists with explicit per-client `router_lan_policy`
+/// `direct` and `proxy`/`group`/`game_nat_a` rules cleanly.
+fn resolve_effective_client_lists(
+    cfg: &OpenWrtMixConfig,
+) -> (
+    Vec<String>, // direct_macs (always bypass)
+    Vec<String>, // direct_v4
+    Vec<String>, // direct_v6
+    Vec<String>, // policy_macs (for Bypass or ProxyOnly)
+    Vec<String>, // policy_v4
+    Vec<String>, // policy_v6
+) {
+    let direct_macs = sanitize_macs(&cfg.direct_client_macs);
+    let direct_v4 = sanitize_ipv4_cidrs(&cfg.direct_client_ipv4_cidrs);
+    let direct_v6 = sanitize_ipv6_cidrs(&cfg.direct_client_ipv6_cidrs);
+
+    let proxy_macs = sanitize_macs(&cfg.proxy_client_macs);
+    let proxy_v4 = sanitize_ipv4_cidrs(&cfg.proxy_client_ipv4_cidrs);
+    let proxy_v6 = sanitize_ipv6_cidrs(&cfg.proxy_client_ipv6_cidrs);
+
+    let mut policy_macs = sanitize_macs(&cfg.device_macs);
+    let mut policy_v4 = sanitize_ipv4_cidrs(&cfg.device_ipv4_cidrs);
+    let mut policy_v6 = sanitize_ipv6_cidrs(&cfg.device_ipv6_cidrs);
+
+    match cfg.device_policy {
+        LanDevicePolicy::ProxyOnly => {
+            // Explicit per-client Proxy/Group/GameNatA entries join the ProxyOnly allowlist
+            // unless overridden by a Direct rule.
+            for m in proxy_macs {
+                if !direct_macs.contains(&m) && !policy_macs.contains(&m) {
+                    policy_macs.push(m);
+                }
+            }
+            for c in proxy_v4 {
+                if !direct_v4.contains(&c) && !policy_v4.contains(&c) {
+                    policy_v4.push(c);
+                }
+            }
+            for c in proxy_v6 {
+                if !direct_v6.contains(&c) && !policy_v6.contains(&c) {
+                    policy_v6.push(c);
+                }
+            }
+        }
+        LanDevicePolicy::Bypass => {
+            // Explicit per-client Proxy/Group/GameNatA entries override a global Bypass entry.
+            policy_macs.retain(|m| !proxy_macs.contains(m));
+            policy_v4.retain(|c| !proxy_v4.contains(c));
+            policy_v6.retain(|c| !proxy_v6.contains(c));
+        }
+        LanDevicePolicy::All => {}
+    }
+
+    (
+        direct_macs,
+        direct_v4,
+        direct_v6,
+        policy_macs,
+        policy_v4,
+        policy_v6,
+    )
+}
+
 fn emit_nft_nat_payload(
     s: &mut String,
     cfg: &OpenWrtMixConfig,
@@ -388,11 +576,90 @@ fn emit_nft_mangle_payload(
     if has_cn_set {
         let _ = writeln!(s, "{indent}ip daddr @mh_cn_ip return");
     }
+    match cfg.udp_mode {
+        RouterUdpMode::Tproxy => {
+            let _ = writeln!(
+                s,
+                "{indent}meta l4proto udp tproxy ip to 127.0.0.1:{} meta mark set 0x{TPROXY_FWMARK:x}",
+                cfg.udp_tproxy_port
+            );
+        }
+        RouterUdpMode::TunMark => {
+            let _ = writeln!(
+                s,
+                "{indent}meta l4proto udp meta mark set 0x{TPROXY_FWMARK:x}"
+            );
+        }
+    }
+}
+
+fn emit_nft6_nat_payload(
+    s: &mut String,
+    cfg: &OpenWrtMixConfig,
+    has_cn6_set: bool,
+    dual_stack: bool,
+    indent: &str,
+) {
+    if cfg.dns_hijack {
+        let _ = writeln!(s, "{indent}udp dport 53 redirect to :{}", cfg.dns_port);
+        let _ = writeln!(s, "{indent}tcp dport 53 redirect to :{}", cfg.dns_port);
+    }
+    if !dual_stack {
+        return;
+    }
+    let _ = writeln!(s, "{indent}fib daddr type local return");
+    for cidr in HARD_BYPASS_IPV6_CIDRS {
+        let _ = writeln!(s, "{indent}ip6 daddr {cidr} return");
+    }
+    for ip in &cfg.bypass_ips {
+        if let IpAddr::V6(v6) = ip {
+            let _ = writeln!(s, "{indent}ip6 daddr {v6}/128 return");
+        }
+    }
+    if has_cn6_set {
+        let _ = writeln!(s, "{indent}ip6 daddr @mh_cn_ip6 return");
+    }
     let _ = writeln!(
         s,
-        "{indent}meta l4proto udp tproxy ip to 127.0.0.1:{} meta mark set 0x{TPROXY_FWMARK:x}",
-        cfg.udp_tproxy_port
+        "{indent}meta l4proto tcp redirect to :{}",
+        cfg.tcp_redirect_port
     );
+}
+
+fn emit_nft6_mangle_payload(
+    s: &mut String,
+    cfg: &OpenWrtMixConfig,
+    has_cn6_set: bool,
+    indent: &str,
+) {
+    let _ = writeln!(s, "{indent}fib daddr type local return");
+    let _ = writeln!(s, "{indent}udp dport 53 return");
+    for cidr in HARD_BYPASS_IPV6_CIDRS {
+        let _ = writeln!(s, "{indent}ip6 daddr {cidr} return");
+    }
+    for ip in &cfg.bypass_ips {
+        if let IpAddr::V6(v6) = ip {
+            let _ = writeln!(s, "{indent}ip6 daddr {v6}/128 return");
+        }
+    }
+    if has_cn6_set {
+        let _ = writeln!(s, "{indent}ip6 daddr @mh_cn_ip6 return");
+    }
+    match cfg.ipv6_udp_mode {
+        RouterUdpMode::Tproxy => {
+            let _ = writeln!(
+                s,
+                "{indent}meta l4proto udp tproxy ip6 to [::1]:{} meta mark set 0x{TPROXY_FWMARK:x}",
+                cfg.udp_tproxy_port
+            );
+        }
+        RouterUdpMode::TunMark => {
+            let _ = writeln!(
+                s,
+                "{indent}meta l4proto udp meta mark set 0x{TPROXY_FWMARK:x}"
+            );
+        }
+    }
 }
 
 fn format_nft_iifname_set(ifaces: &[String]) -> String {
@@ -427,8 +694,8 @@ fn format_nft_iifname_set(ifaces: &[String]) -> String {
 /// - Deliberately EXCLUDES Fake-IP `198.18.0.0/15` from bypass so Fake-IP flows intercept cleanly.
 pub fn render_nftables_rules(cfg: &OpenWrtMixConfig) -> String {
     let lan_ifaces = sanitize_lan_interfaces(&cfg.lan_interfaces);
-    let macs = sanitize_macs(&cfg.device_macs);
-    let cidrs = sanitize_ipv4_cidrs(&cfg.device_ipv4_cidrs);
+    let (direct_macs, direct_v4, direct_v6, macs, cidrs, cidrs_v6) =
+        resolve_effective_client_lists(cfg);
     let no_lan_ifaces = lan_ifaces.is_empty();
     let empty_proxy_only =
         cfg.device_policy == LanDevicePolicy::ProxyOnly && macs.is_empty() && cidrs.is_empty();
@@ -459,6 +726,21 @@ pub fn render_nftables_rules(cfg: &OpenWrtMixConfig) -> String {
             first = false;
         }
         let _ = writeln!(s, " }}");
+        let _ = writeln!(s, "    }}");
+    }
+
+    if !intercept_disabled && !direct_macs.is_empty() {
+        let _ = writeln!(s, "    set mh_direct_mac {{");
+        let _ = writeln!(s, "        type ether_addr");
+        let _ = writeln!(s, "        elements = {{ {} }}", direct_macs.join(", "));
+        let _ = writeln!(s, "    }}");
+    }
+    if !intercept_disabled && !direct_v4.is_empty() {
+        let _ = writeln!(s, "    set mh_direct_ipv4 {{");
+        let _ = writeln!(s, "        type ipv4_addr");
+        let _ = writeln!(s, "        flags interval");
+        let _ = writeln!(s, "        auto-merge");
+        let _ = writeln!(s, "        elements = {{ {} }}", direct_v4.join(", "));
         let _ = writeln!(s, "    }}");
     }
 
@@ -509,6 +791,12 @@ pub fn render_nftables_rules(cfg: &OpenWrtMixConfig) -> String {
         );
         let _ = writeln!(s, "        udp sport {{ 67, 68 }} udp dport {{ 67, 68 }} return");
         let _ = writeln!(s, "        tcp dport 22 return");
+        if !intercept_disabled && !direct_macs.is_empty() {
+            let _ = writeln!(s, "        ether saddr @mh_direct_mac return");
+        }
+        if !intercept_disabled && !direct_v4.is_empty() {
+            let _ = writeln!(s, "        ip saddr @mh_direct_ipv4 return");
+        }
         match cfg.device_policy {
             LanDevicePolicy::All => {
                 emit_nft_nat_payload(&mut s, cfg, has_cn_set, "        ");
@@ -545,7 +833,7 @@ pub fn render_nftables_rules(cfg: &OpenWrtMixConfig) -> String {
     }
     let _ = writeln!(s, "    }}");
 
-    // 2. MANGLE PREROUTING (UDP TPROXY) — ONLY emitted when udp_tproxy_enabled is true!
+    // 2. MANGLE PREROUTING (UDP TPROXY or MARK -> utun) — ONLY emitted when udp_tproxy_enabled is true!
     if cfg.udp_tproxy_enabled {
         let _ = writeln!(s, "    chain prerouting_mangle {{");
         let _ = writeln!(s, "        type filter hook prerouting priority mangle; policy accept;");
@@ -565,6 +853,12 @@ pub fn render_nftables_rules(cfg: &OpenWrtMixConfig) -> String {
                 format_nft_iifname_set(&lan_ifaces)
             );
             let _ = writeln!(s, "        udp sport {{ 67, 68 }} udp dport {{ 67, 68 }} return");
+            if !intercept_disabled && !direct_macs.is_empty() {
+                let _ = writeln!(s, "        ether saddr @mh_direct_mac return");
+            }
+            if !intercept_disabled && !direct_v4.is_empty() {
+                let _ = writeln!(s, "        ip saddr @mh_direct_ipv4 return");
+            }
             match cfg.device_policy {
                 LanDevicePolicy::All => {
                     emit_nft_mangle_payload(&mut s, cfg, has_cn_set, "        ");
@@ -607,18 +901,177 @@ pub fn render_nftables_rules(cfg: &OpenWrtMixConfig) -> String {
     }
 
     let _ = writeln!(s, "}}");
+
+    // 3. Optional IPv6 table (`table ip6 mh_vpn_mix6`) when ipv6_policy is configured.
+    let ipv6_mode = resolve_ipv6_firewall_mode(&cfg.ipv6_policy);
+    if ipv6_mode != RouterIpv6FirewallMode::LegacyUnset && !no_lan_ifaces {
+        let dual_stack = ipv6_mode == RouterIpv6FirewallMode::DualStack;
+        let empty_v6_proxy_only = cfg.device_policy == LanDevicePolicy::ProxyOnly
+            && macs.is_empty()
+            && cidrs_v6.is_empty();
+        let has_cn6_set = !empty_v6_proxy_only && cfg.cn_bypass;
+        let _ = writeln!(s, "add table ip6 {NFT_TABLE_IPV6_NAME}");
+        let _ = writeln!(s, "delete table ip6 {NFT_TABLE_IPV6_NAME}");
+        let _ = writeln!(s, "table ip6 {NFT_TABLE_IPV6_NAME} {{");
+        if has_cn6_set {
+            let _ = writeln!(s, "    set mh_cn_ip6 {{");
+            let _ = writeln!(s, "        type ipv6_addr");
+            let _ = writeln!(s, "        flags interval");
+            let _ = writeln!(s, "        auto-merge");
+            let _ = writeln!(s, "        elements = {{ {} }}", CN_IPV6_CIDRS.join(", "));
+            let _ = writeln!(s, "    }}");
+        }
+        if !empty_v6_proxy_only && !direct_macs.is_empty() {
+            let _ = writeln!(s, "    set mh_direct_mac {{");
+            let _ = writeln!(s, "        type ether_addr");
+            let _ = writeln!(s, "        elements = {{ {} }}", direct_macs.join(", "));
+            let _ = writeln!(s, "    }}");
+        }
+        if !empty_v6_proxy_only && !direct_v6.is_empty() {
+            let _ = writeln!(s, "    set mh_direct_ipv6 {{");
+            let _ = writeln!(s, "        type ipv6_addr");
+            let _ = writeln!(s, "        flags interval");
+            let _ = writeln!(s, "        auto-merge");
+            let _ = writeln!(s, "        elements = {{ {} }}", direct_v6.join(", "));
+            let _ = writeln!(s, "    }}");
+        }
+        let needs_v6_dev_sets = !empty_v6_proxy_only
+            && matches!(cfg.device_policy, LanDevicePolicy::Bypass | LanDevicePolicy::ProxyOnly);
+        if needs_v6_dev_sets && !macs.is_empty() {
+            let _ = writeln!(s, "    set mh_dev_mac {{");
+            let _ = writeln!(s, "        type ether_addr");
+            let _ = writeln!(s, "        elements = {{ {} }}", macs.join(", "));
+            let _ = writeln!(s, "    }}");
+        }
+        if needs_v6_dev_sets && !cidrs_v6.is_empty() {
+            let _ = writeln!(s, "    set mh_dev_ipv6 {{");
+            let _ = writeln!(s, "        type ipv6_addr");
+            let _ = writeln!(s, "        flags interval");
+            let _ = writeln!(s, "        auto-merge");
+            let _ = writeln!(s, "        elements = {{ {} }}", cidrs_v6.join(", "));
+            let _ = writeln!(s, "    }}");
+        }
+
+        if dual_stack || cfg.dns_hijack {
+            let _ = writeln!(s, "    chain prerouting_nat {{");
+            let _ = writeln!(s, "        type nat hook prerouting priority dstnat; policy accept;");
+            let _ = writeln!(s, "        meta mark 0x{BYPASS_SO_MARK:x} return");
+            let _ = writeln!(s, "        iifname \"lo\" return");
+            let _ = writeln!(s, "        ip6 daddr ::1/128 return");
+            let _ = writeln!(
+                s,
+                "        iifname != {} return",
+                format_nft_iifname_set(&lan_ifaces)
+            );
+            let _ = writeln!(s, "        udp sport {{ 546, 547 }} udp dport {{ 546, 547 }} return");
+            let _ = writeln!(s, "        tcp dport 22 return");
+            if !empty_v6_proxy_only && !direct_macs.is_empty() {
+                let _ = writeln!(s, "        ether saddr @mh_direct_mac return");
+            }
+            if !empty_v6_proxy_only && !direct_v6.is_empty() {
+                let _ = writeln!(s, "        ip6 saddr @mh_direct_ipv6 return");
+            }
+            if !empty_v6_proxy_only {
+                if cfg.device_policy == LanDevicePolicy::Bypass {
+                    if !macs.is_empty() {
+                        let _ = writeln!(s, "        ether saddr @mh_dev_mac return");
+                    }
+                    if !cidrs_v6.is_empty() {
+                        let _ = writeln!(s, "        ip6 saddr @mh_dev_ipv6 return");
+                    }
+                }
+                emit_nft6_nat_payload(&mut s, cfg, has_cn6_set, dual_stack, "        ");
+            } else {
+                let _ = writeln!(s, "        return");
+            }
+            let _ = writeln!(s, "    }}");
+        }
+
+        if dual_stack && cfg.udp_tproxy_enabled && !empty_v6_proxy_only {
+            let _ = writeln!(s, "    chain prerouting_mangle {{");
+            let _ = writeln!(s, "        type filter hook prerouting priority mangle; policy accept;");
+            let _ = writeln!(s, "        meta mark 0x{BYPASS_SO_MARK:x} return");
+            let _ = writeln!(s, "        iifname \"lo\" return");
+            let _ = writeln!(s, "        ip6 daddr ::1/128 return");
+            let _ = writeln!(
+                s,
+                "        iifname != {} return",
+                format_nft_iifname_set(&lan_ifaces)
+            );
+            let _ = writeln!(s, "        udp sport {{ 546, 547 }} udp dport {{ 546, 547 }} return");
+            if !direct_macs.is_empty() {
+                let _ = writeln!(s, "        ether saddr @mh_direct_mac return");
+            }
+            if !direct_v6.is_empty() {
+                let _ = writeln!(s, "        ip6 saddr @mh_direct_ipv6 return");
+            }
+            if cfg.device_policy == LanDevicePolicy::Bypass {
+                if !macs.is_empty() {
+                    let _ = writeln!(s, "        ether saddr @mh_dev_mac return");
+                }
+                if !cidrs_v6.is_empty() {
+                    let _ = writeln!(s, "        ip6 saddr @mh_dev_ipv6 return");
+                }
+            }
+            emit_nft6_mangle_payload(&mut s, cfg, has_cn6_set, "        ");
+            let _ = writeln!(s, "    }}");
+        } else if !dual_stack && !empty_v6_proxy_only {
+            // Leak guard: prevent raw ISP IPv6 forwarding leak when ipv6_policy is disable/prefer_ipv4.
+            let _ = writeln!(s, "    chain forward_leak_guard {{");
+            let _ = writeln!(s, "        type filter hook forward priority filter; policy accept;");
+            let _ = writeln!(s, "        meta mark 0x{BYPASS_SO_MARK:x} return");
+            let _ = writeln!(
+                s,
+                "        iifname != {} return",
+                format_nft_iifname_set(&lan_ifaces)
+            );
+            let _ = writeln!(s, "        meta l4proto icmpv6 return");
+            if !direct_macs.is_empty() {
+                let _ = writeln!(s, "        ether saddr @mh_direct_mac return");
+            }
+            if !direct_v6.is_empty() {
+                let _ = writeln!(s, "        ip6 saddr @mh_direct_ipv6 return");
+            }
+            if cfg.device_policy == LanDevicePolicy::Bypass {
+                if !macs.is_empty() {
+                    let _ = writeln!(s, "        ether saddr @mh_dev_mac return");
+                }
+                if !cidrs_v6.is_empty() {
+                    let _ = writeln!(s, "        ip6 saddr @mh_dev_ipv6 return");
+                }
+            }
+            for cidr in HARD_BYPASS_IPV6_CIDRS {
+                let _ = writeln!(s, "        ip6 daddr {cidr} return");
+            }
+            if has_cn6_set {
+                let _ = writeln!(s, "        ip6 daddr @mh_cn_ip6 return");
+            }
+            let _ = writeln!(s, "        reject with icmpx type admin-prohibited");
+            let _ = writeln!(s, "    }}");
+        }
+        let _ = writeln!(s, "}}");
+    }
+
     s
 }
 
 /// Render a lock-serialized POSIX `/bin/sh` reconciler for OpenWrt `fw4` native `nftables`.
 pub fn render_nftables_reconcile_script(cfg: &OpenWrtMixConfig) -> String {
     let lan_ifaces = sanitize_lan_interfaces(&cfg.lan_interfaces);
-    let macs = sanitize_macs(&cfg.device_macs);
-    let cidrs = sanitize_ipv4_cidrs(&cfg.device_ipv4_cidrs);
+    let (_, _, _, macs, cidrs, cidrs_v6) = resolve_effective_client_lists(cfg);
+    let tun_dev = sanitize_tun_device(&cfg.tun_device);
     let empty_proxy_only =
         cfg.device_policy == LanDevicePolicy::ProxyOnly && macs.is_empty() && cidrs.is_empty();
     let install_udp_policy_route =
         cfg.udp_tproxy_enabled && !lan_ifaces.is_empty() && !empty_proxy_only;
+    let ipv6_mode = resolve_ipv6_firewall_mode(&cfg.ipv6_policy);
+    let empty_v6_proxy_only = cfg.device_policy == LanDevicePolicy::ProxyOnly
+        && macs.is_empty()
+        && cidrs_v6.is_empty();
+    let install_v6_udp_policy_route = ipv6_mode == RouterIpv6FirewallMode::DualStack
+        && cfg.udp_tproxy_enabled
+        && !lan_ifaces.is_empty()
+        && !empty_v6_proxy_only;
     let nft_rules = render_nftables_rules(cfg);
 
     let mut s = String::with_capacity(nft_rules.len() + 2048);
@@ -689,7 +1142,7 @@ fi"#
     }
     let _ = writeln!(s, "MH_NFT_EOF");
 
-    // Policy routing table 100 ONLY when UDP TPROXY is active
+    // Policy routing table 100 ONLY when IPv4 UDP interception is active
     if install_udp_policy_route {
         let _ = writeln!(
             s,
@@ -701,8 +1154,22 @@ fi"#
         );
         let _ = writeln!(
             s,
-            "ip route replace local 0.0.0.0/0 dev lo table {TPROXY_ROUTE_TABLE}"
+            "ip route flush table {TPROXY_ROUTE_TABLE} 2>/dev/null || true"
         );
+        match cfg.udp_mode {
+            RouterUdpMode::Tproxy => {
+                let _ = writeln!(
+                    s,
+                    "ip route replace local 0.0.0.0/0 dev lo table {TPROXY_ROUTE_TABLE}"
+                );
+            }
+            RouterUdpMode::TunMark => {
+                let _ = writeln!(
+                    s,
+                    "ip route replace default dev {tun_dev} table {TPROXY_ROUTE_TABLE}"
+                );
+            }
+        }
     } else {
         let _ = writeln!(s, "if command -v ip >/dev/null 2>&1; then");
         let _ = writeln!(
@@ -712,6 +1179,47 @@ fi"#
         let _ = writeln!(
             s,
             "    ip route flush table {TPROXY_ROUTE_TABLE} 2>/dev/null || true"
+        );
+        let _ = writeln!(s, "fi");
+    }
+
+    // Policy routing table 101 ONLY when IPv6 dual-stack UDP interception is active
+    if install_v6_udp_policy_route {
+        let _ = writeln!(
+            s,
+            "ip -6 rule del fwmark 0x{TPROXY_FWMARK:x} table {TPROXY_IPV6_ROUTE_TABLE} 2>/dev/null || true"
+        );
+        let _ = writeln!(
+            s,
+            "ip -6 rule add fwmark 0x{TPROXY_FWMARK:x} lookup {TPROXY_IPV6_ROUTE_TABLE}"
+        );
+        let _ = writeln!(
+            s,
+            "ip -6 route flush table {TPROXY_IPV6_ROUTE_TABLE} 2>/dev/null || true"
+        );
+        match cfg.ipv6_udp_mode {
+            RouterUdpMode::Tproxy => {
+                let _ = writeln!(
+                    s,
+                    "ip -6 route replace local ::/0 dev lo table {TPROXY_IPV6_ROUTE_TABLE}"
+                );
+            }
+            RouterUdpMode::TunMark => {
+                let _ = writeln!(
+                    s,
+                    "ip -6 route replace default dev {tun_dev} table {TPROXY_IPV6_ROUTE_TABLE}"
+                );
+            }
+        }
+    } else if ipv6_mode != RouterIpv6FirewallMode::LegacyUnset {
+        let _ = writeln!(s, "if command -v ip >/dev/null 2>&1; then");
+        let _ = writeln!(
+            s,
+            "    ip -6 rule del fwmark 0x{TPROXY_FWMARK:x} table {TPROXY_IPV6_ROUTE_TABLE} 2>/dev/null || true"
+        );
+        let _ = writeln!(
+            s,
+            "    ip -6 route flush table {TPROXY_IPV6_ROUTE_TABLE} 2>/dev/null || true"
         );
         let _ = writeln!(s, "fi");
     }
@@ -821,6 +1329,31 @@ pub const HARD_BYPASS_CIDRS: &[&str] = &[
     "240.0.0.0/4",
 ];
 
+/// Hard non-overridable IPv6 local/ULA/overlay/reserved bypass CIDRs.
+/// Deliberately EXCLUDES Fake-IPv6 `fc00::/16` (covering ULA via `fd00::/8` and
+/// overlay `fd72:6f6f:6d6c::/48`) so IPv6 Fake-IP flows are intercepted cleanly!
+pub const HARD_BYPASS_IPV6_CIDRS: &[&str] = &[
+    "::/128",
+    "::1/128",
+    "fe80::/10",
+    "fd00::/8",
+    "fd72:6f6f:6d6c::/48",
+    "ff00::/8",
+    "::ffff:0:0/96",
+    "100::/64",
+    "2001:db8::/32",
+];
+
+/// China IPv6 ISP CIDRs matching `meshharbor_vpn_core::geoip_cn::is_cn_ipv6`.
+pub const CN_IPV6_CIDRS: &[&str] = &[
+    "2408:8000::/20",
+    "2409:8000::/20",
+    "240e::/20",
+    "2400:3200::/32",
+    "2402:4e00::/32",
+    "2001:da8::/32",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenWrtMixConfig {
     pub tcp_redirect_port: u16,
@@ -838,6 +1371,16 @@ pub struct OpenWrtMixConfig {
     pub udp_tproxy_enabled: bool,
     pub strict_udp: bool,
     pub backend: FirewallBackend,
+    pub udp_mode: RouterUdpMode,
+    pub ipv6_udp_mode: RouterUdpMode,
+    pub tun_device: String,
+    pub ipv6_policy: String,
+    pub direct_client_macs: Vec<String>,
+    pub direct_client_ipv4_cidrs: Vec<String>,
+    pub direct_client_ipv6_cidrs: Vec<String>,
+    pub proxy_client_macs: Vec<String>,
+    pub proxy_client_ipv4_cidrs: Vec<String>,
+    pub proxy_client_ipv6_cidrs: Vec<String>,
 }
 
 impl Default for OpenWrtMixConfig {
@@ -858,6 +1401,91 @@ impl Default for OpenWrtMixConfig {
             udp_tproxy_enabled: true,
             strict_udp: false,
             backend: FirewallBackend::Auto,
+            udp_mode: RouterUdpMode::Tproxy,
+            ipv6_udp_mode: RouterUdpMode::TunMark,
+            tun_device: DEFAULT_TUN_DEVICE.to_string(),
+            ipv6_policy: String::new(),
+            direct_client_macs: Vec::new(),
+            direct_client_ipv4_cidrs: Vec::new(),
+            direct_client_ipv6_cidrs: Vec::new(),
+            proxy_client_macs: Vec::new(),
+            proxy_client_ipv4_cidrs: Vec::new(),
+            proxy_client_ipv6_cidrs: Vec::new(),
+        }
+    }
+}
+
+impl OpenWrtMixConfig {
+    /// Merge stored per-client `router_lan_policy::LanClientRule` entries (`Direct` bypass vs
+    /// `Proxy`/`Group`/`GameNatA`) directly into this firewall configuration.
+    #[cfg(feature = "vpn-client")]
+    pub fn merge_lan_client_rules(
+        &mut self,
+        rules: &[meshharbor_vpn_core::router_lan_policy::LanClientRule],
+    ) {
+        use meshharbor_vpn_core::router_lan_policy::{
+            LanPolicyAction, normalize_lan_mac, validate_lan_ip,
+        };
+
+        for rule in rules {
+            if !rule.enabled {
+                continue;
+            }
+            let norm_mac = normalize_lan_mac(&rule.mac).ok();
+            let norm_ip = rule
+                .ip
+                .as_deref()
+                .and_then(|raw| validate_lan_ip(raw).ok());
+            match &rule.action {
+                LanPolicyAction::Direct => {
+                    if let Some(m) = norm_mac {
+                        if !self.direct_client_macs.contains(&m) {
+                            self.direct_client_macs.push(m);
+                        }
+                    }
+                    if let Some(ip) = norm_ip {
+                        match ip {
+                            IpAddr::V4(v4) => {
+                                let cidr = format!("{v4}/32");
+                                if !self.direct_client_ipv4_cidrs.contains(&cidr) {
+                                    self.direct_client_ipv4_cidrs.push(cidr);
+                                }
+                            }
+                            IpAddr::V6(v6) => {
+                                let cidr = format!("{v6}/128");
+                                if !self.direct_client_ipv6_cidrs.contains(&cidr) {
+                                    self.direct_client_ipv6_cidrs.push(cidr);
+                                }
+                            }
+                        }
+                    }
+                }
+                LanPolicyAction::Proxy
+                | LanPolicyAction::Group { .. }
+                | LanPolicyAction::GameNatA { .. } => {
+                    if let Some(m) = norm_mac {
+                        if !self.proxy_client_macs.contains(&m) {
+                            self.proxy_client_macs.push(m);
+                        }
+                    }
+                    if let Some(ip) = norm_ip {
+                        match ip {
+                            IpAddr::V4(v4) => {
+                                let cidr = format!("{v4}/32");
+                                if !self.proxy_client_ipv4_cidrs.contains(&cidr) {
+                                    self.proxy_client_ipv4_cidrs.push(cidr);
+                                }
+                            }
+                            IpAddr::V6(v6) => {
+                                let cidr = format!("{v6}/128");
+                                if !self.proxy_client_ipv6_cidrs.contains(&cidr) {
+                                    self.proxy_client_ipv6_cidrs.push(cidr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -961,6 +1589,12 @@ if command -v nft >/dev/null 2>&1; then
     if nft list table ip {nft_table} >/dev/null 2>&1; then
         RC=1
     fi
+    if nft list table ip6 {nft_table6} >/dev/null 2>&1; then
+        run_cmd_retry nft delete table ip6 {nft_table6}; [ $? -eq 1 ] && RC=1
+    fi
+    if nft list table ip6 {nft_table6} >/dev/null 2>&1; then
+        RC=1
+    fi
 fi
 
 if command -v iptables >/dev/null 2>&1; then
@@ -1021,6 +1655,47 @@ if command -v iptables >/dev/null 2>&1; then
     if iptables -t mangle -S mh_vpn_udp_apply >/dev/null 2>&1; then RC=1; fi
 fi
 
+if command -v ip6tables >/dev/null 2>&1; then
+    _del_jump6_all() {{
+        _tbl="$1"
+        _hook="$2"
+        _chn="$3"
+        _rules=$(ip6tables -t "$_tbl" -S "$_hook" 2>/dev/null | grep -E " -j ${{_chn}}(\$|[[:space:]])" || true)
+        if [ -n "$_rules" ]; then
+            printf '%s\n' "$_rules" | while IFS= read -r _rule; do
+                _del=$(printf '%s' "$_rule" | sed 's/^-A /-D /')
+                # shellcheck disable=SC2086
+                ip6tables -t "$_tbl" $_del 2>/dev/null || true
+            done
+        fi
+        _n=0
+        while [ "$_n" -lt 16 ]; do
+            run_cmd_retry ip6tables -t "$_tbl" -D "$_hook" -j "$_chn"
+            _r=$?
+            if [ "$_r" -eq 0 ]; then
+                _n=$((_n + 1))
+                continue
+            elif [ "$_r" -eq 2 ]; then
+                return 0
+            else
+                RC=1
+                return 1
+            fi
+        done
+    }}
+    _del_jump6_all nat PREROUTING mh_vpn6_tcp
+    _del_jump6_all nat PREROUTING mh_vpn6_dns
+    _del_jump6_all mangle PREROUTING mh_vpn6_udp
+    _del_jump6_all filter FORWARD mh_vpn6_leak
+
+    for _pair in "nat:mh_vpn6_tcp" "nat:mh_vpn6_tcp_apply" "nat:mh_vpn6_dns" "nat:mh_vpn6_dns_apply" "mangle:mh_vpn6_udp" "mangle:mh_vpn6_udp_apply" "filter:mh_vpn6_leak" "filter:mh_vpn6_leak_apply"; do
+        _t="${{_pair%%:*}}"
+        _c="${{_pair#*:}}"
+        run_cmd_retry ip6tables -t "$_t" -F "$_c"; [ $? -eq 1 ] && RC=1
+        run_cmd_retry ip6tables -t "$_t" -X "$_c"; [ $? -eq 1 ] && RC=1
+    done
+fi
+
 if command -v ip >/dev/null 2>&1; then
     _n=0
     while [ "$_n" -lt 16 ]; do
@@ -1038,6 +1713,21 @@ if command -v ip >/dev/null 2>&1; then
     done
     run_cmd_retry ip route flush table {table}; [ $? -eq 1 ] && RC=1
 
+    _n=0
+    while [ "$_n" -lt 16 ]; do
+        run_cmd_retry ip -6 rule del fwmark 0x{fwmark:x} table {table6}
+        _r=$?
+        if [ "$_r" -eq 0 ]; then
+            _n=$((_n + 1))
+            continue
+        elif [ "$_r" -eq 2 ]; then
+            break
+        else
+            break
+        fi
+    done
+    ip -6 route flush table {table6} 2>/dev/null || true
+
     # Postcondition verification: our fwmark policy rule must be absent.
     if ip rule show 2>/dev/null | grep -qiE 'fwmark 0x{fwmark:x}.*(lookup|table) {table}\b'; then
         RC=1
@@ -1046,14 +1736,17 @@ fi
 
 if command -v ipset >/dev/null 2>&1; then
     run_cmd_retry ipset destroy mh_cn_ip; [ $? -eq 1 ] && RC=1
+    run_cmd_retry ipset destroy mh_cn_ip6; [ $? -eq 1 ] && RC=1
 fi
 
 exit "$RC"
 "#,
         lock_dir = FIREWALL_LOCK_DIR,
         nft_table = NFT_TABLE_NAME,
+        nft_table6 = NFT_TABLE_IPV6_NAME,
         fwmark = TPROXY_FWMARK,
         table = TPROXY_ROUTE_TABLE,
+        table6 = TPROXY_IPV6_ROUTE_TABLE,
     )
 }
 
@@ -1138,18 +1831,116 @@ fn emit_iptables_device_filter(
     }
 }
 
+fn emit_direct_client_returns(
+    s: &mut String,
+    bin: &str,
+    table: &str,
+    chain: &str,
+    direct_macs: &[String],
+    direct_cidrs: &[String],
+) {
+    for mac in direct_macs {
+        let _ = writeln!(
+            s,
+            "{bin} -t {table} -A {chain} -m mac --mac-source {mac} -j RETURN"
+        );
+    }
+    for cidr in direct_cidrs {
+        let _ = writeln!(s, "{bin} -t {table} -A {chain} -s {cidr} -j RETURN");
+    }
+}
+
+fn emit_ip6tables_hook_jumps(
+    s: &mut String,
+    table: &str,
+    hook: &str,
+    chain: &str,
+    lan_ifaces: &[String],
+    insert_first: bool,
+) {
+    let _ = writeln!(s, "    _flush_jumps6 {table} {hook} {chain}");
+    if lan_ifaces.is_empty() {
+        return;
+    }
+    for iface in lan_ifaces {
+        if insert_first {
+            let _ = writeln!(
+                s,
+                "    ip6tables -t {table} -C {hook} -i {iface} -j {chain} 2>/dev/null || ip6tables -t {table} -I {hook} 1 -i {iface} -j {chain}"
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "    ip6tables -t {table} -C {hook} -i {iface} -j {chain} 2>/dev/null || ip6tables -t {table} -A {hook} -i {iface} -j {chain}"
+            );
+        }
+    }
+}
+
+fn emit_ip6tables_device_filter(
+    s: &mut String,
+    table: &str,
+    chain: &str,
+    apply_chain: &str,
+    policy: LanDevicePolicy,
+    macs: &[String],
+    cidrs_v6: &[String],
+) -> bool {
+    match policy {
+        LanDevicePolicy::All => true,
+        LanDevicePolicy::Bypass => {
+            for mac in macs {
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t {table} -A {chain} -m mac --mac-source {mac} -j RETURN"
+                );
+            }
+            for cidr in cidrs_v6 {
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t {table} -A {chain} -s {cidr} -j RETURN"
+                );
+            }
+            true
+        }
+        LanDevicePolicy::ProxyOnly => {
+            if macs.is_empty() && cidrs_v6.is_empty() {
+                let _ = writeln!(s, "    ip6tables -t {table} -A {chain} -j RETURN");
+                false
+            } else {
+                for mac in macs {
+                    let _ = writeln!(
+                        s,
+                        "    ip6tables -t {table} -A {chain} -m mac --mac-source {mac} -g {apply_chain}"
+                    );
+                }
+                for cidr in cidrs_v6 {
+                    let _ = writeln!(
+                        s,
+                        "    ip6tables -t {table} -A {chain} -s {cidr} -g {apply_chain}"
+                    );
+                }
+                let _ = writeln!(s, "    ip6tables -t {table} -A {chain} -j RETURN");
+                true
+            }
+        }
+    }
+}
+
 /// Render an idempotent POSIX `/bin/sh` iptables reconcile script written to
 /// `/tmp/meshharbor/gateway-reconcile.sh` and re-invoked on OpenWrt `fw3` reloads.
 pub fn render_reconcile_script(cfg: &OpenWrtMixConfig) -> String {
     let lan_ifaces = sanitize_lan_interfaces(&cfg.lan_interfaces);
-    let macs = sanitize_macs(&cfg.device_macs);
-    let cidrs = sanitize_ipv4_cidrs(&cfg.device_ipv4_cidrs);
+    let (direct_macs, direct_v4, direct_v6, macs, cidrs, cidrs_v6) =
+        resolve_effective_client_lists(cfg);
+    let tun_dev = sanitize_tun_device(&cfg.tun_device);
     let no_lan_ifaces = lan_ifaces.is_empty();
     let empty_proxy_only =
         cfg.device_policy == LanDevicePolicy::ProxyOnly && macs.is_empty() && cidrs.is_empty();
     let use_apply_subchain =
         !no_lan_ifaces && cfg.device_policy == LanDevicePolicy::ProxyOnly && !empty_proxy_only;
     let install_udp = cfg.udp_tproxy_enabled && !no_lan_ifaces && !empty_proxy_only;
+    let ipv6_mode = resolve_ipv6_firewall_mode(&cfg.ipv6_policy);
 
     let mut s = String::with_capacity(8192);
     let _ = writeln!(s, "#!/bin/sh");
@@ -1278,6 +2069,7 @@ _flush_jumps() {{
         );
         let _ = writeln!(s, "iptables -t nat -A mh_vpn_tcp -j RETURN");
     } else {
+        emit_direct_client_returns(&mut s, "iptables", "nat", "mh_vpn_tcp", &direct_macs, &direct_v4);
         let emit_tcp_payload = emit_iptables_device_filter(
             &mut s,
             "nat",
@@ -1320,7 +2112,7 @@ _flush_jumps() {{
     }
     emit_iptables_prerouting_jumps(&mut s, "nat", "mh_vpn_tcp", &lan_ifaces, false);
 
-    // 2. UDP TPROXY chain (mangle/PREROUTING) + policy routing table 100 — ONLY when udp_tproxy_enabled!
+    // 2. UDP TPROXY or MARK->utun chain (mangle/PREROUTING) + policy routing table 100 — ONLY when udp_tproxy_enabled!
     if install_udp {
         let _ = writeln!(
             s,
@@ -1334,9 +2126,25 @@ _flush_jumps() {{
         );
         let _ = writeln!(
             s,
-            "ip route replace local 0.0.0.0/0 dev lo table {}",
+            "ip route flush table {} 2>/dev/null || true",
             TPROXY_ROUTE_TABLE
         );
+        match cfg.udp_mode {
+            RouterUdpMode::Tproxy => {
+                let _ = writeln!(
+                    s,
+                    "ip route replace local 0.0.0.0/0 dev lo table {}",
+                    TPROXY_ROUTE_TABLE
+                );
+            }
+            RouterUdpMode::TunMark => {
+                let _ = writeln!(
+                    s,
+                    "ip route replace default dev {} table {}",
+                    tun_dev, TPROXY_ROUTE_TABLE
+                );
+            }
+        }
         let _ = writeln!(s, "iptables -t mangle -N mh_vpn_udp 2>/dev/null || true");
         let _ = writeln!(s, "iptables -t mangle -F mh_vpn_udp");
         if use_apply_subchain {
@@ -1365,11 +2173,12 @@ _flush_jumps() {{
             s,
             "iptables -t mangle -A mh_vpn_udp -p udp --sport 67:68 --dport 67:68 -j RETURN"
         );
-        // DNS (:53) is handled by mh_vpn_dns (or skipped when dns_hijack=false); never TPROXY UDP 53.
+        // DNS (:53) is handled by mh_vpn_dns (or skipped when dns_hijack=false); never intercept UDP 53 here.
         let _ = writeln!(
             s,
             "iptables -t mangle -A mh_vpn_udp -p udp --dport 53 -j RETURN"
         );
+        emit_direct_client_returns(&mut s, "iptables", "mangle", "mh_vpn_udp", &direct_macs, &direct_v4);
         let emit_udp_payload = emit_iptables_device_filter(
             &mut s,
             "mangle",
@@ -1403,11 +2212,22 @@ _flush_jumps() {{
                     "if [ \"$HAS_CN_IPSET\" = 1 ]; then\n    iptables -t mangle -A {udp_target} -m set --match-set mh_cn_ip dst -j RETURN\nfi"
                 );
             }
-            let _ = writeln!(
-                s,
-                "iptables -t mangle -A {udp_target} -p udp -j TPROXY --on-ip 127.0.0.1 --on-port {} --tproxy-mark 0x{:x}/0x{:x}",
-                cfg.udp_tproxy_port, TPROXY_FWMARK, TPROXY_FWMARK
-            );
+            match cfg.udp_mode {
+                RouterUdpMode::Tproxy => {
+                    let _ = writeln!(
+                        s,
+                        "iptables -t mangle -A {udp_target} -p udp -j TPROXY --on-ip 127.0.0.1 --on-port {} --tproxy-mark 0x{:x}/0x{:x}",
+                        cfg.udp_tproxy_port, TPROXY_FWMARK, TPROXY_FWMARK
+                    );
+                }
+                RouterUdpMode::TunMark => {
+                    let _ = writeln!(
+                        s,
+                        "iptables -t mangle -A {udp_target} -p udp -j MARK --set-xmark 0x{:x}/0xffffffff",
+                        TPROXY_FWMARK
+                    );
+                }
+            }
         }
         emit_iptables_prerouting_jumps(&mut s, "mangle", "mh_vpn_udp", &lan_ifaces, false);
     } else {
@@ -1469,6 +2289,7 @@ _flush_jumps() {{
             );
             let _ = writeln!(s, "iptables -t nat -A mh_vpn_dns -j RETURN");
         } else {
+            emit_direct_client_returns(&mut s, "iptables", "nat", "mh_vpn_dns", &direct_macs, &direct_v4);
             let emit_dns_payload = emit_iptables_device_filter(
                 &mut s,
                 "nat",
@@ -1503,6 +2324,528 @@ _flush_jumps() {{
         let _ = writeln!(s, "iptables -t nat -X mh_vpn_dns 2>/dev/null || true");
         let _ = writeln!(s, "iptables -t nat -F mh_vpn_dns_apply 2>/dev/null || true");
         let _ = writeln!(s, "iptables -t nat -X mh_vpn_dns_apply 2>/dev/null || true");
+    }
+
+    // 4. IPv6 Transparent Proxy / DNS Hijack / Leak Guard (ip6tables + table 101)
+    if ipv6_mode != RouterIpv6FirewallMode::LegacyUnset && !no_lan_ifaces {
+        let dual_stack = ipv6_mode == RouterIpv6FirewallMode::DualStack;
+        let empty_v6_proxy_only = cfg.device_policy == LanDevicePolicy::ProxyOnly
+            && macs.is_empty()
+            && cidrs_v6.is_empty();
+        let use_v6_apply =
+            cfg.device_policy == LanDevicePolicy::ProxyOnly && !empty_v6_proxy_only;
+        let install_v6_udp = dual_stack && cfg.udp_tproxy_enabled && !empty_v6_proxy_only;
+
+        let _ = writeln!(s, "if command -v ip6tables >/dev/null 2>&1; then");
+        let _ = writeln!(
+            s,
+            r#"    _flush_jumps6() {{
+        _tbl="$1"
+        _hook="$2"
+        _chn="$3"
+        _rules=$(ip6tables -t "$_tbl" -S "$_hook" 2>/dev/null | grep -E " -j ${{_chn}}(\$|[[:space:]])" || true)
+        if [ -n "$_rules" ]; then
+            printf '%s\n' "$_rules" | while IFS= read -r _rule; do
+                _del=$(printf '%s' "$_rule" | sed 's/^-A /-D /')
+                # shellcheck disable=SC2086
+                ip6tables -t "$_tbl" $_del 2>/dev/null || true
+            done
+        fi
+    }}"#
+        );
+
+        // Optional CN IPv6 ipset (mh_cn_ip6)
+        let _ = writeln!(s, "    HAS_CN6_IPSET=0");
+        if cfg.cn_bypass && !empty_v6_proxy_only {
+            let _ = writeln!(s, "    if command -v ipset >/dev/null 2>&1; then");
+            let _ = writeln!(
+                s,
+                "        if ipset create mh_cn_ip6 hash:net family inet6 -exist 2>/dev/null && ipset flush mh_cn_ip6 2>/dev/null; then"
+            );
+            let _ = writeln!(s, "            ipset restore -! <<'MH_CN6_EOF'");
+            for cidr in CN_IPV6_CIDRS {
+                let _ = writeln!(s, "add mh_cn_ip6 {cidr}");
+            }
+            let _ = writeln!(s, "MH_CN6_EOF");
+            let _ = writeln!(s, "            HAS_CN6_IPSET=1");
+            let _ = writeln!(s, "        fi");
+            let _ = writeln!(s, "    fi");
+        }
+
+        // 4a. IPv6 DNS hijack (:53 -> :dns_port) — active in dual_stack, prefer_ipv4, and disable!
+        if cfg.dns_hijack {
+            let _ = writeln!(
+                s,
+                "    if ip6tables -t nat -L PREROUTING >/dev/null 2>&1; then"
+            );
+            let _ = writeln!(
+                s,
+                "        ip6tables -t nat -N mh_vpn6_dns 2>/dev/null || true"
+            );
+            let _ = writeln!(s, "        ip6tables -t nat -F mh_vpn6_dns");
+            if use_v6_apply {
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -N mh_vpn6_dns_apply 2>/dev/null || true"
+                );
+                let _ = writeln!(s, "        ip6tables -t nat -F mh_vpn6_dns_apply");
+            } else {
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -F mh_vpn6_dns_apply 2>/dev/null || true"
+                );
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -X mh_vpn6_dns_apply 2>/dev/null || true"
+                );
+            }
+            let _ = writeln!(
+                s,
+                "        ip6tables -t nat -A mh_vpn6_dns -m mark --mark 0x{:x} -j RETURN",
+                BYPASS_SO_MARK
+            );
+            let _ = writeln!(s, "        ip6tables -t nat -A mh_vpn6_dns -i lo -j RETURN");
+            let _ = writeln!(
+                s,
+                "        ip6tables -t nat -A mh_vpn6_dns -d ::1/128 -j RETURN"
+            );
+            let _ = writeln!(
+                s,
+                "        ip6tables -t nat -A mh_vpn6_dns -p udp --sport 546:547 --dport 546:547 -j RETURN"
+            );
+            let _ = writeln!(
+                s,
+                "        ip6tables -t nat -A mh_vpn6_dns -p tcp --dport 22 -j RETURN"
+            );
+            for mac in &direct_macs {
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -A mh_vpn6_dns -m mac --mac-source {mac} -j RETURN"
+                );
+            }
+            for cidr in &direct_v6 {
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -A mh_vpn6_dns -s {cidr} -j RETURN"
+                );
+            }
+            let emit_dns6 = emit_ip6tables_device_filter(
+                &mut s,
+                "nat",
+                "mh_vpn6_dns",
+                "mh_vpn6_dns_apply",
+                cfg.device_policy,
+                &macs,
+                &cidrs_v6,
+            );
+            if emit_dns6 {
+                let dns6_target = if use_v6_apply {
+                    "mh_vpn6_dns_apply"
+                } else {
+                    "mh_vpn6_dns"
+                };
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -A {dns6_target} -p udp --dport 53 -j REDIRECT --to-ports {}",
+                    cfg.dns_port
+                );
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -A {dns6_target} -p tcp --dport 53 -j REDIRECT --to-ports {}",
+                    cfg.dns_port
+                );
+            }
+            emit_ip6tables_hook_jumps(&mut s, "nat", "PREROUTING", "mh_vpn6_dns", &lan_ifaces, true);
+            let _ = writeln!(s, "    fi");
+        } else {
+            let _ = writeln!(s, "    _flush_jumps6 nat PREROUTING mh_vpn6_dns");
+            let _ = writeln!(s, "    ip6tables -t nat -F mh_vpn6_dns 2>/dev/null || true");
+            let _ = writeln!(s, "    ip6tables -t nat -X mh_vpn6_dns 2>/dev/null || true");
+            let _ = writeln!(
+                s,
+                "    ip6tables -t nat -F mh_vpn6_dns_apply 2>/dev/null || true"
+            );
+            let _ = writeln!(
+                s,
+                "    ip6tables -t nat -X mh_vpn6_dns_apply 2>/dev/null || true"
+            );
+        }
+
+        if dual_stack {
+            // 4b. IPv6 TCP REDIRECT (nat/PREROUTING)
+            let _ = writeln!(
+                s,
+                "    if ip6tables -t nat -L PREROUTING >/dev/null 2>&1; then"
+            );
+            let _ = writeln!(
+                s,
+                "        ip6tables -t nat -N mh_vpn6_tcp 2>/dev/null || true"
+            );
+            let _ = writeln!(s, "        ip6tables -t nat -F mh_vpn6_tcp");
+            if use_v6_apply {
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -N mh_vpn6_tcp_apply 2>/dev/null || true"
+                );
+                let _ = writeln!(s, "        ip6tables -t nat -F mh_vpn6_tcp_apply");
+            } else {
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -F mh_vpn6_tcp_apply 2>/dev/null || true"
+                );
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -X mh_vpn6_tcp_apply 2>/dev/null || true"
+                );
+            }
+            let _ = writeln!(
+                s,
+                "        ip6tables -t nat -A mh_vpn6_tcp -m mark --mark 0x{:x} -j RETURN",
+                BYPASS_SO_MARK
+            );
+            let _ = writeln!(s, "        ip6tables -t nat -A mh_vpn6_tcp -i lo -j RETURN");
+            let _ = writeln!(
+                s,
+                "        ip6tables -t nat -A mh_vpn6_tcp -p udp --sport 546:547 --dport 546:547 -j RETURN"
+            );
+            let _ = writeln!(
+                s,
+                "        ip6tables -t nat -A mh_vpn6_tcp -p tcp --dport 22 -j RETURN"
+            );
+            for mac in &direct_macs {
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -A mh_vpn6_tcp -m mac --mac-source {mac} -j RETURN"
+                );
+            }
+            for cidr in &direct_v6 {
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -A mh_vpn6_tcp -s {cidr} -j RETURN"
+                );
+            }
+            let emit_tcp6 = emit_ip6tables_device_filter(
+                &mut s,
+                "nat",
+                "mh_vpn6_tcp",
+                "mh_vpn6_tcp_apply",
+                cfg.device_policy,
+                &macs,
+                &cidrs_v6,
+            );
+            if emit_tcp6 {
+                let tcp6_target = if use_v6_apply {
+                    "mh_vpn6_tcp_apply"
+                } else {
+                    "mh_vpn6_tcp"
+                };
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -A {tcp6_target} -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null || true"
+                );
+                for cidr in HARD_BYPASS_IPV6_CIDRS {
+                    let _ = writeln!(
+                        s,
+                        "        ip6tables -t nat -A {tcp6_target} -d {cidr} -j RETURN"
+                    );
+                }
+                for ip in &cfg.bypass_ips {
+                    if let IpAddr::V6(v6) = ip {
+                        let _ = writeln!(
+                            s,
+                            "        ip6tables -t nat -A {tcp6_target} -d {v6}/128 -j RETURN"
+                        );
+                    }
+                }
+                if cfg.cn_bypass {
+                    let _ = writeln!(
+                        s,
+                        "        if [ \"$HAS_CN6_IPSET\" = 1 ]; then\n            ip6tables -t nat -A {tcp6_target} -m set --match-set mh_cn_ip6 dst -j RETURN\n        fi"
+                    );
+                }
+                let _ = writeln!(
+                    s,
+                    "        ip6tables -t nat -A {tcp6_target} -p tcp -j REDIRECT --to-ports {}",
+                    cfg.tcp_redirect_port
+                );
+            }
+            emit_ip6tables_hook_jumps(&mut s, "nat", "PREROUTING", "mh_vpn6_tcp", &lan_ifaces, false);
+            let _ = writeln!(s, "    fi");
+
+            // 4c. IPv6 UDP TPROXY or MARK->utun (mangle/PREROUTING + table 101)
+            if install_v6_udp {
+                let _ = writeln!(
+                    s,
+                    "    ip -6 rule del fwmark 0x{:x} table {} 2>/dev/null || true",
+                    TPROXY_FWMARK, TPROXY_IPV6_ROUTE_TABLE
+                );
+                let _ = writeln!(
+                    s,
+                    "    ip -6 rule add fwmark 0x{:x} lookup {}",
+                    TPROXY_FWMARK, TPROXY_IPV6_ROUTE_TABLE
+                );
+                let _ = writeln!(
+                    s,
+                    "    ip -6 route flush table {} 2>/dev/null || true",
+                    TPROXY_IPV6_ROUTE_TABLE
+                );
+                match cfg.ipv6_udp_mode {
+                    RouterUdpMode::Tproxy => {
+                        let _ = writeln!(
+                            s,
+                            "    ip -6 route replace local ::/0 dev lo table {}",
+                            TPROXY_IPV6_ROUTE_TABLE
+                        );
+                    }
+                    RouterUdpMode::TunMark => {
+                        let _ = writeln!(
+                            s,
+                            "    ip -6 route replace default dev {} table {}",
+                            tun_dev, TPROXY_IPV6_ROUTE_TABLE
+                        );
+                    }
+                }
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t mangle -N mh_vpn6_udp 2>/dev/null || true"
+                );
+                let _ = writeln!(s, "    ip6tables -t mangle -F mh_vpn6_udp");
+                if use_v6_apply {
+                    let _ = writeln!(
+                        s,
+                        "    ip6tables -t mangle -N mh_vpn6_udp_apply 2>/dev/null || true"
+                    );
+                    let _ = writeln!(s, "    ip6tables -t mangle -F mh_vpn6_udp_apply");
+                } else {
+                    let _ = writeln!(
+                        s,
+                        "    ip6tables -t mangle -F mh_vpn6_udp_apply 2>/dev/null || true"
+                    );
+                    let _ = writeln!(
+                        s,
+                        "    ip6tables -t mangle -X mh_vpn6_udp_apply 2>/dev/null || true"
+                    );
+                }
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t mangle -A mh_vpn6_udp -m mark --mark 0x{:x} -j RETURN",
+                    BYPASS_SO_MARK
+                );
+                let _ = writeln!(s, "    ip6tables -t mangle -A mh_vpn6_udp -i lo -j RETURN");
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t mangle -A mh_vpn6_udp -p udp --sport 546:547 --dport 546:547 -j RETURN"
+                );
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t mangle -A mh_vpn6_udp -p udp --dport 53 -j RETURN"
+                );
+                for mac in &direct_macs {
+                    let _ = writeln!(
+                        s,
+                        "    ip6tables -t mangle -A mh_vpn6_udp -m mac --mac-source {mac} -j RETURN"
+                    );
+                }
+                for cidr in &direct_v6 {
+                    let _ = writeln!(
+                        s,
+                        "    ip6tables -t mangle -A mh_vpn6_udp -s {cidr} -j RETURN"
+                    );
+                }
+                let emit_udp6 = emit_ip6tables_device_filter(
+                    &mut s,
+                    "mangle",
+                    "mh_vpn6_udp",
+                    "mh_vpn6_udp_apply",
+                    cfg.device_policy,
+                    &macs,
+                    &cidrs_v6,
+                );
+                if emit_udp6 {
+                    let udp6_target = if use_v6_apply {
+                        "mh_vpn6_udp_apply"
+                    } else {
+                        "mh_vpn6_udp"
+                    };
+                    let _ = writeln!(
+                        s,
+                        "    ip6tables -t mangle -A {udp6_target} -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null || true"
+                    );
+                    for cidr in HARD_BYPASS_IPV6_CIDRS {
+                        let _ = writeln!(
+                            s,
+                            "    ip6tables -t mangle -A {udp6_target} -d {cidr} -j RETURN"
+                        );
+                    }
+                    for ip in &cfg.bypass_ips {
+                        if let IpAddr::V6(v6) = ip {
+                            let _ = writeln!(
+                                s,
+                                "    ip6tables -t mangle -A {udp6_target} -d {v6}/128 -j RETURN"
+                            );
+                        }
+                    }
+                    if cfg.cn_bypass {
+                        let _ = writeln!(
+                            s,
+                            "    if [ \"$HAS_CN6_IPSET\" = 1 ]; then\n        ip6tables -t mangle -A {udp6_target} -m set --match-set mh_cn_ip6 dst -j RETURN\n    fi"
+                        );
+                    }
+                    match cfg.ipv6_udp_mode {
+                        RouterUdpMode::Tproxy => {
+                            let _ = writeln!(
+                                s,
+                                "    ip6tables -t mangle -A {udp6_target} -p udp -j TPROXY --on-ip ::1 --on-port {} --tproxy-mark 0x{:x}/0x{:x}",
+                                cfg.udp_tproxy_port, TPROXY_FWMARK, TPROXY_FWMARK
+                            );
+                        }
+                        RouterUdpMode::TunMark => {
+                            let _ = writeln!(
+                                s,
+                                "    ip6tables -t mangle -A {udp6_target} -p udp -j MARK --set-xmark 0x{:x}/0xffffffff",
+                                TPROXY_FWMARK
+                            );
+                        }
+                    }
+                }
+                emit_ip6tables_hook_jumps(&mut s, "mangle", "PREROUTING", "mh_vpn6_udp", &lan_ifaces, false);
+            } else {
+                let _ = writeln!(s, "    _flush_jumps6 mangle PREROUTING mh_vpn6_udp");
+                let _ = writeln!(s, "    ip6tables -t mangle -F mh_vpn6_udp 2>/dev/null || true");
+                let _ = writeln!(s, "    ip6tables -t mangle -X mh_vpn6_udp 2>/dev/null || true");
+                let _ = writeln!(s, "    ip6tables -t mangle -F mh_vpn6_udp_apply 2>/dev/null || true");
+                let _ = writeln!(s, "    ip6tables -t mangle -X mh_vpn6_udp_apply 2>/dev/null || true");
+                let _ = writeln!(
+                    s,
+                    "    ip -6 rule del fwmark 0x{TPROXY_FWMARK:x} table {TPROXY_IPV6_ROUTE_TABLE} 2>/dev/null || true"
+                );
+                let _ = writeln!(
+                    s,
+                    "    ip -6 route flush table {TPROXY_IPV6_ROUTE_TABLE} 2>/dev/null || true"
+                );
+            }
+
+            // Dual-stack removes leak guard so proxied IPv6 flows cleanly.
+            let _ = writeln!(s, "    _flush_jumps6 filter FORWARD mh_vpn6_leak");
+            let _ = writeln!(s, "    ip6tables -t filter -F mh_vpn6_leak 2>/dev/null || true");
+            let _ = writeln!(s, "    ip6tables -t filter -X mh_vpn6_leak 2>/dev/null || true");
+            let _ = writeln!(
+                s,
+                "    ip6tables -t filter -F mh_vpn6_leak_apply 2>/dev/null || true"
+            );
+            let _ = writeln!(
+                s,
+                "    ip6tables -t filter -X mh_vpn6_leak_apply 2>/dev/null || true"
+            );
+        } else {
+            // `disable` or `prefer_ipv4`: remove dual-stack TCP/UDP chains & table 101 and install
+            // fast ICMPv6-REJECT forward leak guard so LAN devices fall back to IPv4 immediately
+            // without leaking raw ISP IPv6.
+            let _ = writeln!(s, "    _flush_jumps6 nat PREROUTING mh_vpn6_tcp");
+            let _ = writeln!(s, "    ip6tables -t nat -F mh_vpn6_tcp 2>/dev/null || true");
+            let _ = writeln!(s, "    ip6tables -t nat -X mh_vpn6_tcp 2>/dev/null || true");
+            let _ = writeln!(s, "    ip6tables -t nat -F mh_vpn6_tcp_apply 2>/dev/null || true");
+            let _ = writeln!(s, "    ip6tables -t nat -X mh_vpn6_tcp_apply 2>/dev/null || true");
+            let _ = writeln!(s, "    _flush_jumps6 mangle PREROUTING mh_vpn6_udp");
+            let _ = writeln!(s, "    ip6tables -t mangle -F mh_vpn6_udp 2>/dev/null || true");
+            let _ = writeln!(s, "    ip6tables -t mangle -X mh_vpn6_udp 2>/dev/null || true");
+            let _ = writeln!(s, "    ip6tables -t mangle -F mh_vpn6_udp_apply 2>/dev/null || true");
+            let _ = writeln!(s, "    ip6tables -t mangle -X mh_vpn6_udp_apply 2>/dev/null || true");
+            let _ = writeln!(
+                s,
+                "    ip -6 rule del fwmark 0x{TPROXY_FWMARK:x} table {TPROXY_IPV6_ROUTE_TABLE} 2>/dev/null || true"
+            );
+            let _ = writeln!(
+                s,
+                "    ip -6 route flush table {TPROXY_IPV6_ROUTE_TABLE} 2>/dev/null || true"
+            );
+
+            let _ = writeln!(
+                s,
+                "    ip6tables -t filter -N mh_vpn6_leak 2>/dev/null || true"
+            );
+            let _ = writeln!(s, "    ip6tables -t filter -F mh_vpn6_leak");
+            if use_v6_apply {
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t filter -N mh_vpn6_leak_apply 2>/dev/null || true"
+                );
+                let _ = writeln!(s, "    ip6tables -t filter -F mh_vpn6_leak_apply");
+            } else {
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t filter -F mh_vpn6_leak_apply 2>/dev/null || true"
+                );
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t filter -X mh_vpn6_leak_apply 2>/dev/null || true"
+                );
+            }
+            let _ = writeln!(
+                s,
+                "    ip6tables -t filter -A mh_vpn6_leak -m mark --mark 0x{:x} -j RETURN",
+                BYPASS_SO_MARK
+            );
+            let _ = writeln!(s, "    ip6tables -t filter -A mh_vpn6_leak -p icmpv6 -j RETURN");
+            let _ = writeln!(
+                s,
+                "    ip6tables -t filter -A mh_vpn6_leak -p udp --sport 546:547 --dport 546:547 -j RETURN"
+            );
+            for mac in &direct_macs {
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t filter -A mh_vpn6_leak -m mac --mac-source {mac} -j RETURN"
+                );
+            }
+            for cidr in &direct_v6 {
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t filter -A mh_vpn6_leak -s {cidr} -j RETURN"
+                );
+            }
+            let emit_leak6 = emit_ip6tables_device_filter(
+                &mut s,
+                "filter",
+                "mh_vpn6_leak",
+                "mh_vpn6_leak_apply",
+                cfg.device_policy,
+                &macs,
+                &cidrs_v6,
+            );
+            if emit_leak6 {
+                let leak_target = if use_v6_apply {
+                    "mh_vpn6_leak_apply"
+                } else {
+                    "mh_vpn6_leak"
+                };
+                for cidr in HARD_BYPASS_IPV6_CIDRS {
+                    let _ = writeln!(
+                        s,
+                        "    ip6tables -t filter -A {leak_target} -d {cidr} -j RETURN"
+                    );
+                }
+                for ip in &cfg.bypass_ips {
+                    if let IpAddr::V6(v6) = ip {
+                        let _ = writeln!(
+                            s,
+                            "    ip6tables -t filter -A {leak_target} -d {v6}/128 -j RETURN"
+                        );
+                    }
+                }
+                if cfg.cn_bypass {
+                    let _ = writeln!(
+                        s,
+                        "    if [ \"$HAS_CN6_IPSET\" = 1 ]; then\n        ip6tables -t filter -A {leak_target} -m set --match-set mh_cn_ip6 dst -j RETURN\n    fi"
+                    );
+                }
+                let _ = writeln!(
+                    s,
+                    "    ip6tables -t filter -A {leak_target} -j REJECT --reject-with icmp6-adm-prohibited"
+                );
+            }
+            emit_ip6tables_hook_jumps(&mut s, "filter", "FORWARD", "mh_vpn6_leak", &lan_ifaces, true);
+        }
+        let _ = writeln!(s, "fi");
     }
 
     let _ = writeln!(s, "exit 0");
@@ -2532,5 +3875,106 @@ mod tests {
         // Crashed UDP listener: rejected under both policies.
         assert!(!listener_health_matches(true, true, false, true, true, &strict_cfg));
         assert!(!listener_health_matches(true, true, false, true, true, &avail_cfg));
+    }
+
+    #[test]
+    fn kernel_tproxy_probe_and_tun_mark_ipv4_and_ipv6_dual_stack_and_leak_guard() {
+        assert!(!parse_iptables_targets_has_tproxy("REDIRECT\nMARK\nMASQUERADE\n"));
+        assert!(parse_iptables_targets_has_tproxy("REDIRECT\nTPROXY\nMARK\n"));
+
+        // 1. Kernel WITHOUT xt_TPROXY + dual_stack IPv6: MARK 0x1ed4 -> table 100/101 -> dev utun!
+        let cfg = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            udp_mode: RouterUdpMode::TunMark,
+            ipv6_udp_mode: RouterUdpMode::TunMark,
+            tun_device: "utun".into(),
+            ipv6_policy: "dual_stack".into(),
+            cn_bypass: true,
+            ..Default::default()
+        };
+        let ipt = render_reconcile_script(&cfg);
+        assert!(!ipt.contains("-j TPROXY"));
+        assert!(ipt.contains("-p udp -j MARK --set-xmark 0x1ed4/0xffffffff"));
+        assert!(ipt.contains("ip rule add fwmark 0x1ed4 lookup 100"));
+        assert!(ipt.contains("ip route replace default dev utun table 100"));
+        // IPv6 mirror chains + overlay/ULA exclusion + Fake-IPv6 fc00::/16 NOT bypassed!
+        assert!(ipt.contains("mh_vpn6_dns"));
+        assert!(ipt.contains("mh_vpn6_tcp"));
+        assert!(ipt.contains("mh_vpn6_udp"));
+        assert!(ipt.contains("ip6tables -t nat -A mh_vpn6_dns -p udp --dport 53 -j REDIRECT --to-ports 1053"));
+        assert!(ipt.contains("ip6tables -t nat -A mh_vpn6_tcp -d fd72:6f6f:6d6c::/48 -j RETURN"));
+        assert!(ipt.contains("ip6tables -t nat -A mh_vpn6_tcp -p tcp -j REDIRECT --to-ports 7892"));
+        assert!(ipt.contains("ip6tables -t mangle -A mh_vpn6_udp -p udp -j MARK --set-xmark 0x1ed4/0xffffffff"));
+        assert!(ipt.contains("ip -6 rule add fwmark 0x1ed4 lookup 101"));
+        assert!(ipt.contains("ip -6 route replace default dev utun table 101"));
+        assert!(!ipt.contains("fc00::/16"));
+
+        // 2. ipv6_policy == "prefer_ipv4" / "disable": still hijacks IPv6 DNS + installs leak guard!
+        for pol in ["prefer_ipv4", "disable"] {
+            let guard_cfg = OpenWrtMixConfig {
+                lan_interfaces: vec!["br-lan".into()],
+                ipv6_policy: pol.into(),
+                ..Default::default()
+            };
+            let s = render_reconcile_script(&guard_cfg);
+            assert!(s.contains("mh_vpn6_dns"), "policy={pol}");
+            assert!(s.contains("mh_vpn6_leak"), "policy={pol}");
+            assert!(s.contains("icmp6-adm-prohibited"), "policy={pol}");
+            assert!(!s.contains("ip -6 rule add"), "policy={pol}");
+        }
+
+        // 3. Cleanup script tears down ALL IPv6 chains + table 101 + nft ip6 table + mh_cn_ip6!
+        let clean = render_cleanup_script();
+        assert!(clean.contains("nft delete table ip6 mh_vpn_mix6"));
+        assert!(clean.contains("mh_vpn6_dns"));
+        assert!(clean.contains("mh_vpn6_tcp"));
+        assert!(clean.contains("mh_vpn6_udp"));
+        assert!(clean.contains("mh_vpn6_leak"));
+        assert!(clean.contains("ip -6 rule del fwmark 0x1ed4 table 101"));
+        assert!(clean.contains("ip -6 route flush table 101"));
+        assert!(clean.contains("ipset destroy mh_cn_ip6"));
+    }
+
+    #[cfg(feature = "vpn-client")]
+    #[test]
+    fn merges_router_lan_client_rules_into_iptables_and_nftables() {
+        use meshharbor_vpn_core::router_lan_policy::{
+            LanClientRule, LanDeviceKind, LanPolicyAction,
+        };
+        let mut cfg = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            ipv6_policy: "dual_stack".into(),
+            cn_bypass: false,
+            ..Default::default()
+        };
+        cfg.merge_lan_client_rules(&[
+            LanClientRule {
+                mac: "AA:BB:CC:DD:EE:01".into(),
+                ip: Some("192.168.31.50".into()),
+                label: "SmartTV".into(),
+                kind: LanDeviceKind::Tv,
+                action: LanPolicyAction::Direct,
+                enabled: true,
+            },
+            LanClientRule {
+                mac: "aa:bb:cc:dd:ee:02".into(),
+                ip: Some("192.168.31.60".into()),
+                label: "DisabledTV".into(),
+                kind: LanDeviceKind::Tv,
+                action: LanPolicyAction::Direct,
+                enabled: false,
+            },
+        ]);
+        let ipt = render_reconcile_script(&cfg);
+        assert!(ipt.contains("iptables -t nat -A mh_vpn_tcp -m mac --mac-source aa:bb:cc:dd:ee:01 -j RETURN"));
+        assert!(ipt.contains("iptables -t nat -A mh_vpn_tcp -s 192.168.31.50/32 -j RETURN"));
+        assert!(ipt.contains("ip6tables -t nat -A mh_vpn6_tcp -m mac --mac-source aa:bb:cc:dd:ee:01 -j RETURN"));
+        assert!(!ipt.contains("aa:bb:cc:dd:ee:02"));
+
+        let nft = render_nftables_rules(&cfg);
+        assert!(nft.contains("set mh_direct_mac"));
+        assert!(nft.contains("aa:bb:cc:dd:ee:01"));
+        assert!(nft.contains("set mh_direct_ipv4"));
+        assert!(nft.contains("192.168.31.50/32"));
     }
 }

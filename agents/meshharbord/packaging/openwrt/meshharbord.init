@@ -47,19 +47,48 @@ cleanup_gateway_rules() {
 	iptables -t nat -X mh_vpn_tcp 2>/dev/null || true
 	iptables -t nat -F mh_vpn_dns 2>/dev/null || true
 	iptables -t nat -X mh_vpn_dns 2>/dev/null || true
-	# Only remove MeshHarbor's local TPROXY route and rule when mh_vpn_udp was
+	# Only remove MeshHarbor's local TPROXY/utun route and rule when mh_vpn_udp was
 	# actually installed, so coexisting proxy tools using table 100 (e.g.
 	# ShellCrash) are never flushed when MeshHarbor Smart VPN gateway is off.
 	if iptables -t mangle -L mh_vpn_udp >/dev/null 2>&1; then
 		iptables -t mangle -D PREROUTING -j mh_vpn_udp 2>/dev/null || true
 		iptables -t mangle -F mh_vpn_udp 2>/dev/null || true
 		iptables -t mangle -X mh_vpn_udp 2>/dev/null || true
+		iptables -t mangle -F mh_vpn_udp_apply 2>/dev/null || true
+		iptables -t mangle -X mh_vpn_udp_apply 2>/dev/null || true
 		ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
+		ip route del default dev utun table 100 2>/dev/null || true
 		if ! ip route show table 100 2>/dev/null | grep -q .; then
 			while ip rule del fwmark 0x1ed4/0x1ed4 table 100 2>/dev/null; do :; done
+			while ip rule del fwmark 0x1ed4 table 100 2>/dev/null; do :; done
+		fi
+	fi
+	if command -v ip6tables >/dev/null 2>&1; then
+		ip6tables -t nat -D PREROUTING -j mh_vpn6_tcp 2>/dev/null || true
+		ip6tables -t nat -D PREROUTING -j mh_vpn6_dns 2>/dev/null || true
+		ip6tables -t filter -D FORWARD -j mh_vpn6_leak 2>/dev/null || true
+		for _pair in "nat:mh_vpn6_tcp" "nat:mh_vpn6_tcp_apply" "nat:mh_vpn6_dns" "nat:mh_vpn6_dns_apply" "filter:mh_vpn6_leak" "filter:mh_vpn6_leak_apply"; do
+			_t="${_pair%%:*}"
+			_c="${_pair#*:}"
+			ip6tables -t "$_t" -F "$_c" 2>/dev/null || true
+			ip6tables -t "$_t" -X "$_c" 2>/dev/null || true
+		done
+		if ip6tables -t mangle -L mh_vpn6_udp >/dev/null 2>&1; then
+			ip6tables -t mangle -D PREROUTING -j mh_vpn6_udp 2>/dev/null || true
+			ip6tables -t mangle -F mh_vpn6_udp 2>/dev/null || true
+			ip6tables -t mangle -X mh_vpn6_udp 2>/dev/null || true
+			ip6tables -t mangle -F mh_vpn6_udp_apply 2>/dev/null || true
+			ip6tables -t mangle -X mh_vpn6_udp_apply 2>/dev/null || true
+			ip -6 route del local ::/0 dev lo table 101 2>/dev/null || true
+			ip -6 route del default dev utun table 101 2>/dev/null || true
+			if ! ip -6 route show table 101 2>/dev/null | grep -q .; then
+				while ip -6 rule del fwmark 0x1ed4/0x1ed4 table 101 2>/dev/null; do :; done
+				while ip -6 rule del fwmark 0x1ed4 table 101 2>/dev/null; do :; done
+			fi
 		fi
 	fi
 	ipset destroy mh_cn_ip 2>/dev/null || true
+	ipset destroy mh_cn_ip6 2>/dev/null || true
 }
 
 stop_service() {

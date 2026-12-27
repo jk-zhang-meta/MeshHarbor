@@ -495,6 +495,10 @@ pub struct VpnExit {
     pub city: String,
     pub country: String,
     pub region: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric_exit_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric_target_addr: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub updated_at: DateTime<Utc>,
@@ -538,6 +542,10 @@ pub struct VpnCell {
     pub reality_short_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ss2022_server_psk_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric_exit_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric_target_addr: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub updated_at: DateTime<Utc>,

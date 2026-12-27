@@ -1376,6 +1376,10 @@ impl DeviceVpnService {
         g.revision = next_rev;
         g.router_lan_policy = Some(incoming.clone());
         mirror_router_lan_policy_projection(&self.vpn_data_dir, &incoming);
+        drop(g);
+        if let Some(vpn) = &self.vpn {
+            vpn.refresh_router_mix_firewall_if_active().await;
+        }
         Ok((incoming, compiled))
     }
 
@@ -2174,7 +2178,7 @@ async fn restore_global_override(vpn: &super::VpnRuntimeManager, prev: Option<St
 }
 
 #[cfg(feature = "vpn-client")]
-fn load_router_lan_policy(vpn_data_dir: &Path) -> StoredRouterLanPolicy {
+pub(crate) fn load_router_lan_policy(vpn_data_dir: &Path) -> StoredRouterLanPolicy {
     let path = vpn_data_dir.join(ROUTER_LAN_POLICY_FILE);
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return StoredRouterLanPolicy::default();
