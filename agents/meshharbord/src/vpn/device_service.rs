@@ -824,6 +824,7 @@ impl DeviceVpnService {
                     g.app_rules = Some(rules.clone());
                     mirror_app_rules_projection(&self.vpn_data_dir, &rules);
                 }
+                let committed_game_boost = staged.next_game_boost.is_some();
                 if let Some((gb, filters)) = staged.next_game_boost {
                     g.managed_game_fake_ip_filters = filters;
                     g.game_boost = Some(gb.clone());
@@ -831,6 +832,20 @@ impl DeviceVpnService {
                 }
                 remember_idempotent(&mut g, cmd_id, resp.clone());
                 drop(gb_op_guard);
+                // Recompile/reload live Mihomo (coexistence `__mh_game_accel__` or `GameOnly` TUN)
+                // strictly AFTER releasing `game_boost_op_lock` (obeying lock DAG:
+                // `DeviceVpnService::inner -> reconcile_lock -> game_boost_op_lock`).
+                #[cfg(feature = "vpn-client")]
+                if committed_game_boost && let Some(vpn) = &self.vpn {
+                    if let Err(sync_err) = vpn.sync_mihomo_for_game_boost_change().await {
+                        tracing::warn!(
+                            %sync_err,
+                            "remote SetGameBoost Mihomo coexistence/GameOnly sync failed"
+                        );
+                    }
+                }
+                #[cfg(not(feature = "vpn-client"))]
+                let _ = committed_game_boost;
                 resp
             }
             Err(err) => {
@@ -1078,8 +1093,10 @@ impl DeviceVpnService {
     }
 
     /// Direct LocalAPI `PUT /api/local/vpn/game-boost`: routes through the exact same
-    /// serialized revisioned mutex + single-file atomic commit path, then collects telemetry
-    /// OUTSIDE the mutex!
+    /// serialized revisioned mutex + single-file atomic commit path, reconciles the live
+    /// Pure-Rust `GameAccelRuntime` + Mihomo coexistence/`GameOnly` runtime (strictly obeying
+    /// lock DAG `game_boost_put_lock -> inner -> reconcile_lock -> game_boost_op_lock`), then
+    /// collects telemetry OUTSIDE the mutex!
     pub async fn apply_game_boost(
         &self,
         incoming: GameBoostConfig,
@@ -1087,14 +1104,60 @@ impl DeviceVpnService {
         let mut normalized = {
             let mut g = self.inner.lock().await;
             ensure_epoch_recovered_locked(&self.vpn_data_dir, &mut g)?;
+            let prev_gb = g
+                .game_boost
+                .clone()
+                .unwrap_or_else(|| super::game_boost::load_game_boost(&self.vpn_data_dir));
+            let prev_filters = g.managed_game_fake_ip_filters.clone();
+            let prev_rev = g.revision;
             let (norm, next_managed_filters, rollback) =
                 self.apply_game_boost_locked(&mut g, incoming).await?;
-            let next_rev = g.revision.saturating_add(1);
+
+            // Stage Pure-Rust `GameAccelRuntime` under `game_boost_op_lock` BEFORE committing so
+            // live loopback port & credentials are active before Mihomo recompiles!
+            let op_lock = super::game_boost::game_boost_op_lock(&self.vpn_data_dir);
+            let mut gb_op_guard = Some(op_lock.lock_owned().await);
+            let gb_gen = super::game_boost::bump_game_boost_config_gen(&self.vpn_data_dir);
+            if let Err(rec_err) = super::game_boost::reconcile_game_accel_runtime_at_gen(
+                &self.vpn_data_dir,
+                &norm,
+                Some(gb_gen),
+            )
+            .await
+            {
+                let rb_gen = super::game_boost::bump_game_boost_config_gen(&self.vpn_data_dir);
+                let _ = super::game_boost::reconcile_game_accel_runtime_at_gen(
+                    &self.vpn_data_dir,
+                    &prev_gb,
+                    Some(rb_gen),
+                )
+                .await;
+                drop(gb_op_guard.take());
+                let _ = rollback
+                    .rollback(
+                        #[cfg(feature = "vpn-client")]
+                        self.vpn.as_ref(),
+                    )
+                    .await;
+                return Err(DeviceVpnServiceError::Apply(format!(
+                    "failed to reconcile pure-Rust GameAccelRuntime: {rec_err:#}"
+                )));
+            }
+
+            let next_rev = prev_rev.saturating_add(1);
             let mut candidate = g.to_persisted();
             candidate.revision = next_rev;
             candidate.game_boost = Some(norm.clone());
             candidate.managed_game_fake_ip_filters = next_managed_filters.clone();
             if let Err(e) = commit_state_durable(&self.vpn_data_dir, &candidate) {
+                let rb_gen = super::game_boost::bump_game_boost_config_gen(&self.vpn_data_dir);
+                let _ = super::game_boost::reconcile_game_accel_runtime_at_gen(
+                    &self.vpn_data_dir,
+                    &prev_gb,
+                    Some(rb_gen),
+                )
+                .await;
+                drop(gb_op_guard.take());
                 if let Err(rb_err) = rollback
                     .rollback(
                         #[cfg(feature = "vpn-client")]
@@ -1121,8 +1184,62 @@ impl DeviceVpnService {
             g.revision = next_rev;
             g.managed_game_fake_ip_filters = next_managed_filters;
             g.game_boost = Some(norm.clone());
-            super::game_boost::bump_game_boost_config_gen(&self.vpn_data_dir);
             mirror_game_boost_projection(&self.vpn_data_dir, &norm);
+            drop(gb_op_guard.take());
+
+            // Atomically recompile & reload live Mihomo coexistence (`__mh_game_accel__`) or
+            // `GameOnly` TUN strictly AFTER releasing `game_boost_op_lock`, rolling back on error!
+            #[cfg(feature = "vpn-client")]
+            if let Some(vpn) = &self.vpn
+                && let Err(sync_err) = vpn.sync_mihomo_for_game_boost_change().await
+            {
+                let mut rb_candidate = g.to_persisted();
+                rb_candidate.revision = prev_rev;
+                rb_candidate.game_boost = Some(prev_gb.clone());
+                rb_candidate.managed_game_fake_ip_filters = prev_filters.clone();
+                let mut rb_errors: Vec<String> = Vec::new();
+                if let Err(pe) = commit_state_durable(&self.vpn_data_dir, &rb_candidate) {
+                    rb_errors.push(format!("state rollback: {pe:#}"));
+                } else {
+                    g.revision = prev_rev;
+                    g.game_boost = Some(prev_gb.clone());
+                    g.managed_game_fake_ip_filters = prev_filters;
+                    mirror_game_boost_projection(&self.vpn_data_dir, &prev_gb);
+                }
+                {
+                    let _rb_op = super::game_boost::game_boost_op_lock(&self.vpn_data_dir)
+                        .lock_owned()
+                        .await;
+                    let rb_gen = super::game_boost::bump_game_boost_config_gen(&self.vpn_data_dir);
+                    if let Err(re) = super::game_boost::reconcile_game_accel_runtime_at_gen(
+                        &self.vpn_data_dir,
+                        &prev_gb,
+                        Some(rb_gen),
+                    )
+                    .await
+                    {
+                        rb_errors.push(format!("runtime rollback: {re:#}"));
+                    }
+                }
+                if let Err(rb_err) = rollback.rollback(self.vpn.as_ref()).await {
+                    rb_errors.push(format!("{rb_err:#}"));
+                }
+                let _ = vpn.sync_mihomo_for_game_boost_change().await;
+                if !rb_errors.is_empty() {
+                    let (new_epoch, epoch_persisted, marker_persisted) =
+                        handle_rollback_failure_locked(&self.vpn_data_dir, &mut g);
+                    return Err(DeviceVpnServiceError::Apply(format!(
+                        "failed to apply Mihomo game-boost runtime: {sync_err:#}; rollback also failed (revision_epoch bumped to {new_epoch}, persisted={epoch_persisted}, marker_persisted={marker_persisted}): {}",
+                        rb_errors.join("; ")
+                    )));
+                }
+                return Err(DeviceVpnServiceError::Apply(format!(
+                    "failed to apply Mihomo game-boost runtime: {sync_err:#}"
+                )));
+            }
+            #[cfg(not(feature = "vpn-client"))]
+            let _ = prev_filters;
+
             norm
         };
 
@@ -1169,35 +1286,42 @@ impl DeviceVpnService {
             use super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID;
             use tunnel_core::localapi::{LocalVpnApplyReq, LocalVpnProfileDocSaveReq};
 
-            // 1. Read existing __global__ override (fail closed on read error!).
+            // 1. Runtime Game Boost rules & `__mh_game_accel__` credentials are injected live
+            //    at Mihomo render time — NEVER persisted in `__global__.override.yaml`!
+            //    Read existing `__global__` override only to strip any legacy persisted
+            //    `# BEGIN MESHHARBOR GAME BOOST` marker block on upgrade/migration.
             let existing_ov = vpn
                 .local_global_override_yaml_checked()
                 .await
                 .map_err(|e| DeviceVpnServiceError::OverrideRead(format!("{e:#}")))?;
 
-            let next_yaml = super::game_boost::merge_game_boost_into_override_yaml(
-                existing_ov.as_deref(),
-                &normalized,
-            );
-            let save_res = vpn
-                .local_profile_doc_save(LocalVpnProfileDocSaveReq {
-                    profile_id: Some(GLOBAL_OVERRIDE_PROFILE_ID.to_string()),
-                    name: None,
-                    raw_yaml: None,
-                    override_yaml: Some(next_yaml),
-                    activate: false,
-                    validate_only: false,
-                })
-                .await
-                .map_err(|e| DeviceVpnServiceError::Apply(format!("{e:#}")))?;
-            if !save_res.ok {
-                return Err(DeviceVpnServiceError::Apply(
-                    save_res
-                        .error
-                        .unwrap_or_else(|| "failed to compile Mihomo game-boost override".into()),
-                ));
+            if existing_ov
+                .as_deref()
+                .is_some_and(|raw| raw.contains("BEGIN MESHHARBOR GAME BOOST"))
+            {
+                let stripped_ov = super::game_boost::strip_legacy_game_boost_override_yaml(
+                    existing_ov.as_deref(),
+                );
+                let save_res = vpn
+                    .local_profile_doc_save(LocalVpnProfileDocSaveReq {
+                        profile_id: Some(GLOBAL_OVERRIDE_PROFILE_ID.to_string()),
+                        name: None,
+                        raw_yaml: None,
+                        override_yaml: Some(stripped_ov),
+                        activate: false,
+                        validate_only: false,
+                    })
+                    .await
+                    .map_err(|e| DeviceVpnServiceError::Apply(format!("{e:#}")))?;
+                if !save_res.ok {
+                    return Err(DeviceVpnServiceError::Apply(
+                        save_res.error.unwrap_or_else(|| {
+                            "failed to strip legacy Mihomo game-boost override block".into()
+                        }),
+                    ));
+                }
+                rollback_ov = Some(existing_ov);
             }
-            rollback_ov = Some(existing_ov);
 
             // 2. Recompute complete effective `dns.fake-ip-filter` by removing previously
             //    managed game filters and installing `next_managed_filters` (so disabling
@@ -4075,5 +4199,102 @@ mod tests {
         );
         assert_eq!(rt.telemetry_snapshot().engine_mode, "stopped");
         rt.shutdown().await;
+    }
+
+    #[cfg(feature = "vpn-client")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn game_boost_strips_legacy_override_never_persists_hidden_proxy_creds_and_coexists_with_app_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let vpn_dir = dir.path().join("vpn");
+        std::fs::create_dir_all(&vpn_dir).unwrap();
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = String::new();
+        cfg.agent_token = String::new();
+        cfg.vpn_enabled = false;
+        cfg.vpn_gateway_mode = "off".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let (_ov_tx, ov_rx) = tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
+        let vpn = super::super::VpnRuntimeManager::new(
+            &cfg,
+            ov_rx,
+            Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+        );
+        let svc = DeviceVpnService::new("dev-gb-clean".into(), vpn_dir.clone(), Some(Arc::clone(&vpn)));
+
+        // Seed legacy `# BEGIN MESHHARBOR GAME BOOST` + user prepend-rule in `__global__` override!
+        let legacy_ov = "\
+prepend-rules:
+  # BEGIN MESHHARBOR GAME BOOST
+  - 'PROCESS-NAME,cs2.exe,PROXY'
+  # END MESHHARBOR GAME BOOST
+  - 'DOMAIN,custom-user.example,DIRECT'
+";
+        let seed_res = vpn
+            .local_profile_doc_save(tunnel_core::localapi::LocalVpnProfileDocSaveReq {
+                profile_id: Some(super::super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.into()),
+                name: None,
+                raw_yaml: None,
+                override_yaml: Some(legacy_ov.into()),
+                activate: false,
+                validate_only: false,
+            })
+            .await
+            .unwrap();
+        assert!(seed_res.ok, "seed global override failed: {:?}", seed_res.error);
+
+        // Apply App Rules, then enable Game Boost -> legacy Game Boost marker MUST be stripped,
+        // `__mh_game_accel__` credentials MUST NEVER be persisted in `__global__.override.yaml`,
+        // while App Rules & user rules remain intact and GameAccelRuntime runs live!
+        let mut app_rules = VpnAppRulesPayload::default();
+        app_rules.rules.push(meshharbor_node_core::vpn_policy::VpnAppRule {
+            id: "r-app-1".into(),
+            process_name: "chrome.exe".into(),
+            display_name: "Chrome".into(),
+            action: "DIRECT".into(),
+            enabled: true,
+        });
+        svc.apply_app_rules(app_rules).await.unwrap();
+
+        let gb = GameBoostConfig {
+            enabled: true,
+            standalone_without_vpn: true,
+            active_preset_id: "cs2".into(),
+            exit_region: "jp".into(),
+            fec_policy: "rs_parity".into(),
+            rs_k: 4,
+            rs_r: 2,
+            ..Default::default()
+        };
+        let saved = svc.apply_game_boost(gb).await.unwrap();
+        assert!(saved.enabled);
+
+        let ov_after = vpn
+            .local_global_override_yaml_checked()
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            !ov_after.contains("BEGIN MESHHARBOR GAME BOOST"),
+            "legacy GAME BOOST marker must be stripped from __global__.override.yaml:\n{ov_after}"
+        );
+        assert!(
+            !ov_after.contains("__mh_game_accel__") && !ov_after.contains("mhg-"),
+            "hidden game outbound & ephemeral credentials must NEVER be persisted on disk:\n{ov_after}"
+        );
+        assert!(ov_after.contains("BEGIN MESHHARBOR APP RULES"));
+        assert!(ov_after.contains("PROCESS-NAME,chrome.exe,DIRECT"));
+        assert!(ov_after.contains("DOMAIN,custom-user.example,DIRECT"));
+
+        let adapter = vpn
+            .game_accel()
+            .adapter_info()
+            .await
+            .expect("apply_game_boost must start live pure-Rust GameAccelRuntime");
+        assert!(!ov_after.contains(&adapter.password));
+
+        vpn.shutdown().await;
     }
 }

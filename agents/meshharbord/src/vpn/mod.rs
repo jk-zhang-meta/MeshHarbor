@@ -147,7 +147,7 @@ mod runtime {
         meshharbor_vpn_core::ingress::{
             IngressNodeRole, IngressRouter, IngressServerHandle,
             flow_server::MeshFlowServer,
-            game_relay::{GameRelayHandle, GameRelayServer},
+            game_relay::{GameRelayConfig, GameRelayHandle, GameRelayServer},
             hysteria2::{Hysteria2Server, Hysteria2ServerConfig},
             reality::{VlessRealityServer, VlessRealityServerConfig},
             ss2022::{Shadowsocks2022Server, Shadowsocks2022ServerConfig},
@@ -1016,9 +1016,22 @@ mod runtime {
         }
     }
 
+    /// Single-TUN-owner purpose of the managed Mihomo core child process.
+    /// Separates user-requested Daily VPN state (`st.running`) from Game-Only standalone capture
+    /// (`Daily OFF + Game Boost ON`) and transient latency-probe standby so two TUN owners can
+    /// never collide and `LocalVpnStatus.running` always stays truthful for Daily VPN.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MihomoPurpose {
+        Off,
+        GameOnly,
+        Daily,
+        ProbeStandby,
+    }
+
     struct ManagerState {
         cfg: GatewayRuntimeConfig,
         running: bool,
+        mihomo_purpose: MihomoPurpose,
         listen_addr: Option<String>,
         applied_rev: u64,
         latest_desired_rev: u64,
@@ -1439,6 +1452,7 @@ mod runtime {
         server_url: String,
         agent_token: String,
         server_host: Option<String>,
+        machine_id: String,
         vpn_data_dir: PathBuf,
         game_accel: Arc<game_udp::GameAccelRuntime>,
         template_cache_dir: Option<PathBuf>,
@@ -1482,6 +1496,8 @@ mod runtime {
         #[cfg(feature = "vpn-ingress")]
         exit_endpoints: Arc<parking_lot::RwLock<HashMap<String, SocketAddr>>>,
         #[cfg(feature = "vpn-ingress")]
+        game_exit_endpoints: Arc<parking_lot::RwLock<HashMap<String, SocketAddr>>>,
+        #[cfg(feature = "vpn-ingress")]
         ingress: tokio::sync::Mutex<ActiveIngressServers>,
         /// Serializes `fabricd` bridge sync/reconciliation outside the `ingress` mutex
         /// (lock order: `reconcile_lock` -> `fabric_sync_lock` -> `ingress`) so slow `fabricd`
@@ -1517,8 +1533,31 @@ mod runtime {
             Arc::clone(&self.game_accel)
         }
 
+        /// Return the authenticated `MHGS1` user context derived from live VPN topology and
+        /// stable device identity (never exposing raw token bytes in logs/Debug).
+        pub async fn game_accel_auth_context(&self) -> Option<game_udp::GameSessionAuthContext> {
+            let topo = {
+                let st = self.state.lock().await;
+                st.topology.clone()
+            }?;
+            if topo.user_vpn_token == [0u8; 32] {
+                return None;
+            }
+            Some(game_udp::GameSessionAuthContext {
+                user_token: topo.user_vpn_token,
+                credential_revision: topo.credential_rev,
+                device_id: self.machine_id.clone(),
+            })
+        }
+
         /// Return independent HarborFabric Entry & Exit candidates plus live daily VPN status
         /// for the Pure-Rust Game Accelerator runtime (strictly decoupled from VPN exit groups).
+        ///
+        /// Security & wire-protocol invariants:
+        /// - Accepts ONLY genuine `mhgame1` endpoints (never arbitrary UDP protocols like Hy2/SS2022).
+        /// - Prefers encrypted overlay (`100.64.0.0/10`, `fd72:6f6f:6d6c::/48`) or loopback endpoints
+        ///   so `OpenGameV1` bearer tokens never travel plaintext across the public Internet.
+        /// - Properly brackets IPv6 hosts (`[host]:port`).
         pub async fn game_accel_topology_nodes(
             &self,
         ) -> (
@@ -1528,7 +1567,10 @@ mod runtime {
         ) {
             let (topo_opt, vpn_running) = {
                 let st = self.state.lock().await;
-                (st.topology.clone(), st.running)
+                (
+                    st.topology.clone(),
+                    st.running && st.mihomo_purpose != MihomoPurpose::GameOnly,
+                )
             };
             let Some(topo) = topo_opt else {
                 return (Vec::new(), Vec::new(), vpn_running);
@@ -1544,48 +1586,44 @@ mod runtime {
                     _ => "auto".to_string(),
                 }
             };
-            let is_overlay_host = |host: &str| -> bool {
-                match host.trim().parse::<std::net::IpAddr>() {
+            let is_encrypted_overlay_or_loopback = |host: &str| -> bool {
+                let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+                match h.parse::<std::net::IpAddr>() {
                     Ok(std::net::IpAddr::V4(v4)) => {
-                        let o = v4.octets();
-                        o[0] == 100 && (64..=127).contains(&o[1])
+                        v4.is_loopback() || {
+                            let o = v4.octets();
+                            o[0] == 100 && (64..=127).contains(&o[1])
+                        }
                     }
                     Ok(std::net::IpAddr::V6(v6)) => {
-                        let s = v6.segments();
-                        s[0] == 0xfd72 && s[1] == 0x6f6f && s[2] == 0x6d6c
+                        v6.is_loopback() || {
+                            let s = v6.segments();
+                            s[0] == 0xfd72 && s[1] == 0x6f6f && s[2] == 0x6d6c
+                        }
                     }
                     Err(_) => false,
                 }
             };
+            let format_host_port = |host: &str, port: u16| -> String {
+                let h = host.trim();
+                if h.contains(':') && !h.starts_with('[') {
+                    format!("[{h}]:{port}")
+                } else {
+                    format!("{h}:{port}")
+                }
+            };
             let pick_game_udp_endpoint =
                 |eps: &[meshharbor_vpn_core::topology::VpnProtocolEndpoint]| -> Option<String> {
-                    let valid = |ep: &&meshharbor_vpn_core::topology::VpnProtocolEndpoint| {
-                        !ep.host.trim().is_empty() && ep.port > 0
-                    };
-                    eps.iter()
-                        .find(|ep| {
-                            valid(ep)
+                    let is_mhgame1 =
+                        |ep: &&meshharbor_vpn_core::topology::VpnProtocolEndpoint| {
+                            !ep.host.trim().is_empty()
+                                && ep.port > 0
                                 && ep.protocol.eq_ignore_ascii_case("mhgame1")
-                                && !is_overlay_host(&ep.host)
-                        })
-                        .or_else(|| {
-                            eps.iter().find(|ep| {
-                                valid(ep)
-                                    && ep.supports_udp
-                                    && !ep.protocol.eq_ignore_ascii_case("mhvf1")
-                                    && !is_overlay_host(&ep.host)
-                            })
-                        })
-                        .or_else(|| {
-                            eps.iter()
-                                .find(|ep| valid(ep) && ep.protocol.eq_ignore_ascii_case("mhgame1"))
-                        })
-                        .or_else(|| {
-                            eps.iter()
-                                .find(|ep| valid(ep) && ep.supports_udp && !is_overlay_host(&ep.host))
-                        })
-                        .or_else(|| eps.iter().find(|ep| valid(ep) && ep.supports_udp))
-                        .map(|ep| format!("{}:{}", ep.host.trim(), ep.port))
+                        };
+                    eps.iter()
+                        .find(|ep| is_mhgame1(ep) && is_encrypted_overlay_or_loopback(&ep.host))
+                        .or_else(|| eps.iter().find(is_mhgame1))
+                        .map(|ep| format_host_port(&ep.host, ep.port))
                 };
             let entries = topo
                 .granted_entries
@@ -1634,11 +1672,19 @@ mod runtime {
         }
 
         /// Reconcile the standalone/coexisting Pure-Rust [`game_udp::GameAccelRuntime`] from
-        /// persisted Game Boost state and current daily VPN running status (`P1-03`, `P1-04`).
+        /// persisted Game Boost state and current (or target) daily VPN running status (`P1-03`, `P1-04`).
         ///
         /// Acquires `game_boost_op_lock` BEFORE reading persisted config so a delayed gateway
         /// transition can never reapply an obsolete enabled config after a newer disable PUT.
         pub async fn reconcile_game_accel_from_disk(&self) {
+            self.reconcile_game_accel_from_disk_with_vpn_state(None)
+                .await;
+        }
+
+        async fn reconcile_game_accel_from_disk_with_vpn_state(
+            &self,
+            vpn_running_override: Option<bool>,
+        ) {
             if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
@@ -1649,13 +1695,16 @@ mod runtime {
             }
             let config_gen = game_boost::current_game_boost_config_gen(&self.vpn_data_dir);
             let cfg = game_boost::load_game_boost(&self.vpn_data_dir);
-            let (entries, exits, vpn_running) = self.game_accel_topology_nodes().await;
+            let (entries, exits, live_vpn_running) = self.game_accel_topology_nodes().await;
+            let auth_ctx = self.game_accel_auth_context().await;
+            self.game_accel.set_auth_context(auth_ctx);
+            let effective_vpn_running = vpn_running_override.unwrap_or(live_vpn_running);
             if let Err(e) = self
                 .game_accel
                 .reconcile_at_config_gen(
                     Some(config_gen),
                     game_boost::to_runtime_config(&cfg),
-                    vpn_running,
+                    effective_vpn_running,
                     &entries,
                     &exits,
                 )
@@ -1663,6 +1712,101 @@ mod runtime {
             {
                 tracing::warn!(%e, "vpn: game_accel reconcile failed");
             }
+        }
+
+        /// Reconcile live Mihomo coexistence / `GameOnly` TUN state after a Game Boost config
+        /// or `GameAccelRuntime` adapter change.
+        ///
+        /// Lock order: acquires `reconcile_lock` — caller MUST NOT hold `game_boost_op_lock`!
+        pub async fn sync_mihomo_for_game_boost_change(&self) -> Result<()> {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            let _guard = self.reconcile_lock.lock().await;
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            self.bump_preview_config_rev();
+            let (daily_active, cur_purpose) = {
+                let st = self.state.lock().await;
+                (
+                    st.cfg.enabled
+                        && !st.cfg.gateway_mode.trim().is_empty()
+                        && !st.cfg.gateway_mode.eq_ignore_ascii_case("off"),
+                    st.mihomo_purpose,
+                )
+            };
+            let wants_game_only = !daily_active && self.wants_standalone_game_only_mihomo().await;
+            if !daily_active && cur_purpose != MihomoPurpose::GameOnly && !wants_game_only {
+                return Ok(());
+            }
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            self.reconcile_gateway_inner_locked(epoch).await
+        }
+
+        /// Return `true` when Daily VPN is OFF yet Game Boost is enabled in standalone mode with
+        /// at least one explicit process/CIDR selector, a live `GameAccelRuntime` loopback adapter,
+        /// and a locally cached Mihomo core binary for minimal `GameOnly` TUN capture.
+        async fn wants_standalone_game_only_mihomo(&self) -> bool {
+            let gb = game_boost::load_game_boost(&self.vpn_data_dir);
+            if !gb.enabled || !gb.standalone_without_vpn {
+                return false;
+            }
+            let (procs, cidrs) = game_boost::collect_game_boost_selectors(&gb);
+            if procs.is_empty() && cidrs.is_empty() {
+                return false;
+            }
+            if mihomo_core::inspect_cached_core(&self.vpn_data_dir).is_none() {
+                return false;
+            }
+            self.game_accel.adapter_info().await.is_some()
+        }
+
+        /// Build the immutable live `GameBoostMihomoTuning` snapshot for Mihomo candidate
+        /// compilation (never reading runtime game rules or credentials from disk override YAML).
+        async fn build_live_game_boost_tuning(
+            &self,
+            topo_opt: Option<&VpnTopologySnapshot>,
+            active_sub: Option<&subscriptions::ResolvedSubscriptionProfile>,
+            game_only_mode: bool,
+            redact_for_preview: bool,
+        ) -> Option<mihomo_config::GameBoostMihomoTuning> {
+            let gb = game_boost::load_game_boost(&self.vpn_data_dir);
+            if !gb.enabled {
+                return None;
+            }
+            let adapter = self.game_accel.adapter_info().await.map(|info| {
+                mihomo_config::GameBoostLoopbackAdapter {
+                    socks5_port: info.socks5_tcp_addr.port(),
+                    username: info.username,
+                    password: info.password,
+                    adapter_gen: self.game_accel.reconcile_generation(),
+                }
+            });
+            let tel = self.game_accel.telemetry_snapshot();
+            let (pinned_tcp_target, strict_pinned_target) =
+                mihomo_config::resolve_pinned_exit_outbound_name(
+                    topo_opt,
+                    active_sub,
+                    &gb,
+                    tel.active_exit_node.as_deref(),
+                    game_only_mode,
+                );
+            let tuning = mihomo_config::GameBoostMihomoTuning::from_runtime(
+                &gb,
+                pinned_tcp_target,
+                strict_pinned_target,
+                adapter,
+                game_only_mode,
+            );
+            Some(if redact_for_preview {
+                tuning.redacted_for_preview()
+            } else {
+                tuning
+            })
         }
 
         pub fn new(
@@ -1703,6 +1847,11 @@ mod runtime {
             let server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
             let agent_token = cfg.agent_token.trim().to_string();
             let server_host = extract_host_from_url(&cfg.server_url);
+            let machine_id = if cfg.machine_id.trim().is_empty() {
+                "meshharbor-device".to_string()
+            } else {
+                cfg.machine_id.trim().to_string()
+            };
             let template_cache_dir = config_persist
                 .as_ref()
                 .and_then(|(p, _)| p.parent().map(|dir| dir.join("vpn-templates")));
@@ -1767,6 +1916,7 @@ mod runtime {
                 server_url,
                 agent_token,
                 server_host,
+                machine_id,
                 vpn_data_dir,
                 game_accel,
                 template_cache_dir,
@@ -1790,6 +1940,7 @@ mod runtime {
                 state: tokio::sync::Mutex::new(ManagerState {
                     cfg: gw_cfg,
                     running: false,
+                    mihomo_purpose: MihomoPurpose::Off,
                     listen_addr: None,
                     applied_rev: init_applied_rev,
                     latest_desired_rev: init_applied_rev,
@@ -1843,6 +1994,8 @@ mod runtime {
                 auth_table_apply_lock: tokio::sync::Mutex::new((0, 0)),
                 #[cfg(feature = "vpn-ingress")]
                 exit_endpoints: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+                #[cfg(feature = "vpn-ingress")]
+                game_exit_endpoints: Arc::new(parking_lot::RwLock::new(HashMap::new())),
                 #[cfg(feature = "vpn-ingress")]
                 ingress: tokio::sync::Mutex::new(ActiveIngressServers::default()),
                 #[cfg(feature = "vpn-ingress")]
@@ -2436,6 +2589,7 @@ mod runtime {
                 .is_some_and(|cur| Arc::ptr_eq(cur, target))
             {
                 st.mihomo = None;
+                st.mihomo_purpose = MihomoPurpose::Off;
                 st.mihomo_gateway_mode = None;
                 st.mihomo_ctrl_port = None;
                 st.mihomo_ctrl_secret = None;
@@ -2478,6 +2632,7 @@ mod runtime {
             self.log_collector.detach();
             let (mihomo_opt, bridge_opt) = {
                 let mut st = self.state.lock().await;
+                st.mihomo_purpose = MihomoPurpose::Off;
                 st.mihomo_gateway_mode = None;
                 st.mihomo_ctrl_port = None;
                 st.mihomo_ctrl_secret = None;
@@ -2933,7 +3088,9 @@ mod runtime {
                 if !matches {
                     return;
                 }
+                let was_game_only = st.mihomo_purpose == MihomoPurpose::GameOnly;
                 let removed = st.mihomo.take();
+                st.mihomo_purpose = MihomoPurpose::Off;
                 st.mihomo_gateway_mode = None;
                 st.mihomo_ctrl_port = None;
                 st.mihomo_ctrl_secret = None;
@@ -2954,8 +3111,7 @@ mod runtime {
                 st.listen_addr = None;
                 st.last_error = Some(reason.clone());
                 let recover = trigger_recovery
-                    && st.cfg.enabled
-                    && st.cfg.gateway_mode != "off"
+                    && ((st.cfg.enabled && st.cfg.gateway_mode != "off") || was_game_only)
                     && !self.shutting_down.load(std::sync::atomic::Ordering::Acquire);
                 if recover {
                     // Record pending recovery while holding `self.state` so an in-flight
@@ -3661,7 +3817,14 @@ mod runtime {
                         payload.carrier_period_uplink_bytes,
                         payload.carrier_period_downlink_bytes,
                     );
+                let game_relay_port =
+                    env_port("MESHHARBORD_VPN_GAME_RELAY_PORT", DEFAULT_GAME_RELAY_PORT);
+                let next_game_exit_endpoints: HashMap<String, SocketAddr> = next_exit_endpoints
+                    .iter()
+                    .map(|(exit_id, sa)| (exit_id.clone(), SocketAddr::new(sa.ip(), game_relay_port)))
+                    .collect();
                 *self.exit_endpoints.write() = next_exit_endpoints;
+                *self.game_exit_endpoints.write() = next_game_exit_endpoints;
 
                 // Reconcile multi-protocol ingress listeners (MHVF1 + Reality + Hysteria2 + SS2022)
                 // and manage the 30 s usage-report task (stopped when no ingress server is active).
@@ -4302,8 +4465,9 @@ mod runtime {
             }
 
             // 5. Pure-Rust Native UDP Game Accelerator Relay (`MHGP` echo + `MHGS1`/`MHG1` FEC)
-            // Always co-hosted on active Entry/Exit/Both VPN nodes unless explicitly disabled via
-            // `MESHHARBORD_VPN_GAME_RELAY=0`.
+            //    Bound strictly on encrypted overlay/backbone IP (reusing `mhvf_bind_target`
+            //    discipline, NEVER public `0.0.0.0`!) so `OpenGameV1` bearer tokens never traverse
+            //    unencrypted public UDP. Wires `game_exit_endpoints` for Entry/Hybrid -> Exit transit.
             let game_relay_disabled = matches!(
                 std::env::var("MESHHARBORD_VPN_GAME_RELAY")
                     .ok()
@@ -4313,41 +4477,94 @@ mod runtime {
             );
             if ing.has_any_active_server() && !game_relay_disabled {
                 let port = env_port("MESHHARBORD_VPN_GAME_RELAY_PORT", DEFAULT_GAME_RELAY_PORT);
-                let primary_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-                let started = match GameRelayServer::start(
-                    primary_addr,
-                    Arc::clone(&self.auth_table),
-                    Arc::clone(&router),
-                )
-                .await
-                {
-                    Ok(h) => Ok(h),
-                    Err(_) => {
-                        GameRelayServer::start(
-                            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                let game_cfg = GameRelayConfig {
+                    transit_exit_game_endpoints: Some(Arc::clone(&self.game_exit_endpoints)),
+                    ..Default::default()
+                };
+                let (started, used_game_backbone) = match mhvf_bind_target {
+                    MhvfKernelBindTarget::Backbone(backbone_sa) => {
+                        let preferred = SocketAddr::new(backbone_sa.ip(), port);
+                        match GameRelayServer::start_with_config(
+                            preferred,
                             Arc::clone(&self.auth_table),
                             Arc::clone(&router),
+                            game_cfg.clone(),
                         )
                         .await
+                        {
+                            Ok(h) => (Ok(h), true),
+                            Err(first_err) => {
+                                let same_ip_eph = if port != 0 {
+                                    GameRelayServer::start_with_config(
+                                        SocketAddr::new(backbone_sa.ip(), 0),
+                                        Arc::clone(&self.auth_table),
+                                        Arc::clone(&router),
+                                        game_cfg.clone(),
+                                    )
+                                    .await
+                                    .ok()
+                                } else {
+                                    None
+                                };
+                                if let Some(h) = same_ip_eph {
+                                    tracing::warn!(
+                                        preferred = %preferred,
+                                        bound = %h.local_addr(),
+                                        error = %first_err,
+                                        "vpn-ingress: preferred backbone mhgame1 port busy; bound ephemeral port on same backbone IP"
+                                    );
+                                    (Ok(h), true)
+                                } else {
+                                    tracing::warn!(
+                                        preferred = %preferred,
+                                        error = %first_err,
+                                        "vpn-ingress: backbone mhgame1 bind failed; falling back strictly to 127.0.0.1:0 (never 0.0.0.0)"
+                                    );
+                                    (
+                                        GameRelayServer::start_with_config(
+                                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                                            Arc::clone(&self.auth_table),
+                                            Arc::clone(&router),
+                                            game_cfg,
+                                        )
+                                        .await,
+                                        false,
+                                    )
+                                }
+                            }
+                        }
                     }
+                    MhvfKernelBindTarget::LoopbackOnly => (
+                        GameRelayServer::start_with_config(
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                            Arc::clone(&self.auth_table),
+                            Arc::clone(&router),
+                            game_cfg,
+                        )
+                        .await,
+                        false,
+                    ),
                 };
                 match started {
                     Ok(h) => {
                         let bound_port = h.local_addr().port();
                         tracing::info!(
                             addr = %h.local_addr(),
-                            "vpn-ingress: GameRelayServer (MHGP/MHGS1/MHG1) listening"
+                            backbone = used_game_backbone,
+                            "vpn-ingress: GameRelayServer (MHGP/MHGS1/MHG1) listening on encrypted overlay/loopback"
                         );
-                        reported.push(VpnIngressEndpointSpec {
-                            protocol: "mhgame1".to_string(),
-                            port: bound_port,
-                            public_key: None,
-                            short_id: None,
-                            sni: None,
-                            obfs: None,
-                            obfs_password: None,
-                            cipher: None,
-                        });
+                        if used_game_backbone {
+                            reported.push(VpnIngressEndpointSpec {
+                                protocol: "mhgame1".to_string(),
+                                port: bound_port,
+                                public_key: None,
+                                short_id: None,
+                                sni: None,
+                                obfs: None,
+                                obfs_password: None,
+                                cipher: None,
+                            });
+                        }
                         ing.game_relay_handle = Some(h);
                     }
                     Err(e) => {
@@ -4934,7 +5151,8 @@ mod runtime {
         /// `preflight_validate_gateway_config()` and `try_reconcile_mihomo_locked()`.
         ///
         /// Enforces: subscription denial fail-closed check -> global (`__global__`) override ->
-        /// per-profile override -> `sanitize_tls_fallback()` -> `verify_tls_fallback_invariant()` ->
+        /// per-profile override -> live `GameBoostMihomoTuning` (`__mh_game_accel__` + UDP/TCP
+        /// split rules) -> `sanitize_tls_fallback()` -> `verify_tls_fallback_invariant()` ->
         /// mandatory safety bypasses & terminal `MATCH`.
         async fn compile_mihomo_candidate_for_state(
             &self,
@@ -4945,6 +5163,33 @@ mod runtime {
             bridge_secret: &str,
             ctrl_port: u16,
             ctrl_secret: &str,
+        ) -> Result<(mihomo_config::MihomoRenderedConfig, bool, Option<String>)> {
+            self.compile_mihomo_candidate_for_state_ex(
+                cfg_snap,
+                topo_opt,
+                cached_tpl,
+                bridge_port,
+                bridge_secret,
+                ctrl_port,
+                ctrl_secret,
+                false,
+                false,
+            )
+            .await
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn compile_mihomo_candidate_for_state_ex(
+            &self,
+            cfg_snap: &GatewayRuntimeConfig,
+            topo_opt: Option<&VpnTopologySnapshot>,
+            cached_tpl: Option<&VpnTemplatePayload>,
+            bridge_port: u16,
+            bridge_secret: &str,
+            ctrl_port: u16,
+            ctrl_secret: &str,
+            game_only_mode: bool,
+            redact_for_preview: bool,
         ) -> Result<(mihomo_config::MihomoRenderedConfig, bool, Option<String>)> {
             let (sub_res, active_id, tenant_slug) = {
                 let sub = self.subscriptions.lock().await;
@@ -4957,52 +5202,86 @@ mod runtime {
             let active_sub = match sub_res {
                 subscriptions::ActiveSubscriptionResolution::Profile(p) => Some(p),
                 subscriptions::ActiveSubscriptionResolution::Denied { profile_id, reason } => {
-                    bail!("active subscription `{profile_id}` is unavailable: {reason}");
+                    if game_only_mode {
+                        None
+                    } else {
+                        bail!("active subscription `{profile_id}` is unavailable: {reason}");
+                    }
                 }
                 subscriptions::ActiveSubscriptionResolution::None => None,
             };
             let has_subscription = active_sub.is_some();
             let compiled_profile_id = active_sub.as_ref().map(|p| p.profile_id.clone());
 
-            let global_ov_path =
-                profile_overrides::global_override_yaml_path(&self.vpn_data_dir, &tenant_slug);
-            let parsed_global_override = profile_overrides::load_text_file_opt(&global_ov_path)
-                .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
-                .transpose()?;
+            let (parsed_global_override, parsed_override) = if game_only_mode {
+                (None, None)
+            } else {
+                let global_ov_path =
+                    profile_overrides::global_override_yaml_path(&self.vpn_data_dir, &tenant_slug);
+                let global_ov = profile_overrides::load_text_file_opt(&global_ov_path)
+                    .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
+                    .transpose()?;
 
-            let ov_path = profile_overrides::profile_override_yaml_path(
-                &self.vpn_data_dir,
-                &tenant_slug,
-                &active_id,
-            );
-            let parsed_override = profile_overrides::load_text_file_opt(&ov_path)
-                .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
-                .transpose()?;
+                let ov_path = profile_overrides::profile_override_yaml_path(
+                    &self.vpn_data_dir,
+                    &tenant_slug,
+                    &active_id,
+                );
+                let prof_ov = profile_overrides::load_text_file_opt(&ov_path)
+                    .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
+                    .transpose()?;
+                (global_ov, prof_ov)
+            };
+
+            let game_boost_tuning = self
+                .build_live_game_boost_tuning(
+                    topo_opt,
+                    active_sub.as_ref(),
+                    game_only_mode,
+                    redact_for_preview,
+                )
+                .await;
 
             #[cfg(target_os = "linux")]
             let routing_mark =
-                (cfg_snap.gateway_mode == "router_mix").then_some(openwrt_mix::BYPASS_SO_MARK);
+                (!game_only_mode && cfg_snap.gateway_mode == "router_mix")
+                    .then_some(openwrt_mix::BYPASS_SO_MARK);
             #[cfg(not(target_os = "linux"))]
             let routing_mark: Option<u32> = None;
 
-            let rendered = mihomo_config::compile_candidate_with_options(
+            let effective_gateway_mode = if game_only_mode {
+                "tun"
+            } else {
+                cfg_snap.gateway_mode.as_str()
+            };
+            let effective_route_mode = if game_only_mode {
+                "rule"
+            } else {
+                cfg_snap.route_mode.as_str()
+            };
+
+            let rendered = mihomo_config::compile_candidate_with_game_boost(
                 &mihomo_config::MihomoConfigInput {
-                    gateway_mode: &cfg_snap.gateway_mode,
-                    route_mode: &cfg_snap.route_mode,
-                    listen_port: cfg_snap.listen_port,
+                    gateway_mode: effective_gateway_mode,
+                    route_mode: effective_route_mode,
+                    listen_port: if game_only_mode { 0 } else { cfg_snap.listen_port },
                     redir_port: openwrt_mix::REDIRECT_TCP_PORT,
                     tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
                     dns_port: cfg_snap.dns_port,
                     routing_mark,
-                    allow_lan: cfg_snap.allow_lan,
+                    allow_lan: !game_only_mode && cfg_snap.allow_lan,
                     ipv6_policy: &cfg_snap.ipv6_policy,
-                    cn_bypass: cfg_snap.cn_bypass,
-                    adblock_enabled: cfg_snap.adblock_enabled,
+                    cn_bypass: !game_only_mode && cfg_snap.cn_bypass,
+                    adblock_enabled: !game_only_mode && cfg_snap.adblock_enabled,
                     template_preset: &cfg_snap.template_preset,
-                    custom_rules: &cfg_snap.custom_rules,
+                    custom_rules: if game_only_mode {
+                        &[]
+                    } else {
+                        &cfg_snap.custom_rules
+                    },
                     topology: topo_opt,
                     subscription_profile: active_sub.as_ref(),
-                    template: cached_tpl,
+                    template: if game_only_mode { None } else { cached_tpl },
                     bridge_port,
                     bridge_secret,
                     ctrl_port,
@@ -5012,6 +5291,7 @@ mod runtime {
                 Some(&cfg_snap.advanced),
                 parsed_global_override.as_ref(),
                 parsed_override.as_ref(),
+                game_boost_tuning.as_ref(),
             )
             .map_err(|inv_err| anyhow!("rendered Mihomo config failed preflight invariant: {inv_err}"))?;
 
@@ -5751,15 +6031,29 @@ mod runtime {
                 .collect();
 
             // Clone active Mihomo handle + preferred group order without holding `self.state`
-            // across loopback HTTP controller calls!
-            let (mihomo_opt, group_order, polled_core_gen, polled_profile_id) = {
+            // across loopback HTTP controller calls! When `mihomo_purpose == GameOnly`, keep
+            // Daily VPN status truthful (`running = false`, offline preview groups) while still
+            // detecting unexpected GameOnly child exit for automatic crash recovery.
+            let (mihomo_opt, mihomo_purpose, group_order, polled_core_gen, polled_profile_id) = {
                 let st = self.state.lock().await;
                 (
                     st.mihomo.clone(),
+                    st.mihomo_purpose,
                     st.mihomo_group_order.clone(),
                     st.mihomo_core_gen,
                     st.applied_profile_id.clone(),
                 )
+            };
+            let mihomo_opt = if mihomo_purpose == MihomoPurpose::GameOnly {
+                if let Some(ref mihomo) = mihomo_opt
+                    && let Some(reason) = mihomo.try_check_exited()
+                {
+                    self.handle_unexpected_mihomo_exit(mihomo, reason, true)
+                        .await;
+                }
+                None
+            } else {
+                mihomo_opt
             };
             // P2-3: Detect unexpected Mihomo child exit immediately before polling loopback API,
             // invalidate cached running/listener state, record exit reason, and schedule recovery.
@@ -7278,18 +7572,24 @@ mod runtime {
             &self,
         ) -> Result<Option<(Arc<super::mihomo_api::MihomoRuntimeHandle>, Vec<String>)>> {
             let expected_standby_fp = self.current_standby_probe_fingerprint().await;
-            let (mihomo_opt, live_groups, fast_cfg_stopped, standby_fp) = {
+            let (mihomo_opt, mihomo_purpose, live_groups, fast_cfg_stopped, standby_fp) = {
                 let st = self.state.lock().await;
                 let stopped = !st.cfg.enabled
                     || st.cfg.gateway_mode.trim().is_empty()
                     || st.cfg.gateway_mode.eq_ignore_ascii_case("off");
                 (
                     st.mihomo.clone(),
+                    st.mihomo_purpose,
                     st.mihomo_group_order.clone(),
                     stopped,
                     st.standby_probe_fingerprint.clone(),
                 )
             };
+            if mihomo_purpose == MihomoPurpose::GameOnly {
+                bail!(
+                    "cannot warm standby probe core while Game-Only TUN capture is active; turn on Daily VPN or pause Game Boost to probe daily nodes"
+                );
+            }
             if let Some(mihomo) = mihomo_opt {
                 let standby_stale = fast_cfg_stopped
                     && standby_fp
@@ -7321,6 +7621,7 @@ mod runtime {
             let expected_standby_fp = self.current_standby_probe_fingerprint().await;
             let (
                 cur_mihomo,
+                cur_purpose,
                 cur_groups,
                 cur_standby_fp,
                 orig_cfg,
@@ -7332,6 +7633,7 @@ mod runtime {
                 let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
                 (
                     st.mihomo.clone(),
+                    st.mihomo_purpose,
                     st.mihomo_group_order.clone(),
                     st.standby_probe_fingerprint.clone(),
                     st.cfg.clone(),
@@ -7340,6 +7642,11 @@ mod runtime {
                     st.rollback_watchdog.as_ref().map(RouterRollbackWatchdog::tx_id),
                 )
             };
+            if cur_purpose == MihomoPurpose::GameOnly {
+                bail!(
+                    "cannot warm standby probe core while Game-Only TUN capture is active; turn on Daily VPN or pause Game Boost to probe daily nodes"
+                );
+            }
             let orig_was_stopped = !orig_cfg.enabled
                 || orig_cfg.gateway_mode.trim().is_empty()
                 || orig_cfg.gateway_mode.eq_ignore_ascii_case("off");
@@ -7413,6 +7720,7 @@ mod runtime {
                     &standby_cfg,
                     topo_opt.as_ref(),
                     cached_tpl.as_ref(),
+                    false,
                 )
                 .await?;
             if !started {
@@ -7429,6 +7737,7 @@ mod runtime {
                 // Keep `LocalVpnStatus.running == false` (`Standby`) so probing from OFF
                 // never falsely advertises VPN as turned on or mutates user settings!
                 st.running = false;
+                st.mihomo_purpose = MihomoPurpose::ProbeStandby;
                 st.listen_addr = None;
                 st.standby_probe_fingerprint = Some(expected_standby_fp);
                 (
@@ -8145,9 +8454,13 @@ mod runtime {
                 let active_cfg = st.cfg.enabled
                     && !st.cfg.gateway_mode.trim().is_empty()
                     && !st.cfg.gateway_mode.eq_ignore_ascii_case("off");
+                let game_only_active = st.mihomo_purpose == MihomoPurpose::GameOnly;
                 (
-                    active_cfg,
-                    !active_cfg && st.mihomo.is_some() && st.standby_probe_fingerprint.is_some(),
+                    active_cfg || game_only_active,
+                    !active_cfg
+                        && !game_only_active
+                        && st.mihomo.is_some()
+                        && st.standby_probe_fingerprint.is_some(),
                 )
             };
             if !should_reconcile {
@@ -8681,7 +8994,15 @@ mod runtime {
                     let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
                     (st.cfg.clone(), st.topology.clone(), tpl)
                 };
-                let compiled = mihomo_config::compile_candidate_with_options(
+                let game_boost_preview = self
+                    .build_live_game_boost_tuning(
+                        topo_opt.as_ref(),
+                        active_sub.as_ref(),
+                        false,
+                        true,
+                    )
+                    .await;
+                let compiled = mihomo_config::compile_candidate_with_game_boost(
                     &mihomo_config::MihomoConfigInput {
                         gateway_mode: &cfg_snap.gateway_mode,
                         route_mode: &cfg_snap.route_mode,
@@ -8708,6 +9029,7 @@ mod runtime {
                     Some(&cfg_snap.advanced),
                     parsed_global_ov.as_ref(),
                     parsed_active_ov.as_ref(),
+                    game_boost_preview.as_ref(),
                 )
                 .ok();
 
@@ -8762,7 +9084,15 @@ mod runtime {
                 let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
                 (st.cfg.clone(), st.topology.clone(), tpl)
             };
-            let preview = mihomo_config::compile_candidate_with_options(
+            let game_boost_preview = self
+                .build_live_game_boost_tuning(
+                    topo_opt.as_ref(),
+                    meta.profile.as_ref(),
+                    false,
+                    true,
+                )
+                .await;
+            let preview = mihomo_config::compile_candidate_with_game_boost(
                 &mihomo_config::MihomoConfigInput {
                     gateway_mode: &cfg_snap.gateway_mode,
                     route_mode: &cfg_snap.route_mode,
@@ -8789,6 +9119,7 @@ mod runtime {
                 Some(&cfg_snap.advanced),
                 parsed_global_ov.as_ref(),
                 parsed_ov.as_ref(),
+                game_boost_preview.as_ref(),
             )
             .ok()
             .map(|r| r.yaml);
@@ -9536,6 +9867,15 @@ mod runtime {
         // ─────────────────────── Internal Reconciliation ───────────────────────
 
         async fn reconcile_gateway_locked(&self, epoch: u64) -> Result<()> {
+            // Pre-reconcile Pure-Rust GameAccelRuntime using target daily VPN state so the
+            // loopback SOCKS5-UDP adapter is already running (with fresh port/creds) BEFORE
+            // Mihomo compiles `__mh_game_accel__`!
+            let target_daily_enabled = {
+                let st = self.state.lock().await;
+                st.cfg.enabled && st.cfg.gateway_mode != "off"
+            };
+            self.reconcile_game_accel_from_disk_with_vpn_state(Some(target_daily_enabled))
+                .await;
             let res = self.reconcile_gateway_inner_locked(epoch).await;
             self.reconcile_game_accel_from_disk().await;
             res
@@ -9565,7 +9905,6 @@ mod runtime {
                 // Restore OS system proxy BEFORE tearing down local listeners so desktop apps
                 // never stall pointing at a closed proxy port!
                 let _ = self.disable_system_proxy_async().await;
-                self.stop_mihomo_and_bridge().await;
                 self.engine.stop_local_proxy().await;
                 self.engine.stop_local_dns().await;
                 #[cfg(target_os = "linux")]
@@ -9575,9 +9914,45 @@ mod runtime {
                 }
                 self.engine.stop().await;
                 self.engine.purge_idle_state();
+
+                // Single-TUN-owner Windows/desktop standalone Game-Only mode:
+                // When Daily VPN is OFF yet Game Boost is ON in standalone mode with explicit
+                // game selectors and a locally cached Mihomo core, transition smoothly to minimal
+                // `GameOnly` TUN (`MATCH,DIRECT`, `st.running = false`) without ever claiming
+                // Daily VPN is running!
+                let game_only_started = if self.wants_standalone_game_only_mihomo().await {
+                    match self
+                        .try_reconcile_mihomo_locked(
+                            epoch,
+                            &cfg_snap,
+                            topo_opt.as_ref(),
+                            cached_tpl.as_ref(),
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(true) => true,
+                        Ok(false) => false,
+                        Err(e) => {
+                            tracing::warn!(
+                                %e,
+                                "vpn: standalone GameOnly Mihomo TUN unavailable; keeping pure-Rust GameAccelRuntime active"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !game_only_started {
+                    self.stop_mihomo_and_bridge().await;
+                }
                 let mut st = self.state.lock().await;
                 st.running = false;
                 st.listen_addr = None;
+                if !game_only_started {
+                    st.mihomo_purpose = MihomoPurpose::Off;
+                }
                 self.clear_pending_mihomo_recovery();
                 // Retain disk-only template cache when OFF (freeing in-memory template payloads).
                 if self.template_cache_dir.is_some() {
@@ -9659,7 +10034,13 @@ mod runtime {
             //    If the Mihomo core is unavailable (e.g., offline first start or unsupported arch),
             //    cleanly fall back to the built-in Rust MixedProxyServer.
             match self
-                .try_reconcile_mihomo_locked(epoch, &cfg_snap, topo_opt.as_ref(), cached_tpl.as_ref())
+                .try_reconcile_mihomo_locked(
+                    epoch,
+                    &cfg_snap,
+                    topo_opt.as_ref(),
+                    cached_tpl.as_ref(),
+                    false,
+                )
                 .await
             {
                 Ok(true) => return Ok(()),
@@ -10007,13 +10388,19 @@ mod runtime {
             cfg_snap: &GatewayRuntimeConfig,
             topo_opt: Option<&VpnTopologySnapshot>,
             cached_tpl: Option<&VpnTemplatePayload>,
+            game_only_mode: bool,
         ) -> Result<bool> {
-            match cfg_snap.gateway_mode.as_str() {
+            let effective_gateway_mode = if game_only_mode {
+                "tun"
+            } else {
+                cfg_snap.gateway_mode.as_str()
+            };
+            match effective_gateway_mode {
                 "proxy" | "tun" | "router_mix" => {}
                 other => bail!("unsupported vpn gateway mode {other:?}"),
             }
             #[cfg(target_os = "linux")]
-            let resolved_lan_ifaces: Vec<String> = if cfg_snap.gateway_mode == "router_mix" {
+            let resolved_lan_ifaces: Vec<String> = if effective_gateway_mode == "router_mix" {
                 if !probe_so_mark_supported(openwrt_mix::BYPASS_SO_MARK) {
                     bail!(
                         "router_mix requires Linux SO_MARK privilege (CAP_NET_ADMIN or CAP_NET_RAW) to prevent routing loops"
@@ -10026,43 +10413,50 @@ mod runtime {
                 Vec::new()
             };
             #[cfg(not(target_os = "linux"))]
-            if cfg_snap.gateway_mode == "router_mix" {
+            if effective_gateway_mode == "router_mix" {
                 let _ = epoch;
                 bail!("router_mix transparent LAN gateway is only supported on Linux / OpenWrt");
             }
 
-            let installed = match mihomo_core::ensure_mihomo_core(
-                &self.server_url,
-                &self.vpn_data_dir,
-                false,
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    let sub_res = self
-                        .subscriptions
-                        .lock()
-                        .await
-                        .active_resolution(subscriptions::now_unix_ms());
-                    match sub_res {
-                        subscriptions::ActiveSubscriptionResolution::Denied {
-                            profile_id,
-                            reason,
-                        } => {
-                            bail!("active subscription `{profile_id}` is unavailable: {reason}");
-                        }
-                        subscriptions::ActiveSubscriptionResolution::Profile(_) => {
-                            bail!(
-                                "Mihomo core is required for subscription-driven VPN routing, but core is unavailable: {e}"
-                            );
-                        }
-                        subscriptions::ActiveSubscriptionResolution::None => {
-                            tracing::warn!(
-                                %e,
-                                "vpn: managed Mihomo core unavailable; falling back to rust-builtin engine"
-                            );
-                            return Ok(false);
+            let installed = if game_only_mode {
+                match mihomo_core::inspect_cached_core(&self.vpn_data_dir) {
+                    Some(c) => c,
+                    None => return Ok(false),
+                }
+            } else {
+                match mihomo_core::ensure_mihomo_core(
+                    &self.server_url,
+                    &self.vpn_data_dir,
+                    false,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let sub_res = self
+                            .subscriptions
+                            .lock()
+                            .await
+                            .active_resolution(subscriptions::now_unix_ms());
+                        match sub_res {
+                            subscriptions::ActiveSubscriptionResolution::Denied {
+                                profile_id,
+                                reason,
+                            } => {
+                                bail!("active subscription `{profile_id}` is unavailable: {reason}");
+                            }
+                            subscriptions::ActiveSubscriptionResolution::Profile(_) => {
+                                bail!(
+                                    "Mihomo core is required for subscription-driven VPN routing, but core is unavailable: {e}"
+                                );
+                            }
+                            subscriptions::ActiveSubscriptionResolution::None => {
+                                tracing::warn!(
+                                    %e,
+                                    "vpn: managed Mihomo core unavailable; falling back to rust-builtin engine"
+                                );
+                                return Ok(false);
+                            }
                         }
                     }
                 }
@@ -10100,7 +10494,7 @@ mod runtime {
                 None
             };
             let can_reuse_child = if let Some(ref m) = existing_mihomo {
-                m.is_alive().await && prev_mode.as_deref() == Some(cfg_snap.gateway_mode.as_str())
+                m.is_alive().await && prev_mode.as_deref() == Some(effective_gateway_mode)
             } else {
                 false
             };
@@ -10154,7 +10548,7 @@ mod runtime {
 
             // Shared `compile_candidate()` path: sanitize_tls_fallback() -> verify_tls_fallback_invariant()!
             let (rendered, has_subscription, compiled_profile_id) = self
-                .compile_mihomo_candidate_for_state(
+                .compile_mihomo_candidate_for_state_ex(
                     cfg_snap,
                     topo_opt,
                     cached_tpl,
@@ -10162,6 +10556,8 @@ mod runtime {
                     &bridge_secret,
                     ctrl_port,
                     &ctrl_secret,
+                    game_only_mode,
+                    false,
                 )
                 .await?;
 
@@ -10210,11 +10606,22 @@ mod runtime {
             };
 
             // Hot-reload existing Mihomo child when healthy, otherwise spawn fresh.
+            // Whenever Game Boost compiled `mode: rule` (coexistence or GameOnly), keep the
+            // live Mihomo controller in `rule` mode on post-reload PATCH so daily `direct`/`global`
+            // never bypasses the Game Boost rules!
+            let effective_live_route_mode = if game_only_mode
+                || rendered.hidden_game_accel_emitted
+                || rendered.yaml.lines().any(|l| l == "mode: rule")
+            {
+                "rule"
+            } else {
+                cfg_snap.route_mode.as_str()
+            };
             let active_mihomo = if can_reuse_child {
                 let existing = existing_mihomo.unwrap();
                 match existing.reload_config(&config_path).await {
                     Ok(()) => {
-                        let _ = existing.set_mode(&cfg_snap.route_mode).await;
+                        let _ = existing.set_mode(effective_live_route_mode).await;
                         existing
                     }
                     Err(reload_err) => {
@@ -10295,12 +10702,14 @@ mod runtime {
             // P0 #7 & P1 #13: Strictly restore every valid persisted user selection (both YAML
             // `select` groups AND live `GLOBAL`) with bounded retries (3 attempts, 150ms backoff)
             // BEFORE deleting `backup_path` or committing `applied` / `last_known_good`!
-            if let Err(e) = restore_mihomo_selectors_strict(
-                &active_mihomo,
-                &rendered,
-                &cfg_snap.group_selections,
-            )
-            .await
+            // Skip in `GameOnly` mode which intentionally emits `proxy-groups: []`.
+            if !rendered.game_only_mode
+                && let Err(e) = restore_mihomo_selectors_strict(
+                    &active_mihomo,
+                    &rendered,
+                    &cfg_snap.group_selections,
+                )
+                .await
             {
                 self.abort_mihomo_activation(
                     active_mihomo,
@@ -10326,7 +10735,7 @@ mod runtime {
             let mut measured_listener_health: Option<(bool, bool, bool)> = None;
 
             // Reconcile mode-specific OS proxy / OpenWrt firewall rules outside `self.state`.
-            match cfg_snap.gateway_mode.as_str() {
+            match effective_gateway_mode {
                 "proxy" => {
                     #[cfg(target_os = "linux")]
                     {
@@ -10567,11 +10976,20 @@ mod runtime {
             {
                 let mut st = self.state.lock().await;
                 st.mihomo = Some(active_mihomo);
+                st.mihomo_purpose = if game_only_mode {
+                    MihomoPurpose::GameOnly
+                } else {
+                    MihomoPurpose::Daily
+                };
                 st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1).max(1);
-                st.applied_profile_id = compiled_profile_id;
+                st.applied_profile_id = if game_only_mode {
+                    None
+                } else {
+                    compiled_profile_id
+                };
                 st.cached_live_groups = None;
                 st.groups_revision = st.groups_revision.wrapping_add(1).max(1);
-                st.mihomo_gateway_mode = Some(cfg_snap.gateway_mode.clone());
+                st.mihomo_gateway_mode = Some(effective_gateway_mode.to_string());
                 st.mihomo_ctrl_port = Some(ctrl_port);
                 st.mihomo_ctrl_secret = Some(ctrl_secret);
                 st.mihomo_group_order = rendered.group_names;
@@ -10585,8 +11003,8 @@ mod runtime {
                 st.core_version = Some(core_ver);
                 st.core_installed = true;
                 st.tls_fallback_enabled = rendered.tls_fallback_enabled;
-                st.running = true;
-                st.listen_addr = Some(listen_addr_str);
+                st.running = !game_only_mode;
+                st.listen_addr = (!game_only_mode).then_some(listen_addr_str);
                 self.clear_pending_mihomo_recovery_keep_streak();
             }
 
@@ -19293,6 +19711,9 @@ prepend-rules:
                 }],
                 rendered_outbounds: vec![],
                 uses_legacy_bridge: false,
+                game_only_mode: false,
+                hidden_game_accel_emitted: false,
+                unresolved_pinned_game_target: None,
             };
             let mut selections = BTreeMap::new();
             selections.insert("Proxy".into(), "US-01".into());
@@ -19621,6 +20042,210 @@ prepend-rules:
             );
             mgr.shutdown().await;
         }
+
+        #[tokio::test]
+        async fn game_boost_coexistence_redacted_preview_mhgame1_filtering_and_game_only_compile_invariants() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let vpn_dir = dir.path().join("vpn");
+            std::fs::create_dir_all(&vpn_dir).unwrap();
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.machine_id = "pc-gamer-99".into();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".to_string();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path, write_lock)));
+
+            // 1. Topology endpoint filtering: ONLY accept `mhgame1`, prefer overlay over public,
+            //    and bracket IPv6 hosts cleanly (`[host]:port`)!
+            let mut topo = sample_topology();
+            topo.user_vpn_token = hex::encode([0x7Bu8; 32]);
+            topo.credential_rev = 17;
+            mgr.handle_topology(topo).await.unwrap();
+            {
+                let mk_ep = |protocol: &str, host: &str, port: u16| {
+                    meshharbor_vpn_core::topology::VpnProtocolEndpoint {
+                        protocol: protocol.into(),
+                        host: host.into(),
+                        port,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: Vec::new(),
+                        skip_cert_verify: false,
+                        supports_ipv6: host.contains(':'),
+                        supports_udp: true,
+                    }
+                };
+                let mut st = mgr.state.lock().await;
+                let snap = st.topology.as_mut().expect("topology installed");
+                snap.granted_entries[0].endpoints = vec![
+                    mk_ep("hysteria2", "1.2.3.4", 18444),
+                    mk_ep("mhgame1", "203.0.113.10", 43650),
+                    mk_ep("mhgame1", "fd72:6f6f:6d6c::10", 43650),
+                ];
+                snap.visible_exits[0].direct_endpoints =
+                    vec![mk_ep("ss2022", "198.51.100.5", 18388)];
+            }
+
+            let (entries, exits, _) = mgr.game_accel_topology_nodes().await;
+            assert_eq!(
+                entries[0].udp_endpoint.as_deref(),
+                Some("[fd72:6f6f:6d6c::10]:43650"),
+                "must prefer encrypted overlay mhgame1 endpoint and bracket IPv6 hosts"
+            );
+            assert_eq!(
+                exits[0].udp_endpoint, None,
+                "non-mhgame1 UDP protocols (ss2022/hysteria2) MUST NOT be selected as game UDP endpoints"
+            );
+
+            let auth = mgr
+                .game_accel_auth_context()
+                .await
+                .expect("non-zero topology token yields MHGS1 auth context");
+            assert_eq!(auth.user_token, [0x7Bu8; 32]);
+            assert_eq!(auth.credential_revision, 17);
+            assert_eq!(auth.device_id, "pc-gamer-99");
+
+            // 2. Enable Game Boost -> start live loopback adapter -> verify Coexistence & GameOnly
+            //    compilation AND credential redaction in preview YAML!
+            let exit_id = exits[0].id.clone();
+            let gb = meshharbor_node_core::vpn_policy::GameBoostConfig {
+                enabled: true,
+                standalone_without_vpn: true,
+                active_preset_id: "cs2".into(),
+                exit_node_id: Some(exit_id),
+                fec_policy: "rs_parity".into(),
+                rs_k: 4,
+                rs_r: 2,
+                ..Default::default()
+            }
+            .normalize();
+            game_boost::save_game_boost_atomic(&vpn_dir, &gb).unwrap();
+            mgr.reconcile_game_accel_from_disk().await;
+            let adapter = mgr
+                .game_accel()
+                .adapter_info()
+                .await
+                .expect("GameAccelRuntime loopback adapter must be active");
+
+            let (cfg_snap, topo_opt) = {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "tun".into();
+                st.cfg.route_mode = "direct".into();
+                (st.cfg.clone(), st.topology.clone())
+            };
+
+            // Live coexistence compile: contains real loopback port + creds, forces `mode: rule`,
+            // excludes `__mh_game_accel__` from user-facing `proxy_names` and `rendered_groups`!
+            let (live_coexist, _, _) = mgr
+                .compile_mihomo_candidate_for_state_ex(
+                    &cfg_snap,
+                    topo_opt.as_ref(),
+                    None,
+                    19001,
+                    "bridge-sec",
+                    19002,
+                    "ctrl-sec",
+                    false,
+                    false,
+                )
+                .await
+                .expect("coexistence compile must succeed");
+            assert!(live_coexist.hidden_game_accel_emitted);
+            assert!(!live_coexist.game_only_mode);
+            assert!(live_coexist.yaml.contains("name: \"__mh_game_accel__\""));
+            assert!(live_coexist.yaml.contains(&format!("port: {}", adapter.socks5_tcp_addr.port())));
+            assert!(live_coexist.yaml.contains(&adapter.password));
+            assert!(live_coexist.yaml.lines().any(|l| l == "mode: rule"));
+            assert!(!live_coexist.proxy_names.iter().any(|n| mihomo_config::is_hidden_internal_outbound(n)));
+
+            // Preview compile (and `local_profile_doc_get`): MUST redact live ephemeral credentials!
+            let (preview_coexist, _, _) = mgr
+                .compile_mihomo_candidate_for_state_ex(
+                    &cfg_snap,
+                    topo_opt.as_ref(),
+                    None,
+                    1,
+                    "[REDACTED]",
+                    1,
+                    "[REDACTED]",
+                    false,
+                    true,
+                )
+                .await
+                .expect("preview compile must succeed");
+            assert!(
+                !preview_coexist.yaml.contains(&adapter.password)
+                    && !preview_coexist.yaml.contains(&adapter.username),
+                "preview YAML MUST NEVER leak live GameAccelRuntime SOCKS5 credentials"
+            );
+            assert!(preview_coexist.yaml.contains("[REDACTED]"));
+
+            let doc = mgr
+                .local_profile_doc_get(profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID)
+                .await
+                .expect("global profile doc preview");
+            let doc_yaml = doc.effective_yaml_preview.expect("effective preview YAML");
+            assert!(
+                !doc_yaml.contains(&adapter.password) && !doc_yaml.contains(&adapter.username),
+                "local_profile_doc_get preview MUST redact live __mh_game_accel__ credentials"
+            );
+
+            // 3. Minimal GameOnly compile: `proxy-groups: []`, `MATCH,DIRECT`, `redir-host`,
+            //    and hidden `__mh_game_accel__` with NO daily subscription rules!
+            let (game_only, _, _) = mgr
+                .compile_mihomo_candidate_for_state_ex(
+                    &cfg_snap,
+                    topo_opt.as_ref(),
+                    None,
+                    19001,
+                    "bridge-sec",
+                    19002,
+                    "ctrl-sec",
+                    true,
+                    false,
+                )
+                .await
+                .expect("GameOnly compile must succeed");
+            assert!(game_only.game_only_mode);
+            assert!(game_only.hidden_game_accel_emitted);
+            assert!(game_only.group_names.is_empty());
+            assert!(game_only.yaml.contains("enhanced-mode: redir-host"));
+            assert!(game_only.yaml.contains("MATCH,DIRECT"));
+
+            // 4. Truthful Daily VPN UX while `MihomoPurpose::GameOnly` is active:
+            //    `local_status().running` MUST remain `false`, and `ensure_mihomo_for_probe`
+            //    MUST refuse to overwrite active `GameOnly` TUN!
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = false;
+                st.cfg.gateway_mode = "off".into();
+                st.running = false;
+                st.mihomo_purpose = MihomoPurpose::GameOnly;
+            }
+            let st_game_only = mgr.local_status().await;
+            assert!(
+                !st_game_only.running,
+                "Daily VPN local_status().running MUST remain false during GameOnly capture"
+            );
+            let probe_err = mgr
+                .ensure_mihomo_for_probe()
+                .await
+                .err()
+                .expect("standby probe must not hijack active GameOnly TUN");
+            assert!(probe_err.to_string().contains("Game-Only TUN"));
+
+            mgr.shutdown().await;
+        }
     }
 }
 
@@ -19649,6 +20274,14 @@ mod stub {
 
         pub fn game_accel(&self) -> Arc<game_udp::GameAccelRuntime> {
             Arc::clone(&self.game_accel)
+        }
+
+        pub async fn game_accel_auth_context(&self) -> Option<game_udp::GameSessionAuthContext> {
+            None
+        }
+
+        pub async fn sync_mihomo_for_game_boost_change(&self) -> Result<()> {
+            Ok(())
         }
 
         pub async fn game_accel_topology_nodes(

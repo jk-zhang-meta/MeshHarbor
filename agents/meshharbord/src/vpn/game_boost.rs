@@ -38,8 +38,8 @@ use super::game_udp::{
 const GAME_BOOST_FILE: &str = "game-boost.json";
 const DEVICE_VPN_SERVICE_FILE: &str = "device-vpn-service.json";
 const LEGACY_SOTA_FILE: &str = "game-boost-sota.json";
-const BEGIN_GAME_MARKER: &str = "  # BEGIN MESHHARBOR GAME BOOST";
-const END_GAME_MARKER: &str = "  # END MESHHARBOR GAME BOOST";
+const BEGIN_GAME_MARKER: &str = super::app_rules::BEGIN_GAME_BOOST_MARKER;
+const END_GAME_MARKER: &str = super::app_rules::END_GAME_BOOST_MARKER;
 
 /// Authoritative Bulk CDN domains bypassed BEFORE `PROCESS-NAME` rules in Mihomo coexistence mode
 /// so Steam/Epic/Blizzard/Riot/Console patch downloads never consume game FEC bytes.
@@ -341,6 +341,61 @@ pub fn save_game_boost_atomic(vpn_data_dir: &Path, cfg: &GameBoostConfig) -> Res
     Ok(())
 }
 
+/// Return `true` if `proc_name` is safe to embed inside a Mihomo nested logical rule
+/// `AND,((PROCESS-NAME,<proc>),(NETWORK,UDP)),<target>` without delimiter injection.
+pub fn is_safe_mihomo_process_selector(proc_name: &str) -> bool {
+    let t = proc_name.trim();
+    !t.is_empty()
+        && t.len() <= 128
+        && !t
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ',' | '(' | ')' | '/' | '\\' | '\0'))
+}
+
+/// Collect validated, deduplicated `(processes, canonical_cidrs)` selectors for a [`GameBoostConfig`].
+/// Empty when `!cfg.enabled` so disabled configs never emit game rules.
+pub fn collect_game_boost_selectors(cfg: &GameBoostConfig) -> (Vec<String>, Vec<String>) {
+    if !cfg.enabled {
+        return (Vec::new(), Vec::new());
+    }
+    let mut procs = Vec::new();
+    let mut seen_procs = std::collections::HashSet::new();
+    if let Some(preset) = meshharbor_node_core::vpn_policy::builtin_game_boost_presets()
+        .into_iter()
+        .find(|p| p.id.eq_ignore_ascii_case(cfg.active_preset_id.trim()))
+    {
+        for p in preset.processes {
+            let trimmed = p.trim();
+            if is_safe_mihomo_process_selector(trimmed) && seen_procs.insert(trimmed.to_string()) {
+                procs.push(trimmed.to_string());
+            }
+        }
+    }
+    for p in &cfg.custom_processes {
+        let trimmed = p.trim();
+        if is_safe_mihomo_process_selector(trimmed) && seen_procs.insert(trimmed.to_string()) {
+            procs.push(trimmed.to_string());
+        }
+    }
+
+    let mut cidrs = Vec::new();
+    for raw in &cfg.custom_cidrs {
+        if let Some((canon, _)) = meshharbor_node_core::route_planner::canonicalize_cidr(raw)
+            && !cidrs.iter().any(|c: &String| c.eq_ignore_ascii_case(&canon))
+        {
+            cidrs.push(canon);
+        }
+    }
+    (procs, cidrs)
+}
+
+/// Strip any legacy `# BEGIN MESHHARBOR GAME BOOST` .. `# END MESHHARBOR GAME BOOST` block
+/// from `__global__.override.yaml`. Runtime Game Boost rules and hidden `__mh_game_accel__`
+/// credentials are generated exclusively in-memory by the Mihomo config compiler.
+pub fn strip_legacy_game_boost_override_yaml(existing_override_yaml: Option<&str>) -> String {
+    super::app_rules::strip_legacy_game_boost_block(existing_override_yaml)
+}
+
 /// Splice Bulk CDN bypass + compiled Game Boost `PROCESS-NAME` + `IP-CIDR` rules into Mihomo
 /// `__global__` override YAML using structured YAML merging without touching app-rules, user
 /// rules, or daemon-owned keys.
@@ -403,6 +458,14 @@ pub async fn collect_topology_context() -> (Vec<GameNodeDescriptor>, Vec<GameNod
     (Vec::new(), Vec::new(), false)
 }
 
+/// Collect the live `MHGS1` user authentication context from `VpnRuntimeManager` when available.
+pub async fn collect_game_auth_context() -> Option<super::game_udp::GameSessionAuthContext> {
+    if let Some(vpn_mgr) = super::primary_vpn_manager() {
+        return vpn_mgr.game_accel_auth_context().await;
+    }
+    None
+}
+
 /// Reconcile the managed [`GameAccelRuntime`] for `vpn_data_dir` at an optional monotonic
 /// `config_gen` fence and return its live telemetry (caller holds `game_boost_op_lock`).
 pub async fn reconcile_game_accel_runtime_at_gen(
@@ -415,7 +478,9 @@ pub async fn reconcile_game_accel_runtime_at_gen(
     Vec<GameNodeDescriptor>,
 )> {
     let (entries, exits, vpn_running) = collect_topology_context().await;
+    let auth_ctx = collect_game_auth_context().await;
     let runtime = GameAccelRuntime::for_data_dir(vpn_data_dir);
+    runtime.set_auth_context(auth_ctx);
     let telemetry = runtime
         .reconcile_at_config_gen(
             config_gen,
@@ -833,5 +898,48 @@ mod tests {
             "corrupt device-vpn-service.json MUST NOT fall back to stale enabled game-boost.json"
         );
         assert_eq!(on_corrupt_auth, GameBoostConfig::default());
+    }
+
+    #[test]
+    fn saving_app_rules_after_game_boost_never_moves_app_rules_above_game_boost() {
+        use meshharbor_node_core::vpn_policy::{VpnAppRule, VpnAppRulesPayload};
+
+        let gb = GameBoostConfig {
+            enabled: true,
+            active_preset_id: "cs2".into(),
+            region: "jp".into(),
+            ..Default::default()
+        }
+        .normalize();
+        let app_rules = VpnAppRulesPayload {
+            rules: vec![VpnAppRule {
+                id: "cs2-override".into(),
+                process_name: "cs2.exe".into(),
+                display_name: "CS2".into(),
+                action: "DIRECT".into(),
+                enabled: true,
+            }],
+        };
+
+        let user_yaml = "prepend-rules:\n  - \"DOMAIN,user.example.com,DIRECT\"\n";
+        let after_gb = merge_game_boost_into_override_yaml(Some(user_yaml), &gb);
+        let after_app = super::super::app_rules::merge_app_rules_into_override_yaml(
+            Some(&after_gb),
+            &app_rules,
+        );
+
+        let after_app_first = super::super::app_rules::merge_app_rules_into_override_yaml(
+            Some(user_yaml),
+            &app_rules,
+        );
+        let after_gb_second = merge_game_boost_into_override_yaml(Some(&after_app_first), &gb);
+
+        assert_eq!(after_app, after_gb_second);
+        let pos_gb = after_app.find(BEGIN_GAME_MARKER).unwrap();
+        let pos_app = after_app
+            .find(super::super::app_rules::BEGIN_APP_RULES_MARKER)
+            .unwrap();
+        let pos_user = after_app.find("DOMAIN,user.example.com,DIRECT").unwrap();
+        assert!(pos_gb < pos_app && pos_app < pos_user);
     }
 }

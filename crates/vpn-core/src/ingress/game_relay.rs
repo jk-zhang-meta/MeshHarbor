@@ -53,6 +53,23 @@ use crate::quota::{ActiveFlowPermit, FlowRejectReason};
 use crate::socket_protect::bind_udp_protected;
 use crate::types::{CancelToken, TargetAddr};
 
+/// Return `true` iff `ip` is loopback or within MeshHarbor's ChaCha20-Poly1305 encrypted
+/// WireGuard/QUIC overlay address space (`100.64.0.0/10` IPv4 CGNAT or `fd72:6f6f:6d6c::/48` IPv6).
+///
+/// Plaintext bearer `OpenGameV1` control packets MUST arrive over loopback or encrypted overlay
+/// transport rather than raw unencrypted public UDP.
+pub fn is_loopback_or_overlay_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback() || (seg[0] == 0xfd72 && seg[1] == 0x6f6f && seg[2] == 0x6d6c)
+        }
+    }
+}
+
 /// Configuration limits and timers for [`GameRelayServer`].
 #[derive(Debug, Clone)]
 pub struct GameRelayConfig {
@@ -87,6 +104,13 @@ pub struct GameRelayConfig {
     pub fec_group_max_age_ms: u64,
     /// Bounded concurrency cap for offloaded async `OpenGameV1` / migration control tasks.
     pub max_concurrent_control_tasks: usize,
+    /// Require `OpenGameV1` bearer handshakes to arrive over loopback or encrypted overlay
+    /// transport (`100.64.0.0/10` / `fd72:6f6f:6d6c::/48`) — default `true` fail-closed.
+    pub require_encrypted_transport_for_open: bool,
+    /// Optional shared Entry/Hybrid -> Exit `mhgame1` UDP transit endpoint table keyed by Exit `node_id`.
+    /// Enables Entry-only and Hybrid nodes to forward authenticated `MHGS1`/`MHG1` sessions to
+    /// remote Exit nodes without ever opening local Internet egress sockets on Entry nodes.
+    pub transit_exit_game_endpoints: Option<Arc<RwLock<HashMap<String, SocketAddr>>>>,
 }
 
 impl Default for GameRelayConfig {
@@ -107,6 +131,8 @@ impl Default for GameRelayConfig {
             uplink_queue_depth: 256,
             fec_group_max_age_ms: 250,
             max_concurrent_control_tasks: 64,
+            require_encrypted_transport_for_open: true,
+            transit_exit_game_endpoints: None,
         }
     }
 }
@@ -250,6 +276,7 @@ enum SessionCommand {
         new_peer: SocketAddr,
         initial_destination: Option<SocketAddr>,
         requested_features: u16,
+        requested_max_payload: u16,
         mig_state: Arc<AtomicU8>,
         reply_tx: tokio::sync::oneshot::Sender<GameAcceptV1>,
     },
@@ -269,7 +296,23 @@ enum SessionCommand {
         peer: SocketAddr,
         telemetry: DownlinkTelemetryV1,
     },
-    Close,
+    Close {
+        peer: SocketAddr,
+    },
+}
+
+enum TransitCommand {
+    ForwardToExit {
+        bytes: Vec<u8>,
+    },
+    ForwardControlAndClose {
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Clone)]
+struct TransitSessionEntry {
+    tx: mpsc::Sender<TransitCommand>,
 }
 
 #[derive(Clone)]
@@ -277,7 +320,6 @@ struct SessionEntry {
     user_id: String,
     mapping_key: MappingPoolKey,
     tx: mpsc::Sender<SessionCommand>,
-    session_cancel: CancelToken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -296,6 +338,9 @@ enum MappingSlot {
 struct SharedRelayState {
     by_session_id: RwLock<HashMap<u64, SessionEntry>>,
     by_mapping_key: RwLock<HashMap<MappingPoolKey, MappingSlot>>,
+    /// Entry/Hybrid -> remote Exit transit sessions keyed strictly by `(client_peer, exit_session_id)`
+    /// so different clients and different Exits can NEVER collide or hijack each other!
+    by_transit_peer_session: RwLock<HashMap<(SocketAddr, u64), TransitSessionEntry>>,
     live_owners: AtomicUsize,
     owners_zero_notify: Notify,
     fec_budget: GlobalFecBudget,
@@ -308,6 +353,7 @@ impl SharedRelayState {
         Self {
             by_session_id: RwLock::new(HashMap::new()),
             by_mapping_key: RwLock::new(HashMap::new()),
+            by_transit_peer_session: RwLock::new(HashMap::new()),
             live_owners: AtomicUsize::new(0),
             owners_zero_notify: Notify::new(),
             fec_budget: GlobalFecBudget::new(max_global_fec_bytes),
@@ -473,6 +519,23 @@ impl Drop for SessionOwnerGuard {
     }
 }
 
+/// RAII owner guard for an Entry/Hybrid -> remote Exit game UDP transit bridge task.
+struct TransitOwnerGuard {
+    key: (SocketAddr, u64),
+    state: Arc<SharedRelayState>,
+    upstream_sock: Option<Arc<UdpSocket>>,
+    permit: Option<Arc<ActiveFlowPermit>>,
+}
+
+impl Drop for TransitOwnerGuard {
+    fn drop(&mut self) {
+        drop(self.upstream_sock.take());
+        drop(self.permit.take());
+        self.state.by_transit_peer_session.write().remove(&self.key);
+        self.state.release_owner_slot();
+    }
+}
+
 /// Live telemetry snapshot for a running [`GameRelayServer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GameRelayStats {
@@ -625,6 +688,15 @@ impl GameRelayServer {
                                 peer,
                                 bytes: pkt.to_vec(),
                             });
+                        } else if let Some(tx) = state_loop
+                            .by_transit_peer_session
+                            .read()
+                            .get(&(peer, session_id))
+                            .map(|e| e.tx.clone())
+                        {
+                            let _ = tx.try_send(TransitCommand::ForwardToExit {
+                                bytes: pkt.to_vec(),
+                            });
                         }
                     }
                 }
@@ -740,6 +812,15 @@ async fn handle_control_datagram(
                 .map(|e| e.tx.clone());
             if let Some(tx) = tx_opt {
                 let _ = tx.try_send(SessionCommand::RegisterDest { peer, reg });
+            } else if let Some(tx) = state
+                .by_transit_peer_session
+                .read()
+                .get(&(peer, reg.session_id))
+                .map(|e| e.tx.clone())
+            {
+                let _ = tx.try_send(TransitCommand::ForwardToExit {
+                    bytes: pkt.to_vec(),
+                });
             } else if let Ok(wire) = (GameControlMsg::RegisterDestAck {
                 session_id: reg.session_id,
                 dst_id: 0,
@@ -758,6 +839,15 @@ async fn handle_control_datagram(
                 .map(|e| e.tx.clone());
             if let Some(tx) = tx_opt {
                 let _ = tx.try_send(SessionCommand::SetDownlinkFec { peer, policy });
+            } else if let Some(tx) = state
+                .by_transit_peer_session
+                .read()
+                .get(&(peer, session_id))
+                .map(|e| e.tx.clone())
+            {
+                let _ = tx.try_send(TransitCommand::ForwardToExit {
+                    bytes: pkt.to_vec(),
+                });
             }
         }
         GameControlMsg::RegisterBackupPeer {
@@ -771,6 +861,15 @@ async fn handle_control_datagram(
                 .map(|e| e.tx.clone());
             if let Some(tx) = tx_opt {
                 let _ = tx.try_send(SessionCommand::RegisterBackupPeer { peer, backup_peer });
+            } else if let Some(tx) = state
+                .by_transit_peer_session
+                .read()
+                .get(&(peer, session_id))
+                .map(|e| e.tx.clone())
+            {
+                let _ = tx.try_send(TransitCommand::ForwardToExit {
+                    bytes: pkt.to_vec(),
+                });
             }
         }
         GameControlMsg::DownlinkTelemetry {
@@ -784,15 +883,36 @@ async fn handle_control_datagram(
                 .map(|e| e.tx.clone());
             if let Some(tx) = tx_opt {
                 let _ = tx.try_send(SessionCommand::DownlinkTelemetry { peer, telemetry });
+            } else if let Some(tx) = state
+                .by_transit_peer_session
+                .read()
+                .get(&(peer, session_id))
+                .map(|e| e.tx.clone())
+            {
+                let _ = tx.try_send(TransitCommand::ForwardToExit {
+                    bytes: pkt.to_vec(),
+                });
             }
         }
         GameControlMsg::CloseSession { session_id, .. } => {
-            // NEVER remove session accounting early (P1 #12): trigger immediate per-session
-            // cancellation so the owner exits immediately and releases accounting in SessionOwnerGuard::drop!
-            let entry_opt = state.by_session_id.read().get(&session_id).cloned();
-            if let Some(entry) = entry_opt {
-                entry.session_cancel.cancel();
-                let _ = entry.tx.try_send(SessionCommand::Close);
+            // P0 Control Ownership: NEVER cancel a session by `session_id` alone without
+            // verifying `peer` matches the session's authenticated active or backup owner!
+            let tx_opt = state
+                .by_session_id
+                .read()
+                .get(&session_id)
+                .map(|e| e.tx.clone());
+            if let Some(tx) = tx_opt {
+                let _ = tx.try_send(SessionCommand::Close { peer });
+            } else if let Some(tx) = state
+                .by_transit_peer_session
+                .read()
+                .get(&(peer, session_id))
+                .map(|e| e.tx.clone())
+            {
+                let _ = tx.try_send(TransitCommand::ForwardControlAndClose {
+                    bytes: pkt.to_vec(),
+                });
             }
         }
         GameControlMsg::GameAccept(_) | GameControlMsg::RegisterDestAck { .. } => {}
@@ -812,6 +932,285 @@ fn supported_features_for_cfg(cfg: &GameRelayConfig) -> u16 {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn handle_entry_transit_open(
+    req: OpenGameV1,
+    peer: SocketAddr,
+    relay_udp_port: u16,
+    relay_sock: &Arc<UdpSocket>,
+    auth_table: &Arc<NodeAuthTable>,
+    router: &Arc<IngressRouter>,
+    cfg: &Arc<GameRelayConfig>,
+    state: &Arc<SharedRelayState>,
+    cancel: &CancelToken,
+) -> GameAcceptV1 {
+    if req.requested_exit.is_empty() {
+        return GameAcceptV1::err(
+            GAME_STATUS_EXIT_DENIED,
+            "Entry-only node requires explicit requested_exit (no local Internet egress)",
+        );
+    }
+
+    // Authenticate user grant for `req.requested_exit` BEFORE touching any transit socket!
+    let (user, mut revoke) = match auth_table.authenticate_mhvf(
+        &req.user_token,
+        req.credential_revision,
+        Some(req.requested_exit.as_str()),
+        false,
+    ) {
+        Ok(ok) => ok,
+        Err(status) => {
+            return GameAcceptV1::err(
+                map_mhvf_status(status),
+                format!("entry transit authentication failed ({status:?})"),
+            );
+        }
+    };
+
+    let Some(exit_game_addr) = cfg
+        .transit_exit_game_endpoints
+        .as_ref()
+        .and_then(|map| map.read().get(&req.requested_exit).copied())
+    else {
+        return GameAcceptV1::err(
+            GAME_STATUS_EXIT_DENIED,
+            format!(
+                "requested exit '{}' has no authorized mhgame1 transit endpoint",
+                req.requested_exit
+            ),
+        );
+    };
+
+    if cfg.require_encrypted_transport_for_open && !is_loopback_or_overlay_ip(exit_game_addr.ip()) {
+        return GameAcceptV1::err(
+            GAME_STATUS_EXIT_DENIED,
+            "refusing plaintext MHGS1 transit to non-overlay Exit endpoint",
+        );
+    }
+
+    if !state.try_acquire_owner_slot(cfg.max_sessions) {
+        return GameAcceptV1::err(
+            GAME_STATUS_RESOURCE_EXHAUSTED,
+            "GameRelayServer active session cap reached",
+        );
+    }
+
+    struct SlotCleanup {
+        state: Arc<SharedRelayState>,
+        armed: bool,
+    }
+    impl Drop for SlotCleanup {
+        fn drop(&mut self) {
+            if self.armed {
+                self.state.release_owner_slot();
+            }
+        }
+    }
+    let mut slot_cleanup = SlotCleanup {
+        state: Arc::clone(state),
+        armed: true,
+    };
+
+    let permit = match auth_table.check_and_acquire_flow(&user.user_id, Some(peer.ip())) {
+        Ok(p) => Arc::new(p),
+        Err(reason) => {
+            return GameAcceptV1::err(map_flow_reject(reason), reason.to_string());
+        }
+    };
+
+    // Bind dedicated per-client protected upstream UDP socket matching the Exit's IP family.
+    let bind_addr = if exit_game_addr.is_ipv6() {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    let upstream_sock = match bind_udp_protected(bind_addr, router.binder()) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            return GameAcceptV1::err(
+                GAME_STATUS_INTERNAL_ERROR,
+                format!("failed to bind Entry->Exit transit UDP socket: {e}"),
+            );
+        }
+    };
+    let _ = set_udp_dscp_ef(&upstream_sock);
+
+    let wire_open = match GameControlMsg::OpenGame(req).encode() {
+        Ok(b) => b,
+        Err(e) => return GameAcceptV1::err(GAME_STATUS_INVALID_REQUEST, e.to_string()),
+    };
+    if let Err(e) = upstream_sock.send_to(&wire_open, exit_game_addr).await {
+        return GameAcceptV1::err(
+            GAME_STATUS_RESOURCE_EXHAUSTED,
+            format!("Entry->Exit OpenGameV1 send failed: {e}"),
+        );
+    }
+
+    let mut resp_buf = vec![0u8; 1024];
+    let recv_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return GameAcceptV1::err(GAME_STATUS_BUSY, "relay shutting down"),
+        _ = revoke.cancelled() => return GameAcceptV1::err(GAME_STATUS_UNAUTHORIZED, "user revoked"),
+        r = tokio::time::timeout(Duration::from_millis(1500), upstream_sock.recv_from(&mut resp_buf)) => r,
+    };
+    let (n, src) = match recv_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            return GameAcceptV1::err(
+                GAME_STATUS_RESOURCE_EXHAUSTED,
+                format!("Entry->Exit GameAcceptV1 recv failed: {e}"),
+            );
+        }
+        Err(_) => {
+            return GameAcceptV1::err(
+                GAME_STATUS_BUSY,
+                "Entry->Exit GameAcceptV1 handshake timed out",
+            );
+        }
+    };
+    if src != exit_game_addr {
+        return GameAcceptV1::err(
+            GAME_STATUS_UNAUTHORIZED,
+            "unexpected responder address during Entry->Exit handshake",
+        );
+    }
+    let mut accept = match GameControlMsg::decode(&resp_buf[..n]) {
+        Ok(GameControlMsg::GameAccept(a)) => a,
+        _ => {
+            return GameAcceptV1::err(
+                GAME_STATUS_INTERNAL_ERROR,
+                "invalid GameAcceptV1 response from Exit",
+            );
+        }
+    };
+    if !accept.is_ok() {
+        return accept;
+    }
+
+    // Preserve the client-facing Entry UDP port — an Exit's port is NOT a port on this Entry!
+    accept.relay_udp_port = relay_udp_port;
+    let session_id = accept.session_id;
+    let transit_key = (peer, session_id);
+    let (tx, mut rx) = mpsc::channel::<TransitCommand>(cfg.uplink_queue_depth.max(32));
+
+    // Register transit owner strictly keyed by `(client_peer, exit_session_id)`.
+    state
+        .by_transit_peer_session
+        .write()
+        .insert(transit_key, TransitSessionEntry { tx });
+
+    slot_cleanup.armed = false;
+    let owner_guard = TransitOwnerGuard {
+        key: transit_key,
+        state: Arc::clone(state),
+        upstream_sock: Some(Arc::clone(&upstream_sock)),
+        permit: Some(permit),
+    };
+
+    let relay_sock_task = Arc::clone(relay_sock);
+    let auth_table_task = Arc::clone(auth_table);
+    let state_task = Arc::clone(state);
+    let cancel_task = cancel.clone();
+    let idle_timeout = cfg.mapping_idle_timeout;
+
+    tokio::spawn(async move {
+        let mut up_buf = vec![0u8; 4096];
+        let mut last_client_rx_at = Instant::now();
+        let mut verified_ver = auth_table_task.table_version();
+        let maint_dur = idle_timeout
+            .div_f32(4.0)
+            .clamp(Duration::from_millis(25), Duration::from_secs(1));
+        let mut maint_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + maint_dur,
+            maint_dur,
+        );
+        maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let cancel_fut = cancel_task.cancelled();
+        tokio::pin!(cancel_fut);
+        let mut revoke = revoke;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancel_fut => break,
+                _ = revoke.cancelled() => break,
+                _ = maint_tick.tick() => {
+                    if !revoke.is_valid()
+                        || auth_table_task.is_carrier_hard_exhausted()
+                        || last_client_rx_at.elapsed() >= idle_timeout
+                    {
+                        break;
+                    }
+                }
+                cmd = rx.recv() => {
+                    let Some(cmd) = cmd else {
+                        break;
+                    };
+                    let cur_ver = auth_table_task.table_version();
+                    if cur_ver != verified_ver {
+                        if !revoke.is_valid() {
+                            break;
+                        }
+                        verified_ver = cur_ver;
+                    }
+                    let permit_ref = owner_guard.permit.as_deref().unwrap();
+                    if !permit_ref.is_flow_allowed() || auth_table_task.is_carrier_hard_exhausted() {
+                        break;
+                    }
+                    last_client_rx_at = Instant::now();
+                    match cmd {
+                        TransitCommand::ForwardToExit { bytes } => {
+                            let len = bytes.len() as u64;
+                            if !permit_ref.record_tx_sync(len)
+                                || !auth_table_task.record_carrier_bytes(len, 0)
+                            {
+                                break;
+                            }
+                            if upstream_sock.send_to(&bytes, exit_game_addr).await.is_ok() {
+                                state_task.total_uplink_packets.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        TransitCommand::ForwardControlAndClose { bytes } => {
+                            let _ = upstream_sock.send_to(&bytes, exit_game_addr).await;
+                            break;
+                        }
+                    }
+                }
+                res = upstream_sock.recv_from(&mut up_buf) => {
+                    let Ok((dn, src)) = res else {
+                        break;
+                    };
+                    if src != exit_game_addr || dn == 0 {
+                        continue;
+                    }
+                    let cur_ver = auth_table_task.table_version();
+                    if cur_ver != verified_ver {
+                        if !revoke.is_valid() {
+                            break;
+                        }
+                        verified_ver = cur_ver;
+                    }
+                    let permit_ref = owner_guard.permit.as_deref().unwrap();
+                    if !permit_ref.is_flow_allowed()
+                        || auth_table_task.is_carrier_hard_exhausted()
+                        || !permit_ref.record_rx_sync(dn as u64)
+                        || !auth_table_task.record_carrier_bytes(0, dn as u64)
+                    {
+                        break;
+                    }
+                    if relay_sock_task.send_to(&up_buf[..dn], peer).await.is_ok() {
+                        state_task.total_downlink_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        drop(owner_guard);
+    });
+
+    accept
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_open_game(
     req: OpenGameV1,
     peer: SocketAddr,
@@ -823,21 +1222,35 @@ async fn handle_open_game(
     state: &Arc<SharedRelayState>,
     cancel: &CancelToken,
 ) -> GameAcceptV1 {
-    let Some(my_exit_id) = router.exit_node_id() else {
+    // P0 Token Confidentiality: reject plaintext-bearer `OpenGameV1` arriving over unencrypted
+    // non-overlay public UDP unless `require_encrypted_transport_for_open` is explicitly disabled.
+    if cfg.require_encrypted_transport_for_open && !is_loopback_or_overlay_ip(peer.ip()) {
         return GameAcceptV1::err(
-            GAME_STATUS_EXIT_DENIED,
-            "node is not configured as a Game Relay Exit",
-        );
-    };
-    if !req.requested_exit.is_empty() && req.requested_exit != my_exit_id {
-        return GameAcceptV1::err(
-            GAME_STATUS_EXIT_DENIED,
-            format!(
-                "requested exit '{}' does not match this exit '{}'",
-                req.requested_exit, my_exit_id
-            ),
+            GAME_STATUS_UNAUTHORIZED,
+            "plaintext MHGS1 OpenGame requires encrypted overlay transport",
         );
     }
+
+    let is_local_exit = match router.exit_node_id() {
+        Some(my_exit_id) => req.requested_exit.is_empty() || req.requested_exit == my_exit_id,
+        None => false,
+    };
+    if !is_local_exit {
+        return handle_entry_transit_open(
+            req,
+            peer,
+            relay_udp_port,
+            relay_sock,
+            auth_table,
+            router,
+            cfg,
+            state,
+            cancel,
+        )
+        .await;
+    }
+
+    let my_exit_id = router.exit_node_id().expect("checked above");
 
     // Determine whether peer arrived via an authorized Entry relay or directly.
     let peer_is_entry = auth_table
@@ -928,6 +1341,7 @@ async fn handle_open_game(
                     new_peer: peer,
                     initial_destination: req.initial_destination,
                     requested_features: req.requested_features,
+                    requested_max_payload: req.requested_max_payload,
                     mig_state: Arc::clone(&mig_state),
                     reply_tx,
                 })
@@ -1046,7 +1460,6 @@ async fn handle_open_game(
         user_id: user.user_id.clone(),
         mapping_key: mapping_key.clone(),
         tx,
-        session_cancel: session_cancel.clone(),
     }) {
         Ok(id) => id,
         Err(e) => return GameAcceptV1::err(GAME_STATUS_INTERNAL_ERROR, e.to_string()),
@@ -1384,19 +1797,43 @@ fn default_policy_for_mode(mode: GameFecMode) -> GameFecPolicy {
     }
 }
 
-fn is_transit_peer_authorized(
+/// Strict ownership check for mutating or closing an established game session:
+/// ONLY the authenticated active primary peer or registered backup peer owns session control
+/// (NEVER arbitrary third-party IPs even when `user.allow_direct_exit == true`).
+fn is_session_owner_peer(
+    peer: SocketAddr,
+    active_transit_peer: SocketAddr,
+    backup_transit_peer: Option<SocketAddr>,
+) -> bool {
+    peer == active_transit_peer || backup_transit_peer == Some(peer)
+}
+
+/// True ONLY when `peer_ip` is an explicitly authorized Entry relay IP for this user/router
+/// (does NOT return true for arbitrary IPs merely because `user.allow_direct_exit == true`).
+fn is_explicitly_authorized_entry_ip(
     user: &AuthenticatedUser,
     auth_table: &NodeAuthTable,
     router: &IngressRouter,
     peer_ip: IpAddr,
 ) -> bool {
-    if user.allow_direct_exit {
-        return true;
-    }
     user.raw_user_token
         .as_ref()
         .and_then(|tok| auth_table.is_authorized_entry_ip_for_token(tok, peer_ip))
         .unwrap_or_else(|| router.is_authorized_entry_ip(peer_ip))
+}
+
+/// True if `candidate_ip` may be registered as a backup transit peer for a session owned by
+/// `active_transit_peer`: either same client IP (dual-socket direct client) or an explicitly
+/// authorized Entry relay IP.
+fn is_backup_peer_ip_permitted(
+    user: &AuthenticatedUser,
+    auth_table: &NodeAuthTable,
+    router: &IngressRouter,
+    active_transit_peer: SocketAddr,
+    candidate_ip: IpAddr,
+) -> bool {
+    (user.allow_direct_exit && candidate_ip == active_transit_peer.ip())
+        || is_explicitly_authorized_entry_ip(user, auth_table, router, candidate_ip)
 }
 
 fn is_seq_strictly_newer(prev: Option<u32>, cur: Option<u32>) -> bool {
@@ -1415,7 +1852,7 @@ fn is_seq_strictly_newer(prev: Option<u32>, cur: Option<u32>) -> bool {
 /// [`SessionOwnerGuard`], and strict client-liveness idle/grace timers.
 async fn run_game_session_owner(mut args: SessionTaskArgs) {
     let epoch = Instant::now();
-    let max_payload = args.negotiated_max_payload as usize;
+    let mut max_payload = args.negotiated_max_payload as usize;
     let max_destinations = args.cfg.max_destinations_per_session.max(1);
     let per_session_fec_cap = MAX_DECODER_BUFFERED_BYTES.min(args.cfg.max_global_fec_bytes);
 
@@ -1666,9 +2103,14 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                     break;
                 }
                 match cmd {
-                    SessionCommand::Close => break,
+                    SessionCommand::Close { peer } => {
+                        if !is_session_owner_peer(peer, active_transit_peer, backup_transit_peer) {
+                            continue;
+                        }
+                        break;
+                    }
                     SessionCommand::SetDownlinkFec { peer, policy } => {
-                        if !is_transit_peer_authorized(&args.user, &args.auth_table, &args.router, peer.ip()) {
+                        if !is_session_owner_peer(peer, active_transit_peer, backup_transit_peer) {
                             continue;
                         }
                         if policy.validate().is_ok() {
@@ -1706,14 +2148,31 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                         }
                     }
                     SessionCommand::RegisterBackupPeer { peer, backup_peer } => {
-                        if !is_transit_peer_authorized(&args.user, &args.auth_table, &args.router, peer.ip()) {
+                        // Allow active primary owner to register an explicit backup address, OR
+                        // allow a secondary socket from the same client IP / an explicitly
+                        // authorized Entry relay IP to self-register (`backup_peer: None`).
+                        let allowed_sender = match backup_peer {
+                            Some(_) => peer == active_transit_peer,
+                            None => {
+                                peer == active_transit_peer
+                                    || is_backup_peer_ip_permitted(
+                                        &args.user,
+                                        &args.auth_table,
+                                        &args.router,
+                                        active_transit_peer,
+                                        peer.ip(),
+                                    )
+                            }
+                        };
+                        if !allowed_sender {
                             continue;
                         }
                         let candidate = backup_peer.unwrap_or(peer);
-                        if !is_transit_peer_authorized(
+                        if !is_backup_peer_ip_permitted(
                             &args.user,
                             &args.auth_table,
                             &args.router,
+                            active_transit_peer,
                             candidate.ip(),
                         ) {
                             continue;
@@ -1754,7 +2213,7 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                         }
                     }
                     SessionCommand::DownlinkTelemetry { peer, telemetry } => {
-                        if !is_transit_peer_authorized(&args.user, &args.auth_table, &args.router, peer.ip()) {
+                        if !is_session_owner_peer(peer, active_transit_peer, backup_transit_peer) {
                             continue;
                         }
                         last_client_rx_at = Instant::now();
@@ -1794,6 +2253,7 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                         new_peer,
                         initial_destination,
                         requested_features,
+                        requested_max_payload,
                         mig_state,
                         reply_tx,
                     } => {
@@ -1810,6 +2270,12 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                                 .is_err()
                         {
                             continue;
+                        }
+                        if requested_max_payload >= 64
+                            && (requested_max_payload as usize) < max_payload
+                        {
+                            max_payload = requested_max_payload as usize;
+                            args.negotiated_max_payload = requested_max_payload;
                         }
                         if new_peer != active_transit_peer {
                             migrated_away_peer = Some(active_transit_peer);
@@ -1905,7 +2371,7 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                         });
                     }
                     SessionCommand::RegisterDest { peer, reg } => {
-                        if !is_transit_peer_authorized(&args.user, &args.auth_table, &args.router, peer.ip()) {
+                        if !is_session_owner_peer(peer, active_transit_peer, backup_transit_peer) {
                             continue;
                         }
                         last_client_rx_at = Instant::now();
@@ -1956,10 +2422,10 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                         }
                     }
                     SessionCommand::UplinkDatagram { peer, bytes } => {
-                        // 1. Validate transit peer authorization BEFORE any state mutation (P1 #9).
-                        if peer != active_transit_peer
-                            && Some(peer) != backup_transit_peer
-                            && !is_transit_peer_authorized(
+                        // 1. Validate session ownership or explicitly authorized Entry transit
+                        //    BEFORE any state mutation (P0 ownership + P1 #9).
+                        if !is_session_owner_peer(peer, active_transit_peer, backup_transit_peer)
+                            && !is_explicitly_authorized_entry_ip(
                                 &args.user,
                                 &args.auth_table,
                                 &args.router,
@@ -5050,7 +5516,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (new_peer, initial_destination, requested_features, mig_state, reply_tx) =
+        let (new_peer, initial_destination, requested_features, requested_max_payload, mig_state, reply_tx) =
             match tokio::time::timeout(Duration::from_millis(300), intercept_rx.recv())
                 .await
                 .expect("intercepted MigrateTransit")
@@ -5060,12 +5526,14 @@ mod tests {
                     new_peer,
                     initial_destination,
                     requested_features,
+                    requested_max_payload,
                     mig_state,
                     reply_tx,
                 } => (
                     new_peer,
                     initial_destination,
                     requested_features,
+                    requested_max_payload,
                     mig_state,
                     reply_tx,
                 ),
@@ -5103,6 +5571,7 @@ mod tests {
                 new_peer,
                 initial_destination,
                 requested_features,
+                requested_max_payload,
                 mig_state: Arc::new(AtomicU8::new(MIGRATE_PENDING)),
                 reply_tx,
             })
@@ -6299,5 +6768,292 @@ mod tests {
             "drain_due_staggered_packets MUST emit ONLY authorized endpoint and drop unauthorized EIF copy"
         );
         assert!(stag_def.is_empty());
+    }
+
+    #[tokio::test]
+    async fn p0_control_ownership_rejects_unauthorized_close_and_mutations_and_public_open_guard() {
+        // 1. Verify overlay/loopback transport guard helper
+        assert!(is_loopback_or_overlay_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_loopback_or_overlay_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_loopback_or_overlay_ip("100.64.12.34".parse().unwrap()));
+        assert!(is_loopback_or_overlay_ip("fd72:6f6f:6d6c::1".parse().unwrap()));
+        assert!(!is_loopback_or_overlay_ip("203.0.113.5".parse().unwrap()));
+        assert!(!is_loopback_or_overlay_ip("8.8.8.8".parse().unwrap()));
+
+        // 2. Verify a different socket CANNOT close or mutate another client's session by session_id alone!
+        let token = [0xD1u8; 32];
+        let (auth, router) = test_auth_and_router(&token);
+        let relay = GameRelayServer::start("127.0.0.1:0".parse().unwrap(), auth, router)
+            .await
+            .unwrap();
+        let relay_addr = relay.local_addr();
+
+        let game_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let game_addr = game_srv.local_addr().unwrap();
+
+        let owner = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let acc = open_test_session(&owner, relay_addr, token, 4401, Some(game_addr), 0).await;
+        assert!(acc.is_ok());
+        assert_eq!(relay.stats().active_sessions, 1);
+
+        // Attacker tries CloseSession, RegisterDest, SetDownlinkFec, DownlinkTelemetry with stolen session_id!
+        for msg in [
+            GameControlMsg::CloseSession {
+                session_id: acc.session_id,
+                reason: 0,
+            },
+            GameControlMsg::SetDownlinkFec {
+                session_id: acc.session_id,
+                policy: GameFecPolicy::XorParity(2),
+            },
+            GameControlMsg::RegisterDest(RegisterDestV1 {
+                session_id: acc.session_id,
+                dst_id: 9,
+                destination: game_addr,
+            }),
+            GameControlMsg::DownlinkTelemetry {
+                session_id: acc.session_id,
+                telemetry: DownlinkTelemetryV1::default(),
+            },
+        ] {
+            attacker
+                .send_to(&msg.encode().unwrap(), relay_addr)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Session MUST still be alive and forwarding owner traffic!
+        assert_eq!(
+            relay.stats().active_sessions,
+            1,
+            "unauthorized CloseSession from non-owner socket MUST be ignored"
+        );
+        let mut enc = GameFecEncoder::new(GameFecMode::Off).unwrap();
+        let mut wire = Vec::new();
+        enc.encode_into(b"owner-still-alive", |m| {
+            encode_game_udp_into(acc.session_id, 1, m, &mut wire).unwrap();
+        })
+        .unwrap();
+        owner.send_to(&wire, relay_addr).await.unwrap();
+        let mut rb = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_millis(300), game_srv.recv_from(&mut rb))
+            .await
+            .expect("owner session must remain alive after attacker CloseSession")
+            .unwrap();
+        assert_eq!(&rb[..n], b"owner-still-alive");
+
+        // Owner CloseSession tears down cleanly.
+        owner
+            .send_to(
+                &GameControlMsg::CloseSession {
+                    session_id: acc.session_id,
+                    reason: 0,
+                }
+                .encode()
+                .unwrap(),
+                relay_addr,
+            )
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if relay.stats().active_sessions == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(relay.stats().active_sessions, 0);
+        relay.stop().await;
+    }
+
+    #[tokio::test]
+    async fn p0_entry_to_exit_and_hybrid_to_remote_exit_authenticated_udp_transit() {
+        use crate::ingress::IngressNodeRole;
+
+        let token = [0xE2u8; 32];
+        let (exit_auth, exit_router) = test_auth_and_router(&token);
+        let exit_relay = GameRelayServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            exit_auth,
+            exit_router,
+        )
+        .await
+        .unwrap();
+        let exit_addr = exit_relay.local_addr();
+
+        // Build an Entry-only node with transit map pointing to `exit-jp-01` -> `exit_addr`
+        let (entry_auth, _) = test_auth_and_router(&token);
+        let transit_map = Arc::new(RwLock::new(HashMap::from([(
+            "exit-jp-01".to_string(),
+            exit_addr,
+        )])));
+        let entry_router = IngressRouter::new(
+            IngressNodeRole::Entry {
+                node_id: "entry-gz-01".to_string(),
+                exit_endpoints: Arc::new(RwLock::new(HashMap::new())),
+            },
+            Arc::new(NoopSocketBinder),
+            vec!["1.1.1.1:53".to_string()],
+        );
+        let entry_cfg = GameRelayConfig {
+            transit_exit_game_endpoints: Some(Arc::clone(&transit_map)),
+            ..GameRelayConfig::default()
+        };
+        let entry_relay = GameRelayServer::start_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            entry_auth,
+            entry_router,
+            entry_cfg,
+        )
+        .await
+        .unwrap();
+        let entry_addr = entry_relay.local_addr();
+
+        // Real UDP game echo server
+        let game_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let game_addr = game_srv.local_addr().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // 1. Entry-only node MUST reject empty `requested_exit` (never grant local Internet egress!)
+        let empty_open = GameControlMsg::OpenGame(OpenGameV1 {
+            version: 1,
+            credential_revision: 3,
+            user_token: token,
+            device_id: "pc-01".into(),
+            requested_exit: String::new(),
+            mapping_id: 5001,
+            addr_family_v6: false,
+            initial_destination: Some(game_addr),
+            requested_features: GAME_FEAT_RS_FEC,
+            requested_max_payload: 1312,
+        });
+        client
+            .send_to(&empty_open.encode().unwrap(), entry_addr)
+            .await
+            .unwrap();
+        let mut rb = [0u8; 1024];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut rb))
+            .await
+            .unwrap()
+            .unwrap();
+        match GameControlMsg::decode(&rb[..n]).unwrap() {
+            GameControlMsg::GameAccept(a) => assert_eq!(a.status, GAME_STATUS_EXIT_DENIED),
+            other => panic!("expected EXIT_DENIED, got {other:?}"),
+        }
+
+        // 2. Entry-only -> Exit authenticated transit: succeeds, preserves Entry `relay_udp_port`,
+        //    Exit owns the Internet egress socket, and bidirectional MHG1 traffic flows end-to-end!
+        let acc = open_test_session(
+            &client,
+            entry_addr,
+            token,
+            5002,
+            Some(game_addr),
+            GAME_FEAT_RS_FEC | GAME_FEAT_KEEPALIVE,
+        )
+        .await;
+        assert!(acc.is_ok(), "Entry->Exit OpenGame must succeed: {acc:?}");
+        assert_eq!(
+            acc.relay_udp_port,
+            entry_addr.port(),
+            "Entry transit MUST preserve client-facing Entry relay_udp_port"
+        );
+        assert_eq!(entry_relay.stats().active_sessions, 1);
+        assert_eq!(exit_relay.stats().active_sessions, 1);
+
+        let mut enc = GameFecEncoder::new(GameFecMode::Off).unwrap();
+        let mut wire = Vec::new();
+        enc.encode_into(b"via-entry-transit", |m| {
+            encode_game_udp_into(acc.session_id, 1, m, &mut wire).unwrap();
+        })
+        .unwrap();
+        client.send_to(&wire, entry_addr).await.unwrap();
+
+        let (gn, egress_src) =
+            tokio::time::timeout(Duration::from_secs(1), game_srv.recv_from(&mut rb))
+                .await
+                .expect("Exit must deliver Entry-transited datagram to game server")
+                .unwrap();
+        assert_eq!(&rb[..gn], b"via-entry-transit");
+        assert_eq!(
+            egress_src.port(),
+            acc.public_bind_port,
+            "Exit owns the Internet egress UDP socket"
+        );
+
+        // Downlink reply: game_srv -> Exit -> Entry -> client!
+        game_srv
+            .send_to(b"reply-from-game-via-exit-entry", egress_src)
+            .await
+            .unwrap();
+        let (dn, dsrc) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut rb))
+            .await
+            .expect("client must receive downlink reply via Entry")
+            .unwrap();
+        assert_eq!(dsrc, entry_addr);
+        match decode_game_udp_frame(&rb[..dn]).unwrap().body {
+            GameUdpFrameBody::Registered { dst_id: 1, mhg1 } => {
+                let mut dec = GameFecDecoder::new();
+                let pkts = dec.decode_packet(mhg1).unwrap();
+                assert_eq!(pkts[0].payload, b"reply-from-game-via-exit-entry");
+            }
+            other => panic!("expected Registered downlink frame, got {other:?}"),
+        }
+
+        // CloseSession propagates Entry -> Exit cleanly tearing down BOTH relays!
+        client
+            .send_to(
+                &GameControlMsg::CloseSession {
+                    session_id: acc.session_id,
+                    reason: 0,
+                }
+                .encode()
+                .unwrap(),
+                entry_addr,
+            )
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if entry_relay.stats().active_sessions == 0 && exit_relay.stats().active_sessions == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(entry_relay.stats().active_sessions, 0);
+        assert_eq!(exit_relay.stats().active_sessions, 0);
+
+        // 3. Hybrid node (`exit-sg-01`) forwards remote `exit-jp-01` via transit (NEVER rejecting!)
+        let (hyb_auth, _) = test_auth_and_router(&token);
+        let hyb_router = IngressRouter::new(
+            IngressNodeRole::Hybrid {
+                node_id: "exit-sg-01".to_string(),
+                exit_endpoints: Arc::new(RwLock::new(HashMap::new())),
+            },
+            Arc::new(NoopSocketBinder),
+            vec!["1.1.1.1:53".to_string()],
+        );
+        let hyb_relay = GameRelayServer::start_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            hyb_auth,
+            hyb_router,
+            GameRelayConfig {
+                transit_exit_game_endpoints: Some(transit_map),
+                ..GameRelayConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let hyb_addr = hyb_relay.local_addr();
+        let client_hyb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let acc_hyb =
+            open_test_session(&client_hyb, hyb_addr, token, 5003, Some(game_addr), 0).await;
+        assert!(acc_hyb.is_ok(), "Hybrid->Remote Exit transit must succeed");
+        assert_eq!(acc_hyb.relay_udp_port, hyb_addr.port());
+
+        hyb_relay.stop().await;
+        entry_relay.stop().await;
+        exit_relay.stop().await;
     }
 }

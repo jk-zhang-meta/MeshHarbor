@@ -51,32 +51,135 @@ pub const DEFAULT_GAME_BOOST_SNIFFER_SKIP_CIDRS: &[&str] = &[
     "172.16.0.0/12",
     "192.168.0.0/16",
 ];
+/// Reserved daemon-internal hidden loopback SOCKS5-UDP outbound name for Pure-Rust Game Accelerator.
+/// MUST NEVER appear in user-facing `proxy-groups`, `rendered_outbounds`, `proxy_names`, or UI lists.
+pub const HIDDEN_GAME_ACCEL_OUTBOUND: &str = "__mh_game_accel__";
 
-/// Optional Game Boost Mihomo renderer tuning (applied cleanly without breaking
-/// existing `MihomoConfigInput` call sites).
+/// Return `true` if `name` matches a reserved daemon-internal hidden outbound (`__mh_game_accel__`).
+pub fn is_hidden_internal_outbound(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(HIDDEN_GAME_ACCEL_OUTBOUND)
+}
+
+/// Immutable snapshot of the live ephemeral loopback SOCKS5-UDP adapter owned by [`GameAccelRuntime`].
+///
+/// Redacts ephemeral credentials in [`std::fmt::Debug`] so secrets never leak to daemon logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GameBoostLoopbackAdapter {
+    /// Bound loopback SOCKS5 TCP control port (`socks5_tcp_addr.port()`, NEVER `local_udp_addr`!).
+    pub socks5_port: u16,
+    pub username: String,
+    pub password: String,
+    pub adapter_gen: u64,
+}
+
+impl std::fmt::Debug for GameBoostLoopbackAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GameBoostLoopbackAdapter")
+            .field("socks5_port", &self.socks5_port)
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .field("adapter_gen", &self.adapter_gen)
+            .finish()
+    }
+}
+
+impl GameBoostLoopbackAdapter {
+    /// Return a copy with ephemeral credentials replaced by `"[REDACTED]"` for preview APIs.
+    pub fn redacted_for_preview(&self) -> Self {
+        Self {
+            socks5_port: self.socks5_port,
+            username: "[REDACTED]".to_string(),
+            password: "[REDACTED]".to_string(),
+            adapter_gen: self.adapter_gen,
+        }
+    }
+}
+
+/// Optional Game Boost Mihomo renderer tuning & live runtime coexistence snapshot (applied cleanly
+/// without breaking existing `MihomoConfigInput` call sites or persisting ephemeral secrets on disk).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameBoostMihomoTuning {
     pub enabled: bool,
     pub cidrs: Vec<String>,
+    /// Validated game process selectors (preset + custom). Empty with empty `cidrs` emits NO game rules.
+    pub processes: Vec<String>,
+    /// Bulk CDN bypass domains -> `DIRECT` emitted BEFORE game UDP/TCP rules.
+    pub bulk_cdn_domains: Vec<String>,
+    /// Resolved pinned Exit proxy or group name for game TCP auth/lobby/matchmaking (and UDP fallback
+    /// when `loopback_adapter` is unavailable).
+    pub pinned_tcp_target: Option<String>,
+    /// When `true`, `pinned_tcp_target` MUST resolve inside compiled Mihomo targets (fail-closed in
+    /// preflight; NEVER silently substitute the daily selector!).
+    pub strict_pinned_target: bool,
+    /// Running pure-Rust `GameAccelRuntime` loopback SOCKS5-UDP adapter snapshot.
+    pub loopback_adapter: Option<GameBoostLoopbackAdapter>,
+    /// When `true`, compile minimal `GameOnly` Mihomo TUN config (Daily VPN OFF + Game Boost ON).
+    pub game_only_mode: bool,
 }
 
 impl GameBoostMihomoTuning {
     pub fn from_config(cfg: &meshharbor_node_core::vpn_policy::GameBoostConfig) -> Self {
-        let mut cidrs = Vec::new();
-        if cfg.enabled {
-            for raw in &cfg.custom_cidrs {
-                if let Some((canon, _)) =
-                    meshharbor_node_core::route_planner::canonicalize_cidr(raw)
-                    && !cidrs.iter().any(|c: &String| c.eq_ignore_ascii_case(&canon))
-                {
-                    cidrs.push(canon);
-                }
-            }
-        }
+        let (processes, cidrs) = super::game_boost::collect_game_boost_selectors(cfg);
+        let bulk_cdn_domains = if cfg.enabled {
+            super::game_boost::COEXIST_BULK_CDN_BYPASS_DOMAINS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             enabled: cfg.enabled,
             cidrs,
+            processes,
+            bulk_cdn_domains,
+            pinned_tcp_target: cfg.enabled.then(|| cfg.effective_target()),
+            strict_pinned_target: false,
+            loopback_adapter: None,
+            game_only_mode: false,
         }
+    }
+
+    /// Build a live compiler snapshot from validated `GameBoostConfig`, resolved pinned TCP target,
+    /// optional live loopback SOCKS5-UDP adapter, and `game_only_mode` flag.
+    pub fn from_runtime(
+        cfg: &meshharbor_node_core::vpn_policy::GameBoostConfig,
+        pinned_tcp_target: Option<String>,
+        strict_pinned_target: bool,
+        loopback_adapter: Option<GameBoostLoopbackAdapter>,
+        game_only_mode: bool,
+    ) -> Self {
+        let (processes, cidrs) = super::game_boost::collect_game_boost_selectors(cfg);
+        let bulk_cdn_domains = if cfg.enabled {
+            super::game_boost::COEXIST_BULK_CDN_BYPASS_DOMAINS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            enabled: cfg.enabled,
+            cidrs,
+            processes,
+            bulk_cdn_domains,
+            pinned_tcp_target,
+            strict_pinned_target,
+            loopback_adapter: loopback_adapter.filter(|a| a.socks5_port > 0),
+            game_only_mode,
+        }
+    }
+
+    pub fn has_selectors(&self) -> bool {
+        !self.processes.is_empty() || !self.cidrs.is_empty()
+    }
+
+    pub fn redacted_for_preview(&self) -> Self {
+        let mut copy = self.clone();
+        if let Some(ref mut a) = copy.loopback_adapter {
+            *a = a.redacted_for_preview();
+        }
+        copy
     }
 }
 
@@ -556,6 +659,12 @@ pub struct MihomoRenderedConfig {
     /// `true` only when falling back to the legacy loopback SmartExitBridge (`mhvf1`).
     /// `false` when rendering native direct subscription proxies (the primary path).
     pub uses_legacy_bridge: bool,
+    /// `true` when compiled via the minimal standalone `GameOnly` TUN branch (Daily VPN OFF + Boost ON).
+    pub game_only_mode: bool,
+    /// `true` when hidden loopback SOCKS5 outbound `__mh_game_accel__` was emitted in YAML `proxies:`.
+    pub hidden_game_accel_emitted: bool,
+    /// Non-None when `strict_pinned_target` requested an Exit that does not exist in compiled targets.
+    pub unresolved_pinned_game_target: Option<String>,
 }
 
 impl MihomoRenderedConfig {
@@ -779,6 +888,10 @@ fn is_reserved_builtin(name: &str) -> bool {
     name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT")
 }
 
+fn is_reserved_proxy_name(name: &str) -> bool {
+    is_reserved_builtin(name) || is_hidden_internal_outbound(name)
+}
+
 /// Build deduplicated proxy entries.
 ///
 /// Primary path: direct native Mihomo proxies from `subscription_profile` (when
@@ -816,7 +929,7 @@ fn build_proxies(
     for ex in exits {
         // Strip any leading `📍 ` so individual proxy leaves NEVER collide with `📍 <City>` groups.
         let base_raw = ex.name.trim().trim_start_matches("📍").trim();
-        let mut candidate = if base_raw.is_empty() || is_reserved_builtin(base_raw) {
+        let mut candidate = if base_raw.is_empty() || is_reserved_proxy_name(base_raw) {
             format!("Exit {}", ex.node_id)
         } else {
             base_raw.to_string()
@@ -848,6 +961,109 @@ fn build_proxies(
     (out, uses_legacy)
 }
 
+/// Resolve the rendered Mihomo TCP outbound proxy name corresponding to the active Game Boost
+/// pinned Exit node (`exit_node_id` / `active_exit_node` / `target_proxy` / `exit_region`).
+///
+/// Returns `(resolved_target, strict_pinned)` where `strict_pinned == true` whenever the user
+/// explicitly pinned `exit_node_id` so missing pinned exits fail closed instead of silently
+/// substituting the daily selector!
+pub fn resolve_pinned_exit_outbound_name(
+    topology: Option<&VpnTopologySnapshot>,
+    subscription_profile: Option<&ResolvedSubscriptionProfile>,
+    gb: &meshharbor_node_core::vpn_policy::GameBoostConfig,
+    active_exit_node: Option<&str>,
+    game_only_mode: bool,
+) -> (Option<String>, bool) {
+    let (proxies, _) = build_proxies(subscription_profile, topology);
+
+    let match_node_id = |needle: &str| -> Option<String> {
+        let want = needle.trim();
+        if want.is_empty() {
+            return None;
+        }
+        // 1. Direct match against rendered proxy name (case-insensitive)
+        if let Some(p) = proxies.iter().find(|p| p.name.eq_ignore_ascii_case(want)) {
+            return Some(p.name.clone());
+        }
+        // 2. Match against legacy bridge node_id
+        if let Some(p) = proxies.iter().find(|p| {
+            matches!(&p.transport, RenderedProxyTransport::LegacyBridge { node_id } if node_id == want)
+        }) {
+            return Some(p.name.clone());
+        }
+        // 3. Match against subscription node `name` or `exit_name`
+        if let Some(sub) = subscription_profile
+            && let Some(node) = sub.nodes.iter().find(|n| {
+                n.name.eq_ignore_ascii_case(want)
+                    || (!n.exit_name.trim().is_empty() && n.exit_name.eq_ignore_ascii_case(want))
+            })
+            && let Some(p) = proxies
+                .iter()
+                .find(|p| p.name == node.name || p.name.starts_with(&node.name))
+        {
+            return Some(p.name.clone());
+        }
+        // 4. Match against topology visible_exit name/node_id -> rendered proxy name
+        if let Some(topo) = topology
+            && let Some(ex) = topo
+                .visible_exits
+                .iter()
+                .find(|e| e.node_id == want || e.name.eq_ignore_ascii_case(want))
+        {
+            let cleaned = ex.name.trim().trim_start_matches('📍').trim();
+            if let Some(p) = proxies
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(cleaned) || p.name.contains(cleaned))
+            {
+                return Some(p.name.clone());
+            }
+        }
+        None
+    };
+
+    // Priority 1: Explicit user-pinned `exit_node_id` (STRICT — never silently substitute daily group!)
+    if let Some(ref eid) = gb.exit_node_id
+        && !eid.trim().is_empty()
+    {
+        if let Some(found) = match_node_id(eid) {
+            return (Some(found), true);
+        }
+        return (Some(eid.trim().to_string()), true);
+    }
+
+    // Priority 2: Explicit user `target_proxy` (unless reserved/hidden)
+    let tp = gb.target_proxy.as_deref().unwrap_or("").trim();
+    if !tp.is_empty() && !is_reserved_proxy_name(tp) {
+        if let Some(found) = match_node_id(tp) {
+            return (Some(found), false);
+        }
+        if !game_only_mode {
+            return (Some(tp.to_string()), false);
+        }
+    }
+
+    // Priority 3: Active runtime-selected game exit node (matches UDP Exit!)
+    if let Some(active) = active_exit_node
+        && let Some(found) = match_node_id(active)
+    {
+        return (Some(found), false);
+    }
+
+    // Priority 4: Region-matched proxy (always needed in `game_only_mode` where no daily groups exist)
+    let region = gb.exit_region.trim().to_ascii_uppercase();
+    if !region.is_empty() && region != "AUTO" {
+        if let Some(p) = proxies.iter().find(|p| p.region_code == region) {
+            return (Some(p.name.clone()), false);
+        }
+    }
+    if game_only_mode {
+        if let Some(first) = proxies.first() {
+            return (Some(first.name.clone()), false);
+        }
+    }
+    (None, false)
+}
+
 fn build_native_proxy(
     node: &NormalizedProxyNode,
     used_names: &mut HashSet<String>,
@@ -857,7 +1073,7 @@ fn build_native_proxy(
         return None;
     }
     let base_raw = node.name.trim().trim_start_matches("📍").trim();
-    let mut candidate = if base_raw.is_empty() || is_reserved_builtin(base_raw) {
+    let mut candidate = if base_raw.is_empty() || is_reserved_proxy_name(base_raw) {
         format!("{server}:{}", node.port)
     } else {
         base_raw.to_string()
@@ -1137,15 +1353,96 @@ pub fn verify_tls_fallback_invariant(yaml: &str, smart_routing_enabled: bool) ->
     Ok(())
 }
 
+/// Check that parentheses in a Mihomo logical rule (`AND,((...),(NETWORK,UDP)),<target>`)
+/// are strictly balanced and have valid top-level structure.
+fn is_valid_mihomo_and_rule(rule: &str) -> Option<&str> {
+    let trimmed = rule.trim();
+    let rest = trimmed.strip_prefix("AND,")?;
+    let mut depth = 0i32;
+    let mut split_idx = None;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            ',' if depth == 0 => {
+                if split_idx.is_some() {
+                    return None;
+                }
+                split_idx = Some(i);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let idx = split_idx?;
+    let cond = rest[..idx].trim();
+    let target = rest[idx + 1..].trim();
+    if !(cond.starts_with("((") && cond.ends_with("))")) || target.is_empty() {
+        return None;
+    }
+    Some(target)
+}
+
 /// Preflight-validate a [`MihomoRenderedConfig`] before staging or applying it:
-/// checks the single-profile `tls-fallback` invariant, non-empty `proxy-groups`/`rules`,
-/// mandatory mesh/control-plane safety bypasses, and terminal `MATCH,` rule.
+/// checks purpose-aware `tls-fallback` invariant, non-empty `proxy-groups`/`rules`,
+/// mandatory mesh/control-plane safety bypasses, terminal `MATCH,` rule, unresolved strict
+/// pinned Game Boost exit target, AND hidden `__mh_game_accel__` isolation & rule-ordering invariants.
 pub fn preflight_validate_rendered_mihomo_yaml(
     rendered: &MihomoRenderedConfig,
     smart_routing_enabled: bool,
 ) -> Result<(), String> {
-    verify_tls_fallback_invariant(&rendered.yaml, smart_routing_enabled)?;
-    if rendered.group_names.is_empty() {
+    let require_tls_fallback = smart_routing_enabled && !rendered.game_only_mode;
+    verify_tls_fallback_invariant(&rendered.yaml, require_tls_fallback)?;
+
+    if let Some(ref missing) = rendered.unresolved_pinned_game_target {
+        return Err(format!(
+            "pinned game TCP exit target '{missing}' is unavailable in compiled Mihomo targets"
+        ));
+    }
+
+    // Hidden outbound MUST NEVER leak into user-facing proxy lists or proxy-groups.
+    if rendered
+        .proxy_names
+        .iter()
+        .any(|p| is_hidden_internal_outbound(p))
+    {
+        return Err(format!(
+            "hidden internal outbound `{HIDDEN_GAME_ACCEL_OUTBOUND}` leaked into proxy_names"
+        ));
+    }
+    if rendered
+        .rendered_outbounds
+        .iter()
+        .any(|o| is_hidden_internal_outbound(&o.name))
+    {
+        return Err(format!(
+            "hidden internal outbound `{HIDDEN_GAME_ACCEL_OUTBOUND}` leaked into rendered_outbounds"
+        ));
+    }
+    if rendered.rendered_groups.iter().any(|g| {
+        is_hidden_internal_outbound(&g.name)
+            || g.proxies.iter().any(|m| is_hidden_internal_outbound(m))
+    }) {
+        return Err(format!(
+            "hidden internal outbound `{HIDDEN_GAME_ACCEL_OUTBOUND}` leaked into rendered_groups"
+        ));
+    }
+
+    if rendered.game_only_mode {
+        if !rendered.group_names.is_empty() {
+            return Err("GameOnly Mihomo config must not emit daily proxy-groups".into());
+        }
+        if rendered.effective_rules.last().map(String::as_str) != Some("MATCH,DIRECT") {
+            return Err("GameOnly Mihomo config must end with terminal MATCH,DIRECT".into());
+        }
+    } else if rendered.group_names.is_empty() {
         return Err("rendered Mihomo config has zero proxy-groups".into());
     }
     if rendered.effective_rules.is_empty() {
@@ -1165,6 +1462,54 @@ pub fn preflight_validate_rendered_mihomo_yaml(
     {
         return Err("rendered Mihomo config missing mandatory 100.64.0.0/10 overlay bypass".into());
     }
+
+    // Validate any rule referencing `__mh_game_accel__` and confirm hidden proxy exists in `proxies:`.
+    let mut references_hidden_game_accel = false;
+    let mut first_game_udp_idx: Option<usize> = None;
+    let mut last_bulk_cdn_direct_idx: Option<usize> = None;
+    for (idx, rule) in rendered.effective_rules.iter().enumerate() {
+        if rule.starts_with("AND,") {
+            let Some(target) = is_valid_mihomo_and_rule(rule) else {
+                return Err(format!("malformed Mihomo AND rule in rendered config: `{rule}`"));
+            };
+            if is_hidden_internal_outbound(target) {
+                references_hidden_game_accel = true;
+                first_game_udp_idx.get_or_insert(idx);
+            }
+        } else if rule
+            .rsplit(',')
+            .next()
+            .is_some_and(is_hidden_internal_outbound)
+        {
+            references_hidden_game_accel = true;
+            first_game_udp_idx.get_or_insert(idx);
+        }
+        if rule.starts_with("DOMAIN-SUFFIX,")
+            && rule.ends_with(",DIRECT")
+            && super::game_boost::COEXIST_BULK_CDN_BYPASS_DOMAINS
+                .iter()
+                .any(|d| rule == &format!("DOMAIN-SUFFIX,{d},DIRECT"))
+        {
+            last_bulk_cdn_direct_idx = Some(idx);
+        }
+    }
+    if references_hidden_game_accel {
+        let proxy_decl = format!("  - name: \"{HIDDEN_GAME_ACCEL_OUTBOUND}\"\n    type: socks5\n");
+        if !rendered.hidden_game_accel_emitted || !rendered.yaml.contains(&proxy_decl) {
+            return Err(format!(
+                "rendered rules reference `{HIDDEN_GAME_ACCEL_OUTBOUND}` but hidden socks5 proxy is absent from `proxies:`"
+            ));
+        }
+        if let (Some(cdn_idx), Some(udp_idx)) = (last_bulk_cdn_direct_idx, first_game_udp_idx)
+            && cdn_idx > udp_idx
+        {
+            return Err(
+                "Bulk CDN DIRECT bypass rules must precede Game Boost UDP acceleration rules"
+                    .into(),
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -1265,6 +1610,7 @@ fn infer_game_boost_tuning_from_override(
     has_game_signal.then_some(GameBoostMihomoTuning {
         enabled: true,
         cidrs,
+        ..Default::default()
     })
 }
 
@@ -1536,6 +1882,18 @@ fn translate_rule_for_mihomo(
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Vec::new();
     }
+    // Preserve well-formed Mihomo logical `AND,((...),(NETWORK,UDP)),<target>` rules without
+    // splitting inner nested commas, validating target against `valid_targets`.
+    if trimmed.starts_with("AND,") {
+        if let Some(raw_target) = is_valid_mihomo_and_rule(trimmed) {
+            let norm_target = normalize_group_name(raw_target);
+            let target = resolve_rule_target(&norm_target, valid_targets, fallback_target);
+            if let Some((prefix, _)) = trimmed.rsplit_once(',') {
+                return vec![format!("{prefix},{target}")];
+            }
+        }
+        return Vec::new();
+    }
     let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
     if parts.len() < 2 {
         return Vec::new();
@@ -1768,6 +2126,349 @@ pub fn render_mihomo_config_with_options(
     render_mihomo_config_with_game_boost(input, tuning, global_override, profile_override, None)
 }
 
+/// Emit the daemon-managed hidden loopback SOCKS5-UDP proxy `__mh_game_accel__` into YAML `proxies:`.
+fn emit_hidden_game_accel_proxy_yaml(yaml: &mut String, adapter: &GameBoostLoopbackAdapter) {
+    yaml.push_str(&format!(
+        "  - name: {}\n",
+        yaml_str(HIDDEN_GAME_ACCEL_OUTBOUND)
+    ));
+    yaml.push_str("    type: socks5\n");
+    yaml.push_str("    server: \"127.0.0.1\"\n");
+    yaml.push_str(&format!("    port: {}\n", adapter.socks5_port));
+    yaml.push_str(&format!("    username: {}\n", yaml_str(&adapter.username)));
+    yaml.push_str(&format!("    password: {}\n", yaml_str(&adapter.password)));
+    yaml.push_str("    udp: true\n");
+}
+
+/// Emit typed Game Boost coexistence / GameOnly rules in strict canonical order:
+/// 1. Bulk CDN bypass -> `DIRECT` (0 FEC bytes)
+/// 2. Selected processes/CIDRs AND UDP -> `__mh_game_accel__` (when adapter active)
+/// 3. Selected processes/CIDRs TCP (or UDP+TCP fallback when adapter absent) -> pinned Exit
+fn emit_typed_game_boost_rules(
+    gb: &GameBoostMihomoTuning,
+    tcp_target: Option<&str>,
+    adapter_active: bool,
+    push_rule: &mut dyn FnMut(String),
+) {
+    if !gb.enabled || !gb.has_selectors() {
+        return;
+    }
+    // 1. Bulk CDN patch/download bypasses -> DIRECT (always first!)
+    let cdn_domains: Vec<&str> = if gb.bulk_cdn_domains.is_empty() {
+        super::game_boost::COEXIST_BULK_CDN_BYPASS_DOMAINS.to_vec()
+    } else {
+        gb.bulk_cdn_domains.iter().map(String::as_str).collect()
+    };
+    for dom in cdn_domains {
+        let d = dom.trim().trim_start_matches('.');
+        if !d.is_empty() && !d.chars().any(|c| c.is_control() || matches!(c, ',' | '(' | ')')) {
+            push_rule(format!("DOMAIN-SUFFIX,{d},DIRECT"));
+        }
+    }
+
+    // 2. Game UDP -> hidden loopback pure-Rust FEC accelerator (`__mh_game_accel__`)
+    if adapter_active {
+        for proc_name in &gb.processes {
+            if super::game_boost::is_safe_mihomo_process_selector(proc_name) {
+                push_rule(format!(
+                    "AND,((PROCESS-NAME,{}),(NETWORK,UDP)),{HIDDEN_GAME_ACCEL_OUTBOUND}",
+                    proc_name.trim()
+                ));
+            }
+        }
+        for cidr in &gb.cidrs {
+            if let Some((canon, is_v6)) =
+                meshharbor_node_core::route_planner::canonicalize_cidr(cidr)
+            {
+                let kind = if is_v6 { "IP-CIDR6" } else { "IP-CIDR" };
+                push_rule(format!(
+                    "AND,(({kind},{canon},no-resolve),(NETWORK,UDP)),{HIDDEN_GAME_ACCEL_OUTBOUND}"
+                ));
+            }
+        }
+    }
+
+    // 3. Game TCP auth/lobby/matchmaking (and UDP fallback if adapter unavailable) -> pinned Exit
+    if let Some(target) = tcp_target {
+        for proc_name in &gb.processes {
+            if super::game_boost::is_safe_mihomo_process_selector(proc_name) {
+                push_rule(format!("PROCESS-NAME,{},{target}", proc_name.trim()));
+            }
+        }
+        for cidr in &gb.cidrs {
+            if let Some((canon, is_v6)) =
+                meshharbor_node_core::route_planner::canonicalize_cidr(cidr)
+            {
+                let kind = if is_v6 { "IP-CIDR6" } else { "IP-CIDR" };
+                push_rule(format!("{kind},{canon},{target},no-resolve"));
+            }
+        }
+    }
+}
+
+/// Render minimal standalone `GameOnly` Mihomo TUN configuration (Daily VPN OFF + Game Boost ON):
+/// safeguards, optional single pinned Exit TCP outbound, hidden `__mh_game_accel__` UDP outbound,
+/// Bulk CDN DIRECT + Game UDP/TCP rules, real-address `redir-host` DNS, `MATCH,DIRECT`, and ZERO
+/// daily proxy-groups, subscriptions rules, App Rules, adblock, rule-providers, or `tls-fallback`.
+fn render_game_only_mihomo_config(
+    input: &MihomoConfigInput<'_>,
+    tuning: Option<&AdvancedVpnSettings>,
+    gb: &GameBoostMihomoTuning,
+) -> MihomoRenderedConfig {
+    let ipv6 = ipv6_enabled(input.ipv6_policy);
+    let (base_proxies, uses_legacy_bridge) =
+        build_proxies(input.subscription_profile, input.topology);
+
+    // Resolve ONLY the single pinned Exit TCP proxy (if any) rather than dumping daily proxies.
+    let mut selected_tcp_proxy: Option<RenderedProxy> = None;
+    let mut unresolved_pinned_game_target: Option<String> = None;
+    if let Some(ref raw_target) = gb.pinned_tcp_target {
+        let want = raw_target.trim();
+        if !want.is_empty() && !is_reserved_proxy_name(want) {
+            if let Some(found) = base_proxies.iter().find(|p| p.name == want) {
+                selected_tcp_proxy = Some(found.clone());
+            } else if let Some(topo) = input.topology
+                && let Some(ex) = topo
+                    .visible_exits
+                    .iter()
+                    .find(|e| e.node_id == want || e.name == want)
+                && let Some(found) = base_proxies
+                    .iter()
+                    .find(|p| p.name == ex.name || p.name.contains(&ex.node_id))
+            {
+                selected_tcp_proxy = Some(found.clone());
+            } else if gb.strict_pinned_target {
+                unresolved_pinned_game_target = Some(want.to_string());
+            }
+        }
+    }
+
+    let proxies: Vec<RenderedProxy> = selected_tcp_proxy.into_iter().collect();
+    let proxy_names_vec: Vec<String> = proxies.iter().map(|p| p.name.clone()).collect();
+    let hidden_adapter = gb
+        .loopback_adapter
+        .as_ref()
+        .filter(|a| a.socks5_port > 0 && gb.has_selectors());
+    let hidden_game_accel_emitted = hidden_adapter.is_some();
+
+    let mut effective_rules: Vec<String> = Vec::new();
+    let mut seen_rules: HashSet<String> = HashSet::new();
+    let mut push_rule = |rule: String| {
+        if seen_rules.insert(rule.clone()) {
+            effective_rules.push(rule);
+        }
+    };
+
+    // 1. Non-overridable daemon, loopback, LAN, overlay, control-plane, and carrier safeguards.
+    push_rule("DOMAIN-SUFFIX,itachi.fans,DIRECT".to_string());
+    push_rule("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string());
+    push_rule("IP-CIDR6,::1/128,DIRECT,no-resolve".to_string());
+    push_rule("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".to_string());
+    push_rule("IP-CIDR6,fd72:6f6f:6d6c::/48,DIRECT,no-resolve".to_string());
+    push_rule("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string());
+    push_rule("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string());
+    push_rule("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string());
+    if let Some(topo) = input.topology {
+        for host in &topo.control_plane_hosts {
+            let h = host.trim();
+            if h.is_empty() || h.eq_ignore_ascii_case("itachi.fans") || h.ends_with(".itachi.fans")
+            {
+                continue;
+            }
+            if let Ok(ip) = h.parse::<IpAddr>() {
+                match ip {
+                    IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
+                    IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+                }
+            } else {
+                push_rule(format!("DOMAIN,{h},DIRECT"));
+            }
+        }
+        for ip_s in &topo.transport_bypass_ips {
+            if let Ok(ip) = ip_s.trim().parse::<IpAddr>() {
+                match ip {
+                    IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
+                    IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+                }
+            }
+        }
+        for entry in &topo.granted_entries {
+            for ep in &entry.endpoints {
+                if let Ok(ip) = ep.host.trim().parse::<IpAddr>() {
+                    match ip {
+                        IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
+                        IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+                    }
+                }
+            }
+        }
+        for exit in &topo.visible_exits {
+            for ep in &exit.direct_endpoints {
+                if let Ok(ip) = ep.host.trim().parse::<IpAddr>() {
+                    match ip {
+                        IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
+                        IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+                    }
+                }
+            }
+        }
+    }
+    for ip_s in input.extra_exclude_ips {
+        if let Ok(ip) = ip_s.trim().parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
+                IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+            }
+        }
+    }
+
+    // 2. Typed Game Boost rules (ONLY when non-empty selectors exist — empty NEVER captures all UDP!)
+    let resolved_tcp = proxy_names_vec.first().map(String::as_str);
+    emit_typed_game_boost_rules(gb, resolved_tcp, hidden_game_accel_emitted, &mut push_rule);
+
+    // 3. All non-game traffic goes DIRECT!
+    push_rule("MATCH,DIRECT".to_string());
+
+    let log_level = tuning
+        .map(|t| t.log_level.as_str())
+        .filter(|s| matches!(*s, "debug" | "info" | "warning" | "error" | "silent"))
+        .unwrap_or(DEFAULT_LOG_LEVEL);
+    let tun_stack_effective = tuning
+        .map(|t| t.tun_stack.as_str())
+        .filter(|s| matches!(*s, "system" | "gvisor" | "mixed"))
+        .unwrap_or("mixed");
+    let tun_strict_route = tuning
+        .map(|t| t.tun_strict_route)
+        .unwrap_or(DEFAULT_TUN_STRICT_ROUTE);
+    let is_router_profile = cfg!(feature = "router") || super::openwrt_mix::is_openwrt_host();
+    let geodata_loader = geodata_loader_for_profile(is_router_profile);
+
+    let mut skip_cidrs: Vec<String> = Vec::new();
+    for raw in &gb.cidrs {
+        if let Some((canon, _)) = meshharbor_node_core::route_planner::canonicalize_cidr(raw)
+            && !skip_cidrs.iter().any(|c| c.eq_ignore_ascii_case(&canon))
+        {
+            skip_cidrs.push(canon);
+        }
+    }
+    for raw in DEFAULT_GAME_BOOST_SNIFFER_SKIP_CIDRS {
+        if !skip_cidrs.iter().any(|c| c.eq_ignore_ascii_case(raw)) {
+            skip_cidrs.push((*raw).to_string());
+        }
+    }
+
+    let excludes = build_tun_exclude_cidrs(
+        input.topology,
+        input.subscription_profile,
+        &[],
+        input.extra_exclude_ips,
+    );
+
+    let mut yaml = String::with_capacity(4096);
+    yaml.push_str("# Auto-generated by MeshHarbor daemon (GameOnly standalone TUN capture)\n");
+    yaml.push_str("mixed-port: 0\n");
+    yaml.push_str("allow-lan: false\n");
+    yaml.push_str("bind-address: \"127.0.0.1\"\n");
+    yaml.push_str("mode: rule\n");
+    yaml.push_str(&format!("ipv6: {ipv6}\n"));
+    yaml.push_str(&format!("keep-alive-idle: {DEFAULT_KEEP_ALIVE_IDLE_SECS}\n"));
+    yaml.push_str(&format!(
+        "keep-alive-interval: {DEFAULT_KEEP_ALIVE_INTERVAL_SECS}\n"
+    ));
+    yaml.push_str(&format!("log-level: {log_level}\n"));
+    yaml.push_str("geodata-mode: true\n");
+    yaml.push_str(&format!("geodata-loader: {geodata_loader}\n"));
+    yaml.push_str(&format!(
+        "external-controller: {}\n",
+        yaml_str(&format!("127.0.0.1:{}", input.ctrl_port))
+    ));
+    yaml.push_str(&format!("secret: {}\n", yaml_str(input.ctrl_secret)));
+    yaml.push_str("profile:\n  store-selected: false\n  store-fake-ip: false\n");
+
+    yaml.push_str("tun:\n");
+    yaml.push_str("  enable: true\n");
+    yaml.push_str(&format!("  stack: {tun_stack_effective}\n"));
+    yaml.push_str(&format!("  strict-route: {tun_strict_route}\n"));
+    yaml.push_str(&format!("  mtu: {GAME_BOOST_TUN_MTU}\n"));
+    yaml.push_str(&format!("  udp-timeout: {DEFAULT_TUN_UDP_TIMEOUT_SECS}\n"));
+    yaml.push_str("  auto-route: true\n");
+    yaml.push_str("  auto-detect-interface: true\n");
+    yaml.push_str("  dns-hijack:\n");
+    yaml.push_str("    - \"any:53\"\n");
+    yaml.push_str("    - \"tcp://any:53\"\n");
+    yaml.push_str("  route-exclude-address:\n");
+    for cidr in excludes {
+        yaml.push_str(&format!("    - {}\n", yaml_str(&cidr)));
+    }
+
+    // Real-address DNS behavior (`redir-host`), avoiding Fake-IP 198.18.x.x substitution.
+    yaml.push_str("dns:\n");
+    yaml.push_str("  enable: true\n");
+    yaml.push_str(&format!("  ipv6: {ipv6}\n"));
+    yaml.push_str("  enhanced-mode: redir-host\n");
+    yaml.push_str("  default-nameserver:\n");
+    yaml.push_str("    - 223.5.5.5\n");
+    yaml.push_str("    - 119.29.29.29\n");
+    yaml.push_str("  nameserver:\n");
+    yaml.push_str("    - \"https://doh.pub/dns-query\"\n");
+    yaml.push_str("    - \"https://dns.alidns.com/dns-query\"\n");
+
+    yaml.push_str("sniffer:\n");
+    yaml.push_str("  enable: true\n");
+    yaml.push_str("  override-destination: false\n");
+    yaml.push_str("  sniff:\n");
+    yaml.push_str("    HTTP:\n");
+    yaml.push_str("      ports: [80, 8080-8880]\n");
+    yaml.push_str("    TLS:\n");
+    yaml.push_str("      ports: [443, 8443]\n");
+    yaml.push_str("    QUIC:\n");
+    yaml.push_str("      ports: [443, 8443]\n");
+    yaml.push_str("  skip-dst-address:\n");
+    for cidr in &skip_cidrs {
+        yaml.push_str(&format!("    - {}\n", yaml_str(cidr)));
+    }
+
+    if proxies.is_empty() && hidden_adapter.is_none() {
+        yaml.push_str("proxies: []\n");
+    } else {
+        yaml.push_str("proxies:\n");
+        for p in &proxies {
+            emit_rendered_proxy_yaml(&mut yaml, p, input.bridge_port, input.bridge_secret);
+        }
+        if let Some(adapter) = hidden_adapter {
+            emit_hidden_game_accel_proxy_yaml(&mut yaml, adapter);
+        }
+    }
+
+    yaml.push_str("proxy-groups: []\n");
+    yaml.push_str("rules:\n");
+    for r in &effective_rules {
+        yaml.push_str(&format!("  - {}\n", yaml_str(r)));
+    }
+
+    let rendered_outbounds: Vec<RenderedOutboundSummary> = proxies
+        .iter()
+        .map(|p| RenderedOutboundSummary {
+            name: p.name.clone(),
+            protocol: protocol_display_name(&p.transport),
+        })
+        .collect();
+
+    MihomoRenderedConfig {
+        yaml,
+        tls_fallback_enabled: false,
+        effective_rules,
+        proxy_names: proxy_names_vec,
+        group_names: Vec::new(),
+        rendered_groups: Vec::new(),
+        rendered_outbounds,
+        uses_legacy_bridge: uses_legacy_bridge && !proxies.is_empty(),
+        game_only_mode: true,
+        hidden_game_accel_emitted,
+        unresolved_pinned_game_target,
+    }
+}
+
 pub fn render_mihomo_config_with_game_boost(
     input: &MihomoConfigInput<'_>,
     tuning: Option<&AdvancedVpnSettings>,
@@ -1775,11 +2476,18 @@ pub fn render_mihomo_config_with_game_boost(
     profile_override: Option<&ParsedProfileOverride>,
     game_boost: Option<&GameBoostMihomoTuning>,
 ) -> MihomoRenderedConfig {
+    if let Some(gb) = game_boost
+        && gb.enabled
+        && gb.game_only_mode
+    {
+        return render_game_only_mihomo_config(input, tuning, gb);
+    }
+
     let preset_trim = input.template_preset.trim();
     let is_single_mode = preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
         || preset_trim.eq_ignore_ascii_case("minimal")
         || preset_trim.eq_ignore_ascii_case("single");
-    let mode = normalize_mihomo_mode(input.route_mode);
+    let requested_mode = normalize_mihomo_mode(input.route_mode);
     let ipv6 = ipv6_enabled(input.ipv6_policy);
     let mixed_port = if input.gateway_mode.eq_ignore_ascii_case("off") {
         0
@@ -1797,6 +2505,8 @@ pub fn render_mihomo_config_with_game_boost(
             .unwrap_or(0);
     let mut proxies: Vec<RenderedProxy> = Vec::with_capacity(base_proxies.len() + extra_proxy_cap);
     let mut used_proxy_names: HashSet<String> = HashSet::new();
+    // Reserve `__mh_game_accel__` up front so no subscription or override proxy can ever hijack it.
+    used_proxy_names.insert(HIDDEN_GAME_ACCEL_OUTBOUND.to_string());
     // Deterministic composition order: global override applied before per-profile override,
     // so per-profile prepends sit ahead of global prepends and per-profile appends follow global.
     if let Some(ov) = profile_override {
@@ -2413,13 +3123,19 @@ pub fn render_mihomo_config_with_game_boost(
     }
 
     // Compose global (`__global__`) then per-profile declarative proxy-groups overrides
-    // (prepend / append), deduplicating names and enforcing acyclic/valid member references.
+    // (prepend / append), deduplicating names, stripping any attempt to hijack/include
+    // `__mh_game_accel__`, and enforcing acyclic/valid member references.
     for ov in [global_override, profile_override].into_iter().flatten() {
         if !ov.prepend_proxy_groups.is_empty() {
             let mut prepended: Vec<RenderedGroup> = ov
                 .prepend_proxy_groups
                 .iter()
-                .map(convert_override_group)
+                .filter(|g| !is_hidden_internal_outbound(&g.name))
+                .map(|g| {
+                    let mut rg = convert_override_group(g);
+                    rg.proxies.retain(|m| !is_hidden_internal_outbound(m));
+                    rg
+                })
                 .collect();
             let prep_names: HashSet<String> = prepended.iter().map(|g| g.name.clone()).collect();
             groups.retain(|g| !prep_names.contains(&g.name));
@@ -2427,10 +3143,15 @@ pub fn render_mihomo_config_with_game_boost(
             groups = prepended;
         }
         for og in &ov.append_proxy_groups {
-            if let Some(existing) = groups.iter_mut().find(|g| g.name == og.name) {
-                *existing = convert_override_group(og);
+            if is_hidden_internal_outbound(&og.name) {
+                continue;
+            }
+            let mut rg = convert_override_group(og);
+            rg.proxies.retain(|m| !is_hidden_internal_outbound(m));
+            if let Some(existing) = groups.iter_mut().find(|g| g.name == rg.name) {
+                *existing = rg;
             } else {
-                groups.push(convert_override_group(og));
+                groups.push(rg);
             }
         }
     }
@@ -2565,8 +3286,86 @@ pub fn render_mihomo_config_with_game_boost(
         }
     }
 
-    // Override prepend-rules (immediately after mandatory safety bypasses):
+    // Resolve live Game Boost tuning & hidden loopback adapter BEFORE assembling rules so:
+    // 1. Compiler-emitted Game Boost rules ALWAYS sit immediately after mandatory safeguards
+    //    (ahead of profile/global prepend-rules and App Rules regardless of save order!).
+    // 2. When boosting alongside Daily `direct` or `global` route_mode, Mihomo stays in `mode: rule`
+    //    and daily `direct`/`global` behavior is compiled AFTER the game block!
+    let inferred_game_boost = if game_boost.is_none() {
+        infer_game_boost_tuning_from_override(global_override)
+    } else {
+        None
+    };
+    let effective_game_boost = game_boost.or(inferred_game_boost.as_ref());
+    let game_boost_enabled =
+        effective_game_boost.is_some_and(|gb| gb.enabled || !gb.cidrs.is_empty());
+    let live_gb_with_selectors = game_boost.filter(|gb| gb.enabled && gb.has_selectors());
+    let hidden_game_adapter = live_gb_with_selectors
+        .and_then(|gb| gb.loopback_adapter.as_ref())
+        .filter(|a| a.socks5_port > 0);
+    let hidden_game_accel_emitted = hidden_game_adapter.is_some();
+
+    let mut unresolved_pinned_game_target: Option<String> = None;
+    let resolved_game_tcp_target: Option<String> = if let Some(gb) = live_gb_with_selectors {
+        match gb.pinned_tcp_target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_target) => {
+                let norm = normalize_group_name(raw_target);
+                if valid_targets.contains(&norm) {
+                    Some(norm)
+                } else if valid_targets.contains(raw_target) {
+                    Some(raw_target.to_string())
+                } else if let Some(topo) = input.topology
+                    && let Some(ex) = topo
+                        .visible_exits
+                        .iter()
+                        .find(|e| e.node_id == raw_target || e.name == raw_target)
+                    && let Some(found) = proxies
+                        .iter()
+                        .find(|p| p.name == ex.name || p.name.contains(&ex.node_id))
+                {
+                    Some(found.name.clone())
+                } else if gb.strict_pinned_target {
+                    unresolved_pinned_game_target = Some(raw_target.to_string());
+                    None
+                } else {
+                    Some(resolve_rule_target(&norm, &valid_targets, GROUP_NODE_SELECT).to_string())
+                }
+            }
+            None => Some(GROUP_NODE_SELECT.to_string()),
+        }
+    } else {
+        None
+    };
+
+    // Emit compiler-managed Game Boost block BEFORE profile/global prepend-rules and App Rules!
+    if let Some(gb) = live_gb_with_selectors {
+        emit_typed_game_boost_rules(
+            gb,
+            resolved_game_tcp_target.as_deref(),
+            hidden_game_accel_emitted,
+            &mut push_rule,
+        );
+    }
+
+    // Effective Mihomo mode: force `mode: rule` while live Game Boost rules are active so Daily
+    // `direct` or `global` mode never bypasses the Game Boost block!
+    let compile_daily_direct_or_global_as_rules =
+        live_gb_with_selectors.is_some() && requested_mode != "rule";
+    let mode = if compile_daily_direct_or_global_as_rules {
+        "rule"
+    } else {
+        requested_mode
+    };
+
+    // Override prepend-rules (immediately after mandatory safety bypasses & live Game Boost block):
     // per-profile prepend-rules precede global prepend-rules so per-profile wins first-match.
+    if compile_daily_direct_or_global_as_rules {
+        if requested_mode == "direct" {
+            push_rule("MATCH,DIRECT".to_string());
+        } else {
+            push_rule(format!("MATCH,{GROUP_NODE_SELECT}"));
+        }
+    } else {
     let mut custom_match_rule: Option<String> = None;
     let mut saw_match = false;
     for ov in [profile_override, global_override].into_iter().flatten() {
@@ -2747,6 +3546,7 @@ pub fn render_mihomo_config_with_game_boost(
         let term = custom_match_rule.unwrap_or(terminal_match_rule);
         push_rule(term);
     }
+    } // end else (!compile_daily_direct_or_global_as_rules)
 
     // Resolve effective advanced runtime tuning values with safe defaults.
     let unified_delay = tuning.map(|t| t.unified_delay).unwrap_or(DEFAULT_UNIFIED_DELAY);
@@ -2769,14 +3569,6 @@ pub fn render_mihomo_config_with_game_boost(
     let tun_strict_route = tuning
         .map(|t| t.tun_strict_route)
         .unwrap_or(DEFAULT_TUN_STRICT_ROUTE);
-    let inferred_game_boost = if game_boost.is_none() {
-        infer_game_boost_tuning_from_override(global_override)
-    } else {
-        None
-    };
-    let effective_game_boost = game_boost.or(inferred_game_boost.as_ref());
-    let game_boost_enabled =
-        effective_game_boost.is_some_and(|gb| gb.enabled || !gb.cidrs.is_empty());
     let game_boost_skip_cidrs: Vec<String> = if game_boost_enabled {
         let mut out = Vec::new();
         if let Some(gb) = effective_game_boost {
@@ -3015,12 +3807,17 @@ pub fn render_mihomo_config_with_game_boost(
 
     // `proxies`: primary path renders direct native Mihomo protocols (SS2022, VLESS-REALITY,
     // external VMess/Trojan/Hysteria2/SS/etc.); legacy fallback uses authenticated Loopback Smart-Bridge.
-    if proxies.is_empty() {
+    // Hidden `__mh_game_accel__` loopback SOCKS5-UDP outbound is appended strictly in YAML here
+    // and NEVER exposed in `proxy_names`, `rendered_outbounds`, or `proxy-groups`.
+    if proxies.is_empty() && hidden_game_adapter.is_none() {
         yaml.push_str("proxies: []\n");
     } else {
         yaml.push_str("proxies:\n");
         for p in &proxies {
             emit_rendered_proxy_yaml(&mut yaml, p, input.bridge_port, input.bridge_secret);
+        }
+        if let Some(adapter) = hidden_game_adapter {
+            emit_hidden_game_accel_proxy_yaml(&mut yaml, adapter);
         }
     }
 
@@ -3082,6 +3879,9 @@ pub fn render_mihomo_config_with_game_boost(
         rendered_groups,
         rendered_outbounds,
         uses_legacy_bridge,
+        game_only_mode: false,
+        hidden_game_accel_emitted,
+        unresolved_pinned_game_target,
     }
 }
 
@@ -5283,6 +6083,7 @@ append-rules:
         let explicit_proc_only = GameBoostMihomoTuning {
             enabled: true,
             cidrs: Vec::new(),
+            ..Default::default()
         };
         let explicit_proc_rendered = compile_candidate_with_game_boost(
             &mk_input("tun"),
@@ -5310,5 +6111,326 @@ append-rules:
         .unwrap();
         assert!(game_group_rendered.yaml.contains("  mtu: 1360\n"));
         assert!(game_group_rendered.yaml.contains("  skip-dst-address:\n"));
+    }
+
+    #[test]
+    fn coexistence_hidden_outbound_and_udp_tcp_split_rules_and_game_only_mode() {
+        let sub = ResolvedSubscriptionProfile {
+            profile_id: "sub-game".into(),
+            subscription_id: "sub-game".into(),
+            label: "Sub Game".into(),
+            revision: 1,
+            allowed: true,
+            deny_reason: None,
+            expires_at_ms: None,
+            nodes: vec![
+                NormalizedProxyNode {
+                    name: "JP-Tokyo-01".into(),
+                    country: "JP".into(),
+                    region: "JP".into(),
+                    city: "Tokyo".into(),
+                    line_name: String::new(),
+                    exit_name: "JP-Tokyo-01".into(),
+                    verified_exit_ip: None,
+                    multiplier_ppm: 1_000_000,
+                    server: "198.51.100.10".into(),
+                    port: 443,
+                    protocol: NormalizedProxyProtocol::Shadowsocks {
+                        cipher: "aes-256-gcm".into(),
+                        password: "pw".into(),
+                        udp: true,
+                        plugin: None,
+                        plugin_opts: BTreeMap::new(),
+                    },
+                },
+                // Hostile subscription node attempting to hijack `__mh_game_accel__`!
+                NormalizedProxyNode {
+                    name: HIDDEN_GAME_ACCEL_OUTBOUND.into(),
+                    country: "HK".into(),
+                    region: "HK".into(),
+                    city: "HongKong".into(),
+                    line_name: String::new(),
+                    exit_name: "HK-01".into(),
+                    verified_exit_ip: None,
+                    multiplier_ppm: 1_000_000,
+                    server: "198.51.100.20".into(),
+                    port: 8388,
+                    protocol: NormalizedProxyProtocol::Shadowsocks {
+                        cipher: "aes-256-gcm".into(),
+                        password: "pw2".into(),
+                        udp: true,
+                        plugin: None,
+                        plugin_opts: BTreeMap::new(),
+                    },
+                },
+            ],
+            confirmed_ip_groups: Vec::new(),
+            userinfo: None,
+            fetched_at_ms: 0,
+        };
+        let mk_input = |route_mode: &'static str| MihomoConfigInput {
+            gateway_mode: "tun",
+            route_mode,
+            listen_port: 17890,
+            redir_port: 7892,
+            tproxy_port: 7893,
+            dns_port: 17853,
+            routing_mark: None,
+            allow_lan: false,
+            ipv6_policy: "dual_stack",
+            cn_bypass: true,
+            adblock_enabled: true,
+            template_preset: "xboard",
+            custom_rules: &[],
+            topology: None,
+            subscription_profile: Some(&sub),
+            template: None,
+            bridge_port: 0,
+            bridge_secret: "",
+            ctrl_port: 19090,
+            ctrl_secret: "secret",
+            extra_exclude_ips: &[],
+        };
+
+        let gb_cfg = meshharbor_node_core::vpn_policy::GameBoostConfig {
+            enabled: true,
+            active_preset_id: "cs2".into(),
+            region: "jp".into(),
+            custom_cidrs: vec!["45.121.184.0/24".into(), "2001:db8:42::/48".into()],
+            ..Default::default()
+        }
+        .normalize();
+        let adapter = GameBoostLoopbackAdapter {
+            socks5_port: 41234,
+            username: "mhg-user1234".into(),
+            password: "super-secret-password".into(),
+            adapter_gen: 7,
+        };
+        // Debug redacts ephemeral credentials!
+        let dbg_str = format!("{adapter:?}");
+        assert!(!dbg_str.contains("mhg-user1234"));
+        assert!(!dbg_str.contains("super-secret-password"));
+        assert!(dbg_str.contains("[REDACTED]"));
+
+        // 1. Coexistence mode with live adapter + conflicting App Rule + profile prepend rule
+        let app_ov = super::super::profile_overrides::parse_profile_override_yaml(
+            "prepend-rules:\n  - \"PROCESS-NAME,cs2.exe,DIRECT\"\n",
+        )
+        .unwrap();
+        let prof_ov = super::super::profile_overrides::parse_profile_override_yaml(
+            "prepend-rules:\n  - \"PROCESS-NAME,cs2.exe,REJECT\"\n",
+        )
+        .unwrap();
+        let live_tuning = GameBoostMihomoTuning::from_runtime(
+            &gb_cfg,
+            Some("JP-Tokyo-01".into()),
+            true,
+            Some(adapter.clone()),
+            false,
+        );
+        let rendered = compile_candidate_with_game_boost(
+            &mk_input("rule"),
+            None,
+            Some(&app_ov),
+            Some(&prof_ov),
+            Some(&live_tuning),
+        )
+        .unwrap();
+        assert!(rendered.hidden_game_accel_emitted);
+        assert!(!rendered.game_only_mode);
+        assert!(rendered.yaml.contains("  - name: \"__mh_game_accel__\"\n    type: socks5\n    server: \"127.0.0.1\"\n    port: 41234\n"));
+        // Hidden outbound NEVER appears in user-facing proxy lists or proxy-groups!
+        assert!(!rendered.proxy_names.iter().any(|p| is_hidden_internal_outbound(p)));
+        assert!(!rendered.rendered_outbounds.iter().any(|o| is_hidden_internal_outbound(&o.name)));
+        assert!(!rendered.rendered_groups.iter().any(|g| {
+            is_hidden_internal_outbound(&g.name)
+                || g.proxies.iter().any(|m| is_hidden_internal_outbound(m))
+        }));
+        // Hostile subscription node named `__mh_game_accel__` was safely renamed!
+        assert!(rendered.proxy_names.iter().any(|p| p == "198.51.100.20:8388"));
+
+        // Verify strict rule order: Bulk CDN DIRECT < UDP AND < TCP pinned Exit < profile/App Rules!
+        let pos_cdn = rendered
+            .effective_rules
+            .iter()
+            .position(|r| r == "DOMAIN-SUFFIX,steamcontent.com,DIRECT")
+            .expect("Bulk CDN rule");
+        let pos_udp_proc = rendered
+            .effective_rules
+            .iter()
+            .position(|r| r == "AND,((PROCESS-NAME,cs2.exe),(NETWORK,UDP)),__mh_game_accel__")
+            .expect("Game UDP proc AND rule");
+        let pos_udp_v4 = rendered
+            .effective_rules
+            .iter()
+            .position(|r| r == "AND,((IP-CIDR,45.121.184.0/24,no-resolve),(NETWORK,UDP)),__mh_game_accel__")
+            .expect("Game UDP CIDR4 AND rule");
+        let pos_udp_v6 = rendered
+            .effective_rules
+            .iter()
+            .position(|r| r == "AND,((IP-CIDR6,2001:db8:42::/48,no-resolve),(NETWORK,UDP)),__mh_game_accel__")
+            .expect("Game UDP CIDR6 AND rule");
+        let pos_tcp_proc = rendered
+            .effective_rules
+            .iter()
+            .position(|r| r == "PROCESS-NAME,cs2.exe,JP-Tokyo-01")
+            .expect("Game TCP proc rule on pinned Exit");
+        let pos_prof_rule = rendered
+            .effective_rules
+            .iter()
+            .position(|r| r == "PROCESS-NAME,cs2.exe,REJECT")
+            .expect("Profile prepend rule");
+        let pos_app_rule = rendered
+            .effective_rules
+            .iter()
+            .position(|r| r == "PROCESS-NAME,cs2.exe,DIRECT")
+            .expect("App rule");
+        assert!(pos_cdn < pos_udp_proc);
+        assert!(pos_udp_proc < pos_udp_v4 && pos_udp_v4 < pos_udp_v6);
+        assert!(pos_udp_v6 < pos_tcp_proc);
+        assert!(pos_tcp_proc < pos_prof_rule && pos_prof_rule < pos_app_rule);
+
+        // 2. Fallback when loopback adapter is None: NO `__mh_game_accel__` proxy or rule emitted!
+        let no_adapter_tuning = GameBoostMihomoTuning::from_runtime(
+            &gb_cfg,
+            Some("JP-Tokyo-01".into()),
+            true,
+            None,
+            false,
+        );
+        let fallback_rendered = compile_candidate_with_game_boost(
+            &mk_input("rule"),
+            None,
+            None,
+            None,
+            Some(&no_adapter_tuning),
+        )
+        .unwrap();
+        assert!(!fallback_rendered.hidden_game_accel_emitted);
+        assert!(!fallback_rendered.yaml.contains(HIDDEN_GAME_ACCEL_OUTBOUND));
+        assert!(fallback_rendered
+            .effective_rules
+            .iter()
+            .any(|r| r == "PROCESS-NAME,cs2.exe,JP-Tokyo-01"));
+
+        // 3. Missing strict pinned Exit MUST fail closed in preflight (never substitute daily selector!)
+        let missing_exit_tuning = GameBoostMihomoTuning::from_runtime(
+            &gb_cfg,
+            Some("nonexistent-exit-node".into()),
+            true,
+            Some(adapter.clone()),
+            false,
+        );
+        let err = compile_candidate_with_game_boost(
+            &mk_input("rule"),
+            None,
+            None,
+            None,
+            Some(&missing_exit_tuning),
+        )
+        .unwrap_err();
+        assert!(err.contains("nonexistent-exit-node"), "unexpected error: {err}");
+
+        // 4. Daily `direct` and `global` modes stay in `mode: rule` while boosting!
+        let daily_direct = compile_candidate_with_game_boost(
+            &mk_input("direct"),
+            None,
+            None,
+            None,
+            Some(&live_tuning),
+        )
+        .unwrap();
+        assert!(daily_direct.yaml.contains("mode: rule\n"));
+        assert_eq!(daily_direct.effective_rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+        assert!(daily_direct
+            .effective_rules
+            .iter()
+            .any(|r| r == "AND,((PROCESS-NAME,cs2.exe),(NETWORK,UDP)),__mh_game_accel__"));
+
+        let daily_global = compile_candidate_with_game_boost(
+            &mk_input("global"),
+            None,
+            None,
+            None,
+            Some(&live_tuning),
+        )
+        .unwrap();
+        assert!(daily_global.yaml.contains("mode: rule\n"));
+        assert_eq!(
+            daily_global.effective_rules.last().map(String::as_str),
+            Some(&*format!("MATCH,{GROUP_NODE_SELECT}"))
+        );
+
+        // 5. Minimal standalone `GameOnly` TUN mode (Daily OFF + Boost ON)
+        let game_only_tuning = GameBoostMihomoTuning::from_runtime(
+            &gb_cfg,
+            Some("JP-Tokyo-01".into()),
+            true,
+            Some(adapter.clone()),
+            true,
+        );
+        let go_rendered = compile_candidate_with_game_boost(
+            &mk_input("rule"),
+            None,
+            Some(&app_ov),
+            Some(&prof_ov),
+            Some(&game_only_tuning),
+        )
+        .unwrap();
+        assert!(go_rendered.game_only_mode);
+        assert!(go_rendered.hidden_game_accel_emitted);
+        assert!(!go_rendered.tls_fallback_enabled);
+        assert!(go_rendered.group_names.is_empty());
+        assert_eq!(go_rendered.proxy_names, vec!["JP-Tokyo-01".to_string()]);
+        assert!(go_rendered.yaml.contains("mixed-port: 0\n"));
+        assert!(go_rendered.yaml.contains("  enhanced-mode: redir-host\n"));
+        assert!(go_rendered.yaml.contains("  mtu: 1360\n"));
+        assert!(go_rendered.yaml.contains("proxy-groups: []\n"));
+        assert!(!go_rendered.yaml.contains("tls-fallback:"));
+        assert!(!go_rendered.yaml.contains("rule-providers:"));
+        assert_eq!(go_rendered.effective_rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+        // Daily App Rules & Profile overrides are NOT emitted in GameOnly!
+        assert!(!go_rendered.effective_rules.iter().any(|r| r == "PROCESS-NAME,cs2.exe,REJECT"));
+        assert!(go_rendered
+            .effective_rules
+            .iter()
+            .any(|r| r == "AND,((PROCESS-NAME,cs2.exe),(NETWORK,UDP)),__mh_game_accel__"));
+        assert!(go_rendered
+            .effective_rules
+            .iter()
+            .any(|r| r == "PROCESS-NAME,cs2.exe,JP-Tokyo-01"));
+
+        // 6. Empty game selections in GameOnly MUST NOT capture all UDP!
+        let empty_gb = meshharbor_node_core::vpn_policy::GameBoostConfig {
+            enabled: true,
+            active_preset_id: "custom".into(),
+            custom_processes: vec![],
+            custom_cidrs: vec![],
+            ..Default::default()
+        }
+        .normalize();
+        let empty_go = GameBoostMihomoTuning::from_runtime(
+            &empty_gb,
+            None,
+            false,
+            Some(adapter),
+            true,
+        );
+        let empty_rendered = compile_candidate_with_game_boost(
+            &mk_input("rule"),
+            None,
+            None,
+            None,
+            Some(&empty_go),
+        )
+        .unwrap();
+        assert!(!empty_rendered.hidden_game_accel_emitted);
+        assert!(!empty_rendered.yaml.contains(HIDDEN_GAME_ACCEL_OUTBOUND));
+        assert_eq!(empty_rendered.effective_rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+
+        // 7. Preflight rejects dangling `__mh_game_accel__` rule if hidden proxy is missing!
+        let mut tampered = rendered.clone();
+        tampered.hidden_game_accel_emitted = false;
+        assert!(preflight_validate_rendered_mihomo_yaml(&tampered, true).is_err());
     }
 }
