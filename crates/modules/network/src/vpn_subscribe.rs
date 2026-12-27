@@ -252,6 +252,10 @@ pub fn reconcile_cells_with_exit_nodes(
         .filter(|n| n.deleted_at.is_none())
         .filter_map(|n| n.id.map(|id| (id, n)))
         .collect();
+    let exit_by_id: HashMap<ObjectId, &VpnExit> = exits
+        .iter()
+        .filter_map(|e| e.id.map(|id| (id, e)))
+        .collect();
     let exit_node_by_exit_id: HashMap<ObjectId, &OverlayNode> = exits
         .iter()
         .filter_map(|e| {
@@ -263,8 +267,28 @@ pub fn reconcile_cells_with_exit_nodes(
 
     for cell in cells.iter_mut() {
         let Some(&node) = exit_node_by_exit_id.get(&cell.exit_id) else {
-            // Live exit node was deleted; stop advertising unreachable cell.
-            cell.enabled = false;
+            // Preserve enabled external / multi-hop fabric exits that have no direct
+            // overlay agent (e.g. Houston via hyonix-la) when fully configured with
+            // effective `fabric_exit_node` + `fabric_target_addr`.
+            let is_configured_external_exit = exit_by_id.get(&cell.exit_id).is_some_and(|exit| {
+                let has_exit_node = cell
+                    .fabric_exit_node
+                    .as_deref()
+                    .or(exit.fabric_exit_node.as_deref())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let has_target_addr = cell
+                    .fabric_target_addr
+                    .as_deref()
+                    .or(exit.fabric_target_addr.as_deref())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                exit.enabled && has_exit_node && has_target_addr
+            });
+            if !is_configured_external_exit {
+                // Live exit node was deleted; stop advertising unreachable cell.
+                cell.enabled = false;
+            }
             continue;
         };
         if !matches!(node.vpn_role, VpnNodeRole::Exit | VpnNodeRole::Both) {

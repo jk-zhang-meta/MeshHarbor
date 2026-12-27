@@ -1034,6 +1034,12 @@ impl Drop for ProcessTreeKiller {
             }
             self.job_handle = 0;
         }
+        #[cfg(target_os = "macos")]
+        if self.pgid != 0 {
+            // Ensure an abandoned macOS browser process group (e.g. quit during attach)
+            // is never orphaned if dropped without an explicit `terminate_tree()`.
+            self.terminate_tree();
+        }
     }
 }
 
@@ -1185,23 +1191,39 @@ struct ActiveBrowserEntry {
 #[derive(Default)]
 struct SupervisorRegistry {
     active: HashMap<String, ActiveBrowserEntry>,
+    /// In-flight browser launches (registered immediately after spawn, BEFORE awaiting
+    /// daemon PID attach!) so `stop_all_safe_browsers()` during startup can never orphan
+    /// a macOS process group or Windows job object.
+    in_flight: HashMap<String, (String, Arc<Mutex<ProcessTreeKiller>>)>,
+    /// Monotonic shutdown/sign-out fence bumped by `stop_all_safe_browsers()`.
+    shutdown_epoch: u64,
     last_errors: HashMap<String, String>,
 }
 
 static SUPERVISOR: LazyLock<Mutex<SupervisorRegistry>> =
     LazyLock::new(|| Mutex::new(SupervisorRegistry::default()));
 
-/// Synchronously terminate all running Safe Browser process trees and best-effort delete
-/// their daemon sessions. Invoked on Desktop quit (`RunEvent::Exit`) and sign-out / account switch.
+/// Synchronously terminate all running AND in-flight Safe Browser process trees and best-effort
+/// delete their daemon sessions. Invoked on Desktop quit (`RunEvent::Exit`) and sign-out / account switch.
 pub fn stop_all_safe_browsers() {
-    let drained: Vec<ActiveBrowserEntry> = {
+    let (drained, drained_in_flight): (
+        Vec<ActiveBrowserEntry>,
+        Vec<(String, String, Arc<Mutex<ProcessTreeKiller>>)>,
+    ) = {
         let mut reg = SUPERVISOR.lock().unwrap_or_else(|e| e.into_inner());
-        reg.active.drain().map(|(_, v)| v).collect()
+        reg.shutdown_epoch = reg.shutdown_epoch.saturating_add(1);
+        let act = reg.active.drain().map(|(_, v)| v).collect();
+        let inf = reg
+            .in_flight
+            .drain()
+            .map(|(pid, (sid, k))| (pid, sid, k))
+            .collect();
+        (act, inf)
     };
-    if drained.is_empty() {
+    if drained.is_empty() && drained_in_flight.is_empty() {
         return;
     }
-    let session_ids: Vec<String> = drained.iter().map(|e| e.session_id.clone()).collect();
+    let mut session_ids: Vec<String> = drained.iter().map(|e| e.session_id.clone()).collect();
     for mut entry in drained {
         if let Some(tx) = entry.stop_tx.take() {
             let _ = tx.send(());
@@ -1216,6 +1238,18 @@ pub fn stop_all_safe_browsers() {
             session_id = %entry.session_id,
             pid = entry.pid,
             "safe-browser: stopped supervised browser on quit/sign-out"
+        );
+    }
+    for (profile_id, sid, killer) in drained_in_flight {
+        killer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminate_tree();
+        session_ids.push(sid.clone());
+        tracing::info!(
+            profile_id = %profile_id,
+            session_id = %sid,
+            "safe-browser: terminated in-flight browser startup on quit/sign-out"
         );
     }
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -1385,6 +1419,11 @@ pub async fn start_profile(profile_id: &str) -> Result<SafeBrowserRuntimeStatus,
             }
         };
 
+    let start_epoch = {
+        let reg = SUPERVISOR.lock().unwrap_or_else(|e| e.into_inner());
+        reg.shutdown_epoch
+    };
+
     let (mut child, pid, killer) = match spawn_supervised_browser(&launch_spec) {
         Ok(triple) => triple,
         Err(e) => {
@@ -1393,6 +1432,28 @@ pub async fn start_profile(profile_id: &str) -> Result<SafeBrowserRuntimeStatus,
             return Err(e);
         }
     };
+
+    // Register in-flight launch ownership BEFORE awaiting attach so quit/sign-out during
+    // startup can NEVER orphan the spawned browser process tree!
+    let cancelled_before_attach = {
+        let mut reg = SUPERVISOR.lock().unwrap_or_else(|e| e.into_inner());
+        if reg.shutdown_epoch != start_epoch {
+            true
+        } else {
+            reg.in_flight
+                .insert(id.clone(), (session_id.clone(), Arc::clone(&killer)));
+            false
+        }
+    };
+    if cancelled_before_attach {
+        killer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminate_tree();
+        let _ = child.wait().await;
+        let _ = delete_daemon_session(&session_id).await;
+        return Err("Safe Browser launch cancelled by application quit or sign-out".to_string());
+    }
 
     // 3. Attach root browser PID to daemon session for loopback peer verification.
     if pid > 0 {
@@ -1430,10 +1491,25 @@ pub async fn start_profile(profile_id: &str) -> Result<SafeBrowserRuntimeStatus,
     };
     let initial_status = status_from_active(&entry, None);
 
-    {
+    let cancelled_during_attach = {
         let mut reg = SUPERVISOR.lock().unwrap_or_else(|e| e.into_inner());
-        reg.last_errors.remove(&id);
-        reg.active.insert(id.clone(), entry);
+        reg.in_flight.remove(&id);
+        if reg.shutdown_epoch != start_epoch {
+            true
+        } else {
+            reg.last_errors.remove(&id);
+            reg.active.insert(id.clone(), entry);
+            false
+        }
+    };
+    if cancelled_during_attach {
+        killer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminate_tree();
+        let _ = child.wait().await;
+        let _ = delete_daemon_session(&session_id).await;
+        return Err("Safe Browser launch cancelled by application quit or sign-out".to_string());
     }
 
     // 4. Spawn background 30 s lease renewal + child exit watcher.

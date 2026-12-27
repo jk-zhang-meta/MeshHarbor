@@ -83,6 +83,9 @@ pub const GAME_FEAT_EIF_INBOUND: u16 = 1 << 2;
 pub const GAME_FEAT_STAGGERED_BURST: u16 = 1 << 3;
 pub const GAME_FEAT_KEEPALIVE: u16 = 1 << 4;
 pub const GAME_FEAT_RS_FEC: u16 = 1 << 5;
+/// Request flag indicating an authenticated `OpenGameV1` is establishing a secondary
+/// dual-path backup transit leg on an existing session WITHOUT migrating the primary peer.
+pub const GAME_FEAT_BACKUP_ATTACH: u16 = 1 << 6;
 
 /// Expedited Forwarding (EF) DSCP value (`46`, RFC 3246).
 pub const DSCP_EF: u8 = 46;

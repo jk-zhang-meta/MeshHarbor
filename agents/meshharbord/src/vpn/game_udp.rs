@@ -46,13 +46,13 @@ use meshharbor_vpn_core::game_fec::{GameFecDecoder, GameFecEncoder, GameFecMode}
 #[cfg(feature = "vpn-client")]
 use meshharbor_vpn_core::game_session::{
     AdaptiveFecController, AdaptiveWindowSample, GAME_DEFAULT_SAFE_MAX_PAYLOAD,
-    GAME_FEAT_DUAL_PATH, GAME_FEAT_KEEPALIVE, GAME_FEAT_RS_FEC, GAME_FEAT_STAGGERED_BURST,
-    GAME_FEAT_XOR_FEC, GameAcceptV1, GameAccelEntrySelection, GameAccelExitSelection,
-    GameControlMsg, GameEntryMode, GameExitMode, GameFecPolicy, GameRouteCandidate,
-    GameRouteSelector, GameTrafficClass, GameUdpFrameBody, MHGP_PROBE_MAGIC, MHGS_CONTROL_MAGIC,
-    MHGS_VERSION, OpenGameV1, RedundancyBudgetGuard, StunFilteringBehavior, StunMappingBehavior,
-    StunNatReport, TrafficClassifyInput, UdpEchoProbeReport, classify_game_traffic,
-    compute_game_route_score, decode_game_udp_frame, encode_game_udp_inline,
+    GAME_FEAT_BACKUP_ATTACH, GAME_FEAT_DUAL_PATH, GAME_FEAT_KEEPALIVE, GAME_FEAT_RS_FEC,
+    GAME_FEAT_STAGGERED_BURST, GAME_FEAT_XOR_FEC, GameAcceptV1, GameAccelEntrySelection,
+    GameAccelExitSelection, GameControlMsg, GameEntryMode, GameExitMode, GameFecPolicy,
+    GameRouteCandidate, GameRouteSelector, GameTrafficClass, GameUdpFrameBody, MHGP_PROBE_MAGIC,
+    MHGS_CONTROL_MAGIC, MHGS_VERSION, OpenGameV1, RedundancyBudgetGuard, StunFilteringBehavior,
+    StunMappingBehavior, StunNatReport, TrafficClassifyInput, UdpEchoProbeReport,
+    classify_game_traffic, compute_game_route_score, decode_game_udp_frame, encode_game_udp_inline,
     encode_game_udp_keepalive_into, is_bulk_cdn_host, probe_stun_nat_behavior, probe_udp_echo_rtt,
     set_udp_dscp_ef,
 };
@@ -3274,6 +3274,23 @@ async fn resolve_exit_node_udp_async(
     resolve_socket_addr(raw).await
 }
 
+/// Defense-in-depth transport check: `OpenGameV1` carries raw `user_token` and MUST
+/// ONLY be transmitted over verified encrypted overlay (`100.64.0.0/10`,
+/// `fd72:6f6f:6d6c::/48`) or loopback UDP — NEVER across public plaintext UDP!
+#[cfg(feature = "vpn-client")]
+fn is_encrypted_overlay_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            v6.is_loopback() || (s[0] == 0xfd72 && s[1] == 0x6f6f && s[2] == 0x6d6c)
+        }
+    }
+}
+
 /// Ensure `flow` has an authenticated, live `MHGS1` session on `relay_addr` (performing initial
 /// `OpenGameV1 -> GameAcceptV1` OR hitless Entry migration when `relay_addr` changes).
 /// Serialized per mapping via `flow.handshake_lock`.
@@ -3287,6 +3304,13 @@ async fn ensure_mhgs1_session_open(
     auth: &GameSessionAuthContext,
     configured_policy: GameFecPolicy,
 ) -> Option<(u64, u16)> {
+    if !is_encrypted_overlay_or_loopback_ip(relay_addr.ip()) {
+        tracing::warn!(
+            relay = %relay_addr,
+            "refusing to transmit MHGS1 OpenGameV1 credentials over unencrypted public UDP"
+        );
+        return None;
+    }
     let cur_sid = flow.session_id.load(Ordering::Acquire);
     let cur_relay = *flow
         .active_relay_addr
@@ -3386,35 +3410,110 @@ async fn ensure_mhgs1_session_open(
     None
 }
 
-/// Ensure backup relay socket has registered via `MHGS1` `RegisterBackupPeer` (NEVER opening a
-/// second `OpenGameV1`, which would migrate primary!).
+/// Ensure backup relay socket has an authenticated forwarding path registered:
+/// - Same relay (`backup_relay == active_relay`): send `RegisterBackupPeer` directly.
+/// - Distinct backup Entry (`backup_relay != active_relay`): establish authenticated backup
+///   transit state via `OpenGameV1` carrying `GAME_FEAT_BACKUP_ATTACH` (which registers the
+///   backup leg at Exit WITHOUT migrating the primary peer!) and await `GameAcceptV1`
+///   confirmation before declaring dual-path available.
 #[cfg(feature = "vpn-client")]
 async fn ensure_backup_peer_registered(
     flow: &Arc<FlowShared>,
     session_id: u64,
+    active_relay: SocketAddr,
     backup_relay: SocketAddr,
     bak_sock: &Arc<UdpSocket>,
-) {
+    requested_exit: &str,
+    addr_family_v6: bool,
+    auth: &GameSessionAuthContext,
+) -> bool {
+    if !is_encrypted_overlay_or_loopback_ip(backup_relay.ip()) {
+        tracing::warn!(
+            backup_relay = %backup_relay,
+            "refusing to establish MHGS1 backup leg over unencrypted public UDP"
+        );
+        return false;
+    }
     let already = *flow
         .registered_backup_addr
         .read()
         .unwrap_or_else(|e| e.into_inner())
         == Some(backup_relay);
     if already {
-        return;
+        return true;
     }
-    flow.record_expected_peer(backup_relay);
-    if let Ok(wire) = (GameControlMsg::RegisterBackupPeer {
-        session_id,
-        backup_peer: None,
-    })
-    .encode()
-        && bak_sock.send_to(&wire, backup_relay).await.is_ok()
+    if backup_relay == active_relay {
+        flow.record_expected_peer(backup_relay);
+        if let Ok(wire) = (GameControlMsg::RegisterBackupPeer {
+            session_id,
+            backup_peer: None,
+        })
+        .encode()
+            && bak_sock.send_to(&wire, backup_relay).await.is_ok()
+        {
+            *flow
+                .registered_backup_addr
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(backup_relay);
+            return true;
+        }
+        return false;
+    }
+
+    let _hs_guard = flow.handshake_lock.lock().await;
+    if *flow
+        .registered_backup_addr
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        == Some(backup_relay)
     {
+        return true;
+    }
+
+    let open_backup = GameControlMsg::OpenGame(OpenGameV1 {
+        version: MHGS_VERSION,
+        credential_revision: auth.credential_revision,
+        user_token: auth.user_token,
+        device_id: auth.device_id.clone(),
+        requested_exit: requested_exit.to_string(),
+        mapping_id: flow.mapping_id,
+        addr_family_v6,
+        initial_destination: None,
+        requested_features: GAME_REQUESTED_FEATURES_ALL | GAME_FEAT_BACKUP_ATTACH,
+        requested_max_payload: GAME_DEFAULT_SAFE_MAX_PAYLOAD,
+    });
+    let Ok(wire_open) = open_backup.encode() else {
+        return false;
+    };
+
+    flow.record_expected_peer(backup_relay);
+    let (tx, rx) = tokio::sync::oneshot::channel::<GameAcceptV1>();
+    *flow
+        .pending_accept
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((backup_relay, tx));
+    if bak_sock.send_to(&wire_open, backup_relay).await.is_err() {
         *flow
-            .registered_backup_addr
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(backup_relay);
+            .pending_accept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        return false;
+    }
+    match tokio::time::timeout(GAME_OPEN_HANDSHAKE_TIMEOUT, rx).await {
+        Ok(Ok(acc)) if acc.is_ok() && acc.session_id == session_id => {
+            *flow
+                .registered_backup_addr
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(backup_relay);
+            true
+        }
+        _ => {
+            *flow
+                .pending_accept
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            false
+        }
     }
 }
 
@@ -3739,16 +3838,28 @@ async fn process_socks5_udp_datagram(
                     )
                     .await
                 {
-                    ensure_backup_peer_registered(&flow, session_id, b_dst, &bak_sock).await;
-                    for mhg1 in backup_frames {
-                        if let Ok(wire) = encode_game_udp_inline(session_id, original_dst, &mhg1)
-                            && let Err(e) = bak_sock.send_to(&wire, b_dst).await
-                        {
-                            tracing::debug!(
-                                dst = %b_dst,
-                                error = %e,
-                                "backup dual-path MHGS1 game UDP relay send failed"
-                            );
+                    if ensure_backup_peer_registered(
+                        &flow,
+                        session_id,
+                        send_dst,
+                        b_dst,
+                        &bak_sock,
+                        &exit_node_id,
+                        addr_family_v6,
+                        &auth,
+                    )
+                    .await
+                    {
+                        for mhg1 in backup_frames {
+                            if let Ok(wire) = encode_game_udp_inline(session_id, original_dst, &mhg1)
+                                && let Err(e) = bak_sock.send_to(&wire, b_dst).await
+                            {
+                                tracing::debug!(
+                                    dst = %b_dst,
+                                    error = %e,
+                                    "backup dual-path MHGS1 game UDP relay send failed"
+                                );
+                            }
                         }
                     }
                 }
@@ -5351,26 +5462,45 @@ mod tests {
             let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(&pbuf[..pn]);
             break (sid, dst, mhg1.to_vec(), psrc);
         };
-        let mut saw_register_backup = false;
+        let mut saw_backup_attach = false;
         let (b_sid, b_dst, b_mhg1_bytes, bsrc) = loop {
             let (bn, bsrc) = tokio::time::timeout(Duration::from_secs(2), bak_sink.recv_from(&mut bbuf))
                 .await
-                .expect("distinct backup relay must receive RegisterBackupPeer and backup frame")
+                .expect("distinct backup relay must receive backup-attach OpenGameV1 and backup frame")
                 .unwrap();
             if bn >= 4 && bbuf[..4] == MHGS_CONTROL_MAGIC {
                 match GameControlMsg::decode(&bbuf[..bn]).unwrap() {
-                    GameControlMsg::RegisterBackupPeer { session_id, .. } => {
-                        assert_eq!(session_id, p_sid);
-                        saw_register_backup = true;
+                    GameControlMsg::OpenGame(req) => {
+                        assert_ne!(
+                            req.requested_features & GAME_FEAT_BACKUP_ATTACH,
+                            0,
+                            "distinct backup leg MUST set GAME_FEAT_BACKUP_ATTACH so it never migrates primary"
+                        );
+                        let acc = GameControlMsg::GameAccept(GameAcceptV1 {
+                            status: 0,
+                            session_id: p_sid,
+                            relay_udp_port: bak_addr.port(),
+                            destination_id: 0,
+                            max_payload: req.requested_max_payload,
+                            idle_timeout_secs: 60,
+                            accepted_features: req.requested_features & !GAME_FEAT_BACKUP_ATTACH,
+                            public_bind_port: 44444,
+                            message: String::new(),
+                        });
+                        let _ = bak_sink.send_to(&acc.encode().unwrap(), bsrc).await;
+                        saw_backup_attach = true;
                         continue;
                     }
-                    other => panic!("backup leg must ONLY send RegisterBackupPeer, never {other:?}"),
+                    other => panic!("distinct backup leg must send backup-attach OpenGameV1, got {other:?}"),
                 }
             }
             let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(&bbuf[..bn]);
             break (sid, dst, mhg1.to_vec(), bsrc);
         };
-        assert!(saw_register_backup, "backup leg must send RegisterBackupPeer before backup frames");
+        assert!(
+            saw_backup_attach,
+            "distinct backup leg must complete GAME_FEAT_BACKUP_ATTACH handshake before sending backup frames"
+        );
         assert_eq!(p_sid, b_sid);
         assert_eq!(p_dst, dp_dst);
         assert_eq!(b_dst, dp_dst);
@@ -6057,9 +6187,28 @@ mod tests {
                 let (bn, bsrc) =
                     tokio::time::timeout(Duration::from_secs(2), bak_v6.recv_from(&mut bbuf))
                         .await
-                        .expect("IPv6 backup relay must receive RegisterBackupPeer and idx=1 via companion IPv6 socket")
+                        .expect("IPv6 backup relay must receive backup-attach OpenGameV1 and idx=1 via companion IPv6 socket")
                         .unwrap();
                 if bn >= 4 && bbuf[..4] == MHGS_CONTROL_MAGIC {
+                    if let Ok(GameControlMsg::OpenGame(req)) = GameControlMsg::decode(&bbuf[..bn]) {
+                        assert_ne!(
+                            req.requested_features & GAME_FEAT_BACKUP_ATTACH,
+                            0,
+                            "distinct IPv6 backup leg must carry GAME_FEAT_BACKUP_ATTACH"
+                        );
+                        let acc = GameControlMsg::GameAccept(GameAcceptV1 {
+                            status: 0,
+                            session_id: p_sid,
+                            relay_udp_port: bak_v6.local_addr().unwrap().port(),
+                            destination_id: 0,
+                            max_payload: req.requested_max_payload,
+                            idle_timeout_secs: 60,
+                            accepted_features: req.requested_features & !GAME_FEAT_BACKUP_ATTACH,
+                            public_bind_port: 44445,
+                            message: String::new(),
+                        });
+                        let _ = bak_v6.send_to(&acc.encode().unwrap(), bsrc).await;
+                    }
                     continue;
                 }
                 let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(&bbuf[..bn]);

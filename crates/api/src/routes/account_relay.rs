@@ -1252,6 +1252,17 @@ pub(crate) fn apply_quick_drop_transition(
                     )));
                 }
             }
+            // Enforce receiver authorization for EVERY acceptance-granting or rejection
+            // transition out of `awaiting_accept` under the transfer lock (preventing a
+            // sender status update from bypassing cross-account manual confirmation!).
+            if cur.status == "awaiting_accept"
+                && matches!(*next_status, "sending" | "completed" | "rejected")
+                && !actor.is_receiver(cur)
+            {
+                return Err(ApiError::Forbidden(
+                    "Quick Drop acceptance or rejection requires receiver confirmation".into(),
+                ));
+            }
             // Enforce receiver authorization, zero pending chunks, and exact authoritative byte
             // parity for `"completed"` BEFORE returning on the same-terminal-status branch!
             if *next_status == "completed" {

@@ -2098,6 +2098,7 @@ fn handle_account_callback(
     let Some((route_id_hex, user_id_hex, exp_ms, nonce_hex)) = verify_account_handoff_token(
         hmac_key,
         &route.wire.route_id,
+        route.wire.revision,
         &host_lower,
         return_path,
         token,
@@ -4276,31 +4277,35 @@ pub fn verify_account_cookie(
     }
 }
 
-/// Sign an `Account`-mode handoff callback token:
-/// `{route_id_hex}.{user_id_hex}.{exp_ms}.{nonce_hex}.{sig_b64url}`
+/// Sign an `Account`-mode handoff callback token bound to `route.revision`:
+/// `{route_id_hex}.{user_id_hex}.{revision}.{exp_ms}.{nonce_hex}.{sig_b64url}`
 pub fn sign_account_handoff_token(
     hmac_key: &[u8],
     route_id_hex: &str,
     user_id_hex: &str,
+    revision: u64,
     host_lower: &str,
     exp_ms: i64,
     nonce_hex: &str,
     return_path: &str,
 ) -> String {
     let msg = format!(
-        "mh-ingress-acct-handoff-v2:{route_id_hex}:{user_id_hex}:{host_lower}:{exp_ms}:{nonce_hex}:{return_path}"
+        "mh-ingress-acct-handoff-v3:{route_id_hex}:{user_id_hex}:{revision}:{host_lower}:{exp_ms}:{nonce_hex}:{return_path}"
     );
     let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
     let tag = hmac::sign(&key, msg.as_bytes());
     let sig_b64url = B64_URL_NO_PAD.encode(tag.as_ref());
-    format!("{route_id_hex}.{user_id_hex}.{exp_ms}.{nonce_hex}.{sig_b64url}")
+    format!("{route_id_hex}.{user_id_hex}.{revision}.{exp_ms}.{nonce_hex}.{sig_b64url}")
 }
 
 /// Constant-time verification of `GET /_mh_ingress_acct_cb` handoff token.
+/// Requires exact `revision == expected_revision` so an in-flight handoff issued before
+/// an allowlist removal cannot mint a fresh session cookie after revocation!
 /// Returns `(route_id_hex, user_id_hex, exp_ms, nonce_hex)` when valid.
 fn verify_account_handoff_token(
     hmac_key: &[u8],
     expected_route_id: &ObjectId,
+    expected_revision: u64,
     host_lower: &str,
     return_path: &str,
     token: &str,
@@ -4310,7 +4315,8 @@ fn verify_account_handoff_token(
         return None;
     }
     let mut parts = token.trim().split('.');
-    let (Some(rid), Some(uid), Some(exp_str), Some(nonce), Some(sig_b64), None) = (
+    let (Some(rid), Some(uid), Some(rev_str), Some(exp_str), Some(nonce), Some(sig_b64), None) = (
+        parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
@@ -4321,6 +4327,10 @@ fn verify_account_handoff_token(
         return None;
     };
     if rid != expected_route_id.to_hex() {
+        return None;
+    }
+    let rev = rev_str.parse::<u64>().ok()?;
+    if rev != expected_revision {
         return None;
     }
     if uid.is_empty()
@@ -4343,7 +4353,7 @@ fn verify_account_handoff_token(
         return None;
     }
     let msg = format!(
-        "mh-ingress-acct-handoff-v2:{rid}:{uid}:{host_lower}:{exp_ms}:{nonce}:{return_path}"
+        "mh-ingress-acct-handoff-v3:{rid}:{uid}:{expected_revision}:{host_lower}:{exp_ms}:{nonce}:{return_path}"
     );
     let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
     let expected = hmac::sign(&key, msg.as_bytes());
@@ -6155,6 +6165,7 @@ mod tests {
             &key,
             &route_id_hex,
             &user_id_hex,
+            1,
             host_lower,
             exp_ms,
             "aa11",
@@ -6196,6 +6207,7 @@ mod tests {
             &key,
             &wrong_rid,
             &user_id_hex,
+            1,
             host_lower,
             exp_ms,
             "cc33",
@@ -6218,6 +6230,7 @@ mod tests {
             &key,
             &route_id_hex,
             &user_id_hex,
+            1,
             host_lower,
             now_unix_ms() - 5_000,
             "dd44",
@@ -6235,12 +6248,36 @@ mod tests {
             .unwrap();
         assert_eq!(expired_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
+        // (f2) Stale-revision handoff token (issued before allowlist removal) rejected (401)!
+        let stale_rev_tok = sign_account_handoff_token(
+            &key,
+            &route_id_hex,
+            &user_id_hex,
+            0,
+            host_lower,
+            exp_ms,
+            "dd45",
+            "/app",
+        );
+        let stale_rev_resp = tls_client
+            .get(format!(
+                "https://127.0.0.1:{}/_mh_ingress_acct_cb?token={}&return_path=%2Fapp",
+                tls_addr.port(),
+                stale_rev_tok
+            ))
+            .header(HOST, &host_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_rev_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
         // (g) Valid HMAC callback sets `__mh_ingress_acct` (HttpOnly; SameSite=Lax; Path=/; Max-Age=3600; Secure)
         //     and redirects 302 to `return_path` with `Cache-Control: no-store`!
         let valid_tok = sign_account_handoff_token(
             &key,
             &route_id_hex,
             &user_id_hex,
+            1,
             host_lower,
             exp_ms,
             "ee55ff66",
@@ -6955,11 +6992,12 @@ mod tests {
             .build()
             .unwrap();
 
-        // Mint handoff token bound to `geo-app.hk.s.itachi.fans`
+        // Mint handoff token bound to `geo-app.hk.s.itachi.fans` (route.revision == 3)
         let hk_tok = sign_account_handoff_token(
             &key,
             &rid_hex,
             &uid_hex,
+            3,
             "geo-app.hk.s.itachi.fans",
             now_unix_ms() + 60_000,
             "deadbeef01",

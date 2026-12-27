@@ -1517,6 +1517,60 @@ impl QuickDropManager {
         );
     }
 
+    /// Publish strictly ordered, acknowledged `sending` -> `completed` transitions for an
+    /// accepted inline (`<= 4 MiB`) transfer in a single async task so `awaiting_accept`
+    /// advances through `sending` before `completed` without any HTTP race.
+    fn publish_inline_accept_and_complete(
+        &self,
+        transfer_id: &str,
+        bytes_sent: u64,
+        bytes_total: u64,
+    ) {
+        if self.server_url.is_empty() || self.agent_token.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let url = format!("{}/api/account/quick-drop/relay", self.server_url);
+        let token = self.agent_token.clone();
+        let device_id = self.device_id.clone();
+        let tid = transfer_id.to_string();
+        handle.spawn(async move {
+            let Ok(client) = meshharbor_node_core::http_client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+            else {
+                return;
+            };
+            for step_status in ["sending", "completed"] {
+                let mut body = serde_json::json!({
+                    "action": "status",
+                    "transfer_id": tid,
+                    "status": step_status,
+                    "bytes_sent": bytes_sent.min(bytes_total.max(bytes_sent)),
+                    "bytes_total": bytes_total,
+                });
+                if !device_id.is_empty() {
+                    body["target_device_id"] = serde_json::json!(device_id);
+                }
+                let ok = match client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp.status().is_success(),
+                    Err(_) => false,
+                };
+                if !ok {
+                    break;
+                }
+            }
+        });
+    }
+
     fn publish_relay_status_with_direct(
         &self,
         transfer_id: &str,
@@ -3467,19 +3521,26 @@ impl QuickDropManager {
 
         // Audit A R4-P1-02 / P1-R5-07: publish authoritative accept/reject/complete status
         // (plus `direct_addr` + authenticated `direct_token` when entering `sending`)!
-        let err = if publish_status == "rejected" {
-            Some("rejected by receiver".into())
+        // For accepted inline transfers (`publish_status == "completed"`), emit strictly
+        // ordered `sending` -> `completed` so central state transitions cleanly out of
+        // `awaiting_accept` before marking `completed`!
+        if publish_status == "completed" {
+            self.publish_inline_accept_and_complete(&tid, bytes_sent, bytes_total);
         } else {
-            None
-        };
-        self.publish_relay_status_with_direct(
-            &tid,
-            publish_status,
-            bytes_sent,
-            bytes_total,
-            err,
-            direct_meta,
-        );
+            let err = if publish_status == "rejected" {
+                Some("rejected by receiver".into())
+            } else {
+                None
+            };
+            self.publish_relay_status_with_direct(
+                &tid,
+                publish_status,
+                bytes_sent,
+                bytes_total,
+                err,
+                direct_meta,
+            );
+        }
         Ok(out_req)
     }
 

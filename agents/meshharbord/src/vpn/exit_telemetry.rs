@@ -548,9 +548,11 @@ impl ExitTelemetryHandle {
     pub async fn flush_and_stop(mut self) -> Vec<DirectionalUsageSample> {
         if let Some(t) = self.obs_task.take() {
             t.abort();
+            let _ = t.await;
         }
         if let Some(t) = self.usage_task.take() {
             t.abort();
+            let _ = t.await;
         }
         let samples: Vec<DirectionalUsageSample> = self
             .auth_table

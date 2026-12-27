@@ -37,9 +37,9 @@ use crate::game_fec::{
 };
 use crate::game_session::{
     AdaptiveFecController, DownlinkTelemetryV1, GAME_DEFAULT_SAFE_MAX_PAYLOAD,
-    GAME_FEAT_DUAL_PATH, GAME_FEAT_EIF_INBOUND, GAME_FEAT_KEEPALIVE, GAME_FEAT_RS_FEC,
-    GAME_FEAT_STAGGERED_BURST, GAME_FEAT_XOR_FEC, GAME_MAX_FRAGMENTATION_SAFE_PAYLOAD,
-    GAME_STATUS_BUSY, GAME_STATUS_DEVICE_LIMIT_EXCEEDED, GAME_STATUS_EXIT_DENIED,
+    GAME_FEAT_BACKUP_ATTACH, GAME_FEAT_DUAL_PATH, GAME_FEAT_EIF_INBOUND, GAME_FEAT_KEEPALIVE,
+    GAME_FEAT_RS_FEC, GAME_FEAT_STAGGERED_BURST, GAME_FEAT_XOR_FEC,
+    GAME_MAX_FRAGMENTATION_SAFE_PAYLOAD, GAME_STATUS_BUSY, GAME_STATUS_DEVICE_LIMIT_EXCEEDED, GAME_STATUS_EXIT_DENIED,
     GAME_STATUS_FLOW_LIMIT_EXCEEDED, GAME_STATUS_INTERNAL_ERROR, GAME_STATUS_INVALID_REQUEST,
     GAME_STATUS_OK, GAME_STATUS_QUOTA_EXCEEDED, GAME_STATUS_RESOURCE_EXHAUSTED,
     GAME_STATUS_SUSPENDED, GAME_STATUS_UNAUTHORIZED, GameAcceptV1, GameControlMsg, GameFecPolicy,
@@ -312,6 +312,7 @@ enum TransitCommand {
 
 #[derive(Clone)]
 struct TransitSessionEntry {
+    generation: u64,
     tx: mpsc::Sender<TransitCommand>,
 }
 
@@ -341,6 +342,7 @@ struct SharedRelayState {
     /// Entry/Hybrid -> remote Exit transit sessions keyed strictly by `(client_peer, exit_session_id)`
     /// so different clients and different Exits can NEVER collide or hijack each other!
     by_transit_peer_session: RwLock<HashMap<(SocketAddr, u64), TransitSessionEntry>>,
+    next_transit_gen: AtomicU64,
     live_owners: AtomicUsize,
     owners_zero_notify: Notify,
     fec_budget: GlobalFecBudget,
@@ -354,6 +356,7 @@ impl SharedRelayState {
             by_session_id: RwLock::new(HashMap::new()),
             by_mapping_key: RwLock::new(HashMap::new()),
             by_transit_peer_session: RwLock::new(HashMap::new()),
+            next_transit_gen: AtomicU64::new(1),
             live_owners: AtomicUsize::new(0),
             owners_zero_notify: Notify::new(),
             fec_budget: GlobalFecBudget::new(max_global_fec_bytes),
@@ -522,6 +525,7 @@ impl Drop for SessionOwnerGuard {
 /// RAII owner guard for an Entry/Hybrid -> remote Exit game UDP transit bridge task.
 struct TransitOwnerGuard {
     key: (SocketAddr, u64),
+    generation: u64,
     state: Arc<SharedRelayState>,
     upstream_sock: Option<Arc<UdpSocket>>,
     permit: Option<Arc<ActiveFlowPermit>>,
@@ -531,7 +535,15 @@ impl Drop for TransitOwnerGuard {
     fn drop(&mut self) {
         drop(self.upstream_sock.take());
         drop(self.permit.take());
-        self.state.by_transit_peer_session.write().remove(&self.key);
+        {
+            let mut map = self.state.by_transit_peer_session.write();
+            if map
+                .get(&self.key)
+                .is_some_and(|entry| entry.generation == self.generation)
+            {
+                map.remove(&self.key);
+            }
+        }
         self.state.release_owner_slot();
     }
 }
@@ -1090,17 +1102,32 @@ async fn handle_entry_transit_open(
     accept.relay_udp_port = relay_udp_port;
     let session_id = accept.session_id;
     let transit_key = (peer, session_id);
-    let (tx, mut rx) = mpsc::channel::<TransitCommand>(cfg.uplink_queue_depth.max(32));
 
-    // Register transit owner strictly keyed by `(client_peer, exit_session_id)`.
+    // Idempotent retry: if an active transit bridge for `(peer, session_id)` already exists,
+    // keep it intact instead of churning tasks or racing a displaced owner guard!
+    if state
+        .by_transit_peer_session
+        .read()
+        .get(&transit_key)
+        .is_some_and(|e| !e.tx.is_closed())
+    {
+        return accept;
+    }
+
+    let (tx, mut rx) = mpsc::channel::<TransitCommand>(cfg.uplink_queue_depth.max(32));
+    let generation = state.next_transit_gen.fetch_add(1, Ordering::Relaxed);
+
+    // Register transit owner strictly keyed by `(client_peer, exit_session_id)` with
+    // monotonic `generation` so a displaced task's Drop can NEVER delete a replacement!
     state
         .by_transit_peer_session
         .write()
-        .insert(transit_key, TransitSessionEntry { tx });
+        .insert(transit_key, TransitSessionEntry { generation, tx });
 
     slot_cleanup.armed = false;
     let owner_guard = TransitOwnerGuard {
         key: transit_key,
+        generation,
         state: Arc::clone(state),
         upstream_sock: Some(Arc::clone(&upstream_sock)),
         permit: Some(permit),
@@ -2269,6 +2296,46 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                                 )
                                 .is_err()
                         {
+                            continue;
+                        }
+                        // Distinct backup Entry attach (`GAME_FEAT_BACKUP_ATTACH`): register
+                        // `new_peer` as secondary `backup_transit_peer` WITHOUT migrating
+                        // `active_transit_peer` or disturbing primary FEC/downlink state!
+                        if (requested_features & GAME_FEAT_BACKUP_ATTACH) != 0 {
+                            if (args.accepted_features & GAME_FEAT_DUAL_PATH) != 0
+                                && new_peer != active_transit_peer
+                            {
+                                backup_transit_peer = Some(new_peer);
+                                let has_second = true;
+                                if let Ok((new_pol, new_mode)) = negotiated_downlink_policy
+                                    .resolve_effective_downlink(
+                                        &downlink_adaptive,
+                                        has_second,
+                                        args.accepted_features,
+                                    )
+                                {
+                                    effective_downlink_policy = new_pol;
+                                    if new_mode != current_downlink_mode {
+                                        for ep in downlink_encoders.values_mut() {
+                                            let _ = ep.encoder.set_mode_flushing(new_mode);
+                                            ep.tail_deadline = None;
+                                        }
+                                        current_downlink_mode = new_mode;
+                                    }
+                                }
+                            }
+                            last_client_rx_at = Instant::now();
+                            let _ = reply_tx.send(GameAcceptV1 {
+                                status: GAME_STATUS_OK,
+                                session_id: args.session_id,
+                                relay_udp_port: args.relay_udp_port,
+                                destination_id: 0,
+                                max_payload: args.negotiated_max_payload,
+                                idle_timeout_secs: args.idle_timeout_secs,
+                                accepted_features: args.accepted_features,
+                                public_bind_port: args.public_bind_port,
+                                message: String::new(),
+                            });
                             continue;
                         }
                         if requested_max_payload >= 64

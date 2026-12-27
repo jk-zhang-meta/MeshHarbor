@@ -460,25 +460,29 @@ pub fn validate_handoff_return_to(
 fn account_handoff_mac_input(
     route_id: ObjectId,
     user_id: ObjectId,
+    revision: u64,
     host_lower: &str,
     exp_ms: i64,
     nonce_hex: &str,
     return_path: &str,
 ) -> String {
     format!(
-        "mh-ingress-acct-handoff-v2:{}:{}:{host_lower}:{exp_ms}:{nonce_hex}:{return_path}",
+        "mh-ingress-acct-handoff-v3:{}:{}:{revision}:{host_lower}:{exp_ms}:{nonce_hex}:{return_path}",
         route_id.to_hex(),
         user_id.to_hex(),
     )
 }
 
 /// Mint a 30-second single-use HMAC handoff token bound to
-/// `(route_id, user_id, host_lower, exp_ms, nonce_hex, return_path)`:
-/// `<route_id_hex>.<user_id_hex>.<exp_ms>.<nonce_hex>.<sig_b64url>`.
+/// `(route_id, user_id, revision, host_lower, exp_ms, nonce_hex, return_path)`:
+/// `<route_id_hex>.<user_id_hex>.<revision>.<exp_ms>.<nonce_hex>.<sig_b64url>`.
+/// Binding `route.revision` guarantees an in-flight handoff issued before a user
+/// is removed from `allowed_user_ids` cannot mint a fresh session cookie after revocation!
 pub fn sign_account_handoff_token(
     key: &[u8; 32],
     route_id: ObjectId,
     user_id: ObjectId,
+    revision: u64,
     host: &str,
     exp_ms: i64,
     nonce_hex: &str,
@@ -486,12 +490,19 @@ pub fn sign_account_handoff_token(
 ) -> String {
     let host_lower = host.trim().to_ascii_lowercase();
     let signing_key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let mac_input =
-        account_handoff_mac_input(route_id, user_id, &host_lower, exp_ms, nonce_hex, return_path);
+    let mac_input = account_handoff_mac_input(
+        route_id,
+        user_id,
+        revision,
+        &host_lower,
+        exp_ms,
+        nonce_hex,
+        return_path,
+    );
     let tag = hmac::sign(&signing_key, mac_input.as_bytes());
     let sig_b64url = URL_SAFE_NO_PAD.encode(tag.as_ref());
     format!(
-        "{}.{}.{exp_ms}.{nonce_hex}.{sig_b64url}",
+        "{}.{}.{revision}.{exp_ms}.{nonce_hex}.{sig_b64url}",
         route_id.to_hex(),
         user_id.to_hex(),
     )
@@ -502,19 +513,30 @@ pub fn verify_account_handoff_token(
     key: &[u8; 32],
     token: &str,
     expected_route_id: ObjectId,
+    expected_revision: u64,
     expected_host: &str,
     expected_return_path: &str,
     now_ms: i64,
 ) -> Option<ObjectId> {
     let mut parts = token.trim().split('.');
-    let (Some(route_hex), Some(user_hex), Some(exp_str), Some(nonce_hex), Some(sig_b64), None) = (
+    let (
+        Some(route_hex),
+        Some(user_hex),
+        Some(rev_str),
+        Some(exp_str),
+        Some(nonce_hex),
+        Some(sig_b64),
+        None,
+    ) = (
         parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
-    ) else {
+        parts.next(),
+    )
+    else {
         return None;
     };
     if route_hex != expected_route_id.to_hex() {
@@ -522,6 +544,10 @@ pub fn verify_account_handoff_token(
     }
     let user_id = ObjectId::parse_str(user_hex).ok()?;
     if user_id.to_hex() != user_hex {
+        return None;
+    }
+    let rev = rev_str.parse::<u64>().ok()?;
+    if rev != expected_revision {
         return None;
     }
     let exp_ms = exp_str.parse::<i64>().ok()?;
@@ -540,6 +566,7 @@ pub fn verify_account_handoff_token(
     let mac_input = account_handoff_mac_input(
         expected_route_id,
         user_id,
+        expected_revision,
         &host_lower,
         exp_ms,
         nonce_hex,
@@ -1355,6 +1382,7 @@ pub async fn account_handoff(
         &key,
         route_id,
         user_id,
+        route.revision,
         &target.host,
         exp_ms,
         &nonce_hex,
@@ -2387,11 +2415,11 @@ mod public_ingress_proxy_tests {
         let host = "demo.s.itachi.fans";
         let return_path = "/dashboard?x=1";
 
-        // Verify exact v2 shared wire contract with daemon.
+        // Verify exact v3 shared wire contract with daemon (includes `route.revision`).
         assert_eq!(
-            account_handoff_mac_input(route_id, user_id, host, exp_ms, nonce_hex, return_path),
+            account_handoff_mac_input(route_id, user_id, 7, host, exp_ms, nonce_hex, return_path),
             format!(
-                "mh-ingress-acct-handoff-v2:{}:{}:{host}:{exp_ms}:{nonce_hex}:{return_path}",
+                "mh-ingress-acct-handoff-v3:{}:{}:7:{host}:{exp_ms}:{nonce_hex}:{return_path}",
                 route_id.to_hex(),
                 user_id.to_hex(),
             )
@@ -2401,22 +2429,29 @@ mod public_ingress_proxy_tests {
             &key,
             route_id,
             user_id,
+            7,
             host,
             exp_ms,
             nonce_hex,
             return_path,
         );
         let parts: Vec<&str> = token.split('.').collect();
-        assert_eq!(parts.len(), 5);
+        assert_eq!(parts.len(), 6);
         assert_eq!(parts[0], route_id.to_hex());
         assert_eq!(parts[1], user_id.to_hex());
-        assert_eq!(parts[2], exp_ms.to_string());
-        assert_eq!(parts[3], nonce_hex);
-        assert_eq!(parts[4].len(), 43);
+        assert_eq!(parts[2], "7");
+        assert_eq!(parts[3], exp_ms.to_string());
+        assert_eq!(parts[4], nonce_hex);
+        assert_eq!(parts[5].len(), 43);
 
         assert_eq!(
-            verify_account_handoff_token(&key, &token, route_id, host, return_path, now_ms),
+            verify_account_handoff_token(&key, &token, route_id, 7, host, return_path, now_ms),
             Some(user_id)
+        );
+        // Stale revision (after allowlist removal bumped route.revision) MUST be rejected!
+        assert_eq!(
+            verify_account_handoff_token(&key, &token, route_id, 8, host, return_path, now_ms),
+            None
         );
         // Case-insensitive host normalization matches.
         assert_eq!(
@@ -2424,6 +2459,7 @@ mod public_ingress_proxy_tests {
                 &key,
                 &token,
                 route_id,
+                7,
                 "DEMO.S.ITACHI.FANS",
                 return_path,
                 now_ms
@@ -2437,6 +2473,7 @@ mod public_ingress_proxy_tests {
                 &key,
                 &token,
                 route_id,
+                7,
                 "demo.cn.s.itachi.fans",
                 return_path,
                 now_ms
@@ -2448,6 +2485,7 @@ mod public_ingress_proxy_tests {
                 &key,
                 &token,
                 route_id,
+                7,
                 "app.example.com",
                 return_path,
                 now_ms
@@ -2455,19 +2493,19 @@ mod public_ingress_proxy_tests {
             None
         );
         assert_eq!(
-            verify_account_handoff_token(&key, &token, other_route, host, return_path, now_ms),
+            verify_account_handoff_token(&key, &token, other_route, 7, host, return_path, now_ms),
             None
         );
         assert_eq!(
-            verify_account_handoff_token(&key, &token, route_id, host, "/other", now_ms),
+            verify_account_handoff_token(&key, &token, route_id, 7, host, "/other", now_ms),
             None
         );
         assert_eq!(
-            verify_account_handoff_token(&other_key, &token, route_id, host, return_path, now_ms),
+            verify_account_handoff_token(&other_key, &token, route_id, 7, host, return_path, now_ms),
             None
         );
         assert_eq!(
-            verify_account_handoff_token(&key, &token, route_id, host, return_path, exp_ms + 1),
+            verify_account_handoff_token(&key, &token, route_id, 7, host, return_path, exp_ms + 1),
             None
         );
 

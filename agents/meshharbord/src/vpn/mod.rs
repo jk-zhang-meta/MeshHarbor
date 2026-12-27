@@ -1736,9 +1736,10 @@ mod runtime {
                                 && ep.port > 0
                                 && ep.protocol.eq_ignore_ascii_case("mhgame1")
                         };
+                    // P0 Token Confidentiality: NEVER select a public IP for plaintext-bearer
+                    // `MHGS1 OpenGameV1`; accept strictly encrypted overlay or loopback hosts!
                     eps.iter()
                         .find(|ep| is_mhgame1(ep) && is_encrypted_overlay_or_loopback(&ep.host))
-                        .or_else(|| eps.iter().find(is_mhgame1))
                         .map(|ep| format_host_port(&ep.host, ep.port))
                 };
             let entries = topo
@@ -5422,10 +5423,13 @@ mod runtime {
             #[cfg(target_os = "linux")]
             let (routing_mark, effective_tproxy_port) =
                 if !game_only_mode && cfg_snap.gateway_mode == "router_mix" {
-                    let tp = if openwrt_mix::kernel_supports_ipv4_tproxy() {
-                        openwrt_mix::TPROXY_UDP_PORT
-                    } else {
+                    let ipv6_enabled = cfg_snap.ipv6_policy != "disable";
+                    let need_tun_for_udp = !openwrt_mix::kernel_supports_ipv4_tproxy()
+                        || (ipv6_enabled && !openwrt_mix::kernel_supports_ipv6_tproxy());
+                    let tp = if need_tun_for_udp {
                         0
+                    } else {
+                        openwrt_mix::TPROXY_UDP_PORT
                     };
                     (Some(openwrt_mix::BYPASS_SO_MARK), tp)
                 } else {
@@ -10986,6 +10990,9 @@ mod runtime {
                         let is_strict_vpn = cfg_snap.lan_fail_policy == "strict_vpn";
                         let kernel_v4_tproxy = openwrt_mix::kernel_supports_ipv4_tproxy();
                         let kernel_v6_tproxy = openwrt_mix::kernel_supports_ipv6_tproxy();
+                        let ipv6_enabled = cfg_snap.ipv6_policy != "disable";
+                        let use_tun_for_udp =
+                            !kernel_v4_tproxy || (ipv6_enabled && !kernel_v6_tproxy);
                         let mut tcp_ok = false;
                         let mut udp_ok = false;
                         let mut dns_ok = false;
@@ -11007,20 +11014,20 @@ mod runtime {
                             let (t, u, d) = probe_native_mihomo_listeners(
                                 active_mihomo.pid(),
                                 openwrt_mix::REDIRECT_TCP_PORT,
-                                if kernel_v4_tproxy {
-                                    openwrt_mix::TPROXY_UDP_PORT
-                                } else {
+                                if use_tun_for_udp {
                                     0
+                                } else {
+                                    openwrt_mix::TPROXY_UDP_PORT
                                 },
                                 cfg_snap.dns_port,
                             );
                             tcp_ok = t;
-                            udp_ok = if kernel_v4_tproxy {
-                                u
-                            } else {
+                            udp_ok = if use_tun_for_udp {
                                 std::path::Path::new("/sys/class/net")
                                     .join(openwrt_mix::DEFAULT_TUN_DEVICE)
                                     .exists()
+                            } else {
+                                u
                             };
                             dns_ok = d;
                             if tcp_ok && udp_ok && (!want_dns_hijack || dns_ok) {
@@ -11100,15 +11107,15 @@ mod runtime {
                         );
                         mix_cfg.lan_interfaces = resolved_lan_ifaces;
                         mix_cfg.dns_hijack = effective_dns_hijack;
-                        mix_cfg.udp_mode = if kernel_v4_tproxy {
-                            openwrt_mix::RouterUdpMode::Tproxy
-                        } else {
+                        mix_cfg.udp_mode = if use_tun_for_udp {
                             openwrt_mix::RouterUdpMode::TunMark
+                        } else {
+                            openwrt_mix::RouterUdpMode::Tproxy
                         };
-                        mix_cfg.ipv6_udp_mode = if kernel_v6_tproxy {
-                            openwrt_mix::RouterUdpMode::Tproxy
-                        } else {
+                        mix_cfg.ipv6_udp_mode = if use_tun_for_udp {
                             openwrt_mix::RouterUdpMode::TunMark
+                        } else {
+                            openwrt_mix::RouterUdpMode::Tproxy
                         };
                         self.state.lock().await.firewall_installed = true;
                         if let Err(e) = self
@@ -12496,7 +12503,17 @@ mod runtime {
                 let direct_endpoints = n
                     .endpoints
                     .iter()
-                    .map(|ep| convert_endpoint(ep, host, n.supports_udp, n.supports_ipv6))
+                    .map(|ep| {
+                        // `mhgame1` listeners bind encrypted overlay/backbone IPs, never public_host.
+                        let ep_host = if ep.protocol.eq_ignore_ascii_case("mhgame1")
+                            && !n.overlay_ip.trim().is_empty()
+                        {
+                            n.overlay_ip.as_str()
+                        } else {
+                            host
+                        };
+                        convert_endpoint(ep, ep_host, n.supports_udp, n.supports_ipv6)
+                    })
                     .collect();
                 VpnExitNodeInfo {
                     node_id: n.node_id.clone(),
@@ -12527,7 +12544,17 @@ mod runtime {
                 let mut endpoints: Vec<VpnProtocolEndpoint> = n
                     .endpoints
                     .iter()
-                    .map(|ep| convert_endpoint(ep, host, n.supports_udp, n.supports_ipv6))
+                    .map(|ep| {
+                        // `mhgame1` listeners bind encrypted overlay/backbone IPs, never public_host.
+                        let ep_host = if ep.protocol.eq_ignore_ascii_case("mhgame1")
+                            && !n.overlay_ip.trim().is_empty()
+                        {
+                            n.overlay_ip.as_str()
+                        } else {
+                            host
+                        };
+                        convert_endpoint(ep, ep_host, n.supports_udp, n.supports_ipv6)
+                    })
                     .collect();
                 if !endpoints.iter().any(|e| e.protocol.eq_ignore_ascii_case("mhvf1")) {
                     endpoints.push(VpnProtocolEndpoint {

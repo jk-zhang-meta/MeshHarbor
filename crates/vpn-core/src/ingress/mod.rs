@@ -571,6 +571,41 @@ impl IngressRouter {
         )
     }
 
+/// Fail-closed public-egress destination filter blocking loopback, RFC1918,
+/// CGNAT/overlay (`100.64.0.0/10`), link-local & cloud metadata (`169.254.0.0/16`,
+/// `fe80::/10`), IPv6 ULA (`fc00::/7`), unspecified, multicast, documentation, and
+/// IPv4-mapped IPv6 equivalents (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`, etc.).
+pub(crate) fn is_disallowed_egress_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return Self::is_disallowed_egress_ip(IpAddr::V4(mapped));
+            }
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+        }
+    }
+}
+
     pub async fn resolve_egress_target(&self, target: &TargetAddr) -> Result<SocketAddr> {
         let sa = match target {
             TargetAddr::Socket(sa) => *sa,
@@ -593,8 +628,8 @@ impl IngressRouter {
                 }
             }
         };
-        if !self.allow_loopback_egress && sa.ip().is_loopback() {
-            bail!("egress to loopback address {sa} blocked by SSRF policy");
+        if !self.allow_loopback_egress && Self::is_disallowed_egress_ip(sa.ip()) {
+            bail!("egress to non-public/private address {sa} blocked by SSRF policy");
         }
         Ok(sa)
     }
