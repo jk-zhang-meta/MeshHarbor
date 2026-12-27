@@ -356,6 +356,25 @@ impl ClipboardSyncManager {
         if !cfg.enabled {
             return Ok(None);
         }
+        // Universal Clipboard is strictly single-account-only: refuse any cross-account frame
+        // unless carrying server-attested superadmin override.
+        let is_cross_account = value
+            .get("cross_account")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let superadmin_override = value
+            .get("superadmin_override")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && value
+                .get("auth_basis")
+                .and_then(|v| v.as_str())
+                .is_some_and(|b| b.eq_ignore_ascii_case("superadmin"));
+        if is_cross_account && !superadmin_override {
+            return Err(ClipboardMgrError::Validation(
+                "universal clipboard sync is strictly single-account-only".into(),
+            ));
+        }
         let env: ClipboardSyncEnvelope = serde_json::from_value(value)
             .map_err(|e| ClipboardMgrError::Validation(format!("decode ClipboardSyncEnvelope: {e}")))?;
         if !self.device_id.is_empty()
@@ -972,5 +991,36 @@ mod tests {
                 &[],
             )
             .await;
+    }
+
+    #[tokio::test]
+    async fn universal_clipboard_rejects_cross_account_remote_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            dir.path().to_path_buf(),
+            "dev-self".into(),
+            "My Mac".into(),
+            String::new(),
+            String::new(),
+        );
+        let payload = b"foreign-clipboard-secret";
+        let sha = meshharbor_node_core::clipboard_sync::sha256_hex(payload);
+        let cross_env = serde_json::json!({
+            "id": "clip-foreign-1",
+            "source_device_id": "dev-other-user",
+            "source_device_name": "Other User Mac",
+            "kind": "text",
+            "content_b64": TEST_B64.encode(payload),
+            "size_bytes": payload.len(),
+            "sha256": sha,
+            "created_at_ms": now_unix_ms(),
+            "cross_account": true,
+        });
+        let err = mgr.handle_remote_sync(cross_env).await.unwrap_err();
+        assert!(
+            matches!(err, ClipboardMgrError::Validation(ref m) if m.contains("single-account-only")),
+            "expected cross-account rejection, got {err:?}"
+        );
+        assert!(mgr.history().items.is_empty());
     }
 }

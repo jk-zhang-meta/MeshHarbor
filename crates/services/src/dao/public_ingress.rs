@@ -15,9 +15,9 @@ use super::base::{DaoError, DaoResult, PgDaoHelpers, map_pg_err};
 
 const SELECT_COLS: &str = "id, tenant_id, service_id, display_name, slug, custom_domain, \
                            edge_agent_id, edge_node_id, upstream_scheme, strip_prefix, \
-                           access_mode, password_hash, ip_allowlist, rate_limit_rpm, \
-                           enabled, expires_at, requests_total, bytes_in, bytes_out, \
-                           active_connections, last_access_at, revision, created_by, \
+                           access_mode, password_hash, allowed_user_ids, ip_allowlist, \
+                           rate_limit_rpm, enabled, expires_at, requests_total, bytes_in, \
+                           bytes_out, active_connections, last_access_at, revision, created_by, \
                            created_at, updated_at";
 
 /// SQL counting ONLY active (enabled and unexpired) routes for a tenant's
@@ -31,9 +31,9 @@ pub const ACTIVE_TENANT_ROUTES_COUNT_SQL: &str =
 pub const LIST_BY_EDGE_AGENT_SQL: &str =
     "SELECT r.id, r.tenant_id, r.service_id, r.display_name, r.slug, r.custom_domain, \
             r.edge_agent_id, r.edge_node_id, r.upstream_scheme, r.strip_prefix, \
-            r.access_mode, r.password_hash, r.ip_allowlist, r.rate_limit_rpm, \
-            r.enabled, r.expires_at, r.requests_total, r.bytes_in, r.bytes_out, \
-            r.active_connections, r.last_access_at, r.revision, r.created_by, \
+            r.access_mode, r.password_hash, r.allowed_user_ids, r.ip_allowlist, \
+            r.rate_limit_rpm, r.enabled, r.expires_at, r.requests_total, r.bytes_in, \
+            r.bytes_out, r.active_connections, r.last_access_at, r.revision, r.created_by, \
             r.created_at, r.updated_at \
      FROM public_ingress_routes r \
      INNER JOIN tenants t ON t.id = r.tenant_id \
@@ -68,6 +68,9 @@ fn row_to_route(row: &sqlx::postgres::PgRow) -> DaoResult<PublicIngressRoute> {
     let access_mode_raw: String = row.try_get("access_mode").map_err(map_pg_err)?;
     let access_mode = IngressAccessMode::parse_str(&access_mode_raw).map_err(DaoError::Other)?;
     let password_hash: Option<String> = row.try_get("password_hash").map_err(map_pg_err)?;
+    let allowed_user_ids_val: serde_json::Value =
+        row.try_get("allowed_user_ids").map_err(map_pg_err)?;
+    let allowed_user_ids: Vec<ObjectId> = PgDaoHelpers::from_jsonb(allowed_user_ids_val)?;
     let ip_allowlist_val: serde_json::Value = row.try_get("ip_allowlist").map_err(map_pg_err)?;
     let ip_allowlist: Vec<String> = PgDaoHelpers::from_jsonb(ip_allowlist_val)?;
     let rate_limit_rpm_i32: i32 = row.try_get("rate_limit_rpm").map_err(map_pg_err)?;
@@ -98,6 +101,7 @@ fn row_to_route(row: &sqlx::postgres::PgRow) -> DaoResult<PublicIngressRoute> {
         strip_prefix,
         access_mode,
         password_hash,
+        allowed_user_ids,
         ip_allowlist,
         rate_limit_rpm,
         enabled,
@@ -122,6 +126,7 @@ where
     E: PgExecutor<'e>,
 {
     let id = route.id.unwrap_or_else(ObjectId::new);
+    let allowed_user_ids_val = PgDaoHelpers::to_jsonb(&route.allowed_user_ids)?;
     let ip_allowlist_val = PgDaoHelpers::to_jsonb(&route.ip_allowlist)?;
     let rate_limit_i32 = i32::try_from(route.rate_limit_rpm).unwrap_or(i32::MAX);
     let active_conn_i32 = i32::try_from(route.active_connections).unwrap_or(i32::MAX);
@@ -131,12 +136,12 @@ where
         "INSERT INTO public_ingress_routes \
              (id, tenant_id, service_id, display_name, slug, custom_domain, \
               edge_agent_id, edge_node_id, upstream_scheme, strip_prefix, \
-              access_mode, password_hash, ip_allowlist, rate_limit_rpm, \
+              access_mode, password_hash, allowed_user_ids, ip_allowlist, rate_limit_rpm, \
               enabled, expires_at, requests_total, bytes_in, bytes_out, \
               active_connections, last_access_at, revision, created_by, \
               created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
-                 $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25) \
+                 $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) \
          RETURNING {SELECT_COLS}"
     );
 
@@ -153,6 +158,7 @@ where
         .bind(route.strip_prefix)
         .bind(route.access_mode.as_str())
         .bind(&route.password_hash)
+        .bind(allowed_user_ids_val)
         .bind(ip_allowlist_val)
         .bind(rate_limit_i32)
         .bind(route.enabled)
@@ -221,6 +227,7 @@ where
         ));
     };
     let expected_i64 = validate_expected_revision(expected_revision)?;
+    let allowed_user_ids_val = PgDaoHelpers::to_jsonb(&route.allowed_user_ids)?;
     let ip_allowlist_val = PgDaoHelpers::to_jsonb(&route.ip_allowlist)?;
     let rate_limit_i32 = i32::try_from(route.rate_limit_rpm).unwrap_or(i32::MAX);
     let now = now_ms_truncated();
@@ -237,12 +244,13 @@ where
              strip_prefix = $10, \
              access_mode = $11, \
              password_hash = $12, \
-             ip_allowlist = $13, \
-             rate_limit_rpm = $14, \
-             enabled = $15, \
-             expires_at = $16, \
+             allowed_user_ids = $13, \
+             ip_allowlist = $14, \
+             rate_limit_rpm = $15, \
+             enabled = $16, \
+             expires_at = $17, \
              revision = revision + 1, \
-             updated_at = $17 \
+             updated_at = $18 \
          WHERE id = $1 AND revision = $2 \
          RETURNING {SELECT_COLS}"
     );
@@ -259,6 +267,7 @@ where
         .bind(route.strip_prefix)
         .bind(route.access_mode.as_str())
         .bind(&route.password_hash)
+        .bind(allowed_user_ids_val)
         .bind(ip_allowlist_val)
         .bind(rate_limit_i32)
         .bind(route.enabled)
@@ -552,5 +561,7 @@ mod tests {
         assert!(LIST_BY_EDGE_AGENT_SQL.contains("INNER JOIN tenants t ON t.id = r.tenant_id"));
         assert!(LIST_BY_EDGE_AGENT_SQL.contains("t.deleted_at IS NULL"));
         assert!(LIST_BY_EDGE_AGENT_SQL.contains("NOT t.is_archived"));
+        assert!(SELECT_COLS.contains("allowed_user_ids"));
+        assert!(LIST_BY_EDGE_AGENT_SQL.contains("r.allowed_user_ids"));
     }
 }

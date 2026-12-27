@@ -15,13 +15,15 @@ use chrono::{DateTime, Duration, Utc};
 use meshharbor_config::PublicIngressSettings;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards};
 use meshharbor_db::models::{
+    AccountApprovalState, User,
     overlay_service::{
         OverlayService, OverlayServiceBackend, ServiceProto, ServiceTargetModel,
         validate_service_target_for_proto,
     },
     public_ingress::{
         DEFAULT_INGRESS_RATE_LIMIT_RPM, IngressAccessMode, PLATFORM_EDGE_SENTINEL,
-        PublicIngressRoute, UpstreamScheme, ingress_backing_service_name, validate_custom_domain,
+        PublicIngressRoute, UpstreamScheme, ingress_backing_service_name,
+        normalize_allowed_user_ids, validate_allowed_account_inputs, validate_custom_domain,
         validate_ingress_slug, validate_ip_allowlist,
     },
     role::permissions,
@@ -42,6 +44,116 @@ use crate::service_registry::{broadcast_service_map_for_tenant, check_gateway_se
 const MAX_RATE_LIMIT_RPM: u32 = 60_000;
 const MAX_EXPIRY_SECS: u64 = 10 * 365 * 86_400;
 const PLATFORM_POOL_DISPLAY_NAME: &str = "Platform Global Forwarding";
+const UNAVAILABLE_ALLOWED_ACCOUNT_ERR: &str =
+    "One or more specified MeshHarbor accounts are unavailable";
+
+/// Privacy-preserving email hint for hydrated `allowed_accounts` labels
+/// (e.g. `"alice@example.com"` -> `"al***@example.com"`).
+pub(crate) fn mask_email_hint(email: &str) -> String {
+    let trimmed = email.trim();
+    let Some((local, domain)) = trimmed.rsplit_once('@') else {
+        return String::new();
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.eq_ignore_ascii_case("invalid")
+        || domain.to_ascii_lowercase().ends_with(".invalid")
+    {
+        return String::new();
+    }
+    let keep = if local.chars().count() <= 2 { 1 } else { 2 };
+    let prefix: String = local.chars().take(keep).collect();
+    format!("{prefix}***@{domain}")
+}
+
+/// Whether `user` is an active, verified, non-deleted account eligible to be
+/// designated in an `Account`-mode Public Ingress route allowlist.
+pub(crate) fn is_eligible_allowed_account(approval_enabled: bool, user: &User) -> bool {
+    if user.deleted_at.is_some() || !user.is_verified {
+        return false;
+    }
+    if approval_enabled {
+        meshharbor_core::device_share::require_recipient(user).is_ok()
+    } else {
+        !matches!(
+            user.account_approval.state,
+            AccountApprovalState::Rejected | AccountApprovalState::Suspended
+        )
+    }
+}
+
+/// Validate mode compatibility for `allowed_accounts` (pure helper shared by
+/// create/update/agent-self handlers and unit tests).
+pub(crate) fn check_allowed_accounts_mode(
+    access_mode: IngressAccessMode,
+    allowed_accounts: Option<&[String]>,
+) -> Result<(), ApiError> {
+    if access_mode != IngressAccessMode::Account
+        && allowed_accounts.is_some_and(|list| !list.is_empty())
+    {
+        return Err(ApiError::BadRequest(
+            "allowed_accounts is only supported when access_mode is 'account'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve an optional list of MeshHarbor usernames/emails into deduplicated
+/// active verified `ObjectId`s (capped at 64). Returns ONE uniform safe 400
+/// error on any missing/unverified/suspended/unapproved entry to avoid account
+/// enumeration.
+async fn resolve_allowed_accounts(
+    state: &NetworkState,
+    raw_accounts: Option<&[String]>,
+    access_mode: IngressAccessMode,
+) -> Result<Option<Vec<ObjectId>>, ApiError> {
+    check_allowed_accounts_mode(access_mode, raw_accounts)?;
+    if access_mode != IngressAccessMode::Account {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(entries) = raw_accounts else {
+        return Ok(None);
+    };
+    if entries.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let cleaned = validate_allowed_account_inputs(entries).map_err(|msg| {
+        if msg.contains("more than") {
+            ApiError::BadRequest(msg)
+        } else {
+            ApiError::BadRequest(UNAVAILABLE_ALLOWED_ACCOUNT_ERR.to_string())
+        }
+    })?;
+    let approval_enabled = state.core.settings.auth.account_approval.enabled;
+    let mut resolved_ids = Vec::with_capacity(cleaned.len());
+    for entry in cleaned {
+        let found = if entry.contains('@') {
+            state.core.users.find_by_email(&entry).await
+        } else {
+            state.core.users.find_by_username(&entry).await
+        };
+        let user = match found {
+            Ok(u) => u,
+            Err(DaoError::NotFound) => {
+                return Err(ApiError::BadRequest(
+                    UNAVAILABLE_ALLOWED_ACCOUNT_ERR.to_string(),
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !is_eligible_allowed_account(approval_enabled, &user) {
+            return Err(ApiError::BadRequest(
+                UNAVAILABLE_ALLOWED_ACCOUNT_ERR.to_string(),
+            ));
+        }
+        let uid = user.id.ok_or_else(|| {
+            ApiError::BadRequest(UNAVAILABLE_ALLOWED_ACCOUNT_ERR.to_string())
+        })?;
+        resolved_ids.push(uid);
+    }
+    let deduped = normalize_allowed_user_ids(&resolved_ids).map_err(ApiError::BadRequest)?;
+    Ok(Some(deduped))
+}
 
 /// Handler error wrapper allowing HTTP `429 Too Many Requests` for per-tenant
 /// route quota enforcement while delegating all other errors to [`ApiError`].
@@ -460,6 +572,13 @@ pub struct PublicIngressRegionalUrl {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicIngressAllowedAccountView {
+    pub user_id: String,
+    pub username: String,
+    pub email_hint: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct EdgeCandidateResponse {
     pub agent_id: String,
@@ -531,6 +650,10 @@ pub struct PublicIngressRouteResponse {
     pub strip_prefix: bool,
     pub access_mode: IngressAccessMode,
     pub has_password: bool,
+    #[serde(default)]
+    pub allowed_user_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_accounts: Vec<PublicIngressAllowedAccountView>,
     pub ip_allowlist: Vec<String>,
     pub rate_limit_rpm: u32,
     pub enabled: bool,
@@ -576,6 +699,8 @@ pub struct CreatePublicIngressRequest {
     #[serde(default)]
     pub password: Option<String>,
     #[serde(default)]
+    pub allowed_accounts: Option<Vec<String>>,
+    #[serde(default)]
     pub ip_allowlist: Vec<String>,
     #[serde(default = "default_rate_limit_rpm")]
     pub rate_limit_rpm: u32,
@@ -609,6 +734,8 @@ pub struct UpdatePublicIngressRequest {
     pub access_mode: Option<IngressAccessMode>,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
+    pub allowed_accounts: Option<Vec<String>>,
     #[serde(default)]
     pub ip_allowlist: Option<Vec<String>>,
     #[serde(default)]
@@ -649,6 +776,8 @@ pub struct AgentSelfPublicIngressRequest {
     pub access_mode: IngressAccessMode,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
+    pub allowed_accounts: Option<Vec<String>>,
     #[serde(default)]
     pub ip_allowlist: Vec<String>,
     #[serde(default = "default_rate_limit_rpm")]
@@ -1238,14 +1367,43 @@ async fn hydrate_routes(
     let mut tenant_ids: HashSet<ObjectId> = HashSet::new();
     let mut agent_ids: HashSet<ObjectId> = HashSet::new();
     let mut visible_edge_node_ids: HashSet<ObjectId> = HashSet::new();
+    let mut allowed_uid_set: HashSet<ObjectId> = HashSet::new();
     for r in &routes {
         tenant_ids.insert(r.tenant_id);
+        allowed_uid_set.extend(r.allowed_user_ids.iter().copied());
         let is_pool = default_edge_id == Some(r.edge_agent_id);
         if is_platform_admin || !is_pool {
             agent_ids.insert(r.edge_agent_id);
             visible_edge_node_ids.insert(r.edge_node_id);
         }
     }
+
+    let allowed_users_by_id: HashMap<ObjectId, PublicIngressAllowedAccountView> =
+        if allowed_uid_set.is_empty() {
+            HashMap::new()
+        } else {
+            let uid_vec: Vec<ObjectId> = allowed_uid_set.into_iter().collect();
+            state
+                .core
+                .users
+                .find_by_ids(&uid_vec)
+                .await?
+                .into_iter()
+                .filter(|u| u.deleted_at.is_none())
+                .filter_map(|u| {
+                    u.id.map(|id| {
+                        (
+                            id,
+                            PublicIngressAllowedAccountView {
+                                user_id: id.to_hex(),
+                                username: u.username,
+                                email_hint: mask_email_hint(&u.email),
+                            },
+                        )
+                    })
+                })
+                .collect()
+        };
 
     let mut services_by_id: HashMap<ObjectId, OverlayService> = HashMap::new();
     for tid in tenant_ids {
@@ -1377,6 +1535,16 @@ async fn hydrate_routes(
         let target_summary = target.summary();
         let has_password = route.password_hash.is_some();
         let expired = route.is_expired_at(now);
+        let allowed_accounts: Vec<PublicIngressAllowedAccountView> = route
+            .allowed_user_ids
+            .iter()
+            .filter_map(|uid| allowed_users_by_id.get(uid).cloned())
+            .collect();
+        let allowed_user_ids: Vec<String> = route
+            .allowed_user_ids
+            .iter()
+            .map(|uid| uid.to_hex())
+            .collect();
 
         out.push(PublicIngressRouteResponse {
             id: route_id,
@@ -1410,6 +1578,8 @@ async fn hydrate_routes(
             strip_prefix: route.strip_prefix,
             access_mode: route.access_mode,
             has_password,
+            allowed_user_ids,
+            allowed_accounts,
             ip_allowlist: route.ip_allowlist,
             rate_limit_rpm: route.rate_limit_rpm,
             enabled: route.enabled,
@@ -1888,6 +2058,13 @@ pub async fn create_route(
         }
         IngressAccessMode::Public | IngressAccessMode::Account => None,
     };
+    let allowed_user_ids = resolve_allowed_accounts(
+        &state,
+        body.allowed_accounts.as_deref(),
+        body.access_mode,
+    )
+    .await?
+    .unwrap_or_default();
 
     let now = now_ms_truncated();
     let expires_at = resolve_expires_at(now, body.expires_at, body.expires_in_secs)?;
@@ -2034,6 +2211,7 @@ pub async fn create_route(
         strip_prefix: body.strip_prefix,
         access_mode: body.access_mode,
         password_hash,
+        allowed_user_ids,
         ip_allowlist,
         rate_limit_rpm: body.rate_limit_rpm,
         enabled: body.enabled,
@@ -2257,9 +2435,25 @@ pub async fn update_route(
                 )
                 .into());
             }
+            check_allowed_accounts_mode(route.access_mode, body.allowed_accounts.as_deref())?;
+            route.allowed_user_ids.clear();
         }
-        IngressAccessMode::Public | IngressAccessMode::Account => {
+        IngressAccessMode::Public => {
             route.password_hash = None;
+            check_allowed_accounts_mode(route.access_mode, body.allowed_accounts.as_deref())?;
+            route.allowed_user_ids.clear();
+        }
+        IngressAccessMode::Account => {
+            route.password_hash = None;
+            if let Some(resolved) = resolve_allowed_accounts(
+                &state,
+                body.allowed_accounts.as_deref(),
+                IngressAccessMode::Account,
+            )
+            .await?
+            {
+                route.allowed_user_ids = resolved;
+            }
         }
     }
 
@@ -2636,9 +2830,25 @@ pub async fn expose_self_public_ingress(
                     )
                     .into());
                 }
+                check_allowed_accounts_mode(body.access_mode, body.allowed_accounts.as_deref())?;
+                existing.allowed_user_ids.clear();
             }
-            IngressAccessMode::Public | IngressAccessMode::Account => {
+            IngressAccessMode::Public => {
                 next_password_hash = None;
+                check_allowed_accounts_mode(body.access_mode, body.allowed_accounts.as_deref())?;
+                existing.allowed_user_ids.clear();
+            }
+            IngressAccessMode::Account => {
+                next_password_hash = None;
+                if let Some(resolved) = resolve_allowed_accounts(
+                    &state,
+                    body.allowed_accounts.as_deref(),
+                    IngressAccessMode::Account,
+                )
+                .await?
+                {
+                    existing.allowed_user_ids = resolved;
+                }
             }
         }
 
@@ -2831,6 +3041,13 @@ pub async fn expose_self_public_ingress(
         }
         IngressAccessMode::Public | IngressAccessMode::Account => None,
     };
+    let allowed_user_ids = resolve_allowed_accounts(
+        &state,
+        body.allowed_accounts.as_deref(),
+        body.access_mode,
+    )
+    .await?
+    .unwrap_or_default();
 
     if let Some(ref domain) = custom_domain
         && state.public_ingress.find_by_domain(domain).await?.is_some()
@@ -2882,6 +3099,7 @@ pub async fn expose_self_public_ingress(
         strip_prefix: body.strip_prefix,
         access_mode: body.access_mode,
         password_hash,
+        allowed_user_ids,
         ip_allowlist,
         rate_limit_rpm: body.rate_limit_rpm,
         enabled: true,
@@ -3333,5 +3551,94 @@ mod public_ingress_route_tests {
         ));
         // Ordinary Loopback route patch without LAN target does not require LAN admin.
         assert!(!route_patch_requires_lan_admin(None, Some(&loopback_svc)));
+    }
+
+    #[test]
+    fn allowed_accounts_masking_eligibility_and_mode_checks() {
+        assert_eq!(mask_email_hint("alice@example.com"), "al***@example.com");
+        assert_eq!(mask_email_hint("ab@example.com"), "a***@example.com");
+        assert_eq!(mask_email_hint("a@example.com"), "a***@example.com");
+        assert_eq!(mask_email_hint("oauth-1@unverified.invalid"), "");
+        assert_eq!(mask_email_hint("no-at-sign"), "");
+
+        // Non-Account modes reject non-empty allowed_accounts, while empty/None are accepted.
+        let one = vec!["alice".to_string()];
+        assert!(check_allowed_accounts_mode(IngressAccessMode::Public, Some(&one)).is_err());
+        assert!(check_allowed_accounts_mode(IngressAccessMode::Password, Some(&one)).is_err());
+        assert!(check_allowed_accounts_mode(IngressAccessMode::Account, Some(&one)).is_ok());
+        assert!(check_allowed_accounts_mode(IngressAccessMode::Public, Some(&[])).is_ok());
+        assert!(check_allowed_accounts_mode(IngressAccessMode::Password, None).is_ok());
+
+        // Account eligibility enforces verified, non-deleted, and approval/suspension rules.
+        let now = now_ms_truncated();
+        let mk_user = |verified: bool, state: AccountApprovalState, deleted: bool| User {
+            id: Some(ObjectId::new()),
+            security_rev: Some(1),
+            email: "alice@example.com".into(),
+            unverified_email: None,
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            avatar: None,
+            bio: None,
+            password_hash: None,
+            status: Default::default(),
+            presence: Default::default(),
+            locale: "en-US".into(),
+            timezone: "UTC".into(),
+            is_verified: verified,
+            account_approval: meshharbor_db::models::AccountApproval {
+                state,
+                reviewed_by: None,
+                reviewed_at: None,
+                revision: 1,
+            },
+            is_mfa_enabled: false,
+            last_active_at: None,
+            oauth_providers: Vec::new(),
+            notification_preferences: Default::default(),
+            tutorial: Default::default(),
+            signup_attribution: None,
+            created_at: now,
+            updated_at: now,
+            deleted_at: deleted.then_some(now),
+        };
+        assert!(is_eligible_allowed_account(
+            true,
+            &mk_user(true, AccountApprovalState::Approved, false)
+        ));
+        assert!(!is_eligible_allowed_account(
+            true,
+            &mk_user(false, AccountApprovalState::Approved, false)
+        ));
+        assert!(!is_eligible_allowed_account(
+            true,
+            &mk_user(true, AccountApprovalState::Pending, false)
+        ));
+        assert!(!is_eligible_allowed_account(
+            true,
+            &mk_user(true, AccountApprovalState::Suspended, false)
+        ));
+        assert!(!is_eligible_allowed_account(
+            false,
+            &mk_user(true, AccountApprovalState::Suspended, false)
+        ));
+        assert!(!is_eligible_allowed_account(
+            false,
+            &mk_user(true, AccountApprovalState::Approved, true)
+        ));
+        assert!(is_eligible_allowed_account(
+            false,
+            &mk_user(true, AccountApprovalState::LegacyUnreviewed, false)
+        ));
+
+        // Update request deserializes optional `allowed_accounts`.
+        let upd: UpdatePublicIngressRequest = serde_json::from_str(
+            r#"{"access_mode":"account","allowed_accounts":["alice","bob@example.com"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            upd.allowed_accounts,
+            Some(vec!["alice".to_string(), "bob@example.com".to_string()])
+        );
     }
 }

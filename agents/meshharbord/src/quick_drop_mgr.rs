@@ -40,10 +40,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use meshharbor_node_core::atomic_io::write_atomic_0600_serialized;
 use meshharbor_node_core::quick_drop::{
-    DropReceiveSession, PendingDropRequest, QUICK_DROP_MAX_FILE_BYTES, QUICK_DROP_MAX_TEXT_BYTES,
-    QuickDropCancelRequest, QuickDropConfig, QuickDropError, QuickDropKind,
-    QuickDropRespondRequest, QuickDropSendRequest, QuickDropSendResponse, QuickDropStatus,
-    reclaim_abandoned_part_files, requires_receiver_consent, sanitize_drop_filename,
+    CrossAccountDropPolicy, DropReceiveSession, PendingDropRequest, QUICK_DROP_MAX_FILE_BYTES,
+    QUICK_DROP_MAX_TEXT_BYTES, QuickDropCancelRequest, QuickDropConfig, QuickDropError,
+    QuickDropKind, QuickDropRespondRequest, QuickDropSendRequest, QuickDropSendResponse,
+    QuickDropStatus, reclaim_abandoned_part_files, requires_receiver_consent,
+    requires_receiver_consent_for_transfer, sanitize_drop_filename,
     validate_download_dir_confinement, validate_sha256_hex,
 };
 use rand::RngCore;
@@ -843,6 +844,8 @@ impl QuickDropManager {
                         hdr.source_device_name.clone()
                     },
                     sender_user_id: String::new(),
+                    sender_label: None,
+                    cross_account: !hdr.is_own_device,
                     is_own_device: hdr.is_own_device,
                     kind: QuickDropKind::File,
                     file_name: Some(safe_name.clone()),
@@ -1429,6 +1432,7 @@ impl QuickDropManager {
         let mut candidate = g.config.clone();
         candidate.download_dir = incoming.download_dir;
         candidate.auto_accept_own_devices = incoming.auto_accept_own_devices;
+        candidate.accept_cross_account_from = incoming.accept_cross_account_from;
         candidate.max_file_bytes = incoming.max_file_bytes.min(QUICK_DROP_MAX_FILE_BYTES);
         // Serialize disk persistence and in-memory publication under the same mutex;
         // never expose uncommitted changes in memory if persistence fails.
@@ -1766,9 +1770,20 @@ impl QuickDropManager {
         let transfer_id = new_uuid_v4();
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
+        let recipient_account = req
+            .recipient_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         // SOTA #1: Attempt authenticated HarborFabric Direct Binary Stream (`MHQD1`) FIRST
-        // for file transfers when a direct overlay/loopback peer endpoint is known (0% Base64!).
-        if let (Some(src_path), Some(fname)) = (source_path_opt.as_ref(), file_name.as_deref()) {
+        // for same-account file transfers when a direct overlay/loopback peer endpoint is known
+        // (0% Base64!). Cross-account sends (`recipient_account.is_some()`) always traverse the
+        // central relay so recipient policy and mandatory confirmation are enforced server-side.
+        if recipient_account.is_none()
+            && let (Some(src_path), Some(fname)) = (source_path_opt.as_ref(), file_name.as_deref())
+        {
             if let Some(direct_ep) = self.resolve_direct_peer_endpoint(&target) {
                 {
                     let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1976,6 +1991,9 @@ impl QuickDropManager {
             }
             if let Some(dt) = direct_token_opt {
                 body["direct_token"] = serde_json::json!(dt);
+            }
+            if let Some(ref acct) = recipient_account {
+                body["recipient_account"] = serde_json::json!(acct);
             }
 
             let verdict = match client
@@ -2585,6 +2603,15 @@ impl QuickDropManager {
         if action == "chunk" {
             return self.handle_incoming_chunk(&transfer_id, &payload);
         }
+        if action == "complete" {
+            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = g.incoming.get(&transfer_id) {
+                return Ok(entry.request.clone());
+            }
+            return Err(QuickDropMgrError::NotFound(format!(
+                "quick drop transfer `{transfer_id}` not found"
+            )));
+        }
         if matches!(action.as_str(), "accept" | "reject" | "respond" | "status") {
             return self.handle_outgoing_signal_transition(
                 &transfer_id,
@@ -2598,10 +2625,22 @@ impl QuickDropManager {
             .get("kind")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or(QuickDropKind::File);
-        let is_own_device = payload
+        let cross_account = payload
+            .get("cross_account")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let raw_is_own_device = payload
             .get("is_own_device")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // HARD INVARIANT: A cross-account transfer is NEVER treated as an own-device transfer.
+        let is_own_device = raw_is_own_device && !cross_account;
+        let sender_label = payload
+            .get("sender_label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let bytes_total = payload
             .get("bytes_total")
             .and_then(|v| v.as_u64())
@@ -2625,11 +2664,12 @@ impl QuickDropManager {
                 )
             })?;
 
-        let (download_dir, auto_accept, configured_max_bytes) = {
+        let (download_dir, auto_accept, cross_account_policy, configured_max_bytes) = {
             let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 g.config.download_dir.clone(),
                 g.config.auto_accept_own_devices,
+                g.config.accept_cross_account_from,
                 g.config.max_file_bytes.min(QUICK_DROP_MAX_FILE_BYTES),
             )
         };
@@ -2697,16 +2737,37 @@ impl QuickDropManager {
             }
         };
 
-        let superadmin_auto_accept = payload
+        // Server-verified Platform Superadmin authority bypasses recipient policy & manual
+        // confirmation (`superadmin_auto_accept: true` stamped exclusively by central server).
+        // Ordinary cross-account transfers ALWAYS require explicit manual receiver confirmation
+        // even when `auto_accept_own_devices == true`!
+        let auth_is_superadmin = payload
             .get("auth_basis")
             .and_then(|v| v.as_str())
-            .is_some_and(|b| b.eq_ignore_ascii_case("superadmin"))
-            && payload
-                .get("auto_accept")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let needs_consent =
-            !superadmin_auto_accept && requires_receiver_consent(is_own_device, auto_accept);
+            .is_some_and(|b| b.eq_ignore_ascii_case("superadmin"));
+        let superadmin_auto_accept = payload
+            .get("superadmin_auto_accept")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || (auth_is_superadmin
+                && payload
+                    .get("auto_accept")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
+        if cross_account
+            && !superadmin_auto_accept
+            && cross_account_policy == CrossAccountDropPolicy::None
+        {
+            return Err(QuickDropMgrError::Validation(
+                "cross-account Quick Drop is disabled on this device".into(),
+            ));
+        }
+        let needs_consent = requires_receiver_consent_for_transfer(
+            is_own_device,
+            cross_account,
+            auto_accept,
+            superadmin_auto_accept,
+        );
         let mut req = PendingDropRequest {
             transfer_id: transfer_id.clone(),
             sender_device_id: payload
@@ -2724,6 +2785,8 @@ impl QuickDropManager {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            sender_label,
+            cross_account,
             is_own_device,
             kind,
             file_name,
@@ -3026,6 +3089,8 @@ impl QuickDropManager {
                 sender_device_id: self.device_id.clone(),
                 sender_device_name: self.device_name.clone(),
                 sender_user_id: String::new(),
+                sender_label: None,
+                cross_account: false,
                 is_own_device: true,
                 kind: QuickDropKind::File,
                 file_name: entry
@@ -3071,6 +3136,8 @@ impl QuickDropManager {
                 sender_device_id: self.device_id.clone(),
                 sender_device_name: self.device_name.clone(),
                 sender_user_id: String::new(),
+                sender_label: None,
+                cross_account: false,
                 is_own_device: true,
                 kind: QuickDropKind::File,
                 file_name: None,
@@ -4197,6 +4264,7 @@ mod tests {
         let resp = mgr
             .send(QuickDropSendRequest {
                 target_device_id: "507f1f77bcf86cd799439022".into(),
+                recipient_account: None,
                 kind: QuickDropKind::File,
                 file_path: Some(big_file.to_string_lossy().to_string()),
                 text: None,
@@ -4282,6 +4350,7 @@ mod tests {
         let err = mgr
             .send(QuickDropSendRequest {
                 target_device_id: "507f1f77bcf86cd799439022".into(),
+                recipient_account: None,
                 kind: QuickDropKind::Text,
                 file_path: None,
                 text: Some("must fail honestly when relay is down".into()),
@@ -4493,6 +4562,7 @@ mod tests {
         let resp = sender
             .send(QuickDropSendRequest {
                 target_device_id: target_id.into(),
+                recipient_account: None,
                 kind: QuickDropKind::File,
                 file_path: Some(src_path.to_string_lossy().to_string()),
                 text: None,
@@ -4543,6 +4613,7 @@ mod tests {
         let fb_resp = fallback_sender
             .send(QuickDropSendRequest {
                 target_device_id: target_id.into(),
+                recipient_account: None,
                 kind: QuickDropKind::File,
                 file_path: Some(small_src.to_string_lossy().to_string()),
                 text: None,
@@ -4643,6 +4714,7 @@ mod tests {
             mgr_send
                 .send(QuickDropSendRequest {
                     target_device_id: "507f1f77bcf86cd799439022".into(),
+                    recipient_account: None,
                     kind: QuickDropKind::File,
                     file_path: Some(big_file.to_string_lossy().to_string()),
                     text: None,
@@ -4741,6 +4813,7 @@ mod tests {
             let err = mgr
                 .send(QuickDropSendRequest {
                     target_device_id: "507f1f77bcf86cd799439022".into(),
+                    recipient_account: None,
                     kind: QuickDropKind::Text,
                     file_path: None,
                     text: Some("must fail closed".into()),
@@ -4790,6 +4863,7 @@ mod tests {
         let resp1 = mgr1
             .send(QuickDropSendRequest {
                 target_device_id: "507f1f77bcf86cd799439022".into(),
+                recipient_account: None,
                 kind: QuickDropKind::File,
                 file_path: Some(big.to_string_lossy().to_string()),
                 text: None,
@@ -5070,6 +5144,7 @@ mod tests {
         let offer_resp = send_mgr
             .send(QuickDropSendRequest {
                 target_device_id: target_id.into(),
+                recipient_account: None,
                 kind: QuickDropKind::File,
                 file_path: Some(src_file.to_string_lossy().to_string()),
                 text: None,
@@ -5250,6 +5325,7 @@ mod tests {
             mgr_send
                 .send(QuickDropSendRequest {
                     target_device_id: target_id.into(),
+                    recipient_account: None,
                     kind: QuickDropKind::File,
                     file_path: Some(src_file.to_string_lossy().to_string()),
                     text: None,
@@ -5408,5 +5484,159 @@ mod tests {
             mgr.transfer_status("tx-dup-progress").unwrap().status,
             "completed"
         );
+    }
+
+    #[test]
+    fn cross_account_forces_manual_confirm_while_superadmin_auto_accepts_with_full_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_mgr(dir.path());
+        // Even with auto_accept_own_devices == true, cross-account MUST force manual confirmation!
+        let mut cfg = mgr.get_config();
+        cfg.auto_accept_own_devices = true;
+        cfg.accept_cross_account_from = CrossAccountDropPolicy::AnyoneWithConfirm;
+        mgr.update_config(cfg).unwrap();
+
+        let payload = b"hello from alice cross account";
+        let sha = hex::encode(Sha256::digest(payload));
+
+        // 1. Ordinary cross-account offer (even if is_own_device were mistakenly true!)
+        //    MUST stay AwaitingAccept and write ZERO files to disk!
+        let pending = mgr
+            .handle_incoming_signal(serde_json::json!({
+                "signal_type": "offer",
+                "transfer_id": "tx-cross-ordinary-1",
+                "source_device_id": "dev-alice",
+                "source_device_name": "Alice Mac",
+                "sender_user_id": "507f1f77bcf86cd799439011",
+                "sender_label": "Alice (@alice)",
+                "cross_account": true,
+                "is_own_device": true,
+                "auto_accept": true,
+                "kind": "file",
+                "file_name": "proposal.txt",
+                "bytes_total": payload.len(),
+                "sha256": sha,
+                "inline_content_b64": B64.encode(payload),
+            }))
+            .unwrap();
+        assert_eq!(pending.status, QuickDropStatus::AwaitingAccept);
+        assert!(pending.cross_account);
+        assert!(!pending.is_own_device);
+        assert_eq!(pending.sender_label.as_deref(), Some("Alice (@alice)"));
+        assert!(
+            !dir.path().join("downloads").join("proposal.txt").exists(),
+            "ordinary cross-account drop MUST NEVER silently write to disk before confirmation"
+        );
+
+        // Explicit manual Accept writes cleanly to disk.
+        let accepted = mgr
+            .respond(QuickDropRespondRequest {
+                transfer_id: "tx-cross-ordinary-1".into(),
+                accept: true,
+            })
+            .unwrap();
+        assert_eq!(accepted.status, QuickDropStatus::Completed);
+        assert_eq!(
+            std::fs::read(dir.path().join("downloads").join("proposal.txt")).unwrap(),
+            payload
+        );
+
+        // `action: "complete"` signal is handled cleanly without erroring or creating a bogus offer.
+        let complete_ack = mgr
+            .handle_incoming_signal(serde_json::json!({
+                "action": "complete",
+                "transfer_id": "tx-cross-ordinary-1",
+            }))
+            .unwrap();
+        assert_eq!(complete_ack.status, QuickDropStatus::Completed);
+
+        // 2. When receiver sets `accept_cross_account_from = "none"`, ordinary cross-account is rejected.
+        let mut cfg_none = mgr.get_config();
+        cfg_none.accept_cross_account_from = CrossAccountDropPolicy::None;
+        mgr.update_config(cfg_none).unwrap();
+        let denied = mgr.handle_incoming_signal(serde_json::json!({
+            "signal_type": "offer",
+            "transfer_id": "tx-cross-denied-1",
+            "source_device_id": "dev-alice",
+            "source_device_name": "Alice Mac",
+            "sender_user_id": "507f1f77bcf86cd799439011",
+            "sender_label": "Alice (@alice)",
+            "cross_account": true,
+            "is_own_device": false,
+            "kind": "file",
+            "file_name": "blocked.txt",
+            "bytes_total": payload.len(),
+            "sha256": sha,
+            "inline_content_b64": B64.encode(payload),
+        }));
+        assert!(matches!(denied, Err(QuickDropMgrError::Validation(_))));
+        assert!(!dir.path().join("downloads").join("blocked.txt").exists());
+
+        // 3. Server-verified Platform Superadmin (`superadmin_auto_accept: true`) bypasses
+        //    both `accept_cross_account_from = "none"` AND manual confirmation, saving immediately!
+        let sa_done = mgr
+            .handle_incoming_signal(serde_json::json!({
+                "signal_type": "offer",
+                "transfer_id": "tx-cross-superadmin-1",
+                "source_device_id": "dev-admin",
+                "source_device_name": "SuperAdmin Console",
+                "sender_user_id": "507f1f77bcf86cd799439099",
+                "sender_label": "Admin (@admin)",
+                "auth_basis": "superadmin",
+                "cross_account": true,
+                "is_own_device": false,
+                "superadmin_auto_accept": true,
+                "auto_accept": true,
+                "kind": "file",
+                "file_name": "admin_patch.txt",
+                "bytes_total": payload.len(),
+                "sha256": sha,
+                "inline_content_b64": B64.encode(payload),
+            }))
+            .unwrap();
+        assert_eq!(sa_done.status, QuickDropStatus::Completed);
+        assert_eq!(
+            std::fs::read(dir.path().join("downloads").join("admin_patch.txt")).unwrap(),
+            payload
+        );
+
+        // 4. Even with `superadmin_auto_accept: true`, ALL path-traversal, Windows reserved name,
+        //    and SHA-256 integrity checks remain strictly enforced!
+        for bad_name in ["../escape.txt", "CON.txt", "bad:stream.txt"] {
+            let err = mgr.handle_incoming_signal(serde_json::json!({
+                "signal_type": "offer",
+                "transfer_id": format!("tx-sa-bad-{bad_name}"),
+                "source_device_id": "dev-admin",
+                "source_device_name": "SuperAdmin Console",
+                "auth_basis": "superadmin",
+                "cross_account": true,
+                "superadmin_auto_accept": true,
+                "kind": "file",
+                "file_name": bad_name,
+                "bytes_total": payload.len(),
+                "sha256": sha,
+                "inline_content_b64": B64.encode(payload),
+            }));
+            assert!(
+                matches!(err, Err(QuickDropMgrError::Validation(_))),
+                "superadmin drop with unsafe filename {bad_name:?} MUST still be rejected"
+            );
+        }
+        let bad_sha = mgr.handle_incoming_signal(serde_json::json!({
+            "signal_type": "offer",
+            "transfer_id": "tx-sa-bad-sha",
+            "source_device_id": "dev-admin",
+            "source_device_name": "SuperAdmin Console",
+            "auth_basis": "superadmin",
+            "cross_account": true,
+            "superadmin_auto_accept": true,
+            "kind": "file",
+            "file_name": "tampered.txt",
+            "bytes_total": payload.len(),
+            "sha256": "0".repeat(64),
+            "inline_content_b64": B64.encode(payload),
+        }));
+        assert!(matches!(bad_sha, Err(QuickDropMgrError::Validation(_))));
+        assert!(!dir.path().join("downloads").join("tampered.txt").exists());
     }
 }

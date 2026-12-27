@@ -358,6 +358,15 @@ pub fn build_router(state: AppState) -> Router {
             "/account/quick-drop/relay/{transfer_id}",
             get(routes::account_relay::account_quick_drop_status),
         )
+        .route(
+            "/account/quick-drop/resolve-recipient",
+            post(routes::account_relay::account_quick_drop_resolve_recipient),
+        )
+        .route(
+            "/account/quick-drop/settings",
+            get(routes::account_relay::account_quick_drop_get_settings)
+                .put(routes::account_relay::account_quick_drop_put_settings),
+        )
         // MeshHarbor 8.0.0 — Super-Admin 3-Axis Platform Management (`?user_id=...&agent_id=...`,
         // strictly gated on `trusted_superadmin_home` PersonalWeb `:57006`).
         .route(
