@@ -68,6 +68,10 @@ pub const RESERVED_INGRESS_SLUGS: &[&str] = &[
 /// Maximum number of CIDR/IP entries permitted in an ingress route allowlist.
 pub const MAX_IP_ALLOWLIST_ENTRIES: usize = 64;
 
+/// Maximum number of designated external MeshHarbor accounts permitted in an
+/// `Account`-mode Public Ingress route allowlist.
+pub const MAX_ALLOWED_USERS_ENTRIES: usize = 64;
+
 /// Default per-route rate limit in requests per minute.
 pub const DEFAULT_INGRESS_RATE_LIMIT_RPM: u32 = 600;
 
@@ -162,6 +166,8 @@ pub struct PublicIngressRoute {
     pub access_mode: IngressAccessMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_hash: Option<String>,
+    #[serde(default)]
+    pub allowed_user_ids: Vec<ObjectId>,
     #[serde(default)]
     pub ip_allowlist: Vec<String>,
     #[serde(default = "default_rate_limit_rpm")]
@@ -350,6 +356,53 @@ pub fn validate_ip_allowlist(entries: &[String]) -> Result<Vec<String>, String> 
     Ok(normalized)
 }
 
+/// Validate and deduplicate raw MeshHarbor username/email allowlist inputs
+/// before DB resolution (max 64 entries, bounded length, no whitespace/control chars).
+pub fn validate_allowed_account_inputs(entries: &[String]) -> Result<Vec<String>, String> {
+    if entries.len() > MAX_ALLOWED_USERS_ENTRIES {
+        return Err(format!(
+            "allowed_accounts cannot contain more than {MAX_ALLOWED_USERS_ENTRIES} entries"
+        ));
+    }
+    let mut normalized = Vec::with_capacity(entries.len());
+    let mut seen = HashSet::with_capacity(entries.len());
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 320
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("One or more specified MeshHarbor accounts are invalid".to_string());
+        }
+        let dedup_key = if trimmed.contains('@') {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        };
+        if seen.insert(dedup_key) {
+            normalized.push(trimmed.to_string());
+        }
+    }
+    Ok(normalized)
+}
+
+/// Deduplicate and enforce the 64-entry cap on resolved `allowed_user_ids`.
+pub fn normalize_allowed_user_ids(ids: &[ObjectId]) -> Result<Vec<ObjectId>, String> {
+    let mut out = Vec::with_capacity(ids.len().min(MAX_ALLOWED_USERS_ENTRIES));
+    let mut seen = HashSet::with_capacity(ids.len().min(MAX_ALLOWED_USERS_ENTRIES));
+    for &id in ids {
+        if seen.insert(id) {
+            if out.len() >= MAX_ALLOWED_USERS_ENTRIES {
+                return Err(format!(
+                    "allowed_user_ids cannot contain more than {MAX_ALLOWED_USERS_ENTRIES} entries"
+                ));
+            }
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod public_ingress_model_tests {
     use super::*;
@@ -515,5 +568,40 @@ mod public_ingress_model_tests {
             crate::models::overlay_service::validate_service_name(&name_b),
             Ok(name_b)
         );
+    }
+
+    #[test]
+    fn allowed_accounts_and_user_ids_enforce_dedup_and_64_cap() {
+        let inputs = vec![
+            " alice ".to_string(),
+            "Bob@Example.COM".to_string(),
+            "bob@example.com".to_string(),
+            "alice".to_string(),
+        ];
+        assert_eq!(
+            validate_allowed_account_inputs(&inputs).unwrap(),
+            vec!["alice".to_string(), "Bob@Example.COM".to_string()]
+        );
+
+        let sixty_four: Vec<String> = (0..64).map(|i| format!("user{i}")).collect();
+        assert_eq!(validate_allowed_account_inputs(&sixty_four).unwrap().len(), 64);
+
+        let sixty_five: Vec<String> = (0..65).map(|i| format!("user{i}")).collect();
+        assert!(validate_allowed_account_inputs(&sixty_five).is_err());
+
+        for bad in ["", "   ", "has space", "bad\nline", &"a".repeat(321)] {
+            assert!(validate_allowed_account_inputs(&[bad.to_string()]).is_err());
+        }
+
+        let u1 = ObjectId::new();
+        let u2 = ObjectId::new();
+        assert_eq!(normalize_allowed_user_ids(&[u1, u2, u1]).unwrap(), vec![u1, u2]);
+
+        let ids_64: Vec<ObjectId> = (0..64).map(|_| ObjectId::new()).collect();
+        assert_eq!(normalize_allowed_user_ids(&ids_64).unwrap().len(), 64);
+
+        let mut ids_65 = ids_64;
+        ids_65.push(ObjectId::new());
+        assert!(normalize_allowed_user_ids(&ids_65).is_err());
     }
 }

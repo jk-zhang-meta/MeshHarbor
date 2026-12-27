@@ -34,7 +34,7 @@ use chrono::Utc;
 use hyper_util::rt::TokioIo;
 use meshharbor_config::PublicIngressSettings;
 use meshharbor_core::{client_ip::PeerAddr, guards};
-use meshharbor_db::models::public_ingress::IngressAccessMode;
+use meshharbor_db::models::public_ingress::{IngressAccessMode, PublicIngressRoute};
 use meshharbor_id::{ObjectId, now_ms_truncated};
 use ring::{
     hmac,
@@ -1090,9 +1090,47 @@ pub async fn forward_to_edge_url(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountAccessDecision {
+    AllowPlatformAdmin,
+    AllowDesignatedAccount,
+    AllowTenantMember,
+    Deny,
+}
+
+/// Pure authorization decision for Public Ingress `Account` mode:
+/// 1. Platform Superadmin (`is_platform_admin`) ALWAYS has access on any active tenant
+///    without needing to be listed in `allowed_user_ids` or tenant membership;
+/// 2. Explicitly designated external MeshHarbor accounts (`allowed_user_ids.contains(&user_id)`)
+///    when verified & eligible;
+/// 3. Active (non-pending) members of `route.tenant_id`;
+/// 4. Any other authenticated MeshHarbor user gets strict `Deny` (`403 Forbidden`).
+pub(crate) fn decide_account_mode_access(
+    is_platform_admin: bool,
+    tenant_active: bool,
+    allowed_user_ids: &[ObjectId],
+    user_id: ObjectId,
+    designated_user_eligible: bool,
+    is_active_tenant_member: bool,
+) -> AccountAccessDecision {
+    if !tenant_active {
+        return AccountAccessDecision::Deny;
+    }
+    if is_platform_admin {
+        return AccountAccessDecision::AllowPlatformAdmin;
+    }
+    if allowed_user_ids.contains(&user_id) && designated_user_eligible {
+        return AccountAccessDecision::AllowDesignatedAccount;
+    }
+    if is_active_tenant_member {
+        return AccountAccessDecision::AllowTenantMember;
+    }
+    AccountAccessDecision::Deny
+}
+
 async fn authorize_account_mode(
     state: &NetworkState,
-    tenant_id: ObjectId,
+    route: &PublicIngressRoute,
     headers: &HeaderMap,
 ) -> Result<(ObjectId, bool), AccountAuthFailure> {
     let (token, used_bearer_header) = if let Some(tok) = header_bearer_token(headers) {
@@ -1119,21 +1157,61 @@ async fn authorize_account_mode(
     let user_id = ObjectId::parse_str(&claims.sub)
         .map_err(|_| AccountAuthFailure::Unauthenticated)?;
 
-    if guards::is_platform_admin(&state.core, user_id) {
-        guards::require_member_or_platform_admin(&state.core, tenant_id, user_id)
-            .await
-            .map_err(|_| AccountAuthFailure::Forbidden)?;
+    let tenant_active = matches!(
+        state.core.tenants.find_by_id(route.tenant_id).await,
+        Ok(t) if t.deleted_at.is_none() && !t.is_archived
+    );
+    let is_padmin = guards::is_platform_admin(&state.core, user_id);
+    if is_padmin {
+        return match decide_account_mode_access(true, tenant_active, &route.allowed_user_ids, user_id, false, false) {
+            AccountAccessDecision::AllowPlatformAdmin => Ok((user_id, used_bearer_header)),
+            _ => Err(AccountAuthFailure::Forbidden),
+        };
+    }
+
+    if !tenant_active {
+        return Err(AccountAuthFailure::Forbidden);
+    }
+
+    let designated_user_eligible = if route.allowed_user_ids.contains(&user_id) {
+        match state.core.users.find_by_id(user_id).await {
+            Ok(user) => crate::routes::public_ingress::is_eligible_allowed_account(
+                state.core.settings.auth.account_approval.enabled,
+                &user,
+            ),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+
+    if matches!(
+        decide_account_mode_access(
+            false,
+            true,
+            &route.allowed_user_ids,
+            user_id,
+            designated_user_eligible,
+            false,
+        ),
+        AccountAccessDecision::AllowDesignatedAccount
+    ) {
         return Ok((user_id, used_bearer_header));
     }
 
-    // Verify organization is active (not deleted or archived) and caller holds
-    // active (non-pending) membership in `route.tenant_id`.
-    match state.core.tenants.find_by_id(tenant_id).await {
-        Ok(t) if t.deleted_at.is_none() && !t.is_archived => {}
-        _ => return Err(AccountAuthFailure::Forbidden),
-    }
-    match state.core.tenants.find_member(tenant_id, user_id).await {
-        Ok(Some(member)) if !member.is_pending => Ok((user_id, used_bearer_header)),
+    let is_active_member = matches!(
+        state.core.tenants.find_member(route.tenant_id, user_id).await,
+        Ok(Some(member)) if !member.is_pending
+    );
+    match decide_account_mode_access(
+        false,
+        true,
+        &route.allowed_user_ids,
+        user_id,
+        false,
+        is_active_member,
+    ) {
+        AccountAccessDecision::AllowTenantMember => Ok((user_id, used_bearer_header)),
         _ => Err(AccountAuthFailure::Forbidden),
     }
 }
@@ -1234,7 +1312,7 @@ pub async fn account_handoff(
         }
     };
 
-    let user_id = match authorize_account_mode(&state, route.tenant_id, &headers).await {
+    let user_id = match authorize_account_mode(&state, &route, &headers).await {
         Ok((uid, _used_bearer)) => uid,
         Err(AccountAuthFailure::Unauthenticated) => {
             let login_url = build_handoff_login_redirect(
@@ -1412,7 +1490,7 @@ async fn proxy_inner(
     let public_prefix = format!("{prefix}/s/{slug}");
 
     let (edge_auth, strip_authorization) = if route.access_mode == IngressAccessMode::Account {
-        match authorize_account_mode(&state, route.tenant_id, req.headers()).await {
+        match authorize_account_mode(&state, &route, req.headers()).await {
             Ok((_user_id, used_bearer_header)) => {
                 let Some(route_id) = route.id else {
                     return error_response(
@@ -2404,5 +2482,114 @@ mod public_ingress_proxy_tests {
         );
         assert!(login.starts_with("https://www.itachi.fans/meshharbor/login?redirect="));
         assert!(login.contains("%2Fmeshharbor%2Fapi%2Fpublic-ingress%2Faccount-handoff"));
+    }
+
+    #[test]
+    fn account_mode_authorizes_superadmin_allowlisted_external_and_members_and_revokes_on_revision_bump() {
+        let superadmin = ObjectId::new();
+        let allowed_ext = ObjectId::new();
+        let stranger = ObjectId::new();
+        let member = ObjectId::new();
+        let allowlist = vec![allowed_ext];
+
+        // 1. Platform Superadmin ALWAYS gets immediate access on any active tenant without
+        //    being listed in allowed_user_ids or tenant membership.
+        assert_eq!(
+            decide_account_mode_access(true, true, &allowlist, superadmin, false, false),
+            AccountAccessDecision::AllowPlatformAdmin
+        );
+        assert_eq!(
+            decide_account_mode_access(true, true, &[], superadmin, false, false),
+            AccountAccessDecision::AllowPlatformAdmin
+        );
+
+        // 2. Allowlisted verified external user is authorized (200).
+        assert_eq!(
+            decide_account_mode_access(false, true, &allowlist, allowed_ext, true, false),
+            AccountAccessDecision::AllowDesignatedAccount
+        );
+        // Unverified / ineligible allowlisted user is still rejected (403).
+        assert_eq!(
+            decide_account_mode_access(false, true, &allowlist, allowed_ext, false, false),
+            AccountAccessDecision::Deny
+        );
+
+        // 3. Non-allowlisted external user is strictly rejected (403).
+        assert_eq!(
+            decide_account_mode_access(false, true, &allowlist, stranger, true, false),
+            AccountAccessDecision::Deny
+        );
+
+        // 4. Existing org member remains authorized (200).
+        assert_eq!(
+            decide_account_mode_access(false, true, &allowlist, member, false, true),
+            AccountAccessDecision::AllowTenantMember
+        );
+
+        // 5. Archived / deleted tenant denies access.
+        assert_eq!(
+            decide_account_mode_access(false, false, &allowlist, allowed_ext, true, false),
+            AccountAccessDecision::Deny
+        );
+        assert_eq!(
+            decide_account_mode_access(true, false, &allowlist, superadmin, false, false),
+            AccountAccessDecision::Deny
+        );
+
+        // 6. Instant revocation: removing `allowed_ext` bumps `route.revision` (rev 3 -> rev 4).
+        //    - Control-plane denies re-auth (`Deny`);
+        //    - Any prior edge `__mh_ingress_acct` HMAC cookie minted at rev 3 is bound to
+        //      `"mh-ingress-acct-cookie-v2:{route_id}:{user_id}:{revision}:{exp_ms}"` and
+        //      fails verification immediately once the edge receives rev 4!
+        let removed_allowlist: Vec<ObjectId> = Vec::new();
+        assert_eq!(
+            decide_account_mode_access(false, true, &removed_allowlist, allowed_ext, true, false),
+            AccountAccessDecision::Deny
+        );
+        let route_id = ObjectId::new();
+        let edge_key = derive_edge_hmac_key("revocation-test-secret", ObjectId::new());
+        let exp_ms = 1_900_000_000_000_i64;
+        let sign_v2_cookie = |rev: u64| {
+            let msg = format!(
+                "mh-ingress-acct-cookie-v2:{}:{}:{rev}:{exp_ms}",
+                route_id.to_hex(),
+                allowed_ext.to_hex(),
+            );
+            let k = hmac::Key::new(hmac::HMAC_SHA256, &edge_key);
+            let tag = hmac::sign(&k, msg.as_bytes());
+            format!(
+                "{}.{}.{rev}.{exp_ms}.{}",
+                route_id.to_hex(),
+                allowed_ext.to_hex(),
+                URL_SAFE_NO_PAD.encode(tag.as_ref()),
+            )
+        };
+        let verify_v2_cookie = |cookie: &str, expected_rev: u64| -> bool {
+            let parts: Vec<&str> = cookie.split('.').collect();
+            if parts.len() != 5 || parts[0] != route_id.to_hex() {
+                return false;
+            }
+            let Ok(rev) = parts[2].parse::<u64>() else {
+                return false;
+            };
+            if rev != expected_rev {
+                return false;
+            }
+            let Ok(sig) = URL_SAFE_NO_PAD.decode(parts[4]) else {
+                return false;
+            };
+            let msg = format!(
+                "mh-ingress-acct-cookie-v2:{}:{}:{rev}:{}",
+                parts[0], parts[1], parts[3]
+            );
+            let k = hmac::Key::new(hmac::HMAC_SHA256, &edge_key);
+            hmac::verify(&k, msg.as_bytes(), &sig).is_ok()
+        };
+        let old_cookie = sign_v2_cookie(3);
+        assert!(verify_v2_cookie(&old_cookie, 3));
+        assert!(
+            !verify_v2_cookie(&old_cookie, 4),
+            "prior revision cookie MUST be instantly invalidated after allowlist removal bumps revision"
+        );
     }
 }

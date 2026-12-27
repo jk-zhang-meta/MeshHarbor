@@ -53,6 +53,34 @@ pub enum QuickDropStatus {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossAccountDropPolicy {
+    None,
+    SharedContacts,
+    #[default]
+    AnyoneWithConfirm,
+}
+
+impl CrossAccountDropPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SharedContacts => "shared_contacts",
+            Self::AnyoneWithConfirm => "anyone_with_confirm",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "shared_contacts" => Ok(Self::SharedContacts),
+            "anyone_with_confirm" => Ok(Self::AnyoneWithConfirm),
+            other => Err(format!("invalid accept_cross_account_from policy: {other:?}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingDropRequest {
     pub transfer_id: String,
@@ -60,6 +88,10 @@ pub struct PendingDropRequest {
     pub sender_device_name: String,
     #[serde(default)]
     pub sender_user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_label: Option<String>,
+    #[serde(default)]
+    pub cross_account: bool,
     pub is_own_device: bool,
     pub kind: QuickDropKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +110,8 @@ pub struct QuickDropConfig {
     pub download_dir: String,
     #[serde(default = "default_true")]
     pub auto_accept_own_devices: bool,
+    #[serde(default)]
+    pub accept_cross_account_from: CrossAccountDropPolicy,
     #[serde(default = "default_max_file_bytes")]
     pub max_file_bytes: u64,
     #[serde(default)]
@@ -89,6 +123,7 @@ impl Default for QuickDropConfig {
         Self {
             download_dir: default_quick_drop_dir().to_string_lossy().to_string(),
             auto_accept_own_devices: true,
+            accept_cross_account_from: CrossAccountDropPolicy::AnyoneWithConfirm,
             max_file_bytes: QUICK_DROP_MAX_FILE_BYTES,
             pending_requests: Vec::new(),
         }
@@ -121,6 +156,8 @@ impl QuickDropConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickDropSendRequest {
     pub target_device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_account: Option<String>,
     pub kind: QuickDropKind,
     #[serde(default)]
     pub text: Option<String>,
@@ -184,6 +221,27 @@ pub fn validate_sha256_hex(raw: &str) -> Option<String> {
 /// consent unless `auto_accept_own_devices == true`.
 pub const fn requires_receiver_consent(is_own_device: bool, auto_accept_own_devices: bool) -> bool {
     !is_own_device || !auto_accept_own_devices
+}
+
+/// Authoritative receiver consent rule incorporating cross-account Quick Drop and
+/// server-verified Platform Superadmin authority:
+/// - Server-verified `superadmin_auto_accept == true`: auto-accepts immediately;
+/// - Ordinary cross-account (`cross_account == true`) or non-own device: ALWAYS requires
+///   explicit manual receiver confirmation even when `auto_accept_own_devices == true`;
+/// - Same-account own device: follows `auto_accept_own_devices`.
+pub const fn requires_receiver_consent_for_transfer(
+    is_own_device: bool,
+    cross_account: bool,
+    auto_accept_own_devices: bool,
+    superadmin_auto_accept: bool,
+) -> bool {
+    if superadmin_auto_accept {
+        return false;
+    }
+    if cross_account || !is_own_device {
+        return true;
+    }
+    !auto_accept_own_devices
 }
 
 /// Default per-user Quick Drop download directory (`~/Downloads/MeshHarbor`).
@@ -724,6 +782,29 @@ mod tests {
         assert!(requires_receiver_consent(false, false));
         assert!(!requires_receiver_consent(true, true));
         assert!(requires_receiver_consent(true, false));
+
+        // Cross-account NEVER auto-accepts for ordinary senders even if auto_accept_own_devices=true
+        // or is_own_device were mistakenly true.
+        assert!(requires_receiver_consent_for_transfer(false, true, true, false));
+        assert!(requires_receiver_consent_for_transfer(true, true, true, false));
+        assert!(requires_receiver_consent_for_transfer(false, true, false, false));
+        // Server-verified Platform Superadmin auto-accepts immediately.
+        assert!(!requires_receiver_consent_for_transfer(false, true, false, true));
+        assert!(!requires_receiver_consent_for_transfer(false, true, true, true));
+        // Same-account follows auto_accept_own_devices.
+        assert!(!requires_receiver_consent_for_transfer(true, false, true, false));
+        assert!(requires_receiver_consent_for_transfer(true, false, false, false));
+
+        // CrossAccountDropPolicy roundtrip.
+        assert_eq!(CrossAccountDropPolicy::default(), CrossAccountDropPolicy::AnyoneWithConfirm);
+        for p in [
+            CrossAccountDropPolicy::None,
+            CrossAccountDropPolicy::SharedContacts,
+            CrossAccountDropPolicy::AnyoneWithConfirm,
+        ] {
+            assert_eq!(CrossAccountDropPolicy::parse_str(p.as_str()).unwrap(), p);
+        }
+        assert!(CrossAccountDropPolicy::parse_str("auto_accept").is_err());
     }
 
     #[test]

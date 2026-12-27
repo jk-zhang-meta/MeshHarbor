@@ -27,18 +27,24 @@ use axum::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::Utc;
-use meshharbor_core::{ApiError, Core, extractors::auth::AuthUser, grants};
-use meshharbor_db::models::{AccountApprovalState, DeviceShareOperation};
+use meshharbor_core::{ApiError, Core, extractors::auth::AuthUser, grants, guards};
+use meshharbor_db::models::{AccountApprovalState, DeviceShareOperation, User};
 use meshharbor_id::{DateTimeExt, DbDateTime, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_services::dao::{
-    base::map_pg_err,
+    base::{DaoError, map_pg_err},
     device_share::DeviceShareDao,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+use crate::middleware::auth_rate_limit::AuthRateLimiter;
 use crate::state::AppState;
+
+pub const QUICK_DROP_RECIPIENT_UNAVAILABLE_ERR: &str = "Recipient unavailable for Quick Drop";
+pub const CROSS_ACCOUNT_POLICY_NONE: &str = "none";
+pub const CROSS_ACCOUNT_POLICY_SHARED_CONTACTS: &str = "shared_contacts";
+pub const CROSS_ACCOUNT_POLICY_ANYONE_WITH_CONFIRM: &str = "anyone_with_confirm";
 
 pub const CLIPBOARD_MAX_RAW_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
 pub const CLIPBOARD_TTL_MS: i64 = 10 * 60 * 1000; // 10 minutes
@@ -169,6 +175,12 @@ pub struct TrackedQuickDropTransfer {
     pub target_device_id: ObjectId,
     pub target_owner_user_id: ObjectId,
     pub sender_user_id: ObjectId,
+    #[serde(default)]
+    pub cross_account: bool,
+    #[serde(default)]
+    pub superadmin_auto_accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_label: Option<String>,
     pub kind: String,
     #[serde(default)]
     pub payload_mode: String,
@@ -807,6 +819,16 @@ fn validate_chunk_transition(
             "target_device_id does not match tracked transfer".into(),
         ));
     }
+    // Fail-closed cross-account gate: transfers awaiting manual recipient confirmation
+    // (or any ordinary cross-account transfer not yet in `sending`) CANNOT accept chunks.
+    if cur.status == "awaiting_accept"
+        || (cur.cross_account && !cur.superadmin_auto_accept && cur.status != "sending")
+    {
+        return Err(ApiError::Conflict(
+            "Cross-account Quick Drop requires explicit recipient acceptance before sending chunks"
+                .into(),
+        ));
+    }
     if cur.bytes_total == 0 {
         return Err(ApiError::BadRequest(
             "Quick Drop chunks are not allowed when bytes_total is 0".into(),
@@ -974,11 +996,16 @@ pub(crate) fn apply_quick_drop_transition(
                 cur.updated_at_ms = cur.updated_at_ms.max(*now_ms);
                 return Ok((cur.clone(), false));
             }
+            let cross_account = *sender_user_id != *target_owner_user_id;
+            let superadmin_auto_accept = cross_account && !*requires_receiver_consent;
             let rec = TrackedQuickDropTransfer {
                 transfer_id: transfer_id.clone(),
                 target_device_id: *target_device_id,
                 target_owner_user_id: *target_owner_user_id,
                 sender_user_id: *sender_user_id,
+                cross_account,
+                superadmin_auto_accept,
+                sender_label: None,
                 kind: kind.clone(),
                 payload_mode: incoming_mode.to_string(),
                 status: target_status.to_string(),
@@ -1097,6 +1124,9 @@ pub(crate) fn apply_quick_drop_transition(
                 target_device_id: *target_device_id,
                 target_owner_user_id: *target_owner_user_id,
                 sender_user_id: *sender_user_id,
+                cross_account: *sender_user_id != *target_owner_user_id,
+                superadmin_auto_accept: false,
+                sender_label: None,
                 kind: kind.clone(),
                 payload_mode: String::new(),
                 status: "rejected".to_string(),
@@ -1145,6 +1175,9 @@ pub(crate) fn apply_quick_drop_transition(
                 target_device_id: *target_device_id,
                 target_owner_user_id: *target_owner_user_id,
                 sender_user_id: *sender_user_id,
+                cross_account: *sender_user_id != *target_owner_user_id,
+                superadmin_auto_accept: false,
+                sender_label: None,
                 kind: kind.clone(),
                 payload_mode: String::new(),
                 status: "cancelled".to_string(),
@@ -1327,11 +1360,16 @@ fn reserve_quick_drop_transition(
                     reserved_offer_inline_bytes: offer_bytes_sent,
                 });
             }
+            let cross_account = *sender_user_id != *target_owner_user_id;
+            let superadmin_auto_accept = cross_account && !*requires_receiver_consent;
             let rec = TrackedQuickDropTransfer {
                 transfer_id: transfer_id.clone(),
                 target_device_id: *target_device_id,
                 target_owner_user_id: *target_owner_user_id,
                 sender_user_id: *sender_user_id,
+                cross_account,
+                superadmin_auto_accept,
+                sender_label: None,
                 kind: kind.clone(),
                 payload_mode: incoming_mode.to_string(),
                 status: "queued".to_string(),
@@ -1556,6 +1594,41 @@ pub async fn ensure_quick_drop_table(pool: &PgPool) -> Result<(), ApiError> {
     .map_err(map_pg_err)?;
 
     sqlx::query(
+        "ALTER TABLE quick_drop_transfers
+         ADD COLUMN IF NOT EXISTS cross_account BOOLEAN NOT NULL DEFAULT FALSE",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_pg_err)?;
+
+    sqlx::query(
+        "ALTER TABLE quick_drop_transfers
+         ADD COLUMN IF NOT EXISTS superadmin_auto_accept BOOLEAN NOT NULL DEFAULT FALSE",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_pg_err)?;
+
+    sqlx::query(
+        "ALTER TABLE quick_drop_transfers
+         ADD COLUMN IF NOT EXISTS sender_label TEXT NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_pg_err)?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS account_quick_drop_settings (
+            user_id TEXT PRIMARY KEY,
+            accept_cross_account_from TEXT NOT NULL DEFAULT 'anyone_with_confirm',
+            updated_at TIMESTAMPTZ NOT NULL
+        )",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_pg_err)?;
+
+    sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_quick_drop_transfers_expires_at
          ON quick_drop_transfers (expires_at)",
     )
@@ -1636,14 +1709,24 @@ fn decode_quick_drop_row(row: &sqlx::postgres::PgRow) -> Result<TrackedQuickDrop
     let pending_chunks = decode_pending_chunks(&pending_json, updated_at_ms);
     let generation: i64 = row.try_get("generation").map_err(map_pg_err)?;
     let version: i64 = row.try_get("version").map_err(map_pg_err)?;
+    let target_owner_user_id = ObjectId::parse_str(&target_owner_str)
+        .map_err(|_| ApiError::Internal("corrupt quick_drop target_owner_user_id".into()))?;
+    let sender_user_id = ObjectId::parse_str(&sender_str)
+        .map_err(|_| ApiError::Internal("corrupt quick_drop sender_user_id".into()))?;
+    let cross_account: bool = row
+        .try_get("cross_account")
+        .unwrap_or(sender_user_id != target_owner_user_id);
+    let superadmin_auto_accept: bool = row.try_get("superadmin_auto_accept").unwrap_or(false);
+    let sender_label: Option<String> = row.try_get("sender_label").unwrap_or(None);
     Ok(TrackedQuickDropTransfer {
         transfer_id: row.try_get("transfer_id").map_err(map_pg_err)?,
         target_device_id: ObjectId::parse_str(&target_device_str)
             .map_err(|_| ApiError::Internal("corrupt quick_drop target_device_id".into()))?,
-        target_owner_user_id: ObjectId::parse_str(&target_owner_str)
-            .map_err(|_| ApiError::Internal("corrupt quick_drop target_owner_user_id".into()))?,
-        sender_user_id: ObjectId::parse_str(&sender_str)
-            .map_err(|_| ApiError::Internal("corrupt quick_drop sender_user_id".into()))?,
+        target_owner_user_id,
+        sender_user_id,
+        cross_account,
+        superadmin_auto_accept,
+        sender_label,
         kind: row.try_get("kind").map_err(map_pg_err)?,
         payload_mode: row.try_get("payload_mode").map_err(map_pg_err)?,
         status: row.try_get("status").map_err(map_pg_err)?,
@@ -1665,6 +1748,7 @@ async fn fetch_quick_drop_row_for_update(
 ) -> Result<Option<TrackedQuickDropTransfer>, ApiError> {
     let row = sqlx::query(
         "SELECT transfer_id, target_device_id, target_owner_user_id, sender_user_id,
+                cross_account, superadmin_auto_accept, sender_label,
                 kind, payload_mode, status, bytes_sent, bytes_total, received_chunks,
                 pending_chunks, generation, version, error, updated_at_ms
          FROM quick_drop_transfers
@@ -1698,13 +1782,17 @@ async fn persist_quick_drop_insert(
     let row = sqlx::query(
         "INSERT INTO quick_drop_transfers
          (transfer_id, target_device_id, target_owner_user_id, sender_user_id,
+          cross_account, superadmin_auto_accept, sender_label,
           kind, payload_mode, status, bytes_sent, bytes_total, received_chunks, pending_chunks,
           generation, version, error, updated_at_ms, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,nextval('quick_drop_transfer_gen_seq'),$12,$13,$14,$15)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,nextval('quick_drop_transfer_gen_seq'),$15,$16,$17,$18)
          ON CONFLICT (transfer_id) DO UPDATE SET
            target_device_id = EXCLUDED.target_device_id,
            target_owner_user_id = EXCLUDED.target_owner_user_id,
            sender_user_id = EXCLUDED.sender_user_id,
+           cross_account = EXCLUDED.cross_account,
+           superadmin_auto_accept = EXCLUDED.superadmin_auto_accept,
+           sender_label = EXCLUDED.sender_label,
            kind = EXCLUDED.kind,
            payload_mode = EXCLUDED.payload_mode,
            status = EXCLUDED.status,
@@ -1717,13 +1805,16 @@ async fn persist_quick_drop_insert(
            error = EXCLUDED.error,
            updated_at_ms = EXCLUDED.updated_at_ms,
            expires_at = EXCLUDED.expires_at
-         WHERE quick_drop_transfers.expires_at <= $16
+         WHERE quick_drop_transfers.expires_at <= $19
          RETURNING generation",
     )
     .bind(&rec.transfer_id)
     .bind(rec.target_device_id.to_hex())
     .bind(rec.target_owner_user_id.to_hex())
     .bind(rec.sender_user_id.to_hex())
+    .bind(rec.cross_account)
+    .bind(rec.superadmin_auto_accept)
+    .bind(&rec.sender_label)
     .bind(&rec.kind)
     .bind(&rec.payload_mode)
     .bind(&rec.status)
@@ -1866,6 +1957,7 @@ pub(crate) async fn load_quick_drop_transfer_pg(
     let now_dt = from_millis(effective_now_ms);
     let row = sqlx::query(
         "SELECT transfer_id, target_device_id, target_owner_user_id, sender_user_id,
+                cross_account, superadmin_auto_accept, sender_label,
                 kind, payload_mode, status, bytes_sent, bytes_total, received_chunks,
                 pending_chunks, generation, version, error, updated_at_ms
          FROM quick_drop_transfers
@@ -2612,6 +2704,7 @@ fn normalize_quick_drop_action(raw: Option<&str>, accept: Option<bool>) -> Resul
     match norm.as_str() {
         "" | "offer" => Ok("offer"),
         "chunk" => Ok("chunk"),
+        "complete" => Ok("complete"),
         "accept" => Ok("accept"),
         "reject" => Ok("reject"),
         "respond" => Ok(if accept.unwrap_or(false) { "accept" } else { "reject" }),
@@ -3254,12 +3347,27 @@ async fn store_and_broadcast_clipboard(
     Ok((view, delivery))
 }
 
+/// Strict single-account isolation guard for Universal Clipboard:
+/// automatic clipboard sync is NEVER permitted across distinct MeshHarbor accounts.
+pub(crate) fn ensure_clipboard_same_account(
+    caller_user_id: ObjectId,
+    target_owner_user_id: ObjectId,
+) -> Result<(), ApiError> {
+    if caller_user_id != target_owner_user_id {
+        return Err(ApiError::Forbidden(
+            "Universal Clipboard sync is strictly limited to your own MeshHarbor account".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /api/account/clipboard/push` — Apple Universal Clipboard all-own-device push.
 pub async fn account_clipboard_push(
     State(state): State<AppState>,
     caller: AccountOrAgentCaller,
     Json(body): Json<AccountClipboardPushRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    ensure_clipboard_same_account(caller.user_id, caller.user_id)?;
     let source_device_id = caller
         .source_device_id
         .map(|i| i.to_hex())
@@ -3332,11 +3440,574 @@ pub async fn account_clipboard_history(
     ))
 }
 
-// ─── Quick Drop Relay (Unified RBAC Capability Matrix) ────────────────────────
+// ─── Cross-Account Quick Drop Settings & Safe Recipient Discovery ────────────
+
+fn quick_drop_resolve_limiter() -> &'static AuthRateLimiter {
+    static LIMITER: std::sync::OnceLock<AuthRateLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| AuthRateLimiter::new(2_000, 20))
+}
+
+/// Server-authoritative superadmin determination for Quick Drop endpoints.
+/// Never trusts any client-supplied boolean.
+async fn resolve_sender_is_superadmin(core: &Core, caller: &AccountOrAgentCaller) -> bool {
+    !caller.is_agent_token
+        && (guards::is_platform_admin(core, caller.user_id)
+            || grants::platform::trusted_superadmin_home(core, caller.user_id)
+                .await
+                .is_some())
+}
+
+pub(crate) fn normalize_cross_account_policy(raw: &str) -> Result<&'static str, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        CROSS_ACCOUNT_POLICY_NONE => Ok(CROSS_ACCOUNT_POLICY_NONE),
+        CROSS_ACCOUNT_POLICY_SHARED_CONTACTS => Ok(CROSS_ACCOUNT_POLICY_SHARED_CONTACTS),
+        CROSS_ACCOUNT_POLICY_ANYONE_WITH_CONFIRM => Ok(CROSS_ACCOUNT_POLICY_ANYONE_WITH_CONFIRM),
+        other => Err(ApiError::BadRequest(format!(
+            "accept_cross_account_from must be `none`, `shared_contacts`, or `anyone_with_confirm`, got `{other}`"
+        ))),
+    }
+}
+
+/// Pure recipient cross-account policy check.
+/// Platform Superadmin ALWAYS bypasses recipient policy; otherwise fail-closed.
+pub(crate) fn allows_cross_account_sender(
+    policy: &str,
+    sender_is_superadmin: bool,
+    is_shared_contact: bool,
+) -> bool {
+    if sender_is_superadmin {
+        return true;
+    }
+    match policy {
+        CROSS_ACCOUNT_POLICY_NONE => false,
+        CROSS_ACCOUNT_POLICY_SHARED_CONTACTS => is_shared_contact,
+        CROSS_ACCOUNT_POLICY_ANYONE_WITH_CONFIRM => true,
+        _ => false,
+    }
+}
+
+/// Privacy-preserving device display label for cross-account Quick Drop discovery:
+/// NEVER exposes raw hostnames, overlay IPs, or public IPs.
+pub(crate) fn safe_recipient_device_display_name(
+    display_name: Option<&str>,
+    os_kind: &str,
+) -> String {
+    if let Some(d) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return d.to_string();
+    }
+    match os_kind.trim().to_ascii_lowercase().as_str() {
+        "macos" => "Mac Device".to_string(),
+        "windows" => "Windows Device".to_string(),
+        "linux" => "Linux Device".to_string(),
+        "ios" => "iOS Device".to_string(),
+        "android" => "Android Device".to_string(),
+        _ => "MeshHarbor Device".to_string(),
+    }
+}
+
+pub(crate) fn format_sender_label(display_name: &str, username: &str) -> String {
+    let dn = display_name.trim();
+    let un = username.trim();
+    if !dn.is_empty() && !un.is_empty() && !dn.eq_ignore_ascii_case(un) {
+        format!("{dn} (@{un})")
+    } else if !un.is_empty() {
+        format!("@{un}")
+    } else if !dn.is_empty() {
+        dn.to_string()
+    } else {
+        "MeshHarbor User".to_string()
+    }
+}
+
+pub(crate) fn is_eligible_quick_drop_recipient(approval_enabled: bool, user: &User) -> bool {
+    if user.deleted_at.is_some() || !user.is_verified {
+        return false;
+    }
+    if approval_enabled {
+        meshharbor_core::device_share::require_recipient(user).is_ok()
+    } else {
+        !matches!(
+            user.account_approval.state,
+            AccountApprovalState::Rejected | AccountApprovalState::Suspended
+        )
+    }
+}
+
+async fn lookup_user_by_account_identifier(
+    core: &Core,
+    raw_account: &str,
+) -> Result<Option<User>, ApiError> {
+    let trimmed = raw_account.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 320
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Ok(None);
+    }
+    let res = if trimmed.contains('@') {
+        core.users.find_by_email(trimmed).await
+    } else {
+        core.users.find_by_username(trimmed).await
+    };
+    match res {
+        Ok(u) => Ok(Some(u)),
+        Err(DaoError::NotFound) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn load_user_cross_account_policy(
+    pool: &PgPool,
+    user_id: ObjectId,
+) -> Result<String, ApiError> {
+    ensure_quick_drop_table(pool).await?;
+    let val: Option<String> = sqlx::query_scalar(
+        "SELECT accept_cross_account_from FROM account_quick_drop_settings WHERE user_id = $1",
+    )
+    .bind(user_id.to_hex())
+    .fetch_optional(pool)
+    .await
+    .map_err(map_pg_err)?;
+    Ok(val
+        .and_then(|v| normalize_cross_account_policy(&v).ok().map(str::to_string))
+        .unwrap_or_else(|| CROSS_ACCOUNT_POLICY_ANYONE_WITH_CONFIRM.to_string()))
+}
+
+async fn users_are_shared_contacts(
+    pool: &PgPool,
+    user_a: ObjectId,
+    user_b: ObjectId,
+) -> Result<bool, ApiError> {
+    let now = now_ms_truncated();
+    let shared: bool = sqlx::query_scalar(
+        "SELECT (
+            EXISTS (
+                SELECT 1
+                FROM tenant_members m1
+                JOIN tenant_members m2 ON m1.tenant_id = m2.tenant_id
+                JOIN tenants t ON t.id = m1.tenant_id
+                WHERE m1.user_id = $1
+                  AND m2.user_id = $2
+                  AND NOT m1.is_pending
+                  AND NOT m2.is_pending
+                  AND t.deleted_at IS NULL
+                  AND NOT t.is_archived
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM device_share_grants g
+                WHERE g.revoked_at IS NULL
+                  AND g.expires_at > $3
+                  AND (
+                      (g.owner_user_id = $1 AND g.recipient_user_id = $2)
+                      OR (g.owner_user_id = $2 AND g.recipient_user_id = $1)
+                  )
+            )
+        )",
+    )
+    .bind(user_a)
+    .bind(user_b)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+    .map_err(map_pg_err)?;
+    Ok(shared)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickDropSettingsPayload {
+    pub accept_cross_account_from: String,
+}
+
+/// `GET /api/account/quick-drop/settings` — read the authenticated user's cross-account Quick Drop policy.
+pub async fn account_quick_drop_get_settings(
+    State(state): State<AppState>,
+    caller: AccountOrAgentCaller,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller_user = state.core.users.find_by_id(caller.user_id).await?;
+    meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
+    let policy = load_user_cross_account_policy(state.core.db.pool(), caller.user_id).await?;
+    Ok((
+        StatusCode::OK,
+        no_store_headers(),
+        Json(QuickDropSettingsPayload {
+            accept_cross_account_from: policy,
+        }),
+    ))
+}
+
+/// `PUT /api/account/quick-drop/settings` — update the authenticated user's cross-account Quick Drop policy.
+pub async fn account_quick_drop_put_settings(
+    State(state): State<AppState>,
+    caller: AccountOrAgentCaller,
+    Json(body): Json<QuickDropSettingsPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller_user = state.core.users.find_by_id(caller.user_id).await?;
+    meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
+    let policy = normalize_cross_account_policy(&body.accept_cross_account_from)?;
+    ensure_quick_drop_table(state.core.db.pool()).await?;
+    let now = now_ms_truncated();
+    sqlx::query(
+        "INSERT INTO account_quick_drop_settings (user_id, accept_cross_account_from, updated_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (user_id) DO UPDATE SET
+           accept_cross_account_from = EXCLUDED.accept_cross_account_from,
+           updated_at = EXCLUDED.updated_at",
+    )
+    .bind(caller.user_id.to_hex())
+    .bind(policy)
+    .bind(now)
+    .execute(state.core.db.pool())
+    .await
+    .map_err(map_pg_err)?;
+    Ok((
+        StatusCode::OK,
+        no_store_headers(),
+        Json(QuickDropSettingsPayload {
+            accept_cross_account_from: policy.to_string(),
+        }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QuickDropResolveRecipientRequest {
+    pub recipient_account: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickDropRecipientDeviceView {
+    pub device_id: String,
+    pub display_name: String,
+    pub os_kind: String,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickDropResolveRecipientResponse {
+    pub recipient_user_id: String,
+    pub recipient_label: String,
+    pub devices: Vec<QuickDropRecipientDeviceView>,
+}
+
+/// `POST /api/account/quick-drop/resolve-recipient` — safe, rate-limited, anti-enumeration
+/// cross-account Quick Drop recipient discovery. Returns ONLY online eligible devices
+/// (`{ device_id, display_name, os_kind, online: true }`) with ZERO overlay IPs, ZERO public
+/// IPs, ZERO raw hostnames, and ZERO offline device inventory.
+pub async fn account_quick_drop_resolve_recipient(
+    State(state): State<AppState>,
+    caller: AccountOrAgentCaller,
+    Json(body): Json<QuickDropResolveRecipientRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    let caller_user = state.core.users.find_by_id(caller.user_id).await?;
+    meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
+
+    let sender_is_superadmin = resolve_sender_is_superadmin(&state.core, &caller).await;
+    if !sender_is_superadmin {
+        let key_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        if let Err(retry_after) = quick_drop_resolve_limiter().check(key_ip, &caller.user_id.to_hex()) {
+            let mut headers = no_store_headers();
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                headers.insert(header::RETRY_AFTER, val);
+            }
+            return Ok((
+                StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                Json(serde_json::json!({
+                    "error": "too_many_requests",
+                    "message": "Too many recipient lookup requests; please retry shortly",
+                })),
+            )
+                .into_response());
+        }
+    }
+
+    let unavailable = || ApiError::NotFound(QUICK_DROP_RECIPIENT_UNAVAILABLE_ERR.to_string());
+    let Some(recipient_user) =
+        lookup_user_by_account_identifier(&state.core, &body.recipient_account).await?
+    else {
+        return Err(unavailable());
+    };
+    let Some(recipient_id) = recipient_user.id else {
+        return Err(unavailable());
+    };
+    if !sender_is_superadmin
+        && (recipient_id == caller.user_id
+            || !is_eligible_quick_drop_recipient(
+                state.core.settings.auth.account_approval.enabled,
+                &recipient_user,
+            ))
+    {
+        return Err(unavailable());
+    }
+    if sender_is_superadmin && recipient_user.deleted_at.is_some() {
+        return Err(unavailable());
+    }
+
+    if !sender_is_superadmin {
+        let policy = load_user_cross_account_policy(state.core.db.pool(), recipient_id).await?;
+        let shared = if policy == CROSS_ACCOUNT_POLICY_SHARED_CONTACTS {
+            users_are_shared_contacts(state.core.db.pool(), caller.user_id, recipient_id).await?
+        } else {
+            false
+        };
+        if !allows_cross_account_sender(&policy, false, shared) {
+            return Err(unavailable());
+        }
+    }
+
+    let rows = sqlx::query(
+        "SELECT a.id, a.display_name, a.os, a.status, a.last_seen_at
+         FROM agents a
+         WHERE a.owner_user_id = $1
+           AND a.deleted_at IS NULL
+           AND a.status != 'quarantined'
+           AND ($2 OR (
+               a.is_guest = FALSE
+               AND NOT EXISTS (
+                   SELECT 1 FROM device_invites di
+                   WHERE di.agent_id = a.id
+                     AND (di.state = 'enrolled' OR di.removal_pending = TRUE)
+               )
+           ))
+         ORDER BY a.last_seen_at DESC, a.id ASC",
+    )
+    .bind(recipient_id)
+    .bind(sender_is_superadmin)
+    .fetch_all(state.core.db.pool())
+    .await
+    .map_err(map_pg_err)?;
+
+    let candidate_ids: Vec<ObjectId> = rows
+        .iter()
+        .filter_map(|r| r.try_get::<ObjectId, _>("id").ok())
+        .collect();
+    let redis_fresh: std::collections::HashSet<ObjectId> = if !candidate_ids.is_empty()
+        && let Some(redis) = &state.core.redis_pubsub
+    {
+        let hexes: Vec<String> = candidate_ids.iter().map(|i| i.to_hex()).collect();
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            redis.agent_presence_get_many(&hexes),
+        )
+        .await
+        {
+            Ok(Ok(vals)) => candidate_ids
+                .iter()
+                .copied()
+                .zip(vals)
+                .filter_map(|(id, v)| v.map(|_| id))
+                .collect(),
+            _ => std::collections::HashSet::new(),
+        }
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    let now = now_ms_truncated();
+    #[cfg(feature = "fleet")]
+    let fleet_ref = state.modules.fleet.as_ref();
+
+    let mut devices = Vec::new();
+    for row in rows {
+        let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+        let status: String = row.try_get("status").map_err(map_pg_err)?;
+        let last_seen_at: DbDateTime = row.try_get("last_seen_at").map_err(map_pg_err)?;
+        let hub_online = {
+            #[cfg(feature = "fleet")]
+            {
+                fleet_ref.is_some_and(|f| f.rc_hub.is_agent_online(id))
+            }
+            #[cfg(not(feature = "fleet"))]
+            {
+                false
+            }
+        };
+        let recently_seen = status.eq_ignore_ascii_case("online")
+            && (now.timestamp_millis() - last_seen_at.timestamp_millis()) < 90_000;
+        let online = hub_online || redis_fresh.contains(&id) || recently_seen;
+        if !online {
+            continue;
+        }
+        let disp: Option<String> = row.try_get("display_name").map_err(map_pg_err)?;
+        let os_kind: String = row.try_get("os").map_err(map_pg_err)?;
+        devices.push(QuickDropRecipientDeviceView {
+            device_id: id.to_hex(),
+            display_name: safe_recipient_device_display_name(disp.as_deref(), &os_kind),
+            os_kind,
+            online: true,
+        });
+    }
+
+    if !sender_is_superadmin && devices.is_empty() {
+        return Err(unavailable());
+    }
+
+    let recipient_label =
+        format_sender_label(&recipient_user.display_name, &recipient_user.username);
+    Ok((
+        StatusCode::OK,
+        no_store_headers(),
+        Json(QuickDropResolveRecipientResponse {
+            recipient_user_id: recipient_id.to_hex(),
+            recipient_label,
+            devices,
+        }),
+    )
+        .into_response())
+}
+
+// ─── Quick Drop Relay (Unified RBAC Capability Matrix + Cross-Account) ───────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QuickDropOfferAuthority {
+    pub is_own_device: bool,
+    pub cross_account: bool,
+    pub requires_receiver_consent: bool,
+    pub superadmin_auto_accept: bool,
+    pub auth_basis: &'static str,
+}
+
+/// Pure server-authoritative offer authority matrix:
+/// 1. Platform Superadmin (`sender_is_superadmin == true`): ALWAYS auto-accepted without
+///    confirmation (`superadmin_auto_accept = true`, `requires_receiver_consent = false`)!
+/// 2. Own device (`sender_user_id == target_owner_user_id`): own-account drop.
+/// 3. Ordinary cross-account sender (`has_share_grant || cross_account_policy_allows`):
+///    ALWAYS forces `requires_receiver_consent = true`, `superadmin_auto_accept = false`!
+/// 4. Denied otherwise (`403 Forbidden`).
+pub(crate) fn resolve_offer_authority(
+    sender_user_id: ObjectId,
+    target_owner_user_id: ObjectId,
+    sender_is_superadmin: bool,
+    has_share_grant: bool,
+    cross_account_policy_allows: bool,
+) -> Result<QuickDropOfferAuthority, ApiError> {
+    let cross_account = sender_user_id != target_owner_user_id;
+    if !cross_account {
+        return Ok(QuickDropOfferAuthority {
+            is_own_device: true,
+            cross_account: false,
+            requires_receiver_consent: false,
+            superadmin_auto_accept: false,
+            auth_basis: "owner",
+        });
+    }
+    if sender_is_superadmin {
+        return Ok(QuickDropOfferAuthority {
+            is_own_device: false,
+            cross_account: true,
+            requires_receiver_consent: false,
+            superadmin_auto_accept: true,
+            auth_basis: "superadmin",
+        });
+    }
+    if has_share_grant {
+        return Ok(QuickDropOfferAuthority {
+            is_own_device: false,
+            cross_account: true,
+            requires_receiver_consent: true,
+            superadmin_auto_accept: false,
+            auth_basis: "share_grant",
+        });
+    }
+    if cross_account_policy_allows {
+        return Ok(QuickDropOfferAuthority {
+            is_own_device: false,
+            cross_account: true,
+            requires_receiver_consent: true,
+            superadmin_auto_accept: false,
+            auth_basis: "cross_account",
+        });
+    }
+    Err(ApiError::Forbidden(
+        "Quick Drop denied: recipient does not accept cross-account Quick Drop from your account"
+            .into(),
+    ))
+}
+
+/// Strict per-action authorization matrix for every follow-up Quick Drop action:
+/// - `chunk` / `complete`: ONLY `sender_user_id` (or Platform Superadmin);
+/// - `accept` / `reject`: ONLY `target_owner_user_id` (or the target receiver daemon);
+/// - `cancel`: `sender_user_id` OR `target_owner_user_id` (or target daemon / superadmin);
+/// - `status`: `sender_user_id` OR `target_owner_user_id` (or target daemon / superadmin;
+///   `status = "completed"` is additionally restricted strictly to receiver actor);
+/// - `offer` (retry): ONLY `sender_user_id` (or Platform Superadmin).
+pub(crate) fn authorize_quick_drop_action(
+    action: &str,
+    tracked: &TrackedQuickDropTransfer,
+    caller_user_id: ObjectId,
+    caller_device_id: Option<ObjectId>,
+    is_agent_token: bool,
+    is_superadmin: bool,
+) -> Result<(), ApiError> {
+    let is_sender = caller_user_id == tracked.sender_user_id;
+    let is_recipient = caller_user_id == tracked.target_owner_user_id
+        || (is_agent_token && caller_device_id == Some(tracked.target_device_id));
+    let allowed = match action {
+        "offer" | "chunk" | "complete" => is_sender || is_superadmin,
+        "accept" | "reject" => is_recipient,
+        "cancel" | "status" => is_sender || is_recipient || is_superadmin,
+        _ => false,
+    };
+    if !allowed {
+        return Err(ApiError::Forbidden(format!(
+            "Quick Drop action `{action}` is not authorized for this account"
+        )));
+    }
+    Ok(())
+}
+
+/// Pure validation for sender `action = "complete"`:
+/// - Requires existing transfer matching `target_device_id`;
+/// - Rejects non-accepted cross-account transfers fail-closed (`409 Conflict`);
+/// - Rejects terminal non-completed transfers (`409 Conflict`);
+/// - Rejects pending chunks or incomplete byte counts (`400 BadRequest`).
+pub(crate) fn validate_complete_transition(
+    existing: Option<&TrackedQuickDropTransfer>,
+    target_device_id: ObjectId,
+) -> Result<(), ApiError> {
+    let Some(cur) = existing else {
+        return Err(ApiError::NotFound("Quick Drop transfer not found".into()));
+    };
+    if cur.target_device_id != target_device_id {
+        return Err(ApiError::Forbidden(
+            "target_device_id does not match tracked transfer".into(),
+        ));
+    }
+    if cur.status == "completed" {
+        return Ok(());
+    }
+    if is_terminal_quick_drop_status(&cur.status) {
+        return Err(ApiError::Conflict(format!(
+            "Quick Drop transfer is already in terminal state `{}`",
+            cur.status
+        )));
+    }
+    if cur.status == "awaiting_accept"
+        || (cur.cross_account && !cur.superadmin_auto_accept && cur.status != "sending")
+    {
+        return Err(ApiError::Conflict(
+            "Cross-account Quick Drop requires explicit recipient acceptance before completion"
+                .into(),
+        ));
+    }
+    if !cur.pending_chunks.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "Cannot signal Quick Drop completion: {} chunk(s) still pending",
+            cur.pending_chunks.len()
+        )));
+    }
+    if cur.bytes_sent != cur.bytes_total {
+        return Err(ApiError::BadRequest(format!(
+            "Cannot signal Quick Drop completion: bytes_sent ({}) != bytes_total ({})",
+            cur.bytes_sent, cur.bytes_total
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct QuickDropRelayRequest {
-    /// Lifecycle action: `"offer"` (default), `"chunk"`, `"accept"`, `"reject"`,
+    /// Lifecycle action: `"offer"` (default), `"chunk"`, `"complete"`, `"accept"`, `"reject"`,
     /// `"respond"` (paired with `accept: bool`), `"cancel"`, or `"status"`.
     #[serde(default, alias = "signal_type")]
     pub action: Option<String>,
@@ -3348,9 +4019,13 @@ pub struct QuickDropRelayRequest {
     pub source_device_id: Option<String>,
     #[serde(default)]
     pub source_device_name: Option<String>,
-    /// Required for `"offer"`; optional for follow-up actions (`"chunk"`, `"accept"`,
-    /// `"reject"`, `"respond"`, `"cancel"`, `"status"`) where it is resolved from the
-    /// tracked transfer while strictly enforcing ownership / RBAC.
+    /// Optional recipient MeshHarbor username or email for cross-account Quick Drop
+    /// (`"隔空传书"`). Verified against `target_device_id`'s owner on the server.
+    #[serde(default)]
+    pub recipient_account: Option<String>,
+    /// Required for `"offer"`; optional for follow-up actions (`"chunk"`, `"complete"`,
+    /// `"accept"`, `"reject"`, `"respond"`, `"cancel"`, `"status"`) where it is resolved
+    /// from the tracked transfer while strictly enforcing ownership / RBAC.
     #[serde(default)]
     pub target_device_id: Option<String>,
     /// Required (`"text"` or `"file"`) for `"offer"`; optional for follow-up actions
@@ -3389,11 +4064,13 @@ pub struct QuickDropRelayRequest {
     pub bytes_sent: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
-    /// Strictly Super-Admin (`trusted_superadmin_home`) option allowing immediate
-    /// delivery without receiver consent prompt on managed/guest targets. Ignored
-    /// for all non-superadmin callers.
+    /// Ignored for ALL non-superadmin callers; server computes `superadmin_auto_accept`
+    /// exclusively from verified Platform Superadmin identity.
     #[serde(default)]
     pub auto_accept: bool,
+    /// Client-supplied spoofed field is strictly ignored/overwritten by the server.
+    #[serde(default)]
+    pub superadmin_auto_accept: bool,
 }
 
 /// Strictly validate action-scoped payload fields on `POST /api/account/quick-drop/relay`
@@ -3461,6 +4138,8 @@ fn build_quick_drop_signal_payload(
     source_device_id: &str,
     source_device_name: &str,
     sender_user_id: ObjectId,
+    sender_label: &str,
+    target_owner_user_id: ObjectId,
     is_own_device: bool,
     auth_basis: &str,
     kind: &str,
@@ -3469,6 +4148,7 @@ fn build_quick_drop_signal_payload(
     superadmin_auto_accept: bool,
     body: &QuickDropRelayRequest,
 ) -> serde_json::Value {
+    let cross_account = sender_user_id != target_owner_user_id;
     let mut signal_payload = serde_json::json!({
         "signal_type": action,
         "action": action,
@@ -3476,8 +4156,12 @@ fn build_quick_drop_signal_payload(
         "source_device_id": source_device_id,
         "source_device_name": source_device_name,
         "sender_user_id": sender_user_id.to_hex(),
-        "is_own_device": is_own_device,
+        "sender_label": sender_label,
+        "target_owner_user_id": target_owner_user_id.to_hex(),
+        "cross_account": cross_account,
+        "is_own_device": is_own_device && !cross_account,
         "auth_basis": auth_basis,
+        "superadmin_auto_accept": superadmin_auto_accept,
         "kind": kind,
         "file_name": body.file_name,
         "text_preview": body.text_preview,
@@ -3563,10 +4247,8 @@ pub async fn account_quick_drop_relay(
     let caller_user = state.core.users.find_by_id(caller.user_id).await?;
     meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
 
-    let is_superadmin = !caller.is_agent_token
-        && grants::platform::trusted_superadmin_home(&state.core, caller.user_id)
-            .await
-            .is_some();
+    let is_superadmin = resolve_sender_is_superadmin(&state.core, &caller).await;
+    let sender_label = format_sender_label(&caller_user.display_name, &caller_user.username);
 
     let requested_tid = body
         .transfer_id
@@ -3589,17 +4271,25 @@ pub async fn account_quick_drop_relay(
         None => None,
     };
 
-    if let Some(ref tracked) = existing_tracked
-        && !QuickDropTransferTracker::can_access(
+    if let Some(ref tracked) = existing_tracked {
+        if !QuickDropTransferTracker::can_access(
             tracked,
             caller.user_id,
             caller.source_device_id,
             is_superadmin,
-        )
-    {
-        return Err(ApiError::Forbidden(
-            "Quick Drop denied: transfer belongs to another account".into(),
-        ));
+        ) {
+            return Err(ApiError::Forbidden(
+                "Quick Drop denied: transfer belongs to another account".into(),
+            ));
+        }
+        authorize_quick_drop_action(
+            action,
+            tracked,
+            caller.user_id,
+            caller.source_device_id,
+            caller.is_agent_token,
+            is_superadmin,
+        )?;
     }
 
     let target_id = match body
@@ -3672,6 +4362,7 @@ pub async fn account_quick_drop_relay(
     let deleted_at: Option<DbDateTime> = target_row.try_get("deleted_at").map_err(map_pg_err)?;
     let status: String = target_row.try_get("status").map_err(map_pg_err)?;
     let target_owner: ObjectId = target_row.try_get("owner_user_id").map_err(map_pg_err)?;
+    let target_is_guest: bool = target_row.try_get("is_guest").map_err(map_pg_err)?;
 
     if deleted_at.is_some() || (!is_superadmin && status.eq_ignore_ascii_case("quarantined")) {
         return Err(ApiError::Forbidden("Target device is unavailable".into()));
@@ -3681,56 +4372,249 @@ pub async fn account_quick_drop_relay(
         && caller.source_device_id == Some(target_id)
         && matches!(action, "accept" | "reject" | "cancel" | "status");
 
-    let (is_own_device, requires_receiver_consent, auth_basis, superadmin_auto_accept) =
-        if is_target_receiver_daemon {
-            (target_owner == caller.user_id, false, "receiver_daemon", false)
-        } else if target_owner == caller.user_id {
-            (true, false, "owner", false)
-        } else if is_superadmin {
-            let auto_acc = body.auto_accept;
-            tracing::info!(
-                operator = %caller.user_id,
-                target_device = %target_id,
-                target_owner = %target_owner,
-                action,
-                auto_accept = auto_acc,
-                "platform superadmin: authorized cross-account Quick Drop relay"
-            );
-            (false, !auto_acc, "superadmin", auto_acc)
-        } else {
-            // Check live non-revoked, non-expired share grant with `files_write` permission!
-            let share_row = sqlx::query(
-                "SELECT id FROM device_share_grants
-                 WHERE device_id = $1
-                   AND recipient_user_id = $2
-                   AND revoked_at IS NULL
-                   AND expires_at > $3
-                 LIMIT 1",
-            )
-            .bind(target_id)
-            .bind(caller.user_id)
-            .bind(now_ms_truncated())
-            .fetch_optional(state.core.db.pool())
-            .await
-            .map_err(map_pg_err)?;
-            let Some(row) = share_row else {
-                return Err(ApiError::Forbidden(
-                    "Quick Drop denied: no ownership or live files_write share grant for target device"
-                        .into(),
+    let authority = if let Some(ref tracked) = existing_tracked
+        && action != "offer"
+    {
+        // Follow-up action already strictly authorized by `authorize_quick_drop_action` above!
+        QuickDropOfferAuthority {
+            is_own_device: !tracked.cross_account,
+            cross_account: tracked.cross_account,
+            requires_receiver_consent: tracked.cross_account && !tracked.superadmin_auto_accept,
+            superadmin_auto_accept: tracked.superadmin_auto_accept,
+            auth_basis: if tracked.superadmin_auto_accept {
+                "superadmin"
+            } else if is_target_receiver_daemon {
+                "receiver_daemon"
+            } else if tracked.cross_account {
+                "cross_account"
+            } else {
+                "owner"
+            },
+        }
+    } else if action != "offer" {
+        // Reject/cancel on a transfer not yet in PG: enforce recipient-only for reject and
+        // participant-only for cancel.
+        if action == "reject" && caller.user_id != target_owner && !is_target_receiver_daemon {
+            return Err(ApiError::Forbidden(
+                "Quick Drop reject is only authorized for the recipient".into(),
+            ));
+        }
+        if action == "cancel"
+            && caller.user_id != target_owner
+            && !is_target_receiver_daemon
+            && !is_superadmin
+        {
+            return Err(ApiError::Forbidden(
+                "Quick Drop cancel is not authorized for this account".into(),
+            ));
+        }
+        if matches!(action, "chunk" | "complete" | "accept" | "status") {
+            return Err(ApiError::NotFound("Quick Drop transfer not found".into()));
+        }
+        QuickDropOfferAuthority {
+            is_own_device: caller.user_id == target_owner,
+            cross_account: caller.user_id != target_owner,
+            requires_receiver_consent: caller.user_id != target_owner && !is_superadmin,
+            superadmin_auto_accept: is_superadmin && caller.user_id != target_owner,
+            auth_basis: if is_target_receiver_daemon {
+                "receiver_daemon"
+            } else if is_superadmin {
+                "superadmin"
+            } else if caller.user_id == target_owner {
+                "owner"
+            } else {
+                "cross_account"
+            },
+        }
+    } else if target_owner == caller.user_id {
+        resolve_offer_authority(caller.user_id, target_owner, is_superadmin, false, false)?
+    } else if is_superadmin {
+        if let Some(ref acct) = body.recipient_account
+            && !acct.trim().is_empty()
+        {
+            let matched = lookup_user_by_account_identifier(&state.core, acct).await?;
+            if matched.and_then(|u| u.id) != Some(target_owner) {
+                return Err(ApiError::BadRequest(
+                    "recipient_account does not match target_device_id owner".into(),
                 ));
-            };
+            }
+        }
+        tracing::info!(
+            operator = %caller.user_id,
+            target_device = %target_id,
+            target_owner = %target_owner,
+            action,
+            "platform superadmin: authorized cross-account Quick Drop relay with automatic acceptance"
+        );
+        resolve_offer_authority(caller.user_id, target_owner, true, false, true)?
+    } else {
+        // Ordinary cross-account offer:
+        // 1. If recipient_account was provided, verify it matches target_owner (no account/device mismatch).
+        if let Some(ref acct) = body.recipient_account
+            && !acct.trim().is_empty()
+        {
+            let matched = lookup_user_by_account_identifier(&state.core, acct).await?;
+            if matched.and_then(|u| u.id) != Some(target_owner) {
+                return Err(ApiError::Forbidden(
+                    QUICK_DROP_RECIPIENT_UNAVAILABLE_ERR.to_string(),
+                ));
+            }
+        }
+        // 2. Check existing live `files_write` device share grant first.
+        let share_row = sqlx::query(
+            "SELECT id FROM device_share_grants
+             WHERE device_id = $1
+               AND recipient_user_id = $2
+               AND revoked_at IS NULL
+               AND expires_at > $3
+             LIMIT 1",
+        )
+        .bind(target_id)
+        .bind(caller.user_id)
+        .bind(now_ms_truncated())
+        .fetch_optional(state.core.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let mut has_share_grant = false;
+        if let Some(row) = share_row {
             let grant_id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
-            let _access = meshharbor_core::device_share::authorize_grant(
+            if meshharbor_core::device_share::authorize_grant(
                 &state.core,
                 caller.user_id,
                 grant_id,
                 DeviceShareOperation::FilesWrite,
             )
-            .await?;
-            (false, true, "share_grant", false)
-        };
+            .await
+            .is_ok()
+            {
+                has_share_grant = true;
+            }
+        }
+        // 3. Otherwise evaluate recipient's cross-account Quick Drop policy (non-guest permanent device).
+        let mut cross_account_allowed = false;
+        if !has_share_grant && !target_is_guest {
+            let is_temp_invite: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM device_invites
+                     WHERE agent_id = $1 AND (state = 'enrolled' OR removal_pending = TRUE)
+                 )",
+            )
+            .bind(target_id)
+            .fetch_one(state.core.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+            if !is_temp_invite
+                && let Ok(recipient_user) = state.core.users.find_by_id(target_owner).await
+                && is_eligible_quick_drop_recipient(
+                    state.core.settings.auth.account_approval.enabled,
+                    &recipient_user,
+                )
+            {
+                let policy =
+                    load_user_cross_account_policy(state.core.db.pool(), target_owner).await?;
+                let shared = if policy == CROSS_ACCOUNT_POLICY_SHARED_CONTACTS {
+                    users_are_shared_contacts(state.core.db.pool(), caller.user_id, target_owner)
+                        .await?
+                } else {
+                    false
+                };
+                cross_account_allowed = allows_cross_account_sender(&policy, false, shared);
+            }
+        }
+        resolve_offer_authority(
+            caller.user_id,
+            target_owner,
+            false,
+            has_share_grant,
+            cross_account_allowed,
+        )?
+    };
+    let (is_own_device, requires_receiver_consent, auth_basis, superadmin_auto_accept) = (
+        authority.is_own_device,
+        authority.requires_receiver_consent,
+        authority.auth_basis,
+        authority.superadmin_auto_accept,
+    );
+    let cross_account = authority.cross_account;
 
     let transfer_id = requested_tid.unwrap_or_else(|| ObjectId::new().to_hex());
+
+    // Handle sender-signaled `action = "complete"` after validating byte parity & acceptance.
+    if action == "complete" {
+        let current = load_quick_drop_transfer_pg(state.core.db.pool(), &transfer_id, now_ms).await?;
+        validate_complete_transition(current.as_ref(), target_id)?;
+        let cur = current.expect("validated existing transfer for complete");
+        let source_device_id = caller
+            .source_device_id
+            .map(|i| i.to_hex())
+            .or_else(|| body.source_device_id.clone())
+            .unwrap_or_default();
+        let source_device_name = caller
+            .source_device_name
+            .or_else(|| body.source_device_name.clone())
+            .unwrap_or_else(|| caller_user.display_name.clone());
+        let effective_label = cur.sender_label.as_deref().unwrap_or(&sender_label);
+        let signal_payload = build_quick_drop_signal_payload(
+            "complete",
+            &transfer_id,
+            &source_device_id,
+            &source_device_name,
+            cur.sender_user_id,
+            effective_label,
+            cur.target_owner_user_id,
+            !cur.cross_account,
+            auth_basis,
+            &cur.kind,
+            cur.bytes_total,
+            None,
+            cur.superadmin_auto_accept,
+            &body,
+        );
+        let mut delivered_local = false;
+        let mut cluster_publish: Result<bool, String> = Ok(false);
+        #[cfg(feature = "fleet")]
+        if let Some(fleet) = state.modules.fleet.as_ref() {
+            delivered_local = fleet
+                .rc_hub
+                .send_quick_drop_to_agent(target_id, signal_payload.clone());
+            if !delivered_local {
+                cluster_publish = meshharbor_mod_fleet::ctrl::publish_rc_ctrl_strict(
+                    &state.core,
+                    "quick_drop_signal",
+                    serde_json::json!({
+                        "target_agent_id": target_id.to_hex(),
+                        "payload": signal_payload,
+                    }),
+                )
+                .await
+                .map_err(|e| format!("cluster publish failed: {e}"));
+            }
+        }
+        let delivery = resolve_quick_drop_delivery(delivered_local, cluster_publish);
+        let (http_status, ok_flag) = if delivery.publish_error.is_some() {
+            (StatusCode::SERVICE_UNAVAILABLE, false)
+        } else {
+            (StatusCode::OK, true)
+        };
+        return Ok((
+            http_status,
+            Json(serde_json::json!({
+                "ok": ok_flag,
+                "transfer_id": cur.transfer_id,
+                "delivered": delivery.delivered,
+                "status": cur.status,
+                "bytes_sent": cur.bytes_sent,
+                "bytes_total": cur.bytes_total,
+                "error": delivery.publish_error.or(cur.error),
+                "updated_at_ms": cur.updated_at_ms,
+                "authorized": true,
+                "cross_account": cur.cross_account,
+                "sender_label": effective_label,
+                "superadmin_auto_accept": cur.superadmin_auto_accept,
+                "delivery_status": delivery.delivery_status,
+            })),
+        ));
+    }
 
     // Handle authoritative status update atomically in PostgreSQL (and local mirror).
     if action == "status" {
@@ -3844,6 +4728,10 @@ pub async fn account_quick_drop_relay(
     let body_error = body.error.clone();
     let transfer_id_for_log = transfer_id.clone();
 
+    let effective_sender_label = existing_tracked
+        .as_ref()
+        .and_then(|t| t.sender_label.clone())
+        .unwrap_or_else(|| sender_label.clone());
     let (tracked_rec, delivery) = execute_quick_drop_reserved_dispatch_pg(
         state.core.db.pool(),
         action,
@@ -3855,7 +4743,9 @@ pub async fn account_quick_drop_relay(
                 &transfer_id,
                 &source_device_id,
                 &source_device_name,
-                caller.user_id,
+                reserved.sender_user_id,
+                &effective_sender_label,
+                reserved.target_owner_user_id,
                 is_own_device,
                 auth_basis,
                 &kind,
@@ -3902,6 +4792,23 @@ pub async fn account_quick_drop_relay(
     )
     .await?;
 
+    if action == "offer" {
+        let _ = sqlx::query(
+            "UPDATE quick_drop_transfers
+             SET sender_label = COALESCE(sender_label, $2),
+                 superadmin_auto_accept = $3,
+                 cross_account = $4
+             WHERE transfer_id = $1 AND generation = $5",
+        )
+        .bind(&transfer_id)
+        .bind(&effective_sender_label)
+        .bind(superadmin_auto_accept)
+        .bind(cross_account)
+        .bind(tracked_rec.generation)
+        .execute(state.core.db.pool())
+        .await;
+    }
+
     let (http_status, ok_flag) = if delivery.publish_error.is_some() {
         (StatusCode::SERVICE_UNAVAILABLE, false)
     } else if action == "chunk" && !delivery.delivered {
@@ -3924,6 +4831,9 @@ pub async fn account_quick_drop_relay(
             "updated_at_ms": tracked_rec.updated_at_ms,
             "authorized": true,
             "is_own_device": is_own_device,
+            "cross_account": cross_account,
+            "sender_label": effective_sender_label,
+            "superadmin_auto_accept": superadmin_auto_accept,
             "requires_receiver_consent": requires_receiver_consent,
             "target_online": delivery.delivered_local,
             "delivered_local": delivery.delivered_local,
@@ -3948,10 +4858,7 @@ pub async fn account_quick_drop_status(
     }
     let caller_user = state.core.users.find_by_id(caller.user_id).await?;
     meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
-    let is_superadmin = !caller.is_agent_token
-        && grants::platform::trusted_superadmin_home(&state.core, caller.user_id)
-            .await
-            .is_some();
+    let is_superadmin = resolve_sender_is_superadmin(&state.core, &caller).await;
     let now_ms = now_ms_truncated().timestamp_millis();
     let rec = load_quick_drop_transfer_pg(state.core.db.pool(), tid, now_ms).await?;
     let Some(rec) = rec else {
@@ -3974,6 +4881,9 @@ pub async fn account_quick_drop_status(
             "status": rec.status,
             "bytes_sent": rec.bytes_sent,
             "bytes_total": rec.bytes_total,
+            "cross_account": rec.cross_account,
+            "sender_label": rec.sender_label,
+            "superadmin_auto_accept": rec.superadmin_auto_accept,
             "error": rec.error,
             "updated_at_ms": rec.updated_at_ms,
         })),
@@ -4742,6 +5652,9 @@ mod tests {
             target_device_id: target_dev,
             target_owner_user_id: target_owner,
             sender_user_id: sender,
+            cross_account: true,
+            superadmin_auto_accept: false,
+            sender_label: None,
             kind: "file".into(),
             payload_mode: "chunked".into(),
             status: "sending".into(),
@@ -4779,6 +5692,9 @@ mod tests {
                     target_device_id: target_dev,
                     target_owner_user_id: target_owner,
                     sender_user_id: sender,
+                    cross_account: true,
+                    superadmin_auto_accept: false,
+                    sender_label: None,
                     kind: "file".into(),
                     payload_mode: "chunked".into(),
                     status: "awaiting_accept".into(),
@@ -4856,6 +5772,9 @@ mod tests {
                     target_device_id: target_dev,
                     target_owner_user_id: target_owner,
                     sender_user_id: sender,
+                    cross_account: true,
+                    superadmin_auto_accept: false,
+                    sender_label: None,
                     kind: "file".into(),
                     payload_mode: "chunked".into(),
                     status: "sending".into(),
@@ -4889,6 +5808,9 @@ mod tests {
                     target_device_id: target_dev,
                     target_owner_user_id: target_owner,
                     sender_user_id: sender,
+                    cross_account: true,
+                    superadmin_auto_accept: false,
+                    sender_label: None,
                     kind: "file".into(),
                     payload_mode: "chunked".into(),
                     status: "queued".into(),
@@ -6235,6 +7157,9 @@ mod tests {
                 target_device_id: target_dev,
                 target_owner_user_id: owner,
                 sender_user_id: sender,
+                cross_account: true,
+                superadmin_auto_accept: false,
+                sender_label: None,
                 kind: "file".into(),
                 payload_mode: "inline".into(),
                 status: "completed".into(),
@@ -6870,6 +7795,9 @@ mod tests {
                     target_device_id: dev,
                     target_owner_user_id: owner,
                     sender_user_id: sender,
+                    cross_account: true,
+                    superadmin_auto_accept: false,
+                    sender_label: None,
                     kind: "file".into(),
                     payload_mode: "inline".into(),
                     status: "cancelled".into(),
@@ -7081,6 +8009,9 @@ mod tests {
                 target_device_id: dev,
                 target_owner_user_id: owner,
                 sender_user_id: sender,
+                cross_account: true,
+                superadmin_auto_accept: false,
+                sender_label: None,
                 kind: "file".into(),
                 payload_mode: "chunked".into(),
                 status: status.into(),
@@ -8176,6 +9107,8 @@ mod tests {
             "src-1",
             "Dev",
             sender,
+            "@sender",
+            sender,
             true,
             "owner",
             "file",
@@ -8195,6 +9128,8 @@ mod tests {
             "src-1",
             "Dev",
             sender,
+            "@sender",
+            sender,
             true,
             "owner",
             "file",
@@ -8213,6 +9148,8 @@ mod tests {
                 "tx-fwd-1",
                 "src-1",
                 "Dev",
+                sender,
+                "@sender",
                 sender,
                 true,
                 "owner",
@@ -8248,6 +9185,9 @@ mod tests {
                 target_device_id: dev,
                 target_owner_user_id: owner,
                 sender_user_id: sender,
+                cross_account: true,
+                superadmin_auto_accept: false,
+                sender_label: None,
                 kind: "file".into(),
                 payload_mode: "chunked".into(),
                 status: status.into(),
@@ -8696,5 +9636,272 @@ mod tests {
                 .is_none(),
             "expired PG row must not enter mirror via stale now_ms"
         );
+    }
+
+    #[test]
+    fn cross_account_quick_drop_enforces_consent_action_rbac_and_superadmin_sovereignty() {
+        let alice = ObjectId::new();
+        let bob = ObjectId::new();
+        let charlie = ObjectId::new();
+        let superadmin = ObjectId::new();
+        let bob_dev = ObjectId::new();
+        let now_ms = 1_760_000_000_000_i64;
+
+        // 1. Recipient policy matrix + Superadmin unconditional override.
+        assert!(!allows_cross_account_sender("none", false, true));
+        assert!(allows_cross_account_sender("none", true, false));
+        assert!(!allows_cross_account_sender("shared_contacts", false, false));
+        assert!(allows_cross_account_sender("shared_contacts", false, true));
+        assert!(allows_cross_account_sender("shared_contacts", true, false));
+        assert!(allows_cross_account_sender("anyone_with_confirm", false, false));
+        assert!(!allows_cross_account_sender("unknown_policy", false, true));
+        assert!(normalize_cross_account_policy("auto_accept").is_err());
+
+        // Safe recipient display name NEVER exposes hostnames.
+        assert_eq!(
+            safe_recipient_device_display_name(Some("Bob's Studio"), "macos"),
+            "Bob's Studio"
+        );
+        assert_eq!(safe_recipient_device_display_name(None, "macos"), "Mac Device");
+        assert_eq!(safe_recipient_device_display_name(Some("  "), "windows"), "Windows Device");
+        assert_eq!(format_sender_label("Alice Lin", "alice"), "Alice Lin (@alice)");
+        assert_eq!(format_sender_label("alice", "alice"), "@alice");
+
+        // 2. Ordinary cross-account sender CANNOT spoof `superadmin_auto_accept` or `auto_accept`!
+        let spoofed_req: QuickDropRelayRequest = serde_json::from_str(
+            r#"{"action":"offer","target_device_id":"507f1f77bcf86cd799439022","kind":"file","bytes_total":1024,"auto_accept":true,"superadmin_auto_accept":true}"#,
+        )
+        .unwrap();
+        assert!(spoofed_req.auto_accept);
+        assert!(spoofed_req.superadmin_auto_accept);
+        let ordinary_auth = resolve_offer_authority(alice, bob, false, false, true).unwrap();
+        assert!(ordinary_auth.cross_account);
+        assert!(!ordinary_auth.is_own_device);
+        assert!(ordinary_auth.requires_receiver_consent);
+        assert!(!ordinary_auth.superadmin_auto_accept);
+        assert_eq!(ordinary_auth.auth_basis, "cross_account");
+
+        let ordinary_sig = build_quick_drop_signal_payload(
+            "offer",
+            "tx-cross-1",
+            "dev-alice",
+            "Alice Mac",
+            alice,
+            "Alice (@alice)",
+            bob,
+            ordinary_auth.is_own_device,
+            ordinary_auth.auth_basis,
+            "file",
+            1024,
+            None,
+            ordinary_auth.superadmin_auto_accept,
+            &spoofed_req,
+        );
+        assert_eq!(ordinary_sig["cross_account"], serde_json::json!(true));
+        assert_eq!(ordinary_sig["is_own_device"], serde_json::json!(false));
+        assert_eq!(ordinary_sig["superadmin_auto_accept"], serde_json::json!(false));
+        assert!(ordinary_sig.get("auto_accept").is_none());
+        assert_eq!(ordinary_sig["sender_label"], serde_json::json!("Alice (@alice)"));
+
+        // 3. Ordinary cross-account state machine: MUST NOT allow chunk/complete before recipient accept!
+        let mut tracker = QuickDropTransferTracker::default();
+        let offered = tracker
+            .apply_transition_atomic(&QuickDropTransition::Offer {
+                transfer_id: "tx-cross-1".into(),
+                target_device_id: bob_dev,
+                target_owner_user_id: bob,
+                sender_user_id: alice,
+                kind: "file".into(),
+                bytes_total: 1024,
+                inline_decoded_len: None,
+                is_chunked: true,
+                requires_receiver_consent: ordinary_auth.requires_receiver_consent,
+                delivered: true,
+                error: None,
+                now_ms,
+            })
+            .unwrap();
+        assert_eq!(offered.status, "awaiting_accept");
+        assert!(offered.cross_account);
+        assert!(!offered.superadmin_auto_accept);
+
+        // Per-action RBAC:
+        // - Sender CANNOT accept or reject!
+        assert!(matches!(
+            authorize_quick_drop_action("accept", &offered, alice, None, false, false),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            authorize_quick_drop_action("reject", &offered, alice, None, false, false),
+            Err(ApiError::Forbidden(_))
+        ));
+        // - Third party Charlie CANNOT perform ANY action!
+        for act in ["chunk", "complete", "accept", "reject", "cancel", "status"] {
+            assert!(
+                matches!(
+                    authorize_quick_drop_action(act, &offered, charlie, None, false, false),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "stranger must be forbidden from action {act}"
+            );
+        }
+        // - Recipient Bob CANNOT inject chunks or complete!
+        assert!(matches!(
+            authorize_quick_drop_action("chunk", &offered, bob, None, false, false),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            authorize_quick_drop_action("complete", &offered, bob, None, false, false),
+            Err(ApiError::Forbidden(_))
+        ));
+        // - Recipient Bob CAN accept, reject, and cancel; Sender Alice CAN chunk, complete, cancel!
+        assert!(authorize_quick_drop_action("accept", &offered, bob, None, false, false).is_ok());
+        assert!(authorize_quick_drop_action("reject", &offered, bob, None, false, false).is_ok());
+        assert!(authorize_quick_drop_action("cancel", &offered, bob, None, false, false).is_ok());
+        assert!(authorize_quick_drop_action("cancel", &offered, alice, None, false, false).is_ok());
+        assert!(authorize_quick_drop_action("chunk", &offered, alice, None, false, false).is_ok());
+        assert!(authorize_quick_drop_action("complete", &offered, alice, None, false, false).is_ok());
+
+        // - Chunk & complete MUST fail closed before Bob accepts!
+        assert!(matches!(
+            tracker.apply_transition_atomic(&QuickDropTransition::Chunk {
+                transfer_id: "tx-cross-1".into(),
+                target_device_id: bob_dev,
+                decoded_len: 512,
+                bytes_total: 1024,
+                chunk_index: Some(0),
+                total_chunks: Some(2),
+                offset: Some(0),
+                delivered: true,
+                error: None,
+                now_ms: now_ms + 1,
+            }),
+            Err(ApiError::Conflict(_))
+        ));
+        assert!(matches!(
+            validate_complete_transition(Some(&offered), bob_dev),
+            Err(ApiError::Conflict(_))
+        ));
+
+        // - After Bob accepts -> `sending` -> Alice streams chunks & signals complete!
+        let accepted = tracker
+            .apply_transition_atomic(&QuickDropTransition::Accept {
+                transfer_id: "tx-cross-1".into(),
+                target_device_id: bob_dev,
+                delivered: true,
+                error: None,
+                now_ms: now_ms + 2,
+            })
+            .unwrap();
+        assert_eq!(accepted.status, "sending");
+
+        let c0 = tracker
+            .apply_transition_atomic(&QuickDropTransition::Chunk {
+                transfer_id: "tx-cross-1".into(),
+                target_device_id: bob_dev,
+                decoded_len: 512,
+                bytes_total: 1024,
+                chunk_index: Some(0),
+                total_chunks: Some(2),
+                offset: Some(0),
+                delivered: true,
+                error: None,
+                now_ms: now_ms + 3,
+            })
+            .unwrap();
+        assert_eq!(c0.bytes_sent, 512);
+        // Incomplete bytes cannot signal complete yet (400).
+        assert!(matches!(
+            validate_complete_transition(Some(&c0), bob_dev),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        let c1 = tracker
+            .apply_transition_atomic(&QuickDropTransition::Chunk {
+                transfer_id: "tx-cross-1".into(),
+                target_device_id: bob_dev,
+                decoded_len: 512,
+                bytes_total: 1024,
+                chunk_index: Some(1),
+                total_chunks: Some(2),
+                offset: Some(512),
+                delivered: true,
+                error: None,
+                now_ms: now_ms + 4,
+            })
+            .unwrap();
+        assert_eq!(c1.bytes_sent, 1024);
+        assert!(validate_complete_transition(Some(&c1), bob_dev).is_ok());
+
+        // 4. Verified Platform Superadmin bypasses recipient confirmation and auto-accepts!
+        let sa_auth = resolve_offer_authority(superadmin, bob, true, false, false).unwrap();
+        assert!(sa_auth.cross_account);
+        assert!(!sa_auth.requires_receiver_consent);
+        assert!(sa_auth.superadmin_auto_accept);
+        assert_eq!(sa_auth.auth_basis, "superadmin");
+
+        let sa_sig = build_quick_drop_signal_payload(
+            "offer",
+            "tx-sa-cross-1",
+            "dev-sa",
+            "Admin Console",
+            superadmin,
+            "SuperAdmin (@root)",
+            bob,
+            sa_auth.is_own_device,
+            sa_auth.auth_basis,
+            "file",
+            1024,
+            None,
+            sa_auth.superadmin_auto_accept,
+            &QuickDropRelayRequest::default(),
+        );
+        assert_eq!(sa_sig["auth_basis"], serde_json::json!("superadmin"));
+        assert_eq!(sa_sig["superadmin_auto_accept"], serde_json::json!(true));
+        assert_eq!(sa_sig["auto_accept"], serde_json::json!(true));
+        assert_eq!(sa_sig["cross_account"], serde_json::json!(true));
+
+        let sa_offer = tracker
+            .apply_transition_atomic(&QuickDropTransition::Offer {
+                transfer_id: "tx-sa-cross-1".into(),
+                target_device_id: bob_dev,
+                target_owner_user_id: bob,
+                sender_user_id: superadmin,
+                kind: "file".into(),
+                bytes_total: 1024,
+                inline_decoded_len: None,
+                is_chunked: true,
+                requires_receiver_consent: sa_auth.requires_receiver_consent,
+                delivered: true,
+                error: None,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        assert_eq!(sa_offer.status, "sending");
+        assert!(sa_offer.superadmin_auto_accept);
+        // Superadmin streams chunks immediately without waiting for Bob's accept!
+        let sa_chunk = tracker
+            .apply_transition_atomic(&QuickDropTransition::Chunk {
+                transfer_id: "tx-sa-cross-1".into(),
+                target_device_id: bob_dev,
+                decoded_len: 1024,
+                bytes_total: 1024,
+                chunk_index: Some(0),
+                total_chunks: Some(1),
+                offset: Some(0),
+                delivered: true,
+                error: None,
+                now_ms: now_ms + 11,
+            })
+            .unwrap();
+        assert_eq!(sa_chunk.bytes_sent, 1024);
+        assert!(validate_complete_transition(Some(&sa_chunk), bob_dev).is_ok());
+
+        // 5. Universal Clipboard stays strictly single-account-only!
+        assert!(ensure_clipboard_same_account(alice, alice).is_ok());
+        assert!(matches!(
+            ensure_clipboard_same_account(alice, bob),
+            Err(ApiError::Forbidden(_))
+        ));
     }
 }
