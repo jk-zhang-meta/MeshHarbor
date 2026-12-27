@@ -20,7 +20,10 @@
   <div
     ref="placeholderEl"
     class="mh-gv2-placeholder"
-    :class="{ 'mh-gv2-placeholder--standalone': standaloneFullPage }"
+    :class="{
+      'mh-gv2-placeholder--standalone': standaloneFullPage,
+      'mh-gv2-placeholder--fill': fillContainer && !standaloneFullPage,
+    }"
     :style="placeholderStyle"
   >
     <Teleport to="body" :disabled="standaloneFullPage || !fullPage.isFull.value">
@@ -32,6 +35,7 @@
           {
             'mh-gv2-shell--full': !standaloneFullPage && fullPage.isFull.value,
             'mh-gv2-shell--standalone': standaloneFullPage,
+            'mh-gv2-shell--fill': fillContainer && !isFullLayout,
             'mh-gv2-shell--mobile': isMobile,
             'mh-gv2-shell--tablet': isTablet,
           },
@@ -1558,6 +1562,8 @@ const props = withDefaults(
     syncUrl?: boolean
     /** Render permanently in full-page layout filling the parent viewport (no expand/exit toggle, no body teleport). */
     standaloneFullPage?: boolean
+    /** Stretch seamlessly to 100% of the parent flex/grid container height while keeping card-mode chrome & Expand teleport. */
+    fillContainer?: boolean
   }>(),
   {
     viewMode: 'devices',
@@ -1584,6 +1590,7 @@ const props = withDefaults(
     datasetTag: 'real',
     syncUrl: false,
     standaloneFullPage: false,
+    fillContainer: false,
   },
 )
 
@@ -1852,7 +1859,7 @@ const resolvedCardHeightCss = computed(() =>
 )
 
 const placeholderStyle = computed(() =>
-  props.standaloneFullPage
+  props.standaloneFullPage || props.fillContainer
     ? {}
     : {
         minHeight: resolvedCardHeightCss.value,
@@ -1860,7 +1867,7 @@ const placeholderStyle = computed(() =>
 )
 
 const shellStyle = computed(() =>
-  isFullLayout.value
+  isFullLayout.value || props.fillContainer
     ? {}
     : {
         height: resolvedCardHeightCss.value,
@@ -4168,8 +4175,11 @@ let initialBackboneFitted = false
 
 function handleResize(): void {
   viewportWidth.value = typeof window !== 'undefined' ? window.innerWidth : 1280
-  measureStageSize()
+  const { width, height } = measureStageSize()
   mapRef.value?.resize()
+  if (styleReady.value && !userManuallyZoomed && !activeSpiderfy.value && width >= 10 && height >= 10) {
+    fitCameraToActiveNodes(false)
+  }
   scheduleFresnelRimSync()
 }
 
@@ -4850,6 +4860,14 @@ defineExpose({
   min-height: 0;
   flex: 1 1 0;
 }
+.mh-gv2-placeholder--fill {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
 .mh-gv2-shell {
   position: relative;
   width: 100%;
@@ -4858,6 +4876,13 @@ defineExpose({
   border: 1px solid var(--mh-hairline, rgba(128, 128, 128, 0.2));
   background: #060b13;
   font-family: var(--mh-font-sans, system-ui, sans-serif);
+}
+.mh-gv2-shell--fill {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
 }
 .mh-gv2-shell--standalone {
   width: 100%;

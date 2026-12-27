@@ -106,7 +106,10 @@
     </div>
 
     <!-- 3D Globe / 2D Fallback Stage -->
-    <div class="dm-globe-stage" :style="{ minHeight: `${height}px` }">
+    <div
+      class="dm-globe-stage"
+      :style="height > 0 ? { minHeight: `${height}px` } : undefined"
+    >
       <div v-if="globeNodes.length === 0 && !loading" class="dm-globe-empty">
         <v-icon size="32" class="text-medium-emphasis mb-2">mdi-earth-off</v-icon>
         <div class="text-body-2 text-medium-emphasis">
@@ -126,6 +129,7 @@
         :show-open-device-action="true"
         :force-fallback="viewMode === 'ring'"
         :height="height"
+        :fill-container="height <= 0"
         :sync-url="false"
         @node-click="onNodeClick"
         @open-device="onOpenDevice"
@@ -213,7 +217,7 @@ const props = withDefaults(
     subtitle?: string
   }>(),
   {
-    height: 430,
+    height: 0,
     title: '',
     subtitle: '',
   },
@@ -542,6 +546,10 @@ onMounted(() => {
 
 <style scoped>
 .dm-globe-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
   border-radius: 16px;
   border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.2));
   background: rgb(var(--v-theme-surface));
@@ -606,10 +614,23 @@ onMounted(() => {
 }
 .dm-globe-stage {
   position: relative;
+  flex: 1 1 auto;
+  min-height: 360px;
   width: 100%;
+  display: flex;
+  flex-direction: column;
   background: rgba(var(--v-theme-surface-variant), 0.18);
 }
+.dm-globe-stage :deep(.mh-globe-root) {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
 .dm-globe-empty {
+  flex: 1 1 auto;
   min-height: 260px;
   display: flex;
   flex-direction: column;
@@ -619,14 +640,17 @@ onMounted(() => {
   padding: 24px;
 }
 .dm-ring-fallback {
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
+  min-height: 0;
 }
 .dm-ring-svg {
   width: 100%;
-  max-width: 390px;
+  max-width: min(100%, 540px);
+  max-height: 100%;
   height: auto;
 }
 .dm-ring-guide {

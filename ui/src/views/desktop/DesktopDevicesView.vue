@@ -51,10 +51,10 @@
     <!-- Optional Globe Map View -->
     <DesktopMeshGlobeCard
       v-if="viewMode === 'map'"
-      :height="460"
+      :height="0"
       :title="tr('设备全球分布', 'Device Map')"
       :subtitle="tr('点击任意设备节点打开详情抽屉', 'Click any device marker to open the inspector')"
-      class="mb-4"
+      class="mb-4 ddv-map-card"
       @select-device="openInspector"
     />
 
@@ -293,6 +293,9 @@ onMounted(() => {
 <style scoped>
 .ddv-root {
   min-width: 0;
+}
+.ddv-map-card {
+  height: clamp(480px, calc(100vh - 270px), 860px);
 }
 .ddv-list-card {
   overflow: hidden;

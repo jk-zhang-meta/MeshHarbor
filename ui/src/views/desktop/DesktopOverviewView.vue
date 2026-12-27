@@ -158,7 +158,7 @@
     <!-- SIGNATURE CENTERPIECE: 3D Interactive Earth Globe + Online Devices Split -->
     <div class="dov-hero-split mb-4" data-testid="desktop-overview-globe-split">
       <DesktopMeshGlobeCard
-        :height="400"
+        :height="0"
         :title="tr('全球设备网络', 'Global Device Network')"
         :subtitle="tr('点击地球上的设备节点可查看详情、发起远程桌面或延迟测速', 'Click any device on the globe to inspect, connect, or ping')"
         @select-device="openInspector"
@@ -372,7 +372,7 @@ const prioritizedDevices = computed(() =>
       if (Boolean(a.is_self) !== Boolean(b.is_self)) return a.is_self ? 1 : -1
       return (a.display_name || a.name).localeCompare(b.display_name || b.name)
     })
-    .slice(0, 12),
+    .slice(0, 30),
 )
 
 function osIcon(os?: string): string {
@@ -506,6 +506,9 @@ onMounted(() => {
 <style scoped>
 .dov-root {
   min-width: 0;
+  min-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
 }
 .dov-status-pill {
   font-size: 0.74rem;
@@ -572,17 +575,33 @@ onMounted(() => {
 }
 .dov-hero-split {
   display: grid;
-  grid-template-columns: minmax(0, 1.85fr) minmax(270px, 1fr);
+  grid-template-columns: minmax(0, 2.2fr) minmax(290px, 1fr);
   gap: 14px;
   align-items: stretch;
+  flex: 1 1 auto;
+  height: clamp(460px, calc(100vh - 376px), 1040px);
+  min-height: 460px;
 }
 @media (max-width: 1120px) {
+  .dov-root {
+    min-height: auto;
+  }
   .dov-hero-split {
     grid-template-columns: 1fr;
+    flex: 0 0 auto;
+    height: auto;
+    min-height: auto;
+  }
+  .dov-hero-split > :first-child {
+    height: clamp(440px, 58vh, 580px);
+  }
+  .dov-devices-panel {
+    max-height: 420px;
   }
 }
 .dov-devices-panel {
   min-width: 0;
+  min-height: 0;
   border-radius: 16px;
   border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
   background: rgb(var(--v-theme-surface));
@@ -597,6 +616,7 @@ onMounted(() => {
   gap: 8px;
   padding: 14px 16px 10px;
   border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  flex-shrink: 0;
 }
 .dov-panel-title {
   font-size: 0.94rem;
@@ -604,9 +624,9 @@ onMounted(() => {
   margin: 0;
 }
 .dov-device-list {
-  flex: 1;
+  flex: 1 1 0;
+  min-height: 0;
   overflow-y: auto;
-  max-height: 448px;
 }
 .dov-device-item {
   display: flex;

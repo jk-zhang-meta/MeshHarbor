@@ -39,6 +39,7 @@
       :show-detail-panel="showDetailPanel"
       :show-open-device-action="showOpenDeviceAction"
       :height="height"
+      :fill-container="fillContainer"
       :aria-label="ariaLabel"
       :sync-url="syncUrl"
       @node-click="emit('node-click', $event)"
@@ -81,6 +82,8 @@ const props = withDefaults(
     onlyProblems?: boolean
     minRttMs?: number
     height?: number
+    /** Stretch seamlessly to 100% of the parent container height (adaptive card stage). */
+    fillContainer?: boolean
     ariaLabel?: string
     /** Explicit override (e.g. user picked 2D Ring or test forcing fallback). */
     forceFallback?: boolean
@@ -103,6 +106,7 @@ const props = withDefaults(
     onlyProblems: false,
     minRttMs: 0,
     height: 0,
+    fillContainer: false,
     ariaLabel: '',
     forceFallback: false,
     syncUrl: true,
