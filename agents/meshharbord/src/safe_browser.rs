@@ -256,7 +256,12 @@ pub fn suggest_region_environment(region_code: &str, exit_name: &str) -> (&'stat
                 || lower_name.contains("ashburn")
             {
                 ("America/New_York", "en-US")
-            } else if lower_name.contains("chicago") || lower_name.contains("dallas") {
+            } else if lower_name.contains("chicago")
+                || lower_name.contains("dallas")
+                || lower_name.contains("houston")
+                || lower_name.contains("austin")
+                || lower_name.contains("texas")
+            {
                 ("America/Chicago", "en-US")
             } else {
                 ("America/Los_Angeles", "en-US")
@@ -288,6 +293,12 @@ pub fn suggest_region_environment(region_code: &str, exit_name: &str) -> (&'stat
         "VN" => ("Asia/Ho_Chi_Minh", "vi-VN"),
         "PH" => ("Asia/Manila", "en-PH"),
         "ID" => ("Asia/Jakarta", "id-ID"),
+        _ if lower_name.contains("houston")
+            || lower_name.contains("dallas")
+            || lower_name.contains("chicago") =>
+        {
+            ("America/Chicago", "en-US")
+        }
         _ => ("UTC", "en-US"),
     }
 }

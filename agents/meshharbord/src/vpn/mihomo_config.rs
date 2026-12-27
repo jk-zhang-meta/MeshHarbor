@@ -961,6 +961,36 @@ fn build_proxies(
     (out, uses_legacy)
 }
 
+fn alnum_tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect()
+}
+
+fn entry_matches_proxy(entry_name: &str, line_name: &str, proxy_name: &str) -> bool {
+    let entry_l = entry_name.trim().to_ascii_lowercase();
+    if entry_l.is_empty() {
+        return false;
+    }
+    let line_l = line_name.trim().to_ascii_lowercase();
+    let proxy_l = proxy_name.trim().to_ascii_lowercase();
+    if !line_l.is_empty() && (line_l == entry_l || entry_l.contains(&line_l) || line_l.contains(&entry_l)) {
+        return true;
+    }
+    if proxy_l.contains(&entry_l) {
+        return true;
+    }
+    // Match trailing label token (e.g. `vps-tokyo-gen2` -> `gen2` matching `Tokyo(gen2)`).
+    if let Some(last) = alnum_tokens(&entry_l).last()
+        && last.len() >= 3
+        && (line_l == *last || proxy_l.contains(&format!("({last})")))
+    {
+        return true;
+    }
+    false
+}
+
 /// Resolve the rendered Mihomo TCP outbound proxy name corresponding to the active Game Boost
 /// pinned Exit node (`exit_node_id` / `active_exit_node` / `target_proxy` / `exit_region`).
 ///
@@ -975,6 +1005,40 @@ pub fn resolve_pinned_exit_outbound_name(
     game_only_mode: bool,
 ) -> (Option<String>, bool) {
     let (proxies, _) = build_proxies(subscription_profile, topology);
+
+    let preferred_entry_name: Option<String> = gb
+        .primary_entry_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|eid| {
+            topology.and_then(|topo| {
+                topo.granted_entries
+                    .iter()
+                    .find(|e| e.node_id == eid || e.name.eq_ignore_ascii_case(eid))
+                    .map(|e| e.name.clone())
+            })
+        });
+
+    // Helper: pick the first candidate matching `preferred_entry_name` when available, else first.
+    let pick_with_entry_affinity = |candidates: Vec<(&RenderedProxy, &str)>| -> Option<String> {
+        if candidates.is_empty() {
+            return None;
+        }
+        if let Some(ref entry_name) = preferred_entry_name
+            && let Some((p, _)) = candidates
+                .iter()
+                .find(|(p, line)| entry_matches_proxy(entry_name, line, &p.name))
+        {
+            return Some(p.name.clone());
+        }
+        candidates.first().map(|(p, _)| p.name.clone())
+    };
+
+    let sub_nodes_slice: &[NormalizedProxyNode] = subscription_profile
+        .filter(|s| s.allowed && !s.nodes.is_empty())
+        .map(|s| s.nodes.as_slice())
+        .unwrap_or(&[]);
 
     let match_node_id = |needle: &str| -> Option<String> {
         let want = needle.trim();
@@ -991,19 +1055,28 @@ pub fn resolve_pinned_exit_outbound_name(
         }) {
             return Some(p.name.clone());
         }
-        // 3. Match against subscription node `name` or `exit_name`
-        if let Some(sub) = subscription_profile
-            && let Some(node) = sub.nodes.iter().find(|n| {
-                n.name.eq_ignore_ascii_case(want)
-                    || (!n.exit_name.trim().is_empty() && n.exit_name.eq_ignore_ascii_case(want))
-            })
-            && let Some(p) = proxies
-                .iter()
-                .find(|p| p.name == node.name || p.name.starts_with(&node.name))
-        {
-            return Some(p.name.clone());
+        // 3. Match against subscription node `name` or `exit_name` (preferring selected Entry)
+        if !sub_nodes_slice.is_empty() {
+            let mut cands: Vec<(&RenderedProxy, &str)> = Vec::new();
+            for node in sub_nodes_slice {
+                if node.name.eq_ignore_ascii_case(want)
+                    || (!node.exit_name.trim().is_empty() && node.exit_name.eq_ignore_ascii_case(want))
+                {
+                    if let Some(p) = proxies
+                        .iter()
+                        .find(|p| p.name == node.name || p.name.starts_with(&node.name))
+                    {
+                        cands.push((p, node.line_name.as_str()));
+                    }
+                }
+            }
+            if let Some(chosen) = pick_with_entry_affinity(cands) {
+                return Some(chosen);
+            }
         }
         // 4. Match against topology visible_exit name/node_id -> rendered proxy name
+        //    Handles real production Entry×City subscription cell names like `Tokyo(po0-gz)`
+        //    whose `exit_name` is `Tokyo(Home)` / `city` is `Tokyo` / `country` is `JP`.
         if let Some(topo) = topology
             && let Some(ex) = topo
                 .visible_exits
@@ -1011,11 +1084,90 @@ pub fn resolve_pinned_exit_outbound_name(
                 .find(|e| e.node_id == want || e.name.eq_ignore_ascii_case(want))
         {
             let cleaned = ex.name.trim().trim_start_matches('📍').trim();
-            if let Some(p) = proxies
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(cleaned) || p.name.contains(cleaned))
-            {
-                return Some(p.name.clone());
+            let cleaned_l = cleaned.to_ascii_lowercase();
+            let ex_tokens = alnum_tokens(cleaned);
+
+            // 4a. Exact token-normalized match on subscription `exit_name` (e.g. `Tokyo(Home)` == `tokyo-home`)
+            if !sub_nodes_slice.is_empty() && !ex_tokens.is_empty() {
+                let mut exact_exit: Vec<(&RenderedProxy, &str)> = Vec::new();
+                for node in sub_nodes_slice {
+                    if !node.exit_name.trim().is_empty()
+                        && alnum_tokens(&node.exit_name) == ex_tokens
+                        && let Some(p) = proxies
+                            .iter()
+                            .find(|p| p.name == node.name || p.name.starts_with(&node.name))
+                    {
+                        exact_exit.push((p, node.line_name.as_str()));
+                    }
+                }
+                if let Some(chosen) = pick_with_entry_affinity(exact_exit) {
+                    return Some(chosen);
+                }
+            }
+
+            // 4b. Direct/substring match on rendered proxy name
+            let mut direct_name: Vec<(&RenderedProxy, &str)> = Vec::new();
+            for p in &proxies {
+                let pl = p.name.to_ascii_lowercase();
+                if pl == cleaned_l || (!cleaned_l.is_empty() && pl.contains(&cleaned_l)) {
+                    let line = sub_nodes_slice
+                        .iter()
+                        .find(|n| p.name == n.name || p.name.starts_with(&n.name))
+                        .map(|n| n.line_name.as_str())
+                        .unwrap_or("");
+                    direct_name.push((p, line));
+                }
+            }
+            if let Some(chosen) = pick_with_entry_affinity(direct_name) {
+                return Some(chosen);
+            }
+
+            // 4c. City token match against subscription nodes (e.g. `houston-meteor` -> `Houston(...)`,
+            //     `hyonix-sydney` -> `Sydney(...)`, `tokyo-home` -> `Tokyo(...)`)
+            if !sub_nodes_slice.is_empty() && !ex_tokens.is_empty() {
+                let mut city_match: Vec<(&RenderedProxy, &str)> = Vec::new();
+                for node in sub_nodes_slice {
+                    let city_tokens = alnum_tokens(&node.city);
+                    let city_hits = !city_tokens.is_empty()
+                        && (city_tokens.iter().all(|ct| ex_tokens.iter().any(|et| et == ct))
+                            || (city_tokens.len() >= 2
+                                && ex_tokens.iter().any(|et| {
+                                    let abbr: String = city_tokens
+                                        .iter()
+                                        .filter_map(|t| t.chars().next())
+                                        .collect();
+                                    et == &abbr
+                                })));
+                    if city_hits
+                        && let Some(p) = proxies
+                            .iter()
+                            .find(|p| p.name == node.name || p.name.starts_with(&node.name))
+                    {
+                        city_match.push((p, node.line_name.as_str()));
+                    }
+                }
+                if let Some(chosen) = pick_with_entry_affinity(city_match) {
+                    return Some(chosen);
+                }
+            }
+
+            // 4d. Exact region/country code match for granted topology exit (e.g. `legend-sg` -> SG, `ruvds-fra` -> DE)
+            let ex_rc = ex.region_code.trim().to_ascii_uppercase();
+            if !ex_rc.is_empty() {
+                let mut rc_match: Vec<(&RenderedProxy, &str)> = Vec::new();
+                for p in &proxies {
+                    if p.region_code.eq_ignore_ascii_case(&ex_rc) {
+                        let line = sub_nodes_slice
+                            .iter()
+                            .find(|n| p.name == n.name || p.name.starts_with(&n.name))
+                            .map(|n| n.line_name.as_str())
+                            .unwrap_or("");
+                        rc_match.push((p, line));
+                    }
+                }
+                if let Some(chosen) = pick_with_entry_affinity(rc_match) {
+                    return Some(chosen);
+                }
             }
         }
         None
@@ -6643,5 +6795,131 @@ prepend-rules:
         );
         // 5. tls-fallback single-profile invariant intact
         verify_tls_fallback_invariant(&rendered.yaml, true).unwrap();
+    }
+
+    #[test]
+    fn resolve_pinned_exit_matches_real_entry_city_cells_with_entry_affinity_and_fail_closed() {
+        use meshharbor_vpn_core::topology::{
+            VpnEntryNodeInfo, VpnExitNodeInfo, VpnTopologySnapshot,
+        };
+        use super::super::subscriptions::{
+            NormalizedProxyNode, NormalizedProxyProtocol, ResolvedSubscriptionProfile,
+        };
+
+        let mk_entry = |id: &str, name: &str| VpnEntryNodeInfo {
+            node_id: id.into(),
+            name: name.into(),
+            overlay_ip: "100.65.72.1".into(),
+            flow_port: 43650,
+            region_code: "CN".into(),
+            online: true,
+            rtt_ms: Some(15),
+            endpoints: Vec::new(),
+            schedule_hint: Default::default(),
+        };
+        let mk_exit = |id: &str, name: &str, rc: &str| VpnExitNodeInfo {
+            node_id: id.into(),
+            name: name.into(),
+            overlay_ip: "100.65.72.2".into(),
+            flow_port: 43650,
+            region_code: rc.into(),
+            region_label: None,
+            online: true,
+            rtt_ms: Some(45),
+            supports_ipv6: false,
+            direct_endpoints: Vec::new(),
+            schedule_hint: Default::default(),
+        };
+
+        let topo = VpnTopologySnapshot {
+            granted_entries: vec![
+                mk_entry("entry-po0-gz", "po0-gz"),
+                mk_entry("entry-sh-jp-iplc", "sh-jp-iplc"),
+            ],
+            visible_exits: vec![
+                mk_exit("6b043fe8c3ea01e9bd9a04db", "tokyo-home", "JP"),
+                mk_exit("6b2b12c5b58ad12770b93dfb", "houston-meteor", ""),
+                mk_exit("6af76c4852bb8c8c18ba4452", "hyonix-la", "US"),
+                mk_exit("6af75e7b52bb8c8c18ba3477", "legend-sg", "SG"),
+            ],
+            ..Default::default()
+        };
+
+        let mk_node = |name: &str, city: &str, country: &str, line: &str, exit: &str| {
+            NormalizedProxyNode {
+                name: name.into(),
+                server: "1.2.3.4".into(),
+                port: 443,
+                city: city.into(),
+                country: country.into(),
+                region: "APAC".into(),
+                line_name: line.into(),
+                exit_name: exit.into(),
+                verified_exit_ip: None,
+                multiplier_ppm: 1_000_000,
+                protocol: NormalizedProxyProtocol::Ss2022 {
+                    cipher: "2022-blake3-aes-128-gcm".into(),
+                    server_psk_b64: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+                    user_psk_b64: "BBBBBBBBBBBBBBBBBBBBBB==".into(),
+                },
+            }
+        };
+
+        let sub = ResolvedSubscriptionProfile {
+            profile_id: "default".into(),
+            subscription_id: "sub-1".into(),
+            label: "MeshHarbor VPN".into(),
+            revision: 1,
+            allowed: true,
+            deny_reason: None,
+            expires_at_ms: None,
+            userinfo: None,
+            confirmed_ip_groups: Vec::new(),
+            nodes: vec![
+                mk_node("Tokyo(po0-gz)", "Tokyo", "JP", "po0-gz", "Tokyo(Home)"),
+                mk_node("Tokyo(sh-jp-iplc)", "Tokyo", "JP", "sh-jp-iplc", "Tokyo(Home)"),
+                mk_node("Houston(po0-gz)", "Houston", "US", "po0-gz", "Houston(Host)"),
+                mk_node("Los Angeles(po0-gz)", "Los Angeles", "US", "po0-gz", "Hyonix(LA)"),
+                mk_node("Singapore(po0-gz)", "Singapore", "SG", "po0-gz", "LegendVPS(SG)"),
+            ],
+            fetched_at_ms: 1_750_000_000_000,
+        };
+
+        // 1. Pinned `tokyo-home` with Entry=`sh-jp-iplc` picks `Tokyo(sh-jp-iplc)`!
+        let mut gb = meshharbor_node_core::vpn_policy::GameBoostConfig::default();
+        gb.enabled = true;
+        gb.primary_entry_id = Some("entry-sh-jp-iplc".into());
+        gb.exit_node_id = Some("6b043fe8c3ea01e9bd9a04db".into());
+        assert_eq!(
+            resolve_pinned_exit_outbound_name(Some(&topo), Some(&sub), &gb, None, true),
+            (Some("Tokyo(sh-jp-iplc)".into()), true)
+        );
+
+        // 2. Pinned `houston-meteor` (empty region_code, city token match) picks `Houston(po0-gz)`!
+        gb.primary_entry_id = Some("entry-po0-gz".into());
+        gb.exit_node_id = Some("6b2b12c5b58ad12770b93dfb".into());
+        assert_eq!(
+            resolve_pinned_exit_outbound_name(Some(&topo), Some(&sub), &gb, None, true),
+            (Some("Houston(po0-gz)".into()), true)
+        );
+
+        // 3. Pinned `hyonix-la` & `legend-sg` resolve accurately!
+        gb.exit_node_id = Some("6af76c4852bb8c8c18ba4452".into());
+        assert_eq!(
+            resolve_pinned_exit_outbound_name(Some(&topo), Some(&sub), &gb, None, true),
+            (Some("Los Angeles(po0-gz)".into()), true)
+        );
+        gb.exit_node_id = Some("6af75e7b52bb8c8c18ba3477".into());
+        assert_eq!(
+            resolve_pinned_exit_outbound_name(Some(&topo), Some(&sub), &gb, None, true),
+            (Some("Singapore(po0-gz)".into()), true)
+        );
+
+        // 4. Unknown / ungranted exit_node_id STILL fails closed (`strict_pinned = true` with raw ID)!
+        gb.exit_node_id = Some("000000000000000000000000".into());
+        assert_eq!(
+            resolve_pinned_exit_outbound_name(Some(&topo), Some(&sub), &gb, None, true),
+            (Some("000000000000000000000000".into()), true)
+        );
     }
 }

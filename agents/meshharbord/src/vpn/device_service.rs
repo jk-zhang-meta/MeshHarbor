@@ -1076,6 +1076,9 @@ impl DeviceVpnService {
                 .clone()
                 .unwrap_or_else(|| super::game_boost::load_game_boost(&self.vpn_data_dir))
         };
+        // Always serve the current 22-preset authoritative catalog even when upgrading
+        // from an older persisted device-vpn-service.json (e.g. 8.5.0 with 8 presets).
+        cfg.presets = meshharbor_node_core::vpn_policy::builtin_game_boost_presets();
         #[cfg(feature = "vpn-client")]
         let local_port = if let Some(vpn) = &self.vpn {
             let st = vpn.local_status().await;
