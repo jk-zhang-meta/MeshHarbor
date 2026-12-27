@@ -51,6 +51,7 @@ mod panels;
 mod pin;
 mod pmtiles_proxy;
 mod route_b_bridge;
+mod safe_browser;
 mod singleton;
 mod tray;
 mod tray_i18n;
@@ -354,6 +355,16 @@ fn main() {
             route_b_bridge::cmd_router_shellcrash_preview,
             route_b_bridge::cmd_agent_wol,
             route_b_bridge::cmd_agent_power,
+            // MeshHarbor 8.6.0 — Desktop-only Safe Isolated Browser (Windows & macOS ONLY).
+            route_b_bridge::cmd_safe_browser_capabilities,
+            route_b_bridge::cmd_safe_browser_exits,
+            route_b_bridge::cmd_safe_browser_profiles,
+            route_b_bridge::cmd_safe_browser_save_profile,
+            route_b_bridge::cmd_safe_browser_delete_profile,
+            route_b_bridge::cmd_safe_browser_start,
+            route_b_bridge::cmd_safe_browser_stop,
+            route_b_bridge::cmd_safe_browser_status,
+            route_b_bridge::cmd_safe_browser_probe_exit,
         ])
         .on_window_event(|window, event| {
             // Close-to-hide (Tier 1 warm hide -> Tier 2 90 s safe eviction):
@@ -471,6 +482,7 @@ fn main() {
             tauri::RunEvent::Exit => {
                 window_mgr::on_app_exit_cleanup();
                 native_viewer::stop_all_viewers();
+                safe_browser::stop_all_safe_browsers();
                 route_b_bridge::clear_sensitive_session_caches();
                 singleton::clear_own_instance_record();
             }

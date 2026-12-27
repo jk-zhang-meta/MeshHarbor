@@ -406,6 +406,34 @@ where
     first
 }
 
+/// Authenticated loopback HTTP request to local `meshharbord` `/api/local/*` with cached
+/// endpoint retry and explicit timeout (used by Safe Browser supervisor & typed commands).
+pub(crate) async fn daemon_local_http_strict(
+    method: reqwest::Method,
+    path_and_query: &str,
+    body: Option<&Value>,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    let path_owned = path_and_query.to_string();
+    let body_owned = body.cloned();
+    run_with_cached_local_endpoint_retry(move |ep| {
+        let method_c = method.clone();
+        let path_c = path_owned.clone();
+        let body_c = body_owned.clone();
+        async move {
+            request_local_daemon_http_strict(
+                ep.as_ref(),
+                method_c,
+                &path_c,
+                body_c.as_ref(),
+                timeout_secs,
+            )
+            .await
+        }
+    })
+    .await
+}
+
 /// Authenticated loopback HTTP request to local `meshharbord` `/api/local/*` with explicit
 /// timeout, failing closed with descriptive errors on transport or HTTP failures.
 async fn request_local_daemon_http_strict(
@@ -2854,6 +2882,68 @@ pub async fn cmd_agent_power(
         Some(&json!({ "action": clean_action, "confirm": true })),
     )
     .await
+}
+
+/// MeshHarbor 8.6.0 — Desktop-only Safe Isolated Browser Tauri IPC commands (Windows & macOS ONLY).
+#[tauri::command]
+pub async fn cmd_safe_browser_capabilities() -> Result<crate::safe_browser::SafeBrowserCapabilities, String> {
+    tokio::task::spawn_blocking(crate::safe_browser::get_capabilities)
+        .await
+        .map_err(|e| format!("safe-browser capabilities join error: {e}"))
+}
+
+#[tauri::command]
+pub async fn cmd_safe_browser_exits() -> Result<Value, String> {
+    crate::safe_browser::list_exits().await
+}
+
+#[tauri::command]
+pub async fn cmd_safe_browser_profiles() -> Result<Vec<crate::safe_browser::SafeBrowserProfile>, String> {
+    tokio::task::spawn_blocking(crate::safe_browser::list_profiles)
+        .await
+        .map_err(|e| format!("safe-browser profiles join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cmd_safe_browser_save_profile(
+    profile: crate::safe_browser::SaveSafeBrowserProfileRequest,
+) -> Result<crate::safe_browser::SafeBrowserProfile, String> {
+    tokio::task::spawn_blocking(move || crate::safe_browser::save_profile(profile))
+        .await
+        .map_err(|e| format!("safe-browser save join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cmd_safe_browser_delete_profile(profile_id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || crate::safe_browser::delete_profile(&profile_id))
+        .await
+        .map_err(|e| format!("safe-browser delete join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cmd_safe_browser_start(
+    profile_id: String,
+) -> Result<crate::safe_browser::SafeBrowserRuntimeStatus, String> {
+    crate::safe_browser::start_profile(&profile_id).await
+}
+
+#[tauri::command]
+pub async fn cmd_safe_browser_stop(
+    profile_id: String,
+) -> Result<crate::safe_browser::SafeBrowserRuntimeStatus, String> {
+    crate::safe_browser::stop_profile(&profile_id).await
+}
+
+#[tauri::command]
+pub async fn cmd_safe_browser_status(
+    profile_id: Option<String>,
+) -> Result<Vec<crate::safe_browser::SafeBrowserRuntimeStatus>, String> {
+    crate::safe_browser::get_status(profile_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn cmd_safe_browser_probe_exit(profile_id: String) -> Result<Value, String> {
+    crate::safe_browser::probe_exit(&profile_id).await
 }
 
 #[cfg(test)]
