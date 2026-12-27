@@ -289,6 +289,10 @@ pub fn matrix_tenant_routes() -> axum::Router<NetworkState> {
             post(crate::vpn_matrix::mirror_tenant_xboard),
         )
         .route(
+            "/admin/fabric/reconcile",
+            post(crate::vpn_matrix::post_tenant_admin_fabric_reconcile),
+        )
+        .route(
             "/admin/usage-summary",
             get(crate::vpn_matrix::get_tenant_admin_usage_summary),
         )
@@ -337,6 +341,10 @@ pub fn matrix_top_level_routes() -> axum::Router<NetworkState> {
         .route(
             "/vpn/admin/mirror-xboard",
             post(crate::vpn_matrix::mirror_xboard),
+        )
+        .route(
+            "/vpn/admin/fabric/reconcile",
+            post(crate::vpn_matrix::post_admin_fabric_reconcile),
         )
         .route(
             "/vpn/admin/usage-summary",

@@ -176,6 +176,8 @@ struct ShellCrashPreviewRequest {
     others_yaml: Option<String>,
     #[serde(default)]
     rules_yaml: Option<String>,
+    #[serde(default)]
+    user_yaml: Option<String>,
 }
 
 fn map_vpn_service_err(err: DeviceVpnServiceError) -> (StatusCode, serde_json::Value) {
@@ -900,15 +902,23 @@ async fn handle_shellcrash_preview(body: &[u8]) -> (StatusCode, serde_json::Valu
         Some(s) => s,
         None => read_shellcrash_file_readonly("rules.yaml").unwrap_or_default(),
     };
-    if others.len() > MAX_SHELLCRASH_READONLY_BYTES || rules.len() > MAX_SHELLCRASH_READONLY_BYTES {
+    let user = match req.user_yaml {
+        Some(s) => s,
+        None => read_shellcrash_file_readonly("user.yaml").unwrap_or_default(),
+    };
+    if others.len() > MAX_SHELLCRASH_READONLY_BYTES
+        || rules.len() > MAX_SHELLCRASH_READONLY_BYTES
+        || user.len() > MAX_SHELLCRASH_READONLY_BYTES
+    {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             serde_json::json!({ "error": "ShellCrash YAML exceeds 512 KiB preview ceiling" }),
         );
     }
 
-    let preview =
-        meshharbor_vpn_core::router_lan_policy::parse_shellcrash_readonly(&others, &rules);
+    let preview = meshharbor_vpn_core::router_lan_policy::parse_shellcrash_readonly_with_user(
+        &others, &rules, &user,
+    );
     (
         StatusCode::OK,
         serde_json::to_value(preview).unwrap_or_default(),

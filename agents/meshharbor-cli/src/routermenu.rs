@@ -1404,6 +1404,7 @@ impl RouterMenuBackend for LocalApiRouterBackend {
             &ShellcrashPreviewRequest {
                 others_yaml,
                 rules_yaml,
+                user_yaml: None,
             },
         )
         .await
@@ -5081,6 +5082,7 @@ mod tests {
                 read_only: true,
                 tls_fallback: None,
                 dns: None,
+                hosts: vec![],
                 custom_rules: vec!["DOMAIN-SUFFIX,corp.local,DIRECT".into()],
                 warnings: vec![],
                 preview_yaml: "rules:\n  - DOMAIN-SUFFIX,corp.local,DIRECT\n".into(),

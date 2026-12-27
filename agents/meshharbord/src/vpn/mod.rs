@@ -9,6 +9,7 @@
 
 pub mod app_rules;
 pub mod device_service;
+pub mod exit_telemetry;
 pub mod fabric_client;
 pub mod game_boost;
 pub mod game_udp;
@@ -1270,6 +1271,9 @@ mod runtime {
         /// Periodic 30 s usage-report task — strictly spawned ONLY while at least one
         /// ingress server is active, and aborted immediately when ingress stops (0 idle wakeups).
         usage_reporter: Option<tokio::task::JoinHandle<()>>,
+        /// Exit/Hybrid telemetry reporter (`exit-observations` every 120 s + directional
+        /// `usage-batches` every 30 s) — strictly spawned ONLY on active Exit/Both nodes.
+        exit_telemetry: Option<exit_telemetry::ExitTelemetryHandle>,
         /// Optional local HarborFabric (`fabricd`) Unix-socket bridge, lazily connected
         /// on Linux while ingress/relay servers are active and cleanly torn down on
         /// demotion or shutdown.
@@ -1297,6 +1301,9 @@ mod runtime {
             if let Some(task) = self.usage_reporter.take() {
                 task.abort();
                 let _ = task.await;
+            }
+            if let Some(telem) = self.exit_telemetry.take() {
+                telem.flush_and_stop().await;
             }
             #[cfg(feature = "overlay-netstack")]
             if let Some(task) = self.netstack_mhvf_task.take() {
@@ -1527,6 +1534,44 @@ mod runtime {
     impl VpnRuntimeManager {
         pub fn vpn_data_dir(&self) -> &std::path::Path {
             &self.vpn_data_dir
+        }
+
+        /// Re-apply OpenWrt `router_mix` firewall rules when stored per-MAC/IP LAN policies
+        /// are updated while the router gateway is active.
+        pub async fn refresh_router_mix_firewall_if_active(&self) {
+            #[cfg(target_os = "linux")]
+            {
+                let cur_epoch = self
+                    .lifecycle_epoch
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let mix_cfg_opt = {
+                    let st = self.state.lock().await;
+                    if st.cfg.enabled
+                        && st.cfg.gateway_mode == "router_mix"
+                        && st.firewall_installed
+                    {
+                        let udp_ok = st
+                            .mihomo_listener_health
+                            .map(|(_, u, _)| u)
+                            .or_else(|| st.openwrt_mix.as_ref().map(|c| c.listener_health().1))
+                            .unwrap_or(true);
+                        resolve_openwrt_mix_config(
+                            &st.cfg,
+                            st.topology.as_ref(),
+                            udp_ok,
+                            &self.vpn_data_dir,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mix_cfg) = mix_cfg_opt {
+                    let _ = self
+                        .openwrt_worker
+                        .enqueue_apply_for_epoch(cur_epoch, mix_cfg);
+                }
+            }
         }
 
         pub fn game_accel(&self) -> Arc<game_udp::GameAccelRuntime> {
@@ -2337,7 +2382,12 @@ mod runtime {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 .wrapping_add(1);
             if let Err(e) = self.reconcile_gateway_locked(epoch).await {
-                tracing::warn!(%e, "vpn: bootstrap gateway reconciliation failed");
+                let err_msg = e.to_string();
+                tracing::warn!(%e, "vpn: bootstrap gateway reconciliation failed; scheduling bounded retry");
+                self.state.lock().await.last_error = Some(err_msg.clone());
+                self.record_pending_mihomo_recovery(Some(&err_msg));
+                self.maybe_trigger_pending_mihomo_recovery();
+                self.maybe_spawn_router_core_prewarm("bootstrap_retry");
             }
         }
 
@@ -3514,13 +3564,13 @@ mod runtime {
                 mihomo_died = true;
             }
 
-            // If managed Mihomo is currently active, just died, or a deferred crash-recovery
-            // deadline has elapsed while VPN remains enabled, hot-reload or cleanly restart it
-            // under `reconcile_lock`.
+            // If managed Mihomo is currently active, just died, a deferred crash-recovery
+            // deadline has elapsed, OR VPN is enabled in config but stopped (e.g. cold boot
+            // before WAN came up on a low-flash router), hot-reload or cleanly start it now!
             let pending_recovery_ready = self.is_pending_mihomo_recovery_ready();
             let need_reconcile = should_reload_mihomo || {
                 let st = self.state.lock().await;
-                (mihomo_died || pending_recovery_ready)
+                (mihomo_died || pending_recovery_ready || !st.running)
                     && st.cfg.enabled
                     && st.cfg.gateway_mode != "off"
             };
@@ -3557,7 +3607,12 @@ mod runtime {
                             .as_ref()
                             .map(|c| c.listener_health().1)
                             .unwrap_or(true);
-                        match resolve_openwrt_mix_config(&st.cfg, st.topology.as_ref(), udp_ok) {
+                        match resolve_openwrt_mix_config(
+                            &st.cfg,
+                            st.topology.as_ref(),
+                            udp_ok,
+                            &self.vpn_data_dir,
+                        ) {
                             Ok(cfg) => Some(cfg),
                             Err(e) => {
                                 tracing::warn!(
@@ -3880,21 +3935,26 @@ mod runtime {
             pending_usage: &std::sync::Mutex<HashMap<String, VpnUserUsageDelta>>,
             pending_carrier: &std::sync::Mutex<PendingCarrierState>,
             include_idle_telemetry: bool,
+            drain_user_usage: bool,
         ) {
             // Drain fresh user & physical carrier deltas into durable in-memory accumulators
             // first, and ONLY remove them once the control WS channel actually accepts the frame!
-            let fresh: Vec<VpnUserUsageDelta> = auth_table
-                .drain_usage_deltas()
-                .into_iter()
-                .map(|d| VpnUserUsageDelta {
-                    user_id: d.user_id,
-                    tx_bytes: d.tx_bytes,
-                    rx_bytes: d.rx_bytes,
-                    active_client_ips: d.active_client_ips,
-                    active_flows: d.active_flows,
-                })
-                .collect();
-            Self::merge_usage_records(pending_usage, fresh);
+            // When HTTP `exit_telemetry` owns directional `usage-batches` on Exit/Both nodes,
+            // skip draining user deltas here so `exit_telemetry` reports them without double-billing.
+            if drain_user_usage {
+                let fresh: Vec<VpnUserUsageDelta> = auth_table
+                    .drain_usage_deltas()
+                    .into_iter()
+                    .map(|d| VpnUserUsageDelta {
+                        user_id: d.user_id,
+                        tx_bytes: d.tx_bytes,
+                        rx_bytes: d.rx_bytes,
+                        active_client_ips: d.active_client_ips,
+                        active_flows: d.active_flows,
+                    })
+                    .collect();
+                Self::merge_usage_records(pending_usage, fresh);
+            }
 
             if let Some((up, down)) = auth_table.carrier_meter().drain_carrier_delta() {
                 let mut carrier = pending_carrier.lock().unwrap_or_else(|e| e.into_inner());
@@ -4003,12 +4063,17 @@ mod runtime {
                 &self.pending_usage,
                 &self.pending_carrier,
                 false,
+                true,
             )
             .await;
         }
 
         #[cfg(feature = "vpn-ingress")]
-        fn spawn_usage_reporter(&self, node_id: String) -> tokio::task::JoinHandle<()> {
+        fn spawn_usage_reporter(
+            &self,
+            node_id: String,
+            drain_user_usage: bool,
+        ) -> tokio::task::JoinHandle<()> {
             let auth_table = Arc::clone(&self.auth_table);
             let ws_sink = Arc::clone(&self.ws_sink);
             let pending_usage = Arc::clone(&self.pending_usage);
@@ -4032,10 +4097,18 @@ mod runtime {
                         &pending_usage,
                         &pending_carrier,
                         true,
+                        drain_user_usage,
                     )
                     .await;
                 }
             })
+        }
+
+        #[cfg(feature = "vpn-ingress")]
+        fn wants_exit_telemetry(&self, role: VpnNodeRole) -> bool {
+            matches!(role, VpnNodeRole::Exit | VpnNodeRole::Both)
+                && !self.server_url.is_empty()
+                && !self.agent_token.is_empty()
         }
 
         #[cfg(feature = "vpn-ingress")]
@@ -4086,9 +4159,21 @@ mod runtime {
                 secret.hysteria2_obfs_password,
                 secret.enabled_protocols,
             );
+            let use_exit_telemetry = self.wants_exit_telemetry(payload.role);
             if ing.fingerprint.as_deref() == Some(fp.as_str()) && ing.has_any_active_server() {
+                if use_exit_telemetry && ing.exit_telemetry.is_none() {
+                    ing.exit_telemetry = Some(exit_telemetry::ExitTelemetryHandle::spawn(
+                        self.server_url.clone(),
+                        self.agent_token.clone(),
+                        payload.node_id.clone(),
+                        payload.revision,
+                        Arc::clone(&self.auth_table),
+                    ));
+                }
                 if ing.usage_reporter.is_none() {
-                    ing.usage_reporter = Some(self.spawn_usage_reporter(payload.node_id.clone()));
+                    ing.usage_reporter = Some(
+                        self.spawn_usage_reporter(payload.node_id.clone(), !use_exit_telemetry),
+                    );
                 }
                 let existing_client = ing.fabric_client.clone();
                 drop(ing);
@@ -4577,7 +4662,18 @@ mod runtime {
             ing.fingerprint = Some(fp);
             if ing.has_any_active_server() {
                 ing.active_node_id = Some(payload.node_id.clone());
-                ing.usage_reporter = Some(self.spawn_usage_reporter(payload.node_id.clone()));
+                let use_exit_telemetry = self.wants_exit_telemetry(payload.role);
+                if use_exit_telemetry {
+                    ing.exit_telemetry = Some(exit_telemetry::ExitTelemetryHandle::spawn(
+                        self.server_url.clone(),
+                        self.agent_token.clone(),
+                        payload.node_id.clone(),
+                        payload.revision,
+                        Arc::clone(&self.auth_table),
+                    ));
+                }
+                ing.usage_reporter =
+                    Some(self.spawn_usage_reporter(payload.node_id.clone(), !use_exit_telemetry));
                 let existing_client = ing.fabric_client.clone();
                 drop(ing);
                 self.reconcile_fabric_bridge(existing_client, payload, &local_ips)
@@ -4586,6 +4682,9 @@ mod runtime {
                 ing.active_node_id = None;
                 if let Some(task) = ing.usage_reporter.take() {
                     task.abort();
+                }
+                if let Some(telem) = ing.exit_telemetry.take() {
+                    telem.flush_and_stop().await;
                 }
                 *self
                     .fabric_client_slot
@@ -5243,11 +5342,20 @@ mod runtime {
                 .await;
 
             #[cfg(target_os = "linux")]
-            let routing_mark =
-                (!game_only_mode && cfg_snap.gateway_mode == "router_mix")
-                    .then_some(openwrt_mix::BYPASS_SO_MARK);
+            let (routing_mark, effective_tproxy_port) =
+                if !game_only_mode && cfg_snap.gateway_mode == "router_mix" {
+                    let tp = if openwrt_mix::kernel_supports_ipv4_tproxy() {
+                        openwrt_mix::TPROXY_UDP_PORT
+                    } else {
+                        0
+                    };
+                    (Some(openwrt_mix::BYPASS_SO_MARK), tp)
+                } else {
+                    (None, openwrt_mix::TPROXY_UDP_PORT)
+                };
             #[cfg(not(target_os = "linux"))]
-            let routing_mark: Option<u32> = None;
+            let (routing_mark, effective_tproxy_port): (Option<u32>, u16) =
+                (None, openwrt_mix::TPROXY_UDP_PORT);
 
             let effective_gateway_mode = if game_only_mode {
                 "tun"
@@ -5266,7 +5374,7 @@ mod runtime {
                     route_mode: effective_route_mode,
                     listen_port: if game_only_mode { 0 } else { cfg_snap.listen_port },
                     redir_port: openwrt_mix::REDIRECT_TCP_PORT,
-                    tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
+                    tproxy_port: effective_tproxy_port,
                     dns_port: cfg_snap.dns_port,
                     routing_mark,
                     allow_lan: !game_only_mode && cfg_snap.allow_lan,
@@ -5364,7 +5472,12 @@ mod runtime {
                 #[cfg(target_os = "linux")]
                 {
                     if cfg_snap.gateway_mode == "router_mix" {
-                        match resolve_openwrt_mix_config(&cfg_snap, topo_opt.as_ref(), true) {
+                        match resolve_openwrt_mix_config(
+                            &cfg_snap,
+                            topo_opt.as_ref(),
+                            true,
+                            &self.vpn_data_dir,
+                        ) {
                             Ok(mix_cfg) => {
                                 let stage_dir = self.vpn_data_dir.join("nft-preflight");
                                 match openwrt_mix::preflight_validate_nftables_rules(
@@ -10118,8 +10231,12 @@ mod runtime {
                                 "router_mix requires Linux SO_MARK privilege (CAP_NET_ADMIN or CAP_NET_RAW) to prevent routing loops"
                             );
                         }
-                        let mut mix_cfg =
-                            resolve_openwrt_mix_config(&cfg_snap, topo_opt.as_ref(), true)?;
+                        let mut mix_cfg = resolve_openwrt_mix_config(
+                            &cfg_snap,
+                            topo_opt.as_ref(),
+                            true,
+                            &self.vpn_data_dir,
+                        )?;
                         let is_strict_vpn = cfg_snap.lan_fail_policy == "strict_vpn";
                         self.engine.stop_local_dns().await;
 
@@ -10783,11 +10900,13 @@ mod runtime {
                     {
                         let _ = self.disable_system_proxy_async().await;
 
-                        // P0 #3: Verify actual native Mihomo TCP redir, UDP TPROXY, and DNS
-                        // listening sockets (brief bounded poll up to ~1.5s while Mihomo finishes
-                        // binding) BEFORE installing any firewall redirects!
+                        // P0 #3: Verify actual native Mihomo TCP redir, UDP TPROXY (or `utun`
+                        // device on kernels without `xt_TPROXY`), and DNS listening sockets
+                        // BEFORE installing any firewall redirects!
                         let want_dns_hijack = cfg_snap.advanced.router_dns_hijack;
                         let is_strict_vpn = cfg_snap.lan_fail_policy == "strict_vpn";
+                        let kernel_v4_tproxy = openwrt_mix::kernel_supports_ipv4_tproxy();
+                        let kernel_v6_tproxy = openwrt_mix::kernel_supports_ipv6_tproxy();
                         let mut tcp_ok = false;
                         let mut udp_ok = false;
                         let mut dns_ok = false;
@@ -10809,11 +10928,21 @@ mod runtime {
                             let (t, u, d) = probe_native_mihomo_listeners(
                                 active_mihomo.pid(),
                                 openwrt_mix::REDIRECT_TCP_PORT,
-                                openwrt_mix::TPROXY_UDP_PORT,
+                                if kernel_v4_tproxy {
+                                    openwrt_mix::TPROXY_UDP_PORT
+                                } else {
+                                    0
+                                },
                                 cfg_snap.dns_port,
                             );
                             tcp_ok = t;
-                            udp_ok = u;
+                            udp_ok = if kernel_v4_tproxy {
+                                u
+                            } else {
+                                std::path::Path::new("/sys/class/net")
+                                    .join(openwrt_mix::DEFAULT_TUN_DEVICE)
+                                    .exists()
+                            };
                             dns_ok = d;
                             if tcp_ok && udp_ok && (!want_dns_hijack || dns_ok) {
                                 break;
@@ -10871,22 +11000,37 @@ mod runtime {
                                 )
                                 .await;
                                 bail!(
-                                    "native Mihomo UDP TPROXY listener on port {} is not bound (required in strict_vpn mode)",
-                                    openwrt_mix::TPROXY_UDP_PORT
+                                    "native Mihomo UDP {} listener is not ready (required in strict_vpn mode)",
+                                    if kernel_v4_tproxy { "TPROXY" } else { "utun" }
                                 );
                             }
                             tracing::warn!(
                                 tproxy_port = openwrt_mix::TPROXY_UDP_PORT,
-                                "vpn: native Mihomo UDP TPROXY listener is not bound; disabling UDP TPROXY redirection"
+                                kernel_v4_tproxy,
+                                "vpn: native Mihomo UDP transparent handler is not ready; disabling UDP redirection"
                             );
                             effective_udp_tproxy = false;
                         }
 
                         self.mark_binder.set_require_mark(true);
-                        let mut mix_cfg =
-                            build_openwrt_mix_config(cfg_snap, topo_opt, effective_udp_tproxy);
+                        let mut mix_cfg = build_openwrt_mix_config(
+                            cfg_snap,
+                            topo_opt,
+                            effective_udp_tproxy,
+                            Some(&self.vpn_data_dir),
+                        );
                         mix_cfg.lan_interfaces = resolved_lan_ifaces;
                         mix_cfg.dns_hijack = effective_dns_hijack;
+                        mix_cfg.udp_mode = if kernel_v4_tproxy {
+                            openwrt_mix::RouterUdpMode::Tproxy
+                        } else {
+                            openwrt_mix::RouterUdpMode::TunMark
+                        };
+                        mix_cfg.ipv6_udp_mode = if kernel_v6_tproxy {
+                            openwrt_mix::RouterUdpMode::Tproxy
+                        } else {
+                            openwrt_mix::RouterUdpMode::TunMark
+                        };
                         self.state.lock().await.firewall_installed = true;
                         if let Err(e) = self
                             .openwrt_worker
@@ -11812,6 +11956,7 @@ mod runtime {
         cfg: &GatewayRuntimeConfig,
         topo: Option<&VpnTopologySnapshot>,
         udp_tproxy_enabled: bool,
+        vpn_data_dir: Option<&std::path::Path>,
     ) -> openwrt_mix::OpenWrtMixConfig {
         let mut bypass_ips = Vec::new();
         if let Some(t) = topo {
@@ -11840,7 +11985,17 @@ mod runtime {
             }
         }
         let is_strict_vpn = cfg.lan_fail_policy == "strict_vpn";
-        openwrt_mix::OpenWrtMixConfig {
+        let udp_mode = if openwrt_mix::kernel_supports_ipv4_tproxy() {
+            openwrt_mix::RouterUdpMode::Tproxy
+        } else {
+            openwrt_mix::RouterUdpMode::TunMark
+        };
+        let ipv6_udp_mode = if openwrt_mix::kernel_supports_ipv6_tproxy() {
+            openwrt_mix::RouterUdpMode::Tproxy
+        } else {
+            openwrt_mix::RouterUdpMode::TunMark
+        };
+        let mut mix_cfg = openwrt_mix::OpenWrtMixConfig {
             tcp_redirect_port: openwrt_mix::REDIRECT_TCP_PORT,
             udp_tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
             dns_port: cfg.dns_port,
@@ -11858,7 +12013,17 @@ mod runtime {
             dns_hijack: cfg.advanced.router_dns_hijack,
             udp_tproxy_enabled,
             backend: openwrt_mix::FirewallBackend::Auto,
+            udp_mode,
+            ipv6_udp_mode,
+            tun_device: openwrt_mix::DEFAULT_TUN_DEVICE.to_string(),
+            ipv6_policy: cfg.ipv6_policy.clone(),
+            ..Default::default()
+        };
+        if let Some(dir) = vpn_data_dir {
+            let stored = device_service::load_router_lan_policy(dir);
+            mix_cfg.merge_lan_client_rules(&stored.rules);
         }
+        mix_cfg
     }
 
     #[cfg(target_os = "linux")]
@@ -11866,10 +12031,11 @@ mod runtime {
         cfg: &GatewayRuntimeConfig,
         topo: Option<&VpnTopologySnapshot>,
         udp_tproxy_enabled: bool,
+        vpn_data_dir: &std::path::Path,
     ) -> Result<openwrt_mix::OpenWrtMixConfig> {
         let lan_interfaces =
             openwrt_mix::resolve_lan_interfaces_for_host(&cfg.advanced.router_lan_interfaces)?;
-        let mut mix_cfg = build_openwrt_mix_config(cfg, topo, udp_tproxy_enabled);
+        let mut mix_cfg = build_openwrt_mix_config(cfg, topo, udp_tproxy_enabled, Some(vpn_data_dir));
         mix_cfg.lan_interfaces = lan_interfaces;
         Ok(mix_cfg)
     }
@@ -13187,6 +13353,7 @@ mod runtime {
                     &pending_usage,
                     &pending_carrier,
                     false,
+                    true,
                 )
                 .await;
             });
@@ -14123,6 +14290,7 @@ mod runtime {
                 &mgr.ws_sink,
                 &mgr.pending_usage,
                 &mgr.pending_carrier,
+                true,
                 true,
             )
             .await;
@@ -19862,7 +20030,7 @@ prepend-rules:
             let mut cfg = crate::config::test_fixture();
             cfg.vpn_lan_fail_policy = "strict_vpn".into();
             let gw = GatewayRuntimeConfig::from_agent_config(&cfg, dir.path());
-            let mix = build_openwrt_mix_config(&gw, None, true);
+            let mix = build_openwrt_mix_config(&gw, None, true, None);
             assert!(mix.strict_udp);
             assert!(!mix.availability_first);
         }
@@ -20271,6 +20439,10 @@ mod stub {
         pub fn vpn_data_dir(&self) -> &std::path::Path {
             &self.vpn_data_dir
         }
+
+        /// Re-apply OpenWrt `router_mix` firewall rules when stored per-MAC/IP LAN policies
+        /// are updated while the router gateway is active.
+        pub async fn refresh_router_mix_firewall_if_active(&self) {}
 
         pub fn game_accel(&self) -> Arc<game_udp::GameAccelRuntime> {
             Arc::clone(&self.game_accel)

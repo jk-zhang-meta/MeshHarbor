@@ -10,9 +10,12 @@
 //! - Enforces MeshHarbor's `tls-fallback` invariant: stray `tls-fallback` profiles
 //!   other than `🐟 漏网之鱼` are stripped with explicit warnings and never emitted.
 
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use meshharbor_vpn_core::router_lan_policy::validate_clash_rule_syntax;
 use meshharbor_vpn_core::rules::Rule;
 use meshharbor_vpn_core::templates::GROUP_FINAL;
 
@@ -42,6 +45,27 @@ pub struct OverrideProxyGroup {
     pub lazy: bool,
 }
 
+/// Validated safe subset of `dns:` keys permitted in profile overrides
+/// (daemon-owned listener/bootstrap keys like `listen`, `enable`, `enhanced-mode`,
+/// `fake-ip-range`, `default-nameserver`, and `proxy-server-nameserver` are preserved
+/// by the daemon and ignored with warnings if present in overrides).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverrideDnsSettings {
+    pub fake_ip_filter: Vec<String>,
+    pub nameserver_policy: BTreeMap<String, Vec<String>>,
+    pub use_hosts: Option<bool>,
+    pub respect_rules: Option<bool>,
+}
+
+impl OverrideDnsSettings {
+    pub fn is_empty(&self) -> bool {
+        self.fake_ip_filter.is_empty()
+            && self.nameserver_policy.is_empty()
+            && self.use_hosts.is_none()
+            && self.respect_rules.is_none()
+    }
+}
+
 /// Declarative per-profile override additions composed into `mihomo_config.rs`
 /// BEFORE final `tls-fallback` and safety-bypass invariant verification.
 #[derive(Debug, Clone, Default)]
@@ -52,6 +76,8 @@ pub struct ParsedProfileOverride {
     pub append_proxy_groups: Vec<OverrideProxyGroup>,
     pub prepend_rules: Vec<String>,
     pub append_rules: Vec<String>,
+    pub hosts: BTreeMap<String, Vec<String>>,
+    pub dns: OverrideDnsSettings,
     pub warnings: Vec<String>,
 }
 
@@ -63,6 +89,8 @@ impl ParsedProfileOverride {
             && self.append_proxy_groups.is_empty()
             && self.prepend_rules.is_empty()
             && self.append_rules.is_empty()
+            && self.hosts.is_empty()
+            && self.dns.is_empty()
     }
 }
 
@@ -285,7 +313,7 @@ pub fn parse_profile_override_yaml(override_yaml: &str) -> Result<ParsedProfileO
         return Ok(ParsedProfileOverride::default());
     }
 
-    let warnings = validate_yaml_structure_and_scan_top_level(trimmed)?;
+    let mut warnings = validate_yaml_structure_and_scan_top_level(trimmed)?;
 
     let prepend_proxies = normalize_clash_proxy_objects(&parse_clash_yaml_section_sequence(
         trimmed,
@@ -320,6 +348,9 @@ pub fn parse_profile_override_yaml(override_yaml: &str) -> Result<ParsedProfileO
         "append-rules",
     ))?);
 
+    let hosts = parse_override_hosts_section(trimmed)?;
+    let dns = parse_override_dns_section(trimmed, &mut warnings)?;
+
     Ok(ParsedProfileOverride {
         prepend_proxies,
         append_proxies,
@@ -327,8 +358,354 @@ pub fn parse_profile_override_yaml(override_yaml: &str) -> Result<ParsedProfileO
         append_proxy_groups,
         prepend_rules,
         append_rules,
+        hosts,
+        dns,
         warnings,
     })
+}
+
+fn unquote_override_scalar(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        serde_json::from_str::<String>(t).unwrap_or_else(|_| t[1..t.len() - 1].to_string())
+    } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        t[1..t.len() - 1].replace("''", "'")
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_inline_string_list(raw: &str) -> Result<Vec<String>> {
+    let t = raw.trim();
+    if !(t.starts_with('[') && t.ends_with(']')) {
+        bail!("expected inline YAML list `[...]`, got {raw:?}");
+    }
+    let inner = &t[1..t.len() - 1];
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if in_double {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            cur.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_double = true;
+                cur.push(ch);
+            }
+            '\'' => {
+                in_single = true;
+                cur.push(ch);
+            }
+            ',' => {
+                let s = unquote_override_scalar(&cur);
+                if !s.is_empty() {
+                    items.push(s);
+                }
+                cur.clear();
+            }
+            '[' | ']' | '{' | '}' => {
+                bail!("nested flow collections are not supported in override list {raw:?}");
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if in_single || in_double {
+        bail!("unterminated quote in inline YAML list {raw:?}");
+    }
+    let tail = unquote_override_scalar(&cur);
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    Ok(items)
+}
+
+fn extract_top_level_section_lines(yaml: &str, section_name: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut in_section = false;
+    for raw_line in yaml.lines() {
+        let stripped = strip_yaml_comment_pub(raw_line.trim_end_matches('\r'));
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        let indent = stripped.len() - stripped.trim_start_matches(' ').len();
+        if indent == 0 {
+            if let Some((k, _)) = split_yaml_kv_pub(trimmed) {
+                in_section = k.eq_ignore_ascii_case(section_name);
+            } else {
+                in_section = false;
+            }
+        } else if in_section {
+            out.push((indent, trimmed.to_string()));
+        }
+    }
+    out
+}
+
+fn validate_hosts_domain(raw: &str) -> Result<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 253 {
+        bail!("invalid hosts domain {raw:?}");
+    }
+    if t.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '|' | '&' | '$' | '`' | '"' | '\'' | '\\' | '{' | '}' | '#'
+            )
+    }) {
+        bail!("hosts domain {raw:?} contains disallowed characters");
+    }
+    Ok(t.to_string())
+}
+
+fn validate_host_ip_list(domain: &str, raw_ips: &[String]) -> Result<Vec<String>> {
+    if raw_ips.is_empty() {
+        bail!("hosts entry `{domain}` must specify at least one valid IP address");
+    }
+    let mut out = Vec::with_capacity(raw_ips.len());
+    for raw in raw_ips {
+        let ip: IpAddr = raw
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid IP address {raw:?} for hosts entry `{domain}`"))?;
+        let canonical = ip.to_string();
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_override_hosts_section(yaml: &str) -> Result<BTreeMap<String, Vec<String>>> {
+    let lines = extract_top_level_section_lines(yaml, "hosts");
+    let mut hosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut collecting: Option<(String, usize, Vec<String>)> = None;
+
+    for (indent, text) in lines {
+        if let Some((ref _domain, key_indent, ref mut ips)) = collecting {
+            if indent >= key_indent && text.starts_with('-') {
+                let item = unquote_override_scalar(text.trim_start_matches('-'));
+                if !item.is_empty() {
+                    ips.push(item);
+                }
+                continue;
+            }
+            let (dom, _, collected) = collecting.take().unwrap();
+            let valid = validate_host_ip_list(&dom, &collected)?;
+            hosts.insert(dom, valid);
+        }
+
+        let Some((k, v)) = split_yaml_kv_pub(&text) else {
+            bail!("invalid hosts mapping entry {text:?}");
+        };
+        let domain = validate_hosts_domain(&k)?;
+        let vt = v.trim();
+        if vt.is_empty() {
+            collecting = Some((domain, indent, Vec::new()));
+        } else if vt.starts_with('[') {
+            let items = parse_inline_string_list(vt)?;
+            let valid = validate_host_ip_list(&domain, &items)?;
+            hosts.insert(domain, valid);
+        } else {
+            let scalar = unquote_override_scalar(vt);
+            let valid = validate_host_ip_list(&domain, &[scalar])?;
+            hosts.insert(domain, valid);
+        }
+    }
+
+    if let Some((dom, _, collected)) = collecting.take() {
+        let valid = validate_host_ip_list(&dom, &collected)?;
+        hosts.insert(dom, valid);
+    }
+
+    Ok(hosts)
+}
+
+fn validate_dns_token(raw: &str, field: &str) -> Result<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 256 || t.chars().any(char::is_control) {
+        bail!("invalid {field} value {raw:?}");
+    }
+    Ok(t.to_string())
+}
+
+fn parse_override_bool(raw: &str, field: &str) -> Result<bool> {
+    match unquote_override_scalar(raw).trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => bail!("invalid boolean value {raw:?} for `{field}` (expected true or false)"),
+    }
+}
+
+fn parse_override_dns_section(
+    yaml: &str,
+    warnings: &mut Vec<String>,
+) -> Result<OverrideDnsSettings> {
+    let lines = extract_top_level_section_lines(yaml, "dns");
+    let mut dns = OverrideDnsSettings::default();
+    let mut filter_list_indent: Option<usize> = None;
+    let mut policy_map_indent: Option<usize> = None;
+    let mut policy_entry_list: Option<(String, usize, Vec<String>)> = None;
+
+    let flush_policy_entry = |entry: &mut Option<(String, usize, Vec<String>)>,
+                              dns: &mut OverrideDnsSettings|
+     -> Result<()> {
+        if let Some((key, _, servers)) = entry.take() {
+            if servers.is_empty() {
+                bail!("dns.nameserver-policy entry `{key}` must specify at least one nameserver");
+            }
+            dns.nameserver_policy.insert(key, servers);
+        }
+        Ok(())
+    };
+
+    for (indent, text) in lines {
+        if let Some((_, list_indent, ref mut servers)) = policy_entry_list {
+            if indent >= list_indent && text.starts_with('-') {
+                let item = unquote_override_scalar(text.trim_start_matches('-'));
+                servers.push(validate_dns_token(&item, "dns.nameserver-policy")?);
+                continue;
+            }
+            flush_policy_entry(&mut policy_entry_list, &mut dns)?;
+        }
+
+        if let Some(f_indent) = filter_list_indent {
+            if indent >= f_indent && text.starts_with('-') {
+                let item = unquote_override_scalar(text.trim_start_matches('-'));
+                let pat = validate_dns_token(&item, "dns.fake-ip-filter")?;
+                if !dns
+                    .fake_ip_filter
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&pat))
+                {
+                    dns.fake_ip_filter.push(pat);
+                }
+                continue;
+            }
+            if indent <= f_indent {
+                filter_list_indent = None;
+            }
+        }
+
+        if let Some(p_indent) = policy_map_indent {
+            if indent > p_indent {
+                let Some((pk, pv)) = split_yaml_kv_pub(&text) else {
+                    bail!("invalid dns.nameserver-policy entry {text:?}");
+                };
+                let key = validate_dns_token(&pk, "dns.nameserver-policy key")?;
+                let vt = pv.trim();
+                if vt.is_empty() {
+                    policy_entry_list = Some((key, indent, Vec::new()));
+                } else if vt.starts_with('[') {
+                    let items = parse_inline_string_list(vt)?;
+                    if items.is_empty() {
+                        bail!("dns.nameserver-policy entry `{key}` cannot be empty");
+                    }
+                    let mut validated = Vec::with_capacity(items.len());
+                    for item in items {
+                        validated.push(validate_dns_token(&item, "dns.nameserver-policy")?);
+                    }
+                    dns.nameserver_policy.insert(key, validated);
+                } else {
+                    let srv = validate_dns_token(
+                        &unquote_override_scalar(vt),
+                        "dns.nameserver-policy",
+                    )?;
+                    dns.nameserver_policy.insert(key, vec![srv]);
+                }
+                continue;
+            } else {
+                policy_map_indent = None;
+            }
+        }
+
+        let Some((key, val)) = split_yaml_kv_pub(&text) else {
+            continue;
+        };
+        let key_lc = key.to_ascii_lowercase();
+        let vt = val.trim();
+        match key_lc.as_str() {
+            "fake-ip-filter" => {
+                if vt.is_empty() {
+                    filter_list_indent = Some(indent);
+                } else if vt.starts_with('[') {
+                    for item in parse_inline_string_list(vt)? {
+                        let pat = validate_dns_token(&item, "dns.fake-ip-filter")?;
+                        if !dns
+                            .fake_ip_filter
+                            .iter()
+                            .any(|p| p.eq_ignore_ascii_case(&pat))
+                        {
+                            dns.fake_ip_filter.push(pat);
+                        }
+                    }
+                } else {
+                    let pat = validate_dns_token(
+                        &unquote_override_scalar(vt),
+                        "dns.fake-ip-filter",
+                    )?;
+                    if !dns
+                        .fake_ip_filter
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&pat))
+                    {
+                        dns.fake_ip_filter.push(pat);
+                    }
+                }
+            }
+            "nameserver-policy" => {
+                if vt.is_empty() {
+                    policy_map_indent = Some(indent);
+                } else {
+                    warnings.push(
+                        "ignored inline dns.nameserver-policy mapping; use block mapping syntax"
+                            .to_string(),
+                    );
+                }
+            }
+            "use-hosts" => {
+                dns.use_hosts = Some(parse_override_bool(vt, "dns.use-hosts")?);
+            }
+            "respect-rules" => {
+                dns.respect_rules = Some(parse_override_bool(vt, "dns.respect-rules")?);
+            }
+            "listen"
+            | "enable"
+            | "enhanced-mode"
+            | "fake-ip-range"
+            | "fake-ip-range6"
+            | "default-nameserver"
+            | "proxy-server-nameserver" => {
+                warnings.push(format!(
+                    "ignored daemon-owned dns directive `dns.{key}` (managed by MeshHarbor daemon)"
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    flush_policy_entry(&mut policy_entry_list, &mut dns)?;
+    Ok(dns)
 }
 
 /// Validate a raw local YAML document (structural checks + disallowed directives scan)
@@ -441,6 +818,9 @@ fn is_valid_mihomo_rule_line(rule: &str) -> bool {
     if Rule::parse(rule).is_ok() {
         return true;
     }
+    if validate_clash_rule_syntax(rule).is_ok() {
+        return true;
+    }
     let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
     if parts.len() < 2 {
         return false;
@@ -465,6 +845,8 @@ fn is_valid_mihomo_rule_line(rule: &str) -> bool {
         | "PROCESS-NAME"
         | "PROCESS-PATH"
         | "NETWORK"
+        | "IN-TYPE"
+        | "UID"
         | "RULE-SET" => parts.len() >= 3 && !parts[1].is_empty() && !parts[2].is_empty(),
         _ => false,
     }
@@ -539,5 +921,59 @@ append-rules:
         assert_ne!(a, b);
         assert!(a.to_string_lossy().contains(GLOBAL_OVERRIDE_PROFILE_ID));
         assert!(b.to_string_lossy().contains("tenant-beta"));
+    }
+
+    #[test]
+    fn accepts_compound_rules_hosts_and_safe_dns_overrides_and_guards_daemon_keys() {
+        let yaml = r#"
+hosts:
+  nas.lan: 192.168.31.10
+  router.lan: [192.168.31.1, fd00::1]
+dns:
+  listen: 0.0.0.0:5353
+  use-hosts: true
+  respect-rules: true
+  fake-ip-filter:
+    - "+.corp.internal"
+  nameserver-policy:
+    "+.corp.internal": 10.0.0.53
+    "+.home.arpa":
+      - 192.168.31.1
+      - 223.5.5.5
+prepend-rules:
+  - "AND,((NETWORK,UDP),(SRC-PORT,43648-44415)),DIRECT"
+  - "OR,((IN-TYPE,TPROXY),(UID,1000)),DIRECT"
+  - "NOT,((DST-PORT,443)),DIRECT"
+"#;
+        let parsed = parse_profile_override_yaml(yaml).expect("valid override");
+        assert!(!parsed.is_empty());
+        assert_eq!(parsed.hosts.get("nas.lan"), Some(&vec!["192.168.31.10".to_string()]));
+        assert_eq!(
+            parsed.hosts.get("router.lan"),
+            Some(&vec!["192.168.31.1".to_string(), "fd00::1".to_string()])
+        );
+        assert_eq!(parsed.dns.use_hosts, Some(true));
+        assert_eq!(parsed.dns.respect_rules, Some(true));
+        assert_eq!(parsed.dns.fake_ip_filter, vec!["+.corp.internal"]);
+        assert_eq!(
+            parsed.dns.nameserver_policy.get("+.corp.internal"),
+            Some(&vec!["10.0.0.53".to_string()])
+        );
+        assert_eq!(
+            parsed.dns.nameserver_policy.get("+.home.arpa"),
+            Some(&vec!["192.168.31.1".to_string(), "223.5.5.5".to_string()])
+        );
+        assert_eq!(
+            parsed.prepend_rules[0],
+            "AND,((NETWORK,UDP),(SRC-PORT,43648-44415)),DIRECT"
+        );
+        assert!(parsed.warnings.iter().any(|w| w.contains("dns.listen")));
+
+        // Malformed compound parens and invalid hosts IP must fail closed.
+        assert!(
+            parse_profile_override_yaml("prepend-rules:\n  - \"AND,((NETWORK,UDP),DIRECT\"")
+                .is_err()
+        );
+        assert!(parse_profile_override_yaml("hosts:\n  bad.lan: not-an-ip").is_err());
     }
 }

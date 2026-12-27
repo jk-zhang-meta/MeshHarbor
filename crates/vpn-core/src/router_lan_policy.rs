@@ -744,6 +744,8 @@ pub struct ShellCrashMigrationPreview {
     pub read_only: bool,
     pub tls_fallback: Option<ShellCrashTlsFallback>,
     pub dns: Option<ShellCrashDnsPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<(String, Vec<String>)>,
     pub custom_rules: Vec<String>,
     pub warnings: Vec<MigrationWarning>,
     pub preview_yaml: String,
@@ -767,11 +769,16 @@ const SUPPORTED_VALID_RULE_PREFIXES: &[&str] = &[
     "DOMAIN-SUFFIX",
     "DOMAIN-KEYWORD",
     "DOMAIN-REGEX",
+    "DOMAIN-WILDCARD",
     "IP-CIDR",
     "IP-CIDR6",
+    "IP-ASN",
     "SRC-IP-CIDR",
     "SRC-PORT",
     "DST-PORT",
+    "NETWORK",
+    "IN-TYPE",
+    "UID",
     "GEOIP",
     "GEOSITE",
     "PROCESS-NAME",
@@ -788,103 +795,157 @@ const MAX_COMPOUND_RULE_DEPTH: usize = 16;
 
 /// Pure read-only parser for ShellCrash `yamls/others.yaml` and `yamls/rules.yaml`.
 ///
-/// Extracts `tls-fallback` profiles, `dns` overrides, and custom `rules:` lines,
-/// flags daemon-locked/conflicting/unsupported keys as warnings, and renders an
-/// equivalent MeshHarbor/Mihomo override preview YAML without ever touching disk
-/// or active `CrashCore` processes.
+/// Extracts `tls-fallback` profiles, `dns` overrides, `hosts:` entries, and custom
+/// `rules:` lines, flags daemon-locked/conflicting/unsupported keys as warnings, and
+/// renders an equivalent MeshHarbor/Mihomo override preview YAML without ever touching
+/// disk or active `CrashCore` processes.
 pub fn parse_shellcrash_readonly(others_yaml: &str, rules_yaml: &str) -> ShellCrashMigrationPreview {
+    parse_shellcrash_readonly_with_user(others_yaml, rules_yaml, "")
+}
+
+/// Pure read-only parser for ShellCrash `yamls/others.yaml`, `yamls/rules.yaml`, and
+/// optional `yamls/user.yaml` (e.g. `hosts:`, `dns:`, `rules:`).
+pub fn parse_shellcrash_readonly_with_user(
+    others_yaml: &str,
+    rules_yaml: &str,
+    user_yaml: &str,
+) -> ShellCrashMigrationPreview {
     let mut warnings = Vec::new();
     let mut tls_fallback: Option<ShellCrashTlsFallback> = None;
     let mut dns: Option<ShellCrashDnsPreview> = None;
+    let mut hosts: Vec<(String, Vec<String>)> = Vec::new();
 
-    let sections = split_top_level_yaml_sections(others_yaml);
-    for (key, inline_val, body_lines) in sections {
-        let key_lower = key.to_ascii_lowercase();
-        if DAEMON_LOCKED_KEYS.contains(&key_lower.as_str()) {
-            warnings.push(MigrationWarning {
-                source: "others.yaml".to_string(),
-                key,
-                severity: MigrationWarningSeverity::Warning,
-                message: "Daemon-locked MeshHarbor key skipped to preserve control-plane/TPROXY safety".to_string(),
-            });
+    for (source_name, raw_doc) in [("others.yaml", others_yaml), ("user.yaml", user_yaml)] {
+        if raw_doc.trim().is_empty() {
             continue;
         }
-
-        match key_lower.as_str() {
-            "tls-fallback" => {
-                let mut combined_lines = Vec::new();
-                let iv = inline_val.trim();
-                if !iv.is_empty() {
-                    if let Some(entries) = parse_inline_yaml_map(iv) {
-                        for (k, v) in entries {
-                            combined_lines.push((2usize, format!("{k}: {v}")));
-                        }
-                    } else {
-                        warnings.push(MigrationWarning {
-                            source: "others.yaml".to_string(),
-                            key: "tls-fallback".to_string(),
-                            severity: MigrationWarningSeverity::Warning,
-                            message: format!(
-                                "Malformed or unsupported inline tls-fallback mapping omitted: {iv}"
-                            ),
-                        });
-                    }
-                }
-                combined_lines.extend(body_lines);
-                let parsed = parse_tls_fallback_section(&combined_lines, &mut warnings);
-                if parsed.profiles.len() > 1 {
-                    let names: Vec<&str> = parsed.profiles.iter().map(|p| p.name.as_str()).collect();
-                    warnings.push(MigrationWarning {
-                        source: "others.yaml".to_string(),
-                        key: "tls-fallback.profiles".to_string(),
-                        severity: MigrationWarningSeverity::Warning,
-                        message: format!(
-                            "Multiple tls-fallback profiles detected ({}); recommend keeping only catch-all fallback (e.g. 🐟 漏网之鱼) so named service groups honor their selected proxy",
-                            names.join(", ")
-                        ),
-                    });
-                }
-                tls_fallback = Some(parsed);
-            }
-            "dns" => {
-                let mut combined_lines = Vec::new();
-                let iv = inline_val.trim();
-                if !iv.is_empty() {
-                    if let Some(entries) = parse_inline_yaml_map(iv) {
-                        for (k, v) in entries {
-                            combined_lines.push((2usize, format!("{k}: {v}")));
-                        }
-                    } else {
-                        warnings.push(MigrationWarning {
-                            source: "others.yaml".to_string(),
-                            key: "dns".to_string(),
-                            severity: MigrationWarningSeverity::Warning,
-                            message: format!(
-                                "Malformed or unsupported inline dns mapping omitted: {iv}"
-                            ),
-                        });
-                    }
-                }
-                combined_lines.extend(body_lines);
-                let parsed = parse_dns_section(&combined_lines, &mut warnings);
-                dns = Some(parsed);
-            }
-            "geodata-mode" | "geodata-loader" | "sniffer" | "tun" | "profile" | "find-process-mode" => {
-                let _ = inline_val;
+        let sections = split_top_level_yaml_sections(raw_doc);
+        for (key, inline_val, body_lines) in sections {
+            let key_lower = key.to_ascii_lowercase();
+            if DAEMON_LOCKED_KEYS.contains(&key_lower.as_str()) {
                 warnings.push(MigrationWarning {
-                    source: "others.yaml".to_string(),
-                    key,
-                    severity: MigrationWarningSeverity::Info,
-                    message: "Managed automatically by MeshHarbor router profile; omitted from override preview".to_string(),
-                });
-            }
-            _ => {
-                warnings.push(MigrationWarning {
-                    source: "others.yaml".to_string(),
+                    source: source_name.to_string(),
                     key,
                     severity: MigrationWarningSeverity::Warning,
-                    message: "Unsupported or ShellCrash-specific top-level key omitted from preview".to_string(),
+                    message: "Daemon-locked MeshHarbor key skipped to preserve control-plane/TPROXY safety".to_string(),
                 });
+                continue;
+            }
+
+            match key_lower.as_str() {
+                "tls-fallback" => {
+                    let mut combined_lines = Vec::new();
+                    let iv = inline_val.trim();
+                    if !iv.is_empty() {
+                        if let Some(entries) = parse_inline_yaml_map(iv) {
+                            for (k, v) in entries {
+                                combined_lines.push((2usize, format!("{k}: {v}")));
+                            }
+                        } else {
+                            warnings.push(MigrationWarning {
+                                source: source_name.to_string(),
+                                key: "tls-fallback".to_string(),
+                                severity: MigrationWarningSeverity::Warning,
+                                message: format!(
+                                    "Malformed or unsupported inline tls-fallback mapping omitted: {iv}"
+                                ),
+                            });
+                        }
+                    }
+                    combined_lines.extend(body_lines);
+                    let parsed = parse_tls_fallback_section(&combined_lines, &mut warnings);
+                    if parsed.profiles.len() > 1 {
+                        let names: Vec<&str> =
+                            parsed.profiles.iter().map(|p| p.name.as_str()).collect();
+                        warnings.push(MigrationWarning {
+                            source: source_name.to_string(),
+                            key: "tls-fallback.profiles".to_string(),
+                            severity: MigrationWarningSeverity::Warning,
+                            message: format!(
+                                "Multiple tls-fallback profiles detected ({}); recommend keeping only catch-all fallback (e.g. 🐟 漏网之鱼) so named service groups honor their selected proxy",
+                                names.join(", ")
+                            ),
+                        });
+                    }
+                    tls_fallback = Some(parsed);
+                }
+                "dns" => {
+                    let mut combined_lines = Vec::new();
+                    let iv = inline_val.trim();
+                    if !iv.is_empty() {
+                        if let Some(entries) = parse_inline_yaml_map(iv) {
+                            for (k, v) in entries {
+                                combined_lines.push((2usize, format!("{k}: {v}")));
+                            }
+                        } else {
+                            warnings.push(MigrationWarning {
+                                source: source_name.to_string(),
+                                key: "dns".to_string(),
+                                severity: MigrationWarningSeverity::Warning,
+                                message: format!(
+                                    "Malformed or unsupported inline dns mapping omitted: {iv}"
+                                ),
+                            });
+                        }
+                    }
+                    combined_lines.extend(body_lines);
+                    let parsed = parse_dns_section(&combined_lines, &mut warnings);
+                    dns = Some(parsed);
+                }
+                "hosts" => {
+                    let mut combined_lines = Vec::new();
+                    let iv = inline_val.trim();
+                    if !iv.is_empty() {
+                        if let Some(entries) = parse_inline_yaml_map(iv) {
+                            for (k, v) in entries {
+                                combined_lines.push((2usize, format!("{k}: {v}")));
+                            }
+                        } else {
+                            warnings.push(MigrationWarning {
+                                source: source_name.to_string(),
+                                key: "hosts".to_string(),
+                                severity: MigrationWarningSeverity::Warning,
+                                message: format!(
+                                    "Malformed or unsupported inline hosts mapping omitted: {iv}"
+                                ),
+                            });
+                        }
+                    }
+                    combined_lines.extend(body_lines);
+                    let parsed_hosts =
+                        parse_hosts_section(source_name, &combined_lines, &mut warnings);
+                    for (host, ips) in parsed_hosts {
+                        if let Some(existing) =
+                            hosts.iter_mut().find(|(h, _)| h.eq_ignore_ascii_case(&host))
+                        {
+                            existing.1 = ips;
+                        } else {
+                            hosts.push((host, ips));
+                        }
+                    }
+                }
+                "geodata-mode"
+                | "geodata-loader"
+                | "sniffer"
+                | "tun"
+                | "profile"
+                | "find-process-mode" => {
+                    let _ = inline_val;
+                    warnings.push(MigrationWarning {
+                        source: source_name.to_string(),
+                        key,
+                        severity: MigrationWarningSeverity::Info,
+                        message: "Managed automatically by MeshHarbor router profile; omitted from override preview".to_string(),
+                    });
+                }
+                _ => {
+                    warnings.push(MigrationWarning {
+                        source: source_name.to_string(),
+                        key,
+                        severity: MigrationWarningSeverity::Warning,
+                        message: "Unsupported or ShellCrash-specific top-level key omitted from preview".to_string(),
+                    });
+                }
             }
         }
     }
@@ -893,6 +954,7 @@ pub fn parse_shellcrash_readonly(others_yaml: &str, rules_yaml: &str) -> ShellCr
     let preview_yaml = render_migration_preview_yaml(
         tls_fallback.as_ref(),
         dns.as_ref(),
+        &hosts,
         &custom_rules,
         &warnings,
     );
@@ -901,10 +963,129 @@ pub fn parse_shellcrash_readonly(others_yaml: &str, rules_yaml: &str) -> ShellCr
         read_only: true,
         tls_fallback,
         dns,
+        hosts,
         custom_rules,
         warnings,
         preview_yaml,
     }
+}
+
+fn is_valid_hosts_domain(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 253 {
+        return false;
+    }
+    !t.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, ',' | ';' | '|' | '&' | '$' | '`' | '"' | '\'' | '\\' | '{' | '}' | '#')
+    })
+}
+
+fn parse_hosts_section(
+    source: &str,
+    lines: &[(usize, String)],
+    warnings: &mut Vec<MigrationWarning>,
+) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut collecting_list: Option<(String, usize, Vec<String>)> = None;
+
+    let flush_list = |collecting: &mut Option<(String, usize, Vec<String>)>,
+                      out: &mut Vec<(String, Vec<String>)>,
+                      warnings: &mut Vec<MigrationWarning>| {
+        if let Some((domain, _, ips)) = collecting.take() {
+            if ips.is_empty() {
+                warnings.push(MigrationWarning {
+                    source: source.to_string(),
+                    key: format!("hosts.{domain}"),
+                    severity: MigrationWarningSeverity::Warning,
+                    message: "Empty hosts entry omitted".to_string(),
+                });
+            } else {
+                out.push((domain, ips));
+            }
+        }
+    };
+
+    for (indent, text) in lines {
+        if let Some((ref domain, list_indent, ref mut ips)) = collecting_list {
+            if *indent >= list_indent && text.starts_with('-') {
+                let raw_ip = unquote_yaml_scalar(text.trim_start_matches('-'));
+                if let Ok(ip) = raw_ip.trim().parse::<IpAddr>() {
+                    ips.push(ip.to_string());
+                } else {
+                    warnings.push(MigrationWarning {
+                        source: source.to_string(),
+                        key: format!("hosts.{domain}"),
+                        severity: MigrationWarningSeverity::Warning,
+                        message: format!("Invalid IP address {raw_ip:?} in hosts list omitted"),
+                    });
+                }
+                continue;
+            } else if *indent <= list_indent {
+                flush_list(&mut collecting_list, &mut out, warnings);
+            }
+        }
+
+        let Some((key, val)) = split_key_value(text) else {
+            continue;
+        };
+        let domain = key.trim().to_string();
+        if !is_valid_hosts_domain(&domain) {
+            warnings.push(MigrationWarning {
+                source: source.to_string(),
+                key: format!("hosts.{domain}"),
+                severity: MigrationWarningSeverity::Warning,
+                message: format!("Invalid hosts domain {domain:?} omitted"),
+            });
+            continue;
+        }
+        let vt = val.trim();
+        if vt.is_empty() {
+            collecting_list = Some((domain, *indent, Vec::new()));
+        } else if vt.starts_with('[') {
+            if let Some(items) = parse_inline_yaml_list(vt) {
+                let mut valid_ips = Vec::new();
+                for item in items {
+                    if let Ok(ip) = item.trim().parse::<IpAddr>() {
+                        valid_ips.push(ip.to_string());
+                    } else {
+                        warnings.push(MigrationWarning {
+                            source: source.to_string(),
+                            key: format!("hosts.{domain}"),
+                            severity: MigrationWarningSeverity::Warning,
+                            message: format!("Invalid IP address {item:?} in hosts entry omitted"),
+                        });
+                    }
+                }
+                if !valid_ips.is_empty() {
+                    out.push((domain, valid_ips));
+                }
+            } else {
+                warnings.push(MigrationWarning {
+                    source: source.to_string(),
+                    key: format!("hosts.{domain}"),
+                    severity: MigrationWarningSeverity::Warning,
+                    message: format!("Malformed inline IP list in hosts entry omitted: {val}"),
+                });
+            }
+        } else {
+            let scalar = unquote_yaml_scalar(vt);
+            if let Ok(ip) = scalar.trim().parse::<IpAddr>() {
+                out.push((domain, vec![ip.to_string()]));
+            } else {
+                warnings.push(MigrationWarning {
+                    source: source.to_string(),
+                    key: format!("hosts.{domain}"),
+                    severity: MigrationWarningSeverity::Warning,
+                    message: format!("Invalid IP address {scalar:?} in hosts entry omitted"),
+                });
+            }
+        }
+    }
+
+    flush_list(&mut collecting_list, &mut out, warnings);
+    out
 }
 
 /// Shared escape-aware YAML quote state machine used uniformly across comment
@@ -1592,7 +1773,9 @@ fn parse_dns_section(
     dns
 }
 
-fn split_top_level_rule_parts(rule: &str) -> std::result::Result<Vec<&str>, &'static str> {
+/// Split a Clash/Mihomo rule by top-level commas (outside nested parentheses),
+/// validating balanced parentheses fail-closed.
+pub fn split_top_level_rule_parts(rule: &str) -> std::result::Result<Vec<&str>, &'static str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
@@ -1642,6 +1825,39 @@ fn validate_clash_port_spec(spec: &str) -> bool {
         }
     }
     true
+}
+
+fn validate_clash_uid_spec(spec: &str) -> bool {
+    let t = spec.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if let Some((a, b)) = t.split_once('-') {
+        match (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+            (Ok(start), Ok(end)) => start <= end,
+            _ => false,
+        }
+    } else {
+        t.parse::<u32>().is_ok()
+    }
+}
+
+fn validate_clash_network_spec(spec: &str) -> bool {
+    matches!(spec.trim().to_ascii_lowercase().as_str(), "tcp" | "udp")
+}
+
+fn validate_clash_in_type_spec(spec: &str) -> bool {
+    let t = spec.trim();
+    !t.is_empty()
+        && t.len() <= 32
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validate a top-level Clash/Mihomo rule (including balanced-paren `AND`/`OR`/`NOT`
+/// compound rules and `NETWORK`/`SRC-PORT`/`DST-PORT`/`IN-TYPE`/`UID` predicates).
+pub fn validate_clash_rule_syntax(rule: &str) -> std::result::Result<(String, Vec<String>), String> {
+    validate_clash_rule_grammar(rule)
 }
 
 /// Strip one matching outer pair of parentheses ONLY if the opening `(` at byte 0
@@ -1743,12 +1959,43 @@ fn validate_clash_predicate_subrule(
     }
 
     match kind.as_str() {
-        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-REGEX" | "GEOSITE"
-        | "PROCESS-NAME" | "PROCESS-PATH" => {
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-REGEX" | "DOMAIN-WILDCARD"
+        | "GEOSITE" | "PROCESS-NAME" | "PROCESS-PATH" => {
             if parts.len() != 2 || parts[1].is_empty() {
                 return Err(format!(
                     "{kind} subrule requires exact form '({kind},<pattern>)': {sub}"
                 ));
+            }
+            Ok(())
+        }
+        "IP-ASN" => {
+            if !(parts.len() == 2 || parts.len() == 3)
+                || parts[1].parse::<u32>().is_err()
+                || (parts.len() == 3 && !parts[2].eq_ignore_ascii_case("no-resolve"))
+            {
+                return Err(format!("invalid IP-ASN subrule: {sub}"));
+            }
+            Ok(())
+        }
+        "NETWORK" => {
+            if parts.len() != 2 || !validate_clash_network_spec(parts[1]) {
+                return Err(format!(
+                    "NETWORK subrule requires '(NETWORK,TCP|UDP)': {sub}"
+                ));
+            }
+            Ok(())
+        }
+        "IN-TYPE" => {
+            if parts.len() != 2 || !validate_clash_in_type_spec(parts[1]) {
+                return Err(format!(
+                    "IN-TYPE subrule requires '(IN-TYPE,<type>)': {sub}"
+                ));
+            }
+            Ok(())
+        }
+        "UID" => {
+            if parts.len() != 2 || !validate_clash_uid_spec(parts[1]) {
+                return Err(format!("UID subrule requires '(UID,<uid|range>)': {sub}"));
             }
             Ok(())
         }
@@ -1880,11 +2127,47 @@ fn validate_clash_rule_grammar(rule: &str) -> std::result::Result<(String, Vec<S
             ));
             Ok((normalized, infos))
         }
-        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-REGEX" | "GEOSITE"
-        | "PROCESS-NAME" | "PROCESS-PATH" => {
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-REGEX" | "DOMAIN-WILDCARD"
+        | "GEOSITE" | "PROCESS-NAME" | "PROCESS-PATH" => {
             if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
                 return Err(format!(
                     "{kind} rule requires exact form '{kind},<pattern>,<target>': {rule}"
+                ));
+            }
+            Ok((rule.to_string(), infos))
+        }
+        "IP-ASN" => {
+            if !(parts.len() == 3 || parts.len() == 4)
+                || parts[1].parse::<u32>().is_err()
+                || parts[2].is_empty()
+                || (parts.len() == 4 && !parts[3].eq_ignore_ascii_case("no-resolve"))
+            {
+                return Err(format!(
+                    "IP-ASN requires 'IP-ASN,<asn>,<target>[,no-resolve]': {rule}"
+                ));
+            }
+            Ok((rule.to_string(), infos))
+        }
+        "NETWORK" => {
+            if parts.len() != 3 || !validate_clash_network_spec(parts[1]) || parts[2].is_empty() {
+                return Err(format!(
+                    "NETWORK requires exact form 'NETWORK,TCP|UDP,<target>': {rule}"
+                ));
+            }
+            Ok((rule.to_string(), infos))
+        }
+        "IN-TYPE" => {
+            if parts.len() != 3 || !validate_clash_in_type_spec(parts[1]) || parts[2].is_empty() {
+                return Err(format!(
+                    "IN-TYPE requires exact form 'IN-TYPE,<type>,<target>': {rule}"
+                ));
+            }
+            Ok((rule.to_string(), infos))
+        }
+        "UID" => {
+            if parts.len() != 3 || !validate_clash_uid_spec(parts[1]) || parts[2].is_empty() {
+                return Err(format!(
+                    "UID requires exact form 'UID,<uid|range>,<target>': {rule}"
                 ));
             }
             Ok((rule.to_string(), infos))
@@ -2063,6 +2346,7 @@ fn yaml_quote_if_needed(val: &str) -> String {
 fn render_migration_preview_yaml(
     tls_fallback: Option<&ShellCrashTlsFallback>,
     dns: Option<&ShellCrashDnsPreview>,
+    hosts: &[(String, Vec<String>)],
     custom_rules: &[String],
     warnings: &[MigrationWarning],
 ) -> String {
@@ -2147,6 +2431,24 @@ fn render_migration_preview_yaml(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    if !hosts.is_empty() {
+        out.push_str("\nhosts:\n");
+        for (domain, ips) in hosts {
+            if ips.len() == 1 {
+                out.push_str(&format!(
+                    "  {}: {}\n",
+                    yaml_quote_if_needed(domain),
+                    yaml_quote_if_needed(&ips[0])
+                ));
+            } else {
+                out.push_str(&format!("  {}:\n", yaml_quote_if_needed(domain)));
+                for ip in ips {
+                    out.push_str(&format!("    - {}\n", yaml_quote_if_needed(ip)));
                 }
             }
         }
@@ -2854,5 +3156,55 @@ tls-fallback:
                 );
             }
         }
+    }
+
+    #[test]
+    fn shellcrash_compound_udp_port_range_and_user_yaml_hosts_parse_cleanly() {
+        let rules_yaml = r#"
+rules:
+  - AND,((NETWORK,UDP),(SRC-PORT,43648-44415)),DIRECT
+  - OR,((IN-TYPE,TPROXY),(UID,1000-2000)),PROXY
+  - NOT,((DST-PORT,80/443)),DIRECT
+  - NETWORK,UDP,DIRECT
+"#;
+        let user_yaml = r#"
+hosts:
+  nas.lan: 192.168.31.10
+  router.lan: [192.168.31.1, fd00::1]
+  dual.home:
+    - 192.168.31.20
+    - 2001:db8::20
+"#;
+        let preview = parse_shellcrash_readonly_with_user("", rules_yaml, user_yaml);
+        assert!(preview.read_only);
+        assert!(
+            preview.warnings.is_empty(),
+            "expected 0 warnings, got: {:?}",
+            preview.warnings
+        );
+        assert_eq!(
+            preview.custom_rules,
+            vec![
+                "AND,((NETWORK,UDP),(SRC-PORT,43648-44415)),DIRECT",
+                "OR,((IN-TYPE,TPROXY),(UID,1000-2000)),PROXY",
+                "NOT,((DST-PORT,80/443)),DIRECT",
+                "NETWORK,UDP,DIRECT",
+            ]
+        );
+        assert_eq!(preview.hosts.len(), 3);
+        assert_eq!(
+            preview.hosts[0],
+            ("nas.lan".to_string(), vec!["192.168.31.10".to_string()])
+        );
+        assert_eq!(
+            preview.hosts[1],
+            (
+                "router.lan".to_string(),
+                vec!["192.168.31.1".to_string(), "fd00::1".to_string()]
+            )
+        );
+        assert!(preview.preview_yaml.contains("hosts:\n"));
+        assert!(preview.preview_yaml.contains("nas.lan: 192.168.31.10"));
+        assert!(preview.preview_yaml.contains("AND,((NETWORK,UDP),(SRC-PORT,43648-44415)),DIRECT"));
     }
 }

@@ -173,6 +173,73 @@ impl FabricReconcileStatus {
     }
 }
 
+/// Per-edge before/after modification record returned by [`diff_service_edges`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceEdgeUpdateDiff {
+    pub edge_id: String,
+    pub before: ServiceEdgeIntent,
+    pub after: ServiceEdgeIntent,
+}
+
+/// Pure read-only diff comparing live HarborFabric edges against desired compiled intents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabricReconcileDiff {
+    pub to_add: Vec<ServiceEdgeIntent>,
+    pub to_update: Vec<ServiceEdgeUpdateDiff>,
+    pub to_remove: Vec<ServiceEdgeIntent>,
+    pub unchanged: Vec<ServiceEdgeIntent>,
+}
+
+/// Response returned by read-only `dry_run` HarborFabric reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabricDryRunResult {
+    pub business_id: String,
+    pub dry_run: bool,
+    pub configured: bool,
+    pub desired_edges_count: usize,
+    pub live_edges_count: usize,
+    pub diff: FabricReconcileDiff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_fetch_error: Option<String>,
+}
+
+/// Compute exact deterministic `to_add / to_update / to_remove / unchanged` diff
+/// between `current` live HarborFabric edges and `desired` compiled intents.
+pub fn diff_service_edges(
+    current: &[ServiceEdgeIntent],
+    desired: &[ServiceEdgeIntent],
+) -> FabricReconcileDiff {
+    let cur_map: BTreeMap<&str, &ServiceEdgeIntent> =
+        current.iter().map(|e| (e.edge_id.as_str(), e)).collect();
+    let des_map: BTreeMap<&str, &ServiceEdgeIntent> =
+        desired.iter().map(|e| (e.edge_id.as_str(), e)).collect();
+
+    let mut diff = FabricReconcileDiff::default();
+    for (id, &after) in &des_map {
+        match cur_map.get(id) {
+            None => diff.to_add.push(after.clone()),
+            Some(&before) if before == after => diff.unchanged.push(after.clone()),
+            Some(&before) => diff.to_update.push(ServiceEdgeUpdateDiff {
+                edge_id: (*id).to_string(),
+                before: before.clone(),
+                after: after.clone(),
+            }),
+        }
+    }
+    for (id, &before) in &cur_map {
+        if !des_map.contains_key(id) {
+            diff.to_remove.push(before.clone());
+        }
+    }
+    diff
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ControllerGetEdgesResponse {
+    #[serde(default)]
+    edges: Vec<ServiceEdgeIntent>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ControllerPutEdgesResponse {
     #[serde(default, alias = "revision", alias = "monotonic_revision")]
@@ -340,8 +407,23 @@ pub fn resolve_cell_target_port_and_protocols(
     None
 }
 
+fn resolve_cell_default_protocols(cell: &VpnCell) -> Option<Vec<String>> {
+    for raw in &cell.protocols {
+        let p = raw.trim().to_ascii_lowercase();
+        match p.as_str() {
+            "ss2022" => return Some(vec!["tcp".to_string(), "udp".to_string()]),
+            "vless-reality" | "vless-reality-vision" | "vless_reality" | "vless_reality_vision" => {
+                return Some(vec!["tcp".to_string()]);
+            }
+            _ => continue,
+        }
+    }
+    None
+}
+
 /// Pure, deterministic builder transforming enabled matrix entities and live overlay
-/// nodes into HarborFabric [`ServiceEdgeIntent`]s with **zero intermediate hops**.
+/// nodes into HarborFabric [`ServiceEdgeIntent`]s, honoring optional per-cell / per-exit
+/// `fabric_exit_node` and `fabric_target_addr` overrides (e.g. Houston via `hyonix-la`).
 pub fn build_service_edge_intents(
     lines: &[VpnLine],
     exits: &[VpnExit],
@@ -382,24 +464,67 @@ pub fn build_service_edge_intents(
         let Some(&line_node) = node_by_id.get(&line.ingress_node_id) else {
             continue;
         };
-        let Some(&exit_node) = node_by_id.get(&exit.node_id) else {
-            continue;
-        };
-        let Some((target_port, protocols)) =
-            resolve_cell_target_port_and_protocols(cell, exit_node)
-        else {
-            continue;
-        };
+
+        let override_exit_node = cell
+            .fabric_exit_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                exit.fabric_exit_node
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let override_target_addr = cell
+            .fabric_target_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                exit.fabric_target_addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+
+        let (resolved_exit_node, resolved_target_addr, protocols) =
+            if let Some(&exit_node) = node_by_id.get(&exit.node_id) {
+                let Some((target_port, protocols)) =
+                    resolve_cell_target_port_and_protocols(cell, exit_node)
+                else {
+                    continue;
+                };
+                let target_ip = target_ip_for_exit(exit_node, cfg);
+                (
+                    override_exit_node
+                        .unwrap_or_else(|| exit_node.name.trim())
+                        .to_string(),
+                    override_target_addr
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format_ip_port(&target_ip, target_port)),
+                    protocols,
+                )
+            } else if let (Some(ov_node), Some(ov_target)) =
+                (override_exit_node, override_target_addr)
+            {
+                // External/multi-hop exit without a direct overlay agent (e.g. Houston via hyonix-la).
+                let Some(protocols) = resolve_cell_default_protocols(cell) else {
+                    continue;
+                };
+                (ov_node.to_string(), ov_target.to_string(), protocols)
+            } else {
+                continue;
+            };
 
         let bind_ip = bind_ip_for_entry(line_node, cfg);
-        let target_ip = target_ip_for_exit(exit_node, cfg);
 
         intents.push(ServiceEdgeIntent {
             edge_id: format!("cell-{}", cid.to_hex()),
             entry_node: line_node.name.trim().to_string(),
             listen_addr: format_ip_port(&bind_ip, cell.public_port),
-            exit_node: exit_node.name.trim().to_string(),
-            target_addr: format_ip_port(&target_ip, target_port),
+            exit_node: resolved_exit_node,
+            target_addr: resolved_target_addr,
             protocols,
             traffic_class: cell.traffic_class.clone(),
         });
@@ -412,6 +537,145 @@ pub fn build_service_edge_intents(
             .then_with(|| a.edge_id.cmp(&b.edge_id))
     });
     intents
+}
+
+/// Read-only fetch of currently installed HarborFabric edges for `"meshharbor-vpn"`
+/// (`GET {base_url}/v1/controller/businesses/meshharbor-vpn/edges`).
+pub async fn fetch_live_service_edges_http(
+    base_url: &str,
+    controller_token: Option<&str>,
+) -> Result<Vec<ServiceEdgeIntent>, String> {
+    let endpoint = format!(
+        "{}/v1/controller/businesses/{}/edges",
+        base_url.trim().trim_end_matches('/'),
+        MESHHARBOR_VPN_BUSINESS_ID
+    );
+    let uri: Uri = endpoint
+        .parse()
+        .map_err(|e| format!("invalid HarborFabric controller URI {endpoint:?}: {e}"))?;
+
+    let mut req_builder = Request::builder().method(Method::GET).uri(uri);
+    if let Some(tok) = controller_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let hv = HeaderValue::from_str(tok)
+            .map_err(|e| format!("invalid HARBOR_FABRIC_CONTROLLER_TOKEN header value: {e}"))?;
+        req_builder = req_builder.header(HeaderName::from_static("x-controller-token"), hv);
+    }
+    let req = req_builder
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| format!("build HarborFabric GET request: {e}"))?;
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let resp = tokio::time::timeout(FABRIC_HTTP_TIMEOUT, client.request(req))
+        .await
+        .map_err(|_| format!("HarborFabric controller GET {endpoint} timed out"))?
+        .map_err(|e| format!("HarborFabric controller GET {endpoint} failed: {e}"))?;
+
+    let status = resp.status();
+    let resp_bytes = tokio::time::timeout(FABRIC_HTTP_TIMEOUT, resp.into_body().collect())
+        .await
+        .map_err(|_| "HarborFabric controller GET body timed out".to_string())?
+        .map_err(|e| format!("read HarborFabric GET response body: {e}"))?
+        .to_bytes();
+
+    if status == http::StatusCode::NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    if !status.is_success() {
+        let snippet: String = String::from_utf8_lossy(&resp_bytes)
+            .chars()
+            .take(256)
+            .collect();
+        return Err(format!(
+            "HarborFabric controller GET {endpoint} returned HTTP {}: {}",
+            status.as_u16(),
+            snippet.trim()
+        ));
+    }
+    if let Ok(list) = serde_json::from_slice::<Vec<ServiceEdgeIntent>>(&resp_bytes) {
+        return Ok(list);
+    }
+    let parsed: ControllerGetEdgesResponse = serde_json::from_slice(&resp_bytes)
+        .map_err(|e| format!("decode HarborFabric GET edges JSON: {e}"))?;
+    Ok(parsed.edges)
+}
+
+/// Strictly read-only dry-run reconciliation: compiles desired edges across all tenants,
+/// fetches current live HarborFabric edges via `GET` (never mutating!), and returns the
+/// exact `to_add / to_update / to_remove / unchanged` diff.
+pub async fn reconcile_service_edges_dry_run(
+    db: &Database,
+    tenant_id: ObjectId,
+    controller_cfg: &FabricControllerConfig,
+) -> Result<FabricDryRunResult, String> {
+    let rows = sqlx::query(
+        "SELECT DISTINCT tenant_id FROM vpn_cells
+         UNION
+         SELECT DISTINCT tenant_id FROM vpn_lines",
+    )
+    .fetch_all(db.pool())
+    .await
+    .map_err(|e| format!("enumerate tenants for fabric dry_run: {e}"))?;
+    let mut tenant_ids: Vec<ObjectId> = Vec::with_capacity(rows.len() + 1);
+    for r in rows {
+        let tid = r
+            .try_get::<ObjectId, _>("tenant_id")
+            .map_err(|e| format!("decode tenant_id for fabric dry_run: {e}"))?;
+        tenant_ids.push(tid);
+    }
+    if !tenant_ids.contains(&tenant_id) {
+        tenant_ids.push(tenant_id);
+    }
+    tenant_ids.sort();
+    tenant_ids.dedup();
+
+    let vpn_dao = VpnDao::new(db);
+    let mut desired: Vec<ServiceEdgeIntent> = Vec::new();
+    for tid in &tenant_ids {
+        let (lines, exits, cells) = load_tenant_matrix(db, *tid)
+            .await
+            .map_err(|e| format!("load tenant {tid} matrix for fabric dry_run: {e}"))?;
+        let live_nodes = vpn_dao
+            .list_live_nodes_for_tenant(*tid)
+            .await
+            .map_err(|e| format!("load tenant {tid} live overlay nodes for fabric dry_run: {e}"))?;
+        desired.extend(build_service_edge_intents(
+            &lines,
+            &exits,
+            &cells,
+            &live_nodes,
+            controller_cfg,
+        ));
+    }
+    desired.sort_by(|a, b| a.edge_id.cmp(&b.edge_id));
+    desired.dedup_by(|a, b| a.edge_id == b.edge_id);
+
+    let configured = controller_cfg.is_configured();
+    let (live_edges, live_fetch_error) = if let Some(base_url) = controller_cfg
+        .controller_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match fetch_live_service_edges_http(base_url, controller_cfg.controller_token.as_deref())
+            .await
+        {
+            Ok(edges) => (edges, None),
+            Err(err) => (Vec::new(), Some(err)),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+
+    let diff = diff_service_edges(&live_edges, &desired);
+    Ok(FabricDryRunResult {
+        business_id: MESHHARBOR_VPN_BUSINESS_ID.to_string(),
+        dry_run: true,
+        configured,
+        desired_edges_count: desired.len(),
+        live_edges_count: live_edges.len(),
+        diff,
+        live_fetch_error,
+    })
 }
 
 /// Push compiled [`ServiceEdgeIntent`]s to HarborFabric's controller endpoint
@@ -830,6 +1094,8 @@ mod tests {
                 city: city.to_string(),
                 country: country.to_string(),
                 region: country.to_string(),
+                fabric_exit_node: None,
+                fabric_target_addr: None,
                 enabled: true,
                 updated_at: now,
             });
@@ -855,6 +1121,8 @@ mod tests {
                     reality_public_key: None,
                     reality_short_id: None,
                     ss2022_server_psk_b64: None,
+                    fabric_exit_node: None,
+                    fabric_target_addr: None,
                     enabled: true,
                     updated_at: now,
                 });
@@ -876,6 +1144,8 @@ mod tests {
             reality_public_key: None,
             reality_short_id: None,
             ss2022_server_psk_b64: None,
+            fabric_exit_node: None,
+            fabric_target_addr: None,
             enabled: false,
             updated_at: now,
         });
@@ -991,5 +1261,178 @@ mod tests {
         assert!(raw_req.contains("\"edge_id\":\"cell-a\""));
         assert!(raw_req.contains("\"listen_addr\":\"172.31.8.41:24001\""));
         assert!(raw_req.contains("\"target_addr\":\"100.65.72.27:18388\""));
+    }
+
+    #[tokio::test]
+    async fn multi_hop_fabric_override_and_dry_run_diff_never_mutate_live_edges() {
+        let tid = ObjectId::new();
+        let now = Utc::now();
+        let entry_node = mk_overlay_node(tid, "po0-gz", "100.64.0.10", VpnNodeRole::Entry, vec![]);
+        let tokyo_node =
+            mk_overlay_node(tid, "tokyo-home", "100.65.72.27", VpnNodeRole::Exit, vec![]);
+
+        let line = VpnLine {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            ingress_node_id: entry_node.id.unwrap(),
+            name: "po0-gz".into(),
+            public_host: "81.71.126.162".into(),
+            default_multiplier_ppm: 1_000_000,
+            priority: 1,
+            enabled: true,
+            updated_at: now,
+        };
+        let exit_tokyo = VpnExit {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            node_id: tokyo_node.id.unwrap(),
+            display_name: "Tokyo".into(),
+            city: "Tokyo".into(),
+            country: "JP".into(),
+            region: "JP".into(),
+            fabric_exit_node: None,
+            fabric_target_addr: None,
+            enabled: true,
+            updated_at: now,
+        };
+        // Houston external exit has NO overlay agent in `live_nodes`, routed via `hyonix-la`!
+        let exit_houston = VpnExit {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            node_id: ObjectId::new(),
+            display_name: "Houston".into(),
+            city: "Houston".into(),
+            country: "US".into(),
+            region: "US".into(),
+            fabric_exit_node: Some("hyonix-la".into()),
+            fabric_target_addr: Some("68.77.201.10:18388".into()),
+            enabled: true,
+            updated_at: now,
+        };
+
+        let cell_tokyo = VpnCell {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            line_id: line.id.unwrap(),
+            exit_id: exit_tokyo.id.unwrap(),
+            traffic_class: "interactive".into(),
+            multiplier_ppm: 1_000_000,
+            rate_rev: 1,
+            protocols: vec!["ss2022".into()],
+            public_port: 24001,
+            sni: None,
+            reality_public_key: None,
+            reality_short_id: None,
+            ss2022_server_psk_b64: None,
+            fabric_exit_node: None,
+            fabric_target_addr: None,
+            enabled: true,
+            updated_at: now,
+        };
+        let cell_houston = VpnCell {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            line_id: line.id.unwrap(),
+            exit_id: exit_houston.id.unwrap(),
+            traffic_class: "interactive".into(),
+            multiplier_ppm: 1_000_000,
+            rate_rev: 1,
+            protocols: vec!["ss2022".into()],
+            public_port: 24002,
+            sni: None,
+            reality_public_key: None,
+            reality_short_id: None,
+            ss2022_server_psk_b64: None,
+            // Cell-level target_addr overrides exit-level target_addr while inheriting exit_node!
+            fabric_exit_node: None,
+            fabric_target_addr: Some("68.77.201.11:18388".into()),
+            enabled: true,
+            updated_at: now,
+        };
+
+        let desired = build_service_edge_intents(
+            &[line],
+            &[exit_tokyo, exit_houston],
+            &[cell_tokyo.clone(), cell_houston.clone()],
+            &[entry_node, tokyo_node],
+            &FabricControllerConfig::default(),
+        );
+        assert_eq!(desired.len(), 2);
+        let houston_edge = desired
+            .iter()
+            .find(|e| e.exit_node == "hyonix-la")
+            .expect("Houston cell routed via hyonix-la");
+        assert_eq!(houston_edge.listen_addr, "172.31.8.41:24002");
+        assert_eq!(houston_edge.target_addr, "68.77.201.11:18388");
+        assert_eq!(houston_edge.protocols, vec!["tcp", "udp"]);
+
+        // Mock read-only HarborFabric controller serving 2 live edges:
+        // - Tokyo edge is unchanged
+        // - Houston edge has old target_addr (to_update)
+        // - Plus 1 stale edge (to_remove)
+        let mut stale_houston = houston_edge.clone();
+        stale_houston.target_addr = "68.77.201.99:18388".into();
+        let tokyo_edge = desired
+            .iter()
+            .find(|e| e.exit_node == "tokyo-home")
+            .unwrap()
+            .clone();
+        let obsolete_edge = ServiceEdgeIntent {
+            edge_id: "cell-obsolete".into(),
+            entry_node: "po0-gz".into(),
+            listen_addr: "172.31.8.41:29999".into(),
+            exit_node: "old-exit".into(),
+            target_addr: "100.64.9.9:18388".into(),
+            protocols: vec!["tcp".into()],
+            traffic_class: "bulk".into(),
+        };
+        let live_payload = serde_json::json!({
+            "edges": [tokyo_edge.clone(), stale_houston.clone(), obsolete_edge.clone()]
+        })
+        .to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                live_payload.len(),
+                live_payload
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let live = fetch_live_service_edges_http(&format!("http://{addr}"), Some("tok-ro"))
+            .await
+            .unwrap();
+        let raw_req = srv.await.unwrap();
+        // Read-only GET — NEVER PUT!
+        assert!(raw_req.starts_with("GET /v1/controller/businesses/meshharbor-vpn/edges HTTP/1.1"));
+
+        // Add a brand-new desired edge so all 4 diff buckets are exercised!
+        let added_edge = ServiceEdgeIntent {
+            edge_id: "cell-new-sg".into(),
+            entry_node: "po0-gz".into(),
+            listen_addr: "172.31.8.41:24003".into(),
+            exit_node: "hyonix-sg".into(),
+            target_addr: "100.64.1.2:18388".into(),
+            protocols: vec!["tcp".into(), "udp".into()],
+            traffic_class: "interactive".into(),
+        };
+        let mut desired_all = desired.clone();
+        desired_all.push(added_edge.clone());
+
+        let diff = diff_service_edges(&live, &desired_all);
+        assert_eq!(diff.to_add, vec![added_edge]);
+        assert_eq!(diff.to_update.len(), 1);
+        assert_eq!(diff.to_update[0].before.target_addr, "68.77.201.99:18388");
+        assert_eq!(diff.to_update[0].after.target_addr, "68.77.201.11:18388");
+        assert_eq!(diff.to_remove, vec![obsolete_edge]);
+        assert_eq!(diff.unchanged, vec![tokyo_edge]);
     }
 }

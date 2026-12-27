@@ -36,6 +36,10 @@ pub const GROUP_ADBLOCK: &str = "🛡 广告拦截";
 pub const GROUP_FINAL: &str = "🐟 漏网之鱼";
 pub const GROUP_SHARED_AUTH: &str = "🔐 共享认证";
 
+/// Compile-time maintained XBoard ClashMeta template seed (fallback when disk directory is unset).
+pub const DEFAULT_XBOARD_TEMPLATE_YAML: &str =
+    include_str!("../../../../config/vpn-templates/xboard.yaml");
+
 const MAX_RAW_PROXY_GROUPS: usize = 256;
 const MAX_TEMPLATE_GROUPS: usize = 128;
 const MAX_TEMPLATE_RULES: usize = 8_192;
@@ -1407,6 +1411,47 @@ pub async fn load_tenant_templates(
         ordered.push(custom);
     }
     ordered
+}
+
+/// Load the raw default `xboard.yaml` ClashMeta template (preferring disk template dir,
+/// falling back to the compile-time maintained `config/vpn-templates/xboard.yaml` seed).
+pub fn load_default_xboard_raw_yaml() -> String {
+    if let Some(path) = find_disk_template_path(DEFAULT_TEMPLATE_PRESET)
+        && let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() <= MAX_TEMPLATE_YAML_BYTES as u64
+        && let Ok(raw) = std::fs::read_to_string(&path)
+        && !raw.trim().is_empty()
+    {
+        return raw;
+    }
+    DEFAULT_XBOARD_TEMPLATE_YAML.to_string()
+}
+
+/// Load a tenant's raw ClashMeta template YAML (DB override -> disk seed -> default `xboard.yaml`).
+pub async fn load_tenant_raw_template_yaml(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    raw_id: &str,
+) -> Option<String> {
+    let id = validate_template_id(raw_id).ok()?;
+    if id == NONE_TEMPLATE_PRESET {
+        return None;
+    }
+    if let Ok(Some(row)) = state.vpn.find_template(tenant_id, &id).await
+        && !row.raw_yaml.trim().is_empty()
+        && row.raw_yaml.len() <= MAX_TEMPLATE_YAML_BYTES
+    {
+        return Some(row.raw_yaml);
+    }
+    if let Some(path) = find_disk_template_path(&id)
+        && let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() <= MAX_TEMPLATE_YAML_BYTES as u64
+        && let Ok(raw) = std::fs::read_to_string(&path)
+        && !raw.trim().is_empty()
+    {
+        return Some(raw);
+    }
+    (id == DEFAULT_TEMPLATE_PRESET).then(|| DEFAULT_XBOARD_TEMPLATE_YAML.to_string())
 }
 
 /// Resolve a single template payload for `tenant_id` by ID (normalizing legacy aliases).

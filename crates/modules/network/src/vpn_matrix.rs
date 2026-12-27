@@ -52,6 +52,8 @@ use crate::vpn::{
 };
 
 const VPN_MATRIX_DDL: &str = include_str!("../../../db/migrations/0010_vpn_matrix.sql");
+const VPN_FABRIC_OVERRIDES_DDL: &str =
+    include_str!("../../../db/migrations/0011_vpn_fabric_overrides.sql");
 const SEALED_TOKEN_PREFIX: &str = "enc:v1:";
 const SEAL_KEY_CONTEXT: &str = "meshharbor vpn subscription token seal v1";
 const MAX_USAGE_BATCH_LEN: usize = 2048;
@@ -73,20 +75,22 @@ pub(crate) async fn ensure_matrix_tables(db: &Database) -> Result<(), ApiError> 
         .execute(&mut *tx)
         .await
         .map_err(map_pg_err)?;
-    for chunk in VPN_MATRIX_DDL.split(';') {
-        let stmt: String = chunk
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("--"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let stmt = stmt.trim();
-        if stmt.is_empty() {
-            continue;
+    for ddl in [VPN_MATRIX_DDL, VPN_FABRIC_OVERRIDES_DDL] {
+        for chunk in ddl.split(';') {
+            let stmt: String = chunk
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let stmt = stmt.trim();
+            if stmt.is_empty() {
+                continue;
+            }
+            sqlx::query(stmt)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
         }
-        sqlx::query(stmt)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_pg_err)?;
     }
     tx.commit().await.map_err(map_pg_err)?;
     MATRIX_TABLES_READY.insert(key, ());
@@ -1132,6 +1136,8 @@ fn row_to_exit(row: &PgRow) -> Result<VpnExit, ApiError> {
         city: row.try_get("city").map_err(map_pg_err)?,
         country: row.try_get("country").map_err(map_pg_err)?,
         region: row.try_get("region").map_err(map_pg_err)?,
+        fabric_exit_node: row.try_get("fabric_exit_node").unwrap_or(None),
+        fabric_target_addr: row.try_get("fabric_target_addr").unwrap_or(None),
         enabled: row.try_get("enabled").map_err(map_pg_err)?,
         updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
     })
@@ -1156,6 +1162,8 @@ fn row_to_cell(row: &PgRow) -> Result<VpnCell, ApiError> {
         reality_public_key: row.try_get("reality_public_key").map_err(map_pg_err)?,
         reality_short_id: row.try_get("reality_short_id").map_err(map_pg_err)?,
         ss2022_server_psk_b64: row.try_get("ss2022_server_psk_b64").map_err(map_pg_err)?,
+        fabric_exit_node: row.try_get("fabric_exit_node").unwrap_or(None),
+        fabric_target_addr: row.try_get("fabric_target_addr").unwrap_or(None),
         enabled: row.try_get("enabled").map_err(map_pg_err)?,
         updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
     })
@@ -1289,7 +1297,8 @@ pub(crate) async fn load_tenant_matrix(
         .collect::<Result<Vec<_>, _>>()?;
 
     let exit_rows = sqlx::query(
-        "SELECT id, tenant_id, node_id, display_name, city, country, region, enabled, updated_at
+        "SELECT id, tenant_id, node_id, display_name, city, country, region,
+                fabric_exit_node, fabric_target_addr, enabled, updated_at
          FROM vpn_exits WHERE tenant_id = $1 ORDER BY region ASC, city ASC, display_name ASC",
     )
     .bind(tenant_id)
@@ -1304,7 +1313,7 @@ pub(crate) async fn load_tenant_matrix(
     let cell_rows = sqlx::query(
         "SELECT id, tenant_id, line_id, exit_id, traffic_class, multiplier_ppm, rate_rev,
                 protocols, public_port, sni, reality_public_key, reality_short_id,
-                ss2022_server_psk_b64, enabled, updated_at
+                ss2022_server_psk_b64, fabric_exit_node, fabric_target_addr, enabled, updated_at
          FROM vpn_cells WHERE tenant_id = $1 ORDER BY line_id ASC, public_port ASC",
     )
     .bind(tenant_id)
@@ -1783,6 +1792,10 @@ pub struct AdminExitInput {
     pub country: String,
     #[serde(default)]
     pub region: String,
+    #[serde(default)]
+    pub fabric_exit_node: Option<String>,
+    #[serde(default)]
+    pub fabric_target_addr: Option<String>,
     #[serde(default = "default_true_bool")]
     pub enabled: bool,
 }
@@ -1809,6 +1822,10 @@ pub struct AdminCellInput {
     pub reality_short_id: Option<String>,
     #[serde(default)]
     pub ss2022_server_psk_b64: Option<String>,
+    #[serde(default)]
+    pub fabric_exit_node: Option<String>,
+    #[serde(default)]
+    pub fabric_target_addr: Option<String>,
     #[serde(default = "default_true_bool")]
     pub enabled: bool,
 }
@@ -2336,6 +2353,28 @@ fn build_validated_matrix_entities(
         } else {
             e.city.trim().to_string()
         };
+        let fabric_exit_node = e
+            .fabric_exit_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.len() > 128 || s.chars().any(char::is_control) {
+                    Err(ApiError::Validation(format!(
+                        "invalid fabric_exit_node {s:?}"
+                    )))
+                } else {
+                    Ok(s.to_string())
+                }
+            })
+            .transpose()?;
+        let fabric_target_addr = e
+            .fabric_target_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| validate_fabric_target_addr(s).map_err(ApiError::Validation))
+            .transpose()?;
         exits.push(VpnExit {
             id: Some(id),
             tenant_id,
@@ -2344,6 +2383,8 @@ fn build_validated_matrix_entities(
             city,
             country: e.country.trim().to_ascii_uppercase(),
             region: e.region.trim().to_ascii_uppercase(),
+            fabric_exit_node,
+            fabric_target_addr,
             enabled: e.enabled,
             updated_at: now,
         });
@@ -2401,6 +2442,28 @@ fn build_validated_matrix_entities(
                 }),
         };
 
+        let fabric_exit_node = c
+            .fabric_exit_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.len() > 128 || s.chars().any(char::is_control) {
+                    Err(ApiError::Validation(format!(
+                        "invalid cell fabric_exit_node {s:?}"
+                    )))
+                } else {
+                    Ok(s.to_string())
+                }
+            })
+            .transpose()?;
+        let fabric_target_addr = c
+            .fabric_target_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| validate_fabric_target_addr(s).map_err(ApiError::Validation))
+            .transpose()?;
         cells.push(VpnCell {
             id: Some(id),
             tenant_id,
@@ -2430,6 +2493,8 @@ fn build_validated_matrix_entities(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             ss2022_server_psk_b64: ss2022_psk,
+            fabric_exit_node,
+            fabric_target_addr,
             enabled: c.enabled,
             updated_at: now,
         });
@@ -2437,6 +2502,25 @@ fn build_validated_matrix_entities(
 
     validate_matrix_snapshot(&lines, &exits, &cells).map_err(ApiError::Validation)?;
     Ok((lines, exits, cells))
+}
+
+fn validate_fabric_target_addr(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 256 || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("invalid fabric_target_addr {raw:?}"));
+    }
+    let Some((host, port_str)) = s.rsplit_once(':') else {
+        return Err(format!(
+            "fabric_target_addr {raw:?} must be host:port (or [ipv6]:port)"
+        ));
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid port in fabric_target_addr {raw:?}"))?;
+    if port == 0 || host.is_empty() {
+        return Err(format!("invalid host or zero port in fabric_target_addr {raw:?}"));
+    }
+    Ok(s.to_string())
 }
 
 async fn handle_put_admin_matrix(
@@ -2520,8 +2604,9 @@ async fn handle_put_admin_matrix(
     for exit in &exits {
         sqlx::query(
             "INSERT INTO vpn_exits (
-                 id, tenant_id, node_id, display_name, city, country, region, enabled, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 id, tenant_id, node_id, display_name, city, country, region,
+                 fabric_exit_node, fabric_target_addr, enabled, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(exit.id.unwrap())
         .bind(tenant_id)
@@ -2530,6 +2615,8 @@ async fn handle_put_admin_matrix(
         .bind(&exit.city)
         .bind(&exit.country)
         .bind(&exit.region)
+        .bind(&exit.fabric_exit_node)
+        .bind(&exit.fabric_target_addr)
         .bind(exit.enabled)
         .bind(exit.updated_at)
         .execute(&mut *tx)
@@ -2542,8 +2629,9 @@ async fn handle_put_admin_matrix(
             "INSERT INTO vpn_cells (
                  id, tenant_id, line_id, exit_id, traffic_class, multiplier_ppm,
                  rate_rev, protocols, public_port, sni, reality_public_key,
-                 reality_short_id, ss2022_server_psk_b64, enabled, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                 reality_short_id, ss2022_server_psk_b64, fabric_exit_node,
+                 fabric_target_addr, enabled, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
         )
         .bind(cell.id.unwrap())
         .bind(tenant_id)
@@ -2558,6 +2646,8 @@ async fn handle_put_admin_matrix(
         .bind(&cell.reality_public_key)
         .bind(&cell.reality_short_id)
         .bind(&cell.ss2022_server_psk_b64)
+        .bind(&cell.fabric_exit_node)
+        .bind(&cell.fabric_target_addr)
         .bind(cell.enabled)
         .bind(cell.updated_at)
         .execute(&mut *tx)
@@ -3137,13 +3227,16 @@ async fn handle_mirror_xboard(
         for exit in &mut new_exits {
             let row = sqlx::query(
                 "INSERT INTO vpn_exits (
-                     id, tenant_id, node_id, display_name, city, country, region, enabled, updated_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     id, tenant_id, node_id, display_name, city, country, region,
+                     fabric_exit_node, fabric_target_addr, enabled, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                  ON CONFLICT (tenant_id, node_id) DO UPDATE SET
                      display_name = EXCLUDED.display_name,
                      city = EXCLUDED.city,
                      country = EXCLUDED.country,
                      region = EXCLUDED.region,
+                     fabric_exit_node = EXCLUDED.fabric_exit_node,
+                     fabric_target_addr = EXCLUDED.fabric_target_addr,
                      enabled = EXCLUDED.enabled,
                      updated_at = EXCLUDED.updated_at
                  RETURNING id",
@@ -3155,6 +3248,8 @@ async fn handle_mirror_xboard(
             .bind(&exit.city)
             .bind(&exit.country)
             .bind(&exit.region)
+            .bind(&exit.fabric_exit_node)
+            .bind(&exit.fabric_target_addr)
             .bind(exit.enabled)
             .bind(exit.updated_at)
             .fetch_one(&mut *tx)
@@ -3169,8 +3264,9 @@ async fn handle_mirror_xboard(
                 "INSERT INTO vpn_cells (
                      id, tenant_id, line_id, exit_id, traffic_class, multiplier_ppm,
                      rate_rev, protocols, public_port, sni, reality_public_key,
-                     reality_short_id, ss2022_server_psk_b64, enabled, updated_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                     reality_short_id, ss2022_server_psk_b64, fabric_exit_node,
+                     fabric_target_addr, enabled, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                  ON CONFLICT (tenant_id, line_id, exit_id) DO UPDATE SET
                      traffic_class = EXCLUDED.traffic_class,
                      multiplier_ppm = EXCLUDED.multiplier_ppm,
@@ -3181,6 +3277,8 @@ async fn handle_mirror_xboard(
                      reality_public_key = EXCLUDED.reality_public_key,
                      reality_short_id = EXCLUDED.reality_short_id,
                      ss2022_server_psk_b64 = EXCLUDED.ss2022_server_psk_b64,
+                     fabric_exit_node = EXCLUDED.fabric_exit_node,
+                     fabric_target_addr = EXCLUDED.fabric_target_addr,
                      enabled = EXCLUDED.enabled,
                      updated_at = EXCLUDED.updated_at",
             )
@@ -3197,6 +3295,8 @@ async fn handle_mirror_xboard(
             .bind(&cell.reality_public_key)
             .bind(&cell.reality_short_id)
             .bind(&cell.ss2022_server_psk_b64)
+            .bind(&cell.fabric_exit_node)
+            .bind(&cell.fabric_target_addr)
             .bind(cell.enabled)
             .bind(cell.updated_at)
             .execute(&mut *tx)
@@ -3875,6 +3975,79 @@ pub async fn rotate_tenant_admin_subscription(
     handle_rotate_admin_subscription(&state, tid, target_uid, auth.user_id).await
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct FabricReconcileQuery {
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FabricReconcileBody {
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+async fn handle_admin_fabric_reconcile(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    dry_run: bool,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_matrix_admin(state, tenant_id, user_id).await?;
+    ensure_matrix_tables(&state.db).await?;
+    let cfg = crate::vpn::vpn_fabric::FabricControllerConfig::from_env();
+    if dry_run {
+        let diff =
+            crate::vpn::vpn_fabric::reconcile_service_edges_dry_run(&state.db, tenant_id, &cfg)
+                .await
+                .map_err(ApiError::Internal)?;
+        Ok(Json(serde_json::to_value(diff).unwrap_or_default()))
+    } else {
+        let status = crate::vpn::vpn_fabric::reconcile_service_edges(&state.db, tenant_id, &cfg)
+            .await
+            .map_err(ApiError::Internal)?;
+        Ok(Json(serde_json::json!({
+            "business_id": status.business_id,
+            "dry_run": false,
+            "status": status,
+        })))
+    }
+}
+
+/// `POST /api/vpn/admin/fabric/reconcile?dry_run=true|false`
+pub async fn post_admin_fabric_reconcile(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Query(q): Query<FabricReconcileQuery>,
+    body: Option<Json<FabricReconcileBody>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let tid = resolve_request_tenant(&state, auth.user_id, q.tenant_id.as_deref(), &headers).await?;
+    let dry_run = q
+        .dry_run
+        .or_else(|| body.and_then(|Json(b)| b.dry_run))
+        .unwrap_or(false);
+    handle_admin_fabric_reconcile(&state, tid, auth.user_id, dry_run).await
+}
+
+/// `POST /api/tenant/{tenant_id}/vpn/admin/fabric/reconcile?dry_run=true|false`
+pub async fn post_tenant_admin_fabric_reconcile(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+    Query(q): Query<FabricReconcileQuery>,
+    body: Option<Json<FabricReconcileBody>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let dry_run = q
+        .dry_run
+        .or_else(|| body.and_then(|Json(b)| b.dry_run))
+        .unwrap_or(false);
+    handle_admin_fabric_reconcile(&state, tid, auth.user_id, dry_run).await
+}
+
 /// `POST /api/vpn/admin/mirror-xboard`
 pub async fn mirror_xboard(
     State(state): State<NetworkState>,
@@ -4055,6 +4228,11 @@ pub async fn post_agent_usage_batches(
         .filter(|e| e.node_id == reporting_node_id)
         .filter_map(|e| e.id)
         .collect();
+    let default_owned_exit_id: Option<ObjectId> = exits
+        .iter()
+        .find(|e| e.node_id == reporting_node_id && e.enabled)
+        .or_else(|| exits.iter().find(|e| e.node_id == reporting_node_id))
+        .and_then(|e| e.id);
     let cell_map: HashMap<ObjectId, &VpnCell> =
         cells.iter().filter_map(|c| c.id.map(|id| (id, c))).collect();
 
@@ -4068,26 +4246,66 @@ pub async fn post_agent_usage_batches(
     let mut exceeded_seen = HashSet::new();
 
     for ev in &body.events {
-        let (Ok(exit_id), Ok(user_id), Ok(cell_id)) = (
-            ObjectId::parse_str(ev.exit_id.trim()),
-            ObjectId::parse_str(ev.user_id.trim()),
-            ObjectId::parse_str(ev.cell_id.trim()),
-        ) else {
+        let Ok(user_id) = ObjectId::parse_str(ev.user_id.trim()) else {
             rejected += 1;
             continue;
         };
-        if !owned_exit_ids.contains(&exit_id) {
-            rejected += 1;
-            continue;
-        }
-        let Some(&cell) = cell_map.get(&cell_id) else {
-            rejected += 1;
-            continue;
+        let exit_id = {
+            let raw_eid = ev.exit_id.trim();
+            if raw_eid.is_empty() {
+                let Some(eid) = default_owned_exit_id else {
+                    rejected += 1;
+                    continue;
+                };
+                eid
+            } else {
+                let Ok(parsed_eid) = ObjectId::parse_str(raw_eid) else {
+                    rejected += 1;
+                    continue;
+                };
+                if owned_exit_ids.contains(&parsed_eid) {
+                    parsed_eid
+                } else if parsed_eid == reporting_node_id {
+                    // Authenticated exit agent identified itself via overlay `node_id`.
+                    let Some(eid) = default_owned_exit_id else {
+                        rejected += 1;
+                        continue;
+                    };
+                    eid
+                } else {
+                    rejected += 1;
+                    continue;
+                }
+            }
         };
-        if cell.exit_id != exit_id {
-            rejected += 1;
-            continue;
-        }
+        let (cell_id, cell) = {
+            let raw_cid = ev.cell_id.trim();
+            if raw_cid.is_empty() {
+                let Some(default_cell) = cells
+                    .iter()
+                    .find(|c| c.exit_id == exit_id && c.enabled && c.id.is_some())
+                    .or_else(|| cells.iter().find(|c| c.exit_id == exit_id && c.id.is_some()))
+                else {
+                    rejected += 1;
+                    continue;
+                };
+                (default_cell.id.unwrap(), default_cell)
+            } else {
+                let Ok(parsed_cid) = ObjectId::parse_str(raw_cid) else {
+                    rejected += 1;
+                    continue;
+                };
+                let Some(&c) = cell_map.get(&parsed_cid) else {
+                    rejected += 1;
+                    continue;
+                };
+                if c.exit_id != exit_id {
+                    rejected += 1;
+                    continue;
+                }
+                (parsed_cid, c)
+            }
+        };
 
         let event_ms = ev.recorded_at_ms.filter(|&ms| ms > 0).unwrap_or(now_ms);
         let event_dt = Utc
@@ -4333,7 +4551,6 @@ pub async fn post_agent_exit_observations(
     }
     ensure_matrix_tables(&state.db).await?;
 
-    let exit_id = parse_oid(&body.exit_id, "exit_id")?;
     let address_family =
         validate_address_family(&body.address_family).map_err(ApiError::Validation)?;
     let observed_ip =
@@ -4349,14 +4566,40 @@ pub async fn post_agent_exit_observations(
         .ok_or_else(|| ApiError::Internal("live overlay node missing id".to_string()))?;
 
     let (_, exits, _) = load_tenant_matrix(&state.db, auth_agent.tenant_id).await?;
-    let owns_exit = exits
-        .iter()
-        .any(|e| e.id == Some(exit_id) && e.node_id == reporting_node_id);
-    if !owns_exit {
-        return Err(ApiError::Forbidden(
-            "exit_id does not belong to the authenticated agent's overlay node".to_string(),
-        ));
-    }
+    let raw_exit_id = body.exit_id.trim();
+    let exit_id = if raw_exit_id.is_empty() {
+        exits
+            .iter()
+            .find(|e| e.node_id == reporting_node_id)
+            .and_then(|e| e.id)
+            .ok_or_else(|| {
+                ApiError::Forbidden(
+                    "authenticated agent's overlay node has no registered vpn_exit".to_string(),
+                )
+            })?
+    } else {
+        let parsed = parse_oid(raw_exit_id, "exit_id")?;
+        if exits
+            .iter()
+            .any(|e| e.id == Some(parsed) && e.node_id == reporting_node_id)
+        {
+            parsed
+        } else if parsed == reporting_node_id {
+            exits
+                .iter()
+                .find(|e| e.node_id == reporting_node_id)
+                .and_then(|e| e.id)
+                .ok_or_else(|| {
+                    ApiError::Forbidden(
+                        "authenticated agent's overlay node has no registered vpn_exit".to_string(),
+                    )
+                })?
+        } else {
+            return Err(ApiError::Forbidden(
+                "exit_id does not belong to the authenticated agent's overlay node".to_string(),
+            ));
+        }
+    };
 
     let now = now_ms_truncated();
     let observed_at = body
@@ -4479,6 +4722,8 @@ mod tests {
             city: city.to_string(),
             country: country.to_string(),
             region: country.to_string(),
+            fabric_exit_node: None,
+            fabric_target_addr: None,
             enabled: true,
             updated_at: Utc::now(),
         }
@@ -4505,6 +4750,8 @@ mod tests {
             reality_public_key: Some("pbk-test".to_string()),
             reality_short_id: Some("a1b2c3d4".to_string()),
             ss2022_server_psk_b64: Some(generate_stable_ss2022_psk_b64()),
+            fabric_exit_node: None,
+            fabric_target_addr: None,
             enabled: true,
             updated_at: Utc::now(),
         }
@@ -4955,6 +5202,8 @@ mod tests {
                 city: exit.city.clone(),
                 country: exit.country.clone(),
                 region: exit.region.clone(),
+                fabric_exit_node: None,
+                fabric_target_addr: None,
                 enabled: true,
             }],
             vec![AdminCellInput {
@@ -4970,6 +5219,8 @@ mod tests {
                 reality_public_key: None,
                 reality_short_id: None,
                 ss2022_server_psk_b64: None,
+                fabric_exit_node: None,
+                fabric_target_addr: None,
                 enabled: true,
             }],
             &[prev_cell],

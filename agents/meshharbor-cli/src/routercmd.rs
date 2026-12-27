@@ -96,7 +96,7 @@ pub enum LanPolicyAction {
     },
 }
 
-/// CLI arguments for `mh router shellcrash-preview [--others <path>] [--rules <path>] [--json]`.
+/// CLI arguments for `mh router shellcrash-preview [--others <path>] [--rules <path>] [--user <path>] [--json]`.
 #[derive(Debug, Clone, Default, Args, PartialEq, Eq)]
 pub struct ShellcrashPreviewArgs {
     /// Optional local path to ShellCrash `others.yaml` (strictly read-only).
@@ -105,6 +105,9 @@ pub struct ShellcrashPreviewArgs {
     /// Optional local path to ShellCrash `rules.yaml` (strictly read-only).
     #[arg(long, value_name = "PATH")]
     pub rules: Option<PathBuf>,
+    /// Optional local path to ShellCrash `user.yaml` (strictly read-only, e.g. `hosts:`).
+    #[arg(long, value_name = "PATH")]
+    pub user: Option<PathBuf>,
     /// Emit raw JSON instead of human-readable migration preview.
     #[arg(long)]
     pub json: bool,
@@ -210,6 +213,8 @@ pub struct ShellcrashPreviewRequest {
     pub others_yaml: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_yaml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_yaml: Option<String>,
 }
 
 /// Wire contract matching `meshharbor_vpn_core::router_lan_policy::ShellCrashTlsFallbackProfile`.
@@ -274,6 +279,8 @@ pub struct ShellCrashMigrationPreview {
     pub tls_fallback: Option<ShellCrashTlsFallback>,
     #[serde(default)]
     pub dns: Option<ShellCrashDnsPreview>,
+    #[serde(default)]
+    pub hosts: Vec<(String, Vec<String>)>,
     #[serde(default)]
     pub custom_rules: Vec<String>,
     #[serde(default)]
@@ -657,9 +664,14 @@ pub async fn run_shellcrash_preview_with_client<W: std::io::Write>(
         Some(p) => Some(read_optional_yaml_readonly(p)?),
         None => None,
     };
+    let user_yaml = match args.user.as_deref() {
+        Some(p) => Some(read_optional_yaml_readonly(p)?),
+        None => None,
+    };
     let req = ShellcrashPreviewRequest {
         others_yaml,
         rules_yaml,
+        user_yaml,
     };
     let preview = shellcrash_preview_raw(client, &req).await?;
     if args.json {
@@ -766,6 +778,12 @@ pub fn format_shellcrash_preview(preview: &ShellCrashMigrationPreview) -> String
             dns.nameserver.len(),
             dns.fake_ip_filter.len()
         );
+    }
+    if !preview.hosts.is_empty() {
+        let _ = writeln!(out, "hosts:         {}", preview.hosts.len());
+        for (domain, ips) in &preview.hosts {
+            let _ = writeln!(out, "  - {domain} -> {}", ips.join(", "));
+        }
     }
     let _ = writeln!(out, "custom rules:  {}", preview.custom_rules.len());
     for (idx, r) in preview.custom_rules.iter().enumerate() {
@@ -1008,6 +1026,7 @@ mod tests {
             &ShellcrashPreviewArgs {
                 others: Some(others_path.clone()),
                 rules: Some(rules_path.clone()),
+                user: None,
                 json: false,
             },
             &mut sc_out,
@@ -1095,6 +1114,7 @@ mod tests {
             &ShellcrashPreviewArgs {
                 others: None,
                 rules: None,
+                user: None,
                 json: true,
             },
             &mut sc_json,
