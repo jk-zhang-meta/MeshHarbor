@@ -237,13 +237,13 @@
             />
           </div>
           <div class="d-flex align-center flex-wrap ga-1 mb-2">
-            <v-chip size="x-small" variant="tonal" color="primary" class="mh-mono">{{ p.behavior }}</v-chip>
-            <v-chip size="x-small" variant="outlined" class="mh-mono">{{ p.format }}</v-chip>
-            <v-chip size="x-small" variant="outlined" class="mh-mono">{{ p.vehicle_type }}</v-chip>
+            <v-chip v-if="p.behavior" size="x-small" variant="tonal" color="primary" class="mh-mono">{{ p.behavior }}</v-chip>
+            <v-chip v-if="p.format" size="x-small" variant="outlined" class="mh-mono">{{ p.format }}</v-chip>
+            <v-chip v-if="p.vehicle_type" size="x-small" variant="outlined" class="mh-mono">{{ p.vehicle_type }}</v-chip>
           </div>
           <div class="d-flex align-center justify-space-between text-caption text-medium-emphasis mh-tabular">
-            <span>{{ p.rule_count > 0 ? `${p.rule_count} ${isZh ? '条' : 'rules'}` : (isZh ? '按需加载' : 'On demand') }}</span>
-            <span v-if="p.updated_at" class="text-truncate">{{ p.updated_at }}</span>
+            <span>{{ p.rule_count > 0 ? `${p.rule_count.toLocaleString()} ${isZh ? '条' : 'rules'}` : (isZh ? '按需加载' : 'On demand') }}</span>
+            <span v-if="p.updated_at" class="text-truncate" :title="p.updated_at">{{ formatProviderUpdated(p.updated_at) }}</span>
           </div>
         </div>
       </div>
@@ -332,7 +332,30 @@ const evalResult = ref<LocalVpnEvalRuleResponse | null>(null)
 let evalTimer: ReturnType<typeof setTimeout> | null = null
 let evalSeq = 0
 
-function parseRule(raw: string, source: 'custom' | 'template'): ParsedRuleRow | null {
+function formatProviderUpdated(raw?: string | null): string {
+  if (!raw) return ''
+  const ms = Date.parse(raw)
+  if (Number.isNaN(ms)) return raw
+  const d = new Date(ms)
+  return d.toLocaleString(isZh.value ? 'zh-CN' : undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
+function parseRule(raw: unknown, source: 'custom' | 'template'): ParsedRuleRow | null {
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>
+    const type = String(rec.type ?? '').trim().toUpperCase()
+    const payload = String(rec.payload ?? '').trim()
+    const target = String(rec.proxy ?? rec.target ?? 'DIRECT').trim() || 'DIRECT'
+    if (!type) return null
+    const rawStr = type === 'MATCH' || type === 'FINAL' ? `${type},${target}` : `${type},${payload},${target}`
+    return { type, payload: payload || (type === 'MATCH' || type === 'FINAL' ? '*' : ''), target, noResolve: Boolean(rec.no_resolve), raw: rawStr, source }
+  }
   const s = String(raw || '').trim()
   if (!s || s.startsWith('#')) return null
   const parts = s.split(',').map((p) => p.trim())
@@ -628,9 +651,14 @@ watch(testQuery, (q) => {
   padding: 0 16px 16px;
 }
 .vrp-provider-card {
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: 10px;
   border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.2));
-  background: rgba(var(--v-theme-surface-variant), 0.14);
+  background: rgba(var(--v-theme-on-surface), 0.024);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.vrp-provider-card:hover {
+  border-color: rgba(var(--v-theme-primary), 0.35);
+  background: rgba(var(--v-theme-primary), 0.03);
 }
 </style>

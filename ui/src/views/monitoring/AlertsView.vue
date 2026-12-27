@@ -63,7 +63,7 @@
                   </v-chip>
                 </td>
                 <td class="mh-tabular text-caption">
-                  {{ rule.threshold ?? '—' }} · {{ rule.cooldown_secs }}s
+                  {{ rule.threshold ?? '—' }}<template v-if="rule.cooldown_secs != null"> · {{ rule.cooldown_secs }}s</template>
                 </td>
                 <td>
                   <v-switch
@@ -105,9 +105,7 @@
               </template>
               <v-list-item-title class="text-body-2">{{ ev.message }}</v-list-item-title>
               <v-list-item-subtitle class="text-caption">
-                {{ kindLabel(ev.kind) }}
-                <template v-if="ev.device_name"> · {{ ev.device_name }}</template>
-                · {{ new Date(ev.triggered_at_ms).toLocaleString() }}
+                {{ formatEventMeta(ev) }}
               </v-list-item-subtitle>
             </v-list-item>
           </v-list>
@@ -323,9 +321,26 @@ const kindChoices = computed<Array<{ value: AlertRuleKind; title: string }>>(() 
   { value: 'gpu_vram_high', title: t('mh.alerts.kinds.gpu_vram_high') },
 ])
 
-function kindLabel(kind: AlertRuleKind): string {
-  const key = `mh.alerts.kinds.${kind}`
+function kindLabel(kind?: AlertRuleKind | string | null): string {
+  if (!kind) return ''
+  const alias: Record<string, string> = { gpu_temp: 'gpu_temp_high', gpu_overheat: 'gpu_temp_high' }
+  const mapped = alias[String(kind)] ?? String(kind)
+  const key = `mh.alerts.kinds.${mapped}`
   return te(key) ? t(key) : String(kind)
+}
+
+function formatEventMeta(ev: AlertEvent): string {
+  const parts: string[] = []
+  const k = kindLabel(ev.kind)
+  if (k) parts.push(k)
+  const dev = ev.device_name || (ev as AlertEvent & { target?: string }).target
+  if (dev) parts.push(dev)
+  const rawTs = ev.triggered_at_ms ?? (ev as AlertEvent & { created_at?: string }).created_at
+  const ms = typeof rawTs === 'number' ? rawTs : typeof rawTs === 'string' ? Date.parse(rawTs) : NaN
+  if (Number.isFinite(ms) && ms > 0) {
+    parts.push(new Date(ms).toLocaleString())
+  }
+  return parts.join(' · ')
 }
 
 function severityColor(sev: string): string {

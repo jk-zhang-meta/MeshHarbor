@@ -136,12 +136,13 @@ function formatTime(tsMs: number): string {
   font-size: 12px;
 }
 .lrv-box {
-  height: 320px;
+  min-height: 400px;
+  height: calc(100vh - 290px);
   overflow-y: auto;
-  border-radius: 8px;
+  border-radius: 12px;
   border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: rgba(var(--v-theme-on-surface), 0.03);
-  padding: 8px;
+  background: rgb(var(--v-theme-surface));
+  padding: 10px 12px;
   font-size: 12px;
 }
 .lrv-line {

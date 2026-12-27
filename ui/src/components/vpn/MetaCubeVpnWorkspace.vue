@@ -1200,20 +1200,27 @@ const normalizedTemplatePreset = computed(() => (snapshot.value.template_preset 
 const quickTemplateChips = computed(() => {
   const seen = new Set<string>()
   const out: Array<{ value: string; label: string }> = []
-  const defaults = [
-    { value: 'xboard', label: isZh.value ? '标准分流' : 'Standard' },
-    { value: 'single', label: isZh.value ? '单组极简' : 'Simple' },
-    { value: 'none', label: isZh.value ? '订阅原样' : 'Raw' },
-  ]
-  for (const d of defaults) {
-    seen.add(d.value)
-    out.push(d)
+  const knownLabels: Record<string, { zh: string; en: string }> = {
+    xboard: { zh: '标准分流', en: 'Standard' },
+    single: { zh: '单组极简', en: 'Simple' },
+    none: { zh: '订阅原样', en: 'Original' },
+    mobile: { zh: '极简移动', en: 'Mobile' },
+  }
+  const defaults = ['xboard', 'single', 'none']
+  for (const id of defaults) {
+    seen.add(id)
+    const lbl = knownLabels[id]
+    out.push({ value: id, label: isZh.value ? lbl.zh : lbl.en })
   }
   for (const tpl of templates.value) {
     const v = tpl.id.toLowerCase()
     if (!seen.has(v)) {
       seen.add(v)
-      out.push({ value: tpl.id, label: tpl.name || tpl.id })
+      const known = knownLabels[v]
+      out.push({
+        value: tpl.id,
+        label: known ? (isZh.value ? known.zh : known.en) : (tpl.name || tpl.id),
+      })
     }
   }
   return out
@@ -2675,6 +2682,7 @@ onUnmounted(() => {
 .mcw-connectivity-split {
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  align-items: start;
   gap: 14px;
 }
 @media (max-width: 900px) {
@@ -2697,7 +2705,8 @@ onUnmounted(() => {
   flex-direction: column;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
+  min-height: 76px;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.18));

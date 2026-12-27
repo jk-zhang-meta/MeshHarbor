@@ -44,7 +44,7 @@
       </div>
       <div class="pvg-toolbar-right">
         <label class="pvg-toggle-label">
-          <input v-model="hideUnavailable" type="checkbox" data-testid="pvg-hide-unavailable" />
+          <input v-model="hideUnavailable" type="checkbox" class="pvg-checkbox" data-testid="pvg-hide-unavailable" />
           <span>{{ t('mh.vpn.groups.hideUnavailable') }}</span>
         </label>
         <button
@@ -55,7 +55,10 @@
           data-testid="pvg-probe-all-btn"
           @click="emit('probeAll')"
         >
-          ⚡ {{ probingAll ? t('common.loading') : t('mh.vpn.actions.probeAll') }}
+          <svg class="pvg-ico" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="currentColor" d="M11 21h-1l1-7H7.5c-.88 0-.33-.75-.31-.78C8.48 10.94 10.42 7.54 13.01 3h1l-1 7h3.51c.4 0 .62.19.4.66C12.97 17.55 11 21 11 21Z" />
+          </svg>
+          <span>{{ probingAll ? t('common.loading') : t('mh.vpn.actions.probeAll') }}</span>
         </button>
         <button
           type="button"
@@ -66,16 +69,16 @@
           {{ allExpanded ? t('mh.vpn.groups.collapseAll') : t('mh.vpn.groups.expandAll') }}
         </button>
         <span class="pvg-count-pill mh-tabular" data-testid="pvg-total-nodes">
-          {{ totalVisibleNodes }}
+          {{ groups.length }} {{ isZh ? '组' : 'groups' }} · {{ totalVisibleNodes }} {{ isZh ? '项' : 'items' }}
         </span>
       </div>
     </div>
 
-    <!-- Fixed-Height Virtual Viewport (O(visible) DOM regardless of 1,000+ nodes!) -->
+    <!-- Responsive Virtual Viewport (O(visible) DOM regardless of 1,000+ nodes!) -->
     <div
       ref="viewportRef"
       class="pvg-viewport"
-      :style="{ height: `${viewportHeight}px` }"
+      :style="{ height: `${renderedViewportHeight}px` }"
       data-testid="pvg-viewport"
       @scroll.passive="onScroll"
     >
@@ -99,7 +102,11 @@
                 :aria-expanded="row.expanded"
                 @click="toggleGroup(row.group.name)"
               >
-                <span class="pvg-chevron">{{ row.expanded ? '▾' : '▸' }}</span>
+                <span class="pvg-chevron" :class="{ 'is-open': row.expanded }" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="16" height="16">
+                    <path fill="currentColor" d="M8.59 16.58L13.17 12L8.59 7.41L10 6l6 6l-6 6l-1.41-1.42Z" />
+                  </svg>
+                </span>
                 <span class="pvg-group-name">{{ row.group.name }}</span>
                 <span class="pvg-group-kind">{{ row.group.type }}</span>
                 <span class="pvg-group-now">{{ row.group.now }}</span>
@@ -117,17 +124,19 @@
                 :data-testid="`pvg-probe-${row.group.name}`"
                 @click.stop="emit('probeGroup', row.group.name)"
               >
-                ⚡
+                <svg class="pvg-ico" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="currentColor" d="M11 21h-1l1-7H7.5c-.88 0-.33-.75-.31-.78C8.48 10.94 10.42 7.54 13.01 3h1l-1 7h3.51c.4 0 .62.19.4.66C12.97 17.55 11 21 11 21Z" />
+                </svg>
               </button>
             </div>
 
-            <!-- Virtualized Node Tile Row (64px fixed, N columns) -->
+            <!-- Virtualized Node Tile Row (64px fixed, N responsive columns) -->
             <div
               v-else
               class="pvg-node-row"
               :style="{
                 height: `${NODE_ROW_HEIGHT}px`,
-                gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+                gridTemplateColumns: `repeat(${effectiveColumns}, minmax(0, 1fr))`,
               }"
               data-testid="pvg-node-row"
             >
@@ -170,13 +179,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { LocalVpnProxyGroup, LocalVpnProxyNode } from '@/platform'
 
 const HEADER_ROW_HEIGHT = 48
 const NODE_ROW_HEIGHT = 64
 const OVERSCAN_ROWS = 4
+const FALLBACK_VIEWPORT_HEIGHT = 560
+const MIN_VIEWPORT_HEIGHT = 420
 
 type VirtualRow =
   | {
@@ -217,8 +228,8 @@ const props = withDefaults(
     allowProbe?: boolean
   }>(),
   {
-    columns: 3,
-    viewportHeight: 520,
+    columns: undefined,
+    viewportHeight: undefined,
     probingGroup: null,
     probingAll: false,
     initialExpandedAll: false,
@@ -232,13 +243,57 @@ const emit = defineEmits<{
   (e: 'probeAll'): void
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const isZh = computed(() => String(locale.value).startsWith('zh'))
 
 const search = ref('')
 const sortMode = ref<'default' | 'latency' | 'name'>('default')
 const hideUnavailable = ref(false)
 const scrollTop = ref(0)
 const viewportRef = ref<HTMLElement | null>(null)
+const measuredHeight = ref(FALLBACK_VIEWPORT_HEIGHT)
+const measuredColumns = ref(3)
+
+const effectiveViewportHeight = computed(() => props.viewportHeight ?? measuredHeight.value)
+const effectiveColumns = computed(() => Math.max(1, props.columns ?? measuredColumns.value))
+
+let resizeObserver: ResizeObserver | null = null
+
+function updateViewportMetrics() {
+  if (typeof window === 'undefined') return
+  const el = viewportRef.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  if (props.viewportHeight == null && window.innerHeight > 0) {
+    const avail = Math.floor(window.innerHeight - rect.top - 24)
+    if (Number.isFinite(avail) && avail > 0) {
+      measuredHeight.value = Math.max(MIN_VIEWPORT_HEIGHT, avail)
+    }
+  }
+  if (props.columns == null && rect.width > 0) {
+    const w = rect.width
+    measuredColumns.value = w >= 1460 ? 5 : w >= 1100 ? 4 : w >= 720 ? 3 : w >= 440 ? 2 : 1
+  }
+}
+
+onMounted(() => {
+  updateViewportMetrics()
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', updateViewportMetrics, { passive: true })
+  }
+  if (typeof ResizeObserver !== 'undefined' && viewportRef.value) {
+    resizeObserver = new ResizeObserver(() => updateViewportMetrics())
+    resizeObserver.observe(viewportRef.value)
+  }
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', updateViewportMetrics)
+  }
+  resizeObserver?.disconnect()
+  resizeObserver = null
+})
 
 // shallowRef Set so toggling 1 or all groups triggers ONE O(visible/expanded) geometry recompute,
 // never deep-proxying 1,000+ node objects!
@@ -344,7 +399,7 @@ const totalVisibleNodes = computed(() => filteredResult.value.totalNodes)
 
 // Layer 2: pure expansion geometry builder reading already-filtered/sorted member caches.
 function rebuildGeometry() {
-  const cols = Math.max(1, props.columns)
+  const cols = effectiveColumns.value
   const exp = expandedGroups.value
   const entries = filteredResult.value.entries
   const rows: VirtualRow[] = []
@@ -385,7 +440,7 @@ function rebuildGeometry() {
   totalHeight.value = y
 
   // Clamp tracked & DOM scrollTop after collapse/filter shrinks totalHeight.
-  const maxScroll = Math.max(0, y - props.viewportHeight)
+  const maxScroll = Math.max(0, y - effectiveViewportHeight.value)
   if (scrollTop.value > maxScroll) {
     scrollTop.value = maxScroll
   }
@@ -394,8 +449,16 @@ function rebuildGeometry() {
   }
 }
 
-watch([filteredResult, expandedGroups, () => props.columns, () => props.viewportHeight], rebuildGeometry, {
+watch([filteredResult, expandedGroups, effectiveColumns, effectiveViewportHeight], rebuildGeometry, {
   immediate: true,
+})
+
+const renderedViewportHeight = computed(() => {
+  if (props.viewportHeight != null) return props.viewportHeight
+  if (totalHeight.value > 0 && totalHeight.value < effectiveViewportHeight.value) {
+    return Math.max(120, totalHeight.value + 2)
+  }
+  return effectiveViewportHeight.value
 })
 
 function findFirstVisibleIndex(rows: VirtualRow[], targetY: number): number {
@@ -413,11 +476,12 @@ function findFirstVisibleIndex(rows: VirtualRow[], targetY: number): number {
 const visibleSlice = computed(() => {
   const rows = flatRows.value
   if (rows.length === 0) return { rows: [] as VirtualRow[], offsetY: 0 }
-  const maxScroll = Math.max(0, totalHeight.value - props.viewportHeight)
+  const vh = effectiveViewportHeight.value
+  const maxScroll = Math.max(0, totalHeight.value - vh)
   const effectiveScroll = Math.min(Math.max(0, scrollTop.value), maxScroll)
   const startRaw = findFirstVisibleIndex(rows, effectiveScroll)
   const start = Math.max(0, startRaw - OVERSCAN_ROWS)
-  const bottomY = effectiveScroll + props.viewportHeight
+  const bottomY = effectiveScroll + vh
   let end = startRaw
   while (end < rows.length && rows[end].top < bottomY) end++
   end = Math.min(rows.length, end + OVERSCAN_ROWS)
@@ -433,7 +497,7 @@ const windowOffsetY = computed(() => visibleSlice.value.offsetY)
 function onScroll(ev: Event) {
   const el = ev.target as HTMLElement | null
   if (el) {
-    const maxScroll = Math.max(0, totalHeight.value - props.viewportHeight)
+    const maxScroll = Math.max(0, totalHeight.value - effectiveViewportHeight.value)
     scrollTop.value = Math.min(Math.max(0, el.scrollTop), maxScroll)
   }
 }
@@ -522,30 +586,64 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
 .pvg-toggle-label {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 12px;
+  color: rgba(var(--v-theme-on-surface), 0.78);
+  cursor: pointer;
+  user-select: none;
+}
+.pvg-checkbox {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: rgb(var(--v-theme-primary));
   cursor: pointer;
 }
+.pvg-ico {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
 .pvg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   height: 30px;
   padding: 0 10px;
   border-radius: 8px;
   border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: transparent;
+  background: rgb(var(--v-theme-surface));
   color: rgb(var(--v-theme-on-surface));
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.pvg-action-btn:hover:not(:disabled) {
+  border-color: rgba(var(--v-theme-primary), 0.5);
+  background: rgba(var(--v-theme-primary), 0.06);
+}
+.pvg-action-btn--primary {
+  color: rgb(var(--v-theme-primary));
+  border-color: rgba(var(--v-theme-primary), 0.28);
+  background: rgba(var(--v-theme-primary), 0.08);
+}
+.pvg-action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 .pvg-count-pill {
   font-size: 11px;
-  padding: 2px 7px;
+  font-weight: 500;
+  padding: 3px 9px;
   border-radius: 999px;
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: rgba(var(--v-theme-on-surface), 0.72);
+  background: rgba(var(--v-theme-on-surface), 0.06);
 }
 .pvg-viewport {
   overflow-y: auto;
   border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  border-radius: 10px;
+  border-radius: 12px;
   background: rgb(var(--v-theme-surface));
   contain: strict;
 }
@@ -583,8 +681,17 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   padding: 0;
 }
 .pvg-chevron {
-  font-size: 12px;
-  width: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: rgba(var(--v-theme-on-surface), 0.6);
+  transition: transform 140ms ease;
+}
+.pvg-chevron.is-open {
+  transform: rotate(90deg);
 }
 .pvg-group-name {
   font-weight: 600;
@@ -617,13 +724,22 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   opacity: 0.65;
 }
 .pvg-probe-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 28px;
   height: 28px;
   margin-left: 8px;
   border-radius: 6px;
   border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
   background: transparent;
+  color: rgb(var(--v-theme-primary));
   cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.pvg-probe-btn:hover:not(:disabled) {
+  border-color: rgba(var(--v-theme-primary), 0.5);
+  background: rgba(var(--v-theme-primary), 0.08);
 }
 .pvg-node-row {
   display: grid;
@@ -644,6 +760,11 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   text-align: left;
   contain: layout style paint;
   min-width: 0;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.pvg-tile:hover:not(:disabled) {
+  border-color: rgba(var(--v-theme-primary), 0.45);
+  background: rgba(var(--v-theme-primary), 0.04);
 }
 .pvg-tile--selected {
   border-color: rgb(var(--v-theme-primary));

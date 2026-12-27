@@ -8,7 +8,7 @@
           {{ isZh ? 'VPN 网络与内核设置' : 'VPN Network & Routing Settings' }}
         </h3>
         <div class="text-caption text-medium-emphasis">
-          {{ isZh ? '按 Apple 系统设置分组呈现本地代理端口、TUN、DNS 与分流策略，保存后即时应用到本机。' : 'Configure local proxy port, TUN stack, DNS, and routing policies on this device.' }}
+          {{ isZh ? '配置本机代理监听端口、TUN 虚拟网卡、DNS 与分流策略，保存后即时生效。' : 'Configure local proxy port, TUN stack, DNS, and routing policies on this device.' }}
         </div>
       </div>
       <div class="d-flex align-center ga-2">
@@ -446,7 +446,7 @@ function saveSettings() {
 
 <style scoped>
 .vsp-shell {
-  max-width: 880px;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -502,12 +502,14 @@ function saveSettings() {
   margin-top: 2px;
 }
 .vsp-control-sm {
-  width: 120px;
-  flex-shrink: 0;
+  flex: 0 0 140px;
+  width: 140px;
+  max-width: 140px;
 }
 .vsp-control-md {
-  width: 210px;
-  flex-shrink: 0;
+  flex: 0 0 220px;
+  width: 220px;
+  max-width: 220px;
 }
 @media (max-width: 640px) {
   .vsp-row {
@@ -516,7 +518,9 @@ function saveSettings() {
   }
   .vsp-control-sm,
   .vsp-control-md {
+    flex: 1 1 auto;
     width: 100%;
+    max-width: 100%;
   }
 }
 </style>

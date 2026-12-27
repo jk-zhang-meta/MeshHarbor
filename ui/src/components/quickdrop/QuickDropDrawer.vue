@@ -26,7 +26,7 @@
 
     <!-- Pending Shared-Device Incoming Drops Requiring Receiver Confirmation -->
     <v-card
-      v-if="config.pending_requests.length > 0"
+      v-if="(config.pending_requests ?? []).length > 0"
       variant="outlined"
       color="warning"
       class="pa-3 mb-4"
@@ -36,7 +36,7 @@
         {{ t('mh.quickDrop.pendingTitle') }}
       </div>
       <div
-        v-for="req in config.pending_requests"
+        v-for="req in (config.pending_requests ?? [])"
         :key="req.transfer_id"
         class="d-flex align-center justify-space-between flex-wrap ga-2 py-2 border-t"
         :data-testid="`quickdrop-pending-${req.transfer_id}`"
@@ -490,8 +490,13 @@ async function loadConfig() {
     ) {
       return
     }
-    config.value = loaded
-    platformStore.pendingQuickDrops = loaded.pending_requests
+    const normalized: QuickDropConfig = {
+      ...defaultQuickDropConfig(),
+      ...(loaded ?? {}),
+      pending_requests: Array.isArray(loaded?.pending_requests) ? loaded.pending_requests : [],
+    }
+    config.value = normalized
+    platformStore.pendingQuickDrops = normalized.pending_requests
   } catch (e) {
     if (
       platformStore.accountEpoch !== reqEpoch ||
@@ -514,7 +519,13 @@ async function saveConfig() {
       auto_accept_own_devices: config.value.auto_accept_own_devices,
     })
     if (platformStore.accountEpoch !== reqEpoch || accountClearSeq !== clearSeq) return
-    config.value = saved
+    config.value = {
+      ...defaultQuickDropConfig(),
+      ...(saved ?? {}),
+      pending_requests: Array.isArray(saved?.pending_requests)
+        ? saved.pending_requests
+        : (config.value.pending_requests ?? []),
+    }
     notice.value = t('mh.quickDrop.configSaved')
   } catch (e) {
     if (platformStore.accountEpoch !== reqEpoch || accountClearSeq !== clearSeq) return

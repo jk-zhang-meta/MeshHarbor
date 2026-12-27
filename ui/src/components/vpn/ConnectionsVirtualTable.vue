@@ -11,7 +11,9 @@
         data-testid="cvt-search"
       />
       <div class="cvt-actions">
-        <span class="cvt-count mh-tabular">{{ filtered.length }}</span>
+        <span class="cvt-count mh-tabular">
+          {{ filtered.length }} {{ isZh ? '条连接' : 'connections' }}
+        </span>
         <v-btn
           size="x-small"
           :variant="paused ? 'tonal' : 'outlined'"
@@ -33,48 +35,51 @@
       </div>
     </div>
 
-    <div class="cvt-head-row">
-      <span>{{ t('mh.vpn.connections.host') }}</span>
-      <span>{{ t('mh.vpn.connections.rule') }}</span>
-      <span>{{ t('mh.vpn.connections.chains') }}</span>
-      <span>{{ t('mh.vpn.connections.process') }}</span>
-      <span>{{ t('mh.vpn.connections.traffic') }}</span>
-      <span />
-    </div>
+    <div class="cvt-card">
+      <div class="cvt-head-row">
+        <span>{{ t('mh.vpn.connections.host') }}</span>
+        <span>{{ t('mh.vpn.connections.rule') }}</span>
+        <span>{{ t('mh.vpn.connections.chains') }}</span>
+        <span>{{ t('mh.vpn.connections.process') }}</span>
+        <span>{{ t('mh.vpn.connections.traffic') }}</span>
+        <span />
+      </div>
 
-    <div
-      class="cvt-viewport"
-      :style="{ height: `${viewportHeight}px` }"
-      @scroll.passive="onScroll"
-    >
-      <div class="cvt-spacer" :style="{ height: `${filtered.length * ROW_HEIGHT}px` }">
-        <div class="cvt-window" :style="{ transform: `translate3d(0, ${startIdx * ROW_HEIGHT}px, 0)` }">
-          <div
-            v-for="row in visibleRows"
-            :key="row.id"
-            class="cvt-row"
-            :style="{ height: `${ROW_HEIGHT}px` }"
-            data-testid="cvt-row"
-          >
-            <span class="cvt-cell mh-mono text-truncate" :title="`${row.host}:${row.dst_port ?? ''}`">
-              {{ row.host }}<template v-if="row.dst_port">:{{ row.dst_port }}</template>
-            </span>
-            <span class="cvt-cell text-truncate" :title="row.rule">{{ row.rule }}</span>
-            <span class="cvt-cell text-truncate" :title="row.chains.join(' → ')">
-              {{ row.chains.join(' → ') }}
-            </span>
-            <span class="cvt-cell mh-mono text-truncate">{{ row.process || '—' }}</span>
-            <span class="cvt-cell mh-tabular">
-              ↓{{ fmt(row.download) }} / ↑{{ fmt(row.upload) }}
-            </span>
-            <button
-              type="button"
-              class="cvt-close-btn"
-              :aria-label="t('common.close')"
-              @click="emit('closeOne', row.id)"
+      <div
+        ref="viewportRef"
+        class="cvt-viewport"
+        :style="{ height: `${renderedViewportHeight}px` }"
+        @scroll.passive="onScroll"
+      >
+        <div class="cvt-spacer" :style="{ height: `${filtered.length * ROW_HEIGHT}px` }">
+          <div class="cvt-window" :style="{ transform: `translate3d(0, ${startIdx * ROW_HEIGHT}px, 0)` }">
+            <div
+              v-for="row in visibleRows"
+              :key="row.id"
+              class="cvt-row"
+              :style="{ height: `${ROW_HEIGHT}px` }"
+              data-testid="cvt-row"
             >
-              ×
-            </button>
+              <span class="cvt-cell mh-mono text-truncate" :title="`${row.host}:${row.dst_port ?? ''}`">
+                {{ row.host }}<template v-if="row.dst_port">:{{ row.dst_port }}</template>
+              </span>
+              <span class="cvt-cell text-truncate" :title="row.rule">{{ row.rule }}</span>
+              <span class="cvt-cell text-truncate" :title="row.chains.join(' → ')">
+                {{ row.chains.join(' → ') }}
+              </span>
+              <span class="cvt-cell mh-mono text-truncate">{{ row.process || '—' }}</span>
+              <span class="cvt-cell mh-tabular">
+                ↓{{ fmt(row.download) }} / ↑{{ fmt(row.upload) }}
+              </span>
+              <button
+                type="button"
+                class="cvt-close-btn"
+                :aria-label="t('common.close')"
+                @click="emit('closeOne', row.id)"
+              >
+                ×
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -83,19 +88,21 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { LocalVpnConnectionRow } from '@/platform'
 
 const ROW_HEIGHT = 38
 const OVERSCAN = 5
+const FALLBACK_VIEWPORT_HEIGHT = 500
+const MIN_VIEWPORT_HEIGHT = 380
 
 const props = withDefaults(
   defineProps<{
     connections: LocalVpnConnectionRow[]
     viewportHeight?: number
   }>(),
-  { viewportHeight: 360 },
+  { viewportHeight: undefined },
 )
 
 const emit = defineEmits<{
@@ -103,11 +110,38 @@ const emit = defineEmits<{
   (e: 'closeAll'): void
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const isZh = computed(() => String(locale.value).startsWith('zh'))
 const filter = ref('')
 const paused = ref(false)
 const scrollTop = ref(0)
+const viewportRef = ref<HTMLElement | null>(null)
+const measuredHeight = ref(FALLBACK_VIEWPORT_HEIGHT)
+const effectiveViewportHeight = computed(() => props.viewportHeight ?? measuredHeight.value)
 const snapshot = shallowRef<LocalVpnConnectionRow[]>(props.connections)
+
+function updateHeight() {
+  if (typeof window === 'undefined' || props.viewportHeight != null) return
+  const el = viewportRef.value
+  if (!el || window.innerHeight <= 0) return
+  const avail = Math.floor(window.innerHeight - el.getBoundingClientRect().top - 24)
+  if (Number.isFinite(avail) && avail > 0) {
+    measuredHeight.value = Math.max(MIN_VIEWPORT_HEIGHT, avail)
+  }
+}
+
+onMounted(() => {
+  updateHeight()
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', updateHeight, { passive: true })
+  }
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', updateHeight)
+  }
+})
 
 watch(
   () => props.connections,
@@ -130,8 +164,17 @@ const filtered = computed(() => {
   )
 })
 
+const renderedViewportHeight = computed(() => {
+  if (props.viewportHeight != null) return props.viewportHeight
+  const contentH = filtered.value.length * ROW_HEIGHT
+  if (contentH > 0 && contentH < effectiveViewportHeight.value) {
+    return Math.max(120, contentH)
+  }
+  return effectiveViewportHeight.value
+})
+
 const startIdx = computed(() => Math.max(0, Math.floor(scrollTop.value / ROW_HEIGHT) - OVERSCAN))
-const visibleCount = computed(() => Math.ceil(props.viewportHeight / ROW_HEIGHT) + OVERSCAN * 2)
+const visibleCount = computed(() => Math.ceil(effectiveViewportHeight.value / ROW_HEIGHT) + OVERSCAN * 2)
 const visibleRows = computed(() =>
   filtered.value.slice(startIdx.value, startIdx.value + visibleCount.value),
 )
@@ -178,8 +221,18 @@ function fmt(bytes: number): string {
   gap: 8px;
 }
 .cvt-count {
-  font-size: 12px;
-  opacity: 0.7;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: rgba(var(--v-theme-on-surface), 0.72);
+  background: rgba(var(--v-theme-on-surface), 0.06);
+}
+.cvt-card {
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 12px;
+  background: rgb(var(--v-theme-surface));
+  overflow: hidden;
 }
 .cvt-head-row,
 .cvt-row {
@@ -187,19 +240,19 @@ function fmt(bytes: number): string {
   grid-template-columns: 2fr 1.2fr 1.6fr 1fr 1.2fr 28px;
   align-items: center;
   gap: 8px;
-  padding: 0 10px;
+  padding: 0 12px;
   font-size: 12px;
   box-sizing: border-box;
 }
 .cvt-head-row {
+  height: 36px;
   font-weight: 600;
-  opacity: 0.72;
-  padding-bottom: 4px;
+  color: rgba(var(--v-theme-on-surface), 0.65);
+  background: rgba(var(--v-theme-on-surface), 0.025);
+  border-bottom: 1px solid rgba(var(--v-border-color), 0.14);
 }
 .cvt-viewport {
   overflow-y: auto;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  border-radius: 8px;
   contain: strict;
 }
 .cvt-spacer {
@@ -213,6 +266,9 @@ function fmt(bytes: number): string {
 }
 .cvt-row {
   border-bottom: 1px solid rgba(var(--v-border-color), 0.1);
+}
+.cvt-row:hover {
+  background: rgba(var(--v-theme-on-surface), 0.025);
 }
 .cvt-cell {
   min-width: 0;

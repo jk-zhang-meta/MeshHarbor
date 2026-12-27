@@ -399,11 +399,11 @@
         <tbody>
           <tr v-for="u in gpuUsers" :key="u.user">
             <td class="font-weight-medium mh-mono">{{ u.user }}</td>
-            <td class="text-right mh-tabular">{{ u.live_gpus }}</td>
+            <td class="text-right mh-tabular">{{ u.live_gpus ?? 0 }}</td>
             <td class="text-right mh-tabular">{{ formatGbValue(u.live_mem_mb) }}</td>
-            <td class="text-right mh-tabular">{{ u.busy_gpu_hours.toFixed(1) }} h</td>
-            <td class="text-right mh-tabular" :class="u.held_gpu_hours > 2 ? 'text-warning font-weight-semibold' : ''">
-              {{ u.held_gpu_hours.toFixed(1) }} h
+            <td class="text-right mh-tabular">{{ (Number(u.busy_gpu_hours) || 0).toFixed(1) }} h</td>
+            <td class="text-right mh-tabular" :class="(Number(u.held_gpu_hours) || 0) > 2 ? 'text-warning font-weight-semibold' : ''">
+              {{ (Number(u.held_gpu_hours) || 0).toFixed(1) }} h
             </td>
             <td class="text-caption text-medium-emphasis">{{ (u.hosts || []).join(', ') || '—' }}</td>
           </tr>

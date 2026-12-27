@@ -284,6 +284,9 @@ body,
 .v-btn--variant-outlined {
   border-color: rgba(var(--v-border-color), 0.2) !important;
 }
+.v-chip--variant-outlined:not([class*='text-']) {
+  border-color: rgba(var(--v-border-color), 0.22) !important;
+}
 
 /* ── Presence: a dot and a word; online breathes, offline is hollow. ──
    The same three states colour a device row's left edge (the signature). */

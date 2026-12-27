@@ -6,7 +6,7 @@
       <div>
         <div class="d-flex align-center ga-2">
           <v-icon color="primary">mdi-transit-connection-variant</v-icon>
-          <h2 class="text-h6 mb-0">{{ t('mh.forwards.title') }}</h2>
+          <h2 class="text-h6 mb-0">{{ t('mh.nav.servicesAndTunnels') }}</h2>
         </div>
         <p class="text-caption text-medium-emphasis mt-1 mb-0">
           {{ t('mh.forwards.subtitle') }}

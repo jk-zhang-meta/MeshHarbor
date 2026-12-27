@@ -13,7 +13,7 @@
               {{ t('mh.vpn.gameBoost.tab') }}
             </h1>
             <v-chip size="x-small" variant="tonal" color="primary">
-              {{ isZh ? '本机独立加速' : 'This device · Standalone' }}
+              {{ isZh ? '本机' : 'This device' }}
             </v-chip>
           </div>
           <p class="text-caption text-medium-emphasis mt-1 mb-0">

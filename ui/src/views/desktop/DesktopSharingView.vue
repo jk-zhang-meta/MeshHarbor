@@ -47,7 +47,7 @@
         <tbody>
           <tr v-for="s in received" :key="s.id">
             <td class="font-weight-medium">{{ s.device_display_name || s.device_name || s.device_id }}</td>
-            <td class="text-caption">{{ s.owner_username || s.owner_user_id }}</td>
+            <td class="text-caption">{{ s.owner_username || s.owner_user_id || '—' }}</td>
             <td>
               <v-chip size="x-small" variant="tonal" :color="s.revoked_at_ms ? 'default' : 'success'">
                 {{ s.revoked_at_ms ? tr('已撤销', 'Revoked') : tr('有效', 'Active') }}
@@ -131,7 +131,7 @@
           <tbody>
             <tr v-for="s in sent" :key="s.id">
               <td class="font-weight-medium">{{ s.device_display_name || s.device_name || s.device_id }}</td>
-              <td class="text-caption">{{ s.recipient_username || s.recipient_user_id }}</td>
+              <td class="text-caption">{{ s.recipient_username || s.recipient_user_id || '—' }}</td>
               <td>
                 <v-chip size="x-small" variant="tonal" :color="s.revoked_at_ms ? 'default' : 'success'">
                   {{ s.revoked_at_ms ? tr('已撤销', 'Revoked') : tr('有效', 'Active') }}

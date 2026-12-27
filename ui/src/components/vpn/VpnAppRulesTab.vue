@@ -232,8 +232,8 @@ const actionChoices = computed(() => {
   return base
 })
 
-function sanitizeProcessToken(raw: string): string {
-  return raw.trim().replace(/[,\r\n]/g, '')
+function sanitizeProcessToken(raw?: string | null): string {
+  return String(raw ?? '').trim().replace(/[,\r\n]/g, '')
 }
 
 const compiledRules = computed(() =>
@@ -279,7 +279,18 @@ async function load() {
     const res = props.loadRules
       ? await props.loadRules()
       : await getPlatformAdapter().localVpn.getAppRules()
-    rules.value = Array.isArray(res.rules) ? res.rules.map((r) => ({ ...r })) : []
+    rules.value = Array.isArray(res?.rules)
+      ? res.rules.map((r) => {
+          const rec = r as VpnAppRule & { policy?: string }
+          return {
+            ...rec,
+            process_name: String(rec.process_name ?? ''),
+            display_name: String(rec.display_name ?? rec.process_name ?? ''),
+            action: String(rec.action ?? rec.policy ?? 'DIRECT'),
+            enabled: rec.enabled !== false,
+          }
+        })
+      : []
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   }

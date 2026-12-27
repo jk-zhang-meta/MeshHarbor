@@ -88,7 +88,7 @@
                 </v-chip>
               </v-list-item-title>
               <v-list-item-subtitle class="text-caption">
-                {{ p.server_host }} · {{ p.device_name || '—' }}
+                {{ [p.server_host, p.device_name].filter(Boolean).join(' · ') || '—' }}
               </v-list-item-subtitle>
               <template #append>
                 <v-btn

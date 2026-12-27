@@ -753,11 +753,18 @@ export function createTauriAdapter(): PlatformAdapter {
         await invoke('cmd_vpn_close_connections', id ? { connectionId: id } : {})
       },
       async getLogs(level?: string): Promise<LocalVpnLogRow[]> {
-        const res = await invoke<{ items?: LocalVpnLogRow[]; logs?: LocalVpnLogRow[] }>(
-          'cmd_vpn_logs',
-          level && level !== 'all' ? { level } : {},
-        )
-        return res?.items ?? res?.logs ?? []
+        const res = await invoke<{
+          entries?: Array<Record<string, unknown>>
+          items?: Array<Record<string, unknown>>
+          logs?: Array<Record<string, unknown>>
+        }>('cmd_vpn_logs', level && level !== 'all' ? { level } : {})
+        const rawList = res?.entries ?? res?.items ?? res?.logs ?? []
+        return rawList.map((e, idx) => ({
+          id: Number(e.id ?? e.seq ?? idx),
+          ts_ms: Number(e.ts_ms ?? 0),
+          level: String(e.level ?? 'info').toLowerCase(),
+          message: String(e.message ?? e.payload ?? ''),
+        }))
       },
       async clearLogs() {
         await invoke('cmd_vpn_logs_clear')
@@ -772,7 +779,7 @@ export function createTauriAdapter(): PlatformAdapter {
         if (res.auto_profile) {
           items.push({
             id: 'auto',
-            name: String(res.auto_profile.name ?? 'Official Subscription'),
+            name: String(res.auto_profile.label || res.auto_profile.name || 'Account Subscription'),
             enabled: true,
             is_official: true,
             node_count: Number(res.auto_profile.node_count ?? 0),

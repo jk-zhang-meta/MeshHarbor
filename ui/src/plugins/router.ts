@@ -287,7 +287,7 @@ const routes: RouteRecordRaw[] = [
         path: 'forwards',
         name: 'forwards-shortcut',
         component: () => import('@/views/network/ForwardsView.vue'),
-        meta: { offlineLocal: true, titleKey: 'mh.forwards.title' },
+        meta: { offlineLocal: true, titleKey: 'mh.nav.servicesAndTunnels' },
       },
       {
         path: 'alerts',
@@ -412,7 +412,7 @@ const routes: RouteRecordRaw[] = [
             path: 'forwards',
             name: 'forwards',
             component: () => import('@/views/network/ForwardsView.vue'),
-            meta: { offlineLocal: true, titleKey: 'mh.forwards.title' },
+            meta: { offlineLocal: true, titleKey: 'mh.nav.servicesAndTunnels' },
           },
           {
             // Edge-forwarded Public Ingress console (Zero-Trust HTTPS publishing without exposing device IPs).

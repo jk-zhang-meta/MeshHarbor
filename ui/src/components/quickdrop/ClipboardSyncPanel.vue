@@ -73,7 +73,7 @@
       <div class="text-subtitle-2 font-weight-semibold mb-2">
         {{ t('mh.clipboard.pushTitle') }}
       </div>
-      <div class="d-flex align-start ga-2">
+      <div class="d-flex align-end ga-2">
         <v-textarea
           v-model="pushText"
           rows="2"
@@ -87,7 +87,7 @@
         <v-btn
           color="primary"
           variant="flat"
-          size="small"
+          height="38"
           prepend-icon="mdi-broadcast"
           :loading="pushing"
           :disabled="!config.enabled || !pushText.trim()"
@@ -124,7 +124,7 @@
             {{ item.preview }}
           </v-list-item-title>
           <v-list-item-subtitle class="text-caption">
-            {{ item.source_device_name }} · {{ item.kind }} · {{ formatBytes(item.size_bytes) }}
+            {{ formatItemMeta(item) }}
           </v-list-item-subtitle>
           <template #append>
             <v-btn
@@ -178,6 +178,13 @@ let historyReqSeq = 0
 
 const history = ref<ClipboardHistoryItem[]>([])
 const newExcludedApp = ref('')
+
+function formatItemMeta(item: ClipboardHistoryItem): string {
+  const rec = item as ClipboardHistoryItem & { source_device?: string }
+  return [rec.source_device_name || rec.source_device, item.kind, formatBytes(item.size_bytes)]
+    .filter(Boolean)
+    .join(' · ')
+}
 const pushText = ref('')
 const pushing = ref(false)
 const error = ref('')
