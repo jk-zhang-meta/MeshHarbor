@@ -237,6 +237,20 @@ impl ExitUsageBatcher {
         let drop_n = count.min(self.pending.len());
         self.pending.drain(..drop_n);
     }
+
+    /// Drain any remaining unacknowledged events (used on shutdown/demotion if HTTP
+    /// flush fails so the control-plane WS usage reporter can deliver them without loss).
+    pub fn drain_unacked(&mut self) -> Vec<DirectionalUsageSample> {
+        self.pending
+            .drain(..)
+            .map(|ev| DirectionalUsageSample {
+                user_id: ev.user_id,
+                tx_bytes: ev.up_bytes,
+                rx_bytes: ev.down_bytes,
+                active_client_ips: ev.active_client_ips,
+            })
+            .collect()
+    }
 }
 
 /// Probe live public IPv4 or IPv6 egress directly via `.no_proxy()` (`fr135` compliant),
@@ -528,7 +542,10 @@ impl ExitTelemetryHandle {
     }
 
     /// Stop background loops and perform a bounded final directional usage flush.
-    pub async fn flush_and_stop(mut self) {
+    /// Returns any unacknowledged directional usage samples if the final HTTP flush
+    /// could not complete, so the caller can preserve them on the WS fallback path
+    /// (empty when HTTP succeeded — zero double-billing, zero lost usage).
+    pub async fn flush_and_stop(mut self) -> Vec<DirectionalUsageSample> {
         if let Some(t) = self.obs_task.take() {
             t.abort();
         }
@@ -550,6 +567,8 @@ impl ExitTelemetryHandle {
             flush_usage_batcher_once(&self.server_url, &self.agent_token, &self.batcher),
         )
         .await;
+        let mut g = self.batcher.lock().await;
+        g.drain_unacked()
     }
 }
 

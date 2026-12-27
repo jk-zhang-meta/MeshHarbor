@@ -1297,13 +1297,28 @@ mod runtime {
         async fn stop_all(
             &mut self,
             fabric_client_slot: &std::sync::RwLock<Option<fabric_client::FabricClientHandle>>,
+            pending_usage: &std::sync::Mutex<HashMap<String, VpnUserUsageDelta>>,
         ) {
             if let Some(task) = self.usage_reporter.take() {
                 task.abort();
                 let _ = task.await;
             }
             if let Some(telem) = self.exit_telemetry.take() {
-                telem.flush_and_stop().await;
+                let unacked: Vec<VpnUserUsageDelta> = telem
+                    .flush_and_stop()
+                    .await
+                    .into_iter()
+                    .map(|s| VpnUserUsageDelta {
+                        user_id: s.user_id,
+                        tx_bytes: s.tx_bytes,
+                        rx_bytes: s.rx_bytes,
+                        active_client_ips: s.active_client_ips,
+                        active_flows: 0,
+                    })
+                    .collect();
+                if !unacked.is_empty() {
+                    VpnRuntimeManager::merge_usage_records(pending_usage, unacked);
+                }
             }
             #[cfg(feature = "overlay-netstack")]
             if let Some(task) = self.netstack_mhvf_task.take() {
@@ -2906,7 +2921,7 @@ mod runtime {
                 let _fabric_sync = self.fabric_sync_lock.lock().await;
                 let mut ing = self.ingress.lock().await;
                 let prev_node_id = ing.active_node_id.clone();
-                ing.stop_all(&self.fabric_client_slot).await;
+                ing.stop_all(&self.fabric_client_slot, &self.pending_usage).await;
                 self.fabric_hard_exhausted
                     .store(false, std::sync::atomic::Ordering::Release);
                 if let Some(node_id) = prev_node_id {
@@ -4180,7 +4195,7 @@ mod runtime {
             let mut ing = self.ingress.lock().await;
             if !payload.role.is_active() {
                 let prev_node_id = ing.active_node_id.clone();
-                ing.stop_all(&self.fabric_client_slot).await;
+                ing.stop_all(&self.fabric_client_slot, &self.pending_usage).await;
                 self.fabric_hard_exhausted
                     .store(false, std::sync::atomic::Ordering::Release);
                 let flush_node_id = prev_node_id.or_else(|| {
@@ -4246,7 +4261,7 @@ mod runtime {
             }
 
             let prev_node_id = ing.active_node_id.clone();
-            ing.stop_all(&self.fabric_client_slot).await;
+            ing.stop_all(&self.fabric_client_slot, &self.pending_usage).await;
             let flush_node_id = prev_node_id.or_else(|| {
                 let id = payload.node_id.trim();
                 (!id.is_empty()).then(|| id.to_string())
