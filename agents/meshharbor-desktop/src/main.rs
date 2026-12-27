@@ -42,6 +42,7 @@ mod editor;
 mod error_map;
 mod event_stream;
 mod first_run;
+mod game_library;
 mod globe_url;
 mod localapi_pool;
 mod native_viewer;
@@ -318,6 +319,8 @@ fn main() {
             route_b_bridge::cmd_vpn_game_boost_get,
             route_b_bridge::cmd_vpn_game_boost_set,
             route_b_bridge::cmd_vpn_game_boost_probe,
+            route_b_bridge::cmd_game_library_scan,
+            route_b_bridge::cmd_game_pick_executable,
             route_b_bridge::cmd_quick_drop_config_get,
             route_b_bridge::cmd_quick_drop_config_set,
             route_b_bridge::cmd_quick_drop_send,

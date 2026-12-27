@@ -714,6 +714,20 @@ const fn default_stagger_ms() -> u16 {
     4
 }
 
+fn canonical_desktop_game_presets() -> Vec<Value> {
+    let mut presets: Vec<Value> = meshharbor_node_core::vpn_policy::builtin_game_boost_presets()
+        .into_iter()
+        .filter_map(|p| serde_json::to_value(p).ok())
+        .collect();
+    presets.push(json!({
+        "id": "custom",
+        "name": "Custom Game",
+        "processes": [],
+        "bypass_domains": []
+    }));
+    presets
+}
+
 impl Default for VpnGameBoostConfig {
     fn default() -> Self {
         Self {
@@ -739,15 +753,7 @@ impl Default for VpnGameBoostConfig {
             fec_mode: None,
             custom_processes: Vec::new(),
             custom_cidrs: Vec::new(),
-            presets: vec![
-                json!({ "id": "cs2", "name": "Counter-Strike 2", "processes": ["cs2.exe", "cs2"], "bypass_domains": ["steampowered.com", "steamserver.net"] }),
-                json!({ "id": "valorant", "name": "Valorant", "processes": ["VALORANT-Win64-Shipping.exe"], "bypass_domains": ["riotgames.com", "pvp.net"] }),
-                json!({ "id": "apex", "name": "Apex Legends", "processes": ["r5apex.exe"], "bypass_domains": ["ea.com", "respawn.com"] }),
-                json!({ "id": "lol", "name": "League of Legends", "processes": ["League of Legends.exe"], "bypass_domains": ["riotgames.com"] }),
-                json!({ "id": "steam", "name": "Steam", "processes": ["steam.exe", "steam_osx"], "bypass_domains": ["steampowered.com", "steamcommunity.com"] }),
-                json!({ "id": "discord", "name": "Discord Voice", "processes": ["Discord.exe", "Discord"], "bypass_domains": ["discord.gg", "discord.media"] }),
-                json!({ "id": "custom", "name": "Custom Game", "processes": [], "bypass_domains": [] }),
-            ],
+            presets: canonical_desktop_game_presets(),
             native_game_tproxy_port: None,
             udp_probe_target: None,
             stun_server: None,
@@ -985,9 +991,7 @@ fn sanitize_and_validate_game_boost(
         }
     }
 
-    if config.presets.is_empty() {
-        config.presets = VpnGameBoostConfig::default().presets;
-    }
+    config.presets = canonical_desktop_game_presets();
     Ok(config)
 }
 
@@ -1015,8 +1019,10 @@ async fn game_boost_get_or_probe_with_endpoint(
     if probe == Some(true) {
         let payload = game_boost_probe_with_endpoint(endpoint, probe_req).await?;
         if let Some(cfg_val) = payload.get("config") {
-            return serde_json::from_value::<VpnGameBoostConfig>(cfg_val.clone())
-                .map_err(|e| e.to_string());
+            let mut cfg = serde_json::from_value::<VpnGameBoostConfig>(cfg_val.clone())
+                .map_err(|e| e.to_string())?;
+            cfg.presets = canonical_desktop_game_presets();
+            return Ok(cfg);
         }
         let mut cfg = VpnGameBoostConfig::default();
         cfg.telemetry = payload.get("telemetry").cloned();
@@ -1031,7 +1037,9 @@ async fn game_boost_get_or_probe_with_endpoint(
         4,
     )
     .await?;
-    serde_json::from_value(val).map_err(|e| e.to_string())
+    let mut cfg: VpnGameBoostConfig = serde_json::from_value(val).map_err(|e| e.to_string())?;
+    cfg.presets = canonical_desktop_game_presets();
+    Ok(cfg)
 }
 
 async fn game_boost_set_with_endpoint(
@@ -1049,7 +1057,9 @@ async fn game_boost_set_with_endpoint(
         6,
     )
     .await?;
-    serde_json::from_value(saved).map_err(|e| e.to_string())
+    let mut cfg: VpnGameBoostConfig = serde_json::from_value(saved).map_err(|e| e.to_string())?;
+    cfg.presets = canonical_desktop_game_presets();
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -1084,6 +1094,126 @@ pub async fn cmd_vpn_game_boost_set(
         async move { game_boost_set_with_endpoint(ep.as_ref(), config).await }
     })
     .await
+}
+
+/// Scheme A Windows Local Game Discovery (`MeshHarbor 8.6.0`).
+#[tauri::command]
+pub async fn cmd_game_library_scan() -> Result<crate::game_library::GameLibraryScanResponse, String>
+{
+    Ok(crate::game_library::scan_local_games().await)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickedGameExecutable {
+    pub cancelled: bool,
+    pub process_name: Option<String>,
+    pub display_name: Option<String>,
+}
+
+fn validate_picked_game_executable_file(
+    path: &std::path::Path,
+    require_exe_ext: bool,
+) -> Result<PickedGameExecutable, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Selected file is inaccessible: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("Symlinks are not permitted for game executable selection".to_string());
+    }
+    if !meta.is_file() {
+        return Err("Selected path must be a regular local executable file".to_string());
+    }
+
+    let raw_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Selected executable filename is not valid UTF-8".to_string())?;
+    let trimmed = raw_name.trim();
+    let sanitized = sanitize_rule_token(trimmed);
+    if sanitized.is_empty()
+        || sanitized != trimmed
+        || sanitized == "."
+        || sanitized == ".."
+        || sanitized.len() > meshharbor_node_core::vpn_policy::MAX_PROCESS_NAME_LEN
+        || sanitized
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ',' | '\r' | '\n' | '\0' | '/' | '\\'))
+    {
+        return Err("Selected executable filename contains invalid characters".to_string());
+    }
+
+    if require_exe_ext {
+        let lower = sanitized.to_ascii_lowercase();
+        if !lower.ends_with(".exe") || lower.len() <= 4 {
+            return Err("Selected file must be a Windows .exe executable".to_string());
+        }
+    }
+
+    let stem = std::path::Path::new(&sanitized)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&sanitized)
+        .to_string();
+
+    Ok(PickedGameExecutable {
+        cancelled: false,
+        process_name: Some(sanitized),
+        display_name: Some(stem),
+    })
+}
+
+fn run_game_pick_executable_with_lease<F>(
+    require_exe_ext: bool,
+    pick: F,
+) -> Result<PickedGameExecutable, String>
+where
+    F: FnOnce(&crate::window_mgr::LeaseGuard) -> Result<Option<PathBuf>, String>,
+{
+    let dialog_lease =
+        crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::NativeDialog);
+    let Some(path_buf) = pick(&dialog_lease)? else {
+        return Ok(PickedGameExecutable {
+            cancelled: true,
+            process_name: None,
+            display_name: None,
+        });
+    };
+    validate_picked_game_executable_file(&path_buf, require_exe_ext)
+}
+
+/// Native OS `.exe` / executable picker for custom Game Boost targets.
+/// Acquires `LeaseKind::NativeDialog` RAII guard (released on ok, cancel, and error),
+/// requires a regular local file (`.exe` on Windows), and returns ONLY the sanitized basename
+/// and display stem (never raw full paths).
+#[tauri::command]
+pub async fn cmd_game_pick_executable(
+    app: tauri::AppHandle,
+) -> Result<PickedGameExecutable, String> {
+    use tauri_plugin_dialog::DialogExt as _;
+    tokio::task::spawn_blocking(move || {
+        run_game_pick_executable_with_lease(cfg!(target_os = "windows"), |dialog_lease| {
+            let mut dialog = app.dialog().file().set_title("Select Game Executable");
+            #[cfg(target_os = "windows")]
+            {
+                dialog = dialog.add_filter("Game Executables", &["exe"]);
+            }
+            if let Some(window) =
+                crate::window_mgr::live_main_window_for_dialog(&app, dialog_lease)
+            {
+                dialog = dialog.set_parent(&window);
+            }
+            let Some(file_path) = dialog.blocking_pick_file() else {
+                return Ok(None);
+            };
+            let path_buf = file_path
+                .into_path()
+                .map_err(|_| "Selected file is not a local filesystem path".to_string())?;
+            Ok(Some(path_buf))
+        })
+    })
+    .await
+    .map_err(|e| format!("task join: {e}"))?
 }
 
 // ─── 1.4 Cross-Platform Quick Drop (M9 + Codex P0 #9) ──────────────────────
@@ -1235,7 +1365,7 @@ fn validate_transfer_id(raw: &str) -> Result<String, String> {
     Ok(tid.to_string())
 }
 
-fn encode_base64_std(bytes: &[u8]) -> String {
+pub(crate) fn encode_base64_std(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -3367,5 +3497,117 @@ mod tests {
         assert_eq!(cached_local_daemon_http_endpoint(100), None);
         invalidate_local_daemon_http_endpoint_cache();
         assert_eq!(cached_local_daemon_http_endpoint(99), None);
+    }
+
+    #[test]
+    fn desktop_game_boost_defaults_sync_canonical_22_presets_plus_custom() {
+        let cfg = VpnGameBoostConfig::default();
+        let core_ids: Vec<String> = meshharbor_node_core::vpn_policy::builtin_game_boost_presets()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(core_ids.len(), 22);
+
+        let desktop_ids: Vec<&str> = cfg
+            .presets
+            .iter()
+            .filter_map(|v| v.get("id").and_then(|id| id.as_str()))
+            .collect();
+        assert_eq!(desktop_ids.len(), 23);
+        for (idx, id) in core_ids.iter().enumerate() {
+            assert_eq!(desktop_ids[idx], id.as_str());
+        }
+        assert_eq!(*desktop_ids.last().unwrap(), "custom");
+
+        // Every canonical preset + `custom` validates cleanly in bridge sanitizer
+        for id in core_ids.iter().map(String::as_str).chain(std::iter::once("custom")) {
+            let validated = sanitize_and_validate_game_boost(VpnGameBoostConfig {
+                enabled: true,
+                active_preset_id: id.to_string(),
+                presets: Vec::new(),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("bridge failed to validate preset {id}: {e}"));
+            assert_eq!(validated.active_preset_id, id);
+            assert_eq!(validated.presets.len(), 23);
+        }
+    }
+
+    #[test]
+    fn game_pick_executable_validates_files_and_releases_native_dialog_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_path = tmp.path().join("MyAwesomeGame.exe");
+        std::fs::write(&exe_path, b"MZ").unwrap();
+
+        let txt_path = tmp.path().join("readme.txt");
+        std::fs::write(&txt_path, b"not an exe").unwrap();
+
+        let bad_comma_path = tmp.path().join("bad,game.exe");
+        std::fs::write(&bad_comma_path, b"MZ").unwrap();
+
+        let sub_dir = tmp.path().join("subdir.exe");
+        std::fs::create_dir(&sub_dir).unwrap();
+
+        // 1. Success path: lease is active inside closure, released on return, returns basename only
+        let mut lease_seen_active = false;
+        let ok = run_game_pick_executable_with_lease(true, |_lease| {
+            lease_seen_active = crate::window_mgr::has_active_leases(0);
+            Ok(Some(exe_path.clone()))
+        })
+        .unwrap();
+        assert!(lease_seen_active);
+        assert!(!crate::window_mgr::has_active_leases(0));
+        assert_eq!(
+            ok,
+            PickedGameExecutable {
+                cancelled: false,
+                process_name: Some("MyAwesomeGame.exe".into()),
+                display_name: Some("MyAwesomeGame".into()),
+            }
+        );
+
+        // 2. Cancel path: lease active inside closure, released on cancel
+        let mut cancel_lease_active = false;
+        let cancelled = run_game_pick_executable_with_lease(true, |_lease| {
+            cancel_lease_active = crate::window_mgr::has_active_leases(0);
+            Ok(None)
+        })
+        .unwrap();
+        assert!(cancel_lease_active);
+        assert!(!crate::window_mgr::has_active_leases(0));
+        assert_eq!(
+            cancelled,
+            PickedGameExecutable {
+                cancelled: true,
+                process_name: None,
+                display_name: None,
+            }
+        );
+
+        // 3. Error paths: non-.exe, directory, invalid comma token, dialog error — lease always released
+        let mut err_lease_active = false;
+        let err = run_game_pick_executable_with_lease(true, |_lease| {
+            err_lease_active = crate::window_mgr::has_active_leases(0);
+            Ok(Some(txt_path.clone()))
+        });
+        assert!(err_lease_active);
+        assert!(err.is_err());
+        assert!(!crate::window_mgr::has_active_leases(0));
+
+        assert!(validate_picked_game_executable_file(&sub_dir, true).is_err());
+        assert!(validate_picked_game_executable_file(&bad_comma_path, true).is_err());
+
+        let dialog_err = run_game_pick_executable_with_lease(true, |_lease| {
+            Err("dialog failed".to_string())
+        });
+        assert!(dialog_err.is_err());
+        assert!(!crate::window_mgr::has_active_leases(0));
+
+        #[cfg(unix)]
+        {
+            let link_path = tmp.path().join("link.exe");
+            std::os::unix::fs::symlink(&exe_path, &link_path).unwrap();
+            assert!(validate_picked_game_executable_file(&link_path, true).is_err());
+        }
     }
 }
