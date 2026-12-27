@@ -1186,4 +1186,107 @@ describe('PublicIngressView', () => {
     await mountView(`/tenant/${TENANT_ID}/public-ingress`)
     expect(listRoutesSpy).toHaveBeenCalledWith({ tenantId: TENANT_ID, scope: 'tenant' })
   })
+
+  it('supports Account-mode designated external allowed_accounts on create, edit hydration, and removal while omitting for non-account modes', async () => {
+    const existing = makeRoute({
+      id: 'route-acct',
+      access_mode: 'account',
+      has_password: false,
+      allowed_user_ids: ['u-alice', 'u-bob'],
+      allowed_accounts: [
+        { user_id: 'u-alice', username: 'alice', email_hint: 'a***@example.com' },
+        { user_id: 'u-bob', username: 'bob', email_hint: 'b***@example.com' },
+      ],
+    })
+    vi.spyOn(publicIngressApi, 'listEdges').mockResolvedValue(makeEdgesResponse())
+    vi.spyOn(publicIngressApi, 'listRoutes').mockResolvedValue({
+      base_public_url: 'https://www.itachi.fans/meshharbor',
+      routes: [existing],
+    })
+    const createSpy = vi.spyOn(publicIngressApi, 'createRoute').mockResolvedValue(
+      makeRoute({ id: 'route-created', access_mode: 'account', has_password: false }),
+    )
+    const updateSpy = vi.spyOn(publicIngressApi, 'updateRoute').mockResolvedValue({
+      ...existing,
+      revision: 2,
+      allowed_user_ids: ['u-bob'],
+      allowed_accounts: [{ user_id: 'u-bob', username: 'bob', email_hint: 'b***@example.com' }],
+    })
+
+    await mountView()
+
+    // Route card shows +2 accounts badge
+    expect(wrapper!.find('[data-testid="ingress-allowed-accounts-badge-route-acct"]').text()).toContain('+2')
+
+    // 1. Create flow: Account mode submits allowed_accounts; switching to public hides & omits it
+    await wrapper!.find('[data-testid="ingress-create-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper!.find('[data-testid="ingress-allowed-accounts-box"]').exists()).toBe(false)
+
+    await wrapper!.find('[data-testid="ingress-access-account"]').trigger('click')
+    await flushPromises()
+    expect(wrapper!.find('[data-testid="ingress-allowed-accounts-box"]').exists()).toBe(true)
+
+    const acctInput = wrapper!.find('[data-testid="ingress-allowed-account-input"] input')
+    await acctInput.setValue('alice, carol@example.com')
+    await wrapper!.find('[data-testid="ingress-allowed-account-add"]').trigger('click')
+    await flushPromises()
+    expect(wrapper!.find('[data-testid="ingress-allowed-account-chip-0"]').text()).toContain('alice')
+    expect(wrapper!.find('[data-testid="ingress-allowed-account-chip-1"]').text()).toContain(
+      'carol@example.com',
+    )
+
+    // Switch briefly to public -> hides box and does NOT send allowed_accounts if submitted,
+    // then switch back to account and verify create payload contains allowed_accounts
+    await wrapper!.find('[data-testid="ingress-access-public"]').trigger('click')
+    await flushPromises()
+    expect(wrapper!.find('[data-testid="ingress-allowed-accounts-box"]').exists()).toBe(false)
+
+    await wrapper!.find('[data-testid="ingress-access-account"]').trigger('click')
+    await flushPromises()
+    await wrapper!.find('[data-testid="ingress-drawer-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        access_mode: 'account',
+        allowed_accounts: ['alice', 'carol@example.com'],
+      }),
+    )
+
+    // 2. Create in public mode omits allowed_accounts completely
+    createSpy.mockClear()
+    await wrapper!.find('[data-testid="ingress-create-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper!.find('[data-testid="ingress-access-account"]').trigger('click')
+    await flushPromises()
+    await wrapper!.find('[data-testid="ingress-allowed-account-input"] input').setValue('alice')
+    await wrapper!.find('[data-testid="ingress-allowed-account-add"]').trigger('click')
+    await wrapper!.find('[data-testid="ingress-access-public"]').trigger('click')
+    await flushPromises()
+    await wrapper!.find('[data-testid="ingress-drawer-submit"]').trigger('click')
+    await flushPromises()
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect('allowed_accounts' in createSpy.mock.calls[0][0]).toBe(false)
+
+    // 3. Edit flow: hydrates username + email_hint chips and submits updated array on removal
+    await wrapper!.find('[data-testid="ingress-edit-route-acct"]').trigger('click')
+    await flushPromises()
+    const chip0 = wrapper!.find('[data-testid="ingress-allowed-account-chip-0"]')
+    expect(chip0.text()).toContain('alice')
+    expect(chip0.text()).toContain('a***@example.com')
+
+    await chip0.find('.v-chip__close').trigger('click')
+    await flushPromises()
+    await wrapper!.find('[data-testid="ingress-drawer-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(updateSpy).toHaveBeenCalledWith(
+      'route-acct',
+      expect.objectContaining({
+        expected_revision: 1,
+        allowed_accounts: ['bob'],
+      }),
+    )
+  })
 })

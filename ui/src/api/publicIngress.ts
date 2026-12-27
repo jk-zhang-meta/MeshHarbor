@@ -32,6 +32,14 @@ export interface PublicIngressRegionalUrl {
   url: string
 }
 
+export interface PublicIngressAllowedAccount {
+  user_id: string
+  username: string
+  email_hint: string
+}
+
+export const MAX_INGRESS_ALLOWED_ACCOUNTS = 64
+
 export function isPlatformPoolEdge(
   edge: Pick<PublicIngressEdgeOption, 'agent_id' | 'is_platform_pool'> | null | undefined,
 ): boolean {
@@ -97,6 +105,8 @@ export interface PublicIngressRoute {
   strip_prefix: boolean
   access_mode: PublicIngressAccessMode
   has_password: boolean
+  allowed_user_ids?: string[]
+  allowed_accounts?: PublicIngressAllowedAccount[]
   ip_allowlist: string[]
   rate_limit_rpm: number
   enabled: boolean
@@ -130,6 +140,7 @@ export interface CreatePublicIngressRouteRequest {
   strip_prefix: boolean
   access_mode: PublicIngressAccessMode
   password?: string | null
+  allowed_accounts?: string[]
   ip_allowlist?: string[]
   rate_limit_rpm?: number
   enabled?: boolean
@@ -149,6 +160,7 @@ export interface UpdatePublicIngressRouteRequest {
   strip_prefix?: boolean
   access_mode?: PublicIngressAccessMode
   password?: string | null
+  allowed_accounts?: string[]
   ip_allowlist?: string[]
   rate_limit_rpm?: number
   enabled?: boolean
@@ -415,6 +427,10 @@ export const publicIngressApi = {
       `/public-ingress/routes/${encodeURIComponent(id)}`,
       payload,
     )
+  },
+
+  upsertForService(payload: CreatePublicIngressRouteRequest & { service_id?: string }) {
+    return api.put<PublicIngressRoute>('/public-ingress/routes/for-service', payload)
   },
 
   deleteRoute(id: string) {

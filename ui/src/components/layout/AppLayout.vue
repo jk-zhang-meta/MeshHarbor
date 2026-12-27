@@ -157,6 +157,13 @@
           :title="t('mh.vpn.gameBoost.tab')"
           test-id="nav-desktop-game-boost"
         />
+        <DesktopNavItem
+          v-if="showDesktopSafeBrowser"
+          to="/safe-browser"
+          sf-icon="safe-browser"
+          :title="t('mh.nav.safeBrowser')"
+          test-id="nav-desktop-safe-browser"
+        />
 
         <v-divider class="my-2" />
         <v-list-subheader v-if="!railActive" class="nav-section-header">
@@ -175,7 +182,7 @@
         <DesktopNavItem to="/alerts" sf-icon="alerts" :title="t('mh.alerts.title')" test-id="nav-desktop-alerts" />
 
         <v-divider class="my-2" />
-        <DesktopNavItem to="/onboarding" sf-icon="accounts" :title="t('mh.nav.accounts')" test-id="nav-desktop-onboarding" />
+        <DesktopNavItem to="/onboarding" sf-icon="accounts" :title="t('mh.nav.account')" test-id="nav-desktop-onboarding" />
         <DesktopNavItem to="/settings" sf-icon="settings" :title="t('nav.settings')" test-id="nav-desktop-settings" />
       </v-list>
 
@@ -545,11 +552,14 @@ import {
   isSuperAdminBuildEnabled,
   isTauriRuntime,
 } from '@/platform'
+import { getSafeBrowserCapabilities } from '@/platform/safeBrowser'
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
 
 const superAdminBuild = isSuperAdminBuildEnabled()
 const isDesktopLocalNav = computed(() => currentBuildTarget() === 'desktop' || isTauriRuntime())
 const showDesktopGameBoost = computed(() => isDesktopGameBoostSupported())
+const safeBrowserSupported = ref(false)
+const showDesktopSafeBrowser = computed(() => isTauriRuntime() && safeBrowserSupported.value)
 const desktopCtx = useDesktopContext()
 const { t: i18nT, locale: i18nLocale } = useI18n()
 const isZhLocale = computed(() => String(i18nLocale.value).startsWith('zh'))
@@ -993,7 +1003,16 @@ onMounted(async () => {
   if (isDesktopLocalNav.value) {
     // Desktop routes use instant synchronous page shells (`defineDesktopPage`)
     // and load their selected body after the shell paints, avoiding background
-    // 11-tab import/eval bursts contending with early user clicks.
+    // import/eval bursts contending with early user clicks.
+    if (isTauriRuntime()) {
+      void getSafeBrowserCapabilities()
+        .then((caps) => {
+          if (!disposed) safeBrowserSupported.value = Boolean(caps.supported)
+        })
+        .catch(() => {
+          if (!disposed) safeBrowserSupported.value = false
+        })
+    }
     return
   }
   await tenantStore.fetchTenants()

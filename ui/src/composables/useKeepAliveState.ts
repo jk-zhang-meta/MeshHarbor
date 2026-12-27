@@ -34,6 +34,7 @@ export const KEEP_ALIVE_INCLUDE: string[] = [
   'DesktopDevicesView',
   'DesktopVpnView',
   'DesktopGameBoostView',
+  'DesktopSafeBrowserView',
   'DesktopSharingView',
   'DesktopGpuView',
   'DesktopSettingsView',
@@ -69,11 +70,11 @@ export const MONITORING_KEEP_ALIVE_INCLUDE: string[] = [
 export const KEEP_ALIVE_MAX = 6
 
 /**
- * Desktop has 11 fixed cacheable sidebar views (plus excluded onboarding/remote/auth).
- * Keeping all 11 warm prevents touring sibling tabs from evicting and rebuilding
+ * Desktop has 12 fixed cacheable sidebar views (plus excluded onboarding/remote/auth).
+ * Keeping all 12 warm prevents touring sibling tabs from evicting and rebuilding
  * the 3D globe or VPN workspace; `keepAliveEpoch` still evicts all on account switch.
  */
-export const KEEP_ALIVE_MAX_DESKTOP = 11
+export const KEEP_ALIVE_MAX_DESKTOP = 12
 
 export function resolveKeepAliveMax(isDesktop: boolean): number {
   return isDesktop ? KEEP_ALIVE_MAX_DESKTOP : KEEP_ALIVE_MAX

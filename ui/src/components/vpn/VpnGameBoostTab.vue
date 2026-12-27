@@ -63,14 +63,15 @@
           </div>
         </div>
 
-        <div class="d-flex align-center flex-wrap ga-3 flex-shrink-0">
+        <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
           <v-btn
             :color="config.enabled ? 'error' : 'primary'"
             :variant="config.enabled ? 'tonal' : 'flat'"
             size="small"
             :loading="saving"
             :disabled="loading"
-            data-testid="game-boost-master-cta"
+            :aria-pressed="config.enabled"
+            data-testid="game-boost-enable-toggle"
             @click="onToggleEnabled(!config.enabled)"
           >
             <template #prepend>
@@ -78,15 +79,6 @@
             </template>
             {{ config.enabled ? tr('停止加速', 'Stop Boost') : tr('一键加速', 'Boost Now') }}
           </v-btn>
-          <v-switch
-            :model-value="config.enabled"
-            color="primary"
-            density="compact"
-            hide-details
-            :label="t('mh.vpn.gameBoost.enableToggle')"
-            data-testid="game-boost-enable-toggle"
-            @update:model-value="(v) => onToggleEnabled(Boolean(v))"
-          />
         </div>
       </div>
 

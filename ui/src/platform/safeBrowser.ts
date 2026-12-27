@@ -144,9 +144,43 @@ async function invokeSafeBrowser<T>(cmd: string, args?: Record<string, unknown>)
 }
 
 let cachedCapabilities: SafeBrowserCapabilities | null = null
+let reloadLockedAfterAccountReset = false
+let resetListenersBound = false
+
+function ensureSafeBrowserResetListeners(): void {
+  if (resetListenersBound || typeof window === 'undefined') return
+  resetListenersBound = true
+  const onReset = () => {
+    reloadLockedAfterAccountReset = true
+  }
+  window.addEventListener('mh:account-cleared', onReset)
+  window.addEventListener('mh:session-ended', onReset)
+}
+
+ensureSafeBrowserResetListeners()
+
+export function isSafeBrowserReloadLockedAfterReset(): boolean {
+  ensureSafeBrowserResetListeners()
+  return reloadLockedAfterAccountReset
+}
+
+export function markSafeBrowserAccountReset(): void {
+  reloadLockedAfterAccountReset = true
+}
+
+export function unlockSafeBrowserAfterManualRefresh(): void {
+  reloadLockedAfterAccountReset = false
+}
 
 export function resetSafeBrowserCapabilitiesCache(): void {
   cachedCapabilities = null
+  reloadLockedAfterAccountReset = false
+}
+
+/** Synchronous cache reader for Frame-1 zero-Promise route fast-paths once probed. */
+export function getCachedSafeBrowserCapabilities(): SafeBrowserCapabilities | null {
+  if (!isTauriRuntime()) return UNSUPPORTED_WEB_CAPABILITIES
+  return cachedCapabilities
 }
 
 export async function getSafeBrowserCapabilities(

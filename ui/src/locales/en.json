@@ -1927,7 +1927,9 @@
       "label": "Language"
     },
     "nav": {
+      "account": "Account",
       "accounts": "Accounts",
+      "safeBrowser": "Safe Browser",
       "myDevices": "My devices & sharing",
       "deviceShares": "Device shares",
       "accountApprovals": "Account approvals",
