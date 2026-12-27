@@ -189,6 +189,15 @@
       <circle cx="8.5" cy="14" r="1.4" fill="currentColor" />
     </template>
 
+    <!-- macwindow.badge.shield (Safe Browser — isolated workspace window) -->
+    <template v-else-if="name === 'safe-browser'">
+      <rect x="2.5" y="3.5" width="15" height="13" rx="2.4" />
+      <path d="M2.5 7.25h15" />
+      <circle cx="5.1" cy="5.4" r="0.6" fill="currentColor" stroke="none" />
+      <circle cx="7.3" cy="5.4" r="0.6" fill="currentColor" stroke="none" />
+      <path d="M10 9.25l3 .95v1.85c0 1.45-1.15 2.7-3 3.2-1.85-.5-3-1.75-3-3.2V10.2l3-.95z" />
+    </template>
+
     <!-- fallback dot -->
     <template v-else>
       <circle cx="10" cy="10" r="3" />
@@ -205,6 +214,7 @@ export type SfIconName =
   | 'laptop'
   | 'vpn'
   | 'game-boost'
+  | 'safe-browser'
   | 'sharing'
   | 'forwards'
   | 'quickdrop'

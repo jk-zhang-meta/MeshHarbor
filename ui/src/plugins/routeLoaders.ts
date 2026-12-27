@@ -35,6 +35,7 @@ export const routeLoaders = {
   desktopDevices: onceLoader(() => import('@/views/desktop/DesktopDevicesView.vue')),
   desktopVpn: onceLoader(() => import('@/views/vpn/DesktopVpnView.vue')),
   desktopGameBoost: onceLoader(() => import('@/views/desktop/DesktopGameBoostView.vue')),
+  desktopSafeBrowser: onceLoader(() => import('@/views/desktop/DesktopSafeBrowserView.vue')),
   desktopSharing: onceLoader(() => import('@/views/desktop/DesktopSharingView.vue')),
   desktopGpu: onceLoader(() => import('@/views/desktop/DesktopGpuView.vue')),
   desktopOnboarding: onceLoader(() => import('@/views/desktop/DesktopOnboardingView.vue')),
@@ -92,6 +93,7 @@ export function resolveLoadersForPath(rawPath: string): ModuleLoader[] {
   if (path === '/devices') return [routeLoaders.desktopDevices]
   if (path === '/vpn') return [loadVpnView]
   if (path === '/game-boost') return [routeLoaders.desktopGameBoost]
+  if (path === '/safe-browser') return [routeLoaders.desktopSafeBrowser]
   if (path === '/sharing') return [routeLoaders.desktopSharing]
   if (path === '/gpu') return [routeLoaders.desktopGpu]
   if (path === '/onboarding' || path === '/welcome') return [routeLoaders.desktopOnboarding]

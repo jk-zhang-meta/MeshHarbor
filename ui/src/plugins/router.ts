@@ -13,6 +13,10 @@ import {
   isTauriRuntime,
 } from '@/platform'
 import { loadOverviewView, loadVpnView, routeLoaders } from '@/plugins/routeLoaders'
+import {
+  getCachedSafeBrowserCapabilities,
+  getSafeBrowserCapabilities,
+} from '@/platform/safeBrowser'
 import { defineDesktopPage } from '@/plugins/defineDesktopPage'
 import { useAuthStore } from '@/stores/auth'
 import { useCapabilitiesStore } from '@/stores/capabilities'
@@ -80,6 +84,11 @@ const desktopPages = {
     titleKey: 'mh.vpn.gameBoost.tab',
     load: routeLoaders.desktopGameBoost,
   }),
+  safeBrowser: defineDesktopPage({
+    name: 'DesktopSafeBrowserView',
+    titleKey: 'mh.nav.safeBrowser',
+    load: routeLoaders.desktopSafeBrowser,
+  }),
   sharing: defineDesktopPage({
     name: 'DesktopSharingView',
     titleKey: 'mh.nav.sharing',
@@ -92,7 +101,7 @@ const desktopPages = {
   }),
   onboarding: defineDesktopPage({
     name: 'DesktopOnboardingView',
-    titleKey: 'mh.nav.accounts',
+    titleKey: 'mh.nav.account',
     load: routeLoaders.desktopOnboarding,
   }),
   settings: defineDesktopPage({
@@ -301,6 +310,21 @@ const routes: RouteRecordRaw[] = [
         meta: { offlineLocal: true, titleKey: 'mh.vpn.gameBoost.tab' },
       },
       {
+        // Desktop-only Safe Isolated Browser (Windows & macOS Desktop strictly; hidden on Web & Linux).
+        path: 'safe-browser',
+        name: 'desktop-safe-browser',
+        component: desktopPages.safeBrowser,
+        meta: { offlineLocal: true, titleKey: 'mh.nav.safeBrowser' },
+        beforeEnter: () => {
+          if (!isTauriRuntime()) return { name: 'desktop-overview' }
+          const cached = getCachedSafeBrowserCapabilities()
+          if (cached) return cached.supported ? true : { name: 'desktop-overview' }
+          return getSafeBrowserCapabilities().then((caps) =>
+            caps.supported ? true : { name: 'desktop-overview' },
+          )
+        },
+      },
+      {
         path: 'overview',
         name: 'desktop-overview',
         component: useDesktopPageShells ? desktopPages.overview : loadOverviewView,
@@ -328,12 +352,12 @@ const routes: RouteRecordRaw[] = [
         path: 'onboarding',
         name: 'desktop-onboarding',
         component: desktopPages.onboarding,
-        meta: { offlineLocal: true, titleKey: 'mh.nav.accounts' },
+        meta: { offlineLocal: true, titleKey: 'mh.nav.account' },
       },
       {
         path: 'account',
         redirect: { name: 'desktop-onboarding' },
-        meta: { offlineLocal: true, titleKey: 'mh.nav.accounts' },
+        meta: { offlineLocal: true, titleKey: 'mh.nav.account' },
       },
       {
         path: 'welcome',

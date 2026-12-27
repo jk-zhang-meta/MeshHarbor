@@ -223,7 +223,7 @@ describe('Smooth Async UI Core Primitives (8.4.0)', () => {
   it('KEEP_ALIVE_INCLUDE strictly excludes every meta.remountOn and ephemeral auth/embed view', () => {
     expect(KEEP_ALIVE_MAX).toBeGreaterThanOrEqual(4)
     expect(KEEP_ALIVE_MAX).toBeLessThanOrEqual(8)
-    expect(KEEP_ALIVE_MAX_DESKTOP).toBe(11)
+    expect(KEEP_ALIVE_MAX_DESKTOP).toBe(12)
     expect(resolveKeepAliveMax(true)).toBe(KEEP_ALIVE_MAX_DESKTOP)
     expect(resolveKeepAliveMax(false)).toBe(KEEP_ALIVE_MAX)
 

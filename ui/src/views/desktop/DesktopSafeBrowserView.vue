@@ -4,33 +4,31 @@
   <v-container fluid class="pa-3 pa-md-5 sb-root" data-testid="desktop-safe-browser-view">
     <!-- Top Header -->
     <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-4">
-      <div class="d-flex align-center ga-3 min-width-0">
-        <span class="sb-header-icon" aria-hidden="true">
-          <v-icon size="20">mdi-shield-lock-outline</v-icon>
-        </span>
-        <div class="min-width-0">
-          <div class="d-flex align-center flex-wrap ga-2">
-            <h1 class="text-h5 font-weight-semibold mb-0">
-              {{ tr('安全浏览器', 'Safe Browser') }}
-            </h1>
-            <v-chip
-              v-if="capabilities?.supported"
-              size="x-small"
-              variant="tonal"
-              color="primary"
-            >
-              {{ capabilities.os === 'macos' ? 'macOS' : 'Windows' }}
-            </v-chip>
-          </div>
-          <p class="text-caption text-medium-emphasis mt-1 mb-0">
-            {{
-              tr(
-                '独立于日常 VPN 运行：为每个工作区锁定专属出口与独立缓存，阻断本地 DNS、WebRTC 与 QUIC 泄漏。',
-                'Independent of daily VPN: pin each isolated workspace to a dedicated Exit with separate storage and DNS/WebRTC/QUIC leak protection.',
-              )
-            }}
-          </p>
+      <div class="min-width-0">
+        <div class="d-flex align-center flex-wrap ga-2">
+          <span class="sb-header-icon" aria-hidden="true">
+            <SfIcon name="safe-browser" :size="17" />
+          </span>
+          <h1 class="text-h5 font-weight-semibold mb-0">
+            {{ tr('安全浏览器', 'Safe Browser') }}
+          </h1>
+          <v-chip
+            v-if="capabilities?.supported"
+            size="x-small"
+            variant="tonal"
+            color="primary"
+          >
+            {{ capabilities.os === 'macos' ? 'macOS' : 'Windows' }}
+          </v-chip>
         </div>
+        <p class="text-caption text-medium-emphasis mt-1 mb-0">
+          {{
+            tr(
+              '独立于日常 VPN 运行：为每个工作区锁定专属出口与独立缓存，阻断本地 DNS、WebRTC 与 QUIC 泄漏。',
+              'Independent of daily VPN: pin each isolated workspace to a dedicated Exit with separate storage and DNS/WebRTC/QUIC leak protection.',
+            )
+          }}
+        </p>
       </div>
 
       <div v-if="capabilities?.supported" class="d-flex align-center ga-2 flex-shrink-0">
@@ -48,6 +46,8 @@
           color="primary"
           variant="flat"
           prepend-icon="mdi-plus"
+          :disabled="reloadLockedAfterReset"
+          data-testid="safe-browser-new-btn"
           @click="openCreateDialog()"
         >
           {{ tr('新建工作区', 'New Workspace') }}
@@ -76,6 +76,21 @@
       @click:close="error = ''"
     >
       {{ error }}
+    </v-alert>
+    <v-alert
+      v-if="reloadLockedAfterReset"
+      type="info"
+      variant="tonal"
+      density="compact"
+      class="mb-3"
+      data-testid="safe-browser-reset-lock-banner"
+    >
+      {{
+        tr(
+          '账号会话已切换，为防止加载旧账号本地工作区数据，已暂停自动读取。请确认当前账号后手动点击“刷新”。',
+          'Account session changed. Automatic workspace loading is paused to avoid displaying previous-account local profiles; click Refresh when ready.',
+        )
+      }}
     </v-alert>
 
     <!-- Unsupported Platform Guard -->
@@ -155,7 +170,7 @@
 
       <!-- Empty State with 1-Click Presets -->
       <div
-        v-if="!loading && profiles.length === 0"
+        v-if="!loading && !reloadLockedAfterReset && profiles.length === 0"
         class="sb-surface sb-empty"
         data-testid="safe-browser-empty"
       >
@@ -243,6 +258,7 @@
                 <span
                   v-if="exitFor(profile.exit_node_id)?.rtt_ms != null"
                   class="sb-rtt mh-tabular ms-1"
+                  :class="exitRttToneClass(exitFor(profile.exit_node_id)?.rtt_ms)"
                 >
                   {{ exitFor(profile.exit_node_id)?.rtt_ms }} ms
                 </span>
@@ -630,19 +646,25 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import SfIcon from '@/components/common/SfIcon.vue'
 import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
+import { usePlatformStore } from '@/stores/platform'
+import { vpnLatencyTier } from '@/utils/latencyTone'
 import {
   deleteSafeBrowserProfile,
   getSafeBrowserCapabilities,
   getSafeBrowserStatus,
+  isSafeBrowserReloadLockedAfterReset,
   listSafeBrowserExits,
   listSafeBrowserProfiles,
+  markSafeBrowserAccountReset,
   probeSafeBrowserExit,
   saveSafeBrowserProfile,
   startSafeBrowserProfile,
   stopSafeBrowserProfile,
+  unlockSafeBrowserAfterManualRefresh,
   type SafeBrowserCapabilities,
   type SafeBrowserColorTag,
   type SafeBrowserEngine,
@@ -733,6 +755,7 @@ const COMMON_LOCALES = [
 const { locale } = useI18n()
 const isZh = computed(() => String(locale.value).startsWith('zh'))
 const tr = (zh: string, en: string) => (isZh.value ? zh : en)
+const platformStore = usePlatformStore()
 
 const { isActive, onActivate, onDeactivate } = useViewActive()
 
@@ -779,6 +802,37 @@ const form = reactive<{
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let cancelActivateRefresh: (() => void) | null = null
 let hasBeenDeactivated = false
+let refreshSeq = 0
+let accountResetSeq = 0
+const reloadLockedAfterReset = ref(isSafeBrowserReloadLockedAfterReset())
+
+function resetAccountScopedState() {
+  accountResetSeq += 1
+  refreshSeq += 1
+  markSafeBrowserAccountReset()
+  reloadLockedAfterReset.value = true
+  stopPolling()
+  exits.value = []
+  profiles.value = []
+  statusMap.value = {}
+  dialogOpen.value = false
+  confirmDeleteTarget.value = null
+  busyProfileId.value = null
+  probingProfileId.value = null
+  notice.value = ''
+  error.value = ''
+}
+
+watch(
+  () => platformStore.accountEpoch,
+  (nextEpoch, prevEpoch) => {
+    if (prevEpoch !== undefined && nextEpoch !== prevEpoch) {
+      // Clear local view state and persist module-level lock across KeepAlive
+      // unmount/remount so unpartitioned disk profiles are never auto-reloaded.
+      resetAccountScopedState()
+    }
+  },
+)
 
 const runningCount = computed(
   () => Object.values(statusMap.value).filter((s) => s.state === 'running').length,
@@ -950,6 +1004,14 @@ function onExitChanged(exitId: string) {
   }
 }
 
+function exitRttToneClass(ms?: number | null): string {
+  const tier = vpnLatencyTier(ms)
+  if (tier === 'good') return 'sb-rtt--good'
+  if (tier === 'mid') return 'sb-rtt--mid'
+  if (tier === 'warn') return 'sb-rtt--warn'
+  return ''
+}
+
 function openCreateDialog(preset?: WorkspacePreset) {
   error.value = ''
   form.id = null
@@ -1081,8 +1143,11 @@ async function handleProbeExit(profile: SafeBrowserProfile) {
 
 async function pollStatuses() {
   if (!capabilities.value?.supported) return
+  const reqReset = accountResetSeq
+  const reqEpoch = platformStore.accountEpoch
   try {
     const statuses = await getSafeBrowserStatus()
+    if (reqReset !== accountResetSeq || reqEpoch !== platformStore.accountEpoch) return
     const next: Record<string, SafeBrowserRuntimeStatus> = {}
     for (const s of statuses) {
       next[s.profile_id] = s
@@ -1113,18 +1178,33 @@ function stopPolling() {
 }
 
 async function refreshAll(forceCaps = false) {
+  if (forceCaps) {
+    unlockSafeBrowserAfterManualRefresh()
+    reloadLockedAfterReset.value = false
+  }
+  const locked = isSafeBrowserReloadLockedAfterReset()
+  reloadLockedAfterReset.value = locked
+  const mySeq = ++refreshSeq
+  const reqReset = accountResetSeq
+  const reqEpoch = platformStore.accountEpoch
   loading.value = true
   error.value = ''
   try {
     const caps = await getSafeBrowserCapabilities(forceCaps)
+    if (mySeq !== refreshSeq || reqReset !== accountResetSeq || reqEpoch !== platformStore.accountEpoch) {
+      return
+    }
     capabilities.value = caps
-    if (!caps.supported) return
+    if (!caps.supported || locked) return
 
     const [exitList, profList, statuses] = await Promise.all([
       listSafeBrowserExits().catch(() => [] as SafeBrowserExitInfo[]),
       listSafeBrowserProfiles(),
       getSafeBrowserStatus().catch(() => [] as SafeBrowserRuntimeStatus[]),
     ])
+    if (mySeq !== refreshSeq || reqReset !== accountResetSeq || reqEpoch !== platformStore.accountEpoch) {
+      return
+    }
     exits.value = exitList
     profiles.value = profList
     const next: Record<string, SafeBrowserRuntimeStatus> = {}
@@ -1136,9 +1216,14 @@ async function refreshAll(forceCaps = false) {
       ensurePolling()
     }
   } catch (e) {
+    if (mySeq !== refreshSeq || reqReset !== accountResetSeq || reqEpoch !== platformStore.accountEpoch) {
+      return
+    }
     error.value = extractError(e)
   } finally {
-    loading.value = false
+    if (mySeq === refreshSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -1166,10 +1251,14 @@ onDeactivate(() => {
 })
 
 onMounted(() => {
+  window.addEventListener('mh:account-cleared', resetAccountScopedState)
+  window.addEventListener('mh:session-ended', resetAccountScopedState)
   void refreshAll(false)
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('mh:account-cleared', resetAccountScopedState)
+  window.removeEventListener('mh:session-ended', resetAccountScopedState)
   stopPolling()
   if (cancelActivateRefresh) {
     cancelActivateRefresh()
@@ -1184,15 +1273,15 @@ onBeforeUnmount(() => {
 }
 
 .sb-header-icon {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 1px solid var(--mh-hairline);
-  background: rgb(var(--v-theme-surface));
-  color: rgb(var(--v-theme-on-surface));
+  background: rgba(var(--v-theme-on-surface), 0.045);
+  color: rgba(var(--v-theme-on-surface), 0.78);
   flex-shrink: 0;
 }
 
@@ -1335,7 +1424,17 @@ onBeforeUnmount(() => {
 
 .sb-rtt {
   font-size: 0.72rem;
+  font-weight: 600;
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+.sb-rtt--good {
+  color: rgb(var(--v-theme-success));
+}
+.sb-rtt--mid {
+  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
+}
+.sb-rtt--warn {
+  color: rgb(var(--v-theme-warning));
 }
 
 .sb-live-panel {

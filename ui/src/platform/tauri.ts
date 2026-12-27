@@ -163,6 +163,10 @@ function normalizeQuickDropSendResponse(
     ok: typeof raw?.ok === 'boolean' ? raw.ok : status !== 'failed' && status !== 'rejected',
     requires_receiver_consent:
       typeof raw?.requires_receiver_consent === 'boolean' ? raw.requires_receiver_consent : undefined,
+    cross_account:
+      typeof raw?.cross_account === 'boolean' ? raw.cross_account : undefined,
+    superadmin_auto_accept:
+      typeof raw?.superadmin_auto_accept === 'boolean' ? raw.superadmin_auto_accept : undefined,
     target_online: typeof raw?.target_online === 'boolean' ? raw.target_online : undefined,
     error: typeof raw?.error === 'string' ? raw.error : null,
   }

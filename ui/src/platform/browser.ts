@@ -28,7 +28,9 @@ import type {
   PortForwardCreateRequest,
   PortForwardItem,
   PowerCommandResponse,
+  QuickDropAccountSettings,
   QuickDropConfig,
+  QuickDropResolveRecipientResponse,
   QuickDropSendRequest,
   QuickDropSendResponse,
   RouterLanPolicyResponse,
@@ -137,6 +139,12 @@ function normalizeQuickDropSendResponse(
     requires_receiver_consent:
       typeof rawResp?.requires_receiver_consent === 'boolean'
         ? rawResp.requires_receiver_consent
+        : undefined,
+    cross_account:
+      typeof rawResp?.cross_account === 'boolean' ? rawResp.cross_account : undefined,
+    superadmin_auto_accept:
+      typeof rawResp?.superadmin_auto_accept === 'boolean'
+        ? rawResp.superadmin_auto_accept
         : undefined,
     target_online:
       typeof rawResp?.target_online === 'boolean' ? rawResp.target_online : undefined,
@@ -1077,6 +1085,7 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
         return safeJsonRead<QuickDropConfig>(BROWSER_QUICKDROP_CFG_KEY, {
           download_dir: '~/Downloads/MeshHarbor-Drops/',
           auto_accept_own_devices: true,
+          accept_cross_account_from: 'anyone_with_confirm',
           max_file_bytes: 536_870_912,
           pending_requests: [],
         })
@@ -1086,6 +1095,47 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
         const next: QuickDropConfig = { ...cur, ...patch }
         safeJsonWrite(BROWSER_QUICKDROP_CFG_KEY, next)
         return next
+      },
+      async resolveQuickDropRecipient(
+        recipientAccount: string,
+      ): Promise<QuickDropResolveRecipientResponse> {
+        const reqGen = accountGeneration
+        const clean = recipientAccount.trim()
+        if (!clean) {
+          throw new Error('Recipient account cannot be empty')
+        }
+        const res = await api.post<QuickDropResolveRecipientResponse>(
+          '/account/quick-drop/resolve-recipient',
+          { recipient_account: clean },
+        )
+        assertAccountGenerationActive(reqGen)
+        return {
+          recipient_user_id: String(res?.recipient_user_id ?? ''),
+          recipient_label: String(res?.recipient_label ?? clean),
+          devices: Array.isArray(res?.devices) ? res.devices : [],
+        }
+      },
+      async getQuickDropAccountSettings(): Promise<QuickDropAccountSettings> {
+        const res = await api.get<QuickDropAccountSettings>('/account/quick-drop/settings')
+        const raw = res?.accept_cross_account_from
+        const normalized =
+          raw === 'none' || raw === 'shared_contacts' || raw === 'anyone_with_confirm'
+            ? raw
+            : 'anyone_with_confirm'
+        return { accept_cross_account_from: normalized }
+      },
+      async saveQuickDropAccountSettings(
+        settings: QuickDropAccountSettings,
+      ): Promise<QuickDropAccountSettings> {
+        const reqGen = accountGeneration
+        const res = await api.put<QuickDropAccountSettings>('/account/quick-drop/settings', {
+          accept_cross_account_from: settings.accept_cross_account_from,
+        })
+        assertAccountGenerationActive(reqGen)
+        return {
+          accept_cross_account_from:
+            res?.accept_cross_account_from ?? settings.accept_cross_account_from,
+        }
       },
       async sendQuickDrop(req: QuickDropSendRequest): Promise<QuickDropSendResponse> {
         const reqGen = accountGeneration

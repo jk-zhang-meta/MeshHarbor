@@ -1927,7 +1927,9 @@
       "label": "语言"
     },
     "nav": {
+      "account": "账号",
       "accounts": "账号管理",
+      "safeBrowser": "安全浏览器",
       "myDevices": "我的设备与分享",
       "deviceShares": "设备分享",
       "accountApprovals": "账号审批",

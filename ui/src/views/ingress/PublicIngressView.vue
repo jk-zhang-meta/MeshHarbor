@@ -310,6 +310,23 @@
               <span>{{ accessGateLabel(item.access_mode) }}</span>
             </span>
 
+            <!-- Designated External Accounts Badge (Account mode only) -->
+            <span
+              v-if="item.access_mode === 'account' && (item.allowed_accounts?.length ?? 0) > 0"
+              class="ingress-badge ingress-badge--neutral mh-tabular"
+              :title="(item.allowed_accounts ?? []).map((a) => `${a.username} (${a.email_hint})`).join(', ')"
+              :data-testid="`ingress-allowed-accounts-badge-${item.id}`"
+            >
+              <v-icon size="12">mdi-account-check-outline</v-icon>
+              <span>
+                {{
+                  isZhLocale
+                    ? `+${item.allowed_accounts?.length} 指定账号`
+                    : `+${item.allowed_accounts?.length} accounts`
+                }}
+              </span>
+            </span>
+
             <!-- IP Allowlist Badge -->
             <span
               v-if="item.ip_allowlist.length > 0"
@@ -542,7 +559,7 @@
         <div class="ingress-chain-bar" :data-testid="`ingress-chain-${item.id}`">
           <div class="ingress-chain-hops">
             <span class="ingress-hop-pill ingress-hop-pill--public">
-              <span aria-hidden="true">🌐</span>
+              <v-icon size="13" aria-hidden="true">mdi-earth</v-icon>
               <span>{{ t('mh.ingress.chain.publicHttps') }}</span>
             </span>
 
@@ -567,7 +584,7 @@
                 :class="item.edge_online ? 'ingress-mini-dot--on' : 'ingress-mini-dot--off'"
                 aria-hidden="true"
               />
-              <span aria-hidden="true">🛡️</span>
+              <v-icon size="13" aria-hidden="true">mdi-shield-outline</v-icon>
               <span class="font-weight-medium">
                 {{
                   isPlatformPoolRoute(item)
@@ -608,7 +625,7 @@
                 :class="item.target_device_online ? 'ingress-mini-dot--on' : 'ingress-mini-dot--off'"
                 aria-hidden="true"
               />
-              <span aria-hidden="true">🔒</span>
+              <v-icon size="13" aria-hidden="true">mdi-lock-outline</v-icon>
               <span class="font-weight-medium">{{ item.target_device_display_name || item.target_device_name }}</span>
               <span class="text-medium-emphasis">·</span>
               <span class="mh-mono">{{ item.target_summary }}</span>
@@ -1141,7 +1158,7 @@
                   data-testid="ingress-gen-password"
                   @click="onGeneratePassword"
                 >
-                  <span aria-hidden="true">🎲</span>
+                  <v-icon size="13">mdi-key-variant</v-icon>
                   <span>{{ t('mh.ingress.drawer.generatePassword') }}</span>
                 </button>
                 <button
@@ -1162,6 +1179,79 @@
                     }}
                   </span>
                 </button>
+              </div>
+            </div>
+
+            <!-- Designated External Account Allowlist when access_mode === 'account' -->
+            <div
+              v-if="form.access_mode === 'account'"
+              class="ingress-accounts-box mb-3"
+              data-testid="ingress-allowed-accounts-box"
+            >
+              <div class="d-flex align-center justify-space-between ga-2 mb-2">
+                <span class="ingress-field-label mb-0">
+                  {{ isZhLocale ? '指定可访问的 MeshHarbor 账号' : 'Designated MeshHarbor Accounts' }}
+                </span>
+                <span class="text-caption text-medium-emphasis mh-tabular">
+                  {{ form.allowed_accounts.length }} / {{ MAX_INGRESS_ALLOWED_ACCOUNTS }}
+                </span>
+              </div>
+
+              <div class="d-flex align-center ga-2 mb-2">
+                <v-text-field
+                  v-model="allowedAccountInput"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  :disabled="form.allowed_accounts.length >= MAX_INGRESS_ALLOWED_ACCOUNTS"
+                  :placeholder="isZhLocale ? '输入用户名或邮箱（如 alice 或 bob@example.com）' : 'Username or email (e.g. alice or bob@example.com)'"
+                  data-testid="ingress-allowed-account-input"
+                  @keydown.enter.prevent="addAllowedAccount"
+                />
+                <v-btn
+                  size="small"
+                  color="primary"
+                  variant="tonal"
+                  :disabled="!allowedAccountInput.trim() || form.allowed_accounts.length >= MAX_INGRESS_ALLOWED_ACCOUNTS"
+                  data-testid="ingress-allowed-account-add"
+                  @click="addAllowedAccount"
+                >
+                  {{ isZhLocale ? '添加' : 'Add' }}
+                </v-btn>
+              </div>
+
+              <div v-if="allowedAccountNotice" class="text-caption text-warning mb-2">
+                {{ allowedAccountNotice }}
+              </div>
+
+              <div
+                v-if="form.allowed_accounts.length > 0"
+                class="d-flex flex-wrap ga-1 mb-2"
+                data-testid="ingress-allowed-accounts-list"
+              >
+                <v-chip
+                  v-for="(acct, idx) in form.allowed_accounts"
+                  :key="acct.query.toLowerCase()"
+                  size="small"
+                  variant="tonal"
+                  color="primary"
+                  closable
+                  :data-testid="`ingress-allowed-account-chip-${idx}`"
+                  @click:close="removeAllowedAccount(idx)"
+                >
+                  <span class="font-weight-medium">{{ acct.username || acct.query }}</span>
+                  <span v-if="acct.email_hint" class="text-caption opacity-75 ml-1">
+                    · {{ acct.email_hint }}
+                  </span>
+                </v-chip>
+              </div>
+
+              <div class="text-caption text-medium-emphasis">
+                {{
+                  isZhLocale
+                    ? '服务所有者、组织成员及平台超管始终可访问；已添加的外部账号登录 MeshHarbor 后免密直达，移除后权限立即撤销。'
+                    : 'Owner, organization members, and superadmins always have access. Added external accounts access directly when signed in without a password; removing revokes access immediately.'
+                }}
               </div>
             </div>
 
@@ -1310,6 +1400,7 @@ import ForwardsView from '@/views/network/ForwardsView.vue'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAgentStore } from '@/stores/agents'
 import {
+  MAX_INGRESS_ALLOWED_ACCOUNTS,
   PLATFORM_EDGE_AGENT_ID,
   PUBLIC_INGRESS_EXPIRY_PRESETS,
   PUBLIC_INGRESS_PRESETS,
@@ -1322,6 +1413,7 @@ import {
   validateIngressSlug,
   type CreatePublicIngressRouteRequest,
   type PublicIngressAccessMode,
+  type PublicIngressAllowedAccount,
   type PublicIngressDeviceOption,
   type PublicIngressEdgeOption,
   type PublicIngressExpiryPreset,
@@ -1350,7 +1442,8 @@ type ExpirySelectionId = 'keep' | PublicIngressExpiryPreset['id']
 
 const MAX_RATE_LIMIT_RPM = 60_000
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const isZhLocale = computed(() => String(locale.value).startsWith('zh'))
 const { xs } = useDisplay()
 const route = useRoute()
 const router = useRouter()
@@ -1427,6 +1520,15 @@ const validationAttempted = ref(false)
 const deleteDialogOpen = ref(false)
 const pendingDeleteRoute = ref<PublicIngressRoute | null>(null)
 
+interface AllowedAccountDraftChip {
+  query: string
+  username?: string
+  email_hint?: string
+}
+
+const allowedAccountInput = ref('')
+const allowedAccountNotice = ref('')
+
 const form = reactive<{
   target_agent_id: string
   target_kind: TargetKind
@@ -1443,6 +1545,7 @@ const form = reactive<{
   strip_prefix: boolean
   access_mode: PublicIngressAccessMode
   password: string
+  allowed_accounts: AllowedAccountDraftChip[]
   ip_allowlist: string[]
   rate_limit_rpm: number
 }>({
@@ -1461,9 +1564,54 @@ const form = reactive<{
   strip_prefix: true,
   access_mode: 'password',
   password: '',
+  allowed_accounts: [],
   ip_allowlist: [],
   rate_limit_rpm: 600,
 })
+
+function addAllowedAccount() {
+  allowedAccountNotice.value = ''
+  const rawTokens = allowedAccountInput.value
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (rawTokens.length === 0) return
+
+  const seen = new Set(form.allowed_accounts.map((a) => a.query.toLowerCase()))
+  const next = [...form.allowed_accounts]
+  for (const token of rawTokens) {
+    if (next.length >= MAX_INGRESS_ALLOWED_ACCOUNTS) {
+      allowedAccountNotice.value = isZhLocale.value
+        ? `最多可添加 ${MAX_INGRESS_ALLOWED_ACCOUNTS} 个外部账号`
+        : `Up to ${MAX_INGRESS_ALLOWED_ACCOUNTS} external accounts allowed`
+      break
+    }
+    const key = token.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    next.push({ query: token })
+  }
+  form.allowed_accounts = next
+  allowedAccountInput.value = ''
+}
+
+function removeAllowedAccount(idx: number) {
+  allowedAccountNotice.value = ''
+  form.allowed_accounts = form.allowed_accounts.filter((_, i) => i !== idx)
+}
+
+function hydrateAllowedAccountChips(
+  accounts?: readonly PublicIngressAllowedAccount[] | null,
+): AllowedAccountDraftChip[] {
+  if (!Array.isArray(accounts)) return []
+  return accounts
+    .map((a) => ({
+      query: (a.username || a.user_id || '').trim(),
+      username: a.username,
+      email_hint: a.email_hint,
+    }))
+    .filter((a) => Boolean(a.query))
+}
 
 const filterPills = computed(() => {
   const all = store.routes.length
@@ -1965,6 +2113,9 @@ function resetDrawerState() {
   form.strip_prefix = true
   form.access_mode = 'password'
   form.password = ''
+  form.allowed_accounts = []
+  allowedAccountInput.value = ''
+  allowedAccountNotice.value = ''
   form.ip_allowlist = []
   form.rate_limit_rpm = 600
   deleteDialogOpen.value = false
@@ -2013,6 +2164,9 @@ function openCreateDrawer(opts?: { deviceId?: string; presetId?: string }) {
   form.strip_prefix = preset.stripPrefix
   form.access_mode = 'password'
   form.password = generateStrongPassphrase()
+  form.allowed_accounts = []
+  allowedAccountInput.value = ''
+  allowedAccountNotice.value = ''
   form.ip_allowlist = []
   form.rate_limit_rpm = 600
 
@@ -2066,6 +2220,9 @@ function openEditDrawer(item: PublicIngressRoute) {
   form.strip_prefix = item.strip_prefix
   form.access_mode = item.access_mode
   form.password = ''
+  form.allowed_accounts = hydrateAllowedAccountChips(item.allowed_accounts)
+  allowedAccountInput.value = ''
+  allowedAccountNotice.value = ''
   form.ip_allowlist = [...(item.ip_allowlist || [])]
   form.rate_limit_rpm = item.rate_limit_rpm ?? 600
 
@@ -2128,6 +2285,9 @@ function buildTargetPayload(): { target: PublicIngressTarget; listenPort: number
 }
 
 async function submitDrawer() {
+  if (form.access_mode === 'account' && allowedAccountInput.value.trim()) {
+    addAllowedAccount()
+  }
   validationAttempted.value = true
   drawerError.value = null
   if (!store.scopeReady) return
@@ -2186,6 +2346,14 @@ async function submitDrawer() {
       if (form.access_mode === 'password' && form.password.trim()) {
         payload.password = form.password.trim()
       }
+      if (form.access_mode === 'account') {
+        const nextAllowed = form.allowed_accounts.map((a) => a.query.trim()).filter(Boolean)
+        const origAllowed = hydrateAllowedAccountChips(orig.allowed_accounts).map((a) => a.query)
+        const modeJustSwitchedToAccount = orig.access_mode !== 'account' && nextAllowed.length > 0
+        if (modeJustSwitchedToAccount || !stringArraysEqual(nextAllowed, origAllowed)) {
+          payload.allowed_accounts = nextAllowed
+        }
+      }
       if (!stringArraysEqual(form.ip_allowlist, orig.ip_allowlist || [])) {
         payload.ip_allowlist = [...form.ip_allowlist]
       }
@@ -2225,6 +2393,9 @@ async function submitDrawer() {
         strip_prefix: form.strip_prefix,
         access_mode: form.access_mode,
         password: form.access_mode === 'password' ? form.password.trim() : null,
+        ...(form.access_mode === 'account' && form.allowed_accounts.length > 0
+          ? { allowed_accounts: form.allowed_accounts.map((a) => a.query.trim()).filter(Boolean) }
+          : {}),
         ip_allowlist: [...form.ip_allowlist],
         rate_limit_rpm: rateLimit,
         enabled: true,
@@ -3246,6 +3417,13 @@ onUnmounted(() => {
   border-radius: 10px;
   border: 1px solid rgba(var(--v-theme-warning), 0.28);
   background: rgba(var(--v-theme-warning), 0.05);
+}
+
+.ingress-accounts-box {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(var(--v-theme-primary), 0.26);
+  background: rgba(var(--v-theme-primary), 0.045);
 }
 
 .ingress-drawer-foot {

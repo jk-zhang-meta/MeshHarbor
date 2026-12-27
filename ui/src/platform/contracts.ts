@@ -334,7 +334,26 @@ export const DEFAULT_GAME_BOOST_PRESETS: readonly VpnGamePreset[] = [
   { id: 'custom', name: 'Custom Game', processes: [], bypass_domains: [] },
 ] as const
 
-// ── 1.4 Cross-Platform Quick Drop (M9) ─────────────────────────────────────
+// ── 1.4 Cross-Platform Quick Drop (M9 + 8.6.0 Cross-Account "隔空传书") ────
+
+export type CrossAccountDropPolicy = 'none' | 'shared_contacts' | 'anyone_with_confirm'
+
+export interface QuickDropRecipientDevice {
+  device_id: string
+  display_name: string
+  os_kind: string
+  online: boolean
+}
+
+export interface QuickDropResolveRecipientResponse {
+  recipient_user_id: string
+  recipient_label: string
+  devices: QuickDropRecipientDevice[]
+}
+
+export interface QuickDropAccountSettings {
+  accept_cross_account_from: CrossAccountDropPolicy
+}
 
 export interface QuickDropPendingRequest {
   transfer_id: string
@@ -342,6 +361,9 @@ export interface QuickDropPendingRequest {
   sender_device_name: string
   target_device_id?: string | null
   sender_email?: string | null
+  sender_label?: string | null
+  cross_account?: boolean
+  superadmin_auto_accept?: boolean
   is_shared_device: boolean
   kind: 'text' | 'file'
   file_name?: string | null
@@ -354,6 +376,7 @@ export interface QuickDropPendingRequest {
 export interface QuickDropConfig {
   download_dir: string
   auto_accept_own_devices: boolean
+  accept_cross_account_from?: CrossAccountDropPolicy
   max_file_bytes: number
   pending_requests: QuickDropPendingRequest[]
 }
@@ -378,6 +401,8 @@ export interface QuickDropSendResponse {
   bytes_sent?: number
   ok?: boolean
   requires_receiver_consent?: boolean
+  cross_account?: boolean
+  superadmin_auto_accept?: boolean
   target_online?: boolean
   error?: string | null
 }
@@ -912,7 +937,16 @@ export interface PlatformAdapter {
 
   readonly transfers: {
     getQuickDropConfig(): Promise<QuickDropConfig>
-    saveQuickDropConfig(patch: Partial<Pick<QuickDropConfig, 'download_dir' | 'auto_accept_own_devices'>>): Promise<QuickDropConfig>
+    saveQuickDropConfig(
+      patch: Partial<
+        Pick<QuickDropConfig, 'download_dir' | 'auto_accept_own_devices' | 'accept_cross_account_from'>
+      >,
+    ): Promise<QuickDropConfig>
+    resolveQuickDropRecipient?(recipientAccount: string): Promise<QuickDropResolveRecipientResponse>
+    getQuickDropAccountSettings?(): Promise<QuickDropAccountSettings>
+    saveQuickDropAccountSettings?(
+      settings: QuickDropAccountSettings,
+    ): Promise<QuickDropAccountSettings>
     sendQuickDrop(req: QuickDropSendRequest): Promise<QuickDropSendResponse>
     getQuickDropStatus?(
       transferId: string,

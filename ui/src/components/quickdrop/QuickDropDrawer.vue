@@ -5,14 +5,16 @@
     <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
       <div>
         <div class="d-flex align-center ga-2">
-          <v-icon color="primary">mdi-send-circle-outline</v-icon>
+          <span class="qd-header-icon" aria-hidden="true">
+            <SfIcon name="quickdrop" :size="17" />
+          </span>
           <h2 class="text-h6 mb-0">{{ t('mh.quickDrop.title') }}</h2>
         </div>
         <p class="text-caption text-medium-emphasis mt-1 mb-0">
           {{ t('mh.quickDrop.subtitle') }}
         </p>
       </div>
-      <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" @click="loadConfig">
+      <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" @click="loadConfig(true)">
         {{ t('common.refresh') }}
       </v-btn>
     </div>
@@ -24,16 +26,16 @@
       {{ notice }}
     </v-alert>
 
-    <!-- Pending Shared-Device Incoming Drops Requiring Receiver Confirmation -->
+    <!-- Pending Incoming Drops (Shared-Device & Cross-Account "隔空传书") -->
     <v-card
       v-if="(config.pending_requests ?? []).length > 0"
       variant="outlined"
-      color="warning"
-      class="pa-3 mb-4"
+      class="pa-3 mb-4 qd-pending-card"
       data-testid="quickdrop-pending-card"
     >
-      <div class="text-subtitle-2 font-weight-semibold mb-2">
-        {{ t('mh.quickDrop.pendingTitle') }}
+      <div class="d-flex align-center ga-2 text-subtitle-2 font-weight-semibold mb-2">
+        <span class="qd-pending-dot" aria-hidden="true" />
+        <span>{{ t('mh.quickDrop.pendingTitle') }}</span>
       </div>
       <div
         v-for="req in (config.pending_requests ?? [])"
@@ -41,15 +43,41 @@
         class="d-flex align-center justify-space-between flex-wrap ga-2 py-2 border-t"
         :data-testid="`quickdrop-pending-${req.transfer_id}`"
       >
-        <div>
-          <div class="text-body-2 font-weight-medium">
-            {{ req.sender_device_name }} → {{ req.file_name || req.text_preview || req.kind }}
+        <div class="min-width-0">
+          <div class="d-flex align-center flex-wrap ga-2">
+            <span class="text-body-2 font-weight-medium">
+              {{ req.sender_label || req.sender_device_name }} → {{ req.file_name || req.text_preview || req.kind }}
+            </span>
+            <v-chip
+              v-if="req.cross_account"
+              size="x-small"
+              variant="tonal"
+              color="primary"
+              :data-testid="`quickdrop-pending-cross-badge-${req.transfer_id}`"
+            >
+              {{ tr('跨账号 · 隔空传书', 'Cross-Account') }}
+            </v-chip>
+            <v-chip
+              v-if="req.superadmin_auto_accept"
+              size="x-small"
+              variant="tonal"
+              color="success"
+              :data-testid="`quickdrop-pending-superadmin-badge-${req.transfer_id}`"
+            >
+              {{ tr('管理员直达', 'Auto-accepted by Superadmin') }}
+            </v-chip>
           </div>
           <div class="text-caption text-medium-emphasis mh-tabular">
-            {{ formatBytes(req.bytes_total) }} · {{ req.is_shared_device ? t('mh.quickDrop.sharedOrigin') : t('mh.quickDrop.ownOrigin') }}
+            {{ formatBytes(req.bytes_total) }} ·
+            <template v-if="req.cross_account">
+              {{ req.sender_device_name }}
+            </template>
+            <template v-else>
+              {{ req.is_shared_device ? t('mh.quickDrop.sharedOrigin') : t('mh.quickDrop.ownOrigin') }}
+            </template>
           </div>
         </div>
-        <div class="d-flex ga-2">
+        <div v-if="!req.superadmin_auto_accept" class="d-flex ga-2 flex-shrink-0">
           <v-btn
             size="x-small"
             variant="outlined"
@@ -76,11 +104,32 @@
       <!-- Send File / Text Card -->
       <v-col cols="12" lg="7">
         <v-card variant="outlined" class="pa-4">
-          <div class="text-subtitle-2 font-weight-semibold mb-3">
-            {{ t('mh.quickDrop.sendTitle') }}
+          <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+            <span class="text-subtitle-2 font-weight-semibold">
+              {{ t('mh.quickDrop.sendTitle') }}
+            </span>
+            <v-btn-toggle
+              v-if="supportsCrossAccountLookup"
+              v-model="sendMode"
+              mandatory
+              density="compact"
+              variant="outlined"
+              divided
+              class="mh-segmented"
+              data-testid="quickdrop-mode-toggle"
+            >
+              <v-btn value="own" size="x-small" data-testid="quickdrop-mode-own">
+                {{ tr('我的设备', 'My Devices') }}
+              </v-btn>
+              <v-btn value="cross" size="x-small" data-testid="quickdrop-mode-cross">
+                {{ tr('发给他人账号', 'Send to Account') }}
+              </v-btn>
+            </v-btn-toggle>
           </div>
 
+          <!-- Mode A: Own & Shared Devices -->
           <v-select
+            v-if="!supportsCrossAccountLookup || sendMode === 'own'"
             v-model="targetDeviceId"
             :items="targetItems"
             item-title="title"
@@ -91,6 +140,87 @@
             class="mb-3"
             data-testid="quickdrop-target-select"
           />
+
+          <!-- Mode B: Cross-Account ("隔空传书") Safe Recipient Lookup -->
+          <div v-else class="qd-cross-panel mb-3" data-testid="quickdrop-cross-panel">
+            <div class="d-flex align-center ga-2 mb-2">
+              <v-text-field
+                v-model="recipientAccountInput"
+                density="compact"
+                variant="outlined"
+                hide-details
+                :label="tr('对方 MeshHarbor 账号（用户名或邮箱）', 'Recipient Account (username or email)')"
+                :placeholder="tr('例如：alice 或 alice@example.com', 'e.g. alice or alice@example.com')"
+                data-testid="quickdrop-recipient-input"
+                @keydown.enter.prevent="lookupRecipient"
+              />
+              <v-btn
+                size="small"
+                color="primary"
+                variant="tonal"
+                :loading="lookingUpRecipient"
+                :disabled="!recipientAccountInput.trim() || lookingUpRecipient"
+                data-testid="quickdrop-recipient-lookup-btn"
+                @click="lookupRecipient"
+              >
+                {{ tr('查找设备', 'Lookup') }}
+              </v-btn>
+            </div>
+
+            <v-alert
+              v-if="lookupError"
+              type="warning"
+              variant="tonal"
+              density="compact"
+              class="mb-2"
+              data-testid="quickdrop-recipient-error"
+            >
+              {{ lookupError }}
+            </v-alert>
+
+            <div v-if="resolvedRecipient" class="qd-recipient-card" data-testid="quickdrop-recipient-result">
+              <div class="d-flex align-center justify-space-between ga-2 mb-2">
+                <span class="text-caption font-weight-semibold">
+                  {{ resolvedRecipient.recipient_label }}
+                </span>
+                <span class="text-caption text-medium-emphasis mh-tabular">
+                  {{ tr(`${resolvedRecipient.devices.length} 台在线设备`, `${resolvedRecipient.devices.length} online`) }}
+                </span>
+              </div>
+              <div v-if="resolvedRecipient.devices.length > 0" class="qd-recipient-devices">
+                <button
+                  v-for="dev in resolvedRecipient.devices"
+                  :key="dev.device_id"
+                  type="button"
+                  class="qd-recipient-device-btn"
+                  :class="{ 'is-selected': selectedCrossDeviceId === dev.device_id }"
+                  :disabled="!dev.online"
+                  :data-testid="`quickdrop-recipient-device-${dev.device_id}`"
+                  @click="selectedCrossDeviceId = dev.device_id"
+                >
+                  <span
+                    class="qd-online-dot"
+                    :class="{ 'is-offline': !dev.online }"
+                    aria-hidden="true"
+                  />
+                  <span class="text-body-2 font-weight-medium text-truncate">{{ dev.display_name }}</span>
+                  <span class="qd-os-pill">{{ formatOsKind(dev.os_kind) }}</span>
+                </button>
+              </div>
+              <div v-else class="text-caption text-medium-emphasis">
+                {{ tr('该账号当前暂无可接收的在线设备。', 'No eligible online devices available for this account.') }}
+              </div>
+            </div>
+
+            <div class="text-caption text-medium-emphasis mt-2">
+              {{
+                tr(
+                  '仅显示对方在线设备名称与系统类型，不暴露 IP 或内网地址；发送后需对方手动确认接收。',
+                  'Shows only online device names and OS types—never IPs or hostnames. Recipient must confirm unless sent by a platform superadmin.',
+                )
+              }}
+            </div>
+          </div>
 
           <v-btn-toggle
             v-model="sendKind"
@@ -198,14 +328,38 @@
             :label="t('mh.quickDrop.autoAcceptOwn')"
             data-testid="quickdrop-auto-accept-switch"
           />
+          <v-select
+            v-if="supportsCrossAccountPolicy"
+            :model-value="crossAccountPolicyLoaded ? crossAccountPolicy : null"
+            :items="crossAccountPolicyItems"
+            item-title="title"
+            item-value="value"
+            density="compact"
+            variant="outlined"
+            hide-details
+            :disabled="!crossAccountPolicyLoaded || savingConfig"
+            :placeholder="tr('正在读取云端策略…', 'Loading server policy…')"
+            :label="tr('跨账号接收策略（隔空传书）', 'Cross-Account Receive Policy')"
+            class="mt-3"
+            data-testid="quickdrop-cross-policy-select"
+            @update:model-value="(v: CrossAccountDropPolicy | null) => { if (v) crossAccountPolicy = v }"
+          />
           <p class="text-caption text-medium-emphasis mt-2 mb-3">
             {{ t('mh.quickDrop.receiverPolicyNote') }}
           </p>
           <div class="d-flex ga-2">
-            <v-btn size="small" variant="outlined" @click="pickDir">
+            <v-btn size="small" variant="outlined" :disabled="savingConfig" @click="pickDir">
               {{ t('mh.quickDrop.browseDir') }}
             </v-btn>
-            <v-btn size="small" color="primary" variant="tonal" data-testid="quickdrop-save-cfg-btn" @click="saveConfig">
+            <v-btn
+              size="small"
+              color="primary"
+              variant="tonal"
+              :loading="savingConfig"
+              :disabled="savingConfig"
+              data-testid="quickdrop-save-cfg-btn"
+              @click="saveConfig"
+            >
               {{ t('common.save') }}
             </v-btn>
           </div>
@@ -220,11 +374,14 @@ import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, shal
 import { useI18n } from 'vue-i18n'
 import { fetchSwr, setCachedResource } from '@/composables/useAsyncResource'
 import { scheduleAfterPaint } from '@/composables/useKeepAliveState'
+import SfIcon from '@/components/common/SfIcon.vue'
 import {
   getPlatformAdapter,
   isTauriRuntime,
+  type CrossAccountDropPolicy,
   type QuickDropConfig,
   type QuickDropPendingRequest,
+  type QuickDropResolveRecipientResponse,
   type UnsubscribeFn,
 } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
@@ -261,13 +418,21 @@ const props = withDefaults(
   { targets: () => [], initialTargetId: null },
 )
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const isZh = computed(() => String(locale.value).startsWith('zh'))
+const tr = (zh: string, en: string) => (isZh.value ? zh : en)
 const platformStore = usePlatformStore()
+
+function normalizeCrossAccountPolicy(raw?: string | null): CrossAccountDropPolicy {
+  if (raw === 'none' || raw === 'shared_contacts' || raw === 'anyone_with_confirm') return raw
+  return 'anyone_with_confirm'
+}
 
 function defaultQuickDropConfig(): QuickDropConfig {
   return {
     download_dir: '',
     auto_accept_own_devices: false,
+    accept_cross_account_from: 'anyone_with_confirm',
     max_file_bytes: MAX_QUICKDROP_BYTES,
     pending_requests: [],
   }
@@ -278,9 +443,41 @@ function isAuthenticatedCloudSession(session: string): boolean {
 }
 
 const config = ref<QuickDropConfig>(defaultQuickDropConfig())
+const crossAccountPolicyLoaded = ref(false)
+const crossAccountPolicyDirty = ref(false)
+const savingConfig = ref(false)
+let crossAccountPolicyEditSeq = 0
+const crossAccountPolicy = computed<CrossAccountDropPolicy>({
+  get: () => normalizeCrossAccountPolicy(config.value.accept_cross_account_from),
+  set: (v) => {
+    crossAccountPolicyEditSeq += 1
+    crossAccountPolicyDirty.value = true
+    config.value = { ...config.value, accept_cross_account_from: v }
+  },
+})
+
+const crossAccountPolicyItems = computed<Array<{ value: CrossAccountDropPolicy; title: string }>>(() => [
+  { value: 'none', title: tr('不接收跨账号文件', 'Do not accept (None)') },
+  { value: 'shared_contacts', title: tr('仅接收共享联系人', 'Shared contacts only') },
+  { value: 'anyone_with_confirm', title: tr('任何人（需手动确认）', 'Anyone (manual confirmation)') },
+])
 
 const browserFileInputRef = ref<HTMLInputElement | null>(null)
+const supportsCrossAccountLookup = computed(
+  () => typeof getPlatformAdapter().transfers.resolveQuickDropRecipient === 'function',
+)
+const supportsCrossAccountPolicy = computed(
+  () =>
+    typeof getPlatformAdapter().transfers.getQuickDropAccountSettings === 'function' &&
+    typeof getPlatformAdapter().transfers.saveQuickDropAccountSettings === 'function',
+)
+const sendMode = ref<'own' | 'cross'>('own')
 const targetDeviceId = ref(props.initialTargetId || '')
+const recipientAccountInput = ref('')
+const lookingUpRecipient = ref(false)
+const lookupError = ref('')
+const resolvedRecipient = ref<QuickDropResolveRecipientResponse | null>(null)
+const selectedCrossDeviceId = ref('')
 const sendKind = ref<'file' | 'text'>('file')
 const selectedFile = shallowRef<File | null>(null)
 const selectedFilePath = ref('')
@@ -301,6 +498,7 @@ const notice = ref('')
 let unsubProgress: UnsubscribeFn | null = null
 let accountClearSeq = 0
 let configLoadSeq = 0
+let lookupSeq = 0
 let isMounted = false
 let isViewActive = true
 let bufferedProgressEvent: {
@@ -313,6 +511,7 @@ let lastLoadedAccountEpoch: number | null = null
 function resetAccountState() {
   accountClearSeq += 1
   configLoadSeq += 1
+  lookupSeq += 1
   lastLoadedAccountEpoch = null
   bufferedProgressEvent = null
   selectedFile.value = null
@@ -320,10 +519,20 @@ function resetAccountState() {
   selectedFileName.value = ''
   selectedFileBytes.value = 0
   textBody.value = ''
+  sendMode.value = 'own'
   targetDeviceId.value = ''
+  recipientAccountInput.value = ''
+  lookingUpRecipient.value = false
+  lookupError.value = ''
+  resolvedRecipient.value = null
+  selectedCrossDeviceId.value = ''
   // R4-P1-08: Reset receiver settings AND send mode completely back to clean defaults
   // so a subsequent account NEVER inherits the previous account's unsaved settings!
   sendKind.value = 'file'
+  crossAccountPolicyLoaded.value = false
+  crossAccountPolicyDirty.value = false
+  savingConfig.value = false
+  crossAccountPolicyEditSeq += 1
   config.value = defaultQuickDropConfig()
   activeTransferId.value = null
   activeTransferStatus.value = null
@@ -369,14 +578,83 @@ const targetItems = computed(() =>
   })),
 )
 
+const activeTargetDeviceId = computed(() =>
+  supportsCrossAccountLookup.value && sendMode.value === 'cross'
+    ? selectedCrossDeviceId.value
+    : targetDeviceId.value,
+)
+
 const canSend = computed(() => {
-  if (!targetDeviceId.value) return false
+  if (!activeTargetDeviceId.value) return false
   if (sendKind.value === 'text') return textBody.value.trim().length > 0
   if (getPlatformAdapter().runtime === 'desktop') {
     return Boolean(selectedFilePath.value || selectedFile.value)
   }
   return Boolean(selectedFile.value)
 })
+
+function formatOsKind(raw?: string | null): string {
+  const s = String(raw ?? '').trim().toLowerCase()
+  if (s.includes('mac') || s.includes('darwin')) return 'macOS'
+  if (s.includes('win')) return 'Windows'
+  if (s.includes('linux')) return 'Linux'
+  if (s.includes('ios')) return 'iOS'
+  if (s.includes('android')) return 'Android'
+  return raw ? String(raw) : 'Device'
+}
+
+async function lookupRecipient() {
+  const query = recipientAccountInput.value.trim()
+  if (!query || lookingUpRecipient.value) return
+  const resolveFn = getPlatformAdapter().transfers.resolveQuickDropRecipient
+  if (typeof resolveFn !== 'function') {
+    lookupError.value = tr(
+      '当前环境暂不支持跨账号查找，请在网页控制台使用隔空传书。',
+      'Cross-account recipient lookup is unavailable in this runtime.',
+    )
+    return
+  }
+  const reqEpoch = platformStore.accountEpoch
+  const clearSeq = accountClearSeq
+  const mySeq = ++lookupSeq
+  lookingUpRecipient.value = true
+  lookupError.value = ''
+  resolvedRecipient.value = null
+  selectedCrossDeviceId.value = ''
+  try {
+    const res = await resolveFn(query)
+    if (
+      platformStore.accountEpoch !== reqEpoch ||
+      accountClearSeq !== clearSeq ||
+      mySeq !== lookupSeq
+    ) {
+      return
+    }
+    resolvedRecipient.value = res
+    const firstOnline = res.devices.find((d) => d.online) ?? res.devices[0]
+    selectedCrossDeviceId.value = firstOnline?.device_id ?? ''
+  } catch (e) {
+    if (
+      platformStore.accountEpoch !== reqEpoch ||
+      accountClearSeq !== clearSeq ||
+      mySeq !== lookupSeq
+    ) {
+      return
+    }
+    lookupError.value =
+      e instanceof Error && e.message
+        ? e.message
+        : tr('未找到可接收该传书的在线账号或对方已关闭跨账号接收', 'Recipient not found or cross-account drops disabled')
+  } finally {
+    if (
+      platformStore.accountEpoch === reqEpoch &&
+      accountClearSeq === clearSeq &&
+      mySeq === lookupSeq
+    ) {
+      lookingUpRecipient.value = false
+    }
+  }
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -523,7 +801,39 @@ async function loadConfig(force = false) {
     const normalized: QuickDropConfig = {
       ...defaultQuickDropConfig(),
       ...(loaded ?? {}),
+      accept_cross_account_from: normalizeCrossAccountPolicy(loaded?.accept_cross_account_from),
       pending_requests: Array.isArray(loaded?.pending_requests) ? loaded.pending_requests : [],
+    }
+    const getAcctSettings = getPlatformAdapter().transfers.getQuickDropAccountSettings
+    if (typeof getAcctSettings === 'function') {
+      try {
+        const acctSettings = await getAcctSettings()
+        if (
+          platformStore.accountEpoch !== reqEpoch ||
+          accountClearSeq !== clearSeq ||
+          seq !== configLoadSeq
+        ) {
+          return
+        }
+        if (acctSettings?.accept_cross_account_from) {
+          normalized.accept_cross_account_from = normalizeCrossAccountPolicy(
+            acctSettings.accept_cross_account_from,
+          )
+          crossAccountPolicyLoaded.value = true
+        } else {
+          crossAccountPolicyLoaded.value = false
+        }
+      } catch {
+        // Keep `crossAccountPolicyLoaded = false` so unrelated saves NEVER overwrite
+        // an authoritative server-side `none`/`shared_contacts` privacy policy.
+        crossAccountPolicyLoaded.value = false
+      }
+    }
+    // Always preserve an unsaved user policy choice across both succeeded and failed refreshes.
+    if (crossAccountPolicyDirty.value) {
+      normalized.accept_cross_account_from = normalizeCrossAccountPolicy(
+        config.value.accept_cross_account_from,
+      )
     }
     config.value = normalized
     platformStore.pendingQuickDrops = normalized.pending_requests
@@ -540,29 +850,67 @@ async function loadConfig(force = false) {
 }
 
 async function saveConfig() {
+  if (savingConfig.value) return
+  savingConfig.value = true
   error.value = ''
   const reqEpoch = platformStore.accountEpoch
   const clearSeq = accountClearSeq
+  const policyEditSeqAtStart = crossAccountPolicyEditSeq
+  const chosenCrossPolicy = crossAccountPolicy.value
   try {
-    const saved = await getPlatformAdapter().transfers.saveQuickDropConfig({
+    const adapter = getPlatformAdapter().transfers
+    let effectiveCrossPolicy = chosenCrossPolicy
+    const hasAccountPolicyApi =
+      typeof adapter.getQuickDropAccountSettings === 'function' &&
+      typeof adapter.saveQuickDropAccountSettings === 'function'
+    const shouldPersistCrossPolicy =
+      hasAccountPolicyApi && crossAccountPolicyLoaded.value && crossAccountPolicyDirty.value
+    // Persist authoritative account-level cross-account policy ONLY after authoritative
+    // settings loaded AND the user explicitly changed it — never overwrite a stricter
+    // server policy (`none` / `shared_contacts`) on unrelated saves or load failures.
+    if (shouldPersistCrossPolicy) {
+      const acctSaved = await adapter.saveQuickDropAccountSettings!({
+        accept_cross_account_from: chosenCrossPolicy,
+      })
+      if (platformStore.accountEpoch !== reqEpoch || accountClearSeq !== clearSeq) return
+      effectiveCrossPolicy = normalizeCrossAccountPolicy(acctSaved?.accept_cross_account_from)
+      if (crossAccountPolicyEditSeq === policyEditSeqAtStart) {
+        crossAccountPolicyDirty.value = false
+      }
+    }
+    const saved = await adapter.saveQuickDropConfig({
       download_dir: config.value.download_dir,
       auto_accept_own_devices: config.value.auto_accept_own_devices,
+      ...(shouldPersistCrossPolicy ? { accept_cross_account_from: effectiveCrossPolicy } : {}),
     })
     if (platformStore.accountEpoch !== reqEpoch || accountClearSeq !== clearSeq) return
+    const hasNewerPolicyEdit = crossAccountPolicyEditSeq !== policyEditSeqAtStart
+    effectiveCrossPolicy = normalizeCrossAccountPolicy(
+      hasNewerPolicyEdit
+        ? config.value.accept_cross_account_from
+        : shouldPersistCrossPolicy
+          ? (saved?.accept_cross_account_from ?? effectiveCrossPolicy)
+          : (config.value.accept_cross_account_from ?? saved?.accept_cross_account_from),
+    )
     config.value = {
       ...defaultQuickDropConfig(),
       ...(saved ?? {}),
+      accept_cross_account_from: effectiveCrossPolicy,
       pending_requests: Array.isArray(saved?.pending_requests)
         ? saved.pending_requests
         : (config.value.pending_requests ?? []),
     }
     if (isTauriRuntime() && saved) {
-      setCachedResource(KEY_QUICKDROP_CONFIG, saved)
+      setCachedResource(KEY_QUICKDROP_CONFIG, config.value)
     }
     notice.value = t('mh.quickDrop.configSaved')
   } catch (e) {
     if (platformStore.accountEpoch !== reqEpoch || accountClearSeq !== clearSeq) return
     error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    if (platformStore.accountEpoch === reqEpoch && accountClearSeq === clearSeq) {
+      savingConfig.value = false
+    }
   }
 }
 
@@ -573,7 +921,7 @@ async function send() {
   notice.value = ''
   const reqEpoch = platformStore.accountEpoch
   const clearSeq = accountClearSeq
-  const submittedTargetId = targetDeviceId.value
+  const submittedTargetId = activeTargetDeviceId.value
   const submittedKind = sendKind.value
   const submissionLease = platformStore.beginQuickDropSubmission()
   let leaseHandedOff = false
@@ -615,7 +963,9 @@ async function send() {
       if (cleanId) {
         platformStore.recordQuickDropProgress(cleanId, res.status, res.error)
       }
-      notice.value = t('mh.quickDrop.sentStatus', { status: res.status })
+      notice.value = res.superadmin_auto_accept
+        ? tr('已通过管理员直达自动送出', 'Sent with Superadmin direct delivery')
+        : t('mh.quickDrop.sentStatus', { status: res.status })
       if (!cleanId || activeTransferId.value === cleanId) {
         activeTransferId.value = null
         activeTransferStatus.value = null
@@ -637,7 +987,9 @@ async function send() {
       if (reg.status === 'failed' || reg.status === 'rejected') {
         error.value = reg.error || t('mh.quickDrop.transferFailed')
       } else {
-        notice.value = t('mh.quickDrop.sentStatus', { status: reg.status })
+        notice.value = res.superadmin_auto_accept
+          ? tr('已通过管理员直达自动送出', 'Sent with Superadmin direct delivery')
+          : t('mh.quickDrop.sentStatus', { status: reg.status })
       }
       if (activeTransferId.value === cleanId) {
         activeTransferId.value = null
@@ -649,7 +1001,9 @@ async function send() {
       activeTransferStatus.value = reg.status
       activeTransferTargetId.value = submittedTargetId
       activeTransferKind.value = submittedKind
-      notice.value = t('mh.quickDrop.sentStatus', { status: reg.status })
+      notice.value = res.superadmin_auto_accept
+        ? tr('已通过管理员直达自动送出', 'Sent with Superadmin direct delivery')
+        : t('mh.quickDrop.sentStatus', { status: reg.status })
     }
   } catch (e) {
     if (platformStore.accountEpoch === reqEpoch && accountClearSeq === clearSeq) {
@@ -809,6 +1163,85 @@ defineExpose({
 </script>
 
 <style scoped>
+.qd-header-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.045);
+  color: rgba(var(--v-theme-on-surface), 0.78);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.qd-pending-card {
+  border-color: rgba(var(--v-theme-warning), 0.42) !important;
+}
+.qd-pending-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: rgb(var(--v-theme-warning));
+  flex-shrink: 0;
+}
+.qd-cross-panel {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.025);
+}
+.qd-recipient-card {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+}
+.qd-recipient-devices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.qd-recipient-device-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.03);
+  color: rgb(var(--v-theme-on-surface));
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.qd-recipient-device-btn:hover {
+  border-color: rgba(var(--v-theme-primary), 0.45);
+  background: rgba(var(--v-theme-on-surface), 0.06);
+}
+.qd-recipient-device-btn.is-selected {
+  border-color: rgb(var(--v-theme-primary));
+  background: rgba(var(--v-theme-primary), 0.14);
+}
+.qd-online-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgb(var(--v-theme-success));
+  flex-shrink: 0;
+}
+.qd-online-dot.is-offline {
+  background: rgba(var(--v-theme-on-surface), 0.32);
+}
+.qd-os-pill {
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  flex-shrink: 0;
+}
 .quickdrop-dropzone {
   border: 2px dashed rgba(var(--v-border-color), 0.45);
   border-radius: 10px;
