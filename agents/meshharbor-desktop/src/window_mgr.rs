@@ -36,10 +36,35 @@ use tokio::sync::{Notify, mpsc, oneshot};
 pub const MAIN_LABEL: &str = "main";
 /// Default warm-hide dwell before Tier 2 eviction of a closed-to-tray `"main"`.
 pub const EVICT_DELAY: Duration = Duration::from_secs(90);
-/// Native backing color for Dark theme (`#0E151A`, matches `darkTheme.colors.background`).
-const DARK_GROUND_COLOR: tauri::window::Color = tauri::window::Color(0x0E, 0x15, 0x1A, 0xFF);
-/// Native backing color for Light theme (`#F5F7F9`, matches `lightTheme.colors.background`).
-const LIGHT_GROUND_COLOR: tauri::window::Color = tauri::window::Color(0xF5, 0xF7, 0xF9, 0xFF);
+/// Bounded fallback wait for macOS AppKit `NSWindowDidExitFullScreenNotification`.
+/// If macOS never completes fullscreen exit in time, close-to-hide is cancelled
+/// and the window stays visible (never force-hidden into a black Fullscreen Space).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub const FULLSCREEN_EXIT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Native backing color for Dark theme (`#141416`, Apple HIG dark window ground).
+const DARK_GROUND_COLOR: tauri::window::Color = tauri::window::Color(0x14, 0x14, 0x16, 0xFF);
+/// Native backing color for Light theme (`#F5F5F7`, Apple HIG light window ground).
+const LIGHT_GROUND_COLOR: tauri::window::Color = tauri::window::Color(0xF5, 0xF5, 0xF7, 0xFF);
+
+fn color_to_css_hex(color: tauri::window::Color) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.0, color.1, color.2)
+}
+
+fn build_main_init_script(instance_id: u64, appearance: ResolvedWindowAppearance) -> String {
+    let dark_hex = color_to_css_hex(DARK_GROUND_COLOR);
+    let light_hex = color_to_css_hex(LIGHT_GROUND_COLOR);
+    let native_fallback = if appearance.background == DARK_GROUND_COLOR {
+        "dark"
+    } else {
+        "light"
+    };
+    format!(
+        "window.__MH_MAIN_INSTANCE_ID__ = {instance_id};\n\
+window.__MH_INITIAL_APPEARANCE__ = \"{}\";\n\
+(function(){{try{{var m=\"{}\";var t=(m==='dark'||m==='light')?m:(window.matchMedia?((window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'):'{native_fallback}');var r=document.documentElement;if(r){{r.setAttribute('data-mh-theme',t);r.style.backgroundColor=t==='dark'?'{dark_hex}':'{light_hex}';r.style.colorScheme=t;}}}}catch(_){{}}}})();",
+        appearance.canonical_mode, appearance.canonical_mode
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResolvedWindowAppearance {
@@ -559,6 +584,7 @@ impl OpenIntent {
     }
 
     /// Open `"main"` and trigger the Manage Profiles modal cleanly even on cold boot.
+    #[allow(dead_code)]
     pub fn open_manage_profiles() -> Self {
         Self {
             route: None,
@@ -583,6 +609,7 @@ impl OpenIntent {
     }
 
     /// Open `"main"` after a tray profile switch requires browser sign-in.
+    #[allow(dead_code)]
     pub fn profile_requires_signin(profile_id: Option<String>, server_url: Option<String>) -> Self {
         Self {
             route: Some("/overview".to_string()),
@@ -1524,20 +1551,19 @@ fn execute_effect<R: Runtime>(
                 })
                 .await
                 .unwrap_or_else(|_| resolve_window_appearance_with("system", || false));
-                let init_script = format!(
-                    "window.__MH_MAIN_INSTANCE_ID__ = {instance_id};\n\
-window.__MH_INITIAL_APPEARANCE__ = \"{}\";\n\
-(function(){{try{{var m=\"{}\";var t=(m==='dark'||m==='light')?m:(localStorage.getItem('meshharbor-theme')||(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));var r=document.documentElement;if(r){{r.setAttribute('data-mh-theme',t);r.style.backgroundColor=t==='dark'?'#0E151A':'#F5F7F9';r.style.colorScheme=t;}}}}catch(_){{}}}})();",
-                    appearance.canonical_mode, appearance.canonical_mode
-                );
+                let init_script = build_main_init_script(instance_id, appearance);
                 let app_build = app_main.clone();
                 let tx_build = tx_main.clone();
                 let scheduled = app_main.run_on_main_thread(move || {
-                    if app_build.get_webview_window(MAIN_LABEL).is_some() {
+                    if let Some(existing) = app_build.get_webview_window(MAIN_LABEL) {
                         tracing::warn!(
                             instance_id,
                             "window_mgr: main window already present during build"
                         );
+                        #[cfg(target_os = "macos")]
+                        mac_fullscreen::install_for_main_window(&app_build, &existing, instance_id);
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = existing;
                         let _ = tx_build.send(CoordMsg::BuildFinished {
                             instance_id,
                             ok: true,
@@ -1563,7 +1589,9 @@ window.__MH_INITIAL_APPEARANCE__ = \"{}\";\n\
                         Ok(win) => {
                             #[cfg(target_os = "linux")]
                             crate::web_proxy::apply_to_webview_window(&win);
-                            #[cfg(not(target_os = "linux"))]
+                            #[cfg(target_os = "macos")]
+                            mac_fullscreen::install_for_main_window(&app_build, &win, instance_id);
+                            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                             let _ = win;
                             tracing::info!(instance_id, %route, "window_mgr: built main window lazily");
                             let _ = tx_build.send(CoordMsg::BuildFinished {
@@ -1686,14 +1714,56 @@ window.__MH_INITIAL_APPEARANCE__ = \"{}\";\n\
                     let _ = tx_main.send(CoordMsg::Destroyed);
                     return;
                 };
-                // Final lease check right before destroy on the main thread.
-                if has_active_leases(instance_id) {
-                    tracing::debug!(instance_id, "window_mgr: lease acquired before destroy; aborting eviction");
-                    let _ = tx_main.send(CoordMsg::DestroyAbortedByLease {
-                        instance_id,
-                        lifecycle_gen,
-                    });
-                    return;
+                // Final main-thread verification before Tier 2 destroy: check
+                // matching phase & instance, leases, actual invisibility, and
+                // macOS native fullscreen / pending fullscreen-close state.
+                let minimized = window.is_minimized().unwrap_or(false);
+                let visible = !minimized && window.is_visible().unwrap_or(false);
+                let fullscreen_active_or_pending = is_main_fullscreen_or_closing(&window);
+                match evaluate_tier2_destroy_gate(
+                    current_phase(),
+                    current_instance_id(),
+                    instance_id,
+                    has_active_leases(instance_id),
+                    visible,
+                    minimized,
+                    fullscreen_active_or_pending,
+                ) {
+                    Tier2DestroyGate::Proceed => {}
+                    Tier2DestroyGate::AbortByLease => {
+                        tracing::debug!(
+                            instance_id,
+                            "window_mgr: lease acquired before destroy; aborting eviction"
+                        );
+                        let _ = tx_main.send(CoordMsg::DestroyAbortedByLease {
+                            instance_id,
+                            lifecycle_gen,
+                        });
+                        return;
+                    }
+                    Tier2DestroyGate::SkipStale => {
+                        tracing::debug!(
+                            instance_id,
+                            "window_mgr: skipping stale Tier 2 destroy on main thread"
+                        );
+                        return;
+                    }
+                    Tier2DestroyGate::AbortStillActive { visible, minimized } => {
+                        tracing::warn!(
+                            instance_id,
+                            visible,
+                            minimized,
+                            fullscreen_active_or_pending,
+                            "window_mgr: refusing Tier 2 destroy while main window is visible, minimized, or in fullscreen transition"
+                        );
+                        let _ = tx_main.send(CoordMsg::DestroyFailed {
+                            instance_id,
+                            lifecycle_gen,
+                            visible,
+                            minimized,
+                        });
+                        return;
+                    }
                 }
                 tracing::info!(instance_id, "window_mgr: Tier 2 evicting idle hidden main window");
                 if let Err(err) = window.destroy() {
@@ -1754,6 +1824,987 @@ window.__MH_INITIAL_APPEARANCE__ = \"{}\";\n\
     }
 }
 
+// ─── macOS Native Fullscreen Close-to-Hide Coordinator ─────────────────────
+//
+// On macOS, calling `[NSWindow orderOut:]` (`window.hide()`) while a window is
+// in a native Fullscreen Space (`NSWindowStyleMask::FullScreen`) or mid-exit
+// hides the content WITHOUT dismantling the Fullscreen Space, stranding the
+// user on a pitch-black empty desktop Space.
+//
+// Critically, locked `tao 0.35.3` clears its cached `is_fullscreen()` state
+// SYNCHRONOUSLY inside `window.set_fullscreen(false)` BEFORE AppKit's
+// asynchronous `toggleFullScreen:` animation finishes. Therefore we observe
+// AppKit's authoritative `NSNotificationCenter` fullscreen notifications on
+// the exact `NSWindow` (without replacing Tao's delegate), keep both `NSWindow`
+// and `WKWebView` visible during exit, cancel any pending hide synchronously
+// on explicit show/reopen/destroy via a monotonic generation fence, and cancel
+// (leaving content visible — never force-hiding) if the 3 s fallback expires.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeFullscreenPhase {
+    Windowed,
+    Entering,
+    Fullscreen,
+    Exiting,
+}
+
+impl NativeFullscreenPhase {
+    pub(crate) fn is_active_or_transitioning(self) -> bool {
+        !matches!(self, Self::Windowed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) enum NativeFullscreenEvent {
+    WillEnter,
+    DidEnter,
+    WillExit,
+    DidExit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingFullscreenClose {
+    pub(crate) instance_id: u64,
+    pub(crate) native_window_id: usize,
+    pub(crate) visibility_gen: u64,
+    pub(crate) exit_requested: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) enum MacFullscreenAction {
+    /// Window is already windowed and not transitioning -> hide immediately.
+    HideImmediately,
+    /// Issue `window.set_fullscreen(false)` once and arm the single 3 s fallback.
+    RequestFullscreenExitAndArmFallback {
+        instance_id: u64,
+        native_window_id: usize,
+        visibility_gen: u64,
+    },
+    /// Already entering or exiting fullscreen -> keep visible and wait with 3 s fallback.
+    WaitAndArmFallback {
+        instance_id: u64,
+        native_window_id: usize,
+        visibility_gen: u64,
+    },
+    /// `DidExit` matched `(instance_id, native_window_id, visibility_gen)` ->
+    /// execute deferred hide on the main thread after rechecking generation fence.
+    CompleteDeferredHide {
+        instance_id: u64,
+        native_window_id: usize,
+        visibility_gen: u64,
+    },
+    /// 3 s fallback elapsed or exit request failed -> cancel closing and reveal
+    /// content; NEVER force-hide or arm Tier 2 eviction.
+    CancelAndReveal {
+        instance_id: u64,
+        native_window_id: usize,
+    },
+    Noop,
+}
+
+#[derive(Debug)]
+struct MacFullscreenCloseMachine {
+    instance_id: u64,
+    native_window_id: usize,
+    /// Strictly monotonic across the process lifetime; never reset.
+    visibility_gen: u64,
+    phase: NativeFullscreenPhase,
+    pending_close: Option<PendingFullscreenClose>,
+}
+
+impl Default for MacFullscreenCloseMachine {
+    fn default() -> Self {
+        Self {
+            instance_id: 0,
+            native_window_id: 0,
+            visibility_gen: 0,
+            phase: NativeFullscreenPhase::Windowed,
+            pending_close: None,
+        }
+    }
+}
+
+impl MacFullscreenCloseMachine {
+    fn bump_visibility_gen(&mut self) -> u64 {
+        self.visibility_gen = self.visibility_gen.saturating_add(1).max(1);
+        self.visibility_gen
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn attach(&mut self, instance_id: u64, native_window_id: usize, initially_fullscreen: bool) {
+        self.bump_visibility_gen();
+        self.instance_id = instance_id;
+        self.native_window_id = native_window_id;
+        self.phase = if initially_fullscreen {
+            NativeFullscreenPhase::Fullscreen
+        } else {
+            NativeFullscreenPhase::Windowed
+        };
+        self.pending_close = None;
+    }
+
+    fn detach(&mut self, instance_id: u64) {
+        if instance_id == 0 || self.instance_id == instance_id {
+            self.bump_visibility_gen();
+            self.instance_id = 0;
+            self.native_window_id = 0;
+            self.phase = NativeFullscreenPhase::Windowed;
+            self.pending_close = None;
+        }
+    }
+
+    /// Synchronously cancel any pending fullscreen close on explicit user/app
+    /// show or Dock reopen. Does NOT alter `phase` (an in-flight exit animation
+    /// still finishes cleanly, and its late `DidExit` becomes a no-op).
+    /// Returns `true` if an active pending close was cancelled.
+    fn invalidate_pending_close(&mut self) -> bool {
+        self.bump_visibility_gen();
+        self.pending_close.take().is_some()
+    }
+
+    fn is_fullscreen_or_closing(&self) -> bool {
+        self.phase.is_active_or_transitioning() || self.pending_close.is_some()
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn on_close_requested(
+        &mut self,
+        instance_id: u64,
+        native_window_id: usize,
+        native_style_fullscreen: bool,
+        tao_is_fullscreen: bool,
+    ) -> MacFullscreenAction {
+        if self.instance_id == 0 {
+            self.instance_id = instance_id;
+            self.native_window_id = native_window_id;
+        } else if self.instance_id != instance_id || self.native_window_id != native_window_id {
+            return MacFullscreenAction::Noop;
+        }
+
+        if self.phase == NativeFullscreenPhase::Windowed
+            && (native_style_fullscreen || tao_is_fullscreen)
+        {
+            self.phase = NativeFullscreenPhase::Fullscreen;
+        }
+
+        if self.phase == NativeFullscreenPhase::Windowed
+            && !native_style_fullscreen
+            && !tao_is_fullscreen
+        {
+            self.pending_close = None;
+            return MacFullscreenAction::HideImmediately;
+        }
+
+        // Duplicate close while already closing for this window instance -> no-op.
+        if let Some(pending) = self.pending_close
+            && pending.instance_id == instance_id
+            && pending.native_window_id == native_window_id
+        {
+            return MacFullscreenAction::Noop;
+        }
+
+        let vis_gen = self.bump_visibility_gen();
+        match self.phase {
+            NativeFullscreenPhase::Fullscreen => {
+                self.pending_close = Some(PendingFullscreenClose {
+                    instance_id,
+                    native_window_id,
+                    visibility_gen: vis_gen,
+                    exit_requested: true,
+                });
+                MacFullscreenAction::RequestFullscreenExitAndArmFallback {
+                    instance_id,
+                    native_window_id,
+                    visibility_gen: vis_gen,
+                }
+            }
+            NativeFullscreenPhase::Entering => {
+                self.pending_close = Some(PendingFullscreenClose {
+                    instance_id,
+                    native_window_id,
+                    visibility_gen: vis_gen,
+                    exit_requested: false,
+                });
+                MacFullscreenAction::WaitAndArmFallback {
+                    instance_id,
+                    native_window_id,
+                    visibility_gen: vis_gen,
+                }
+            }
+            NativeFullscreenPhase::Exiting => {
+                self.pending_close = Some(PendingFullscreenClose {
+                    instance_id,
+                    native_window_id,
+                    visibility_gen: vis_gen,
+                    exit_requested: true,
+                });
+                MacFullscreenAction::WaitAndArmFallback {
+                    instance_id,
+                    native_window_id,
+                    visibility_gen: vis_gen,
+                }
+            }
+            NativeFullscreenPhase::Windowed => MacFullscreenAction::HideImmediately,
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn on_native_event(
+        &mut self,
+        instance_id: u64,
+        native_window_id: usize,
+        event: NativeFullscreenEvent,
+    ) -> MacFullscreenAction {
+        if self.instance_id != instance_id || self.native_window_id != native_window_id {
+            return MacFullscreenAction::Noop;
+        }
+        match event {
+            NativeFullscreenEvent::WillEnter => {
+                self.phase = NativeFullscreenPhase::Entering;
+                MacFullscreenAction::Noop
+            }
+            NativeFullscreenEvent::DidEnter => {
+                self.phase = NativeFullscreenPhase::Fullscreen;
+                if let Some(pending) = self.pending_close
+                    && pending.instance_id == instance_id
+                    && pending.native_window_id == native_window_id
+                    && pending.visibility_gen == self.visibility_gen
+                    && !pending.exit_requested
+                {
+                    // Bump generation so the Entering-phase fallback timer becomes
+                    // stale and the exit phase gets a full 3 s budget.
+                    let exit_gen = self.bump_visibility_gen();
+                    self.pending_close = Some(PendingFullscreenClose {
+                        instance_id,
+                        native_window_id,
+                        visibility_gen: exit_gen,
+                        exit_requested: true,
+                    });
+                    return MacFullscreenAction::RequestFullscreenExitAndArmFallback {
+                        instance_id,
+                        native_window_id,
+                        visibility_gen: exit_gen,
+                    };
+                }
+                MacFullscreenAction::Noop
+            }
+            NativeFullscreenEvent::WillExit => {
+                self.phase = NativeFullscreenPhase::Exiting;
+                MacFullscreenAction::Noop
+            }
+            NativeFullscreenEvent::DidExit => {
+                self.phase = NativeFullscreenPhase::Windowed;
+                if let Some(pending) = self.pending_close.take()
+                    && pending.instance_id == instance_id
+                    && pending.native_window_id == native_window_id
+                    && pending.visibility_gen == self.visibility_gen
+                {
+                    return MacFullscreenAction::CompleteDeferredHide {
+                        instance_id,
+                        native_window_id,
+                        visibility_gen: pending.visibility_gen,
+                    };
+                }
+                MacFullscreenAction::Noop
+            }
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn is_pending_close_still_active(
+        &self,
+        live_instance_id: u64,
+        live_native_window_id: usize,
+        expected_instance_id: u64,
+        expected_native_window_id: usize,
+        expected_visibility_gen: u64,
+    ) -> bool {
+        live_instance_id == expected_instance_id
+            && self.instance_id == expected_instance_id
+            && live_native_window_id != 0
+            && live_native_window_id == expected_native_window_id
+            && self.native_window_id == expected_native_window_id
+            && self.visibility_gen == expected_visibility_gen
+            && self.pending_close.is_some_and(|p| {
+                p.instance_id == expected_instance_id
+                    && p.native_window_id == expected_native_window_id
+                    && p.visibility_gen == expected_visibility_gen
+            })
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn confirm_deferred_hide_ready(
+        &self,
+        live_instance_id: u64,
+        live_native_window_id: usize,
+        expected_instance_id: u64,
+        expected_native_window_id: usize,
+        expected_visibility_gen: u64,
+        live_native_style_fullscreen: bool,
+    ) -> bool {
+        live_instance_id == expected_instance_id
+            && self.instance_id == expected_instance_id
+            && live_native_window_id != 0
+            && live_native_window_id == expected_native_window_id
+            && self.native_window_id == expected_native_window_id
+            && self.visibility_gen == expected_visibility_gen
+            && self.phase == NativeFullscreenPhase::Windowed
+            && self.pending_close.is_none()
+            && !live_native_style_fullscreen
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn on_fallback_timeout(
+        &mut self,
+        instance_id: u64,
+        native_window_id: usize,
+        visibility_gen: u64,
+        live_native_style_fullscreen: bool,
+    ) -> MacFullscreenAction {
+        let matches_pending = self.pending_close.is_some_and(|p| {
+            p.instance_id == instance_id
+                && p.native_window_id == native_window_id
+                && p.visibility_gen == visibility_gen
+        });
+        if !matches_pending
+            || self.instance_id != instance_id
+            || self.native_window_id != native_window_id
+            || self.visibility_gen != visibility_gen
+        {
+            return MacFullscreenAction::Noop;
+        }
+        self.pending_close = None;
+        self.bump_visibility_gen();
+        self.phase = if live_native_style_fullscreen {
+            NativeFullscreenPhase::Fullscreen
+        } else {
+            NativeFullscreenPhase::Windowed
+        };
+        MacFullscreenAction::CancelAndReveal {
+            instance_id,
+            native_window_id,
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn on_exit_request_failed(
+        &mut self,
+        instance_id: u64,
+        native_window_id: usize,
+        visibility_gen: u64,
+        live_native_style_fullscreen: bool,
+    ) -> MacFullscreenAction {
+        self.on_fallback_timeout(
+            instance_id,
+            native_window_id,
+            visibility_gen,
+            live_native_style_fullscreen,
+        )
+    }
+}
+
+static MAC_FULLSCREEN_CLOSE: LazyLock<Mutex<MacFullscreenCloseMachine>> =
+    LazyLock::new(|| Mutex::new(MacFullscreenCloseMachine::default()));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier2DestroyGate {
+    Proceed,
+    AbortByLease,
+    SkipStale,
+    AbortStillActive { visible: bool, minimized: bool },
+}
+
+fn evaluate_tier2_destroy_gate(
+    current_phase: MainPhase,
+    current_instance_id: u64,
+    target_instance_id: u64,
+    has_lease: bool,
+    is_visible: bool,
+    is_minimized: bool,
+    fullscreen_active_or_pending: bool,
+) -> Tier2DestroyGate {
+    if current_phase != MainPhase::Destroying || current_instance_id != target_instance_id {
+        return Tier2DestroyGate::SkipStale;
+    }
+    if has_lease {
+        return Tier2DestroyGate::AbortByLease;
+    }
+    if fullscreen_active_or_pending {
+        return Tier2DestroyGate::AbortStillActive {
+            visible: true,
+            minimized: false,
+        };
+    }
+    if is_visible || is_minimized {
+        return Tier2DestroyGate::AbortStillActive {
+            visible: is_visible,
+            minimized: is_minimized,
+        };
+    }
+    Tier2DestroyGate::Proceed
+}
+
+fn is_main_fullscreen_or_closing<R: Runtime>(window: &tauri::WebviewWindow<R>) -> bool {
+    if MAC_FULLSCREEN_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_fullscreen_or_closing()
+    {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if window
+        .ns_window()
+        .ok()
+        .is_some_and(mac_fullscreen::native_window_is_fullscreen)
+    {
+        return true;
+    }
+    window.is_fullscreen().unwrap_or(false)
+}
+
+/// Synchronously invalidate any in-flight macOS fullscreen-close hide.
+/// Must be called on explicit show/reopen ingress (`request_show`,
+/// `show_webview_window`, macOS `RunEvent::Reopen`) — NOT on fullscreen
+/// `Focused` / `Resized` events. Returns `true` if a pending close was cancelled.
+pub fn invalidate_pending_fullscreen_close() -> bool {
+    MAC_FULLSCREEN_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate_pending_close()
+}
+
+#[cfg(target_os = "macos")]
+mod mac_fullscreen {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSWindow, NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
+        NSWindowStyleMask, NSWindowWillEnterFullScreenNotification,
+        NSWindowWillExitFullScreenNotification,
+    };
+    use objc2_foundation::{NSNotification, NSNotificationCenter};
+    use tauri::{AppHandle, Manager, Runtime};
+
+    use super::{
+        FULLSCREEN_EXIT_FALLBACK_TIMEOUT, MAC_FULLSCREEN_CLOSE, MAIN_LABEL, MacFullscreenAction,
+        NativeFullscreenEvent, current_instance_id, notify_close_requested,
+    };
+
+    struct ObserverIvars {
+        dispatch: Box<dyn Fn(NativeFullscreenEvent)>,
+    }
+
+    define_class!(
+        // SAFETY:
+        // - Superclass `NSObject` has no subclassing invariants.
+        // - `MacFullscreenObserver` does not implement `Drop`.
+        #[unsafe(super = NSObject)]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = ObserverIvars]
+        struct MacFullscreenObserver;
+
+        unsafe impl NSObjectProtocol for MacFullscreenObserver {}
+
+        impl MacFullscreenObserver {
+            #[unsafe(method(mhWindowWillEnterFullScreen:))]
+            fn on_will_enter(&self, _notification: Option<&NSNotification>) {
+                (self.ivars().dispatch)(NativeFullscreenEvent::WillEnter);
+            }
+
+            #[unsafe(method(mhWindowDidEnterFullScreen:))]
+            fn on_did_enter(&self, _notification: Option<&NSNotification>) {
+                (self.ivars().dispatch)(NativeFullscreenEvent::DidEnter);
+            }
+
+            #[unsafe(method(mhWindowWillExitFullScreen:))]
+            fn on_will_exit(&self, _notification: Option<&NSNotification>) {
+                (self.ivars().dispatch)(NativeFullscreenEvent::WillExit);
+            }
+
+            #[unsafe(method(mhWindowDidExitFullScreen:))]
+            fn on_did_exit(&self, _notification: Option<&NSNotification>) {
+                (self.ivars().dispatch)(NativeFullscreenEvent::DidExit);
+            }
+        }
+    );
+
+    impl MacFullscreenObserver {
+        fn new(
+            mtm: MainThreadMarker,
+            dispatch: Box<dyn Fn(NativeFullscreenEvent)>,
+        ) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(ObserverIvars { dispatch });
+            // SAFETY: `NSObject`'s designated initializer `init` has no preconditions.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    struct ActiveObserver {
+        instance_id: u64,
+        native_window_id: usize,
+        observer: Retained<MacFullscreenObserver>,
+    }
+
+    impl Drop for ActiveObserver {
+        fn drop(&mut self) {
+            let center = NSNotificationCenter::defaultCenter();
+            let observer_obj: &AnyObject = AsRef::<AnyObject>::as_ref(&*self.observer);
+            // SAFETY: `observer_obj` was registered with `defaultCenter` on the main thread
+            // and is still live until `ActiveObserver` finishes dropping.
+            unsafe {
+                center.removeObserver(observer_obj);
+            }
+        }
+    }
+
+    thread_local! {
+        static ACTIVE_OBSERVER: RefCell<Option<ActiveObserver>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn native_window_is_fullscreen(ptr: *mut c_void) -> bool {
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: Called strictly on the main thread with a live `NSWindow` pointer
+        // returned by Tauri for `"main"`.
+        let ns_window = unsafe { &*ptr.cast::<NSWindow>() };
+        ns_window
+            .styleMask()
+            .contains(NSWindowStyleMask::FullScreen)
+    }
+
+    /// Install AppKit fullscreen notification observers for `"main"` on the main
+    /// thread without replacing Tao's `NSWindowDelegate`.
+    pub(super) fn install_for_main_window<R: Runtime>(
+        app: &AppHandle<R>,
+        window: &tauri::WebviewWindow<R>,
+        instance_id: u64,
+    ) {
+        let Ok(ptr) = window.ns_window() else {
+            return;
+        };
+        install_for_ns_window(app, ptr, instance_id);
+    }
+
+    pub(super) fn ensure_installed_for_ns_window<R: Runtime>(
+        app: &AppHandle<R>,
+        ns_window_ptr: *mut c_void,
+        instance_id: u64,
+    ) -> bool {
+        if ns_window_ptr.is_null() {
+            return false;
+        }
+        let native_window_id = ns_window_ptr as usize;
+        let already = ACTIVE_OBSERVER.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|obs| {
+                obs.instance_id == instance_id && obs.native_window_id == native_window_id
+            })
+        });
+        if already {
+            return true;
+        }
+        install_for_ns_window(app, ns_window_ptr, instance_id)
+    }
+
+    fn install_for_ns_window<R: Runtime>(
+        app: &AppHandle<R>,
+        ns_window_ptr: *mut c_void,
+        instance_id: u64,
+    ) -> bool {
+        if ns_window_ptr.is_null() {
+            return false;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let native_window_id = ns_window_ptr as usize;
+        let initially_fullscreen = native_window_is_fullscreen(ns_window_ptr);
+
+        // Detach any prior observer outside any lock / `RefCell` borrow.
+        let prior = ACTIVE_OBSERVER.with(|slot| slot.borrow_mut().take());
+        drop(prior);
+
+        MAC_FULLSCREEN_CLOSE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach(instance_id, native_window_id, initially_fullscreen);
+
+        let app_cb = app.clone();
+        let observer = MacFullscreenObserver::new(
+            mtm,
+            Box::new(move |event| {
+                let action = MAC_FULLSCREEN_CLOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_native_event(instance_id, native_window_id, event);
+                dispatch_action_after_notification(&app_cb, action);
+            }),
+        );
+
+        let center = NSNotificationCenter::defaultCenter();
+        let observer_obj: &AnyObject = AsRef::<AnyObject>::as_ref(&*observer);
+        // SAFETY: `ns_window_ptr` is the live `NSWindow` pointer owned by `"main"` on
+        // the main thread.
+        let ns_window = unsafe { &*ns_window_ptr.cast::<NSWindow>() };
+        let window_obj: &AnyObject = AsRef::<AnyObject>::as_ref(ns_window);
+
+        // SAFETY:
+        // - `observer_obj` implements all four `mhWindow*FullScreen:` selectors via `define_class!`.
+        // - `window_obj` is the live `NSWindow` for `"main"`.
+        // - All four notification names are valid AppKit `NSNotificationName` statics.
+        // - `ActiveObserver::drop` unregisters `observer_obj` before deallocation.
+        unsafe {
+            center.addObserver_selector_name_object(
+                observer_obj,
+                sel!(mhWindowWillEnterFullScreen:),
+                Some(NSWindowWillEnterFullScreenNotification),
+                Some(window_obj),
+            );
+            center.addObserver_selector_name_object(
+                observer_obj,
+                sel!(mhWindowDidEnterFullScreen:),
+                Some(NSWindowDidEnterFullScreenNotification),
+                Some(window_obj),
+            );
+            center.addObserver_selector_name_object(
+                observer_obj,
+                sel!(mhWindowWillExitFullScreen:),
+                Some(NSWindowWillExitFullScreenNotification),
+                Some(window_obj),
+            );
+            center.addObserver_selector_name_object(
+                observer_obj,
+                sel!(mhWindowDidExitFullScreen:),
+                Some(NSWindowDidExitFullScreenNotification),
+                Some(window_obj),
+            );
+        }
+
+        let replaced = ACTIVE_OBSERVER.with(|slot| {
+            slot.borrow_mut().replace(ActiveObserver {
+                instance_id,
+                native_window_id,
+                observer,
+            })
+        });
+        drop(replaced);
+        true
+    }
+
+    pub(super) fn detach_on_main_thread(instance_id: u64) {
+        if MainThreadMarker::new().is_some() {
+            let old = ACTIVE_OBSERVER.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                let should_take = instance_id == 0
+                    || borrow
+                        .as_ref()
+                        .is_some_and(|obs| obs.instance_id == instance_id);
+                if should_take { borrow.take() } else { None }
+            });
+            drop(old);
+        }
+        MAC_FULLSCREEN_CLOSE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detach(instance_id);
+    }
+
+    pub(super) fn handle_close_request<R: Runtime>(
+        app: &AppHandle<R>,
+        ns_window_ptr: *mut c_void,
+        tao_is_fullscreen: bool,
+        hide_now: impl FnOnce() -> bool,
+    ) {
+        let instance_id = current_instance_id();
+        let native_window_id = ns_window_ptr as usize;
+        let native_fs = native_window_is_fullscreen(ns_window_ptr);
+
+        if !ensure_installed_for_ns_window(app, ns_window_ptr, instance_id) {
+            // Observer could not be attached: never force-hide while fullscreen.
+            if native_fs || tao_is_fullscreen {
+                tracing::warn!(
+                    instance_id,
+                    "window_mgr: skipping hide because macOS fullscreen observer could not attach"
+                );
+                return;
+            }
+            if hide_now() {
+                notify_close_requested(app);
+            }
+            return;
+        }
+
+        let action = MAC_FULLSCREEN_CLOSE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_close_requested(instance_id, native_window_id, native_fs, tao_is_fullscreen);
+
+        match action {
+            MacFullscreenAction::HideImmediately => {
+                if hide_now() {
+                    notify_close_requested(app);
+                }
+            }
+            other => execute_deferred_action_on_main(app, other),
+        }
+    }
+
+    /// Schedule follow-up actions from inside AppKit notification callbacks onto
+    /// a subsequent main-loop turn (hopping via `tauri::async_runtime::spawn` so
+    /// `run_on_main_thread` queues onto the event loop instead of running
+    /// synchronously inside the AppKit notification stack). This guarantees
+    /// Tao's delegate (`restore_state_from_fullscreen`) and AppKit notification
+    /// delivery always finish completely before we invoke `set_fullscreen(false)`
+    /// or `orderOut:`, while still rechecking the generation fence before acting.
+    fn dispatch_action_after_notification<R: Runtime>(
+        app: &AppHandle<R>,
+        action: MacFullscreenAction,
+    ) {
+        if matches!(action, MacFullscreenAction::Noop) {
+            return;
+        }
+        let app_async = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let app_main = app_async.clone();
+            let _ = app_async.run_on_main_thread(move || {
+                execute_deferred_action_on_main(&app_main, action);
+            });
+        });
+    }
+
+    fn execute_deferred_action_on_main<R: Runtime>(
+        app: &AppHandle<R>,
+        action: MacFullscreenAction,
+    ) {
+        match action {
+            MacFullscreenAction::Noop | MacFullscreenAction::HideImmediately => {}
+            MacFullscreenAction::RequestFullscreenExitAndArmFallback {
+                instance_id,
+                native_window_id,
+                visibility_gen,
+            } => {
+                let Some(win) = app.get_webview_window(MAIN_LABEL) else {
+                    return;
+                };
+                let live_ptr = win.ns_window().ok().map(|p| p as usize).unwrap_or(0);
+                let live_instance = current_instance_id();
+                let still_pending = MAC_FULLSCREEN_CLOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_pending_close_still_active(
+                        live_instance,
+                        live_ptr,
+                        instance_id,
+                        native_window_id,
+                        visibility_gen,
+                    );
+                if !still_pending {
+                    return;
+                }
+                spawn_fallback_timer(app.clone(), instance_id, native_window_id, visibility_gen);
+                if let Err(err) = win.set_fullscreen(false) {
+                    tracing::warn!(
+                        instance_id,
+                        %err,
+                        "window_mgr: set_fullscreen(false) failed during macOS close-to-hide; cancelling close"
+                    );
+                    let live_fs = native_window_is_fullscreen(live_ptr as *mut c_void);
+                    let cancel_action = MAC_FULLSCREEN_CLOSE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_exit_request_failed(
+                            instance_id,
+                            native_window_id,
+                            visibility_gen,
+                            live_fs,
+                        );
+                    execute_deferred_action_on_main(app, cancel_action);
+                }
+            }
+            MacFullscreenAction::WaitAndArmFallback {
+                instance_id,
+                native_window_id,
+                visibility_gen,
+            } => {
+                let Some(win) = app.get_webview_window(MAIN_LABEL) else {
+                    return;
+                };
+                let live_ptr = win.ns_window().ok().map(|p| p as usize).unwrap_or(0);
+                let live_instance = current_instance_id();
+                let still_pending = MAC_FULLSCREEN_CLOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_pending_close_still_active(
+                        live_instance,
+                        live_ptr,
+                        instance_id,
+                        native_window_id,
+                        visibility_gen,
+                    );
+                if still_pending {
+                    spawn_fallback_timer(
+                        app.clone(),
+                        instance_id,
+                        native_window_id,
+                        visibility_gen,
+                    );
+                }
+            }
+            MacFullscreenAction::CompleteDeferredHide {
+                instance_id,
+                native_window_id,
+                visibility_gen,
+            } => {
+                let Some(win) = app.get_webview_window(MAIN_LABEL) else {
+                    return;
+                };
+                let live_ptr = win
+                    .ns_window()
+                    .ok()
+                    .unwrap_or(std::ptr::null_mut());
+                let live_native_id = live_ptr as usize;
+                let live_instance = current_instance_id();
+                let live_fs = native_window_is_fullscreen(live_ptr);
+
+                let confirmed = MAC_FULLSCREEN_CLOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .confirm_deferred_hide_ready(
+                        live_instance,
+                        live_native_id,
+                        instance_id,
+                        native_window_id,
+                        visibility_gen,
+                        live_fs,
+                    );
+                if !confirmed {
+                    tracing::debug!(
+                        instance_id,
+                        visibility_gen,
+                        "window_mgr: skipping deferred macOS hide (cancelled or generation changed)"
+                    );
+                    return;
+                }
+
+                let hide_ok = crate::hide_webview_window_raw(&win);
+                let still_visible = win.is_visible().unwrap_or(false);
+                if hide_ok && !still_visible {
+                    notify_close_requested(app);
+                } else {
+                    tracing::warn!(
+                        instance_id,
+                        hide_ok,
+                        still_visible,
+                        "window_mgr: deferred macOS hide did not conceal main window; keeping Visible"
+                    );
+                }
+            }
+            MacFullscreenAction::CancelAndReveal {
+                instance_id,
+                native_window_id,
+            } => {
+                tracing::warn!(
+                    instance_id,
+                    "window_mgr: macOS fullscreen exit did not finish before fallback; cancelling close and keeping main visible"
+                );
+                if let Some(win) = app.get_webview_window(MAIN_LABEL) {
+                    let live_ptr = win.ns_window().ok().map(|p| p as usize).unwrap_or(0);
+                    if current_instance_id() == instance_id && live_ptr == native_window_id {
+                        crate::show_webview_window(&win);
+                        let _ = win.set_focus();
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_fallback_timer<R: Runtime>(
+        app: AppHandle<R>,
+        instance_id: u64,
+        native_window_id: usize,
+        visibility_gen: u64,
+    ) {
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(FULLSCREEN_EXIT_FALLBACK_TIMEOUT).await;
+            let app_main = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let live_fs = app_main
+                    .get_webview_window(MAIN_LABEL)
+                    .and_then(|w| w.ns_window().ok())
+                    .is_some_and(native_window_is_fullscreen);
+                let action = MAC_FULLSCREEN_CLOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_fallback_timeout(instance_id, native_window_id, visibility_gen, live_fs);
+                execute_deferred_action_on_main(&app_main, action);
+            });
+        });
+    }
+}
+
+/// Handle `WindowEvent::CloseRequested` for `"main"` (called after `api.prevent_close()`).
+/// On macOS, if the window is in or transitioning native fullscreen, keeps both
+/// `NSWindow` and `WKWebView` visible, requests fullscreen exit via AppKit, and
+/// completes the hide + `HiddenWarm` transition only after `DidExitFullScreen`.
+pub fn handle_main_close_requested<R: Runtime>(window: &tauri::Window<R>) {
+    #[cfg(target_os = "macos")]
+    {
+        let ns_ptr = window.ns_window().ok().unwrap_or(std::ptr::null_mut());
+        let tao_fs = window.is_fullscreen().unwrap_or(false);
+        mac_fullscreen::handle_close_request(window.app_handle(), ns_ptr, tao_fs, || {
+            crate::hide_attached_webviews(window);
+            let ok = window.hide().is_ok();
+            ok && !window.is_visible().unwrap_or(false)
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::hide_attached_webviews(window);
+        let _ = window.hide();
+        notify_close_requested(window.app_handle());
+    }
+}
+
+/// Route `hide_webview_window` for `"main"` through the exact same fullscreen
+/// gate so no caller can ever call `orderOut:` while in a native Fullscreen Space.
+pub fn handle_main_webview_hide_requested<R: Runtime>(window: &tauri::WebviewWindow<R>) {
+    #[cfg(target_os = "macos")]
+    {
+        let ns_ptr = window.ns_window().ok().unwrap_or(std::ptr::null_mut());
+        let tao_fs = window.is_fullscreen().unwrap_or(false);
+        mac_fullscreen::handle_close_request(window.app_handle(), ns_ptr, tao_fs, || {
+            let ok = crate::hide_webview_window_raw(window);
+            ok && !window.is_visible().unwrap_or(false)
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if window.is_fullscreen().unwrap_or(false) {
+            tracing::debug!("window_mgr: skipping hide_webview_window while main is fullscreen");
+            return;
+        }
+        let _ = crate::hide_webview_window_raw(window);
+    }
+}
+
+/// Clean up any native fullscreen observers during process exit (`RunEvent::Exit`).
+pub fn on_app_exit_cleanup() {
+    #[cfg(target_os = "macos")]
+    mac_fullscreen::detach_on_main_thread(0);
+    #[cfg(not(target_os = "macos"))]
+    MAC_FULLSCREEN_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .detach(0);
+}
+
 // ─── Early Single-Instance Activation Queue (P1-1) ─────────────────────────
 
 static HAS_PENDING_ACTIVATIONS: AtomicBool = AtomicBool::new(false);
@@ -1803,6 +2854,7 @@ pub fn drain_pending_activations<R: Runtime>(app: &AppHandle<R>) {
 /// automatically after any active destroy/cooldown completes). Buffers early
 /// single-instance activations in [`PendingActivations`] if called before `.setup()`.
 pub fn request_show<R: Runtime>(app: &AppHandle<R>, intent: OpenIntent) -> bool {
+    invalidate_pending_fullscreen_close();
     if let Some(mgr) = app.try_state::<WindowMgr<R>>() {
         if HAS_PENDING_ACTIVATIONS.load(Ordering::Acquire)
             && let Some(pending) = app.try_state::<PendingActivations>()
@@ -1844,6 +2896,26 @@ pub fn notify_restored<R: Runtime>(app: &AppHandle<R>) {
 
 /// Notify the coordinator that `"main"` received `WindowEvent::Destroyed`.
 pub fn notify_destroyed<R: Runtime>(app: &AppHandle<R>) {
+    let dead_instance = current_instance_id();
+    #[cfg(target_os = "macos")]
+    {
+        if objc2::MainThreadMarker::new().is_some() {
+            mac_fullscreen::detach_on_main_thread(dead_instance);
+        } else {
+            MAC_FULLSCREEN_CLOSE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .detach(dead_instance);
+            let _ = app.run_on_main_thread(move || {
+                mac_fullscreen::detach_on_main_thread(dead_instance);
+            });
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    MAC_FULLSCREEN_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .detach(dead_instance);
     if let Some(mgr) = app.try_state::<WindowMgr<R>>() {
         let _ = mgr.tx.send(CoordMsg::Destroyed);
     }
@@ -2350,6 +3422,9 @@ mod tests {
 
     #[test]
     fn window_appearance_resolution_matches_dark_light_and_system_themes() {
+        assert_eq!(DARK_GROUND_COLOR, tauri::window::Color(0x14, 0x14, 0x16, 0xFF));
+        assert_eq!(LIGHT_GROUND_COLOR, tauri::window::Color(0xF5, 0xF5, 0xF7, 0xFF));
+
         let dark = resolve_window_appearance_with("dark", || false);
         assert_eq!(dark.canonical_mode, "dark");
         assert_eq!(dark.background, DARK_GROUND_COLOR);
@@ -2375,5 +3450,291 @@ mod tests {
         assert_eq!(invalid.canonical_mode, "system");
         assert_eq!(invalid.background, DARK_GROUND_COLOR);
         assert_eq!(invalid.native_theme, None);
+
+        // First-paint init script uses Apple HIG colors derived from constants
+        // and never lets stale localStorage override system mode.
+        let script_sys_dark = build_main_init_script(7, sys_dark);
+        assert!(script_sys_dark.contains("#141416"), "{script_sys_dark}");
+        assert!(script_sys_dark.contains("#f5f5f7"), "{script_sys_dark}");
+        assert!(
+            !script_sys_dark.contains("localStorage.getItem('meshharbor-theme')"),
+            "system mode must follow OS preference, not stale localStorage"
+        );
+        assert!(script_sys_dark.contains(":'dark'"), "{script_sys_dark}");
+
+        let script_sys_light = build_main_init_script(8, sys_light);
+        assert!(script_sys_light.contains("#141416"), "{script_sys_light}");
+        assert!(script_sys_light.contains("#f5f5f7"), "{script_sys_light}");
+        assert!(script_sys_light.contains(":'light'"), "{script_sys_light}");
+    }
+
+    #[test]
+    fn macos_fullscreen_close_hides_immediately_when_windowed() {
+        let mut sm = MacFullscreenCloseMachine::default();
+        sm.attach(1, 0x1000, false);
+
+        assert_eq!(
+            sm.on_close_requested(1, 0x1000, false, false),
+            MacFullscreenAction::HideImmediately
+        );
+        assert!(!sm.is_fullscreen_or_closing());
+    }
+
+    #[test]
+    fn macos_fullscreen_close_defers_hide_until_did_exit_and_passes_fence() {
+        let mut sm = MacFullscreenCloseMachine::default();
+        sm.attach(1, 0x1000, false);
+
+        assert_eq!(
+            sm.on_native_event(1, 0x1000, NativeFullscreenEvent::WillEnter),
+            MacFullscreenAction::Noop
+        );
+        assert_eq!(
+            sm.on_native_event(1, 0x1000, NativeFullscreenEvent::DidEnter),
+            MacFullscreenAction::Noop
+        );
+        assert!(sm.is_fullscreen_or_closing());
+
+        // Clicking Close in native fullscreen requests exit once and does NOT hide yet.
+        assert_eq!(FULLSCREEN_EXIT_FALLBACK_TIMEOUT, Duration::from_secs(3));
+        let vis_gen = match sm.on_close_requested(1, 0x1000, true, true) {
+            MacFullscreenAction::RequestFullscreenExitAndArmFallback {
+                instance_id: 1,
+                native_window_id: 0x1000,
+                visibility_gen,
+            } => visibility_gen,
+            other => panic!("expected RequestFullscreenExitAndArmFallback, got {other:?}"),
+        };
+        assert!(sm.is_pending_close_still_active(1, 0x1000, 1, 0x1000, vis_gen));
+
+        // Fullscreen-generated Resized / Focused (`on_restored` while still Visible)
+        // are NOT show intent and must NOT cancel the pending fullscreen close.
+        let mut coord = CoreStateMachine::default();
+        let _ = coord.on_request_show(OpenIntent::route("/overview"));
+        let _ = coord.on_build_finished(1, true);
+        let _ = coord.on_window_ready(Some(1), Some(1));
+        assert!(coord.on_restored().is_empty());
+        assert!(sm.is_pending_close_still_active(1, 0x1000, 1, 0x1000, vis_gen));
+
+        // Duplicate close while exit is in flight is a no-op (never toggles twice).
+        assert_eq!(
+            sm.on_close_requested(1, 0x1000, true, false),
+            MacFullscreenAction::Noop
+        );
+
+        // Tao clears `tao_is_fullscreen` early, and WillExit fires: still NOT hidden!
+        assert_eq!(
+            sm.on_native_event(1, 0x1000, NativeFullscreenEvent::WillExit),
+            MacFullscreenAction::Noop
+        );
+        assert!(sm.is_fullscreen_or_closing());
+
+        // AppKit DidExit completes -> triggers deferred hide with exact generation fence.
+        assert_eq!(
+            sm.on_native_event(1, 0x1000, NativeFullscreenEvent::DidExit),
+            MacFullscreenAction::CompleteDeferredHide {
+                instance_id: 1,
+                native_window_id: 0x1000,
+                visibility_gen: vis_gen,
+            }
+        );
+        assert!(sm.confirm_deferred_hide_ready(1, 0x1000, 1, 0x1000, vis_gen, false));
+        // Still refused if live NSWindowStyleMask::FullScreen is somehow still set.
+        assert!(!sm.confirm_deferred_hide_ready(1, 0x1000, 1, 0x1000, vis_gen, true));
+        // Stale fallback timer after successful DidExit is a no-op.
+        assert_eq!(
+            sm.on_fallback_timeout(1, 0x1000, vis_gen, false),
+            MacFullscreenAction::Noop
+        );
+    }
+
+    #[test]
+    fn macos_fullscreen_close_cancelled_by_reopen_or_show_mid_exit() {
+        let mut sm = MacFullscreenCloseMachine::default();
+        sm.attach(2, 0x2000, true);
+
+        let vis_gen = match sm.on_close_requested(2, 0x2000, true, true) {
+            MacFullscreenAction::RequestFullscreenExitAndArmFallback { visibility_gen, .. } => {
+                visibility_gen
+            }
+            other => panic!("expected RequestFullscreenExitAndArmFallback, got {other:?}"),
+        };
+        assert_eq!(
+            sm.on_native_event(2, 0x2000, NativeFullscreenEvent::WillExit),
+            MacFullscreenAction::Noop
+        );
+
+        // User clicks Dock / tray icon mid-exit -> cancels pending close synchronously!
+        assert!(sm.invalidate_pending_close());
+        assert!(!sm.is_pending_close_still_active(2, 0x2000, 2, 0x2000, vis_gen));
+
+        // Late DidExit and stale fallback timer must BOTH be no-ops (never hide reopened window!).
+        assert_eq!(
+            sm.on_native_event(2, 0x2000, NativeFullscreenEvent::DidExit),
+            MacFullscreenAction::Noop
+        );
+        assert!(!sm.confirm_deferred_hide_ready(2, 0x2000, 2, 0x2000, vis_gen, false));
+        assert_eq!(
+            sm.on_fallback_timeout(2, 0x2000, vis_gen, false),
+            MacFullscreenAction::Noop
+        );
+        assert!(!sm.is_fullscreen_or_closing());
+    }
+
+    #[test]
+    fn macos_fullscreen_close_during_entry_waits_for_did_enter_then_exits_once() {
+        let mut sm = MacFullscreenCloseMachine::default();
+        sm.attach(3, 0x3000, false);
+
+        assert_eq!(
+            sm.on_native_event(3, 0x3000, NativeFullscreenEvent::WillEnter),
+            MacFullscreenAction::Noop
+        );
+
+        // Close requested mid-entry: waits for DidEnter without calling set_fullscreen yet.
+        let enter_gen = match sm.on_close_requested(3, 0x3000, false, true) {
+            MacFullscreenAction::WaitAndArmFallback {
+                instance_id: 3,
+                native_window_id: 0x3000,
+                visibility_gen,
+            } => visibility_gen,
+            other => panic!("expected WaitAndArmFallback, got {other:?}"),
+        };
+        // Duplicate close while Entering is a no-op.
+        assert_eq!(
+            sm.on_close_requested(3, 0x3000, false, true),
+            MacFullscreenAction::Noop
+        );
+
+        // DidEnter fires -> NOW requests fullscreen exit once with a strictly newer gen!
+        let exit_gen = match sm.on_native_event(3, 0x3000, NativeFullscreenEvent::DidEnter) {
+            MacFullscreenAction::RequestFullscreenExitAndArmFallback {
+                instance_id: 3,
+                native_window_id: 0x3000,
+                visibility_gen,
+            } => visibility_gen,
+            other => panic!("expected RequestFullscreenExitAndArmFallback, got {other:?}"),
+        };
+        assert!(exit_gen > enter_gen);
+
+        // Earlier Entering-phase fallback timer is stale and ignored.
+        assert_eq!(
+            sm.on_fallback_timeout(3, 0x3000, enter_gen, true),
+            MacFullscreenAction::Noop
+        );
+
+        // WillExit + DidExit completes the deferred hide cleanly.
+        assert_eq!(
+            sm.on_native_event(3, 0x3000, NativeFullscreenEvent::WillExit),
+            MacFullscreenAction::Noop
+        );
+        assert_eq!(
+            sm.on_native_event(3, 0x3000, NativeFullscreenEvent::DidExit),
+            MacFullscreenAction::CompleteDeferredHide {
+                instance_id: 3,
+                native_window_id: 0x3000,
+                visibility_gen: exit_gen,
+            }
+        );
+    }
+
+    #[test]
+    fn macos_fullscreen_stale_instance_and_missing_notification_fallback_and_failed_exit() {
+        let mut sm = MacFullscreenCloseMachine::default();
+        sm.attach(4, 0x4000, true);
+
+        // Stale instance or stale NSWindow notifications are ignored.
+        assert_eq!(
+            sm.on_native_event(3, 0x4000, NativeFullscreenEvent::DidExit),
+            MacFullscreenAction::Noop
+        );
+        assert_eq!(
+            sm.on_native_event(4, 0x9999, NativeFullscreenEvent::DidExit),
+            MacFullscreenAction::Noop
+        );
+
+        // Missing DidExit notification: 3s fallback cancels close & reveals (NEVER hides!).
+        let gen1 = match sm.on_close_requested(4, 0x4000, true, true) {
+            MacFullscreenAction::RequestFullscreenExitAndArmFallback { visibility_gen, .. } => {
+                visibility_gen
+            }
+            other => panic!("expected RequestFullscreenExitAndArmFallback, got {other:?}"),
+        };
+        assert_eq!(
+            sm.on_fallback_timeout(4, 0x4000, gen1, true),
+            MacFullscreenAction::CancelAndReveal {
+                instance_id: 4,
+                native_window_id: 0x4000,
+            }
+        );
+        // Late DidExit arriving after fallback cancelled close MUST NOT hide!
+        assert_eq!(
+            sm.on_native_event(4, 0x4000, NativeFullscreenEvent::DidExit),
+            MacFullscreenAction::Noop
+        );
+
+        // Re-enter fullscreen and simulate set_fullscreen(false) returning Err:
+        // immediately cancels and reveals without hiding.
+        sm.attach(5, 0x5000, true);
+        let gen2 = match sm.on_close_requested(5, 0x5000, true, true) {
+            MacFullscreenAction::RequestFullscreenExitAndArmFallback { visibility_gen, .. } => {
+                visibility_gen
+            }
+            other => panic!("expected RequestFullscreenExitAndArmFallback, got {other:?}"),
+        };
+        assert_eq!(
+            sm.on_exit_request_failed(5, 0x5000, gen2, true),
+            MacFullscreenAction::CancelAndReveal {
+                instance_id: 5,
+                native_window_id: 0x5000,
+            }
+        );
+        assert!(!sm.confirm_deferred_hide_ready(5, 0x5000, 5, 0x5000, gen2, false));
+    }
+
+    #[test]
+    fn tier2_destroy_gate_blocks_eviction_during_fullscreen_transition_or_visible_window() {
+        // Stale phase / instance mismatch -> SkipStale.
+        assert_eq!(
+            evaluate_tier2_destroy_gate(MainPhase::Visible, 1, 1, false, false, false, false),
+            Tier2DestroyGate::SkipStale
+        );
+        assert_eq!(
+            evaluate_tier2_destroy_gate(MainPhase::Destroying, 2, 1, false, false, false, false),
+            Tier2DestroyGate::SkipStale
+        );
+        // Lease held -> AbortByLease.
+        assert_eq!(
+            evaluate_tier2_destroy_gate(MainPhase::Destroying, 1, 1, true, false, false, false),
+            Tier2DestroyGate::AbortByLease
+        );
+        // Native fullscreen or pending fullscreen-close -> AbortStillActive (NEVER destroy!).
+        assert_eq!(
+            evaluate_tier2_destroy_gate(MainPhase::Destroying, 1, 1, false, false, false, true),
+            Tier2DestroyGate::AbortStillActive {
+                visible: true,
+                minimized: false,
+            }
+        );
+        // Window still visible or minimized -> AbortStillActive.
+        assert_eq!(
+            evaluate_tier2_destroy_gate(MainPhase::Destroying, 1, 1, false, true, false, false),
+            Tier2DestroyGate::AbortStillActive {
+                visible: true,
+                minimized: false,
+            }
+        );
+        assert_eq!(
+            evaluate_tier2_destroy_gate(MainPhase::Destroying, 1, 1, false, false, true, false),
+            Tier2DestroyGate::AbortStillActive {
+                visible: false,
+                minimized: true,
+            }
+        );
+        // Truly hidden, matching instance, no lease, no fullscreen -> Proceed.
+        assert_eq!(
+            evaluate_tier2_destroy_gate(MainPhase::Destroying, 1, 1, false, false, false, false),
+            Tier2DestroyGate::Proceed
+        );
     }
 }
