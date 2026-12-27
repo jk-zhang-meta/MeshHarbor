@@ -115,7 +115,7 @@
 
     <!-- Live connections table -->
     <v-card variant="outlined">
-      <v-progress-linear v-if="loading && !items.length" indeterminate color="primary" />
+      <v-progress-linear v-if="showLoadingBar" indeterminate color="primary" />
 
       <v-table v-if="items.length" density="comfortable" class="live-table">
         <thead>
@@ -322,8 +322,12 @@ import {
 } from '@/api/monitoring'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useVisibleClock } from '@/composables/useVisibleClock'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import { useAuthStore } from '@/stores/auth'
 import PartyAttributionCell from './PartyAttributionCell.vue'
+
+defineOptions({ name: 'LiveMonitoringTab' })
 
 const props = defineProps<{
   tenantId: string
@@ -334,6 +338,7 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const { showSuccess, showError } = useSnackbar()
+const { isActive, onActivate, onDeactivate } = useViewActive()
 
 const scopeUserId = computed<string | undefined>(() => {
   if (route.query.account_scope === 'guest_only' || route.query.user_id === '__guest__') {
@@ -351,6 +356,7 @@ const items = ref<LiveMonitoringItem[]>([])
 const counts = ref({ total: 0, remote: 0, ssh: 0 })
 const capabilities = ref<MonitoringCapabilities | null>(null)
 const loading = ref(false)
+const showLoadingBar = useDelayedBusy(() => loading.value && !items.value.length)
 const liveError = ref('')
 const lastSyncedDate = ref<Date | null>(null)
 const lastSyncedAt = computed(() =>
@@ -369,6 +375,7 @@ const pendingDisconnect = ref<LiveMonitoringItem | null>(null)
 const disconnecting = ref(false)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let visibilityListenerAttached = false
 let inFlight = false
 let pendingReload = false
 let requestSeq = 0
@@ -440,8 +447,6 @@ async function loadLive(showSpinner = false, force = false) {
     lastSyncedDate.value = new Date()
   } catch (e) {
     if (seq !== requestSeq) return
-    items.value = []
-    counts.value = { total: 0, remote: 0, ssh: 0 }
     liveError.value = e instanceof Error ? e.message : t('mh.monitoring.live.unavailable')
   } finally {
     if (seq === requestSeq) {
@@ -498,7 +503,7 @@ async function confirmDisconnectNow() {
 function startPolling() {
   stopPolling()
   pollTimer = setInterval(() => {
-    if (autoRefresh.value && document.visibilityState === 'visible') {
+    if (isActive.value && autoRefresh.value && document.visibilityState === 'visible') {
       void loadLive(false)
     }
   }, 2000)
@@ -511,21 +516,38 @@ function stopPolling() {
   }
 }
 
+function attachVisibilityListener() {
+  if (visibilityListenerAttached) return
+  visibilityListenerAttached = true
+  document.addEventListener('visibilitychange', onVisibilityChange)
+}
+
+function detachVisibilityListener() {
+  if (!visibilityListenerAttached) return
+  visibilityListenerAttached = false
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+}
+
 function onVisibilityChange() {
-  if (document.visibilityState === 'visible' && autoRefresh.value) {
+  if (isActive.value && document.visibilityState === 'visible' && autoRefresh.value) {
     void loadLive(false)
   }
 }
 
+let hasBeenDeactivated = false
+
 watch(
   [() => props.tenantId, kindFilter, scopeUserId, scopeAgentId, () => auth.isSuperAdminWorkspace],
-  ([newTid], [oldTid]) => {
-    if (newTid !== oldTid) {
+  ([newTid, _newKind, newUser, newAgent, newAdmin], [oldTid, _oldKind, oldUser, oldAgent, oldAdmin]) => {
+    const scopeChanged =
+      newTid !== oldTid || newUser !== oldUser || newAgent !== oldAgent || newAdmin !== oldAdmin
+    if (scopeChanged) {
       items.value = []
       counts.value = { total: 0, remote: 0, ssh: 0 }
       disconnectDialog.value = false
       pendingDisconnect.value = null
     }
+    if (!isActive.value) return
     void loadLive(true, true)
   },
 )
@@ -533,12 +555,26 @@ watch(
 onMounted(() => {
   void loadLive(true)
   startPolling()
-  document.addEventListener('visibilitychange', onVisibilityChange)
+  attachVisibilityListener()
+})
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
+  stopPolling()
+  detachVisibilityListener()
+  pendingReload = false
+})
+
+onActivate(() => {
+  if (!hasBeenDeactivated) return
+  attachVisibilityListener()
+  startPolling()
+  void loadLive(items.value.length === 0, true)
 })
 
 onBeforeUnmount(() => {
   stopPolling()
-  document.removeEventListener('visibilitychange', onVisibilityChange)
+  detachVisibilityListener()
 })
 </script>
 

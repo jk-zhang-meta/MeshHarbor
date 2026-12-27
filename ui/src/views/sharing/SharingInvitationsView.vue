@@ -75,11 +75,14 @@ import { useI18n } from 'vue-i18n'
 import TemporaryDevicesSection from '@/components/admin/TemporaryDevicesSection.vue'
 import DeviceSharesView from '@/views/account/DeviceSharesView.vue'
 import { ApiError, api } from '@/api/client'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import { useTenantStore } from '@/stores/tenant'
 import { canManageAgents } from '@/utils/permissions'
+
+defineOptions({ name: 'SharingInvitationsView' })
 
 const { t } = useI18n()
 const route = useRoute()
@@ -87,6 +90,7 @@ const router = useRouter()
 const auth = useAuthStore()
 const tenantStore = useTenantStore()
 const caps = useCapabilitiesStore()
+const { isActive, onActivate } = useViewActive()
 
 const showSuperAdminScopeBar = computed(
   () => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace,
@@ -113,6 +117,11 @@ const scopeAgentId = ref<string | null>(
   resolveScopeAgentFromQuery(route.query as Record<string, unknown>),
 )
 
+function syncScopeFromRoute() {
+  scopeUserId.value = resolveScopeUserFromQuery(route.query as Record<string, unknown>)
+  scopeAgentId.value = resolveScopeAgentFromQuery(route.query as Record<string, unknown>)
+}
+
 watch(
   () => [
     route.query.account_scope,
@@ -122,8 +131,8 @@ watch(
     route.query.device_id,
   ],
   () => {
-    scopeUserId.value = resolveScopeUserFromQuery(route.query as Record<string, unknown>)
-    scopeAgentId.value = resolveScopeAgentFromQuery(route.query as Record<string, unknown>)
+    if (!isActive.value) return
+    syncScopeFromRoute()
   },
 )
 
@@ -286,6 +295,8 @@ async function probeTemporaryCount(tid: string) {
   }
 }
 
+let dirtyProbe = false
+
 watch(
   [
     tenantId,
@@ -298,8 +309,21 @@ watch(
   ([tid]) => {
     // R4-P1-10: Reset tab badge count immediately on scope change BEFORE awaiting probe!
     activeTempCount.value = 0
+    if (!isActive.value) {
+      dirtyProbe = true
+      return
+    }
+    dirtyProbe = false
     void probeTemporaryCount(tid)
   },
   { immediate: true },
 )
+
+onActivate(() => {
+  syncScopeFromRoute()
+  if (dirtyProbe) {
+    dirtyProbe = false
+    void probeTemporaryCount(tenantId.value)
+  }
+})
 </script>

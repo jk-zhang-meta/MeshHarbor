@@ -8,8 +8,10 @@ import {
   type PlatformView,
 } from '@/api/platformView'
 import { useAccountApprovalStore } from '@/stores/accountApproval'
+import { useTenantStore } from '@/stores/tenant'
 import { useWsStore } from '@/stores/ws'
 import { appPath } from '@/utils/deployment'
+import { resetKeepAliveViews } from '@/composables/useKeepAliveState'
 import type { User } from './auth'
 
 export interface PlatformAccess {
@@ -39,9 +41,11 @@ export function usePlatformAccess(user: Ref<User | null>) {
   let expiry: ReturnType<typeof setTimeout> | undefined
   let recheck: ReturnType<typeof setInterval> | undefined
   let checking = false
+  let refreshInFlight: { promise: Promise<PlatformAccess | null>; userId: string; active: boolean } | null = null
 
   function resetPlatform() {
     generation++
+    refreshInFlight = null
     platformAccess.value = null
     clearTimeout(expiry)
     clearInterval(recheck)
@@ -56,6 +60,8 @@ export function usePlatformAccess(user: Ref<User | null>) {
     selectPlatformView(null)
     if (user.value) user.value.is_platform_admin = false
     useAccountApprovalStore().reset()
+    useTenantStore().reset()
+    resetKeepAliveViews()
     useWsStore().disconnect()
     return true
   }
@@ -90,49 +96,65 @@ export function usePlatformAccess(user: Ref<User | null>) {
   async function refreshPlatformAccess() {
     const id = user.value?.id
     if (!id || leavingPlatform.value) return null
+    if (
+      refreshInFlight &&
+      refreshInFlight.userId === id &&
+      refreshInFlight.active === platformActive.value
+    ) {
+      return refreshInFlight.promise
+    }
     const attempt = ++generation
-    try {
-      const access = await api.get<PlatformAccess>(endpoint)
-      if (attempt !== generation || id !== user.value?.id) return null
-      const view = currentPlatformView()
-      if (platformActive.value) {
-        const validBase =
-          hasActiveAccess(access) &&
-          view?.userId === id &&
-          view.tenantId === access.tenant_id &&
-          Boolean(access.tenant_id) &&
-          Boolean(access.expires_at)
-        const rollingTrusted = validBase && access.trusted_workspace === true && view?.trusted === true
-        if (!validBase || (!rollingTrusted && view!.expiresAt !== access.expires_at)) {
-          platformRevoked()
-          return null
-        }
-        if (rollingTrusted && view!.expiresAt !== access.expires_at) {
-          if (!renewPlatformViewExpiry(access.expires_at!)) {
+    const activeAtStart = platformActive.value
+    const run = (async (): Promise<PlatformAccess | null> => {
+      try {
+        const access = await api.get<PlatformAccess>(endpoint)
+        if (attempt !== generation || id !== user.value?.id) return null
+        const view = currentPlatformView()
+        if (platformActive.value) {
+          const validBase =
+            hasActiveAccess(access) &&
+            view?.userId === id &&
+            view.tenantId === access.tenant_id &&
+            Boolean(access.tenant_id) &&
+            Boolean(access.expires_at)
+          const rollingTrusted = validBase && access.trusted_workspace === true && view?.trusted === true
+          if (!validBase || (!rollingTrusted && view!.expiresAt !== access.expires_at)) {
             platformRevoked()
             return null
           }
-          scheduleExpiry(access.expires_at!)
+          if (rollingTrusted && view!.expiresAt !== access.expires_at) {
+            if (!renewPlatformViewExpiry(access.expires_at!)) {
+              platformRevoked()
+              return null
+            }
+            scheduleExpiry(access.expires_at!)
+          }
+          platformAccess.value = access
+          return access
         }
         platformAccess.value = access
+        if (
+          access.trusted_workspace === true &&
+          hasActiveAccess(access) &&
+          !platformActive.value &&
+          !leavingPlatform.value
+        ) {
+          await activate(access)
+        }
         return access
+      } catch {
+        if (attempt === generation) {
+          platformAccess.value = null
+          if (platformActive.value) platformRevoked()
+        }
+        return null
       }
-      platformAccess.value = access
-      if (
-        access.trusted_workspace === true &&
-        hasActiveAccess(access) &&
-        !platformActive.value &&
-        !leavingPlatform.value
-      ) {
-        await activate(access)
-      }
-      return access
-    } catch {
-      if (attempt === generation) {
-        platformAccess.value = null
-        if (platformActive.value) platformRevoked()
-      }
-      return null
+    })()
+    refreshInFlight = { promise: run, userId: id, active: activeAtStart }
+    try {
+      return await run
+    } finally {
+      if (refreshInFlight?.promise === run) refreshInFlight = null
     }
   }
 
@@ -164,6 +186,8 @@ export function usePlatformAccess(user: Ref<User | null>) {
     user.value = effective
     platformActive.value = true
     useAccountApprovalStore().reset()
+    useTenantStore().reset()
+    resetKeepAliveViews()
     const ws = useWsStore()
     ws.setTenantAffinity(access.tenant_id)
     ws.forceRedial()

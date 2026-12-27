@@ -19,7 +19,7 @@
       </v-btn-toggle>
     </v-card-title>
     <v-card-text>
-      <v-progress-linear v-if="gpuStore.usersLoading" indeterminate class="mb-2" />
+      <v-progress-linear v-if="showUsersLoading" indeterminate class="mb-2" />
       <v-table v-if="gpuStore.users.length" density="compact" class="table-stack-xs">
         <thead>
           <tr>
@@ -56,12 +56,14 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import { useGpuStore } from '@/stores/gpu'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import type { GpuRange } from '@/api/gpu'
 
 defineProps<{ tenantId: string }>()
 
 const { t } = useI18n()
 const gpuStore = useGpuStore()
+const showUsersLoading = useDelayedBusy(() => gpuStore.usersLoading)
 
 function fmtVram(mb: number): string {
   return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GiB` : `${mb} MiB`

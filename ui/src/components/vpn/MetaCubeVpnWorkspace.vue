@@ -865,12 +865,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
 import {
   DEFAULT_GAME_BOOST_PRESETS,
   getPlatformAdapter,
   isSuperAdminBuildEnabled,
+  isTauriRuntime,
   type DeviceVpnCommandResponse,
   type DeviceVpnOperation,
   type LocalVpnApplyPatch,
@@ -1004,7 +1006,20 @@ function emptySnapshot(): LocalVpnSnapshot {
   }
 }
 
-const snapshot = shallowRef<LocalVpnSnapshot>(emptySnapshot())
+function initialLocalSnapshot(): LocalVpnSnapshot {
+  if (!isRemote.value) {
+    if (platformStore.localVpnSnapshot) {
+      return platformStore.localVpnSnapshot
+    }
+    if (isTauriRuntime()) {
+      const cached = getCachedResource<LocalVpnSnapshot>('desktop:vpn:snapshot')
+      if (cached) return cached
+    }
+  }
+  return emptySnapshot()
+}
+
+const snapshot = shallowRef<LocalVpnSnapshot>(initialLocalSnapshot())
 const templates = shallowRef<LocalVpnTemplateItem[]>([])
 const connections = shallowRef<LocalVpnConnectionRow[]>([])
 const logs = shallowRef<LocalVpnLogRow[]>([])
@@ -1332,13 +1347,25 @@ async function fetchExitIpInfo() {
   }
 }
 
+let copiedEnvTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearCopiedEnvTimer() {
+  if (copiedEnvTimer !== null) {
+    clearTimeout(copiedEnvTimer)
+    copiedEnvTimer = null
+  }
+  copiedEnv.value = false
+}
+
 async function copyProxyEnv() {
   const addr = localProxyAddress.value
   const cmd = `export https_proxy=http://${addr} http_proxy=http://${addr} all_proxy=socks5://${addr}`
   try {
     await navigator.clipboard?.writeText(cmd)
     copiedEnv.value = true
-    setTimeout(() => {
+    if (copiedEnvTimer !== null) clearTimeout(copiedEnvTimer)
+    copiedEnvTimer = setTimeout(() => {
+      copiedEnvTimer = null
       copiedEnv.value = false
     }, 1800)
   } catch {
@@ -1386,6 +1413,14 @@ let refreshSeq = 0
 let subsSeq = 0
 let connectionsSeq = 0
 let logsSeq = 0
+let selectSeq = 0
+const selectSeqByGroup = new Map<string, number>()
+const confirmedGroupNow = new Map<string, string>()
+let routeModeSeq = 0
+let confirmedRouteMode: LocalVpnSnapshot['route_mode'] | null = null
+let gatewaySeq = 0
+let busyActionOpSeq = 0
+let savingSettingsOpSeq = 0
 let releaseYamlLease: (() => void) | null = null
 let deviceScopeGen = 0
 let activeScopeKey = ''
@@ -1430,7 +1465,15 @@ function resetScopeForKey(nextScopeKey: string, modeChanged: boolean) {
   inFlightRefresh = null
   lastRefreshedRemoteRaw = null
   refreshSeq += 1
-  snapshot.value = emptySnapshot()
+  selectSeq += 1
+  selectSeqByGroup.clear()
+  confirmedGroupNow.clear()
+  routeModeSeq += 1
+  confirmedRouteMode = null
+  gatewaySeq += 1
+  busyActionOpSeq += 1
+  savingSettingsOpSeq += 1
+  snapshot.value = initialLocalSnapshot()
   deviceCommandRevision.value = null
   deviceCommandEpoch.value = null
   deviceCommandAuthoritative.value = false
@@ -1808,14 +1851,15 @@ async function refreshAll(opts?: {
   throwOnError?: boolean
   minVerifiedCommandRevision?: number
   requireGameBoost?: boolean
+  silent?: boolean
 }): Promise<boolean> {
   const originScopeGen = deviceScopeGen
   const originIsRemote = isRemote.value
   const originTenantId = props.tenantId
   const originAgentId = props.agentId
   const reqSeq = ++refreshSeq
-  loading.value = true
-  if (!opts?.preserveError) error.value = ''
+  if (!opts?.silent) loading.value = true
+  if (!opts?.preserveError && !opts?.silent) error.value = ''
 
   const run = (async (): Promise<boolean> => {
     try {
@@ -1848,6 +1892,9 @@ async function refreshAll(opts?: {
           revision: deviceCommandRevision.value ?? nextSnap.revision,
           revision_epoch: deviceCommandEpoch.value ?? nextSnap.revision_epoch,
         }
+        confirmedRouteMode = snapshot.value.route_mode
+        confirmedGroupNow.clear()
+        for (const g of snapshot.value.groups) confirmedGroupNow.set(g.name, g.now)
         snapshotLoadedScopeGen = originScopeGen
         return true
       } else {
@@ -1863,6 +1910,12 @@ async function refreshAll(opts?: {
               }
             : nextSnap
         snapshot.value = mergedSnap
+        confirmedRouteMode = mergedSnap.route_mode
+        confirmedGroupNow.clear()
+        for (const g of mergedSnap.groups) confirmedGroupNow.set(g.name, g.now)
+        if (isTauriRuntime()) {
+          setCachedResource('desktop:vpn:snapshot', mergedSnap)
+        }
         snapshotLoadedScopeGen = originScopeGen
         if (tab.value === 'activity' && activitySubTab.value === 'connections') {
           await fetchConnections()
@@ -1879,7 +1932,9 @@ async function refreshAll(opts?: {
       }
     } catch (e) {
       if (originScopeGen !== deviceScopeGen || reqSeq !== refreshSeq) return false
-      error.value = e instanceof Error ? e.message : String(e)
+      if (!opts?.silent) {
+        error.value = e instanceof Error ? e.message : String(e)
+      }
       if (opts?.throwOnError) {
         throw e
       }
@@ -1903,21 +1958,89 @@ async function applyGatewayPatch(
   action: 'starting' | 'stopping' | 'switching' = 'switching',
 ) {
   const originScopeGen = deviceScopeGen
+  const reqSeq = ++gatewaySeq
+  const myBusyOp = ++busyActionOpSeq
+  const prevSnapshot = snapshot.value
+  let optimisticSnap = prevSnapshot
+  // Preserve `hasResidualSystemProxy` truthfulness — NEVER clear it optimistically!
+  if (!hasResidualSystemProxy.value) {
+    const nextGatewayMode = patch.gateway_mode ?? prevSnapshot.gateway_mode
+    const nextRunning =
+      patch.enabled !== undefined
+        ? Boolean(patch.enabled && nextGatewayMode !== 'off')
+        : prevSnapshot.running
+    const nextSystemProxy =
+      patch.system_proxy !== undefined
+        ? nextRunning && Boolean(patch.system_proxy)
+        : nextRunning
+          ? prevSnapshot.system_proxy
+          : false
+    const nextTunEnabled = nextRunning && nextGatewayMode === 'tun'
+    optimisticSnap = {
+      ...prevSnapshot,
+      running: nextRunning,
+      gateway_mode: nextGatewayMode,
+      system_proxy: nextSystemProxy,
+      tun_enabled: nextTunEnabled,
+      ...(patch.route_mode !== undefined ? { route_mode: patch.route_mode } : {}),
+      ...(patch.template_preset !== undefined ? { template_preset: patch.template_preset } : {}),
+      ...(patch.allow_lan !== undefined ? { allow_lan: patch.allow_lan } : {}),
+    }
+    snapshot.value = optimisticSnap
+  }
   error.value = ''
   busyAction.value = action
+  const prevFields = {
+    running: prevSnapshot.running,
+    gateway_mode: prevSnapshot.gateway_mode,
+    system_proxy: prevSnapshot.system_proxy,
+    tun_enabled: prevSnapshot.tun_enabled,
+    route_mode: prevSnapshot.route_mode,
+    template_preset: prevSnapshot.template_preset,
+    allow_lan: prevSnapshot.allow_lan,
+  }
+  const rollbackIfLatest = () => {
+    if (originScopeGen === deviceScopeGen && reqSeq === gatewaySeq) {
+      // Field-scoped rollback: restore only gateway-owned fields so concurrent
+      // node selections or unrelated updates are never clobbered.
+      snapshot.value = {
+        ...snapshot.value,
+        running: prevFields.running,
+        gateway_mode: prevFields.gateway_mode,
+        system_proxy: prevFields.system_proxy,
+        tun_enabled: prevFields.tun_enabled,
+        ...(patch.route_mode !== undefined ? { route_mode: prevFields.route_mode } : {}),
+        ...(patch.template_preset !== undefined ? { template_preset: prevFields.template_preset } : {}),
+        ...(patch.allow_lan !== undefined ? { allow_lan: prevFields.allow_lan } : {}),
+      }
+    }
+  }
   try {
     if (isRemote.value) {
-      await dispatchRemoteCommand(patch.enabled ? 'start' : 'stop', patch as Record<string, unknown>)
+      const res = await dispatchRemoteCommand(
+        patch.enabled ? 'start' : 'stop',
+        patch as Record<string, unknown>,
+      )
+      if (originScopeGen !== deviceScopeGen) return
+      if ((res.conflict || !res.ok) && snapshot.value === optimisticSnap) {
+        rollbackIfLatest()
+      }
     } else {
       const next = await getPlatformAdapter().localVpn.apply(patch)
       if (originScopeGen !== deviceScopeGen) return
-      snapshot.value = next
+      if (reqSeq === gatewaySeq) {
+        snapshot.value = next
+        if (isTauriRuntime()) {
+          setCachedResource('desktop:vpn:snapshot', next)
+        }
+      }
     }
   } catch (e) {
     if (e instanceof StaleDeviceScopeError || originScopeGen !== deviceScopeGen) return
+    rollbackIfLatest()
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
-    if (originScopeGen === deviceScopeGen) {
+    if (originScopeGen === deviceScopeGen && myBusyOp === busyActionOpSeq) {
       busyAction.value = null
     }
   }
@@ -1998,19 +2121,50 @@ async function onSwitchTemplatePreset(preset: string) {
 async function onApplySettingsPatch(patch: LocalVpnApplyPatch) {
   if (isRemote.value) return
   const originScopeGen = deviceScopeGen
+  const reqSeq = ++gatewaySeq
+  const mySettingsOp = ++savingSettingsOpSeq
+  const prevSnapshot = snapshot.value
+  snapshot.value = {
+    ...prevSnapshot,
+    ...(patch.template_preset !== undefined ? { template_preset: patch.template_preset } : {}),
+    ...(patch.allow_lan !== undefined ? { allow_lan: patch.allow_lan } : {}),
+    ...(patch.cn_bypass !== undefined ? { cn_bypass: patch.cn_bypass } : {}),
+    ...(patch.adblock_enabled !== undefined ? { adblock_enabled: patch.adblock_enabled } : {}),
+    ...(patch.custom_rules !== undefined ? { custom_rules: patch.custom_rules } : {}),
+    ...(patch.route_mode !== undefined ? { route_mode: patch.route_mode } : {}),
+  }
   savingSettings.value = true
   error.value = ''
   notice.value = ''
   try {
     const next = await getPlatformAdapter().localVpn.apply(patch)
     if (originScopeGen !== deviceScopeGen) return
-    snapshot.value = next
+    if (reqSeq === gatewaySeq) {
+      snapshot.value = next
+      if (isTauriRuntime()) {
+        setCachedResource('desktop:vpn:snapshot', next)
+      }
+    }
     notice.value = isZh.value ? 'VPN 设置已保存并生效' : 'VPN settings saved and applied'
   } catch (e) {
     if (originScopeGen !== deviceScopeGen) return
+    if (reqSeq === gatewaySeq) {
+      // Field-scoped rollback: restore only the settings fields patched by this request.
+      snapshot.value = {
+        ...snapshot.value,
+        ...(patch.template_preset !== undefined ? { template_preset: prevSnapshot.template_preset } : {}),
+        ...(patch.allow_lan !== undefined ? { allow_lan: prevSnapshot.allow_lan } : {}),
+        ...(patch.cn_bypass !== undefined ? { cn_bypass: prevSnapshot.cn_bypass } : {}),
+        ...(patch.adblock_enabled !== undefined ? { adblock_enabled: prevSnapshot.adblock_enabled } : {}),
+        ...(patch.custom_rules !== undefined ? { custom_rules: prevSnapshot.custom_rules } : {}),
+        ...(patch.route_mode !== undefined ? { route_mode: prevSnapshot.route_mode } : {}),
+      }
+    }
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
-    if (originScopeGen === deviceScopeGen) savingSettings.value = false
+    if (originScopeGen === deviceScopeGen && mySettingsOp === savingSettingsOpSeq) {
+      savingSettings.value = false
+    }
   }
 }
 
@@ -2042,34 +2196,101 @@ const evalRuleFn = computed<((req: LocalVpnEvalRuleRequest) => Promise<LocalVpnE
 
 async function onRouteMode(mode: 'rule' | 'global' | 'direct') {
   const originScopeGen = deviceScopeGen
+  const reqSeq = ++routeModeSeq
+  if (confirmedRouteMode === null) {
+    confirmedRouteMode = snapshot.value.route_mode
+  }
+  const baselineMode = confirmedRouteMode
+  const optimisticSnap =
+    snapshot.value.route_mode !== mode ? { ...snapshot.value, route_mode: mode } : snapshot.value
+  if (optimisticSnap !== snapshot.value) {
+    snapshot.value = optimisticSnap
+  }
   error.value = ''
+  const rollbackIfLatest = () => {
+    if (originScopeGen === deviceScopeGen && reqSeq === routeModeSeq) {
+      snapshot.value = { ...snapshot.value, route_mode: baselineMode }
+    }
+  }
   try {
     if (isRemote.value) {
-      await dispatchRemoteCommand('set_route_mode', { route_mode: mode })
+      const res = await dispatchRemoteCommand('set_route_mode', { route_mode: mode })
+      if (originScopeGen !== deviceScopeGen) return
+      if (res.ok && !res.conflict && reqSeq === routeModeSeq) {
+        confirmedRouteMode = mode
+      } else if ((res.conflict || !res.ok) && snapshot.value === optimisticSnap) {
+        rollbackIfLatest()
+      }
     } else {
       await getPlatformAdapter().localVpn.setMode(mode)
       if (originScopeGen !== deviceScopeGen) return
-      await refreshAll()
+      if (reqSeq === routeModeSeq) {
+        confirmedRouteMode = mode
+      }
+      await refreshAll({ silent: true })
     }
   } catch (e) {
     if (e instanceof StaleDeviceScopeError || originScopeGen !== deviceScopeGen) return
+    rollbackIfLatest()
     error.value = e instanceof Error ? e.message : String(e)
   }
 }
 
 async function onSelectNode(group: string, node: string) {
   const originScopeGen = deviceScopeGen
+  selectSeq += 1
+  const reqSeq = (selectSeqByGroup.get(group) ?? 0) + 1
+  selectSeqByGroup.set(group, reqSeq)
+  const prevGroups = snapshot.value.groups
+  const targetIdx = prevGroups.findIndex((g) => g.name === group)
+  if (targetIdx >= 0 && !confirmedGroupNow.has(group)) {
+    confirmedGroupNow.set(group, prevGroups[targetIdx].now)
+  }
+  const baselineNow = confirmedGroupNow.get(group) ?? (targetIdx >= 0 ? prevGroups[targetIdx].now : null)
+  const optimisticSnap =
+    targetIdx >= 0 && prevGroups[targetIdx].now !== node
+      ? {
+          ...snapshot.value,
+          groups: prevGroups.map((g, idx) => (idx === targetIdx ? { ...g, now: node } : g)),
+        }
+      : snapshot.value
+  if (optimisticSnap !== snapshot.value) {
+    snapshot.value = optimisticSnap
+  }
   error.value = ''
+  const rollbackIfLatest = () => {
+    if (
+      originScopeGen === deviceScopeGen &&
+      selectSeqByGroup.get(group) === reqSeq &&
+      targetIdx >= 0 &&
+      baselineNow !== null
+    ) {
+      snapshot.value = {
+        ...snapshot.value,
+        groups: snapshot.value.groups.map((g) => (g.name === group ? { ...g, now: baselineNow } : g)),
+      }
+    }
+  }
   try {
     if (isRemote.value) {
-      await dispatchRemoteCommand('select_proxy', { group, member: node })
+      const res = await dispatchRemoteCommand('select_proxy', { group, member: node })
+      if (originScopeGen !== deviceScopeGen) return
+      if (res.ok && !res.conflict && selectSeqByGroup.get(group) === reqSeq) {
+        confirmedGroupNow.set(group, node)
+      } else if ((res.conflict || !res.ok) && snapshot.value === optimisticSnap) {
+        rollbackIfLatest()
+      }
     } else {
       await getPlatformAdapter().localVpn.selectMember(group, node)
       if (originScopeGen !== deviceScopeGen) return
-      await refreshAll()
+      if (selectSeqByGroup.get(group) === reqSeq) {
+        confirmedGroupNow.set(group, node)
+      }
+      await refreshAll({ silent: true })
     }
   } catch (e) {
     if (e instanceof StaleDeviceScopeError || originScopeGen !== deviceScopeGen) return
+    rollbackIfLatest()
     error.value = e instanceof Error ? e.message : String(e)
   }
 }
@@ -2467,7 +2688,20 @@ watch(
   { immediate: true },
 )
 
+let hasBeenDeactivated = false
+
+onActivated(() => {
+  if (!hasBeenDeactivated) return
+  void refreshAll({ silent: true })
+})
+
+onDeactivated(() => {
+  hasBeenDeactivated = true
+  clearCopiedEnvTimer()
+})
+
 onUnmounted(() => {
+  clearCopiedEnvTimer()
   clearYamlDirty()
 })
 </script>

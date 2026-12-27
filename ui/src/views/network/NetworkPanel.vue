@@ -169,7 +169,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onActivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { isSuperAdminBuildEnabled } from '@/platform'
@@ -186,6 +186,8 @@ import NetInventorySection from '@/components/admin/NetInventorySection.vue'
 
 type TopologySub = 'topology' | 'zones' | 'relays'
 type AdvancedSub = 'forwards' | 'inventory'
+
+defineOptions({ name: 'NetworkPanel' })
 
 const { t } = useI18n()
 const route = useRoute()
@@ -248,6 +250,12 @@ watch(showSuperAdminScopeBar, (ok) => {
 
 onMounted(() => {
   if (showSuperAdminScopeBar.value) void loadSuperAdminAccountTenants()
+})
+
+onActivated(() => {
+  if (showSuperAdminScopeBar.value && accountTenants.value.length === 0) {
+    void loadSuperAdminAccountTenants()
+  }
 })
 
 const topologySub = computed<TopologySub>(() => {

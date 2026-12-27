@@ -75,13 +75,15 @@
       </div>
     </v-card>
 
-    <!-- Loading authoritative remote state -->
-    <v-card v-else-if="loadingState" variant="outlined" rounded="lg" class="pa-8 text-center">
+    <!-- Loading authoritative remote state (cold load only; keep tab mounted during same-device refresh) -->
+    <v-card v-else-if="loadingState && !authoritativeConfig && showColdLoading" variant="outlined" rounded="lg" class="pa-8 text-center">
       <v-progress-circular indeterminate color="primary" size="28" class="mb-3" />
       <div class="text-body-2 text-medium-emphasis">
         {{ isZh ? '正在读取设备游戏加速配置…' : 'Loading authoritative Game Boost settings…' }}
       </div>
     </v-card>
+
+    <div v-else-if="loadingState && !authoritativeConfig" style="min-height: 160px" />
 
     <!-- Fail-closed state: NEVER edit/overwrite if authoritative remote game_boost was not returned -->
     <v-card
@@ -113,8 +115,9 @@
 
     <VpnGameBoostTab
       v-else
-      :key="`web-gb:${tenantId}:${selectedAgentId}:${stateEpoch}`"
+      :key="`web-gb:${tenantId}:${selectedAgentId}`"
       :device-scope-key="`remote:${tenantId}:${selectedAgentId}`"
+      :refresh-epoch="stateEpoch"
       :is-remote="true"
       hide-header-title
       :proxy-nodes="proxyNodes"
@@ -130,6 +133,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAgentStore } from '@/stores/agents'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import {
   getPlatformAdapter,
   type LocalVpnSnapshot,
@@ -137,10 +142,13 @@ import {
 } from '@/platform'
 import VpnGameBoostTab from '@/components/vpn/VpnGameBoostTab.vue'
 
+defineOptions({ name: 'WebGameBoostView' })
+
 const route = useRoute()
 const { t, locale } = useI18n()
 const isZh = computed(() => String(locale.value).startsWith('zh'))
 const agentStore = useAgentStore()
+const { isActive, onActivate } = useViewActive()
 
 const tenantId = computed(() => String(route.params.tenantId || ''))
 const loadingDevices = ref(false)
@@ -148,6 +156,7 @@ const loadingState = ref(false)
 const selectedAgentId = ref('')
 const proxyNodes = ref<string[]>([])
 const authoritativeConfig = ref<VpnGameBoostConfig | null>(null)
+const showColdLoading = useDelayedBusy(() => loadingState.value && !authoritativeConfig.value)
 const commandRevision = ref<number | null>(null)
 const commandEpoch = ref<number>(0)
 const stateEpoch = ref(0)
@@ -156,6 +165,8 @@ const error = ref('')
 // Monotonic scope fence: incremented on every tenant or device switch so stale
 // loads or 409 conflict retries NEVER target or overwrite a newly selected device.
 let scopeGen = 0
+let loadedScopeKey = ''
+let dirtyTenant = false
 
 const deviceOptions = computed(() =>
   agentStore.agents.map((a) => ({
@@ -170,6 +181,7 @@ const selectedDevice = computed(
 
 function resetDeviceState() {
   scopeGen += 1
+  loadedScopeKey = ''
   authoritativeConfig.value = null
   proxyNodes.value = []
   commandRevision.value = null
@@ -184,7 +196,14 @@ async function loadAuthoritativeState() {
     resetDeviceState()
     return
   }
-  resetDeviceState()
+  const scopeKey = `${targetTenant}:${targetAgent}`
+  const isSameDeviceRefresh = scopeKey === loadedScopeKey && authoritativeConfig.value !== null
+  if (!isSameDeviceRefresh) {
+    resetDeviceState()
+  } else {
+    scopeGen += 1
+    error.value = ''
+  }
   const originGen = scopeGen
   loadingState.value = true
   try {
@@ -207,10 +226,18 @@ async function loadAuthoritativeState() {
         : 0
     authoritativeConfig.value =
       snap.game_boost && typeof snap.game_boost === 'object' ? snap.game_boost : null
-    stateEpoch.value += 1
+    loadedScopeKey = authoritativeConfig.value ? scopeKey : ''
+    // Always bump stateEpoch so VpnGameBoostTab syncs the latest authoritative config
+    // & telemetry in-place without unmounting (prevents stale form + new revision writes).
+    if (authoritativeConfig.value) {
+      stateEpoch.value += 1
+    }
   } catch (e) {
     if (originGen !== scopeGen) return
-    authoritativeConfig.value = null
+    if (!isSameDeviceRefresh) {
+      authoritativeConfig.value = null
+      loadedScopeKey = ''
+    }
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
     if (originGen === scopeGen) {
@@ -318,13 +345,28 @@ const saveRemoteGameBoost = async (cfg: VpnGameBoostConfig): Promise<VpnGameBoos
 }
 
 watch(tenantId, () => {
+  if (!isActive.value) {
+    dirtyTenant = true
+    return
+  }
+  dirtyTenant = false
   selectedAgentId.value = ''
   resetDeviceState()
   void loadDevices()
 })
 
 watch(selectedAgentId, () => {
+  if (!isActive.value) return
   void loadAuthoritativeState()
+})
+
+onActivate(() => {
+  if (dirtyTenant) {
+    dirtyTenant = false
+    selectedAgentId.value = ''
+    resetDeviceState()
+    void loadDevices()
+  }
 })
 
 onMounted(() => {

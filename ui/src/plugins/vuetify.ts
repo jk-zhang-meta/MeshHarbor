@@ -73,8 +73,11 @@ export const darkTheme: ThemeDefinition = {
   },
 }
 
-/** The saved choice, else the system's own light or dark setting. */
+/** The saved choice (native Tauri appearance hint -> localStorage), else system. */
 export function getDefaultTheme(): string {
+  const nativeInit = (globalThis as unknown as { __MH_INITIAL_APPEARANCE__?: unknown })
+    .__MH_INITIAL_APPEARANCE__
+  if (nativeInit === 'light' || nativeInit === 'dark') return nativeInit
   try {
     const saved = localStorage.getItem('meshharbor-theme')
     if (saved === 'light' || saved === 'dark') return saved

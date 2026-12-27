@@ -211,7 +211,7 @@
     </div>
 
     <v-progress-linear
-      v-if="loadingTemplate"
+      v-if="showTemplateLoading"
       indeterminate
       color="primary"
       height="2"
@@ -351,12 +351,15 @@ import {
   computed,
   getCurrentInstance,
   nextTick,
+  onActivated,
+  onDeactivated,
   onUnmounted,
   ref,
   shallowRef,
   watch,
 } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import {
   BUILTIN_NONE_TEMPLATE,
   DEFAULT_TEMPLATE_PRESET,
@@ -501,6 +504,7 @@ function readStoredGroupColumns(): GroupColumnLayout {
 }
 
 const { t, locale } = useI18n()
+const showTemplateLoading = useDelayedBusy(() => props.loadingTemplate)
 const shellEl = shallowRef<HTMLElement | null>(null)
 const search = ref('')
 const sortMode = ref<SortMode>('default')
@@ -523,15 +527,27 @@ const ruleError = ref<string | null>(null)
 
 const isWideViewport = ref(true)
 let wideMediaQuery: MediaQueryList | null = null
+let wideMediaAttached = false
 function onWideViewportChange(e: MediaQueryListEvent) {
   isWideViewport.value = e.matches
 }
+function attachWideMediaListener() {
+  if (!wideMediaQuery) return
+  isWideViewport.value = wideMediaQuery.matches
+  if (!wideMediaAttached && typeof wideMediaQuery.addEventListener === 'function') {
+    wideMediaQuery.addEventListener('change', onWideViewportChange)
+    wideMediaAttached = true
+  }
+}
+function detachWideMediaListener() {
+  if (wideMediaAttached && wideMediaQuery && typeof wideMediaQuery.removeEventListener === 'function') {
+    wideMediaQuery.removeEventListener('change', onWideViewportChange)
+  }
+  wideMediaAttached = false
+}
 if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
   wideMediaQuery = window.matchMedia('(min-width: 960px)')
-  isWideViewport.value = wideMediaQuery.matches
-  if (typeof wideMediaQuery.addEventListener === 'function') {
-    wideMediaQuery.addEventListener('change', onWideViewportChange)
-  }
+  attachWideMediaListener()
 }
 
 const effectiveGroupColumns = computed<GroupColumnLayout>(() =>
@@ -1257,14 +1273,24 @@ async function locateSelectedInGroupByName(groupName: string) {
   }
 }
 
+onDeactivated(() => {
+  if (locateHighlightTimer) {
+    clearTimeout(locateHighlightTimer)
+    locateHighlightTimer = null
+  }
+  detachWideMediaListener()
+})
+
+onActivated(() => {
+  attachWideMediaListener()
+})
+
 onUnmounted(() => {
   if (locateHighlightTimer) {
     clearTimeout(locateHighlightTimer)
     locateHighlightTimer = null
   }
-  if (wideMediaQuery && typeof wideMediaQuery.removeEventListener === 'function') {
-    wideMediaQuery.removeEventListener('change', onWideViewportChange)
-  }
+  detachWideMediaListener()
 })
 
 function onSelectGroupByName(groupName: string, editable: boolean, member: string) {

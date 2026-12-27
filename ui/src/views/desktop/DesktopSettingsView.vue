@@ -9,7 +9,7 @@
           {{ tr('管理开机自启、外观与语言、文件目录、系统权限与本机服务。', 'Manage startup, appearance, language, downloads, permissions, and local service.') }}
         </p>
       </div>
-      <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadAll">
+      <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadAll({ force: true })">
         {{ t('common.refresh') }}
       </v-btn>
     </div>
@@ -201,26 +201,74 @@
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useTheme } from 'vuetify'
+import { fetchSwr, getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import { setLocale, type LocaleCode } from '@/plugins/i18n'
 import { isTauriRuntime } from '@/platform'
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
 import { formatDisplayVersion } from '@/utils/format'
+
+defineOptions({ name: 'DesktopSettingsView' })
+
+const SETTINGS_STALE_MS = 20_000
+const KEY_AUTOSTART = 'desktop:settings:autostart'
+const KEY_PERMS = 'desktop:settings:permissions'
+
+interface PermissionStatePayload {
+  applicable?: boolean
+  screen_recording?: boolean
+  accessibility?: boolean
+}
 
 const { t, locale } = useI18n()
 const theme = useTheme()
 const isZh = computed(() => String(locale.value).startsWith('zh'))
 const tr = (zh: string, en: string) => (isZh.value ? zh : en)
 const isDark = computed(() => theme.global.current.value.dark)
+const { onActivate, onDeactivate } = useViewActive()
 const { status } = useDesktopContext()
 
+const cachedAutostart = getCachedResource<{ enabled?: boolean } | boolean>(KEY_AUTOSTART)
+const cachedPerms = getCachedResource<PermissionStatePayload>(KEY_PERMS)
+
 const loading = ref(false)
-const autostart = ref(true)
+const autostart = ref(
+  cachedAutostart !== undefined
+    ? typeof cachedAutostart === 'boolean'
+      ? cachedAutostart
+      : Boolean(cachedAutostart?.enabled)
+    : true,
+)
 const filesDir = ref('')
-const permissions = ref<Array<{ id: string; label: string; desc: string; granted: boolean }>>([])
+const permissionState = ref<PermissionStatePayload | null>(cachedPerms ?? null)
 const configEntries = ref<Array<{ key: string; value?: string | null; description: string }>>([])
 const configQuery = ref('')
 const notice = ref('')
 const error = ref('')
+
+let autostartSeq = 0
+let confirmedAutostart = autostart.value
+let lastLoadedAt = 0
+let hasBeenDeactivated = false
+
+const permissions = computed(() => {
+  const p = permissionState.value
+  if (!p || p.applicable !== true) return []
+  return [
+    {
+      id: 'screen',
+      label: tr('屏幕录制', 'Screen Recording'),
+      desc: tr('允许其他设备通过远程桌面查看本机画面。', 'Required for remote desktop screen capture on this device.'),
+      granted: Boolean(p.screen_recording),
+    },
+    {
+      id: 'input',
+      label: tr('辅助功能', 'Accessibility'),
+      desc: tr('允许远程桌面控制本机鼠标与键盘输入。', 'Required for remote mouse and keyboard control.'),
+      granted: Boolean(p.accessibility),
+    },
+  ]
+})
 
 const filteredConfigEntries = computed(() => {
   const q = configQuery.value.trim().toLowerCase()
@@ -229,12 +277,6 @@ const filteredConfigEntries = computed(() => {
     [e.key, e.description, e.value].filter(Boolean).some((v) => String(v).toLowerCase().includes(q)),
   )
 })
-
-interface PermissionStatePayload {
-  applicable?: boolean
-  screen_recording?: boolean
-  accessibility?: boolean
-}
 
 function setTheme(dark: boolean) {
   const name = dark ? 'dark' : 'light'
@@ -253,57 +295,61 @@ function setLang(code: string) {
   const target: LocaleCode = code.startsWith('zh') ? 'zh-CN' : 'en'
   setLocale(target)
   if (isTauriRuntime()) {
-    void invokeDesktop('set_ui_language', { lang: target }).catch(() => {})
+    void invokeDesktop('set_ui_language', { language: target }).catch(() => {})
   }
 }
 
-async function loadAll() {
-  loading.value = true
-  error.value = ''
+async function loadAll(opts: { silent?: boolean; force?: boolean } = {}) {
+  const silent = opts.silent ?? false
+  const force = opts.force ?? false
+  const startAutostartSeq = autostartSeq
+  if (!silent) {
+    loading.value = true
+    error.value = ''
+  }
+  const swrOpts = { staleTimeMs: SETTINGS_STALE_MS, force }
   const [as, fd, perms, cfg] = await Promise.allSettled([
-    invokeDesktop<{ enabled?: boolean } | boolean>('cmd_autostart_get'),
+    fetchSwr(KEY_AUTOSTART, () => invokeDesktop<{ enabled?: boolean } | boolean>('cmd_autostart_get'), swrOpts),
     invokeDesktop<{ effective?: string; path?: string }>('cmd_files_dir_view'),
-    invokeDesktop<PermissionStatePayload>('cmd_permissions'),
+    fetchSwr(KEY_PERMS, () => invokeDesktop<PermissionStatePayload>('cmd_permissions'), swrOpts),
     invokeDesktop<typeof configEntries.value>('cmd_config_entries'),
   ])
-  if (as.status === 'fulfilled') {
-    autostart.value = typeof as.value === 'boolean' ? as.value : Boolean(as.value?.enabled)
+
+  if (as.status === 'fulfilled' && autostartSeq === startAutostartSeq) {
+    const val = typeof as.value === 'boolean' ? as.value : Boolean(as.value?.enabled)
+    autostart.value = val
+    confirmedAutostart = val
   }
   if (fd.status === 'fulfilled') {
     filesDir.value = fd.value?.effective || fd.value?.path || ''
   }
   if (perms.status === 'fulfilled' && perms.value && typeof perms.value === 'object') {
-    if (perms.value.applicable === true) {
-      permissions.value = [
-        {
-          id: 'screen',
-          label: tr('屏幕录制', 'Screen Recording'),
-          desc: tr('允许其他设备通过远程桌面查看本机画面。', 'Required for remote desktop screen capture on this device.'),
-          granted: Boolean(perms.value.screen_recording),
-        },
-        {
-          id: 'input',
-          label: tr('辅助功能', 'Accessibility'),
-          desc: tr('允许远程桌面控制本机鼠标与键盘输入。', 'Required for remote mouse and keyboard control.'),
-          granted: Boolean(perms.value.accessibility),
-        },
-      ]
-    } else {
-      permissions.value = []
-    }
+    permissionState.value = perms.value
   }
   if (cfg.status === 'fulfilled' && Array.isArray(cfg.value)) {
     configEntries.value = cfg.value
   }
-  loading.value = false
+  lastLoadedAt = Date.now()
+  if (!silent) {
+    loading.value = false
+  }
 }
 
 async function toggleAutostart(enabled: boolean) {
+  const baseline = confirmedAutostart
+  const reqSeq = ++autostartSeq
+  autostart.value = enabled
+  error.value = ''
   try {
     await invokeDesktop('cmd_autostart_set', { enabled })
-    autostart.value = enabled
+    if (reqSeq !== autostartSeq) return
+    confirmedAutostart = enabled
+    setCachedResource(KEY_AUTOSTART, { enabled })
     notice.value = enabled ? tr('已开启开机自启', 'Autostart enabled') : tr('已关闭开机自启', 'Autostart disabled')
   } catch (e) {
+    if (reqSeq === autostartSeq) {
+      autostart.value = baseline
+    }
     error.value = e instanceof Error ? e.message : String(e)
   }
 }
@@ -338,8 +384,19 @@ async function restartDaemon() {
   }
 }
 
+onActivate(() => {
+  if (!hasBeenDeactivated) return
+  if (Date.now() - lastLoadedAt > SETTINGS_STALE_MS) {
+    void loadAll({ silent: true })
+  }
+})
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
+})
+
 onMounted(() => {
-  void loadAll()
+  void loadAll({ silent: cachedAutostart !== undefined || cachedPerms !== undefined })
 })
 </script>
 

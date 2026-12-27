@@ -2,9 +2,11 @@
 // Copyright (C) 2026 G ROX EOOD
 import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
+import { readonly, ref } from 'vue'
 import { looksSignedIn } from '@/api/session'
 import { currentPlatformView, platformHistoryHint, rememberPlatformView } from '@/api/platformView'
 import { currentBuildTarget, getPlatformAdapter, isSuperAdminBuildEnabled, isTauriRuntime } from '@/platform'
+import { loadOverviewView, loadVpnView, routeLoaders } from '@/plugins/routeLoaders'
 import { useAuthStore } from '@/stores/auth'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import { useTenantStore } from '@/stores/tenant'
@@ -44,11 +46,9 @@ const TabRouteSlot = { render: () => null }
 const isDesktopBuild = currentBuildTarget() === 'desktop'
 const superAdminBuild = isSuperAdminBuildEnabled()
 
-const loadDesktopVpnView = () => import('@/views/vpn/DesktopVpnView.vue')
-const loadWebVpnView = () => import('@/views/vpn/VpnView.vue')
-const loadVpnView = isDesktopBuild ? loadDesktopVpnView : loadWebVpnView
-const loadDesktopOverview = () => import('@/views/desktop/DesktopOverviewView.vue')
-const loadWebDashboard = () => import('@/views/dashboard/DashboardView.vue')
+const _routeNavigating = ref(false)
+/** Reactive flag indicating an in-flight route transition (used with 150ms delayed top bar). */
+export const isRouteNavigating = readonly(_routeNavigating)
 
 const superAdminRootChildren: RouteRecordRaw[] = superAdminBuild
   ? [
@@ -56,14 +56,14 @@ const superAdminRootChildren: RouteRecordRaw[] = superAdminBuild
         // Flat Platform Accounts console — PersonalWeb Super-Admin (trusted_workspace) ONLY.
         path: 'accounts',
         name: 'platform-accounts',
-        component: () => import('@/views/admin/PlatformAccountsView.vue'),
+        component: routeLoaders.platformAccounts!,
         meta: { titleKey: 'mh.nav.accounts' },
       },
       {
         // Global, not tenant membership. Redirects Super-Admin to unified Accounts view.
         path: 'account-approval',
         name: 'account-approval',
-        component: () => import('@/views/account/AccountApprovalView.vue'),
+        component: routeLoaders.accountApproval!,
         meta: { titleKey: 'mh.nav.accountApprovals' },
       },
       {
@@ -71,7 +71,7 @@ const superAdminRootChildren: RouteRecordRaw[] = superAdminBuild
         // Client-gated by user.is_platform_admin; the server 404s everyone else.
         path: 'observability',
         name: 'observability',
-        component: () => import('@/views/observability/ObservabilityView.vue'),
+        component: routeLoaders.observability!,
         meta: { titleKey: 'nav.observability' },
       },
     ]
@@ -84,7 +84,7 @@ const superAdminTenantChildren: RouteRecordRaw[] = superAdminBuild
         // Legacy `/admin/roles` bookmarks redirect cleanly to Members.
         path: 'admin',
         redirect: { name: 'admin-members' },
-        component: () => import('@/views/admin/OrganizationPanel.vue'),
+        component: routeLoaders.organizationPanel!,
         meta: { titleKey: 'mh.org.title' },
         children: [
           { path: 'members',  name: 'admin-members',  component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.membersInvites' } },
@@ -201,13 +201,13 @@ const routes: RouteRecordRaw[] = [
       {
         path: '',
         name: 'dashboard',
-        component: () => import('@/views/dashboard/DashboardView.vue'),
+        component: routeLoaders.webDashboard,
         meta: { titleKey: 'nav.dashboard' },
       },
       {
         path: 'my-devices',
         name: 'my-devices',
-        component: () => import('@/views/account/PersonalDevicesView.vue'),
+        component: routeLoaders.personalDevices,
         meta: { titleKey: 'mh.nav.myDevices' },
       },
       {
@@ -221,37 +221,37 @@ const routes: RouteRecordRaw[] = [
         // Standalone Game Boost route on Desktop (completely independent from VPN & Proxy).
         path: 'game-boost',
         name: 'desktop-game-boost',
-        component: () => import('@/views/desktop/DesktopGameBoostView.vue'),
+        component: routeLoaders.desktopGameBoost,
         meta: { offlineLocal: true, titleKey: 'mh.vpn.gameBoost.tab' },
       },
       {
         path: 'overview',
         name: 'desktop-overview',
-        component: isDesktopBuild ? loadDesktopOverview : loadWebDashboard,
+        component: loadOverviewView,
         meta: { offlineLocal: true, titleKey: 'mh.nav.overview' },
       },
       {
         path: 'devices',
         name: 'desktop-devices',
-        component: () => import('@/views/desktop/DesktopDevicesView.vue'),
+        component: routeLoaders.desktopDevices,
         meta: { offlineLocal: true, titleKey: 'mh.nav.devices' },
       },
       {
         path: 'sharing',
         name: 'desktop-sharing',
-        component: () => import('@/views/desktop/DesktopSharingView.vue'),
+        component: routeLoaders.desktopSharing,
         meta: { offlineLocal: true, titleKey: 'mh.nav.sharing' },
       },
       {
         path: 'gpu',
         name: 'desktop-gpu',
-        component: () => import('@/views/desktop/DesktopGpuView.vue'),
+        component: routeLoaders.desktopGpu,
         meta: { offlineLocal: true, titleKey: 'nav.gpuServers' },
       },
       {
         path: 'onboarding',
         name: 'desktop-onboarding',
-        component: () => import('@/views/desktop/DesktopOnboardingView.vue'),
+        component: routeLoaders.desktopOnboarding,
         meta: { offlineLocal: true, titleKey: 'mh.nav.accounts' },
       },
       {
@@ -262,37 +262,37 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'welcome',
         name: 'desktop-welcome',
-        component: () => import('@/views/desktop/DesktopOnboardingView.vue'),
+        component: routeLoaders.desktopOnboarding,
         meta: { offlineLocal: true, titleKey: 'mh.nav.overview' },
       },
       {
         path: 'settings',
         name: 'desktop-settings',
-        component: () => import('@/views/desktop/DesktopSettingsView.vue'),
+        component: routeLoaders.desktopSettings,
         meta: { offlineLocal: true, titleKey: 'nav.settings' },
       },
       {
         path: 'quickdrop',
         name: 'quickdrop-shortcut',
-        component: () => import('@/views/quickdrop/QuickDropView.vue'),
+        component: routeLoaders.quickDrop,
         meta: { offlineLocal: true, titleKey: 'mh.quickDrop.title' },
       },
       {
         path: 'clipboard',
         name: 'clipboard-shortcut',
-        component: () => import('@/views/quickdrop/ClipboardView.vue'),
+        component: routeLoaders.clipboard,
         meta: { offlineLocal: true, titleKey: 'mh.clipboard.title' },
       },
       {
         path: 'forwards',
         name: 'forwards-shortcut',
-        component: () => import('@/views/network/ForwardsView.vue'),
+        component: routeLoaders.forwards,
         meta: { offlineLocal: true, titleKey: 'mh.nav.servicesAndTunnels' },
       },
       {
         path: 'alerts',
         name: 'alerts-shortcut',
-        component: () => import('@/views/monitoring/AlertsView.vue'),
+        component: routeLoaders.alerts,
         meta: { offlineLocal: true, titleKey: 'mh.alerts.title' },
       },
       {
@@ -305,7 +305,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'device-shares',
         name: 'device-shares',
-        component: () => import('@/views/account/PersonalDevicesView.vue'),
+        component: routeLoaders.personalDevices,
         meta: { titleKey: 'mh.deviceInvitations.title' },
       },
       {
@@ -335,7 +335,7 @@ const routes: RouteRecordRaw[] = [
           {
             path: '',
             name: 'tenant-dashboard',
-            component: () => import('@/views/dashboard/TenantDashboard.vue'),
+            component: routeLoaders.tenantDashboard,
             meta: { titleKey: 'mh.nav.overview' },
           },
           {
@@ -352,14 +352,14 @@ const routes: RouteRecordRaw[] = [
             // `admin-agents` path redirects here (below).
             path: 'devices',
             name: 'devices',
-            component: () => import('@/views/devices/DevicesView.vue'),
+            component: routeLoaders.devices,
             meta: { module: 'fleet', titleKey: 'mh.nav.devices' },
           },
           {
             // Unified standalone Sharing & Invitations module (Device Shares + Temporary Invitations).
             path: 'sharing',
             name: 'sharing',
-            component: () => import('@/views/sharing/SharingInvitationsView.vue'),
+            component: routeLoaders.sharing,
             meta: { module: 'fleet', titleKey: 'mh.nav.sharing' },
           },
           {
@@ -379,7 +379,7 @@ const routes: RouteRecordRaw[] = [
             // FR-139 — GPU servers at a glance (fleet, history, users, alerts, bots).
             path: 'gpu',
             name: 'gpu-servers',
-            component: () => import('@/views/gpu/GpuServersView.vue'),
+            component: routeLoaders.gpuServers,
             meta: { module: 'fleet', titleKey: 'nav.gpuServers' },
           },
           {
@@ -393,32 +393,32 @@ const routes: RouteRecordRaw[] = [
             // Standalone Game Boost console per device (completely independent from VPN & Proxy).
             path: 'game-boost',
             name: 'game-boost',
-            component: () => import('@/views/vpn/WebGameBoostView.vue'),
+            component: routeLoaders.webGameBoost,
             meta: { module: 'network', titleKey: 'mh.vpn.gameBoost.tab' },
           },
           {
             path: 'quickdrop',
             name: 'quickdrop',
-            component: () => import('@/views/quickdrop/QuickDropView.vue'),
+            component: routeLoaders.quickDrop,
             meta: { offlineLocal: true, titleKey: 'mh.quickDrop.title' },
           },
           {
             path: 'clipboard',
             name: 'clipboard',
-            component: () => import('@/views/quickdrop/ClipboardView.vue'),
+            component: routeLoaders.clipboard,
             meta: { offlineLocal: true, titleKey: 'mh.clipboard.title' },
           },
           {
             path: 'forwards',
             name: 'forwards',
-            component: () => import('@/views/network/ForwardsView.vue'),
+            component: routeLoaders.forwards,
             meta: { offlineLocal: true, titleKey: 'mh.nav.servicesAndTunnels' },
           },
           {
             // Edge-forwarded Public Ingress console (Zero-Trust HTTPS publishing without exposing device IPs).
             path: 'public-ingress',
             name: 'public-ingress',
-            component: () => import('@/views/ingress/PublicIngressView.vue'),
+            component: routeLoaders.publicIngress,
             meta: { module: 'network', titleKey: 'mh.nav.publicIngress' },
           },
           {
@@ -434,7 +434,7 @@ const routes: RouteRecordRaw[] = [
             // Calm 4-tab Network console: Topology & Zones | Routing & DNS | Access Rules | Advanced.
             path: 'network',
             redirect: { name: 'network-servers' },
-            component: () => import('@/views/network/NetworkPanel.vue'),
+            component: routeLoaders.networkPanel,
             meta: { module: 'network', titleKey: 'nav.network' },
             children: [
               { path: 'servers',  name: 'network-servers',  component: TabRouteSlot, meta: { titleKey: 'mh.network.tabs.topologyZones' } },
@@ -457,13 +457,13 @@ const routes: RouteRecordRaw[] = [
             // (`监控中` live + `监控历史` history + `命令审计` exec + `统一告警` alerts).
             path: 'monitoring',
             redirect: { name: 'monitoring-live' },
-            component: () => import('@/views/monitoring/MonitoringPanel.vue'),
+            component: routeLoaders.monitoringPanel,
             meta: { titleKey: 'mh.monitoring.title' },
             children: [
-              { path: 'live',    name: 'monitoring-live',    props: true, meta: { module: 'fleet', titleKey: 'nav.monitoringLive' }, component: () => import('@/views/monitoring/LiveMonitoringTab.vue') },
-              { path: 'history', name: 'monitoring-history', props: true, meta: { module: 'fleet', titleKey: 'nav.monitoringHistory' }, component: () => import('@/views/monitoring/MonitoringHistoryTab.vue') },
-              { path: 'exec',    name: 'monitoring-exec',    props: true, meta: { module: 'fleet', titleKey: 'nav.execAudit' }, component: () => import('@/components/admin/ExecAuditSection.vue') },
-              { path: 'alerts',  name: 'monitoring-alerts',  props: true, meta: { module: 'fleet', titleKey: 'mh.alerts.title' }, component: () => import('@/views/monitoring/AlertsView.vue') },
+              { path: 'live',    name: 'monitoring-live',    props: true, meta: { module: 'fleet', titleKey: 'nav.monitoringLive' }, component: routeLoaders.monitoringLive },
+              { path: 'history', name: 'monitoring-history', props: true, meta: { module: 'fleet', titleKey: 'nav.monitoringHistory' }, component: routeLoaders.monitoringHistory },
+              { path: 'exec',    name: 'monitoring-exec',    props: true, meta: { module: 'fleet', titleKey: 'nav.execAudit' }, component: routeLoaders.monitoringExec },
+              { path: 'alerts',  name: 'monitoring-alerts',  props: true, meta: { module: 'fleet', titleKey: 'mh.alerts.title' }, component: routeLoaders.alerts },
             ],
           },
           {
@@ -554,6 +554,7 @@ function isSafePostLoginTarget(path: string | null): path is string {
 }
 
 router.beforeEach((to) => {
+  _routeNavigating.value = true
   // A HINT, not a credential — the session is an HttpOnly cookie this code
   // cannot read. Guarding on it only decides which screen to render; every
   // request is still authorised by the server, and a stale hint just means the
@@ -649,26 +650,46 @@ router.beforeEach(async (to, from) => {
     return tenantStore.current?.id || tenantStore.tenants[0]?.id || null
   }
 
+  // Parallelize `/tenant` fetch with `ensureAuthAndPlatform()` ONLY when the
+  // workspace view cannot auto-switch into Super-Admin (`!superAdminBuild` or
+  // `platformAccess` already resolved). Otherwise await `ensureAuthAndPlatform()`
+  // first so `trusted_workspace` activates `selectPlatformView()` BEFORE `GET /tenant`.
+  const ensureAuthAndResolveTenant = async (): Promise<string | null> => {
+    const tenantStore = useTenantStore()
+    const canParallelFetchTenants =
+      (!superAdminBuild || Boolean(auth.platformAccess)) &&
+      !tenantStore.current?.id &&
+      tenantStore.tenants.length === 0
+    const tenantsKickoff = canParallelFetchTenants
+      ? tenantStore.fetchTenants().catch(() => null)
+      : null
+    await ensureAuthAndPlatform()
+    if (auth.isSuperAdminWorkspace && auth.platformAccess?.tenant_id) {
+      return auth.platformAccess.tenant_id
+    }
+    if (tenantsKickoff) await tenantsKickoff
+    if (!tenantStore.current?.id && tenantStore.tenants.length === 0) {
+      try {
+        await tenantStore.fetchTenants()
+      } catch {
+        return null
+      }
+    }
+    return tenantStore.current?.id || tenantStore.tenants[0]?.id || null
+  }
+
   // Route `/device-shares` cleanly into the dedicated unified Sharing & Invitations
   // module (`/tenant/:tid/sharing`, preserving `?direction=sent|received`, `share_device`,
   // `invite`, and `desktop=1`). Route `/my-devices` (when not `?desktop=1`) to Devices.
   if (to.name === 'device-shares') {
-    await ensureAuthAndPlatform()
-    const tid =
-      auth.isSuperAdminWorkspace && auth.platformAccess?.tenant_id
-        ? auth.platformAccess.tenant_id
-        : await resolveDefaultTenantId()
+    const tid = await ensureAuthAndResolveTenant()
     if (tid) {
       return { name: 'sharing', params: { tenantId: tid }, query: to.query, hash: to.hash }
     }
     return
   }
   if (to.name === 'my-devices' && to.query.desktop !== '1') {
-    await ensureAuthAndPlatform()
-    if (auth.isSuperAdminWorkspace && auth.platformAccess?.tenant_id) {
-      return { name: 'devices', params: { tenantId: auth.platformAccess.tenant_id } }
-    }
-    const tid = await resolveDefaultTenantId()
+    const tid = await ensureAuthAndResolveTenant()
     if (tid) {
       return { name: 'devices', params: { tenantId: tid }, query: to.query, hash: to.hash }
     }
@@ -678,8 +699,7 @@ router.beforeEach(async (to, from) => {
   // Keep the organization picker reachable from the app's Home link.
   if (to.name === 'dashboard' && !hint &&
     (!from.name || from.meta.guest || from.name === 'native-session-complete' || to.query.platform === '1')) {
-    await ensureAuthAndPlatform()
-    const tid = await resolveDefaultTenantId()
+    const tid = await ensureAuthAndResolveTenant()
     if (tid) {
       return { name: 'devices', params: { tenantId: tid }, query: to.query, hash: to.hash }
     }
@@ -723,12 +743,17 @@ router.beforeEach(async (to, from) => {
 })
 
 router.afterEach((to, _from, failure) => {
+  _routeNavigating.value = false
   if (!failure) {
     rememberPlatformView()
     if (isDesktopBuild || isTauriRuntime()) {
       getPlatformAdapter().lifecycle.reportRoute(to.path)
     }
   }
+})
+
+router.onError(() => {
+  _routeNavigating.value = false
 })
 
 // FR-69 P9 — a pillar the server does not mount is absent everywhere at

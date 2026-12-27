@@ -384,7 +384,10 @@
 
     <!-- TAB 2: GPU USERS (`cmd_gpu_users`) -->
     <v-card v-else variant="outlined" rounded="lg" data-testid="desktop-gpu-users-panel">
-      <v-progress-linear v-if="usersLoading" indeterminate color="primary" />
+      <v-progress-linear v-if="showUsersLoading" indeterminate color="primary" />
+      <v-alert v-if="usersError && gpuUsers.length > 0" type="warning" variant="tonal" density="compact" class="ma-3 mb-0">
+        {{ usersError }}
+      </v-alert>
       <v-table v-if="gpuUsers.length > 0" density="comfortable">
         <thead>
           <tr>
@@ -426,6 +429,13 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
+  getCachedResource,
+  invalidateSwrPrefix,
+  setCachedResource,
+  useDelayedBusy,
+} from '@/composables/useAsyncResource'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import {
   cardExportCmd,
   cardHasFault,
   cardRuntimeKind,
@@ -441,22 +451,29 @@ import {
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
 import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInspectorDrawer.vue'
 
+defineOptions({ name: 'DesktopGpuView' })
+
+const GPU_FLEET_CACHE_KEY = 'desktop:gpu:fleet'
+const FLEET_STALE_MS = 5_000
 const RANGES: GpuRange[] = ['1h', '24h', '7d', '30d']
 const USER_PALETTE = ['#0ea5e9', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316', '#6366f1']
 
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
+const { isActive, onActivate, onDeactivate } = useViewActive()
 const { contextEpoch, devices } = useDesktopContext()
 
 const tab = ref<'fleet' | 'users'>('fleet')
 const stateFilter = ref<'all' | 'free' | 'busy' | 'held_idle' | 'fault'>('all')
 const usersRange = ref<GpuRange>('24h')
 
-const hosts = ref<GpuHostView[]>([])
-const apiSummary = ref<GpuFleetSummary | null>(null)
+const cachedFleet = getCachedResource<{ hosts?: GpuHostView[]; summary?: GpuFleetSummary }>(GPU_FLEET_CACHE_KEY)
+const hosts = ref<GpuHostView[]>(Array.isArray(cachedFleet?.hosts) ? cachedFleet.hosts : [])
+const apiSummary = ref<GpuFleetSummary | null>(cachedFleet?.summary ?? null)
 const gpuUsers = ref<GpuUserRow[]>([])
 const loading = ref(false)
 const usersLoading = ref(false)
+const showUsersLoading = useDelayedBusy(usersLoading, 150)
 const error = ref('')
 const usersError = ref('')
 const notice = ref('')
@@ -468,7 +485,12 @@ const expandedProcs = reactive(new Set<string>())
 
 let loadSeq = 0
 let usersSeq = 0
+let dirty = false
+let hasBeenDeactivated = false
+let lastFleetRefreshAt = 0
 let fleetPollTimer: ReturnType<typeof setInterval> | null = null
+let copiedCardTimer: ReturnType<typeof setTimeout> | null = null
+let copiedHostTimer: ReturnType<typeof setTimeout> | null = null
 
 const inspectedDevice = computed(
   () => devices.value.find((d) => d.id === inspectedDeviceId.value) ?? null,
@@ -647,14 +669,30 @@ function hostFreeExportCmd(h: GpuHostView): string | null {
   return `export ${envVar}=${freeCards.map((g) => g.idx).join(',')}`
 }
 
+function clearClipboardTimers() {
+  if (copiedCardTimer !== null) {
+    clearTimeout(copiedCardTimer)
+    copiedCardTimer = null
+  }
+  if (copiedHostTimer !== null) {
+    clearTimeout(copiedHostTimer)
+    copiedHostTimer = null
+  }
+  copiedCardKey.value = null
+  copiedHostId.value = null
+}
+
 async function copyExportCmd(h: GpuHostView, g: GpuCardView) {
   const cmd = exportCmd(h, g)
   if (!cmd) return
   try {
     await navigator.clipboard?.writeText(cmd)
-    copiedCardKey.value = cardKey(h, g)
-    setTimeout(() => {
-      if (copiedCardKey.value === cardKey(h, g)) copiedCardKey.value = null
+    const key = cardKey(h, g)
+    copiedCardKey.value = key
+    if (copiedCardTimer !== null) clearTimeout(copiedCardTimer)
+    copiedCardTimer = setTimeout(() => {
+      copiedCardTimer = null
+      if (copiedCardKey.value === key) copiedCardKey.value = null
     }, 1800)
     notice.value = tr(`已复制 #${g.idx} 环境变量命令`, `Copied export command for #${g.idx}`)
   } catch {
@@ -668,7 +706,9 @@ async function copyHostFree(h: GpuHostView) {
   try {
     await navigator.clipboard?.writeText(cmd)
     copiedHostId.value = h.agent_id
-    setTimeout(() => {
+    if (copiedHostTimer !== null) clearTimeout(copiedHostTimer)
+    copiedHostTimer = setTimeout(() => {
+      copiedHostTimer = null
       if (copiedHostId.value === h.agent_id) copiedHostId.value = null
     }, 1800)
     notice.value = tr(`已复制 ${h.display_name || h.name} 空闲卡命令`, `Copied free GPUs command for ${h.display_name || h.name}`)
@@ -690,12 +730,17 @@ async function loadFleet(silent = false) {
     if (contextEpoch.value !== startEpoch || reqSeq !== loadSeq) return
     hosts.value = Array.isArray(res?.hosts) ? res.hosts : []
     apiSummary.value = res?.summary ?? null
+    setCachedResource(GPU_FLEET_CACHE_KEY, res)
+    lastFleetRefreshAt = Date.now()
+    dirty = false
     error.value = ''
   } catch (e) {
     if (contextEpoch.value !== startEpoch || reqSeq !== loadSeq) return
     if (!silent) {
-      hosts.value = []
-      apiSummary.value = null
+      // Keep already-rendered stale hosts visible under the error banner on transient errors.
+      if (hosts.value.length === 0) {
+        apiSummary.value = null
+      }
       error.value = e instanceof Error ? e.message : String(e)
     }
   } finally {
@@ -719,7 +764,6 @@ async function loadUsers() {
     gpuUsers.value = Array.isArray(res?.users) ? res.users : []
   } catch (e) {
     if (contextEpoch.value !== startEpoch || reqSeq !== usersSeq) return
-    gpuUsers.value = []
     usersError.value = e instanceof Error ? e.message : String(e)
   } finally {
     if (contextEpoch.value === startEpoch && reqSeq === usersSeq) {
@@ -748,6 +792,7 @@ watch(usersRange, () => {
 watch(contextEpoch, () => {
   loadSeq += 1
   usersSeq += 1
+  invalidateSwrPrefix('desktop:gpu:')
   hosts.value = []
   apiSummary.value = null
   gpuUsers.value = []
@@ -755,23 +800,57 @@ watch(contextEpoch, () => {
   usersError.value = ''
   inspectorOpen.value = false
   inspectedDeviceId.value = null
-  void loadFleet(false)
+  if (isActive.value) {
+    dirty = false
+    void loadFleet(false)
+    if (tab.value === 'users') void loadUsers()
+  } else {
+    dirty = true
+  }
 })
 
-onMounted(() => {
-  void loadFleet(false)
+function startFleetPoll() {
+  if (fleetPollTimer !== null) return
   fleetPollTimer = setInterval(() => {
-    if (tab.value !== 'fleet') return
+    if (!isActive.value || tab.value !== 'fleet') return
     if (typeof document !== 'undefined' && document.hidden) return
     void loadFleet(true)
   }, 3000)
-})
+}
 
-onBeforeUnmount(() => {
-  if (fleetPollTimer) {
+function stopFleetPoll() {
+  if (fleetPollTimer !== null) {
     clearInterval(fleetPollTimer)
     fleetPollTimer = null
   }
+}
+
+onActivate(() => {
+  startFleetPoll()
+  if (!hasBeenDeactivated) return
+  if (dirty) {
+    dirty = false
+    void loadFleet(hosts.value.length > 0)
+    if (tab.value === 'users') void loadUsers()
+  } else if (tab.value === 'fleet' && Date.now() - lastFleetRefreshAt > FLEET_STALE_MS) {
+    void loadFleet(hosts.value.length > 0)
+  }
+})
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
+  stopFleetPoll()
+  clearClipboardTimers()
+})
+
+onMounted(() => {
+  void loadFleet(hosts.value.length > 0)
+  startFleetPoll()
+})
+
+onBeforeUnmount(() => {
+  stopFleetPoll()
+  clearClipboardTimers()
 })
 </script>
 

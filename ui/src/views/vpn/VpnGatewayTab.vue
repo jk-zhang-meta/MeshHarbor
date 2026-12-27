@@ -376,7 +376,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BUILTIN_NONE_TEMPLATE,
@@ -430,6 +430,7 @@ const draftsByAgentId = reactive<Record<string, GatewayDraft>>({})
 const saveNotice = ref<string | null>(null)
 let convergeTimer: ReturnType<typeof setTimeout> | null = null
 let isUnmounted = false
+let isDeactivated = false
 let scopeGeneration = 0
 let pollGeneration = 0
 
@@ -563,6 +564,7 @@ function scheduleConvergeCheckIfPending(
   clearConvergeTimer()
   if (
     isUnmounted ||
+    isDeactivated ||
     !gw ||
     gw.apply_state !== 'pending' ||
     document.hidden ||
@@ -576,6 +578,7 @@ function scheduleConvergeCheckIfPending(
     convergeTimer = null
     if (
       isUnmounted ||
+      isDeactivated ||
       myPollGen !== pollGeneration ||
       document.hidden ||
       !isActiveScope(pinnedScopeGen, pinnedTenantId, targetId)
@@ -586,6 +589,7 @@ function scheduleConvergeCheckIfPending(
       const fresh = await vpnStore.fetchGateway(pinnedTenantId, targetId)
       if (
         isUnmounted ||
+        isDeactivated ||
         myPollGen !== pollGeneration ||
         document.hidden ||
         !isActiveScope(pinnedScopeGen, pinnedTenantId, targetId)
@@ -753,8 +757,21 @@ watch(
   { immediate: true },
 )
 
+onDeactivated(() => {
+  isDeactivated = true
+  clearConvergeTimer()
+})
+
+onActivated(() => {
+  isDeactivated = false
+  if (props.tenantId && selectedAgentId.value) {
+    scheduleConvergeCheckIfPending(activeGateway.value, props.tenantId, scopeGeneration)
+  }
+})
+
 onUnmounted(() => {
   isUnmounted = true
+  isDeactivated = true
   scopeGeneration += 1
   clearConvergeTimer()
 })

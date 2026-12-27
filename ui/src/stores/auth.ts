@@ -7,12 +7,14 @@ import { currentPlatformView } from '@/api/platformView'
 import { useAccountApprovalStore } from '@/stores/accountApproval'
 import { usePlatformAccess } from '@/stores/platformAccess'
 import { usePlatformStore } from '@/stores/platform'
+import { useTenantStore } from '@/stores/tenant'
 import { appPath } from '@/utils/deployment'
 import router from '@/plugins/router'
 import i18n from '@/plugins/i18n'
 import { subscribePush, unsubscribePush } from '@/composables/usePush'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { markSignedIn, clearSignedIn, looksSignedIn } from '@/api/session'
+import { resetKeepAliveViews } from '@/composables/useKeepAliveState'
 
 export interface User {
   id: string
@@ -35,6 +37,8 @@ export const useAuthStore = defineStore('auth', () => {
       sessionGeneration++
       useAccountApprovalStore().reset()
       usePlatformStore().clearCloudCacheOnAccountChange()
+      useTenantStore().reset()
+      resetKeepAliveViews()
       if (platform.platformActive.value) platform.platformRevoked()
       else platform.resetPlatform()
     } else if (platform.platformActive.value && !u.is_platform_admin) {
@@ -165,6 +169,8 @@ export const useAuthStore = defineStore('auth', () => {
     if (platform.resetPlatform()) window.location.replace(appPath('/login'))
     useAccountApprovalStore().reset()
     usePlatformStore().clearCloudCacheOnAccountChange()
+    useTenantStore().reset()
+    resetKeepAliveViews()
     user.value = null
     signedIn.value = false
     clearSignedIn()
@@ -182,45 +188,58 @@ export const useAuthStore = defineStore('auth', () => {
   const ME_RETRY_MS = [2000, 5000, 15000, 30000]
   let meRetry: ReturnType<typeof setTimeout> | null = null
   let meAttempt = 0
+  let meInFlight: { promise: Promise<void>; session: number; view: ReturnType<typeof currentPlatformView> } | null = null
   function cancelMeRetry() {
     if (meRetry !== null) clearTimeout(meRetry)
     meRetry = null
     meAttempt = 0
+    meInFlight = null
   }
 
   async function loadMe(isRetry: boolean) {
     if (!signedIn.value) return
     const session = sessionGeneration
     const view = currentPlatformView()
+    if (!isRetry && meInFlight && meInFlight.session === session && meInFlight.view === view) {
+      return meInFlight.promise
+    }
     if (meRetry !== null) clearTimeout(meRetry)
     meRetry = null
     if (!isRetry) meAttempt = 0
+    const run = (async () => {
+      try {
+        const me = await api.get<User>('/auth/me')
+        if (session !== sessionGeneration || view !== currentPlatformView()) return
+        adoptSession(me)
+        meAttempt = 0
+        subscribePush().catch(() => {})
+      } catch {
+        if (session !== sessionGeneration || view !== currentPlatformView()) return
+        // Sign out only if the server REFUSED the session (#1788). The api
+        // client makes that call, and clears the signed-in hint when it does:
+        // a 401 whose refresh was refused. A 429, a 5xx or a network error
+        // leaves the hint alone, because it says nothing about the session.
+        // Logging out on one would ask the server to expire a perfectly valid
+        // session: measured with a spent rate limit, `/auth/me` answered 429
+        // and this line signed the user out for real.
+        if (!looksSignedIn()) {
+          await logout()
+          return
+        }
+        if (meAttempt < ME_RETRY_MS.length) {
+          const delay = ME_RETRY_MS[meAttempt++]
+          meRetry = setTimeout(() => {
+            meRetry = null
+            void loadMe(true)
+          }, delay)
+        }
+      }
+    })()
+    meInFlight = { promise: run, session, view }
     try {
-      const me = await api.get<User>('/auth/me')
-      if (session !== sessionGeneration || view !== currentPlatformView()) return
-      adoptSession(me)
-      meAttempt = 0
-      subscribePush().catch(() => {})
-    } catch {
-      if (session !== sessionGeneration || view !== currentPlatformView()) return
-      // Sign out only if the server REFUSED the session (#1788). The api
-      // client makes that call, and clears the signed-in hint when it does:
-      // a 401 whose refresh was refused. A 429, a 5xx or a network error
-      // leaves the hint alone, because it says nothing about the session.
-      // Logging out on one would ask the server to expire a perfectly valid
-      // session: measured with a spent rate limit, `/auth/me` answered 429
-      // and this line signed the user out for real.
-      if (!looksSignedIn()) {
-        await logout()
-        return
-      }
-      if (meAttempt < ME_RETRY_MS.length) {
-        const delay = ME_RETRY_MS[meAttempt++]
-        meRetry = setTimeout(() => {
-          meRetry = null
-          void loadMe(true)
-        }, delay)
-      }
+      await run
+    } finally {
+      if (meInFlight?.promise === run) meInFlight = null
     }
   }
 
@@ -247,6 +266,8 @@ export const useAuthStore = defineStore('auth', () => {
     const wasPlatform = platform.resetPlatform()
     useAccountApprovalStore().reset()
     usePlatformStore().clearCloudCacheOnAccountChange()
+    useTenantStore().reset()
+    resetKeepAliveViews()
     unsubscribePush().catch(() => {})
     error.value = null
     let unconfirmed: string | null = null

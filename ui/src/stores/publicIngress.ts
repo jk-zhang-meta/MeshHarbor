@@ -83,6 +83,13 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
 
   let fetchSeq = 0
   let mutationSeq = 0
+  const routeMutationGenById = new Map<string, number>()
+
+  function bumpRouteGen(id: string): number {
+    const next = (routeMutationGenById.get(id) ?? 0) + 1
+    routeMutationGenById.set(id, next)
+    return next
+  }
 
   const scopeReady = computed(
     () =>
@@ -126,6 +133,7 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
     saving.value = false
     togglingId.value = null
     deletingId.value = null
+    routeMutationGenById.clear()
   }
 
   function assertScopeLoaded(): string {
@@ -190,6 +198,7 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
       edges.value = Array.isArray(edgesResp.edges) ? edgesResp.edges : []
       devices.value = Array.isArray(edgesResp.devices) ? edgesResp.devices : []
       routes.value = Array.isArray(routesResp.routes) ? routesResp.routes : []
+      routeMutationGenById.clear()
       loadedScopeKey.value = scopeKey
     } catch (e) {
       if (seq !== fetchSeq || activeScopeKey.value !== scopeKey) return
@@ -226,6 +235,7 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
     try {
       const created = await publicIngressApi.createRoute(payload)
       if (activeScopeKey.value === mutationScopeKey) {
+        bumpRouteGen(created.id)
         routes.value = [created, ...routes.value.filter((r) => r.id !== created.id)]
       }
       return created
@@ -260,6 +270,7 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
     try {
       const updated = await publicIngressApi.updateRoute(id, reqPayload)
       if (activeScopeKey.value === mutationScopeKey) {
+        bumpRouteGen(id)
         const idx = routes.value.findIndex((r) => r.id === id)
         if (idx >= 0) {
           const next = [...routes.value]
@@ -294,11 +305,20 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
       enabled: nextEnabled,
       expected_revision: route.revision,
     }
+    const prevIdx = routes.value.findIndex((r) => r.id === route.id)
+    const prevRoute = prevIdx >= 0 ? routes.value[prevIdx] : null
+    const myToggleGen = bumpRouteGen(route.id)
     togglingId.value = route.id
     error.value = null
+    if (prevIdx >= 0 && prevRoute) {
+      const optimistic = [...routes.value]
+      optimistic[prevIdx] = { ...prevRoute, enabled: nextEnabled }
+      routes.value = optimistic
+    }
     try {
       const updated = await publicIngressApi.updateRoute(route.id, reqPayload)
       if (activeScopeKey.value === mutationScopeKey) {
+        bumpRouteGen(route.id)
         const idx = routes.value.findIndex((r) => r.id === route.id)
         if (idx >= 0) {
           const next = [...routes.value]
@@ -312,6 +332,14 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
         throw await handleStaleRevisionConflict(mutationScopeKey)
       }
       if (activeScopeKey.value === mutationScopeKey) {
+        if (prevRoute && myToggleGen === routeMutationGenById.get(route.id)) {
+          const idx = routes.value.findIndex((r) => r.id === route.id)
+          if (idx >= 0) {
+            const rolledBack = [...routes.value]
+            rolledBack[idx] = prevRoute
+            routes.value = rolledBack
+          }
+        }
         error.value = e instanceof Error ? e.message : String(e)
       }
       throw e
@@ -329,6 +357,7 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
     try {
       await publicIngressApi.deleteRoute(id)
       if (activeScopeKey.value === mutationScopeKey) {
+        bumpRouteGen(id)
         routes.value = routes.value.filter((r) => r.id !== id)
       }
     } catch (e) {
@@ -346,6 +375,7 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
   function reset() {
     fetchSeq += 1
     mutationSeq += 1
+    routeMutationGenById.clear()
     activeScopeKey.value = null
     loadedScopeKey.value = null
     activeScopeOpts = null

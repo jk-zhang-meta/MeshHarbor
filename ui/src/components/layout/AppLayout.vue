@@ -12,6 +12,10 @@
       :width="mobile ? undefined : navWidth"
       class="app-nav"
       @update:model-value="(v) => { if (!immersiveViewer) drawer = v }"
+      @pointerover="onNavPointerOver"
+      @pointerdown="onNavPointerDown"
+      @focusin="onNavFocusIn"
+      @pointerleave="intentPrefetch.cancel()"
     >
       <!-- Drag the right edge to resize (persisted). Hidden in rail mode —
            rail width is Vuetify's own. -->
@@ -394,6 +398,9 @@
       class="app-main-no-scroll"
       :class="{ 'app-main--embed': embedChromeHidden }"
     >
+      <div v-if="showRouteProgress" class="mh-route-progress-slot" aria-hidden="true">
+        <v-progress-linear color="primary" indeterminate height="2" />
+      </div>
       <v-alert
         v-if="!embedChromeHidden && !isDesktopLocalNav && wsStore.status === 'connecting'"
         type="warning"
@@ -461,11 +468,15 @@
 
 <script setup lang="ts">
 import { appPath } from '@/utils/deployment'
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTheme, useDisplay } from 'vuetify'
 import { useI18n } from 'vue-i18n'
 import { LOCALES, setLocale } from '@/plugins/i18n'
+import { isRouteNavigating } from '@/plugins/router'
+import { createIntentPrefetcher, scheduleIdleChunkWarmup } from '@/plugins/routeLoaders'
+import { prefetchResource, useDelayedBusy } from '@/composables/useAsyncResource'
+import { KEEP_ALIVE_INCLUDE, useKeepAliveEpoch } from '@/composables/useKeepAliveState'
 import { useAuth } from '@/composables/useAuth'
 import { useAccountApprovalStore } from '@/stores/accountApproval'
 import { useBrand } from '@/composables/useBrand'
@@ -490,8 +501,15 @@ import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
 import { immersiveViewer } from '@/composables/useImmersiveViewer'
 import { isEmbedChromeHidden } from '@/views/network/globeEmbedParams'
-import { currentBuildTarget, isSuperAdminBuildEnabled, isTauriRuntime } from '@/platform'
-import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
+import { currentBuildTarget, getPlatformAdapter, isSuperAdminBuildEnabled, isTauriRuntime } from '@/platform'
+import {
+  invokeDesktop,
+  refreshDesktopDeviceView,
+  refreshDesktopDevices,
+  refreshDesktopMesh,
+  refreshDesktopStatus,
+  useDesktopContext,
+} from '@/composables/useDesktopContext'
 
 const superAdminBuild = isSuperAdminBuildEnabled()
 const isDesktopLocalNav = computed(() => currentBuildTarget() === 'desktop' || isTauriRuntime())
@@ -529,10 +547,133 @@ const rail = ref(false)
 const railActive = computed(() => !mobile.value && rail.value)
 
 const mainRef = ref<{ $el: HTMLElement } | null>(null)
+const showRouteProgress = useDelayedBusy(isRouteNavigating, 150)
+const keepAliveEpoch = useKeepAliveEpoch()
+const scrollTopByPath = new Map<string, number>()
+
+watch(keepAliveEpoch, () => {
+  scrollTopByPath.clear()
+})
+
 watch(
   () => route.path,
-  () => mainRef.value?.$el?.scrollTo?.({ top: 0 }),
+  (nextPath, prevPath) => {
+    const el = mainRef.value?.$el
+    if (!el) return
+    if (prevPath) {
+      scrollTopByPath.set(prevPath, el.scrollTop)
+      if (scrollTopByPath.size > 32) {
+        const oldest = scrollTopByPath.keys().next().value
+        if (oldest !== undefined) scrollTopByPath.delete(oldest)
+      }
+    }
+    const matchedComp = route.matched[route.matched.length - 1]?.components?.default as
+      | { name?: string; __name?: string }
+      | undefined
+    const compName = matchedComp?.name || matchedComp?.__name || ''
+    const shouldRestore = Boolean(compName && KEEP_ALIVE_INCLUDE.includes(compName))
+    const targetTop = shouldRestore ? (scrollTopByPath.get(nextPath) ?? 0) : 0
+    void nextTick(() => {
+      el.scrollTo?.({ top: targetTop })
+    })
+  },
 )
+
+function extractNavPath(target: EventTarget | null): string | null {
+  if (!(target instanceof Element)) return null
+  const anchor = target.closest('a[href]') as HTMLAnchorElement | null
+  if (!anchor) return null
+  const rawHref = anchor.getAttribute('href') || ''
+  if (!rawHref) return null
+  if (rawHref.startsWith('#/')) {
+    return rawHref.slice(1).split(/[?#]/, 1)[0] || null
+  }
+  if (rawHref.startsWith('/')) {
+    const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '')
+    const stripped = base && rawHref.startsWith(`${base}/`) ? rawHref.slice(base.length) : rawHref
+    return stripped.split(/[?#]/, 1)[0] || '/'
+  }
+  return null
+}
+
+function warmDataForPath(path: string): void {
+  if (disposed || !path || path === route.path) return
+  if (isDesktopLocalNav.value && isTauriRuntime()) {
+    const adapter = getPlatformAdapter()
+    if (path === '/overview') {
+      void refreshDesktopStatus()
+      void refreshDesktopDevices()
+      void refreshDesktopMesh()
+    } else if (path === '/devices') {
+      void refreshDesktopDevices()
+      void refreshDesktopMesh()
+      void refreshDesktopDeviceView()
+    } else if (path === '/vpn') {
+      prefetchResource('desktop:vpn:snapshot', () => adapter.localVpn.getSnapshot(), { staleTimeMs: 4_000 })
+      if (adapter.localVpn.listTemplates) {
+        prefetchResource('desktop:vpn:templates', () => adapter.localVpn.listTemplates!(), { staleTimeMs: 30_000 })
+      }
+    } else if (path === '/game-boost' && adapter.localVpn.getGameBoost) {
+      prefetchResource('desktop:game-boost:config', () => adapter.localVpn.getGameBoost!(), { staleTimeMs: 10_000 })
+    } else if (path === '/sharing') {
+      prefetchResource('desktop:sharing:received', () => invokeDesktop('cmd_received_device_shares'), { staleTimeMs: 12_000 })
+      prefetchResource('desktop:sharing:sent', () => invokeDesktop('cmd_sent_device_shares'), { staleTimeMs: 12_000 })
+      prefetchResource('desktop:sharing:owned', () => invokeDesktop('cmd_owned_account_devices'), { staleTimeMs: 12_000 })
+      prefetchResource('desktop:sharing:invites', () => invokeDesktop('cmd_invitations'), { staleTimeMs: 12_000 })
+    } else if (path === '/forwards') {
+      prefetchResource('desktop:forwards:list', () => adapter.forwards.list(), { staleTimeMs: 8_000 })
+    } else if (path === '/quickdrop') {
+      prefetchResource('desktop:quickdrop:config', () => adapter.transfers.getQuickDropConfig(), { staleTimeMs: 15_000 })
+    } else if (path === '/clipboard') {
+      prefetchResource('desktop:clipboard:config', () => adapter.clipboard.getConfig(), { staleTimeMs: 15_000 })
+      prefetchResource('desktop:clipboard:history', () => adapter.clipboard.getHistory(), { staleTimeMs: 6_000 })
+    } else if (path === '/gpu') {
+      prefetchResource('desktop:gpu:fleet', () => invokeDesktop('cmd_gpu_fleet', { org: null, live: true }), { staleTimeMs: 5_000 })
+    } else if (path === '/settings') {
+      prefetchResource('desktop:settings:autostart', () => invokeDesktop('cmd_autostart_get'), { staleTimeMs: 20_000 })
+      prefetchResource('desktop:settings:permissions', () => invokeDesktop('cmd_permissions'), { staleTimeMs: 20_000 })
+    }
+    return
+  }
+
+  // Web tenant data warmers (strictly non-clobbering: skip filter-dependent or
+  // live-polled singleton stores so hovering never overwrites active filters or scopes).
+  const tid = tenantId.value
+  if (!tid || !auth.isAuthenticated) return
+  if (path === `/tenant/${tid}/public-ingress` && caps.has('network')) {
+    const isAdmin = auth.isSuperAdminWorkspace
+    prefetchResource(`web:ingress:${tid}:${isAdmin}`, async () => {
+      const { buildPublicIngressScopeKey, usePublicIngressStore } = await import('@/stores/publicIngress')
+      const store = usePublicIngressStore()
+      const wantedKey = buildPublicIngressScopeKey({ tenantId: tid, isPlatformAdmin: isAdmin })
+      if (store.loadedScopeKey === wantedKey || store.loading) return true
+      await store.fetchAll({ tenantId: tid, isPlatformAdmin: isAdmin })
+      return true
+    }, { staleTimeMs: 12_000 })
+  } else if (path === `/tenant/${tid}/clipboard`) {
+    prefetchResource('web:clipboard:history', () => getPlatformAdapter().clipboard.getHistory(), { staleTimeMs: 8_000 })
+  }
+}
+
+const intentPrefetch = createIntentPrefetcher({
+  hoverDelayMs: 60,
+  warmData: warmDataForPath,
+})
+
+function onNavPointerOver(e: Event) {
+  const path = extractNavPath(e.target)
+  if (path && path !== route.path) intentPrefetch.onHover(path)
+}
+
+function onNavPointerDown(e: Event) {
+  const path = extractNavPath(e.target)
+  if (path && path !== route.path) intentPrefetch.onIntent(path)
+}
+
+function onNavFocusIn(e: Event) {
+  const path = extractNavPath(e.target)
+  if (path && path !== route.path) intentPrefetch.onHover(path)
+}
 
 // ── Resizable drawer ─────────────────────────────────────────────
 const NAV_WIDTH_KEY = 'meshharbor-nav-width'
@@ -573,9 +714,26 @@ const showSearch = ref(false)
 
 const isDark = computed(() => theme.global.current.value.dark)
 
+function syncDocumentThemeGround(mode: 'light' | 'dark') {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  root.setAttribute('data-mh-theme', mode)
+  root.style.backgroundColor = mode === 'dark' ? '#0E151A' : '#F5F7F9'
+  root.style.colorScheme = mode
+}
+
+watch(
+  isDark,
+  (dark) => {
+    syncDocumentThemeGround(dark ? 'dark' : 'light')
+  },
+  { immediate: true },
+)
+
 function toggleTheme() {
   const next = isDark.value ? 'light' : 'dark'
   theme.global.name.value = next
+  syncDocumentThemeGround(next)
   localStorage.setItem('meshharbor-theme', next)
   if (isTauriRuntime()) {
     void invokeDesktop('cmd_ui_appearance_set', { mode: next }).catch(() => {})
@@ -585,7 +743,7 @@ function toggleTheme() {
 function onPickLocale(code: (typeof LOCALES)[number]['code']) {
   setLocale(code)
   if (isTauriRuntime()) {
-    void invokeDesktop('set_ui_language', { lang: code }).catch(() => {})
+    void invokeDesktop('set_ui_language', { language: code }).catch(() => {})
   }
 }
 
@@ -784,6 +942,7 @@ function onSearchShortcut(e: KeyboardEvent) {
 
 let disposed = false
 let wsResyncPending = false
+let cancelIdleWarmup: (() => void) | null = null
 
 function runWsResync() {
   if (disposed) return
@@ -823,6 +982,14 @@ onMounted(async () => {
     void router.replace({ query })
   }
   if (isDesktopLocalNav.value) {
+    cancelIdleWarmup = scheduleIdleChunkWarmup([
+      '/overview',
+      '/devices',
+      '/vpn',
+      '/game-boost',
+      '/gpu',
+      '/sharing',
+    ])
     return
   }
   await tenantStore.fetchTenants()
@@ -830,12 +997,25 @@ onMounted(async () => {
   if (!embedChromeHidden.value) {
     notificationStore.fetchUnreadCount()
     orgBadges.fetchSummary()
+    const tid = tenantId.value
+    if (tid) {
+      cancelIdleWarmup = scheduleIdleChunkWarmup([
+        `/tenant/${tid}/devices`,
+        `/tenant/${tid}/vpn`,
+        `/tenant/${tid}/gpu`,
+        `/tenant/${tid}/sharing`,
+        `/tenant/${tid}`,
+      ])
+    }
   }
 })
 
 onUnmounted(() => {
   disposed = true
   wsResyncPending = false
+  intentPrefetch.cancel()
+  cancelIdleWarmup?.()
+  cancelIdleWarmup = null
   window.removeEventListener('keydown', onSearchShortcut)
   window.removeEventListener('ws:reconnected', onWsReconnected)
   document.removeEventListener('visibilitychange', onAppVisibilityChange)
@@ -931,6 +1111,14 @@ onUnmounted(() => {
 .ws-status-banner {
   flex: 0 0 auto;
   border-radius: 0;
+}
+.mh-route-progress-slot {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: 2px;
+  margin-bottom: -2px;
+  pointer-events: none;
 }
 .app-bar-title-truncate {
   overflow: hidden;

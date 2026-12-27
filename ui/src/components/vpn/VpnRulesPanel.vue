@@ -255,7 +255,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type {
   LocalVpnEvalRuleRequest,
@@ -476,15 +476,29 @@ function targetToneClass(target: string): string {
   return 'vrp-target-pill--proxy'
 }
 
+function clearEvalTimer() {
+  if (evalTimer !== null) {
+    clearTimeout(evalTimer)
+    evalTimer = null
+  }
+  evalSeq += 1
+  evalLoading.value = false
+}
+
 watch(testQuery, (q) => {
-  if (evalTimer) clearTimeout(evalTimer)
+  if (evalTimer !== null) {
+    clearTimeout(evalTimer)
+    evalTimer = null
+  }
   const trimmed = String(q || '').trim()
   if (!trimmed) {
+    evalSeq += 1
     evalResult.value = null
     evalLoading.value = false
     return
   }
   evalTimer = setTimeout(async () => {
+    evalTimer = null
     const seq = ++evalSeq
     evalLoading.value = true
     try {
@@ -530,6 +544,9 @@ watch(testQuery, (q) => {
     }
   }, 160)
 })
+
+onDeactivated(clearEvalTimer)
+onBeforeUnmount(clearEvalTimer)
 </script>
 
 <style scoped>

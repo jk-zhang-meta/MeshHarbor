@@ -402,21 +402,25 @@ pub fn cmd_export_status() -> ExportStatus {
 /// Ask the running export to stop. It leaves nothing behind (P5a) and ends
 /// `cancelled`.
 #[tauri::command]
-pub fn cmd_export_cancel() -> Result<(), String> {
-    let mut job = lock(&JOB);
-    let Some(j) = job.as_mut() else {
-        return Ok(());
-    };
-    if !lock(&j.status).running {
-        return Ok(());
-    }
-    if let Some(stdin) = j.stdin.as_mut() {
-        stdin
-            .write_all(b"{\"cmd\":\"cancel\"}\n")
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("cancelling the export: {e}"))?;
-    }
-    Ok(())
+pub async fn cmd_export_cancel() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        let mut job = lock(&JOB);
+        let Some(j) = job.as_mut() else {
+            return Ok(());
+        };
+        if !lock(&j.status).running {
+            return Ok(());
+        }
+        if let Some(stdin) = j.stdin.as_mut() {
+            stdin
+                .write_all(b"{\"cmd\":\"cancel\"}\n")
+                .and_then(|()| stdin.flush())
+                .map_err(|e| format!("cancelling the export: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(join_err)?
 }
 
 /// The native file picker for background music. `None` when the person

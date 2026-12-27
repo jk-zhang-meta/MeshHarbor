@@ -65,6 +65,7 @@
       <v-card>
         <v-card-text>
           <mesh-graph
+            v-if="meshReady"
             :nodes="meshNodes"
             :edges="meshEdges"
             :center-name="centerName"
@@ -158,12 +159,17 @@ import { useTunnelClientStore } from '@/stores/tunnelClients'
 import { useStatsStore } from '@/stores/stats'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import { usePolling } from '@/composables/usePolling'
+import { useDeferredMount, useViewActive } from '@/composables/useKeepAliveState'
 import { canManageInvites, canSeeFleetNav } from '@/utils/permissions'
 import TimeSeriesChart from '@/components/stats/TimeSeriesChart.vue'
 import MeshGraph, { type MeshNode } from '@/components/stats/MeshGraph.vue'
 import { useI18n } from 'vue-i18n'
 
+defineOptions({ name: 'TenantDashboard' })
+
 const { t } = useI18n()
+const { isActive, onActivate } = useViewActive()
+const meshReady = useDeferredMount({ frames: 1 })
 
 const route = useRoute()
 const router = useRouter()
@@ -276,19 +282,51 @@ function onMeshSelect(nodeId: string) {
     router.push(`/tenant/${tenantId.value}/devices`)
   }
 }
+let dirtyTenant = false
+let lastLoadedTenantId = ''
+
 watch(
   tenantId,
   (tid, prevTid) => {
     if (!tid) return
+    if (!isActive.value) {
+      if (tid !== lastLoadedTenantId) dirtyTenant = true
+      return
+    }
+    lastLoadedTenantId = tid
+    dirtyTenant = false
     if (prevTid && prevTid !== tid) {
       // Cancel any in-flight poll tick for the previous tenant and reset cadence.
       statsPolling.start()
+      if (showFleet.value) {
+        agentStore.fetchAgents(tid).catch(() => {})
+        if (caps.has('network')) tunnelClientStore.fetchTunnelClients(tid)
+      }
     }
     void statsStore.fetchOverview(tid)
     void statsStore.fetchMesh(tid)
   },
   { immediate: true },
 )
+
+onActivate(() => {
+  const tid = tenantId.value
+  if (!tid) return
+  if (dirtyTenant || tid !== lastLoadedTenantId) {
+    const switched = Boolean(lastLoadedTenantId && lastLoadedTenantId !== tid)
+    dirtyTenant = false
+    lastLoadedTenantId = tid
+    if (switched) {
+      statsPolling.start()
+    }
+    void statsStore.fetchOverview(tid)
+    void statsStore.fetchMesh(tid)
+    if (showFleet.value) {
+      agentStore.fetchAgents(tid).catch(() => {})
+      if (caps.has('network')) tunnelClientStore.fetchTunnelClients(tid)
+    }
+  }
+})
 
 onMounted(() => {
   if (tenantId.value) {

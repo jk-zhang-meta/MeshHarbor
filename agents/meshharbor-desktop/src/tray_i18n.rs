@@ -242,33 +242,50 @@ pub struct UiLanguageView {
 
 /// Return the companion's effective UI language and whether it was saved explicitly.
 #[tauri::command]
-pub fn get_ui_language() -> UiLanguageView {
-    let state = desktop_state::load();
-    let saved = state.ui_language.as_deref().and_then(Lang::parse_saved);
-    let effective = saved.unwrap_or_else(detect_os_lang);
-    CURRENT_LANG.store(encode_lang(effective), Ordering::Release);
-    UiLanguageView {
-        language: effective.code(),
-        saved: saved.map(Lang::code),
-    }
+pub async fn get_ui_language() -> UiLanguageView {
+    tokio::task::spawn_blocking(|| {
+        let state = desktop_state::load();
+        let saved = state.ui_language.as_deref().and_then(Lang::parse_saved);
+        let effective = saved.unwrap_or_else(detect_os_lang);
+        CURRENT_LANG.store(encode_lang(effective), Ordering::Release);
+        UiLanguageView {
+            language: effective.code(),
+            saved: saved.map(Lang::code),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let effective = current_lang();
+        UiLanguageView {
+            language: effective.code(),
+            saved: None,
+        }
+    })
 }
 
 /// Save an explicit UI language (`"en"` or `"zh-CN"`), refresh the tray menu
 /// immediately, and broadcast the change to every open webview.
 #[tauri::command]
-pub fn set_ui_language<R: Runtime>(
+pub async fn set_ui_language<R: Runtime>(
     app: AppHandle<R>,
     language: String,
 ) -> Result<UiLanguageView, String> {
     let lang = Lang::parse_saved(&language).ok_or_else(|| {
         format!("unsupported language: {language} (expected \"en\" or \"zh-CN\")")
     })?;
-    desktop_state::update(|state| {
-        state.ui_language = Some(lang.code().to_string());
+    tokio::task::spawn_blocking(move || {
+        desktop_state::update(|state| {
+            state.ui_language = Some(lang.code().to_string());
+        })
+        .map_err(|e| format!("saving the desktop state: {e}"))
     })
-    .map_err(|e| format!("saving the desktop state: {e}"))?;
+    .await
+    .map_err(|e| format!("task join: {e}"))??;
     set_cached_lang(lang);
-    crate::tray::refresh_language(&app);
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        crate::tray::refresh_language(&app_main);
+    });
     let _ = app.emit("meshharbor:language", lang.code());
     Ok(UiLanguageView {
         language: lang.code(),

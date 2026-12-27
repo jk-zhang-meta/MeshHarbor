@@ -795,7 +795,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BYTES_PER_GB,
@@ -1035,6 +1035,20 @@ function closeNodeDrawer() {
   selectedNodeId.value = null
 }
 
+let keydownAttached = false
+
+function attachKeydown() {
+  if (keydownAttached) return
+  keydownAttached = true
+  window.addEventListener('keydown', onGlobalKeydown)
+}
+
+function detachKeydown() {
+  if (!keydownAttached) return
+  keydownAttached = false
+  window.removeEventListener('keydown', onGlobalKeydown)
+}
+
 function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && selectedNodeId.value) {
     closeNodeDrawer()
@@ -1042,11 +1056,19 @@ function onGlobalKeydown(e: KeyboardEvent) {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onGlobalKeydown)
+  attachKeydown()
+})
+
+onActivated(() => {
+  attachKeydown()
+})
+
+onDeactivated(() => {
+  detachKeydown()
 })
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', onGlobalKeydown)
+  detachKeydown()
 })
 
 watch(

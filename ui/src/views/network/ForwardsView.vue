@@ -19,16 +19,21 @@
 import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import PortForwardPanel from '@/components/network/PortForwardPanel.vue'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { isDesktopApp, useDesktopContext } from '@/composables/useDesktopContext'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
+
+defineOptions({ name: 'ForwardsView' })
 
 const props = defineProps<{ embedded?: boolean }>()
 const route = useRoute()
 const auth = useAuthStore()
 const agentStore = useAgentStore()
 const desktopCtx = useDesktopContext()
+const { isActive, onActivate, onDeactivate } = useViewActive()
+let hasBeenDeactivated = false
 
 const showScopeBar = computed(
   () => !props.embedded && isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace,
@@ -49,13 +54,30 @@ function resolveScopeAgent(q: Record<string, unknown>): string | null {
 const scopeUserId = ref<string | null>(resolveScopeUser(route.query as Record<string, unknown>))
 const scopeAgentId = ref<string | null>(resolveScopeAgent(route.query as Record<string, unknown>))
 
+function syncQueryFromRoute() {
+  const q = route.query as Record<string, unknown>
+  scopeUserId.value = resolveScopeUser(q)
+  scopeAgentId.value = resolveScopeAgent(q)
+}
+
 watch(
   () => route.query,
-  (q) => {
-    scopeUserId.value = resolveScopeUser(q as Record<string, unknown>)
-    scopeAgentId.value = resolveScopeAgent(q as Record<string, unknown>)
+  () => {
+    if (!isActive.value) return
+    syncQueryFromRoute()
   },
 )
+
+onActivate(() => {
+  syncQueryFromRoute()
+  if (hasBeenDeactivated && isDesktopApp() && desktopCtx.devices.value.length === 0) {
+    void desktopCtx.refreshDesktopDevices()
+  }
+})
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
+})
 
 const devices = computed(() => {
   if (isDesktopApp() && agentStore.agents.length === 0) {

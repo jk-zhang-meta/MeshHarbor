@@ -436,7 +436,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineComponent, h, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { VSelect, VTextField } from 'vuetify/components'
 import { api, ApiError } from '@/api/client'
@@ -715,6 +715,8 @@ async function copyText(text: string, key: string): Promise<boolean> {
 }
 
 let disposed = false
+let isDeactivated = false
+let dirtyOnActivate = false
 let tenantGen = 0
 let listSeq = 0
 
@@ -1192,10 +1194,33 @@ async function convert() {
 }
 
 onMounted(() => {
+  isDeactivated = false
   void refresh()
+})
+onDeactivated(() => {
+  isDeactivated = true
+  stopLivePoll()
+})
+onActivated(() => {
+  isDeactivated = false
+  if (dirtyOnActivate) {
+    dirtyOnActivate = false
+    void refresh()
+    return
+  }
+  if (
+    createOpen.value &&
+    created.value &&
+    liveRow.value.connection_phase !== 'online' &&
+    liveRow.value.state !== 'ended' &&
+    props.tenantId
+  ) {
+    startLivePoll(created.value.id, props.tenantId)
+  }
 })
 onBeforeUnmount(() => {
   disposed = true
+  isDeactivated = true
   tenantGen++
   listSeq++
   createSeq++
@@ -1253,6 +1278,11 @@ watch(
     tenantGen++
     listSeq++
     resetScopedViewState()
+    if (isDeactivated) {
+      dirtyOnActivate = true
+      return
+    }
+    dirtyOnActivate = false
     void refresh()
   },
 )

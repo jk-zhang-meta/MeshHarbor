@@ -255,7 +255,7 @@
           </div>
         </div>
 
-        <v-progress-linear v-if="gpuStore.loading && !gpuStore.hosts.length" indeterminate class="mb-3" />
+        <v-progress-linear v-if="showColdProgress" indeterminate class="mb-3" />
 
         <v-card v-if="!gpuStore.loading && !gpuStore.hosts.length" variant="outlined" class="pa-6 text-center">
           <v-icon icon="mdi-expansion-card-variant" size="48" color="medium-emphasis" class="mb-2" />
@@ -666,6 +666,8 @@ import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
 import { useVisibleClock } from '@/composables/useVisibleClock'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import {
   GPU_CADENCE_OPTIONS,
   useGpuStore,
@@ -706,9 +708,13 @@ type FilterKind =
   | 'invited'
   | 'shared'
 
+defineOptions({ name: 'GpuServersView' })
+
 const { t, te } = useI18n()
 const route = useRoute()
 const gpuStore = useGpuStore()
+const { isActive, onActivate, onDeactivate } = useViewActive()
+const showColdProgress = useDelayedBusy(() => gpuStore.loading && !gpuStore.hosts.length)
 
 const tenantId = computed(() => route.params.tenantId as string)
 const tab = ref<'fleet' | 'users' | 'alerts'>('fleet')
@@ -1202,6 +1208,7 @@ const scopeAgentId = ref<string | null>(gpuScopeAgentFromQuery(route.query as Re
 watch(
   () => route.query,
   (q) => {
+    if (!isActive.value) return
     scopeUserId.value = gpuScopeUserFromQuery(q as Record<string, unknown>)
     scopeAgentId.value = gpuScopeAgentFromQuery(q as Record<string, unknown>)
   },
@@ -1313,10 +1320,21 @@ function stopUsersTimer() {
   }
 }
 
+function startUsersTimer() {
+  stopUsersTimer()
+  if (!isActive.value || !tenantId.value || tab.value !== 'users') return
+  usersRefreshHandle = setInterval(() => {
+    if (isActive.value && document.visibilityState === 'visible' && tab.value === 'users' && tenantId.value) {
+      void gpuStore.loadUsers(tenantId.value)
+    }
+  }, 15000)
+}
+
 watch(
   tenantId,
   (tid) => {
     drawerOpen.value = false
+    if (!isActive.value) return
     if (tid) gpuStore.startLivePolling(tid)
   },
   { immediate: true },
@@ -1324,14 +1342,10 @@ watch(
 
 watch(tab, (next) => {
   stopUsersTimer()
-  if (!tenantId.value) return
+  if (!isActive.value || !tenantId.value) return
   if (next === 'users') {
     void gpuStore.loadUsers(tenantId.value)
-    usersRefreshHandle = setInterval(() => {
-      if (document.visibilityState === 'visible' && tab.value === 'users' && tenantId.value) {
-        void gpuStore.loadUsers(tenantId.value)
-      }
-    }, 15000)
+    startUsersTimer()
   }
   if (next === 'alerts') void gpuStore.loadAlertSettings(tenantId.value)
 })
@@ -1339,6 +1353,7 @@ watch(tab, (next) => {
 watch(
   () => route.query.host,
   (hostQuery) => {
+    if (!isActive.value) return
     if (typeof hostQuery === 'string' && hostQuery && tenantId.value) {
       void gpuStore.openHostDetail(tenantId.value, hostQuery).then(() => {
         if (gpuStore.selectedHost) drawerOpen.value = true
@@ -1347,6 +1362,34 @@ watch(
   },
   { immediate: true },
 )
+
+let hasBeenDeactivated = false
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
+  gpuStore.stopLivePolling()
+  stopUsersTimer()
+})
+
+onActivate(() => {
+  if (!hasBeenDeactivated) return
+  scopeUserId.value = gpuScopeUserFromQuery(route.query as Record<string, unknown>)
+  scopeAgentId.value = gpuScopeAgentFromQuery(route.query as Record<string, unknown>)
+  if (!tenantId.value) return
+  gpuStore.startLivePolling(tenantId.value)
+  if (tab.value === 'users') {
+    void gpuStore.loadUsers(tenantId.value)
+    startUsersTimer()
+  } else if (tab.value === 'alerts') {
+    void gpuStore.loadAlertSettings(tenantId.value)
+  }
+  const hostQuery = route.query.host
+  if (typeof hostQuery === 'string' && hostQuery) {
+    void gpuStore.openHostDetail(tenantId.value, hostQuery).then(() => {
+      if (gpuStore.selectedHost) drawerOpen.value = true
+    })
+  }
+})
 
 onBeforeUnmount(() => {
   gpuStore.stopLivePolling()

@@ -1307,7 +1307,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { routeLocationKey, routerKey, type RouteLocationNormalizedLoaded, type Router } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import * as maplibregl from 'maplibre-gl'
@@ -1795,6 +1795,41 @@ const SYNC_COALESCE_WINDOW_MS = 250
 let syncCoalesceTimer: ReturnType<typeof setTimeout> | null = null
 let lastDataSyncAt = -Infinity
 let sourcesDirty = false
+let isDeactivated = false
+let globalListenersAttached = false
+
+function isGlobePaused(): boolean {
+  return isDeactivated || (typeof document !== 'undefined' && document.hidden)
+}
+
+function attachGlobalListeners(): void {
+  if (globalListenersAttached) return
+  globalListenersAttached = true
+  window.addEventListener('resize', handleResize)
+  window.addEventListener('keydown', handleKeyDown)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+}
+
+function detachGlobalListeners(): void {
+  if (!globalListenersAttached) return
+  globalListenersAttached = false
+  window.removeEventListener('resize', handleResize)
+  window.removeEventListener('keydown', handleKeyDown)
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+}
+
+function clearHoverState(): void {
+  if (hoverShowTimer) {
+    clearTimeout(hoverShowTimer)
+    hoverShowTimer = null
+  }
+  cancelHoverClose()
+  hoverCard.value = null
+  hoveredDisplayId.value = null
+  hoveredNode.value = null
+  hoveredBackboneNodeId.value = null
+  hoveredLinkKey.value = null
+}
 
 // P2-8: Monotonic clock for interval/deadline arithmetic so wall-clock / NTP
 // rollbacks can never stretch a 250ms coalesce window into hours.
@@ -2461,7 +2496,7 @@ function fitCameraToActiveNodes(animate = false): void {
 }
 
 function syncViewUrl(mode: 'devices' | 'backbone'): void {
-  if (!props.syncUrl) return
+  if (!props.syncUrl || isDeactivated) return
   if (injectedRouter && injectedRoute) {
     if (injectedRoute.query.g_view === mode) return
     const nextQuery = { ...injectedRoute.query, g_view: mode }
@@ -2555,7 +2590,7 @@ function applyCameraPadding(animate = true): void {
 }
 
 function scheduleFresnelRimSync(): void {
-  if (typeof document !== 'undefined' && document.hidden) return
+  if (isGlobePaused()) return
   if (fresnelRafId !== null) return
   if (typeof requestAnimationFrame === 'undefined') {
     syncFresnelRim()
@@ -2684,7 +2719,7 @@ function currentSelectionQueryValue(): string | null {
 }
 
 function syncSelectionUrl(): void {
-  if (!props.syncUrl) return
+  if (!props.syncUrl || isDeactivated) return
   const val = currentSelectionQueryValue()
   if (injectedRouter && injectedRoute) {
     const cur = injectedRoute.query.g_sel
@@ -2818,7 +2853,7 @@ function startFlowingDashOnSelection(durationMs = 10_000): void {
   if (prefersReducedMotion.value || !styleReady.value || !mapRef.value) return
   const hasPinnedSelection = Boolean(selectedLink.value || selectedNode.value || selectedCluster.value)
   if (!hasPinnedSelection || durationMs <= 0) return
-  if (typeof document !== 'undefined' && document.hidden) {
+  if (isGlobePaused()) {
     flowPausedRemainingMs = durationMs
     return
   }
@@ -2839,7 +2874,7 @@ function startFlowingDashOnSelection(durationMs = 10_000): void {
   flowStep = 0
   flowDeadlineAt = monotonicNow() + durationMs
   flowInterval = setInterval(() => {
-    if (typeof document !== 'undefined' && document.hidden) {
+    if (isGlobePaused()) {
       pauseFlowingDashForVisibility()
       return
     }
@@ -3135,7 +3170,7 @@ let lastBackboneStats = {
 function syncHoverLinkOverlay(mapArg?: MapLibreMap | null): void {
   const map = mapArg ?? mapRef.value
   if (!map || !styleReady.value) return
-  if (typeof document !== 'undefined' && document.hidden) {
+  if (isGlobePaused()) {
     sourcesDirty = true
     return
   }
@@ -3229,7 +3264,7 @@ function syncHoverLinkOverlay(mapArg?: MapLibreMap | null): void {
 function syncHoverFocusLinks(): void {
   const map = mapRef.value
   if (!map || !styleReady.value) return
-  if (typeof document !== 'undefined' && document.hidden) {
+  if (isGlobePaused()) {
     sourcesDirty = true
     return
   }
@@ -3275,7 +3310,7 @@ function syncHoverFocusLinks(): void {
 }
 
 function scheduleCoalescedSyncMapSources(): void {
-  if (typeof document !== 'undefined' && document.hidden) {
+  if (isGlobePaused()) {
     sourcesDirty = true
     return
   }
@@ -3290,7 +3325,7 @@ function scheduleCoalescedSyncMapSources(): void {
   const waitMs = Math.max(0, SYNC_COALESCE_WINDOW_MS - elapsed)
   syncCoalesceTimer = setTimeout(() => {
     syncCoalesceTimer = null
-    if (typeof document !== 'undefined' && document.hidden) {
+    if (isGlobePaused()) {
       sourcesDirty = true
       return
     }
@@ -3302,7 +3337,7 @@ function scheduleCoalescedSyncMapSources(): void {
 function syncMapSources(): void {
   const map = mapRef.value
   if (!map || !styleReady.value) return
-  if (typeof document !== 'undefined' && document.hidden) {
+  if (isGlobePaused()) {
     sourcesDirty = true
     return
   }
@@ -4369,9 +4404,19 @@ onMounted(() => {
 
   if (typeof ResizeObserver !== 'undefined' && shellEl.value) {
     ro = new ResizeObserver(() => {
+      if (isDeactivated) return
       const rect = mapHostEl.value?.getBoundingClientRect()
       // Ignore hidden 0x0 resize ticks so cached dimensions & camera survive display:none.
       if (!rect || rect.width < 10 || rect.height < 10) return
+      // Skip redundant WebGL framebuffer resize when KeepAlive re-attaches at identical dimensions.
+      if (
+        cachedStageW > 0 &&
+        cachedStageH > 0 &&
+        Math.abs(rect.width - cachedStageW) < 1 &&
+        Math.abs(rect.height - cachedStageH) < 1
+      ) {
+        return
+      }
       cachedStageW = rect.width
       cachedStageH = rect.height
       if (rect.width > 40) stageWidthPx.value = rect.width
@@ -4394,23 +4439,100 @@ onMounted(() => {
     ;(shellEl.value as unknown as Record<string, unknown>).__mhGlobeMap = () => mapRef.value
   }
 
-  window.addEventListener('resize', handleResize)
-  window.addEventListener('keydown', handleKeyDown)
-  document.addEventListener('visibilitychange', handleVisibilityChange)
+  attachGlobalListeners()
+})
+
+let deactivatedStageSize = { width: 0, height: 0 }
+let activateSyncRafId: number | null = null
+
+function cancelActivateSyncRaf() {
+  if (activateSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(activateSyncRafId)
+    activateSyncRafId = null
+  }
+}
+
+onDeactivated(() => {
+  isDeactivated = true
+  deactivatedStageSize = measureStageSize()
+  cancelActivateSyncRaf()
+  cancelFresnelRimSync()
+  if (syncCoalesceTimer !== null) {
+    clearTimeout(syncCoalesceTimer)
+    syncCoalesceTimer = null
+    sourcesDirty = true
+  }
+  pauseFlowingDashForVisibility()
+  clearHoverState()
+  detachGlobalListeners()
+})
+
+onActivated(() => {
+  isDeactivated = false
+  attachGlobalListeners()
+  viewportWidth.value = typeof window !== 'undefined' ? window.innerWidth : 1280
+  cancelActivateSyncRaf()
+  const runPostPaintSync = () => {
+    activateSyncRafId = null
+    if (isDeactivated) return
+    const { width, height } = measureStageSize()
+    const sizeChanged =
+      width > 0 &&
+      height > 0 &&
+      (width !== deactivatedStageSize.width || height !== deactivatedStageSize.height)
+    const map = mapRef.value
+    if (map) {
+      if (sizeChanged) {
+        map.resize()
+      }
+      if (
+        isBackboneView.value &&
+        !initialBackboneFitted &&
+        !userManuallyZoomed &&
+        styleReady.value &&
+        backboneResolved.value.placed.length > 0
+      ) {
+        initialBackboneFitted = true
+        fitCameraToActiveNodes(false)
+      } else if (
+        sizeChanged &&
+        styleReady.value &&
+        !userManuallyZoomed &&
+        !activeSpiderfy.value &&
+        width >= 10 &&
+        height >= 10
+      ) {
+        fitCameraToActiveNodes(false)
+      }
+    }
+    if (sourcesDirty) {
+      sourcesDirty = false
+      lastDataSyncAt = monotonicNow()
+      syncMapSources()
+    }
+    scheduleFresnelRimSync()
+    resumeFlowingDashAfterVisibility()
+  }
+  // Defer WebGL resize/source flush until after the KeepAlive activation frame commits
+  // so switching back to Overview never blocks the click frame (< 16ms switch).
+  if (typeof requestAnimationFrame === 'function') {
+    activateSyncRafId = requestAnimationFrame(runPostPaintSync)
+  } else {
+    void nextTick(runPostPaintSync)
+  }
 })
 
 onBeforeUnmount(() => {
+  isDeactivated = true
+  cancelActivateSyncRaf()
   stopFlowingDash()
   cancelFresnelRimSync()
   if (syncCoalesceTimer !== null) {
     clearTimeout(syncCoalesceTimer)
     syncCoalesceTimer = null
   }
-  if (hoverShowTimer) clearTimeout(hoverShowTimer)
-  if (hoverCloseTimer) clearTimeout(hoverCloseTimer)
-  window.removeEventListener('resize', handleResize)
-  window.removeEventListener('keydown', handleKeyDown)
-  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  clearHoverState()
+  detachGlobalListeners()
   ro?.disconnect()
   detachSpiderfyMarker()
   detachPulseMarker()
@@ -4518,6 +4640,10 @@ watch(
     showDevices,
   ],
   () => {
+    if (isDeactivated) {
+      sourcesDirty = true
+      return
+    }
     if (
       isBackboneView.value &&
       !initialBackboneFitted &&

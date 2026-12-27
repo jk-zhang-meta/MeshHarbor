@@ -173,7 +173,7 @@
 
     <!-- Grouped by target device (GhostDesk default view) -->
     <v-card v-if="viewMode === 'grouped'" variant="outlined">
-      <v-progress-linear v-if="loading && !items.length" indeterminate color="primary" />
+      <v-progress-linear v-if="showLoadingBar" indeterminate color="primary" />
 
       <div v-if="groupedDevices.length" class="grouped-list">
         <v-expansion-panels v-model="expandedGroups" multiple variant="accordion">
@@ -300,7 +300,7 @@
 
     <!-- Flat chronological table view -->
     <v-card v-else variant="outlined">
-      <v-progress-linear v-if="loading && !items.length" indeterminate color="primary" />
+      <v-progress-linear v-if="showLoadingBar" indeterminate color="primary" />
 
       <v-table v-if="items.length" density="comfortable" class="history-table">
         <thead>
@@ -462,7 +462,11 @@ import {
   type SshGrantActivityItem,
 } from '@/api/monitoring'
 import { useAuthStore } from '@/stores/auth'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import PartyAttributionCell from './PartyAttributionCell.vue'
+
+defineOptions({ name: 'MonitoringHistoryTab' })
 
 const props = defineProps<{
   tenantId: string
@@ -471,6 +475,7 @@ const props = defineProps<{
 const { t, locale } = useI18n()
 const route = useRoute()
 const auth = useAuthStore()
+const { isActive, onActivate } = useViewActive()
 
 const scopeUserId = computed<string | undefined>(() => {
   if (route.query.account_scope === 'guest_only' || route.query.user_id === '__guest__') {
@@ -490,6 +495,7 @@ const totalPages = ref(1)
 const page = ref(1)
 const summary = ref({ total_remote: 0, total_ssh: 0, denied_ssh: 0 })
 const loading = ref(false)
+const showLoadingBar = useDelayedBusy(() => loading.value && !items.value.length)
 const historyError = ref('')
 
 const viewMode = ref<'grouped' | 'flat'>('grouped')
@@ -652,10 +658,6 @@ async function loadHistory(showSpinner = false) {
     }
   } catch (e) {
     if (seq !== historySeq) return
-    items.value = []
-    total.value = 0
-    totalPages.value = 1
-    summary.value = { total_remote: 0, total_ssh: 0, denied_ssh: 0 }
     historyError.value = e instanceof Error ? e.message : t('mh.monitoring.history.loadFailed')
   } finally {
     if (seq === historySeq) loading.value = false
@@ -688,6 +690,8 @@ watch(timelineDialog, (open) => {
   }
 })
 
+let dirtyWhileInactive = false
+
 watch(
   () => props.tenantId,
   () => {
@@ -702,6 +706,11 @@ watch(
     timelineItems.value = []
     timelineError.value = ''
     timelineLoading.value = false
+    if (!isActive.value) {
+      dirtyWhileInactive = true
+      return
+    }
+    dirtyWhileInactive = false
     void loadHistory(true)
   },
 )
@@ -709,10 +718,27 @@ watch(
 watch(
   [scopeUserId, scopeAgentId, () => auth.isSuperAdminWorkspace],
   () => {
+    // Clear stale cross-account rows immediately so a subsequent error never shows prior account data.
+    items.value = []
+    total.value = 0
+    summary.value = { total_remote: 0, total_ssh: 0, denied_ssh: 0 }
+    if (!isActive.value) {
+      dirtyWhileInactive = true
+      return
+    }
+    dirtyWhileInactive = false
     page.value = 1
     void loadHistory(true)
   },
 )
+
+onActivate(() => {
+  if (dirtyWhileInactive) {
+    dirtyWhileInactive = false
+    page.value = 1
+    void loadHistory(items.value.length === 0)
+  }
+})
 
 onMounted(() => {
   void loadHistory(true)

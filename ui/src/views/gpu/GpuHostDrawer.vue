@@ -94,7 +94,7 @@
               <v-btn value="30d" size="x-small">30d</v-btn>
             </v-btn-toggle>
           </div>
-          <v-progress-linear v-if="gpuStore.historyLoading" indeterminate class="mb-2" />
+          <v-progress-linear v-if="showHistoryLoading" indeterminate class="mb-2" />
           <v-alert
             v-if="gpuStore.historyError"
             type="error"
@@ -104,23 +104,25 @@
           >
             {{ gpuStore.historyError }}
           </v-alert>
-          <TimeSeriesChart
-            :points="utilPoints"
-            :series="utilSeries"
-            :height="170"
-            area
-            :y-format="(v) => `${Math.round(v)}%`"
-            :empty-text="t('mh.gpu.drawer.noHistory')"
-          />
-          <TimeSeriesChart
-            class="mt-3"
-            :points="memPoints"
-            :series="memSeries"
-            :height="150"
-            area
-            :y-format="(v) => `${(v / 1024).toFixed(1)}G`"
-            :empty-text="t('mh.gpu.drawer.noHistory')"
-          />
+          <template v-if="chartsReady">
+            <TimeSeriesChart
+              :points="utilPoints"
+              :series="utilSeries"
+              :height="170"
+              area
+              :y-format="(v) => `${Math.round(v)}%`"
+              :empty-text="t('mh.gpu.drawer.noHistory')"
+            />
+            <TimeSeriesChart
+              class="mt-3"
+              :points="memPoints"
+              :series="memSeries"
+              :height="150"
+              area
+              :y-format="(v) => `${(v / 1024).toFixed(1)}G`"
+              :empty-text="t('mh.gpu.drawer.noHistory')"
+            />
+          </template>
         </v-card>
 
         <!-- Per-GPU Cards -->
@@ -173,6 +175,8 @@ import { useDisplay } from 'vuetify'
 import { useI18n } from 'vue-i18n'
 import TimeSeriesChart, { type SeriesDef, type SeriesPoint } from '@/components/stats/TimeSeriesChart.vue'
 import { useGpuStore } from '@/stores/gpu'
+import { useDeferredMount, useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import {
   cardFaultReasons,
   cardRuntimeKind,
@@ -192,6 +196,9 @@ defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
 const { t, te } = useI18n()
 const { smAndDown } = useDisplay()
 const gpuStore = useGpuStore()
+const { isActive, onActivate, onDeactivate } = useViewActive()
+const showHistoryLoading = useDelayedBusy(() => gpuStore.historyLoading)
+const chartsReady = useDeferredMount({ frames: 1 })
 
 const range = ref<GpuRange>('24h')
 const selectedUuid = ref<string>('')
@@ -316,6 +323,16 @@ function stopHistoryTimer() {
   }
 }
 
+function startHistoryTimer(aid: string) {
+  stopHistoryTimer()
+  if (!isActive.value || !props.modelValue || !aid) return
+  historyTimer = setInterval(() => {
+    if (isActive.value && document.visibilityState === 'visible' && props.modelValue && props.host?.agent_id === aid) {
+      void gpuStore.loadHostHistory(props.tenantId, aid, range.value, selectedUuid.value || undefined)
+    }
+  }, 60_000)
+}
+
 watch(
   () => props.host?.agent_id,
   () => {
@@ -327,16 +344,25 @@ watch(
   [() => props.modelValue, () => props.host?.agent_id, range, selectedUuid],
   ([open, aid, r, uuid]) => {
     stopHistoryTimer()
+    if (!isActive.value) return
     if (open && aid) {
       void gpuStore.loadHostHistory(props.tenantId, aid, r, uuid || undefined)
-      historyTimer = setInterval(() => {
-        if (document.visibilityState === 'visible' && props.modelValue && props.host?.agent_id === aid) {
-          void gpuStore.loadHostHistory(props.tenantId, aid, range.value, selectedUuid.value || undefined)
-        }
-      }, 60_000)
+      startHistoryTimer(aid)
     }
   },
 )
+
+onDeactivate(() => {
+  stopHistoryTimer()
+})
+
+onActivate(() => {
+  const aid = props.host?.agent_id
+  if (props.modelValue && aid) {
+    void gpuStore.loadHostHistory(props.tenantId, aid, range.value, selectedUuid.value || undefined)
+    startHistoryTimer(aid)
+  }
+})
 
 onBeforeUnmount(() => {
   stopHistoryTimer()

@@ -19,15 +19,20 @@
 import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import QuickDropDrawer from '@/components/quickdrop/QuickDropDrawer.vue'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { isDesktopApp, useDesktopContext } from '@/composables/useDesktopContext'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
 
+defineOptions({ name: 'QuickDropView' })
+
 const route = useRoute()
 const auth = useAuthStore()
 const agentStore = useAgentStore()
 const desktopCtx = useDesktopContext()
+const { isActive, onActivate, onDeactivate } = useViewActive()
+let hasBeenDeactivated = false
 
 const showScopeBar = computed(() => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace)
 const SuperAdminScopeBar = isSuperAdminBuildEnabled()
@@ -46,13 +51,30 @@ function resolveAgentQuery(q: Record<string, unknown>): string | null {
 const scopeUserId = ref<string | null>(resolveUserQuery(route.query as Record<string, unknown>))
 const scopeAgentId = ref<string | null>(resolveAgentQuery(route.query as Record<string, unknown>))
 
+function syncQueryFromRoute() {
+  const q = route.query as Record<string, unknown>
+  scopeUserId.value = resolveUserQuery(q)
+  scopeAgentId.value = resolveAgentQuery(q)
+}
+
 watch(
   () => route.query,
-  (q) => {
-    scopeUserId.value = resolveUserQuery(q as Record<string, unknown>)
-    scopeAgentId.value = resolveAgentQuery(q as Record<string, unknown>)
+  () => {
+    if (!isActive.value) return
+    syncQueryFromRoute()
   },
 )
+
+onActivate(() => {
+  syncQueryFromRoute()
+  if (hasBeenDeactivated && isDesktopApp() && desktopCtx.devices.value.length === 0) {
+    void desktopCtx.refreshDesktopDevices()
+  }
+})
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
+})
 
 const targets = computed(() => {
   if (isDesktopApp() && agentStore.agents.length === 0) {

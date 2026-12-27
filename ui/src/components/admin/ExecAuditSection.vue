@@ -119,15 +119,19 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import { useAgentStore, type ExecAuditEntry } from '@/stores/agents'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useOpenRows } from '@/composables/useOpenRows'
 import { usePhoneSlice } from '@/composables/usePhoneSlice'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import { useI18n } from 'vue-i18n'
 
+defineOptions({ name: 'ExecAuditSection' })
+
 const { t, locale } = useI18n()
+const { isActive } = useViewActive()
 
 const props = defineProps<{
   tenantId: string
@@ -235,10 +239,38 @@ async function load() {
   }
 }
 
+let dirtyReload = false
+
+watch(
+  () => [props.tenantId, props.agentId] as const,
+  () => {
+    if (!isActive.value) {
+      entries.value = []
+      dirtyReload = true
+      return
+    }
+    dirtyReload = false
+    void load()
+    if (!agentStore.tenantMembers.length) {
+      void agentStore.fetchTenantMembers(props.tenantId)
+    }
+  },
+)
+
 onMounted(() => {
   void load()
   if (!agentStore.tenantMembers.length) {
     void agentStore.fetchTenantMembers(props.tenantId)
+  }
+})
+
+onActivated(() => {
+  if (dirtyReload) {
+    dirtyReload = false
+    void load()
+    if (!agentStore.tenantMembers.length) {
+      void agentStore.fetchTenantMembers(props.tenantId)
+    }
   }
 })
 

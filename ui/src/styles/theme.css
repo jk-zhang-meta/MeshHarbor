@@ -32,6 +32,39 @@ body,
   font-feature-settings: 'kern';
 }
 
+/* Crisp GPU-composited micro-settle for route view switches (0ms blocking; never out-in). */
+@keyframes mh-view-settle {
+  from {
+    opacity: 0.92;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.mh-route-view-active {
+  animation: mh-view-settle 90ms cubic-bezier(0.2, 0, 0, 1);
+  will-change: opacity;
+}
+
+/* Native View Transitions API defaults (progressive enhancement for drill-downs). */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 140ms;
+  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mh-route-view-active {
+    animation: none !important;
+  }
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
 /* Vuetify's type classes name Roboto themselves: send them to the same stack. */
 .v-application .text-h1,
 .v-application .text-h2,

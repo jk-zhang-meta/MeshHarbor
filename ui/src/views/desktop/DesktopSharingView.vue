@@ -9,7 +9,7 @@
           {{ t('mh.sharing.subtitle') }}
         </p>
       </div>
-      <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadAll">
+      <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadAll({ force: true })">
         {{ t('common.refresh') }}
       </v-btn>
     </div>
@@ -192,7 +192,17 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { fetchSwr, getCachedResource, invalidateSwrPrefix } from '@/composables/useAsyncResource'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
+
+defineOptions({ name: 'DesktopSharingView' })
+
+const SHARING_SWR_STALE_MS = 12_000
+const KEY_RECEIVED = 'desktop:sharing:received'
+const KEY_SENT = 'desktop:sharing:sent'
+const KEY_OWNED = 'desktop:sharing:owned'
+const KEY_INVITES = 'desktop:sharing:invites'
 
 interface DesktopShareRow {
   id: string
@@ -209,6 +219,7 @@ interface DesktopShareRow {
 
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
+const { isActive, onActivate, onDeactivate } = useViewActive()
 const { contextEpoch } = useDesktopContext()
 
 const tab = ref<'received' | 'sent' | 'invitations'>('received')
@@ -230,9 +241,26 @@ const shareForm = reactive({
 })
 
 let loadSeq = 0
+let dirty = false
+let hasBeenDeactivated = false
+
+function hydrateFromCache(): boolean {
+  const rx = getCachedResource<{ items?: DesktopShareRow[] }>(KEY_RECEIVED)
+  const tx = getCachedResource<{ items?: DesktopShareRow[] }>(KEY_SENT)
+  const ow = getCachedResource<{ items?: Array<{ id: string; name: string; display_name?: string }> }>(KEY_OWNED)
+  const inv = getCachedResource<{ grants?: Array<{ id: string; org_name?: string; features?: string }> } | null>(KEY_INVITES)
+  if (rx) received.value = rx.items ?? []
+  if (tx) sent.value = tx.items ?? []
+  if (ow) owned.value = ow.items ?? []
+  if (inv) invitations.value = inv.grants ?? []
+  return Boolean(rx || tx || ow || inv)
+}
+
+hydrateFromCache()
 
 function resetForAccountChange() {
   loadSeq += 1
+  invalidateSwrPrefix('desktop:sharing:')
   received.value = []
   sent.value = []
   owned.value = []
@@ -251,22 +279,34 @@ const ownedItems = computed(() =>
   owned.value.map((d) => ({ value: d.id, title: d.display_name || d.name || d.id })),
 )
 
-async function loadAll() {
+async function loadAll(opts: { force?: boolean; silent?: boolean } = {}) {
   const startEpoch = contextEpoch.value
   const reqSeq = ++loadSeq
-  loading.value = true
-  error.value = ''
+  const force = opts.force ?? false
+  const silent = opts.silent ?? false
+  if (!silent) loading.value = true
+  if (!silent) error.value = ''
+  const swrOpts = { staleTimeMs: SHARING_SWR_STALE_MS, force }
   const [rx, tx, ow, inv] = await Promise.allSettled([
-    invokeDesktop<{ items?: DesktopShareRow[] }>('cmd_received_device_shares'),
-    invokeDesktop<{ items?: DesktopShareRow[] }>('cmd_sent_device_shares'),
-    invokeDesktop<{ items?: Array<{ id: string; name: string; display_name?: string }> }>('cmd_owned_account_devices'),
-    invokeDesktop<{ grants?: Array<{ id: string; org_name?: string; features?: string }> } | null>('cmd_invitations'),
+    fetchSwr(KEY_RECEIVED, () => invokeDesktop<{ items?: DesktopShareRow[] }>('cmd_received_device_shares'), swrOpts),
+    fetchSwr(KEY_SENT, () => invokeDesktop<{ items?: DesktopShareRow[] }>('cmd_sent_device_shares'), swrOpts),
+    fetchSwr(
+      KEY_OWNED,
+      () => invokeDesktop<{ items?: Array<{ id: string; name: string; display_name?: string }> }>('cmd_owned_account_devices'),
+      swrOpts,
+    ),
+    fetchSwr(
+      KEY_INVITES,
+      () => invokeDesktop<{ grants?: Array<{ id: string; org_name?: string; features?: string }> } | null>('cmd_invitations'),
+      swrOpts,
+    ),
   ])
   if (contextEpoch.value !== startEpoch || reqSeq !== loadSeq) return
-  received.value = rx.status === 'fulfilled' ? (rx.value?.items ?? []) : []
-  sent.value = tx.status === 'fulfilled' ? (tx.value?.items ?? []) : []
-  owned.value = ow.status === 'fulfilled' ? (ow.value?.items ?? []) : []
-  invitations.value = inv.status === 'fulfilled' ? (inv.value?.grants ?? []) : []
+  if (rx.status === 'fulfilled') received.value = rx.value?.items ?? []
+  if (tx.status === 'fulfilled') sent.value = tx.value?.items ?? []
+  if (ow.status === 'fulfilled') owned.value = ow.value?.items ?? []
+  if (inv.status === 'fulfilled') invitations.value = inv.value?.grants ?? []
+  dirty = false
   loading.value = false
 }
 
@@ -298,7 +338,8 @@ async function createShare() {
     if (contextEpoch.value !== startEpoch) return
     shareForm.recipient = ''
     notice.value = tr('设备分享已创建', 'Device share created')
-    await loadAll()
+    invalidateSwrPrefix('desktop:sharing:')
+    await loadAll({ force: true, silent: true })
   } catch (e) {
     if (contextEpoch.value === startEpoch) {
       error.value = e instanceof Error ? e.message : String(e)
@@ -319,7 +360,8 @@ async function revokeShare(s: DesktopShareRow) {
     })
     if (contextEpoch.value !== startEpoch) return
     notice.value = tr('已立即撤销分享权限', 'Share revoked immediately')
-    await loadAll()
+    invalidateSwrPrefix('desktop:sharing:')
+    await loadAll({ force: true, silent: true })
   } catch (e) {
     if (contextEpoch.value === startEpoch) {
       error.value = e instanceof Error ? e.message : String(e)
@@ -333,7 +375,8 @@ async function leaveInvite(inviteId: string) {
     await invokeDesktop('cmd_leave', { inviteId })
     if (contextEpoch.value !== startEpoch) return
     notice.value = tr('已退出临时协助授权', 'Left temporary invitation')
-    await loadAll()
+    invalidateSwrPrefix('desktop:sharing:')
+    await loadAll({ force: true, silent: true })
   } catch (e) {
     if (contextEpoch.value === startEpoch) {
       error.value = e instanceof Error ? e.message : String(e)
@@ -343,10 +386,28 @@ async function leaveInvite(inviteId: string) {
 
 watch(contextEpoch, () => {
   resetForAccountChange()
-  void loadAll()
+  if (isActive.value) {
+    dirty = false
+    void loadAll({ force: true })
+  } else {
+    dirty = true
+  }
+})
+
+onActivate(() => {
+  if (!hasBeenDeactivated) return
+  const force = dirty
+  dirty = false
+  hydrateFromCache()
+  void loadAll({ force, silent: true })
+})
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
 })
 
 onMounted(() => {
-  void loadAll()
+  const warm = hydrateFromCache()
+  void loadAll({ silent: warm })
 })
 </script>

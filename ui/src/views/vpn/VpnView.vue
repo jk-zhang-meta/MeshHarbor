@@ -3065,9 +3065,12 @@ import { useTenantStore } from '@/stores/tenant'
 import { useVpnStore, type VpnDisplayedActivePath } from '@/stores/vpn'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { pairing } from '@/composables/useBrowserPairing'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import VpnTemplateGroupsCard from '@/views/vpn/VpnTemplateGroupsCard.vue'
 import VpnGatewayTab from '@/views/vpn/VpnGatewayTab.vue'
 import VpnAdminNodesTab from '@/views/vpn/VpnAdminNodesTab.vue'
+
+defineOptions({ name: 'VpnView' })
 import VpnAdminTransitTab from '@/views/vpn/VpnAdminTransitTab.vue'
 import VpnAdminMatrixTab from '@/views/vpn/VpnAdminMatrixTab.vue'
 import VpnSubscriptionsCard from '@/views/vpn/VpnSubscriptionsCard.vue'
@@ -5265,9 +5268,14 @@ const quotaSummaryText = computed(() => {
 
 const loadedProfileRevision = ref<number>(0)
 const loadedProfileBaseline = ref<PutVpnProfileRequest | null>(defaultProfileFields())
+const { isActive, onActivate, onDeactivate } = useViewActive()
 
 let tenantGeneration = 0
 let isUnmounted = false
+let visibilityListenerAttached = false
+let lastLoadedTenantId = ''
+let dirtyTenantWhileInactive = false
+let dirtyPairingWhileInactive = false
 let draftEditSeq = 0
 let saveSeq = 0
 let pendingSaveTarget: { gen: number; tenantId: string; seq: number } | null = null
@@ -5432,6 +5440,7 @@ function scheduleSelectedDevicePollIfNeeded(
   clearDevicePollTimer()
   if (
     isUnmounted ||
+    !isActive.value ||
     !tid ||
     !agentId ||
     !isCurrentGeneration(gen, tid) ||
@@ -5448,6 +5457,7 @@ function scheduleSelectedDevicePollIfNeeded(
     devicePollTimer = null
     if (
       isUnmounted ||
+      !isActive.value ||
       pollGen !== devicePollGeneration ||
       !isCurrentGeneration(gen, tid) ||
       selectedDeviceId.value !== agentId
@@ -5462,6 +5472,7 @@ function scheduleSelectedDevicePollIfNeeded(
       const latest = await vpnStore.fetchGateway(tid, agentId)
       if (
         isUnmounted ||
+        !isActive.value ||
         pollGen !== devicePollGeneration ||
         !isCurrentGeneration(gen, tid) ||
         selectedDeviceId.value !== agentId
@@ -5482,6 +5493,7 @@ function scheduleSelectedDevicePollIfNeeded(
     } catch {
       if (
         isUnmounted ||
+        !isActive.value ||
         pollGen !== devicePollGeneration ||
         !isCurrentGeneration(gen, tid) ||
         selectedDeviceId.value !== agentId
@@ -5504,8 +5516,20 @@ function scheduleSelectedDevicePollIfNeeded(
   }, delayMs)
 }
 
+function attachVisibilityListener() {
+  if (visibilityListenerAttached || typeof document === 'undefined') return
+  visibilityListenerAttached = true
+  document.addEventListener('visibilitychange', onDocumentVisibilityChange)
+}
+
+function detachVisibilityListener() {
+  if (!visibilityListenerAttached || typeof document === 'undefined') return
+  visibilityListenerAttached = false
+  document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
+}
+
 function onDocumentVisibilityChange() {
-  if (isUnmounted || typeof document === 'undefined') return
+  if (isUnmounted || !isActive.value || typeof document === 'undefined') return
   if (document.hidden) {
     clearDevicePollTimer()
     return
@@ -6795,6 +6819,9 @@ async function saveProfile(): Promise<void> {
           if (!isCurrentGeneration(gen, pinnedTenantId)) return
           const status = (err as { status?: number } | null)?.status
           if (status !== 409 || (attempt === 2 && saveSeq === attemptSaveSeq)) {
+            if (status !== 409 && draftEditSeq === attemptEditSeq && loadedProfileBaseline.value) {
+              applyFieldsToProfileDraft(loadedProfileBaseline.value)
+            }
             throw err
           }
           const topo = await vpnStore.fetchTopology(pinnedTenantId)
@@ -6838,6 +6865,7 @@ async function saveProfile(): Promise<void> {
 }
 
 watch(activeTab, () => {
+  if (!isActive.value) return
   const tid = tenantId.value
   const aid = selectedDeviceId.value
   if (!tid || !aid) return
@@ -6862,7 +6890,7 @@ watch(selectedDeviceId, (aid) => {
   deviceSavedNotice.value = null
   customRuleError.value = null
   copyProxyEnvCopied.value = false
-  if (!aid) return
+  if (!aid || !isActive.value) return
   const tid = tenantId.value
   if (!tid) return
   // Wait for topology validation if topology for this tenant hasn't arrived yet; loadAll() will hydrate it.
@@ -6870,139 +6898,197 @@ watch(selectedDeviceId, (aid) => {
   void loadSelectedDevice(tid, aid, tenantGeneration)
 })
 
+function syncDeviceFromRoute() {
+  const fromQuery = queryDeviceFromRoute()
+  if (fromQuery === selectedDeviceId.value) return
+  if (
+    !fromQuery ||
+    !vpnStore.topology ||
+    vpnStore.manageableGateways.some((g) => g.agent_id === fromQuery)
+  ) {
+    selectedDeviceId.value = fromQuery
+  } else {
+    selectedDeviceId.value = ''
+  }
+}
+
+function syncAdminFromRoute(raw: unknown) {
+  const sub = queryAdminSubTabFromRoute()
+  if (sub && sub !== adminSubTab.value) {
+    adminSubTab.value = sub
+  }
+  applyAdminQueryToSuperAdminTabs(raw)
+}
+
+function syncTabFromRoute() {
+  const qTab = queryTabFromRoute()
+  if (qTab) {
+    activeTab.value = qTab
+  }
+}
+
 watch(
   () => route.query?.device,
   () => {
-    const fromQuery = queryDeviceFromRoute()
-    if (fromQuery === selectedDeviceId.value) return
-    if (
-      !fromQuery ||
-      !vpnStore.topology ||
-      vpnStore.manageableGateways.some((g) => g.agent_id === fromQuery)
-    ) {
-      selectedDeviceId.value = fromQuery
-    } else {
-      selectedDeviceId.value = ''
-    }
+    if (!isActive.value) return
+    syncDeviceFromRoute()
   },
 )
 
 watch(
   () => route.query?.admin,
   (raw) => {
-    const sub = queryAdminSubTabFromRoute()
-    if (sub && sub !== adminSubTab.value) {
-      adminSubTab.value = sub
-    }
-    applyAdminQueryToSuperAdminTabs(raw)
+    if (!isActive.value) return
+    syncAdminFromRoute(raw)
   },
 )
 
 watch(
   () => route.query?.tab,
   () => {
-    const qTab = queryTabFromRoute()
-    if (qTab) {
-      activeTab.value = qTab
-    }
+    if (!isActive.value) return
+    syncTabFromRoute()
   },
 )
 
 watch(
   () => pairing.generation,
   (nextGen, prevGen) => {
-    if (nextGen === prevGen || !tenantId.value) return
+    if (nextGen === prevGen) return
+    if (!isActive.value) {
+      dirtyPairingWhileInactive = true
+      return
+    }
+    if (!tenantId.value) return
+    dirtyPairingWhileInactive = false
     void loadAll(tenantId.value, tenantGeneration, { recheckAdminGrant: true })
   },
 )
 
+function resetAndLoadTenant(tid: string) {
+  lastLoadedTenantId = tid
+  dirtyTenantWhileInactive = false
+  dirtyPairingWhileInactive = false
+  tenantGeneration += 1
+  probeGeneration += 1
+  devicePollGeneration += 1
+  devicePollConsecutiveErrors = 0
+  clearDevicePollTimer()
+  draftEditSeq = 0
+  saveSeq = 0
+  pendingSaveTarget = null
+  deviceSaveSeqById.clear()
+  pendingDevicePatches.clear()
+  pendingDeviceSaves.clear()
+  deviceActiveSaveLoopById.clear()
+  hydratedDeviceIds.clear()
+  for (const key of Object.keys(deviceLoadErrorById)) {
+    delete deviceLoadErrorById[key]
+  }
+  for (const key of Object.keys(deviceDnsPortDirty)) {
+    delete deviceDnsPortDirty[key]
+  }
+  for (const key of Object.keys(deviceDraftsById)) {
+    delete deviceDraftsById[key]
+  }
+  for (const key of Object.keys(deviceExitScopeDraftsById)) {
+    delete deviceExitScopeDraftsById[key]
+  }
+  for (const key of Object.keys(deviceExitScopeDirtyById)) {
+    delete deviceExitScopeDirtyById[key]
+  }
+  for (const key of Object.keys(deviceExitScopeSavingById)) {
+    delete deviceExitScopeSavingById[key]
+  }
+  for (const key of Object.keys(deviceExitScopeErrorById)) {
+    delete deviceExitScopeErrorById[key]
+  }
+  for (const key of Object.keys(deviceExitScopeNoticeById)) {
+    delete deviceExitScopeNoticeById[key]
+  }
+  for (const key of Object.keys(devicePushInFlight)) {
+    delete devicePushInFlight[key]
+  }
+  devicePushError.value = null
+  deviceSavedNotice.value = null
+  copyProxyEnvCopied.value = false
+  selectedDeviceId.value = queryDeviceFromRoute()
+  probingAll.value = false
+  activeBatchCount.value = 0
+  testingNodeMap.value = {}
+  liveNodeLatencies.value = {}
+  memberProbeEpochs.clear()
+  profileSavedNotice.value = null
+  customRuleError.value = null
+  connectionSearch.value = ''
+  connectionDisplayLimit.value = 100
+  rulesSubTab.value = 'rules'
+  showAddRuleForm.value = false
+  newCustomRuleType.value = 'DOMAIN-SUFFIX'
+  newCustomRule.value = ''
+  newCustomRulePolicy.value = 'DIRECT'
+  providerSearch.value = ''
+  liveRuleProviders.value = {}
+  updatingAllProviders.value = false
+  providerUpdateNotice.value = null
+  for (const key of Object.keys(updatingProviders)) {
+    delete updatingProviders[key]
+  }
+  quickSelectedGroupName.value = GROUP_NODE_SELECT
+  proxiesTabVisited.value = activeTab.value === 'proxies'
+  throughputSamples.value = []
+  lastThroughputSource = 'none'
+  resetSiteChecks()
+  resetAdminTemplateDraft()
+  resetProfileDraftToDefaults()
+  if (tid) {
+    void loadAll(tid, tenantGeneration)
+  } else {
+    vpnStore.reset()
+  }
+}
+
 watch(
   tenantId,
   (tid) => {
-    tenantGeneration += 1
-    probeGeneration += 1
-    devicePollGeneration += 1
-    devicePollConsecutiveErrors = 0
-    clearDevicePollTimer()
-    draftEditSeq = 0
-    saveSeq = 0
-    pendingSaveTarget = null
-    deviceSaveSeqById.clear()
-    pendingDevicePatches.clear()
-    pendingDeviceSaves.clear()
-    deviceActiveSaveLoopById.clear()
-    hydratedDeviceIds.clear()
-    for (const key of Object.keys(deviceLoadErrorById)) {
-      delete deviceLoadErrorById[key]
+    if (!isActive.value) {
+      if (tid !== lastLoadedTenantId) dirtyTenantWhileInactive = true
+      return
     }
-    for (const key of Object.keys(deviceDnsPortDirty)) {
-      delete deviceDnsPortDirty[key]
-    }
-    for (const key of Object.keys(deviceDraftsById)) {
-      delete deviceDraftsById[key]
-    }
-    for (const key of Object.keys(deviceExitScopeDraftsById)) {
-      delete deviceExitScopeDraftsById[key]
-    }
-    for (const key of Object.keys(deviceExitScopeDirtyById)) {
-      delete deviceExitScopeDirtyById[key]
-    }
-    for (const key of Object.keys(deviceExitScopeSavingById)) {
-      delete deviceExitScopeSavingById[key]
-    }
-    for (const key of Object.keys(deviceExitScopeErrorById)) {
-      delete deviceExitScopeErrorById[key]
-    }
-    for (const key of Object.keys(deviceExitScopeNoticeById)) {
-      delete deviceExitScopeNoticeById[key]
-    }
-    for (const key of Object.keys(devicePushInFlight)) {
-      delete devicePushInFlight[key]
-    }
-    devicePushError.value = null
-    deviceSavedNotice.value = null
-    copyProxyEnvCopied.value = false
-    selectedDeviceId.value = queryDeviceFromRoute()
-    probingAll.value = false
-    activeBatchCount.value = 0
-    testingNodeMap.value = {}
-    liveNodeLatencies.value = {}
-    memberProbeEpochs.clear()
-    profileSavedNotice.value = null
-    customRuleError.value = null
-    connectionSearch.value = ''
-    connectionDisplayLimit.value = 100
-    rulesSubTab.value = 'rules'
-    showAddRuleForm.value = false
-    newCustomRuleType.value = 'DOMAIN-SUFFIX'
-    newCustomRule.value = ''
-    newCustomRulePolicy.value = 'DIRECT'
-    providerSearch.value = ''
-    liveRuleProviders.value = {}
-    updatingAllProviders.value = false
-    providerUpdateNotice.value = null
-    for (const key of Object.keys(updatingProviders)) {
-      delete updatingProviders[key]
-    }
-    quickSelectedGroupName.value = GROUP_NODE_SELECT
-    proxiesTabVisited.value = activeTab.value === 'proxies'
-    throughputSamples.value = []
-    lastThroughputSource = 'none'
-    resetSiteChecks()
-    resetAdminTemplateDraft()
-    resetProfileDraftToDefaults()
-    if (tid) {
-      void loadAll(tid, tenantGeneration)
-    } else {
-      vpnStore.reset()
-    }
+    resetAndLoadTenant(tid)
   },
   { immediate: true },
 )
 
 onMounted(() => {
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', onDocumentVisibilityChange)
+  attachVisibilityListener()
+})
+
+onDeactivate(() => {
+  clearDevicePollTimer()
+  detachVisibilityListener()
+})
+
+onActivate(() => {
+  attachVisibilityListener()
+  syncDeviceFromRoute()
+  syncAdminFromRoute(route.query?.admin)
+  syncTabFromRoute()
+  const tid = tenantId.value
+  if (tid !== lastLoadedTenantId || (dirtyTenantWhileInactive && !tid)) {
+    resetAndLoadTenant(tid)
+    return
+  }
+  dirtyTenantWhileInactive = false
+  if (dirtyPairingWhileInactive && tid) {
+    dirtyPairingWhileInactive = false
+    void loadAll(tid, tenantGeneration, { recheckAdminGrant: true })
+    return
+  }
+  const aid = selectedDeviceId.value
+  if (tid && aid) {
+    devicePollConsecutiveErrors = 0
+    scheduleSelectedDevicePollIfNeeded(tid, aid, vpnStore.gatewaysById[aid], tenantGeneration)
   }
 })
 
@@ -7019,9 +7105,7 @@ onUnmounted(() => {
     clearTimeout(copyProxyEnvTimer)
     copyProxyEnvTimer = null
   }
-  if (typeof document !== 'undefined') {
-    document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
-  }
+  detachVisibilityListener()
   resetSiteChecks()
 })
 </script>

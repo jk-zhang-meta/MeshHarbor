@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 import { createApp } from 'vue'
 import i18n from '@/plugins/i18n'
-import vuetify from '@/plugins/vuetify'
+import vuetify, { getDefaultTheme } from '@/plugins/vuetify'
 // After Vuetify's own styles: the phone-width utilities (FR-116).
 import '@/styles/responsive.css'
 // The flat theme: bundled faces (Latin subset only; Chinese uses the system face),
@@ -30,6 +30,16 @@ import { appPath } from '@/utils/deployment'
 // written: a user who never signs out again would otherwise carry the old pair
 // until they expire. Runs before anything can read them.
 clearLegacyTokens()
+
+// Sync the root theme ground before mounting so saved light/dark overrides
+// match the native WebView / CSS pre-paint ground with zero white flash.
+if (typeof document !== 'undefined') {
+  const initialTheme = getDefaultTheme() === 'dark' ? 'dark' : 'light'
+  const root = document.documentElement
+  root.setAttribute('data-mh-theme', initialTheme)
+  root.style.backgroundColor = initialTheme === 'dark' ? '#0E151A' : '#F5F7F9'
+  root.style.colorScheme = initialTheme
+}
 
 // FR-102 (#2127) — the analytics tracker, on the hosted site only. It was a
 // static tag in index.html, so every self-hosted install and every localhost

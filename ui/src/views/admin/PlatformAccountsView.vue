@@ -98,7 +98,7 @@
     </div>
 
     <v-card variant="outlined">
-      <v-progress-linear v-if="loading" indeterminate color="primary" />
+      <v-progress-linear v-if="showLoadingBar" indeterminate color="primary" />
       <v-table density="comfortable" data-testid="accounts-table">
         <thead>
           <tr>
@@ -471,6 +471,10 @@ import {
 } from '@/api/platformAccounts'
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
+
+defineOptions({ name: 'PlatformAccountsView' })
 
 type ReviewTargetState = 'approved' | 'rejected' | 'suspended'
 
@@ -478,9 +482,12 @@ const { t, locale } = useI18n()
 const route = useRoute()
 const auth = useAuthStore()
 const tenantStore = useTenantStore()
+const { isActive, onActivate, onDeactivate } = useViewActive()
+let hasBeenDeactivated = false
 
 const accounts = ref<PlatformAccountItem[]>([])
 const loading = ref(false)
+const showLoadingBar = useDelayedBusy(loading)
 const saving = ref(false)
 const busyUserId = ref<string | null>(null)
 const error = ref('')
@@ -769,16 +776,31 @@ async function submitDeleteAccount() {
   }
 }
 
+function syncStatusFilterFromRoute() {
+  const val = String(route.query.status || '')
+  if (val === 'pending' || val === 'approved' || val === 'suspended' || val === 'rejected' || val === 'all') {
+    statusFilter.value = val
+  }
+}
+
 watch(
   () => route.query.status,
-  (raw) => {
-    const val = String(raw || '')
-    if (val === 'pending' || val === 'approved' || val === 'suspended' || val === 'rejected' || val === 'all') {
-      statusFilter.value = val
-    }
+  () => {
+    if (!isActive.value) return
+    syncStatusFilterFromRoute()
   },
   { immediate: true },
 )
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
+})
+
+onActivate(() => {
+  if (!hasBeenDeactivated) return
+  syncStatusFilterFromRoute()
+  void loadAccounts()
+})
 
 onMounted(() => {
   void loadAccounts()

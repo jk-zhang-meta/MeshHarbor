@@ -20,7 +20,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meshharbor_node_core::desktop_state;
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,56 @@ struct LocalDaemonHttpEndpoint {
     token: String,
 }
 
+const LOCAL_HTTP_ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+struct CachedLocalEndpoint {
+    conn_gen: u64,
+    cached_at: Instant,
+    endpoint: LocalDaemonHttpEndpoint,
+}
+
+impl CachedLocalEndpoint {
+    fn is_valid_at(&self, conn_gen: u64, now: Instant) -> bool {
+        self.conn_gen == conn_gen
+            && now.saturating_duration_since(self.cached_at) < LOCAL_HTTP_ENDPOINT_CACHE_TTL
+    }
+}
+
+static LOCAL_HTTP_ENDPOINT_CACHE: LazyLock<Mutex<Option<CachedLocalEndpoint>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn cached_local_daemon_http_endpoint(conn_gen: u64) -> Option<LocalDaemonHttpEndpoint> {
+    let now = Instant::now();
+    let guard = LOCAL_HTTP_ENDPOINT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = guard.as_ref()?;
+    entry
+        .is_valid_at(conn_gen, now)
+        .then(|| entry.endpoint.clone())
+}
+
+fn store_cached_local_daemon_http_endpoint(conn_gen: u64, endpoint: LocalDaemonHttpEndpoint) {
+    let mut guard = LOCAL_HTTP_ENDPOINT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(CachedLocalEndpoint {
+        conn_gen,
+        cached_at: Instant::now(),
+        endpoint,
+    });
+}
+
+/// Immediately evict any cached local daemon HTTP endpoint (e.g., on HTTP
+/// connection failure or 401 token rotation).
+pub(crate) fn invalidate_local_daemon_http_endpoint_cache() {
+    let mut guard = LOCAL_HTTP_ENDPOINT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 fn parse_local_http_endpoint_json(raw: &str) -> Option<LocalDaemonHttpEndpoint> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let port = val
@@ -232,11 +282,11 @@ fn local_http_endpoint_candidate_paths() -> Vec<PathBuf> {
     paths
 }
 
-async fn discover_local_daemon_http_endpoint_from(
+fn collect_candidate_endpoints_blocking(
     env_port: Option<u16>,
     env_token: Option<String>,
     candidate_files: &[PathBuf],
-) -> Option<LocalDaemonHttpEndpoint> {
+) -> (Option<LocalDaemonHttpEndpoint>, Vec<LocalDaemonHttpEndpoint>) {
     let clean_env_token = env_token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
@@ -246,19 +296,20 @@ async fn discover_local_daemon_http_endpoint_from(
     // port; NEVER issue unauthenticated requests or send another port's secret token!
     if let Some(port) = env_port.filter(|&p| p >= 1024) {
         if let Some(token) = clean_env_token {
-            return Some(LocalDaemonHttpEndpoint { port, token });
+            return (Some(LocalDaemonHttpEndpoint { port, token }), Vec::new());
         }
         for path in candidate_files {
             if let Ok(raw) = std::fs::read_to_string(path)
                 && let Some(ep) = parse_local_http_endpoint_json(&raw)
                 && ep.port == port
             {
-                return Some(ep);
+                return (Some(ep), Vec::new());
             }
         }
-        return None;
+        return (None, Vec::new());
     }
 
+    let mut parsed = Vec::new();
     for path in candidate_files {
         let Ok(raw) = std::fs::read_to_string(path) else {
             continue;
@@ -266,6 +317,24 @@ async fn discover_local_daemon_http_endpoint_from(
         let Some(mut ep) = parse_local_http_endpoint_json(&raw) else {
             continue;
         };
+        if let Some(ref tok) = clean_env_token {
+            ep.token = tok.clone();
+        }
+        if !parsed.contains(&ep) {
+            parsed.push(ep);
+        }
+    }
+    (None, parsed)
+}
+
+async fn probe_local_daemon_candidates(
+    direct: Option<LocalDaemonHttpEndpoint>,
+    candidates: Vec<LocalDaemonHttpEndpoint>,
+) -> Option<LocalDaemonHttpEndpoint> {
+    if direct.is_some() {
+        return direct;
+    }
+    for ep in candidates {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ep.port));
         if tokio::time::timeout(
             Duration::from_millis(200),
@@ -274,23 +343,67 @@ async fn discover_local_daemon_http_endpoint_from(
         .await
         .is_ok_and(|res| res.is_ok())
         {
-            if let Some(tok) = clean_env_token {
-                ep.token = tok;
-            }
             return Some(ep);
         }
     }
     None
 }
 
-async fn discover_local_daemon_http_endpoint() -> Option<LocalDaemonHttpEndpoint> {
+async fn discover_local_daemon_http_endpoint_inner(
+    bypass_cache: bool,
+) -> Option<(LocalDaemonHttpEndpoint, bool)> {
+    let conn_gen = crate::event_stream::connection_generation();
+    if !bypass_cache
+        && let Some(ep) = cached_local_daemon_http_endpoint(conn_gen)
+    {
+        return Some((ep, true));
+    }
     let env_port = std::env::var(ENV_LOCAL_API_HTTP_PORT)
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
         .filter(|&p| p >= 1024);
     let env_token = std::env::var(ENV_LOCAL_API_TOKEN).ok();
-    let candidates = local_http_endpoint_candidate_paths();
-    discover_local_daemon_http_endpoint_from(env_port, env_token, &candidates).await
+    let (direct, candidates) = tokio::task::spawn_blocking(move || {
+        let candidate_files = local_http_endpoint_candidate_paths();
+        collect_candidate_endpoints_blocking(env_port, env_token, &candidate_files)
+    })
+    .await
+    .ok()?;
+    let found = probe_local_daemon_candidates(direct, candidates).await;
+    if let Some(ep) = found {
+        store_cached_local_daemon_http_endpoint(conn_gen, ep.clone());
+        Some((ep, false))
+    } else {
+        None
+    }
+}
+
+fn is_local_daemon_http_endpoint_cache_empty() -> bool {
+    LOCAL_HTTP_ENDPOINT_CACHE
+        .lock()
+        .map(|slot| slot.is_none())
+        .unwrap_or(true)
+}
+
+async fn run_with_cached_local_endpoint_retry<T, F, Fut>(mut op: F) -> Result<T, String>
+where
+    F: FnMut(Option<LocalDaemonHttpEndpoint>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let discovered = discover_local_daemon_http_endpoint_inner(false).await;
+    let (ep, from_cache) = match discovered {
+        Some((ep, cached)) => (Some(ep), cached),
+        None => (None, false),
+    };
+    let first = op(ep.clone()).await;
+    if first.is_err() && from_cache && is_local_daemon_http_endpoint_cache_empty() {
+        if let Some((fresh, _)) = discover_local_daemon_http_endpoint_inner(true).await {
+            if ep.as_ref() != Some(&fresh) {
+                return op(Some(fresh)).await;
+            }
+        }
+    }
+    first
 }
 
 /// Authenticated loopback HTTP request to local `meshharbord` `/api/local/*` with explicit
@@ -313,15 +426,24 @@ async fn request_local_daemon_http_strict(
     if let Some(payload) = body {
         req = req.json(payload);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Local MeshHarbor daemon unreachable: {e}"))?;
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            invalidate_local_daemon_http_endpoint_cache();
+            return Err(format!("Local MeshHarbor daemon unreachable: {e}"));
+        }
+    };
     let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading local daemon response: {e}"))?;
+    if status.as_u16() == 401 {
+        invalidate_local_daemon_http_endpoint_cache();
+    }
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            invalidate_local_daemon_http_endpoint_cache();
+            return Err(format!("Failed reading local daemon response: {e}"));
+        }
+    };
     if bytes.len() > MAX_PROXY_RESPONSE_BYTES {
         return Err("Local daemon response exceeded size cap".to_string());
     }
@@ -357,9 +479,24 @@ async fn try_local_daemon_http_on_endpoint(
     if let Some(payload) = body {
         req = req.json(payload);
     }
-    let resp = req.send().await.ok()?;
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            invalidate_local_daemon_http_endpoint_cache();
+            return None;
+        }
+    };
     let status = resp.status();
-    let bytes = resp.bytes().await.ok()?;
+    if status.as_u16() == 401 {
+        invalidate_local_daemon_http_endpoint_cache();
+    }
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(_) => {
+            invalidate_local_daemon_http_endpoint_cache();
+            return None;
+        }
+    };
     if bytes.len() > MAX_PROXY_RESPONSE_BYTES {
         return Some(Err("Local daemon response exceeded size cap".to_string()));
     }
@@ -383,8 +520,24 @@ async fn try_local_daemon_http(
     path_and_query: &str,
     body: Option<&Value>,
 ) -> Option<Result<Value, String>> {
-    let endpoint = discover_local_daemon_http_endpoint().await;
-    try_local_daemon_http_on_endpoint(endpoint.as_ref(), method, path_and_query, body).await
+    let (endpoint, from_cache) = discover_local_daemon_http_endpoint_inner(false).await?;
+    let first = try_local_daemon_http_on_endpoint(
+        Some(&endpoint),
+        method.clone(),
+        path_and_query,
+        body,
+    )
+    .await;
+    let should_retry = from_cache
+        && is_local_daemon_http_endpoint_cache_empty()
+        && matches!(first, None | Some(Err(_)));
+    if should_retry
+        && let Some((fresh, _)) = discover_local_daemon_http_endpoint_inner(true).await
+        && fresh != endpoint
+    {
+        return try_local_daemon_http_on_endpoint(Some(&fresh), method, path_and_query, body).await;
+    }
+    first
 }
 
 /// Ensure forbidden proxy header names are rejected by header sanitizers.
@@ -419,12 +572,16 @@ pub async fn cmd_vpn_app_rules_get() -> Result<Value, String> {
     {
         return res;
     }
-    let state = desktop_state::load();
-    let rules = state
-        .extra
-        .get(STATE_KEY_APP_RULES)
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let rules = tokio::task::spawn_blocking(|| {
+        let state = desktop_state::load();
+        state
+            .extra
+            .get(STATE_KEY_APP_RULES)
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+    })
+    .await
+    .map_err(|e| format!("task join: {e}"))?;
     Ok(json!({ "rules": rules }))
 }
 
@@ -455,10 +612,14 @@ pub async fn cmd_vpn_app_rules_set(rules: Vec<VpnAppRule>) -> Result<Value, Stri
         return res;
     }
     let rules_val = payload["rules"].clone();
-    desktop_state::update(|st| {
-        st.extra.insert(STATE_KEY_APP_RULES.to_string(), rules_val);
+    tokio::task::spawn_blocking(move || {
+        desktop_state::update(|st| {
+            st.extra.insert(STATE_KEY_APP_RULES.to_string(), rules_val);
+        })
+        .map_err(|e| e.to_string())
     })
-    .map_err(|e| e.to_string())?;
+    .await
+    .map_err(|e| format!("task join: {e}"))??;
     Ok(payload)
 }
 
@@ -896,24 +1057,33 @@ pub async fn cmd_vpn_game_boost_get(
     probe: Option<bool>,
     probe_req: Option<Value>,
 ) -> Result<VpnGameBoostConfig, String> {
-    let ep = discover_local_daemon_http_endpoint().await;
-    game_boost_get_or_probe_with_endpoint(ep.as_ref(), probe, probe_req).await
+    run_with_cached_local_endpoint_retry(move |ep| {
+        let probe_req = probe_req.clone();
+        async move { game_boost_get_or_probe_with_endpoint(ep.as_ref(), probe, probe_req).await }
+    })
+    .await
 }
 
 /// Dedicated real UDP Echo + RFC 5780 STUN probe bridge to `POST /api/local/vpn/game-boost/probe`
 /// with a 15-second timeout (`P1-12`).
 #[tauri::command]
 pub async fn cmd_vpn_game_boost_probe(req: Option<Value>) -> Result<Value, String> {
-    let ep = discover_local_daemon_http_endpoint().await;
-    game_boost_probe_with_endpoint(ep.as_ref(), req).await
+    run_with_cached_local_endpoint_retry(move |ep| {
+        let req = req.clone();
+        async move { game_boost_probe_with_endpoint(ep.as_ref(), req).await }
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn cmd_vpn_game_boost_set(
     config: VpnGameBoostConfig,
 ) -> Result<VpnGameBoostConfig, String> {
-    let ep = discover_local_daemon_http_endpoint().await;
-    game_boost_set_with_endpoint(ep.as_ref(), config).await
+    run_with_cached_local_endpoint_retry(move |ep| {
+        let config = config.clone();
+        async move { game_boost_set_with_endpoint(ep.as_ref(), config).await }
+    })
+    .await
 }
 
 // ─── 1.4 Cross-Platform Quick Drop (M9 + Codex P0 #9) ──────────────────────
@@ -963,6 +1133,15 @@ pub fn validate_quick_drop_filename(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn default_quick_drop_config() -> Value {
+    json!({
+        "download_dir": "~/Downloads/MeshHarbor-Drops/",
+        "auto_accept_own_devices": true,
+        "max_file_bytes": MAX_QUICKDROP_BYTES,
+        "pending_requests": []
+    })
+}
+
 #[tauri::command]
 pub async fn cmd_quick_drop_config_get() -> Result<Value, String> {
     if let Some(res) =
@@ -970,19 +1149,16 @@ pub async fn cmd_quick_drop_config_get() -> Result<Value, String> {
     {
         return res;
     }
-    let state = desktop_state::load();
-    Ok(state
-        .extra
-        .get(STATE_KEY_QUICK_DROP_CFG)
-        .cloned()
-        .unwrap_or_else(|| {
-            json!({
-                "download_dir": "~/Downloads/MeshHarbor-Drops/",
-                "auto_accept_own_devices": true,
-                "max_file_bytes": MAX_QUICKDROP_BYTES,
-                "pending_requests": []
-            })
-        }))
+    tokio::task::spawn_blocking(|| {
+        let state = desktop_state::load();
+        state
+            .extra
+            .get(STATE_KEY_QUICK_DROP_CFG)
+            .cloned()
+            .unwrap_or_else(default_quick_drop_config)
+    })
+    .await
+    .map_err(|e| format!("task join: {e}"))
 }
 
 #[tauri::command]
@@ -996,24 +1172,34 @@ pub async fn cmd_quick_drop_config_set(patch: Value) -> Result<Value, String> {
     {
         return res;
     }
-    let mut current = cmd_quick_drop_config_get().await?;
-    if let (Some(dst), Some(src)) = (current.as_object_mut(), patch.as_object()) {
-        if let Some(dir) = src.get("download_dir").and_then(|v| v.as_str()) {
-            if dir.contains("..") || dir.contains('\0') {
-                return Err("Invalid Quick Drop download directory".to_string());
-            }
-            dst.insert("download_dir".into(), json!(dir));
-        }
-        if let Some(auto) = src.get("auto_accept_own_devices").and_then(|v| v.as_bool()) {
-            dst.insert("auto_accept_own_devices".into(), json!(auto));
-        }
+    if let Some(dir) = patch.get("download_dir").and_then(|v| v.as_str())
+        && (dir.contains("..") || dir.contains('\0'))
+    {
+        return Err("Invalid Quick Drop download directory".to_string());
     }
-    let saved = current.clone();
-    desktop_state::update(|st| {
-        st.extra.insert(STATE_KEY_QUICK_DROP_CFG.to_string(), saved);
+    tokio::task::spawn_blocking(move || {
+        desktop_state::update(|st| {
+            let mut current = st
+                .extra
+                .get(STATE_KEY_QUICK_DROP_CFG)
+                .cloned()
+                .unwrap_or_else(default_quick_drop_config);
+            if let (Some(dst), Some(src)) = (current.as_object_mut(), patch.as_object()) {
+                if let Some(dir) = src.get("download_dir").and_then(|v| v.as_str()) {
+                    dst.insert("download_dir".into(), json!(dir));
+                }
+                if let Some(auto) = src.get("auto_accept_own_devices").and_then(|v| v.as_bool()) {
+                    dst.insert("auto_accept_own_devices".into(), json!(auto));
+                }
+            }
+            st.extra
+                .insert(STATE_KEY_QUICK_DROP_CFG.to_string(), current.clone());
+            current
+        })
+        .map_err(|e| e.to_string())
     })
-    .map_err(|e| e.to_string())?;
-    Ok(current)
+    .await
+    .map_err(|e| format!("task join: {e}"))?
 }
 
 fn has_local_file_path_without_inline_bytes(req: &Value) -> bool {
@@ -1353,12 +1539,19 @@ where
     let mut staging_guard: Option<StagingDirGuard> = None;
     let daemon_payload = if endpoint.is_some() && is_file && !has_native_path {
         if let Some(ref b64) = inline_b64 {
-            let decoded = decode_base64_strict(b64, MAX_INLINE_QUICKDROP_STAGING_BYTES)?;
-            let fname = req
+            let b64_owned = b64.clone();
+            let fname_owned = req
                 .get("file_name")
                 .and_then(|v| v.as_str())
-                .unwrap_or("drop.bin");
-            let guard = StagingDirGuard::create(fname, &decoded)?;
+                .unwrap_or("drop.bin")
+                .to_string();
+            let guard = tokio::task::spawn_blocking(move || {
+                let decoded =
+                    decode_base64_strict(&b64_owned, MAX_INLINE_QUICKDROP_STAGING_BYTES)?;
+                StagingDirGuard::create(&fname_owned, &decoded)
+            })
+            .await
+            .map_err(|e| format!("task join: {e}"))??;
             let payload = build_daemon_quick_drop_payload(&req, Some(&guard.path_string()));
             staging_guard = Some(guard);
             payload
@@ -1640,7 +1833,9 @@ pub async fn cmd_quick_drop_send(app: tauri::AppHandle, mut req: Value) -> Resul
     if !auth_epoch_still_active(start_epoch) {
         return Err("Account session changed".to_string());
     }
-    let endpoint = discover_local_daemon_http_endpoint().await;
+    let endpoint = discover_local_daemon_http_endpoint_inner(true)
+        .await
+        .map(|(ep, _)| ep);
     if !auth_epoch_still_active(start_epoch) {
         return Err("Account session changed".to_string());
     }
@@ -1708,8 +1903,11 @@ pub async fn cmd_quick_drop_send(app: tauri::AppHandle, mut req: Value) -> Resul
 
 #[tauri::command]
 pub async fn cmd_quick_drop_status(transfer_id: String) -> Result<Value, String> {
-    let endpoint = discover_local_daemon_http_endpoint().await;
-    quick_drop_status_with_endpoint(endpoint.as_ref(), &transfer_id).await
+    run_with_cached_local_endpoint_retry(move |ep| {
+        let tid = transfer_id.clone();
+        async move { quick_drop_status_with_endpoint(ep.as_ref(), &tid).await }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1850,7 +2048,9 @@ pub async fn cmd_quick_drop_cancel(
 ) -> Result<Value, String> {
     let start_epoch = crate::commands::current_auth_epoch();
     let tid = transfer_id.trim().to_string();
-    let endpoint = discover_local_daemon_http_endpoint().await;
+    let endpoint = discover_local_daemon_http_endpoint_inner(true)
+        .await
+        .map(|(ep, _)| ep);
     let res = quick_drop_cancel_with_fallback(
         endpoint.as_ref(),
         tid.clone(),
@@ -1884,32 +2084,43 @@ pub async fn cmd_quick_drop_cancel(
 
 #[tauri::command]
 pub async fn cmd_quick_drop_pick_file(app: tauri::AppHandle) -> Result<Option<Value>, String> {
-    let _lease = crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::NativeDialog);
     use tauri_plugin_dialog::DialogExt as _;
-    let picked = app.dialog().file().blocking_pick_file();
-    let Some(file_path) = picked else {
-        return Ok(None);
-    };
-    let path_buf = file_path
-        .into_path()
-        .map_err(|_| "Selected file is not a local filesystem path".to_string())?;
-    let meta = std::fs::symlink_metadata(&path_buf).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() {
-        return Err("Symlinks are not permitted for Quick Drop".to_string());
-    }
-    if meta.len() > MAX_QUICKDROP_BYTES {
-        return Err("Selected file exceeds 512 MiB Quick Drop limit".to_string());
-    }
-    let name = path_buf
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| "Invalid filename".to_string())?;
-    validate_quick_drop_filename(name)?;
-    Ok(Some(json!({
-        "path": path_buf.display().to_string(),
-        "name": name,
-        "size": meta.len()
-    })))
+    tokio::task::spawn_blocking(move || {
+        let dialog_lease =
+            crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::NativeDialog);
+        let mut dialog = app.dialog().file();
+        if let Some(window) =
+            crate::window_mgr::live_main_window_for_dialog(&app, &dialog_lease)
+        {
+            dialog = dialog.set_parent(&window);
+        }
+        let picked = dialog.blocking_pick_file();
+        let Some(file_path) = picked else {
+            return Ok(None);
+        };
+        let path_buf = file_path
+            .into_path()
+            .map_err(|_| "Selected file is not a local filesystem path".to_string())?;
+        let meta = std::fs::symlink_metadata(&path_buf).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err("Symlinks are not permitted for Quick Drop".to_string());
+        }
+        if meta.len() > MAX_QUICKDROP_BYTES {
+            return Err("Selected file exceeds 512 MiB Quick Drop limit".to_string());
+        }
+        let name = path_buf
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "Invalid filename".to_string())?;
+        validate_quick_drop_filename(name)?;
+        Ok(Some(json!({
+            "path": path_buf.display().to_string(),
+            "name": name,
+            "size": meta.len()
+        })))
+    })
+    .await
+    .map_err(|e| format!("task join: {e}"))?
 }
 
 // ─── 1.5 Universal Encrypted Clipboard Sync (M15 — Single Master Toggle) ───
@@ -1965,13 +2176,17 @@ pub async fn cmd_clipboard_config_get() -> Result<ClipboardConfig, String> {
     {
         return serde_json::from_value(res?).map_err(|e| e.to_string());
     }
-    let state = desktop_state::load();
-    Ok(state
-        .extra
-        .get(STATE_KEY_CLIPBOARD_CFG)
-        .cloned()
-        .and_then(|v| serde_json::from_value::<ClipboardConfig>(v).ok())
-        .unwrap_or_default())
+    tokio::task::spawn_blocking(|| {
+        let state = desktop_state::load();
+        state
+            .extra
+            .get(STATE_KEY_CLIPBOARD_CFG)
+            .cloned()
+            .and_then(|v| serde_json::from_value::<ClipboardConfig>(v).ok())
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| format!("task join: {e}"))
 }
 
 #[tauri::command]
@@ -1990,11 +2205,15 @@ pub async fn cmd_clipboard_config_set(
     {
         return serde_json::from_value(res?).map_err(|e| e.to_string());
     }
-    desktop_state::update(|st| {
-        st.extra
-            .insert(STATE_KEY_CLIPBOARD_CFG.to_string(), val.clone());
+    tokio::task::spawn_blocking(move || {
+        desktop_state::update(|st| {
+            st.extra
+                .insert(STATE_KEY_CLIPBOARD_CFG.to_string(), val);
+        })
+        .map_err(|e| e.to_string())
     })
-    .map_err(|e| e.to_string())?;
+    .await
+    .map_err(|e| format!("task join: {e}"))??;
     Ok(config)
 }
 
@@ -2077,8 +2296,11 @@ async fn clipboard_apply_with_endpoint(
 
 #[tauri::command]
 pub async fn cmd_clipboard_apply(item_id: String) -> Result<Value, String> {
-    let endpoint = discover_local_daemon_http_endpoint().await;
-    clipboard_apply_with_endpoint(endpoint.as_ref(), item_id).await
+    run_with_cached_local_endpoint_retry(move |ep| {
+        let item_id = item_id.clone();
+        async move { clipboard_apply_with_endpoint(ep.as_ref(), item_id).await }
+    })
+    .await
 }
 
 // ─── 1.6 Private Mesh Port Forwards (M11 — Loopback 127.0.0.1 Only) ────────
@@ -3121,5 +3343,29 @@ mod tests {
         assert_eq!(probed["udp_target_used"], "198.51.100.2:443");
         assert_eq!(probed["config"]["primary_entry_id"], "po0-gz");
         assert_eq!(probed["telemetry"]["nat_label"], "NAT-A (Full-Cone)");
+    }
+
+    #[test]
+    fn local_http_endpoint_cache_respects_generation_ttl_and_invalidation() {
+        let ep = LocalDaemonHttpEndpoint {
+            port: 41234,
+            token: "cache-token".to_string(),
+        };
+        let now = Instant::now();
+        let entry = CachedLocalEndpoint {
+            conn_gen: 7,
+            cached_at: now,
+            endpoint: ep.clone(),
+        };
+        assert!(entry.is_valid_at(7, now));
+        assert!(entry.is_valid_at(7, now + Duration::from_secs(14)));
+        assert!(!entry.is_valid_at(7, now + LOCAL_HTTP_ENDPOINT_CACHE_TTL));
+        assert!(!entry.is_valid_at(8, now));
+
+        store_cached_local_daemon_http_endpoint(99, ep.clone());
+        assert_eq!(cached_local_daemon_http_endpoint(99), Some(ep));
+        assert_eq!(cached_local_daemon_http_endpoint(100), None);
+        invalidate_local_daemon_http_endpoint_cache();
+        assert_eq!(cached_local_daemon_http_endpoint(99), None);
     }
 }

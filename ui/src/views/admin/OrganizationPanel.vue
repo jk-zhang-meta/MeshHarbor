@@ -103,6 +103,8 @@ import GrantsSection from '@/components/admin/GrantsSection.vue'
 
 type MembersSub = 'members' | 'invites'
 
+defineOptions({ name: 'OrganizationPanel' })
+
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()

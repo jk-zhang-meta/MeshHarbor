@@ -36,6 +36,173 @@ use tokio::sync::{Notify, mpsc, oneshot};
 pub const MAIN_LABEL: &str = "main";
 /// Default warm-hide dwell before Tier 2 eviction of a closed-to-tray `"main"`.
 pub const EVICT_DELAY: Duration = Duration::from_secs(90);
+/// Native backing color for Dark theme (`#0E151A`, matches `darkTheme.colors.background`).
+const DARK_GROUND_COLOR: tauri::window::Color = tauri::window::Color(0x0E, 0x15, 0x1A, 0xFF);
+/// Native backing color for Light theme (`#F5F7F9`, matches `lightTheme.colors.background`).
+const LIGHT_GROUND_COLOR: tauri::window::Color = tauri::window::Color(0xF5, 0xF7, 0xF9, 0xFF);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedWindowAppearance {
+    canonical_mode: &'static str,
+    background: tauri::window::Color,
+    native_theme: Option<tauri::Theme>,
+}
+
+/// Detect whether the host OS currently prefers Dark Mode for applications.
+#[cfg(target_os = "windows")]
+fn os_prefers_dark_mode() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let sub: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+            .encode_utf16()
+            .collect();
+    let name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut data: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `sub` and `name` are NUL-terminated UTF-16 buffers that outlive the call;
+    // `data` and `size` describe a live DWORD output buffer.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    // `AppsUseLightTheme == 0` means dark mode; absent defaults to light.
+    rc == 0 && data == 0
+}
+
+/// Detect whether macOS currently prefers Dark Mode (`AppleInterfaceStyle == "Dark"`).
+#[cfg(target_os = "macos")]
+fn os_prefers_dark_mode() -> bool {
+    use std::ffi::{c_char, c_void};
+    type CFStringRef = *const c_void;
+    type CFPropertyListRef = *const c_void;
+    type CFIndex = isize;
+    type CFTypeID = usize;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFPreferencesCurrentApplication: CFStringRef;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFPreferencesCopyAppValue(
+            key: CFStringRef,
+            application_id: CFStringRef,
+        ) -> CFPropertyListRef;
+        fn CFGetTypeID(cf: *const c_void) -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+    // SAFETY: Standard macOS CoreFoundation ABI. Every created/copied CF object
+    // is null-checked and released before return; `CFGetTypeID` verifies the
+    // value is a `CFString` before `CFStringGetCString` reads into `buf`.
+    unsafe {
+        let key = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"AppleInterfaceStyle".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if key.is_null() {
+            return false;
+        }
+        let val = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication);
+        CFRelease(key);
+        if val.is_null() {
+            return false;
+        }
+        let is_dark = if CFGetTypeID(val) == CFStringGetTypeID() {
+            let mut buf = [0u8; 32];
+            if CFStringGetCString(
+                val,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+            ) != 0
+            {
+                let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                std::str::from_utf8(&buf[..nul])
+                    .is_ok_and(|s| s.trim().eq_ignore_ascii_case("dark"))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        CFRelease(val);
+        is_dark
+    }
+}
+
+/// Lightweight dark-theme hint on Linux/other Unix without blocking D-Bus I/O.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn os_prefers_dark_mode() -> bool {
+    std::env::var("GTK_THEME").ok().is_some_and(|v| {
+        let lower = v.to_ascii_lowercase();
+        lower.ends_with(":dark") || lower.ends_with("-dark")
+    })
+}
+
+fn resolve_window_appearance_with(
+    mode: &str,
+    os_dark: impl FnOnce() -> bool,
+) -> ResolvedWindowAppearance {
+    let canonical = meshharbor_node_core::desktop_state::parse_ui_appearance(mode)
+        .unwrap_or(meshharbor_node_core::desktop_state::DEFAULT_UI_APPEARANCE);
+    match canonical {
+        "dark" => ResolvedWindowAppearance {
+            canonical_mode: "dark",
+            background: DARK_GROUND_COLOR,
+            native_theme: Some(tauri::Theme::Dark),
+        },
+        "light" => ResolvedWindowAppearance {
+            canonical_mode: "light",
+            background: LIGHT_GROUND_COLOR,
+            native_theme: Some(tauri::Theme::Light),
+        },
+        _ => ResolvedWindowAppearance {
+            canonical_mode: "system",
+            background: if os_dark() {
+                DARK_GROUND_COLOR
+            } else {
+                LIGHT_GROUND_COLOR
+            },
+            native_theme: None,
+        },
+    }
+}
+
+fn resolve_window_appearance(mode: &str) -> ResolvedWindowAppearance {
+    resolve_window_appearance_with(mode, os_prefers_dark_mode)
+}
+
+/// Update the live `"main"` window's native backing background color and OS
+/// window theme on the main thread so switching light/dark/system never
+/// flashes mismatched backing surfaces or Windows titlebars.
+pub(crate) fn apply_main_window_appearance<R: Runtime>(app: &AppHandle<R>, mode: &str) {
+    let appearance = resolve_window_appearance(mode);
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = app_main.get_webview_window(MAIN_LABEL) else {
+            return;
+        };
+        let _ = window.set_background_color(Some(appearance.background));
+        let _ = window.set_theme(appearance.native_theme);
+    });
+}
 /// Post-`WindowEvent::Destroyed` cooldown (`>= 150 ms`) before `"main"` can be
 /// recreated with `WebviewWindowBuilder::build()` — prevents duplicate-label and
 /// WebView2/WKWebView teardown races (`0xc0000005`).
@@ -1350,60 +1517,77 @@ fn execute_effect<R: Runtime>(
             let app_main = app.clone();
             let tx_main = tx.clone();
             let url_str = format!("index.html#{route}");
-            let init_script = format!("window.__MH_MAIN_INSTANCE_ID__ = {instance_id};");
-            let scheduled = app.run_on_main_thread(move || {
-                if app_main.get_webview_window(MAIN_LABEL).is_some() {
-                    tracing::warn!(
-                        instance_id,
-                        "window_mgr: main window already present during build"
-                    );
-                    let _ = tx_main.send(CoordMsg::BuildFinished {
-                        instance_id,
-                        ok: true,
-                    });
-                    return;
-                }
-                let built = WebviewWindowBuilder::new(
-                    &app_main,
-                    MAIN_LABEL,
-                    WebviewUrl::App(url_str.into()),
-                )
-                .title("MeshHarbor")
-                .inner_size(1100.0, 740.0)
-                .min_inner_size(640.0, 480.0)
-                .resizable(true)
-                .decorations(true)
-                .visible(false)
-                .initialization_script(init_script)
-                .build();
-                match built {
-                    Ok(win) => {
-                        #[cfg(target_os = "linux")]
-                        crate::web_proxy::apply_to_webview_window(&win);
-                        #[cfg(not(target_os = "linux"))]
-                        let _ = win;
-                        tracing::info!(instance_id, %route, "window_mgr: built main window lazily");
-                        let _ = tx_main.send(CoordMsg::BuildFinished {
+            tauri::async_runtime::spawn(async move {
+                let appearance = tokio::task::spawn_blocking(|| {
+                    let saved = meshharbor_node_core::desktop_state::ui_appearance();
+                    resolve_window_appearance(&saved)
+                })
+                .await
+                .unwrap_or_else(|_| resolve_window_appearance_with("system", || false));
+                let init_script = format!(
+                    "window.__MH_MAIN_INSTANCE_ID__ = {instance_id};\n\
+window.__MH_INITIAL_APPEARANCE__ = \"{}\";\n\
+(function(){{try{{var m=\"{}\";var t=(m==='dark'||m==='light')?m:(localStorage.getItem('meshharbor-theme')||(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));var r=document.documentElement;if(r){{r.setAttribute('data-mh-theme',t);r.style.backgroundColor=t==='dark'?'#0E151A':'#F5F7F9';r.style.colorScheme=t;}}}}catch(_){{}}}})();",
+                    appearance.canonical_mode, appearance.canonical_mode
+                );
+                let app_build = app_main.clone();
+                let tx_build = tx_main.clone();
+                let scheduled = app_main.run_on_main_thread(move || {
+                    if app_build.get_webview_window(MAIN_LABEL).is_some() {
+                        tracing::warn!(
+                            instance_id,
+                            "window_mgr: main window already present during build"
+                        );
+                        let _ = tx_build.send(CoordMsg::BuildFinished {
                             instance_id,
                             ok: true,
                         });
+                        return;
                     }
-                    Err(err) => {
-                        tracing::error!(instance_id, %err, "window_mgr: failed to build main window");
-                        let _ = tx_main.send(CoordMsg::BuildFinished {
-                            instance_id,
-                            ok: false,
-                        });
+                    let built = WebviewWindowBuilder::new(
+                        &app_build,
+                        MAIN_LABEL,
+                        WebviewUrl::App(url_str.into()),
+                    )
+                    .title("MeshHarbor")
+                    .inner_size(1100.0, 740.0)
+                    .min_inner_size(640.0, 480.0)
+                    .resizable(true)
+                    .decorations(true)
+                    .visible(false)
+                    .background_color(appearance.background)
+                    .theme(appearance.native_theme)
+                    .initialization_script(init_script)
+                    .build();
+                    match built {
+                        Ok(win) => {
+                            #[cfg(target_os = "linux")]
+                            crate::web_proxy::apply_to_webview_window(&win);
+                            #[cfg(not(target_os = "linux"))]
+                            let _ = win;
+                            tracing::info!(instance_id, %route, "window_mgr: built main window lazily");
+                            let _ = tx_build.send(CoordMsg::BuildFinished {
+                                instance_id,
+                                ok: true,
+                            });
+                        }
+                        Err(err) => {
+                            tracing::error!(instance_id, %err, "window_mgr: failed to build main window");
+                            let _ = tx_build.send(CoordMsg::BuildFinished {
+                                instance_id,
+                                ok: false,
+                            });
+                        }
                     }
+                });
+                if let Err(err) = scheduled {
+                    tracing::error!(instance_id, %err, "window_mgr: failed to schedule main window build");
+                    let _ = tx_main.send(CoordMsg::BuildFinished {
+                        instance_id,
+                        ok: false,
+                    });
                 }
             });
-            if let Err(err) = scheduled {
-                tracing::error!(instance_id, %err, "window_mgr: failed to schedule main window build");
-                let _ = tx.send(CoordMsg::BuildFinished {
-                    instance_id,
-                    ok: false,
-                });
-            }
         }
         CoordEffect::ArmReadyFallback {
             instance_id,
@@ -2162,5 +2346,34 @@ mod tests {
         clear_client_leases_for(777);
         assert_eq!(allocate_doc_gen(777), 1);
         clear_client_leases_for(777);
+    }
+
+    #[test]
+    fn window_appearance_resolution_matches_dark_light_and_system_themes() {
+        let dark = resolve_window_appearance_with("dark", || false);
+        assert_eq!(dark.canonical_mode, "dark");
+        assert_eq!(dark.background, DARK_GROUND_COLOR);
+        assert_eq!(dark.native_theme, Some(tauri::Theme::Dark));
+
+        let light = resolve_window_appearance_with("  LIGHT ", || true);
+        assert_eq!(light.canonical_mode, "light");
+        assert_eq!(light.background, LIGHT_GROUND_COLOR);
+        assert_eq!(light.native_theme, Some(tauri::Theme::Light));
+
+        let sys_dark = resolve_window_appearance_with("system", || true);
+        assert_eq!(sys_dark.canonical_mode, "system");
+        assert_eq!(sys_dark.background, DARK_GROUND_COLOR);
+        assert_eq!(sys_dark.native_theme, None);
+
+        let sys_light = resolve_window_appearance_with("system", || false);
+        assert_eq!(sys_light.canonical_mode, "system");
+        assert_eq!(sys_light.background, LIGHT_GROUND_COLOR);
+        assert_eq!(sys_light.native_theme, None);
+
+        // Invalid saved values fall back safely to system mode.
+        let invalid = resolve_window_appearance_with("neon", || true);
+        assert_eq!(invalid.canonical_mode, "system");
+        assert_eq!(invalid.background, DARK_GROUND_COLOR);
+        assert_eq!(invalid.native_theme, None);
     }
 }

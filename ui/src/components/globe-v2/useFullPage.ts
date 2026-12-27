@@ -10,7 +10,7 @@
 // - Progressive enhancement: optional Fullscreen API when document.fullscreenEnabled
 //   (requestFullscreen({ navigationUI: 'hide' }), synced on fullscreenchange, NO keyboardLock).
 
-import { nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
+import { nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch, type Ref } from 'vue'
 import type { RouteLocationNormalizedLoaded, Router } from 'vue-router'
 
 export interface UseFullPageOptions {
@@ -33,6 +33,8 @@ export function useFullPage(options: UseFullPageOptions) {
   const syncQuery = options.syncQuery !== false
   let pushedHistory = false
   let prevOverflow = ''
+  let isDeactivated = false
+  let listenersAttached = false
 
   function setAppInert(inert: boolean): void {
     if (typeof document === 'undefined') return
@@ -87,6 +89,8 @@ export function useFullPage(options: UseFullPageOptions) {
 
   async function exitFullPage(fromPopstate = false): Promise<void> {
     if (!isFull.value) return
+    isFull.value = false
+    applyDomLock(false)
     if (typeof document !== 'undefined' && document.fullscreenElement) {
       try {
         await document.exitFullscreen()
@@ -94,8 +98,6 @@ export function useFullPage(options: UseFullPageOptions) {
         /* ignore */
       }
     }
-    isFull.value = false
-    applyDomLock(false)
 
     if (syncQuery && !fromPopstate) {
       if (options.router && options.route) {
@@ -123,7 +125,9 @@ export function useFullPage(options: UseFullPageOptions) {
 
     options.onToggle?.(false)
     await nextTick()
-    options.triggerRef?.value?.focus?.()
+    if (!isDeactivated) {
+      options.triggerRef?.value?.focus?.()
+    }
   }
 
   function toggleFullPage(): void {
@@ -167,10 +171,34 @@ export function useFullPage(options: UseFullPageOptions) {
     isNativeFullscreen.value = Boolean(document.fullscreenElement)
   }
 
+  function attachListeners(): void {
+    if (listenersAttached) return
+    listenersAttached = true
+    if (typeof window !== 'undefined') {
+      window.addEventListener('popstate', handlePopstate)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('fullscreenchange', handleFullscreenChange)
+      isNativeFullscreen.value = Boolean(document.fullscreenElement)
+    }
+  }
+
+  function detachListeners(): void {
+    if (!listenersAttached) return
+    listenersAttached = false
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('popstate', handlePopstate)
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange)
+    }
+  }
+
   if (options.route && syncQuery) {
     watch(
       () => options.route?.query.g_full,
       (val) => {
+        if (isDeactivated) return
         if (val === '1' && !isFull.value) {
           void enterFullPage(true)
         } else if (val !== '1' && isFull.value) {
@@ -181,31 +209,36 @@ export function useFullPage(options: UseFullPageOptions) {
   }
 
   onMounted(() => {
-    if (typeof window !== 'undefined') {
-      window.addEventListener('popstate', handlePopstate)
-      if (syncQuery) {
-        const hasFullParam = options.route
-          ? options.route.query.g_full === '1'
-          : new URLSearchParams(window.location.search).get('g_full') === '1'
-        if (hasFullParam && !isFull.value) {
-          void enterFullPage(true)
-        }
+    isDeactivated = false
+    attachListeners()
+    if (typeof window !== 'undefined' && syncQuery) {
+      const hasFullParam = options.route
+        ? options.route.query.g_full === '1'
+        : new URLSearchParams(window.location.search).get('g_full') === '1'
+      if (hasFullParam && !isFull.value) {
+        void enterFullPage(true)
       }
-    }
-    if (typeof document !== 'undefined') {
-      document.addEventListener('fullscreenchange', handleFullscreenChange)
     }
   })
 
-  onBeforeUnmount(() => {
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('popstate', handlePopstate)
+  onDeactivated(() => {
+    isDeactivated = true
+    detachListeners()
+    if (isFull.value) {
+      void exitFullPage(false)
     }
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('fullscreenchange', handleFullscreenChange)
-      if (isFull.value) {
-        applyDomLock(false)
-      }
+  })
+
+  onActivated(() => {
+    isDeactivated = false
+    attachListeners()
+  })
+
+  onBeforeUnmount(() => {
+    isDeactivated = true
+    detachListeners()
+    if (typeof document !== 'undefined' && isFull.value) {
+      applyDomLock(false)
     }
   })
 

@@ -16,6 +16,8 @@ import ClipboardSyncPanel from '@/components/quickdrop/ClipboardSyncPanel.vue'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 
+defineOptions({ name: 'ClipboardView' })
+
 const auth = useAuthStore()
 const showPlatformAdmin = computed(() => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace)
 const PlatformClipboardAdminPanel = isSuperAdminBuildEnabled()

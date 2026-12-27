@@ -2726,27 +2726,37 @@ pub async fn cmd_profile_delete(
 }
 
 #[tauri::command]
-pub fn cmd_ui_appearance_get() -> String {
-    desktop_state::ui_appearance()
+pub async fn cmd_ui_appearance_get() -> String {
+    tokio::task::spawn_blocking(desktop_state::ui_appearance)
+        .await
+        .unwrap_or_else(|_| desktop_state::DEFAULT_UI_APPEARANCE.to_string())
 }
 
 #[tauri::command]
-pub fn cmd_ui_appearance_set(app: tauri::AppHandle, mode: String) -> Result<String, String> {
+pub async fn cmd_ui_appearance_set(
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<String, String> {
     use tauri::Emitter;
-    let saved = desktop_state::set_ui_appearance(&mode)
+    let saved = tokio::task::spawn_blocking(move || desktop_state::set_ui_appearance(&mode))
+        .await
+        .map_err(|e| gui_text_err("ui_appearance_set", &e.to_string()))?
         .map_err(|e| gui_text_err("ui_appearance_set", &e))?;
+    crate::window_mgr::apply_main_window_appearance(&app, &saved);
     let _ = app.emit("meshharbor:appearance", &saved);
     Ok(saved)
 }
 
 #[tauri::command]
-pub fn cmd_default_server_get() -> Option<String> {
-    desktop_state::default_server_url()
+pub async fn cmd_default_server_get() -> Option<String> {
+    tokio::task::spawn_blocking(desktop_state::default_server_url)
+        .await
+        .ok()
+        .flatten()
 }
 
-#[tauri::command]
-pub fn cmd_default_server_set(url: Option<String>) -> Result<Option<String>, String> {
-    desktop_state::set_default_server_url(url.as_deref()).map_err(|e| {
+fn default_server_set_sync(url: Option<&str>) -> Result<Option<String>, String> {
+    desktop_state::set_default_server_url(url).map_err(|e| {
         let lower = e.to_ascii_lowercase();
         if lower.contains("saving the desktop state") || lower.contains("per-user data directory") {
             gui_text_err("default_server", &e)
@@ -2759,6 +2769,13 @@ pub fn cmd_default_server_set(url: Option<String>) -> Result<Option<String>, Str
             )
         }
     })
+}
+
+#[tauri::command]
+pub async fn cmd_default_server_set(url: Option<String>) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || default_server_set_sync(url.as_deref()))
+        .await
+        .map_err(|e| gui_text_err("default_server", &e.to_string()))?
 }
 
 #[derive(Debug, Serialize)]
@@ -8704,6 +8721,28 @@ pub async fn cmd_set_device_name(name: String) -> Result<StatusReport, String> {
     Ok(report)
 }
 
+static CACHED_DEFAULT_DEVICE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn cached_default_device_name() -> &'static str {
+    CACHED_DEFAULT_DEVICE_NAME.get_or_init(|| {
+        let host = gethostname::gethostname()
+            .into_string()
+            .unwrap_or_else(|_| "my-device".to_string());
+        let cleaned: String = host
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            "my-device".to_string()
+        } else {
+            cleaned.to_string()
+        }
+    })
+}
+
 fn sanitize_device_name_or_default(raw: &str) -> String {
     let trimmed = raw.trim();
     if !trimmed.is_empty()
@@ -8712,21 +8751,7 @@ fn sanitize_device_name_or_default(raw: &str) -> String {
     {
         return trimmed.to_string();
     }
-    let host = gethostname::gethostname()
-        .into_string()
-        .unwrap_or_else(|_| "my-device".to_string());
-    let cleaned: String = host
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() {
-        "my-device".to_string()
-    } else {
-        cleaned.to_string()
-    }
+    cached_default_device_name().to_string()
 }
 
 fn resolve_effective_auth_device_name(
@@ -9073,14 +9098,17 @@ fn run_service_cli(args: &[&str]) -> Result<(), String> {
 /// (perUser flavour) or SCM service (perMachine flavour). The CLI
 /// figures out which one based on its own install flavour.
 #[tauri::command]
-pub fn cmd_service_install(as_service: bool) -> Result<(), String> {
+pub async fn cmd_service_install(as_service: bool) -> Result<(), String> {
     invalidate_service_probe_cache();
-    let args: &[&str] = if as_service {
+    let args: &'static [&'static str] = if as_service {
         &["service", "install", "--as-service"]
     } else {
         &["service", "install"]
     };
-    let res = run_service_cli(args).map_err(|e| gui_text_err("service_install", &e));
+    let res = tokio::task::spawn_blocking(move || run_service_cli(args))
+        .await
+        .map_err(|e| gui_text_err("service_install", &e.to_string()))
+        .and_then(|r| r.map_err(|e| gui_text_err("service_install", &e)));
     invalidate_service_probe_cache();
     res
 }
@@ -9278,14 +9306,17 @@ async fn cmd_retire_stale_primary_inner() -> Result<StatusReport, String> {
 
 /// Symmetric uninstall.
 #[tauri::command]
-pub fn cmd_service_uninstall(as_service: bool) -> Result<(), String> {
+pub async fn cmd_service_uninstall(as_service: bool) -> Result<(), String> {
     invalidate_service_probe_cache();
-    let args: &[&str] = if as_service {
+    let args: &'static [&'static str] = if as_service {
         &["service", "uninstall", "--as-service"]
     } else {
         &["service", "uninstall"]
     };
-    let res = run_service_cli(args).map_err(|e| gui_text_err("service_uninstall", &e));
+    let res = tokio::task::spawn_blocking(move || run_service_cli(args))
+        .await
+        .map_err(|e| gui_text_err("service_uninstall", &e.to_string()))
+        .and_then(|r| r.map_err(|e| gui_text_err("service_uninstall", &e)));
     invalidate_service_probe_cache();
     res
 }
@@ -9294,17 +9325,21 @@ pub fn cmd_service_uninstall(as_service: bool) -> Result<(), String> {
 /// NotInstalled). Returns stdout verbatim — the SPA renders it as
 /// a one-line status badge.
 #[tauri::command]
-pub fn cmd_service_status(as_service: bool) -> Result<String, String> {
-    let exe = agent_exe_path().map_err(|e| gui_text_err("service_status", &e))?;
-    let mut cmd = no_window_command(&exe);
-    cmd.arg("service").arg("status");
-    if as_service {
-        cmd.arg("--as-service");
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| gui_text_err("service_status", &e.to_string()))?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+pub async fn cmd_service_status(as_service: bool) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let exe = agent_exe_path().map_err(|e| gui_text_err("service_status", &e))?;
+        let mut cmd = no_window_command(&exe);
+        cmd.arg("service").arg("status");
+        if as_service {
+            cmd.arg("--as-service");
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| gui_text_err("service_status", &e.to_string()))?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    })
+    .await
+    .map_err(|e| gui_text_err("service_status", &e.to_string()))?
 }
 
 /// FR-84 D3 — what the daemon said to "Apply now".
@@ -9575,15 +9610,23 @@ pub struct PermissionState {
 }
 
 #[tauri::command]
-pub fn cmd_permissions() -> PermissionState {
+pub async fn cmd_permissions() -> PermissionState {
     #[cfg(target_os = "macos")]
     {
-        use meshharbor_node_core::tcc;
-        PermissionState {
+        tokio::task::spawn_blocking(|| {
+            use meshharbor_node_core::tcc;
+            PermissionState {
+                applicable: true,
+                screen_recording: tcc::screen_recording_granted(),
+                accessibility: tcc::accessibility_trusted(),
+            }
+        })
+        .await
+        .unwrap_or(PermissionState {
             applicable: true,
-            screen_recording: tcc::screen_recording_granted(),
-            accessibility: tcc::accessibility_trusted(),
-        }
+            screen_recording: false,
+            accessibility: false,
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -9605,28 +9648,32 @@ pub fn cmd_permissions() -> PermissionState {
 ///
 /// `which` is `"screen"` or `"input"`.
 #[tauri::command]
-pub fn cmd_request_permission(which: String) -> Result<(), String> {
+pub async fn cmd_request_permission(which: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        use meshharbor_node_core::tcc;
-        match which.as_str() {
-            "screen" => {
-                let _ = tcc::request_screen_recording();
-                tcc::open_settings_pane(tcc::PANE_SCREEN_RECORDING);
-                Ok(())
+        tokio::task::spawn_blocking(move || {
+            use meshharbor_node_core::tcc;
+            match which.as_str() {
+                "screen" => {
+                    let _ = tcc::request_screen_recording();
+                    tcc::open_settings_pane(tcc::PANE_SCREEN_RECORDING);
+                    Ok(())
+                }
+                "input" => {
+                    let _ = tcc::request_accessibility();
+                    tcc::open_settings_pane(tcc::PANE_ACCESSIBILITY);
+                    Ok(())
+                }
+                other => Err(gui_err(
+                    crate::error_map::CODE_NOT_ALLOWED,
+                    "request_permission",
+                    false,
+                    Some(&format!("unknown permission {other:?}")),
+                )),
             }
-            "input" => {
-                let _ = tcc::request_accessibility();
-                tcc::open_settings_pane(tcc::PANE_ACCESSIBILITY);
-                Ok(())
-            }
-            other => Err(gui_err(
-                crate::error_map::CODE_NOT_ALLOWED,
-                "request_permission",
-                false,
-                Some(&format!("unknown permission {other:?}")),
-            )),
-        }
+        })
+        .await
+        .map_err(|e| gui_text_err("request_permission", &e.to_string()))?
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -15009,7 +15056,7 @@ mod system_login_purpose_tests {
         ));
 
         // Default server URL validator rejects invalid URLs with SERVER_URL_INVALID.
-        let bad_srv = cmd_default_server_set(Some("http://non-loopback.example".to_string())).unwrap_err();
+        let bad_srv = default_server_set_sync(Some("http://non-loopback.example")).unwrap_err();
         let parsed_srv = crate::error_map::parse_wire_string(&bad_srv).unwrap();
         assert_eq!(parsed_srv.code, crate::error_map::CODE_SERVER_URL_INVALID);
     }

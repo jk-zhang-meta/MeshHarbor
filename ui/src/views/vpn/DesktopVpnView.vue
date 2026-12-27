@@ -8,4 +8,6 @@
 
 <script setup lang="ts">
 import MetaCubeVpnWorkspace from '@/components/vpn/MetaCubeVpnWorkspace.vue'
+
+defineOptions({ name: 'DesktopVpnView' })
 </script>

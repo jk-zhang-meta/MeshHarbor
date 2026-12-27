@@ -10,7 +10,9 @@ export function useAuth() {
 
   onMounted(async () => {
     if (auth.isAuthenticated) {
-      await auth.fetchMe()
+      if (!auth.user) {
+        await auth.fetchMe()
+      }
       if (auth.user) {
         ws.connect()
       }

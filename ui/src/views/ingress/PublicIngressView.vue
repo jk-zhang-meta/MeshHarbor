@@ -194,12 +194,14 @@
 
     <!-- Loading Skeleton -->
     <div v-if="store.loading && store.routes.length === 0" class="ingress-cards-stack">
-      <v-skeleton-loader
-        v-for="n in 3"
-        :key="n"
-        type="article"
-        class="rounded-xl border"
-      />
+      <template v-if="showInitialSkeleton">
+        <v-skeleton-loader
+          v-for="n in 3"
+          :key="n"
+          type="article"
+          class="rounded-xl border"
+        />
+      </template>
     </div>
 
     <!-- Welcoming Empty State -->
@@ -1329,6 +1331,7 @@ import {
   type UpdatePublicIngressRouteRequest,
 } from '@/api/publicIngress'
 import {
+  buildPublicIngressScopeKey,
   isPublicIngressRouteRunning,
   isStaleRevisionConflictError,
   usePublicIngressStore,
@@ -1336,6 +1339,10 @@ import {
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
+
+defineOptions({ name: 'PublicIngressView' })
 
 type RouteFilterMode = 'all' | 'active' | 'paused' | 'custom_domain'
 type TargetKind = 'loopback' | 'lan' | 'unix_socket'
@@ -1352,6 +1359,8 @@ const authStore = useAuthStore()
 const tenantStore = useTenantStore()
 const agentStore = useAgentStore()
 const { showSuccess, showError } = useSnackbar()
+const { isActive, onActivate } = useViewActive()
+const showInitialSkeleton = useDelayedBusy(() => store.loading && store.routes.length === 0)
 
 const showSuperAdminScopeBar = computed(
   () => isSuperAdminBuildEnabled() && authStore.isSuperAdminWorkspace,
@@ -1375,6 +1384,7 @@ const scopeAgentId = ref<string | null>(ingressScopeAgentFromQuery(route.query a
 watch(
   () => route.query,
   (q) => {
+    if (!isActive.value) return
     scopeUserId.value = ingressScopeUserFromQuery(q as Record<string, unknown>)
     scopeAgentId.value = ingressScopeAgentFromQuery(q as Record<string, unknown>)
   },
@@ -2291,9 +2301,16 @@ async function refreshData() {
   }
 }
 
+let dirtyScope = false
+
 watch(
   [tenantId, isPlatformAdmin],
   () => {
+    if (!isActive.value) {
+      dirtyScope = true
+      return
+    }
+    dirtyScope = false
     resetDrawerState()
     void refreshData()
   },
@@ -2302,9 +2319,26 @@ watch(
 watch(
   () => [route.query.new, route.query.device],
   () => {
+    if (!isActive.value) return
     void consumeNewQueryTrigger()
   },
 )
+
+onActivate(() => {
+  scopeUserId.value = ingressScopeUserFromQuery(route.query as Record<string, unknown>)
+  scopeAgentId.value = ingressScopeAgentFromQuery(route.query as Record<string, unknown>)
+  const wantedScopeKey = buildPublicIngressScopeKey({
+    tenantId: tenantId.value || undefined,
+    isPlatformAdmin: isPlatformAdmin.value,
+  })
+  if (dirtyScope || store.activeScopeKey !== wantedScopeKey) {
+    dirtyScope = false
+    resetDrawerState()
+    void refreshData()
+  } else {
+    void consumeNewQueryTrigger()
+  }
+})
 
 onMounted(async () => {
   await refreshData()

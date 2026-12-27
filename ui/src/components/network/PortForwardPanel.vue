@@ -12,7 +12,7 @@
           {{ t('mh.forwards.subtitle') }}
         </p>
       </div>
-      <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadForwards">
+      <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadForwards()">
         {{ t('common.refresh') }}
       </v-btn>
     </div>
@@ -165,11 +165,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
-import { getPlatformAdapter, isSuperAdminBuildEnabled, type PortForwardItem } from '@/platform'
+import { getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
+import { getPlatformAdapter, isSuperAdminBuildEnabled, isTauriRuntime, type PortForwardItem } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
+
+const FORWARDS_CACHE_KEY = 'desktop:forwards:list'
 
 const PRESETS = [
   { name: 'Jupyter', remote_port: 8888, local_port: 18888 },
@@ -190,10 +193,18 @@ const props = withDefaults(
 const { t } = useI18n()
 const authStore = useAuthStore()
 const isSuperAdmin = computed(() => isSuperAdminBuildEnabled() && authStore.isSuperAdminWorkspace)
-const forwards = ref<PortForwardItem[]>([])
+const cachedForwards =
+  !isSuperAdmin.value && isTauriRuntime()
+    ? getCachedResource<PortForwardItem[]>(FORWARDS_CACHE_KEY)
+    : undefined
+const forwards = ref<PortForwardItem[]>(Array.isArray(cachedForwards) ? cachedForwards : [])
 const loading = ref(false)
 const creating = ref(false)
 const error = ref('')
+
+let scopeGen = 0
+let loadSeq = 0
+let hasBeenDeactivated = false
 
 const form = reactive({
   name: '',
@@ -238,10 +249,15 @@ function normalizePlatformForward(raw: Record<string, unknown>): PortForwardItem
   }
 }
 
-async function loadForwards() {
-  loading.value = true
-  error.value = ''
+async function loadForwards(silent = false) {
+  const startScopeGen = scopeGen
+  const reqSeq = ++loadSeq
+  if (!silent) {
+    loading.value = true
+    error.value = ''
+  }
   try {
+    let next: PortForwardItem[]
     if (isSuperAdmin.value) {
       const qs = new URLSearchParams()
       if (props.userId?.trim()) qs.set('user_id', props.userId.trim())
@@ -251,19 +267,30 @@ async function loadForwards() {
         `/platform/port-forwards${suffix}`,
       )
       const list = res?.forwards ?? res?.items ?? []
-      forwards.value = list.map(normalizePlatformForward)
+      next = list.map(normalizePlatformForward)
     } else {
-      forwards.value = await getPlatformAdapter().forwards.list()
+      next = await getPlatformAdapter().forwards.list()
+    }
+    if (startScopeGen !== scopeGen || reqSeq !== loadSeq) return
+    forwards.value = next
+    if (!isSuperAdmin.value && isTauriRuntime()) {
+      setCachedResource(FORWARDS_CACHE_KEY, next)
     }
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
+    if (startScopeGen !== scopeGen || reqSeq !== loadSeq) return
+    if (!silent) {
+      error.value = e instanceof Error ? e.message : String(e)
+    }
   } finally {
-    loading.value = false
+    if (startScopeGen === scopeGen && reqSeq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
 async function createForward() {
   if (!canCreate.value) return
+  const startScopeGen = scopeGen
   creating.value = true
   error.value = ''
   try {
@@ -280,23 +307,53 @@ async function createForward() {
     const created = isSuperAdmin.value
       ? normalizePlatformForward(await api.post<Record<string, unknown>>('/platform/port-forwards', payload))
       : await getPlatformAdapter().forwards.create(payload)
+    if (startScopeGen !== scopeGen) return
     forwards.value = [...forwards.value, created]
+    if (!isSuperAdmin.value && isTauriRuntime()) {
+      setCachedResource(FORWARDS_CACHE_KEY, forwards.value)
+    }
     form.name = ''
     form.local_port = 0
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
+    if (startScopeGen === scopeGen) {
+      error.value = e instanceof Error ? e.message : String(e)
+    }
   } finally {
-    creating.value = false
+    if (startScopeGen === scopeGen) {
+      creating.value = false
+    }
   }
 }
 
 async function removeForward(id: string) {
-  if (isSuperAdmin.value) {
-    await api.delete(`/platform/port-forwards/${encodeURIComponent(id)}`)
-  } else {
-    await getPlatformAdapter().forwards.remove(id)
-  }
+  const startScopeGen = scopeGen
+  const idx = forwards.value.findIndex((f) => f.id === id)
+  if (idx < 0) return
+  const removed = forwards.value[idx]
   forwards.value = forwards.value.filter((f) => f.id !== id)
+  error.value = ''
+  try {
+    if (isSuperAdmin.value) {
+      await api.delete(`/platform/port-forwards/${encodeURIComponent(id)}`)
+    } else {
+      const res = await getPlatformAdapter().forwards.remove(id)
+      if (res && typeof res === 'object' && 'ok' in res && (res as { ok?: boolean }).ok === false) {
+        throw new Error((res as { error?: string }).error || 'Failed to remove port forward')
+      }
+      if (startScopeGen === scopeGen && isTauriRuntime()) {
+        setCachedResource(FORWARDS_CACHE_KEY, forwards.value)
+      }
+    }
+  } catch (e) {
+    if (startScopeGen === scopeGen) {
+      if (!forwards.value.some((f) => f.id === removed.id)) {
+        const next = [...forwards.value]
+        next.splice(Math.min(idx, next.length), 0, removed)
+        forwards.value = next
+      }
+      error.value = e instanceof Error ? e.message : String(e)
+    }
+  }
 }
 
 async function openInBrowser(url: string) {
@@ -304,10 +361,20 @@ async function openInBrowser(url: string) {
 }
 
 watch([() => props.userId, () => props.agentId, isSuperAdmin], () => {
+  scopeGen += 1
   void loadForwards()
 })
 
+onActivated(() => {
+  if (!hasBeenDeactivated) return
+  void loadForwards(true)
+})
+
+onDeactivated(() => {
+  hasBeenDeactivated = true
+})
+
 onMounted(() => {
-  void loadForwards()
+  void loadForwards(Boolean(cachedForwards))
 })
 </script>

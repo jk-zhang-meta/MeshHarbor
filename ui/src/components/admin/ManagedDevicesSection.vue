@@ -223,7 +223,6 @@ async function confirm() {
     error.value = status === 404 || status === 409 || status === 410 ? 'stale' : 'actionFailed'
   } finally {
     if (current()) {
-      data.value = undefined
       saving.value = false
       cancel()
     }

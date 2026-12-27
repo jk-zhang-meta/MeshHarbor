@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import { onBeforeUnmount, onMounted, ref, toValue, watch, type MaybeRefOrGetter, type Ref } from 'vue'
+import {
+  onActivated,
+  onBeforeUnmount,
+  onDeactivated,
+  onMounted,
+  ref,
+  toValue,
+  watch,
+  type MaybeRefOrGetter,
+  type Ref,
+} from 'vue'
 
 /**
  * Visibility- and condition-gated wall-clock ref (`Date.now()`).
@@ -20,9 +30,10 @@ export function useVisibleClock(
   let timer: ReturnType<typeof setInterval> | null = null
   let mounted = false
   let disposed = false
+  let deactivated = false
 
   const isEnabled = () => (enabled === undefined ? true : Boolean(toValue(enabled)))
-  const isHidden = () => typeof document !== 'undefined' && document.hidden
+  const isHidden = () => deactivated || (typeof document !== 'undefined' && document.hidden)
 
   const stopTimer = () => {
     if (timer !== null) {
@@ -69,6 +80,23 @@ export function useVisibleClock(
 
   onMounted(() => {
     mounted = true
+    deactivated = false
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+    sync(true)
+  })
+
+  onDeactivated(() => {
+    deactivated = true
+    stopTimer()
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  })
+
+  onActivated(() => {
+    deactivated = false
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilityChange)
     }
@@ -78,6 +106,7 @@ export function useVisibleClock(
   onBeforeUnmount(() => {
     disposed = true
     mounted = false
+    deactivated = true
     stopTimer()
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', onVisibilityChange)

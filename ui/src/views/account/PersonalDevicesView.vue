@@ -47,7 +47,7 @@
       </v-row>
       <p class="text-body-2 my-3">{{ $t('mh.mine.countNote') }}</p>
       <h2 class="text-h6 mt-4">{{ $t('mh.mine.ownedTable') }}</h2>
-      <v-progress-linear v-if="loading" indeterminate />
+      <v-progress-linear v-if="showLoadingBar" indeterminate />
       <v-table data-testid="owned-devices-table">
         <thead>
           <tr>
@@ -195,6 +195,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import { usePolling } from '@/composables/usePolling'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import { useAuthStore } from '@/stores/auth'
 import { appOrigin } from '@/utils/deployment'
 import {
@@ -236,10 +238,13 @@ interface Summary {
 }
 type PersonalTab = 'devices' | 'shares'
 
+defineOptions({ name: 'PersonalDevicesView' })
+
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const { t } = useI18n()
+const { isActive, onActivate } = useViewActive()
 
 function resolveTab(): PersonalTab {
   return route.name === 'device-shares' || route.query.tab === 'shares' ? 'shares' : 'devices'
@@ -249,6 +254,7 @@ const activeTab = ref<PersonalTab>(resolveTab())
 watch(
   () => [route.name, route.query.tab] as const,
   () => {
+    if (!isActive.value) return
     activeTab.value = resolveTab()
   },
 )
@@ -280,6 +286,7 @@ const page = ref(1)
 const owned = ref<OwnedPage | null>(null)
 const summary = ref<Summary | null>(null)
 const loading = ref(false)
+const showLoadingBar = useDelayedBusy(loading)
 const error = ref('')
 const copiedKey = ref('')
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
@@ -376,6 +383,8 @@ async function load() {
     if (alive && attempt === generation && auth.user?.id === user) loading.value = false
   }
 }
+let dirtyWhileInactive = false
+
 watch(
   () => auth.user?.id,
   () => {
@@ -384,12 +393,29 @@ watch(
     summary.value = null
     error.value = ''
     if (page.value !== 1) page.value = 1
-    else void load()
+    if (!isActive.value) {
+      dirtyWhileInactive = true
+      loading.value = false
+      return
+    }
+    dirtyWhileInactive = false
+    void load()
   },
   { immediate: true },
 )
 watch(page, () => {
+  if (!isActive.value) {
+    dirtyWhileInactive = true
+    return
+  }
   void load()
+})
+onActivate(() => {
+  activeTab.value = resolveTab()
+  if (dirtyWhileInactive) {
+    dirtyWhileInactive = false
+    void load()
+  }
 })
 usePolling(() => load(), 30_000, { immediate: false })
 onBeforeUnmount(() => {

@@ -88,7 +88,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { LocalVpnConnectionRow } from '@/platform'
 
@@ -130,17 +130,38 @@ function updateHeight() {
   }
 }
 
+let resizeAttached = false
+
+function attachResizeListener() {
+  if (typeof window !== 'undefined' && !resizeAttached) {
+    window.addEventListener('resize', updateHeight, { passive: true })
+    resizeAttached = true
+  }
+}
+
+function detachResizeListener() {
+  if (typeof window !== 'undefined' && resizeAttached) {
+    window.removeEventListener('resize', updateHeight)
+    resizeAttached = false
+  }
+}
+
 onMounted(() => {
   updateHeight()
-  if (typeof window !== 'undefined') {
-    window.addEventListener('resize', updateHeight, { passive: true })
-  }
+  attachResizeListener()
+})
+
+onActivated(() => {
+  attachResizeListener()
+  updateHeight()
+})
+
+onDeactivated(() => {
+  detachResizeListener()
 })
 
 onBeforeUnmount(() => {
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('resize', updateHeight)
-  }
+  detachResizeListener()
 })
 
 watch(

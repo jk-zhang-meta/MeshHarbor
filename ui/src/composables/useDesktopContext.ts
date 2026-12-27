@@ -2,6 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 import { computed, ref } from 'vue'
 import { currentBuildTarget, isTauriRuntime } from '@/platform'
+import { resetKeepAliveViews } from '@/composables/useKeepAliveState'
 
 export interface DesktopStatusReport {
   enrolled?: boolean
@@ -183,8 +184,23 @@ let statusSeq = 0
 let deviceViewSeq = 0
 let devicesSeq = 0
 let meshSeq = 0
+let statusInFlight: { promise: Promise<void>; epoch: number } | null = null
+let deviceViewInFlight: { promise: Promise<DesktopDeviceView | null>; epoch: number } | null = null
+let devicesInFlight: { promise: Promise<DesktopDeviceItem[]>; epoch: number } | null = null
+let meshInFlight: { promise: Promise<DesktopMeshView | null>; epoch: number } | null = null
+let lastStatusAt = -Infinity
+let lastDevicesAt = -Infinity
+let lastMeshAt = -Infinity
 let initialized = false
 let listenersInstalled = false
+
+const DESKTOP_SWR_FRESH_MS = 3_000
+
+function monotonicNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now()
+}
 
 /**
  * Deterministically purge all cached account/device/peer state and fence every
@@ -196,6 +212,14 @@ export function clearDesktopAccountCaches(nextAuthEpoch?: number | null): void {
   deviceViewSeq += 1
   devicesSeq += 1
   meshSeq += 1
+  statusInFlight = null
+  deviceViewInFlight = null
+  devicesInFlight = null
+  meshInFlight = null
+  lastStatusAt = -Infinity
+  lastDevicesAt = -Infinity
+  lastMeshAt = -Infinity
+  resetKeepAliveViews()
   if (typeof nextAuthEpoch === 'number' && Number.isFinite(nextAuthEpoch) && nextAuthEpoch > 0) {
     const clean = Math.trunc(nextAuthEpoch)
     observedAuthEpoch = observedAuthEpoch === null ? clean : Math.max(observedAuthEpoch, clean)
@@ -305,51 +329,64 @@ function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
   return out
 }
 
-export async function refreshDesktopStatus(): Promise<void> {
+export async function refreshDesktopStatus(opts?: { force?: boolean }): Promise<void> {
   if (!isTauriRuntime()) return
   ensureAccountResetListeners()
   const startEpoch = contextEpoch.value
+  if (!opts?.force) {
+    if (statusInFlight && statusInFlight.epoch === startEpoch) return statusInFlight.promise
+    if (status.value && monotonicNow() - lastStatusAt < DESKTOP_SWR_FRESH_MS) return
+  }
   const reqSeq = ++statusSeq
   loadingStatus.value = true
-  try {
-    const [st, acct, view] = await Promise.allSettled([
-      invokeDesktop<DesktopStatusReport>('cmd_status'),
-      invokeDesktop<DesktopAccountState>('cmd_account_state'),
-      invokeDesktop<DesktopDeviceView>('cmd_device_view'),
-    ])
-    if (contextEpoch.value !== startEpoch || reqSeq !== statusSeq) return
+  const run = (async () => {
+    try {
+      const [st, acct, view] = await Promise.allSettled([
+        invokeDesktop<DesktopStatusReport>('cmd_status'),
+        invokeDesktop<DesktopAccountState>('cmd_account_state'),
+        invokeDesktop<DesktopDeviceView>('cmd_device_view'),
+      ])
+      if (contextEpoch.value !== startEpoch || reqSeq !== statusSeq) return
 
-    if (acct.status === 'fulfilled' && acct.value) {
-      const incoming =
-        typeof acct.value.auth_epoch === 'number' && Number.isFinite(acct.value.auth_epoch)
-          ? Math.trunc(acct.value.auth_epoch)
-          : null
-      if (incoming !== null && observedAuthEpoch !== null && incoming < observedAuthEpoch) {
-        return
-      }
-      if (incoming !== null && observedAuthEpoch !== null && incoming > observedAuthEpoch) {
-        // Account epoch advanced while main window was live (e.g. tray profile switch).
-        // Discard concurrent `st`/`view` from the prior epoch and refetch under the new fence.
-        clearDesktopAccountCaches(incoming)
+      if (acct.status === 'fulfilled' && acct.value) {
+        const incoming =
+          typeof acct.value.auth_epoch === 'number' && Number.isFinite(acct.value.auth_epoch)
+            ? Math.trunc(acct.value.auth_epoch)
+            : null
+        if (incoming !== null && observedAuthEpoch !== null && incoming < observedAuthEpoch) {
+          return
+        }
+        if (incoming !== null && observedAuthEpoch !== null && incoming > observedAuthEpoch) {
+          // Account epoch advanced while main window was live (e.g. tray profile switch).
+          // Discard concurrent `st`/`view` from the prior epoch and refetch under the new fence.
+          clearDesktopAccountCaches(incoming)
+          accountState.value = acct.value
+          void refreshDesktopStatus({ force: true }).then(() => refreshDesktopDevices({ force: true }))
+          return
+        }
+        if (incoming !== null) {
+          observedAuthEpoch = incoming
+        }
         accountState.value = acct.value
-        void refreshDesktopStatus().then(() => refreshDesktopDevices())
-        return
+      } else if (acct.status === 'rejected') {
+        accountState.value = null
       }
-      if (incoming !== null) {
-        observedAuthEpoch = incoming
+      if (st.status === 'fulfilled' && st.value) status.value = st.value
+      else if (st.status === 'rejected') status.value = null
+      if (view.status === 'fulfilled' && view.value) deviceView.value = view.value
+      else if (view.status === 'rejected') deviceView.value = null
+      lastStatusAt = monotonicNow()
+    } finally {
+      if (contextEpoch.value === startEpoch && reqSeq === statusSeq) {
+        loadingStatus.value = false
       }
-      accountState.value = acct.value
-    } else if (acct.status === 'rejected') {
-      accountState.value = null
     }
-    if (st.status === 'fulfilled' && st.value) status.value = st.value
-    else if (st.status === 'rejected') status.value = null
-    if (view.status === 'fulfilled' && view.value) deviceView.value = view.value
-    else if (view.status === 'rejected') deviceView.value = null
+  })()
+  statusInFlight = { promise: run, epoch: startEpoch }
+  try {
+    await run
   } finally {
-    if (contextEpoch.value === startEpoch && reqSeq === statusSeq) {
-      loadingStatus.value = false
-    }
+    if (statusInFlight?.promise === run) statusInFlight = null
   }
 }
 
@@ -361,80 +398,119 @@ export async function refreshDesktopDeviceView(): Promise<DesktopDeviceView | nu
   if (!isTauriRuntime()) return null
   ensureAccountResetListeners()
   const startEpoch = contextEpoch.value
+  if (deviceViewInFlight && deviceViewInFlight.epoch === startEpoch) {
+    return deviceViewInFlight.promise
+  }
   const reqSeq = ++deviceViewSeq
+  const run = (async (): Promise<DesktopDeviceView | null> => {
+    try {
+      const view = await invokeDesktop<DesktopDeviceView>('cmd_device_view')
+      if (contextEpoch.value !== startEpoch || reqSeq !== deviceViewSeq) return null
+      if (view) deviceView.value = view
+      return deviceView.value
+    } catch {
+      return deviceView.value
+    }
+  })()
+  deviceViewInFlight = { promise: run, epoch: startEpoch }
   try {
-    const view = await invokeDesktop<DesktopDeviceView>('cmd_device_view')
-    if (contextEpoch.value !== startEpoch || reqSeq !== deviceViewSeq) return null
-    if (view) deviceView.value = view
-    return deviceView.value
-  } catch {
-    return deviceView.value
+    return await run
+  } finally {
+    if (deviceViewInFlight?.promise === run) deviceViewInFlight = null
   }
 }
 
-export async function refreshDesktopDevices(): Promise<DesktopDeviceItem[]> {
+export async function refreshDesktopDevices(opts?: { force?: boolean }): Promise<DesktopDeviceItem[]> {
   if (!isTauriRuntime()) return []
   ensureAccountResetListeners()
   const startEpoch = contextEpoch.value
+  if (!opts?.force) {
+    if (devicesInFlight && devicesInFlight.epoch === startEpoch) return devicesInFlight.promise
+    if (devices.value.length > 0 && monotonicNow() - lastDevicesAt < DESKTOP_SWR_FRESH_MS) {
+      return devices.value
+    }
+  }
   const reqSeq = ++devicesSeq
   loadingDevices.value = true
-  try {
-    let list: DesktopDeviceItem[] = []
+  const run = (async (): Promise<DesktopDeviceItem[]> => {
     try {
-      const page = await invokeDesktop<unknown>('cmd_devices', { page: 1, perPage: 100 })
-      if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
-      list = normalizeDevices(page)
-    } catch {
-      if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
-    }
-    if (list.length === 0) {
+      let list: DesktopDeviceItem[] = []
       try {
-        const owned = await invokeDesktop<unknown>('cmd_owned_account_devices')
+        const page = await invokeDesktop<unknown>('cmd_devices', { page: 1, perPage: 100 })
         if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
-        list = normalizeDevices(owned)
+        list = normalizeDevices(page)
       } catch {
         if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
       }
+      if (list.length === 0) {
+        try {
+          const owned = await invokeDesktop<unknown>('cmd_owned_account_devices')
+          if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
+          list = normalizeDevices(owned)
+        } catch {
+          if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
+        }
+      }
+      if (list.length === 0 && deviceView.value?.peers?.length) {
+        list = deviceView.value.peers
+          .filter((p) => p.node_id || p.name)
+          .map((p, idx) => ({
+            id: p.node_id || `peer-${idx}`,
+            name: p.name || p.overlay_ip || `Peer ${idx + 1}`,
+            is_online: Boolean(p.online),
+            presence: p.online ? 'online' : 'offline',
+            overlay_ip: p.overlay_ip ?? null,
+          }))
+      }
+      if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
+      devices.value = list
+      lastDevicesAt = monotonicNow()
+      return list
+    } finally {
+      if (contextEpoch.value === startEpoch && reqSeq === devicesSeq) {
+        loadingDevices.value = false
+      }
     }
-    if (list.length === 0 && deviceView.value?.peers?.length) {
-      list = deviceView.value.peers
-        .filter((p) => p.node_id || p.name)
-        .map((p, idx) => ({
-          id: p.node_id || `peer-${idx}`,
-          name: p.name || p.overlay_ip || `Peer ${idx + 1}`,
-          is_online: Boolean(p.online),
-          presence: p.online ? 'online' : 'offline',
-          overlay_ip: p.overlay_ip ?? null,
-        }))
-    }
-    if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
-    devices.value = list
-    return list
+  })()
+  devicesInFlight = { promise: run, epoch: startEpoch }
+  try {
+    return await run
   } finally {
-    if (contextEpoch.value === startEpoch && reqSeq === devicesSeq) {
-      loadingDevices.value = false
-    }
+    if (devicesInFlight?.promise === run) devicesInFlight = null
   }
 }
 
-export async function refreshDesktopMesh(): Promise<DesktopMeshView | null> {
+export async function refreshDesktopMesh(opts?: { force?: boolean }): Promise<DesktopMeshView | null> {
   if (!isTauriRuntime()) return null
   ensureAccountResetListeners()
   const startEpoch = contextEpoch.value
+  if (!opts?.force) {
+    if (meshInFlight && meshInFlight.epoch === startEpoch) return meshInFlight.promise
+    if (mesh.value && monotonicNow() - lastMeshAt < DESKTOP_SWR_FRESH_MS) return mesh.value
+  }
   const reqSeq = ++meshSeq
   loadingMesh.value = true
-  try {
-    const res = await invokeDesktop<DesktopMeshView>('cmd_mesh')
-    if (contextEpoch.value !== startEpoch || reqSeq !== meshSeq) return null
-    mesh.value = res ?? null
-    return mesh.value
-  } catch {
-    if (contextEpoch.value !== startEpoch || reqSeq !== meshSeq) return null
-    return mesh.value
-  } finally {
-    if (contextEpoch.value === startEpoch && reqSeq === meshSeq) {
-      loadingMesh.value = false
+  const run = (async (): Promise<DesktopMeshView | null> => {
+    try {
+      const res = await invokeDesktop<DesktopMeshView>('cmd_mesh')
+      if (contextEpoch.value !== startEpoch || reqSeq !== meshSeq) return null
+      mesh.value = res ?? null
+      lastMeshAt = monotonicNow()
+      return mesh.value
+    } catch {
+      if (contextEpoch.value !== startEpoch || reqSeq !== meshSeq) return null
+      return mesh.value
+    } finally {
+      if (contextEpoch.value === startEpoch && reqSeq === meshSeq) {
+        loadingMesh.value = false
+      }
     }
+  })()
+  meshInFlight = { promise: run, epoch: startEpoch }
+  try {
+    return await run
+  } finally {
+    if (meshInFlight?.promise === run) meshInFlight = null
   }
 }
 

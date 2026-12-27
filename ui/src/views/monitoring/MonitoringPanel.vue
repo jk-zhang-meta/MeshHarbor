@@ -54,7 +54,11 @@
       </v-tab>
     </v-tabs>
 
-    <router-view />
+    <router-view v-slot="{ Component }">
+      <KeepAlive :include="MONITORING_KEEP_ALIVE_INCLUDE" :max="4">
+        <component :is="Component" />
+      </KeepAlive>
+    </router-view>
   </v-container>
 </template>
 
@@ -66,6 +70,9 @@ import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { canViewExecAudit, canViewMonitoring } from '@/utils/permissions'
+import { MONITORING_KEEP_ALIVE_INCLUDE } from '@/composables/useKeepAliveState'
+
+defineOptions({ name: 'MonitoringPanel' })
 
 const { t } = useI18n()
 const route = useRoute()

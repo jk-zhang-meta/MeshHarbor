@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import { onMounted, onUnmounted } from 'vue'
+import { onActivated, onDeactivated, onMounted, onUnmounted } from 'vue'
 
 export interface UsePollingOptions {
   /** Run `fn` immediately when started (default `true`). Pass `false` when the
@@ -49,13 +49,15 @@ export function usePolling(
   let activeController: AbortController | null = null
   let enabled = false
   let disposed = false
+  let deactivated = false
+  let resumeOnActivate = false
   let inFlight = false
   let dirty = false
   let runGen = 0
   let lastRunAt = -Infinity
   let listenersAttached = false
 
-  const isHidden = () => typeof document !== 'undefined' && document.hidden
+  const isHidden = () => deactivated || (typeof document !== 'undefined' && document.hidden)
 
   const clearTimer = () => {
     if (timer !== null) {
@@ -212,6 +214,11 @@ export function usePolling(
 
   const start = () => {
     if (disposed) return
+    if (deactivated) {
+      resumeOnActivate = true
+      dirty = true
+      return
+    }
     stop()
     enabled = true
     attachListeners()
@@ -230,10 +237,35 @@ export function usePolling(
   }
 
   onMounted(() => {
+    deactivated = false
     start()
+  })
+  onDeactivated(() => {
+    deactivated = true
+    resumeOnActivate = enabled
+    if (enabled) {
+      stop()
+    }
+  })
+  onActivated(() => {
+    deactivated = false
+    if (!resumeOnActivate || disposed) return
+    resumeOnActivate = false
+    enabled = true
+    attachListeners()
+    const elapsed = monotonicNow() - lastRunAt
+    if (typeof document !== 'undefined' && document.hidden) {
+      dirty = true
+    } else if (dirty || elapsed < 0 || elapsed >= ms) {
+      void run()
+    } else {
+      scheduleNext(ms - elapsed)
+    }
   })
   onUnmounted(() => {
     disposed = true
+    deactivated = true
+    resumeOnActivate = false
     stop()
   })
 

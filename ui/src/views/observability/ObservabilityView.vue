@@ -91,7 +91,7 @@
         </v-col>
       </v-row>
 
-      <v-row v-if="selectedRegion" class="mt-1">
+      <v-row v-if="selectedRegion && chartsReady" class="mt-1">
         <v-col cols="12" md="6">
           <v-card>
             <v-card-title class="text-subtitle-1">
@@ -217,7 +217,7 @@
         </v-table>
       </v-card>
 
-      <v-row v-if="selectedOrg" class="mt-1">
+      <v-row v-if="selectedOrg && chartsReady" class="mt-1">
         <v-col cols="12" md="6">
           <v-card>
             <v-card-title class="text-subtitle-1">
@@ -242,6 +242,7 @@
             <v-card-title class="text-subtitle-1">{{ t('mh.obs.sessions.connections') }}</v-card-title>
             <v-card-text>
               <time-series-chart
+                v-if="chartsReady"
                 :points="users?.series ?? []"
                 :series="sessionSeries"
                 area
@@ -277,7 +278,7 @@
           {{ t('mh.obs.people.subtitle') }}
         </v-card-subtitle>
         <v-card-text>
-          <usage-panel scope="platform" :range="range" />
+          <usage-panel v-if="chartsReady" scope="platform" :range="range" />
         </v-card-text>
       </v-card>
     </template>
@@ -297,13 +298,18 @@ import {
   type UsersPayload,
 } from '@/stores/stats'
 import { usePolling } from '@/composables/usePolling'
+import { useDeferredMount, useViewActive } from '@/composables/useKeepAliveState'
 import TimeSeriesChart from '@/components/stats/TimeSeriesChart.vue'
 import UsagePanel from '@/components/stats/UsagePanel.vue'
 import RangePicker, { type StatsRange } from '@/components/stats/RangePicker.vue'
 
+defineOptions({ name: 'ObservabilityView' })
+
 const { t, te } = useI18n()
 const authStore = useAuthStore()
 const statsStore = useStatsStore()
+const { isActive, onActivate } = useViewActive()
+const chartsReady = useDeferredMount({ frames: 1 })
 
 const isPlatformAdmin = computed(() => authStore.user?.is_platform_admin === true)
 
@@ -396,13 +402,25 @@ const regionCards = computed<RegionCard[]>(() => {
   })
 })
 
+let dirtyRelayHistory = false
+let dirtySummary = false
+
+async function fetchSelectedRegionHistory() {
+  if (!isPlatformAdmin.value || !selectedRegion.value) return
+  dirtyRelayHistory = false
+  history.value = await statsStore
+    .fetchRelayHistory(selectedRegion.value, range.value)
+    .catch(() => null)
+}
+
 watch(
   [selectedRegion, range, isPlatformAdmin],
   async () => {
-    if (!isPlatformAdmin.value || !selectedRegion.value) return
-    history.value = await statsStore
-      .fetchRelayHistory(selectedRegion.value, range.value)
-      .catch(() => null)
+    if (!isActive.value) {
+      dirtyRelayHistory = true
+      return
+    }
+    await fetchSelectedRegionHistory()
   },
   { immediate: true },
 )
@@ -434,28 +452,42 @@ const fleetMeters = computed(() =>
     }),
 )
 
+async function fetchSummaryBlocks() {
+  if (!isPlatformAdmin.value) return
+  dirtySummary = false
+  let failed = false
+  orgs.value = await statsStore.fetchOrgs().catch(() => {
+    failed = true
+    return null
+  })
+  relayUsage.value = await statsStore.fetchCost(range.value).catch(() => {
+    failed = true
+    return null
+  })
+  users.value = await statsStore.fetchUsers(range.value).catch(() => {
+    failed = true
+    return null
+  })
+  loadError.value = failed
+  if (selectedOrg.value) await selectOrg(selectedOrg.value)
+}
+
 watch(
   [isPlatformAdmin, range],
   async () => {
-    if (!isPlatformAdmin.value) return
-    let failed = false
-    orgs.value = await statsStore.fetchOrgs().catch(() => {
-      failed = true
-      return null
-    })
-    relayUsage.value = await statsStore.fetchCost(range.value).catch(() => {
-      failed = true
-      return null
-    })
-    users.value = await statsStore.fetchUsers(range.value).catch(() => {
-      failed = true
-      return null
-    })
-    loadError.value = failed
-    if (selectedOrg.value) await selectOrg(selectedOrg.value)
+    if (!isActive.value) {
+      dirtySummary = true
+      return
+    }
+    await fetchSummaryBlocks()
   },
   { immediate: true },
 )
+
+onActivate(() => {
+  if (dirtyRelayHistory) void fetchSelectedRegionHistory()
+  if (dirtySummary) void fetchSummaryBlocks()
+})
 
 interface OrgRow {
   id: string

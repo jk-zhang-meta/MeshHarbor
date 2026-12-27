@@ -3,6 +3,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api } from '@/api/client'
+import { currentPlatformView } from '@/api/platformView'
 
 interface Tenant {
   id: string
@@ -34,6 +35,25 @@ export const useTenantStore = defineStore('tenant', () => {
    *  the second is the one a gate needs. */
   const myPermissionsTenantId = ref<string | null>(null)
   let membershipInFlight: Promise<void> | null = null
+  let fetchGen = 0
+  let tenantsInFlight: { promise: Promise<void>; gen: number; viewKey: string } | null = null
+
+  function currentViewKey(): string {
+    const view = currentPlatformView()
+    return view ? `${view.userId}:${view.tenantId}:${view.trusted ? 1 : 0}` : 'personal'
+  }
+
+  function reset() {
+    fetchGen += 1
+    tenantsInFlight = null
+    membershipInFlight = null
+    tenants.value = []
+    current.value = null
+    loading.value = false
+    myPermissions.value = null
+    isOwner.value = false
+    myPermissionsTenantId.value = null
+  }
 
   /**
    * Load the caller's own membership for `tenantId`. Resets to the
@@ -105,15 +125,32 @@ export const useTenantStore = defineStore('tenant', () => {
   }
 
   async function fetchTenants() {
+    const viewKey = currentViewKey()
+    if (tenantsInFlight && tenantsInFlight.gen === fetchGen && tenantsInFlight.viewKey === viewKey) {
+      return tenantsInFlight.promise
+    }
+    const myGen = ++fetchGen
     loading.value = true
-    try {
-      tenants.value = await api.get<Tenant[]>('/tenant')
-      if (!current.value && tenants.value.length > 0) {
-        const stored = readStoredTenantId()
-        current.value = tenants.value.find((t) => t.id === stored) ?? tenants.value[0]!
+    const run = (async () => {
+      try {
+        const list = await api.get<Tenant[]>('/tenant')
+        if (myGen !== fetchGen || currentViewKey() !== viewKey) return
+        tenants.value = list
+        if (!current.value && tenants.value.length > 0) {
+          const stored = readStoredTenantId()
+          current.value = tenants.value.find((t) => t.id === stored) ?? tenants.value[0]!
+        }
+      } finally {
+        if (myGen === fetchGen) {
+          loading.value = false
+        }
       }
+    })()
+    tenantsInFlight = { promise: run, gen: myGen, viewKey }
+    try {
+      await run
     } finally {
-      loading.value = false
+      if (tenantsInFlight?.promise === run) tenantsInFlight = null
     }
   }
 
@@ -142,5 +179,6 @@ export const useTenantStore = defineStore('tenant', () => {
     ensureMyMembership,
     createTenant,
     setCurrent,
+    reset,
   }
 })

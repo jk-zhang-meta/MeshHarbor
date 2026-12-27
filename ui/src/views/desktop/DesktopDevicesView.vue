@@ -93,7 +93,13 @@
 
     <!-- Clean Responsive Device List (Zero Horizontal Overflow — secondary info lives in Inspector Drawer) -->
     <v-card variant="outlined" rounded="lg" class="ddv-list-card">
-      <v-progress-linear v-if="loadingDevices" indeterminate color="primary" />
+      <v-progress-linear
+        v-if="showInitialLoading || showRefreshBar"
+        indeterminate
+        color="primary"
+        :height="showInitialLoading ? 3 : 2"
+        :class="{ 'ddv-refresh-bar': showRefreshBar && !showInitialLoading }"
+      />
       <div v-if="filteredDevices.length > 0" class="ddv-list" data-testid="desktop-devices-table">
         <div
           v-for="dev in filteredDevices"
@@ -227,6 +233,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import {
   invokeDesktop,
   refreshDesktopDevices,
@@ -238,6 +246,8 @@ import {
 import { formatDisplayVersion } from '@/utils/format'
 import DesktopMeshGlobeCard from '@/components/desktop/DesktopMeshGlobeCard.vue'
 import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInspectorDrawer.vue'
+
+defineOptions({ name: 'DesktopDevicesView' })
 
 interface LivePingSample {
   rttMs: number | null
@@ -255,10 +265,15 @@ interface ResolvedPeerLatency {
 const LIVE_PING_FRESH_MS = 45_000
 const PEER_POLL_MS = 4_000
 const AUTO_PING_SWEEP_MS = 12_000
+const STALE_REFRESH_MS = 10_000
 
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
+const { isActive, onActivate, onDeactivate } = useViewActive()
 const { devices, deviceView, mesh, contextEpoch, loadingDevices, isSignedIn, desktopTenantId } = useDesktopContext()
+
+const showInitialLoading = useDelayedBusy(() => loadingDevices.value && devices.value.length === 0, 150)
+const showRefreshBar = useDelayedBusy(() => loadingDevices.value && devices.value.length > 0, 250)
 
 const viewMode = ref<'list' | 'map'>('list')
 const search = ref('')
@@ -272,6 +287,9 @@ const livePings = reactive<Record<string, LivePingSample>>({})
 const probingIds = reactive<Record<string, boolean>>({})
 
 let unmounted = false
+let deactivated = false
+let dirty = false
+let lastRefreshAt = 0
 let sweepInFlight = false
 let peerPollTimer: ReturnType<typeof setInterval> | null = null
 let pingSweepTimer: ReturnType<typeof setInterval> | null = null
@@ -402,7 +420,7 @@ function pingTooltip(dev: DesktopDeviceItem): string {
 }
 
 async function pingOne(dev: DesktopDeviceItem): Promise<void> {
-  if (!dev.is_online || dev.is_self || !dev.overlay_ip || probingIds[dev.id]) return
+  if (!dev.is_online || dev.is_self || !dev.overlay_ip || probingIds[dev.id] || deactivated || !isActive.value) return
   const startEpoch = contextEpoch.value
   probingIds[dev.id] = true
   try {
@@ -410,11 +428,11 @@ async function pingOne(dev: DesktopDeviceItem): Promise<void> {
       target: dev.overlay_ip,
       timeoutMs: 2500,
     })
-    if (unmounted || contextEpoch.value !== startEpoch) return
+    if (unmounted || deactivated || !isActive.value || contextEpoch.value !== startEpoch) return
     const rtt = typeof res?.rtt_ms === 'number' && Number.isFinite(res.rtt_ms) ? res.rtt_ms : null
     livePings[dev.id] = { rttMs: rtt, failed: rtt == null, at: Date.now() }
   } catch {
-    if (unmounted || contextEpoch.value !== startEpoch) return
+    if (unmounted || deactivated || !isActive.value || contextEpoch.value !== startEpoch) return
     const prev = livePings[dev.id]
     livePings[dev.id] = {
       rttMs: prev && Date.now() - prev.at <= LIVE_PING_FRESH_MS ? prev.rttMs : null,
@@ -427,7 +445,7 @@ async function pingOne(dev: DesktopDeviceItem): Promise<void> {
 }
 
 async function pingAllOnline(userTriggered = false): Promise<void> {
-  if (unmounted || sweepInFlight) return
+  if (unmounted || deactivated || !isActive.value || sweepInFlight) return
   if (!userTriggered && typeof document !== 'undefined' && document.hidden) return
   const targets = devices.value.filter((d) => d.is_online && !d.is_self && Boolean(d.overlay_ip))
   if (targets.length === 0) return
@@ -439,7 +457,7 @@ async function pingAllOnline(userTriggered = false): Promise<void> {
   let cursor = 0
   try {
     const workers = Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
-      while (!unmounted && contextEpoch.value === startEpoch) {
+      while (!unmounted && !deactivated && isActive.value && contextEpoch.value === startEpoch) {
         const idx = cursor++
         if (idx >= targets.length) break
         await pingOne(targets[idx])
@@ -488,9 +506,13 @@ function openInspector(dev: DesktopDeviceItem) {
 }
 
 async function reload() {
+  dirty = false
+  lastRefreshAt = Date.now()
   error.value = ''
   await Promise.allSettled([refreshDesktopDevices(), refreshDesktopMesh(), refreshDesktopDeviceView()])
-  void pingAllOnline(false)
+  if (!unmounted && !deactivated && isActive.value) {
+    void pingAllOnline(false)
+  }
 }
 
 async function openRemote(dev: DesktopDeviceItem) {
@@ -520,31 +542,66 @@ watch(contextEpoch, () => {
   for (const k of Object.keys(probingIds)) delete probingIds[k]
   inspectorOpen.value = false
   inspectedDeviceId.value = null
-  void reload()
+  if (isActive.value) {
+    dirty = false
+    void reload()
+  } else {
+    dirty = true
+  }
+})
+
+function startTimers() {
+  if (peerPollTimer === null) {
+    peerPollTimer = setInterval(() => {
+      if (deactivated || !isActive.value) return
+      if (typeof document !== 'undefined' && document.hidden) return
+      void refreshDesktopDeviceView()
+    }, PEER_POLL_MS)
+  }
+  if (pingSweepTimer === null) {
+    pingSweepTimer = setInterval(() => {
+      if (deactivated || !isActive.value) return
+      if (typeof document !== 'undefined' && document.hidden) return
+      void pingAllOnline(false)
+    }, AUTO_PING_SWEEP_MS)
+  }
+}
+
+function stopTimers() {
+  if (peerPollTimer !== null) {
+    clearInterval(peerPollTimer)
+    peerPollTimer = null
+  }
+  if (pingSweepTimer !== null) {
+    clearInterval(pingSweepTimer)
+    pingSweepTimer = null
+  }
+}
+
+onActivate(() => {
+  deactivated = false
+  startTimers()
+  if (dirty || Date.now() - lastRefreshAt > STALE_REFRESH_MS) {
+    dirty = false
+    void reload()
+  }
+})
+
+onDeactivate(() => {
+  deactivated = true
+  stopTimers()
 })
 
 onMounted(() => {
+  deactivated = false
   void reload()
-  peerPollTimer = setInterval(() => {
-    if (typeof document !== 'undefined' && document.hidden) return
-    void refreshDesktopDeviceView()
-  }, PEER_POLL_MS)
-  pingSweepTimer = setInterval(() => {
-    if (typeof document !== 'undefined' && document.hidden) return
-    void pingAllOnline(false)
-  }, AUTO_PING_SWEEP_MS)
+  startTimers()
 })
 
 onBeforeUnmount(() => {
   unmounted = true
-  if (peerPollTimer) {
-    clearInterval(peerPollTimer)
-    peerPollTimer = null
-  }
-  if (pingSweepTimer) {
-    clearInterval(pingSweepTimer)
-    pingSweepTimer = null
-  }
+  deactivated = true
+  stopTimers()
 })
 </script>
 
@@ -557,6 +614,9 @@ onBeforeUnmount(() => {
 }
 .ddv-list-card {
   overflow: hidden;
+}
+.ddv-refresh-bar {
+  opacity: 0.55;
 }
 .ddv-row {
   display: flex;

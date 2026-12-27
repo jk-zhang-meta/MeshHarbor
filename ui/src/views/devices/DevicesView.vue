@@ -208,6 +208,7 @@ import ManagedDevicesSection from '@/components/admin/ManagedDevicesSection.vue'
 import DeviceHubDrawer, { type DeviceHubTarget } from '@/components/devices/DeviceHubDrawer.vue'
 import SshTerminalDrawer from '@/components/ssh/SshTerminalDrawer.vue'
 import { currentPlatformView } from '@/api/platformView'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import { getPlatformAdapter, isSuperAdminBuildEnabled } from '@/platform'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
@@ -221,6 +222,8 @@ import {
   type DeviceClass,
 } from '@/utils/deviceTags'
 
+defineOptions({ name: 'DevicesView' })
+
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
@@ -228,6 +231,7 @@ const auth = useAuthStore()
 const tenantStore = useTenantStore()
 const agentStore = useAgentStore()
 const deviceStore = useDeviceStore()
+const { isActive, onActivate } = useViewActive()
 
 const showSuperAdminScopeBar = computed(
   () => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace,
@@ -256,13 +260,18 @@ const scopeAgentId = ref<string | null>(
   resolveScopeAgentFromQuery(route.query as Record<string, unknown>),
 )
 
+function syncScopeFromRoute(q: Record<string, unknown>) {
+  const nextUser = resolveScopeUserFromQuery(q)
+  if (nextUser !== scopeUserId.value) scopeUserId.value = nextUser
+  const nextAgent = resolveScopeAgentFromQuery(q)
+  if (nextAgent !== scopeAgentId.value) scopeAgentId.value = nextAgent
+}
+
 watch(
   () => route.query,
   (q) => {
-    const nextUser = resolveScopeUserFromQuery(q as Record<string, unknown>)
-    if (nextUser !== scopeUserId.value) scopeUserId.value = nextUser
-    const nextAgent = resolveScopeAgentFromQuery(q as Record<string, unknown>)
-    if (nextAgent !== scopeAgentId.value) scopeAgentId.value = nextAgent
+    if (!isActive.value) return
+    syncScopeFromRoute(q as Record<string, unknown>)
   },
 )
 
@@ -479,20 +488,30 @@ const activeTab = computed(() => {
   return 'fleet'
 })
 
+function redirectLegacySharingTab(tab: unknown, tid: string) {
+  if (!tid) return
+  if (tab === 'shares' || tab === 'temporary') {
+    const nextQuery = { ...route.query }
+    nextQuery.tab = tab === 'temporary' ? 'invitations' : 'shares'
+    void router.replace({ name: 'sharing', params: { tenantId: tid }, query: nextQuery })
+  }
+}
+
 // Legacy deep links to `/tenant/:tid/devices?tab=shares|temporary` redirect
 // cleanly into the dedicated unified Sharing & Invitations module.
 watch(
   [() => route.query.tab, tenantId] as const,
   ([tab, tid]) => {
-    if (!tid) return
-    if (tab === 'shares' || tab === 'temporary') {
-      const nextQuery = { ...route.query }
-      nextQuery.tab = tab === 'temporary' ? 'invitations' : 'shares'
-      void router.replace({ name: 'sharing', params: { tenantId: tid }, query: nextQuery })
-    }
+    if (!isActive.value) return
+    redirectLegacySharingTab(tab, tid)
   },
   { immediate: true },
 )
+
+onActivate(() => {
+  syncScopeFromRoute(route.query as Record<string, unknown>)
+  redirectLegacySharingTab(route.query.tab, tenantId.value)
+})
 
 function selectTab(next: unknown) {
   const query = { ...route.query }

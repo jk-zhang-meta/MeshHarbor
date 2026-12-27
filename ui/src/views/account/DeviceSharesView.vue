@@ -28,7 +28,7 @@
           class="mb-3" data-testid="share-root-warning">{{ $t('mh.shares.sshRootWarning') }}</v-alert>
         <!-- The device's own login accounts, asked of the device itself; or a new one it creates. -->
         <div v-if="needsAccount && deviceId" class="mb-3" data-testid="share-ssh-accounts">
-          <v-progress-linear v-if="accountsLoading" indeterminate class="mb-1" />
+          <v-progress-linear v-if="showAccountsLoadingBar" indeterminate class="mb-1" />
           <div v-if="accounts.length" class="d-flex flex-wrap align-center ga-1">
             <span class="text-caption mr-1">{{ $t('mh.shares.acct.existing') }}</span>
             <v-chip v-for="a in accounts" :key="a.name" size="small" :color="sshAccount.trim() === a.name ? 'primary' : undefined" :data-testid="`share-ssh-account-${a.name}`" @click="sshAccount = a.name">
@@ -76,7 +76,7 @@
       </v-form>
     </v-expansion-panel-text></v-expansion-panel></v-expansion-panels>
     <v-btn class="my-3" :loading="loading" @click="load">{{ $t('common.refresh') }}</v-btn>
-    <v-progress-linear v-if="loading" indeterminate />
+    <v-progress-linear v-if="showLoadingBar" indeterminate />
     <v-table><thead><tr><th>{{ $t('mh.shares.col.device') }}</th><th>{{ $t('mh.shares.col.parties') }}</th><th>{{ $t('mh.shares.col.services') }}</th><th>{{ $t('mh.shares.col.created') }}</th><th>{{ $t('mh.shares.col.expires') }}</th><th>{{ $t('mh.shares.col.state') }}</th><th>{{ $t('mh.shares.col.revoked') }}</th><th>{{ $t('mh.shares.col.actions') }}</th></tr></thead><tbody>
       <tr v-for="s in items" :key="s.id"><td>
         {{ shareDeviceTitle(s) }}
@@ -134,6 +134,8 @@ import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useVisibleClock } from '@/composables/useVisibleClock'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
@@ -141,6 +143,7 @@ import { appOrigin } from '@/utils/deployment'
 import { sharedRemotePermissions, shareLive, shareRecordState, shareLifetime, sharePermanent, SHARE_UNITS, type DeviceShare, type ShareUnit } from '@/utils/deviceShare'
 defineProps<{ embedded?: boolean }>()
 const auth = useAuthStore(), route = useRoute(), { t, te, locale } = useI18n()
+const { isActive, onActivate } = useViewActive()
 const isSuperAdmin = computed(() => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace)
 const scopeUserId = computed<string | null>(() => {
   if (route.query.account_scope === 'guest_only' || route.query.user_id === '__guest__') {
@@ -168,6 +171,7 @@ const direction = ref<'received' | 'sent'>(
 )
 const page = ref(1), total = ref(0)
 const items = ref<DeviceShare[]>([]), loading = ref(false), saving = ref(false), error = ref('')
+const showLoadingBar = useDelayedBusy(loading)
 const now = useVisibleClock(1000, () => items.value.length > 0)
 const deviceId = ref(''), recipientId = ref(''), amount = ref(1), unit = ref<ShareUnit>('days'), desktopView = ref(true), desktopControl = ref(false), files = ref(false), ssh = ref(false), sshAccount = ref('')
 // A recipient's file transfers never run as root/SYSTEM: on a Linux/macOS device they run as a
@@ -183,6 +187,7 @@ const needsAccount = computed(() => ssh.value || (files.value && unixDevice.valu
 const SHARE_ACCOUNT = /^[a-z_][a-z0-9_-]{0,31}$/
 interface LocalAccount { name: string; uid: number; admin: boolean }
 const accounts = ref<LocalAccount[]>([]), accountsLoading = ref(false), accountsError = ref(''), accountNotice = ref('')
+const showAccountsLoadingBar = useDelayedBusy(accountsLoading)
 const newAccount = ref(''), newAdmin = ref(false), creatingAccount = ref(false)
 let accountsGeneration = 0
 /** Ask the device itself for its login accounts, for the device just chosen. */
@@ -354,34 +359,82 @@ async function revoke() {
   } catch (e) { if (alive && identity === identityGeneration && attempt === generation && auth.user?.id === user) { error.value = (e as Error).message; if ((e as { status?: number }).status === 409) { pendingRevoke.value = null; await load() } } }
   finally { if (alive && identity === identityGeneration && auth.user?.id === user) saving.value = false }
 }
+let dirtyWhileInactive = false
+
+function syncDirectionFromRoute() {
+  const dir = route.query.direction
+  const invite = route.query.invite
+  const shareDevice = route.query.share_device
+  if (dir === 'received' || dir === 'sent') {
+    direction.value = dir
+    return
+  }
+  const openingAccountShare = invite === 'account' && !shareDevice
+  direction.value = openingAccountShare ? 'sent' : 'received'
+  if (openingAccountShare) panel.value = 'share'
+}
+
 watch(
   [() => route.query.direction, () => route.query.invite, () => route.query.share_device],
-  ([dir, invite, shareDevice]) => {
-    if (dir === 'received' || dir === 'sent') {
-      direction.value = dir
-      return
-    }
-    const openingAccountShare = invite === 'account' && !shareDevice
-    direction.value = openingAccountShare ? 'sent' : 'received'
-    if (openingAccountShare) panel.value = 'share'
+  () => {
+    if (!isActive.value) return
+    syncDirectionFromRoute()
   },
   { flush: 'sync' },
 )
 watch(direction, () => {
-  closeSsh(); page.value = 1; void load()
+  closeSsh(); page.value = 1
+  if (!isActive.value) {
+    dirtyWhileInactive = true
+    return
+  }
+  void load()
 })
-watch(page, () => { void load() })
+watch(page, () => {
+  if (!isActive.value) {
+    dirtyWhileInactive = true
+    return
+  }
+  void load()
+})
 watch([needsAccount, deviceId], () => { void loadAccounts() })
 // Discard the previous owner's form before even a same-tick submit can use it.
 watch(() => auth.user?.id, () => {
   clearIdentity(); owned.value = []; unconfirmed.value = false
+  if (!isActive.value) {
+    dirtyWhileInactive = true
+    return
+  }
+  dirtyWhileInactive = false
   void load(); void loadOwned(); preselect()
 }, { immediate: true, flush: 'sync' })
 watch([scopeUserId, scopeAgentId, isSuperAdmin], () => {
+  if (!isActive.value) {
+    dirtyWhileInactive = true
+    return
+  }
   page.value = 1
   void load()
   if (isSuperAdmin.value) void loadOwned()
 })
-watch(() => route.query.share_device, () => preselect())
+watch(() => route.query.share_device, () => {
+  if (!isActive.value) return
+  preselect()
+})
+onActivate(() => {
+  const dir = route.query.direction
+  const invite = route.query.invite
+  const shareDevice = route.query.share_device
+  if (dir === 'received' || dir === 'sent' || (invite === 'account' && !shareDevice)) {
+    syncDirectionFromRoute()
+  }
+  preselect()
+  if (dirtyWhileInactive) {
+    dirtyWhileInactive = false
+    page.value = 1
+    void load()
+    void loadOwned()
+  }
+})
 onBeforeUnmount(() => { alive = false; clearIdentity() })
 </script>

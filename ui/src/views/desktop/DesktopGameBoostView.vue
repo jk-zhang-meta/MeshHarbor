@@ -42,13 +42,20 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import { getPlatformAdapter, type VpnGameBoostConfig, type VpnGameProbeRequest } from '@/platform'
+import { usePlatformStore } from '@/stores/platform'
 import VpnGameBoostTab from '@/components/vpn/VpnGameBoostTab.vue'
+
+defineOptions({ name: 'DesktopGameBoostView' })
 
 const { t, locale } = useI18n()
 const isZh = computed(() => String(locale.value).startsWith('zh'))
+const platformStore = usePlatformStore()
+const { onActivate, onDeactivate } = useViewActive()
 
-const proxyNodes = ref<string[]>([])
+const proxyNodes = ref<string[]>(Object.keys(platformStore.localVpnSnapshot?.nodes ?? {}))
+let hasBeenDeactivated = false
 
 const loadGameBoost = () => getPlatformAdapter().localVpn.getGameBoost()
 const saveGameBoost = (cfg: VpnGameBoostConfig) => getPlatformAdapter().localVpn.saveGameBoost(cfg)
@@ -59,13 +66,26 @@ const probeGameBoost = computed(() => {
     : null
 })
 
-onMounted(async () => {
+async function refreshProxyNodes() {
   try {
     const snap = await getPlatformAdapter().localVpn.getSnapshot()
     proxyNodes.value = Object.keys(snap.nodes ?? {})
   } catch {
-    proxyNodes.value = []
+    /* keep existing proxyNodes on transient error */
   }
+}
+
+onActivate(() => {
+  if (!hasBeenDeactivated) return
+  void refreshProxyNodes()
+})
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
+})
+
+onMounted(() => {
+  void refreshProxyNodes()
 })
 </script>
 

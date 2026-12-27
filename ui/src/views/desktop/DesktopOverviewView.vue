@@ -158,11 +158,13 @@
     <!-- SIGNATURE CENTERPIECE: 3D Interactive Earth Globe + Online Devices Split -->
     <div class="dov-hero-split mb-4" data-testid="desktop-overview-globe-split">
       <DesktopMeshGlobeCard
+        v-if="globeReady"
         :height="0"
         :title="tr('全球设备网络', 'Global Device Network')"
         :subtitle="tr('点击地球上的设备节点可查看详情、发起远程桌面或延迟测速', 'Click any device on the globe to inspect, connect, or ping')"
         @select-device="openInspector"
       />
+      <div v-else class="dov-globe-placeholder" aria-hidden="true" />
 
       <!-- Companion Nearby / Online Devices List -->
       <section class="dov-devices-panel" data-testid="desktop-overview-devices-panel">
@@ -298,6 +300,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { getCachedResource } from '@/composables/useAsyncResource'
+import { useDeferredMount, useViewActive } from '@/composables/useKeepAliveState'
 import {
   invokeDesktop,
   refreshDesktopDevices,
@@ -307,14 +311,20 @@ import {
   useDesktopContext,
   type DesktopDeviceItem,
 } from '@/composables/useDesktopContext'
-import { getPlatformAdapter, type LocalVpnSnapshot } from '@/platform'
+import { getPlatformAdapter, isTauriRuntime, type LocalVpnSnapshot } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
 import { formatDisplayVersion } from '@/utils/format'
 import DesktopMeshGlobeCard from '@/components/desktop/DesktopMeshGlobeCard.vue'
 import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInspectorDrawer.vue'
 
+defineOptions({ name: 'DesktopOverviewView' })
+
+const STALE_REFRESH_MS = 10_000
+
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
+const { isActive, onActivate, onDeactivate } = useViewActive()
+const globeReady = useDeferredMount({ frames: 1 })
 
 const { status, deviceView, devices, mesh, contextEpoch, loadingStatus, deviceName, accountEmail, isSignedIn } =
   useDesktopContext()
@@ -337,8 +347,18 @@ const controlOnline = computed(() => Boolean(deviceView.value?.status?.connected
 const overlayIp = computed(() => deviceView.value?.status?.overlay_ip || null)
 const onlinePeers = computed(() => (deviceView.value?.peers ?? []).filter((p) => p.online).length)
 const onlineDeviceCount = computed(() => devices.value.filter((d) => d.is_online).length)
-const localVpnOverride = ref<LocalVpnSnapshot | null>(null)
+const localVpnOverride = ref<LocalVpnSnapshot | null>(
+  platformStore.localVpnSnapshot ??
+    (isTauriRuntime() ? (getCachedResource<LocalVpnSnapshot>('desktop:vpn:snapshot') ?? null) : null),
+)
 const vpnSnap = computed(() => localVpnOverride.value ?? platformStore.localVpnSnapshot)
+
+watch(
+  () => platformStore.localVpnSnapshot,
+  (next) => {
+    if (next) localVpnOverride.value = next
+  },
+)
 
 const serverHostLabel = computed(() => {
   const url = status.value?.server_url
@@ -461,10 +481,14 @@ async function openRemote(dev: DesktopDeviceItem) {
 }
 
 let refreshSeq = 0
+let dirty = false
+let lastRefreshAt = 0
 
 async function refreshAll() {
   const startEpoch = contextEpoch.value
   const reqSeq = ++refreshSeq
+  dirty = false
+  lastRefreshAt = Date.now()
   error.value = ''
   await Promise.allSettled([
     refreshDesktopStatus(),
@@ -545,29 +569,56 @@ async function decideConsent(session: string, approve: boolean) {
 watch(contextEpoch, () => {
   refreshSeq += 1
   pendingConsents.value = []
-  localVpnOverride.value = null
+  localVpnOverride.value = platformStore.localVpnSnapshot
   inspectorOpen.value = false
   inspectedDeviceId.value = null
   notice.value = ''
   error.value = ''
-  void refreshAll()
+  if (isActive.value) {
+    dirty = false
+    void refreshAll()
+  } else {
+    dirty = true
+  }
 })
 
 let overviewPeerTimer: ReturnType<typeof setInterval> | null = null
 
-onMounted(() => {
-  void refreshAll()
+function startPeerTimer() {
+  if (overviewPeerTimer !== null) return
   overviewPeerTimer = setInterval(() => {
+    if (!isActive.value) return
     if (typeof document !== 'undefined' && document.hidden) return
     void refreshDesktopDeviceView()
   }, 5000)
-})
+}
 
-onBeforeUnmount(() => {
-  if (overviewPeerTimer) {
+function stopPeerTimer() {
+  if (overviewPeerTimer !== null) {
     clearInterval(overviewPeerTimer)
     overviewPeerTimer = null
   }
+}
+
+onActivate(() => {
+  startPeerTimer()
+  if (dirty || Date.now() - lastRefreshAt > STALE_REFRESH_MS) {
+    dirty = false
+    void refreshAll()
+  }
+})
+
+onDeactivate(() => {
+  stopPeerTimer()
+})
+
+onMounted(() => {
+  void refreshAll()
+  startPeerTimer()
+})
+
+onBeforeUnmount(() => {
+  stopPeerTimer()
 })
 </script>
 
@@ -666,6 +717,13 @@ onBeforeUnmount(() => {
   .dov-devices-panel {
     max-height: 420px;
   }
+}
+.dov-globe-placeholder {
+  min-width: 0;
+  min-height: 0;
+  border-radius: 16px;
+  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
+  background: rgb(var(--v-theme-surface));
 }
 .dov-devices-panel {
   min-width: 0;

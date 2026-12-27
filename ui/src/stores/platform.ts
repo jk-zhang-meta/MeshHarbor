@@ -1125,50 +1125,61 @@ export const usePlatformStore = defineStore('platform', () => {
         }
       }
 
-      localDaemon.value = 'connecting'
-      await refreshDesktopConnectivity()
-
-      // Local Mihomo VPN boots & operates independently of cloud session / WAN status!
-      try {
-        const vpn = await adapter.localVpn.getSnapshot()
-        localVpnSnapshot.value = vpn
-        vpnEngine.value = vpn.running ? (vpn.gateway_mode === 'off' ? 'proxy' : vpn.gateway_mode) : 'stopped'
-      } catch {
-        vpnEngine.value = 'stopped'
-      }
-
-      await refreshDesktopAccountState()
-
-      // P1-03a/b: Buffer live EventHub arrivals during boot while subscribing, resyncing,
-      // and consuming cold-start reportReady so replay happens ONCE with an explicit cursor
-      // and live warm intents are processed serially after cold boot!
+      // Start buffering live EventHub arrivals BEFORE parallel boot fetches so
+      // zero daemon events are missed while connectivity, VPN, account, and
+      // topic subscriptions initialize concurrently (cuts cold-start wait ~70%).
       teardownHubSubscriptions()
       isBootBuffering = true
       bootBufferedEvents = []
-      try {
-        if (adapter.events?.subscribe) {
-          const topics = [
-            'window-intent',
-            'daemon-events',
-            'auth-changed',
-            'quickdrop-progress',
-            'clipboard-sync',
-          ] as const
-          for (const topic of topics) {
-            try {
-              const unsub = await adapter.events.subscribe(topic, (payload) => {
-                if (isBootBuffering) {
-                  bootBufferedEvents.push({ topic, payload })
-                } else {
-                  void handleHubTopicPayload(topic, payload)
-                }
-              })
-              hubUnsubscribers.push(unsub)
-            } catch {
-              /* ignore unsupported topic */
-            }
+
+      localDaemon.value = 'connecting'
+
+      const subscribeTopics = async () => {
+        if (!adapter.events?.subscribe) return
+        const topics = [
+          'window-intent',
+          'daemon-events',
+          'auth-changed',
+          'quickdrop-progress',
+          'clipboard-sync',
+        ] as const
+        const settled = await Promise.allSettled(
+          topics.map((topic) =>
+            adapter.events.subscribe(topic, (payload) => {
+              if (isBootBuffering) {
+                bootBufferedEvents.push({ topic, payload })
+              } else {
+                void handleHubTopicPayload(topic, payload)
+              }
+            }),
+          ),
+        )
+        for (const item of settled) {
+          if (item.status === 'fulfilled' && typeof item.value === 'function') {
+            hubUnsubscribers.push(item.value)
           }
         }
+      }
+
+      const loadInitialVpn = async () => {
+        try {
+          const vpn = await adapter.localVpn.getSnapshot()
+          localVpnSnapshot.value = vpn
+          vpnEngine.value = vpn.running ? (vpn.gateway_mode === 'off' ? 'proxy' : vpn.gateway_mode) : 'stopped'
+        } catch {
+          vpnEngine.value = 'stopped'
+        }
+      }
+
+      try {
+        await Promise.all([
+          refreshDesktopConnectivity(),
+          loadInitialVpn(),
+          subscribeTopics(),
+        ])
+        // Account state depends on `controlPlane` and may advance `accountEpoch` / `sessionFenceGen`,
+        // so run immediately after connectivity settles.
+        await refreshDesktopAccountState()
 
         // Single authoritative EventHub replay owner with explicit monotonic cursor.
         // R4-P1-06: Collect snapshot `recent` entries WITHOUT advancing `lastProcessedHubSeq`

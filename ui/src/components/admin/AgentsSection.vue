@@ -550,7 +550,7 @@
           :headers="effectiveHeaders"
           :items="deviceStore.items"
           :items-length="deviceStore.total"
-          :loading="deviceStore.loading"
+          :loading="showTableLoading"
           :items-per-page-options="[10, 25, 50, 100]"
           density="compact"
           class="agents-table"
@@ -2265,6 +2265,8 @@ import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import { useDisplay } from 'vuetify'
 import {
   useAgentStore,
@@ -2683,44 +2685,85 @@ const zoneFilterOptions = computed(() => {
 })
 
 // Bidirectional URL query sync (replace, not push — a filter flip is not a history entry).
+const { isActive, onActivate, onDeactivate } = useViewActive()
+const showTableLoading = useDelayedBusy(() => deviceStore.loading)
 let syncingFiltersFromRoute = false
+function applyFiltersFromRouteQuery(q: Record<string, unknown>): boolean {
+  syncingFiltersFromRoute = true
+  let gridFilterChanged = false
+  const k = kindFromQuery(q.type)
+  if (k !== gridKind.value) {
+    gridKind.value = k
+    gridFilterChanged = true
+  }
+  const guestScopeFromBar = q.account_scope === 'guest_only' || q.user_id === '__guest__'
+  const own = guestScopeFromBar ? null : ownerFromQuery(q.owner ?? q.user_id)
+  if (own !== gridOwner.value) {
+    gridOwner.value = own
+    gridFilterChanged = true
+  }
+  const pres = presenceFromQuery(q.presence)
+  if (pres !== gridPresence.value) {
+    gridPresence.value = pres
+    gridFilterChanged = true
+  }
+  const acc = guestScopeFromBar ? 'guest' : accessFromQuery(q.access)
+  if (acc !== gridAccess.value) {
+    gridAccess.value = acc
+    gridFilterChanged = true
+  }
+  const focused = strFromQuery(q.agent_id)
+  if (focused !== focusedAgentId.value) focusedAgentId.value = focused
+  const os = osFromQuery(q.os)
+  if (os !== gridOs.value) {
+    gridOs.value = os
+    gridFilterChanged = true
+  }
+  const role = roleFromQuery(q.role)
+  if (role !== gridRole.value) {
+    gridRole.value = role
+    gridFilterChanged = true
+  }
+  const vs = versionStateFromQuery(q.version_state)
+  if (vs !== gridVersionState.value) {
+    gridVersionState.value = vs
+    gridFilterChanged = true
+  }
+  const cc = strFromQuery(q.country)?.toUpperCase() ?? null
+  if (cc !== gridCountry.value) {
+    gridCountry.value = cc
+    gridFilterChanged = true
+  }
+  const zn = strFromQuery(q.zone)
+  if (zn !== gridZone.value) {
+    gridZone.value = zn
+    gridFilterChanged = true
+  }
+  const tg = strFromQuery(q.tag)
+  if (tg !== gridTag.value) {
+    gridTag.value = tg
+    gridFilterChanged = true
+  }
+  const sc = scopeFromQuery(q.scope)
+  if (sc !== gridScope.value) {
+    gridScope.value = sc
+    gridFilterChanged = true
+  }
+  nextTick(() => {
+    syncingFiltersFromRoute = false
+  })
+  return gridFilterChanged
+}
 watch(
   () => route.query,
   (q) => {
-    syncingFiltersFromRoute = true
-    const k = kindFromQuery(q.type)
-    if (k !== gridKind.value) gridKind.value = k
-    const guestScopeFromBar = q.account_scope === 'guest_only' || q.user_id === '__guest__'
-    const own = guestScopeFromBar ? null : ownerFromQuery(q.owner ?? q.user_id)
-    if (own !== gridOwner.value) gridOwner.value = own
-    const pres = presenceFromQuery(q.presence)
-    if (pres !== gridPresence.value) gridPresence.value = pres
-    const acc = guestScopeFromBar ? 'guest' : accessFromQuery(q.access)
-    if (acc !== gridAccess.value) gridAccess.value = acc
-    const focused = strFromQuery(q.agent_id)
-    if (focused !== focusedAgentId.value) focusedAgentId.value = focused
-    const os = osFromQuery(q.os)
-    if (os !== gridOs.value) gridOs.value = os
-    const role = roleFromQuery(q.role)
-    if (role !== gridRole.value) gridRole.value = role
-    const vs = versionStateFromQuery(q.version_state)
-    if (vs !== gridVersionState.value) gridVersionState.value = vs
-    const cc = strFromQuery(q.country)?.toUpperCase() ?? null
-    if (cc !== gridCountry.value) gridCountry.value = cc
-    const zn = strFromQuery(q.zone)
-    if (zn !== gridZone.value) gridZone.value = zn
-    const tg = strFromQuery(q.tag)
-    if (tg !== gridTag.value) gridTag.value = tg
-    const sc = scopeFromQuery(q.scope)
-    if (sc !== gridScope.value) gridScope.value = sc
-    nextTick(() => {
-      syncingFiltersFromRoute = false
-    })
+    if (!isActive.value) return
+    applyFiltersFromRouteQuery(q as Record<string, unknown>)
   },
 )
 
 watch(gridKind, (k) => {
-  if (syncingFiltersFromRoute) return
+  if (syncingFiltersFromRoute || !isActive.value) return
   const wanted = k === 'tunnel_client' ? 'tunnel' : k === 'both' ? 'both' : undefined
   if ((route.query.type ?? undefined) !== wanted) {
     router.replace({ query: { ...route.query, type: wanted } })
@@ -2741,6 +2784,7 @@ watch(
     gridScope,
   ],
   ([owner, , access], [prevOwner, , prevAccess]) => {
+    if (!isActive.value) return
     if (!syncingFiltersFromRoute) {
       if (access === 'guest' && prevAccess !== 'guest' && owner) {
         gridOwner.value = null
@@ -3105,7 +3149,27 @@ let gridResyncWantedVersion = 0
 let gridResyncCompletedVersion = 0
 let activeGridFetches = 0
 let agentsSectionDisposed = false
+let globalListenersAttached = false
+let dirtyTenantWhileInactive = false
 let gridPresenceDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+function isHiddenOrInactive(): boolean {
+  return !isActive.value || (typeof document !== 'undefined' && document.hidden)
+}
+
+function attachGlobalListeners() {
+  if (globalListenersAttached) return
+  globalListenersAttached = true
+  window.addEventListener('ws:reconnected', onAgentsWsReconnected)
+  document.addEventListener('visibilitychange', onAgentsVisibilityChange)
+}
+
+function detachGlobalListeners() {
+  if (!globalListenersAttached) return
+  globalListenersAttached = false
+  window.removeEventListener('ws:reconnected', onAgentsWsReconnected)
+  document.removeEventListener('visibilitychange', onAgentsVisibilityChange)
+}
 
 function currentGridQueryKey(): string {
   return JSON.stringify([
@@ -3187,7 +3251,7 @@ async function fetchGrid(): Promise<boolean> {
       activeGridFetches === 0 &&
       gridResyncWantedVersion > reconcileVersionAtStart &&
       gridResyncWantedVersion > gridResyncCompletedVersion &&
-      !(typeof document !== 'undefined' && document.hidden) &&
+      !isHiddenOrInactive() &&
       props.tenantId === tenantAtStart
     ) {
       void fetchGrid()
@@ -3212,12 +3276,12 @@ usePolling(async () => {
 function onAgentsWsReconnected() {
   if (agentsSectionDisposed) return
   gridResyncWantedVersion += 1
-  if (typeof document !== 'undefined' && document.hidden) return
+  if (isHiddenOrInactive()) return
   if (activeGridFetches === 0) void fetchGrid()
 }
 
 function onAgentsVisibilityChange() {
-  if (agentsSectionDisposed || typeof document === 'undefined') return
+  if (agentsSectionDisposed || !isActive.value || typeof document === 'undefined') return
   if (document.hidden) {
     // Hidden tabs can miss filtered membership/facet changes while WS patches
     // rows in place — keep reconciliation sticky until a visible full refresh.
@@ -3244,7 +3308,7 @@ watch(
   () => {
     if (agentsSectionDisposed) return
     gridResyncWantedVersion += 1
-    if (typeof document !== 'undefined' && document.hidden) return
+    if (isHiddenOrInactive()) return
     if (activeGridFetches > 0) return
     clearGridPresenceDebounce()
     gridPresenceDebounceTimer = setTimeout(() => {
@@ -3253,7 +3317,7 @@ watch(
         !agentsSectionDisposed &&
         activeGridFetches === 0 &&
         hasPendingGridReconcile() &&
-        !(typeof document !== 'undefined' && document.hidden)
+        !isHiddenOrInactive()
       ) {
         void fetchGrid()
       }
@@ -3261,11 +3325,47 @@ watch(
   },
 )
 
+onDeactivate(() => {
+  clearGridPresenceDebounce()
+  if (gridSearchTimer) {
+    clearTimeout(gridSearchTimer)
+    gridSearchTimer = undefined
+  }
+  detachGlobalListeners()
+})
+
+onActivate(() => {
+  attachGlobalListeners()
+  const filterChanged = applyFiltersFromRouteQuery(route.query as Record<string, unknown>)
+  if (dirtyTenantWhileInactive && props.tenantId) {
+    dirtyTenantWhileInactive = false
+    agentStore.fetchAgents(props.tenantId)
+    agentStore.fetchTenantMembers(props.tenantId)
+    loadNetworkStores(props.tenantId)
+    if (!filterChanged) {
+      if (gridPage.value !== 1) gridPage.value = 1
+      else void fetchGrid()
+    }
+    return
+  }
+  if (
+    !filterChanged &&
+    hasPendingGridReconcile() &&
+    activeGridFetches === 0 &&
+    !(typeof document !== 'undefined' && document.hidden)
+  ) {
+    void fetchGrid()
+  }
+})
+
 onUnmounted(() => {
   agentsSectionDisposed = true
   clearGridPresenceDebounce()
-  window.removeEventListener('ws:reconnected', onAgentsWsReconnected)
-  document.removeEventListener('visibilitychange', onAgentsVisibilityChange)
+  if (gridSearchTimer) {
+    clearTimeout(gridSearchTimer)
+    gridSearchTimer = undefined
+  }
+  detachGlobalListeners()
   if (copiedAgentIdTimer !== null) {
     clearTimeout(copiedAgentIdTimer)
     copiedAgentIdTimer = null
@@ -3294,8 +3394,14 @@ function onGridOptions(opts: {
 
 let gridSearchTimer: ReturnType<typeof setTimeout> | undefined
 watch(gridSearch, () => {
-  if (gridSearchTimer) clearTimeout(gridSearchTimer)
+  if (gridSearchTimer) {
+    clearTimeout(gridSearchTimer)
+    gridSearchTimer = undefined
+  }
+  if (!isActive.value) return
   gridSearchTimer = setTimeout(() => {
+    gridSearchTimer = undefined
+    if (!isActive.value || agentsSectionDisposed) return
     // Back to page 1: if the page actually changes, the options handler
     // fetches; when already there, fetch directly.
     if (gridPage.value !== 1) gridPage.value = 1
@@ -4613,8 +4719,7 @@ function loadNetworkStores(tid: string) {
 }
 
 onMounted(() => {
-  window.addEventListener('ws:reconnected', onAgentsWsReconnected)
-  document.addEventListener('visibilitychange', onAgentsVisibilityChange)
+  attachGlobalListeners()
   if (guestFilterConfirmedDisallowed.value && gridAccess.value === 'guest') {
     gridAccess.value = null
   }
@@ -4655,12 +4760,18 @@ watch(() => props.tenantId, (tid) => {
   settingsDrawerOpen.value = false
   settingsAgentId.value = null
   if (tid) {
+    gridSearch.value = ''
+    selectedDeviceIds.value = []
+    if (!isActive.value) {
+      dirtyTenantWhileInactive = true
+      gridResyncWantedVersion += 1
+      return
+    }
+    dirtyTenantWhileInactive = false
     agentStore.fetchAgents(tid)
     agentStore.fetchTenantMembers(tid)
     loadNetworkStores(tid)
     // Reset the grid to a clean first page for the new org.
-    gridSearch.value = ''
-    selectedDeviceIds.value = []
     if (gridPage.value !== 1) gridPage.value = 1
     else fetchGrid()
   }

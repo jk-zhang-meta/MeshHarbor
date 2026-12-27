@@ -4,7 +4,15 @@
   <v-container fluid class="pa-2 pa-md-4 pa-xl-6">
     <h1 class="text-h5 text-md-h4 mb-2 mb-md-4">{{ $t('nav.dashboard') }}</h1>
 
-    <v-row v-if="tenantStore.tenants.length === 0">
+    <v-row v-if="tenantStore.loading && tenantStore.tenants.length === 0">
+      <template v-if="showColdSkeleton">
+        <v-col v-for="n in 3" :key="n" cols="12" sm="6" md="4">
+          <v-skeleton-loader type="card" />
+        </v-col>
+      </template>
+    </v-row>
+
+    <v-row v-else-if="tenantStore.tenants.length === 0">
       <v-col cols="12" md="6">
         <v-card>
           <v-card-title>{{ tr('mh.dash.firstWorkspace') }}</v-card-title>
@@ -67,12 +75,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onActivated, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useTenantStore } from '@/stores/tenant'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
+import { useDelayedBusy } from '@/composables/useAsyncResource'
 import { useI18n } from 'vue-i18n'
+
+defineOptions({ name: 'DashboardView' })
 
 const { t: tr } = useI18n()
 
@@ -80,6 +91,9 @@ const tenantStore = useTenantStore()
 const router = useRouter()
 const { showSuccess, showError } = useSnackbar()
 const { rules } = useValidation()
+const showColdSkeleton = useDelayedBusy(
+  () => Boolean(tenantStore.loading && tenantStore.tenants.length === 0),
+)
 
 const formRef = ref()
 const name = ref('')
@@ -115,6 +129,10 @@ async function handleCreate() {
 }
 
 onMounted(() => {
+  tenantStore.fetchTenants()
+})
+
+onActivated(() => {
   tenantStore.fetchTenants()
 })
 </script>

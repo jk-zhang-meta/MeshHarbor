@@ -179,7 +179,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { LocalVpnProxyGroup, LocalVpnProxyNode } from '@/platform'
 
@@ -258,6 +258,7 @@ const effectiveViewportHeight = computed(() => props.viewportHeight ?? measuredH
 const effectiveColumns = computed(() => Math.max(1, props.columns ?? measuredColumns.value))
 
 let resizeObserver: ResizeObserver | null = null
+let resizeAttached = false
 
 function updateViewportMetrics() {
   if (typeof window === 'undefined') return
@@ -276,23 +277,42 @@ function updateViewportMetrics() {
   }
 }
 
-onMounted(() => {
-  updateViewportMetrics()
-  if (typeof window !== 'undefined') {
+function attachResizeListeners() {
+  if (typeof window !== 'undefined' && !resizeAttached) {
     window.addEventListener('resize', updateViewportMetrics, { passive: true })
+    resizeAttached = true
   }
-  if (typeof ResizeObserver !== 'undefined' && viewportRef.value) {
+  if (typeof ResizeObserver !== 'undefined' && viewportRef.value && !resizeObserver) {
     resizeObserver = new ResizeObserver(() => updateViewportMetrics())
     resizeObserver.observe(viewportRef.value)
   }
-})
+}
 
-onBeforeUnmount(() => {
-  if (typeof window !== 'undefined') {
+function detachResizeListeners() {
+  if (typeof window !== 'undefined' && resizeAttached) {
     window.removeEventListener('resize', updateViewportMetrics)
+    resizeAttached = false
   }
   resizeObserver?.disconnect()
   resizeObserver = null
+}
+
+onMounted(() => {
+  updateViewportMetrics()
+  attachResizeListeners()
+})
+
+onActivated(() => {
+  attachResizeListeners()
+  updateViewportMetrics()
+})
+
+onDeactivated(() => {
+  detachResizeListeners()
+})
+
+onBeforeUnmount(() => {
+  detachResizeListeners()
 })
 
 // shallowRef Set so toggling 1 or all groups triggers ONE O(visible/expanded) geometry recompute,

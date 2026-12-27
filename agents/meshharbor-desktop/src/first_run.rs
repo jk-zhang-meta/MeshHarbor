@@ -177,11 +177,31 @@ pub struct DesktopStateView {
 }
 
 #[tauri::command]
-pub fn cmd_desktop_state() -> DesktopStateView {
-    let s = desktop_state::load();
-    DesktopStateView {
-        first_run_done: s.first_run_done,
-        autostart_opt_out: s.autostart_opt_out,
+pub async fn cmd_desktop_state() -> DesktopStateView {
+    tokio::task::spawn_blocking(|| {
+        let s = desktop_state::load();
+        DesktopStateView {
+            first_run_done: s.first_run_done,
+            autostart_opt_out: s.autostart_opt_out,
+            platform: if cfg!(target_os = "windows") {
+                "windows"
+            } else if cfg!(target_os = "macos") {
+                "macos"
+            } else {
+                "linux"
+            },
+            // The plist is world-readable; `/etc/meshharbor` (0700) is not.
+            macos_privileged_half: cfg!(target_os = "macos")
+                && std::path::Path::new(
+                    "/Library/LaunchDaemons/fans.itachi.meshharbor.daemon.plist",
+                )
+                .exists(),
+        }
+    })
+    .await
+    .unwrap_or(DesktopStateView {
+        first_run_done: false,
+        autostart_opt_out: false,
         platform: if cfg!(target_os = "windows") {
             "windows"
         } else if cfg!(target_os = "macos") {
@@ -189,20 +209,21 @@ pub fn cmd_desktop_state() -> DesktopStateView {
         } else {
             "linux"
         },
-        // The plist is world-readable; `/etc/meshharbor` (0700) is not.
-        macos_privileged_half: cfg!(target_os = "macos")
-            && std::path::Path::new("/Library/LaunchDaemons/fans.itachi.meshharbor.daemon.plist")
-                .exists(),
-    }
+        macos_privileged_half: false,
+    })
 }
 
 /// The tour is finished (or skipped): it stops opening by itself.
 #[tauri::command]
-pub fn cmd_first_run_done() -> Result<(), String> {
-    desktop_state::update(|s| {
-        s.first_run_done = true;
+pub async fn cmd_first_run_done() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        desktop_state::update(|s| {
+            s.first_run_done = true;
+        })
+        .map_err(|e| format!("saving the desktop state: {e}"))
     })
-    .map_err(|e| format!("saving the desktop state: {e}"))
+    .await
+    .map_err(|e| format!("task join: {e}"))?
 }
 
 // ─── free port for userspace mode ──────────────────────────────────────────
@@ -211,18 +232,25 @@ pub fn cmd_first_run_done() -> Result<(), String> {
 /// one of `exclude` (the declared routes' local ports). Probed upward from
 /// `preferred`, never at 1080 by default.
 #[tauri::command]
-pub fn cmd_free_port(preferred: Option<u16>, exclude: Option<Vec<u16>>) -> Result<u16, String> {
-    let start = preferred.filter(|p| *p >= 1024).unwrap_or(41080);
-    let exclude = exclude.unwrap_or_default();
-    pick_free_port(start, 200, &exclude, |p| {
-        std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()
+pub async fn cmd_free_port(
+    preferred: Option<u16>,
+    exclude: Option<Vec<u16>>,
+) -> Result<u16, String> {
+    tokio::task::spawn_blocking(move || {
+        let start = preferred.filter(|p| *p >= 1024).unwrap_or(41080);
+        let exclude = exclude.unwrap_or_default();
+        pick_free_port(start, 200, &exclude, |p| {
+            std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()
+        })
+        .ok_or_else(|| {
+            format!(
+                "no free loopback port in {start}..{}",
+                start.saturating_add(200)
+            )
+        })
     })
-    .ok_or_else(|| {
-        format!(
-            "no free loopback port in {start}..{}",
-            start.saturating_add(200)
-        )
-    })
+    .await
+    .map_err(|e| format!("task join: {e}"))?
 }
 
 // ─── start at login ────────────────────────────────────────────────────────

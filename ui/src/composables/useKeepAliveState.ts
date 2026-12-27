@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+import {
+  onActivated,
+  onBeforeUnmount,
+  onDeactivated,
+  onMounted,
+  readonly,
+  ref,
+  type Ref,
+} from 'vue'
+import { clearAllSwrCaches } from './useAsyncResource'
+
+/**
+ * Curated top-level views allowed inside the bounded LRU `<KeepAlive>`.
+ *
+ * STRICTLY EXCLUDED (never cached — must tear down cleanly on leave):
+ * - Live remote/watch/embed sessions (`RemoteControl`, `SharedRemoteView`,
+ *   `MonitorWatchView`, `DeviceVpnPanelView`, `NetworkGlobeView`)
+ * - Param-remounted user profiles (`ProfileView`, `ProfileEditView`)
+ * - Ephemeral auth / onboarding / consent / invite / legal / 404 flows
+ *   (`DesktopOnboardingView`, `DeviceLoginView`, `AccountApprovalView`, ...)
+ */
+const superAdminKeepAliveViews: string[] =
+  typeof __MH_ENABLE_SUPERADMIN__ !== 'undefined'
+    ? __MH_ENABLE_SUPERADMIN__
+      ? ['PlatformAccountsView', 'ObservabilityView']
+      : []
+    : ['PlatformAccountsView', 'ObservabilityView']
+
+export const KEEP_ALIVE_INCLUDE: string[] = [
+  // Desktop local-first primary tabs
+  'DesktopOverviewView',
+  'DesktopDevicesView',
+  'DesktopVpnView',
+  'DesktopGameBoostView',
+  'DesktopSharingView',
+  'DesktopGpuView',
+  'DesktopSettingsView',
+  // Shared Desktop + Web feature modules
+  'QuickDropView',
+  'ClipboardView',
+  'ForwardsView',
+  'AlertsView',
+  // Web primary workspace tabs (NetworkPanel & OrganizationPanel intentionally
+  // excluded because their child admin sections bind tenantId in onMounted)
+  'DashboardView',
+  'TenantDashboard',
+  'PersonalDevicesView',
+  'DevicesView',
+  'SharingInvitationsView',
+  'GpuServersView',
+  'VpnView',
+  'WebGameBoostView',
+  'PublicIngressView',
+  'MonitoringPanel',
+  ...superAdminKeepAliveViews,
+]
+
+/** Safe nested tabs cached inside `MonitoringPanel.vue`'s inner `<router-view>`. */
+export const MONITORING_KEEP_ALIVE_INCLUDE: string[] = [
+  'LiveMonitoringTab',
+  'MonitoringHistoryTab',
+  'ExecAuditSection',
+  'AlertsView',
+]
+
+/** Bounded LRU cap to keep DOM memory & WebGL2 contexts strictly bounded. */
+export const KEEP_ALIVE_MAX = 6
+
+const keepAliveEpoch = ref(0)
+let listenersInstalled = false
+
+function ensureEpochListeners(): void {
+  if (listenersInstalled || typeof window === 'undefined') return
+  listenersInstalled = true
+  const onReset = () => {
+    keepAliveEpoch.value += 1
+  }
+  window.addEventListener('mh:account-cleared', onReset)
+  window.addEventListener('mh:session-ended', onReset)
+}
+
+/**
+ * Reactive epoch key for `<KeepAlive>` eviction. Bumping this destroys all
+ * cached view instances immediately (e.g., on sign-out, account switch, or
+ * Personal <-> Super-Admin transition) without coupling `KeyedRouterView` to
+ * Pinia.
+ */
+export function useKeepAliveEpoch(): Readonly<Ref<number>> {
+  ensureEpochListeners()
+  return readonly(keepAliveEpoch)
+}
+
+/** Atomically evicts every `<KeepAlive>` view AND every SWR cache entry. */
+export function resetKeepAliveViews(): void {
+  ensureEpochListeners()
+  clearAllSwrCaches()
+  keepAliveEpoch.value += 1
+}
+
+/**
+ * Tracks whether the current view is actively visible (not deactivated inside
+ * `<KeepAlive>` and not unmounted). Use to gate `route.query` / `route.params`
+ * watchers and pause background timers/listeners while hidden.
+ */
+export function useViewActive() {
+  const isActive = ref(true)
+  const activateCbs: Array<() => void> = []
+  const deactivateCbs: Array<() => void> = []
+
+  onMounted(() => {
+    isActive.value = true
+  })
+
+  onActivated(() => {
+    isActive.value = true
+    for (const cb of activateCbs) cb()
+  })
+
+  onDeactivated(() => {
+    isActive.value = false
+    for (const cb of deactivateCbs) cb()
+  })
+
+  onBeforeUnmount(() => {
+    isActive.value = false
+  })
+
+  return {
+    isActive: readonly(isActive),
+    onActivate(cb: () => void) {
+      activateCbs.push(cb)
+    },
+    onDeactivate(cb: () => void) {
+      deactivateCbs.push(cb)
+    },
+  }
+}
+
+export interface DeferredMountOptions {
+  /** Number of animation frames to wait before flipping `ready` to `true` (default 1). */
+  frames?: number
+  /** Resolve immediately under unit tests so existing jsdom assertions stay deterministic. */
+  immediateInTest?: boolean
+}
+
+/**
+ * Frame-slicing helper: lets lightweight chrome/headers/KPIs commit on frame 0
+ * (< 8ms), then mounts heavy subtrees (WebGL globe, D3 charts, dense tables)
+ * on frame 1 without stalling sidebar click feedback.
+ */
+export function useDeferredMount(options: DeferredMountOptions = {}): Readonly<Ref<boolean>> {
+  const frames = Math.max(0, Math.trunc(options.frames ?? 1))
+  const immediateInTest = options.immediateInTest ?? true
+  const isTestEnv =
+    typeof import.meta !== 'undefined' &&
+    Boolean((import.meta as unknown as { env?: { MODE?: string; VITEST?: boolean } }).env?.MODE === 'test' ||
+      (import.meta as unknown as { env?: { VITEST?: boolean } }).env?.VITEST)
+
+  const shouldResolveSync =
+    frames === 0 ||
+    (immediateInTest && isTestEnv) ||
+    typeof requestAnimationFrame !== 'function'
+
+  const ready = ref(shouldResolveSync)
+  let rafId: number | null = null
+  let cancelled = false
+
+  const cancel = () => {
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId)
+      rafId = null
+    }
+  }
+
+  const schedule = () => {
+    if (ready.value || cancelled || typeof requestAnimationFrame !== 'function') return
+    cancel()
+    let remaining = frames
+    const step = () => {
+      rafId = null
+      if (cancelled) return
+      remaining -= 1
+      if (remaining <= 0) {
+        ready.value = true
+        return
+      }
+      rafId = requestAnimationFrame(step)
+    }
+    rafId = requestAnimationFrame(step)
+  }
+
+  onMounted(schedule)
+  onActivated(schedule)
+  onDeactivated(cancel)
+  onBeforeUnmount(() => {
+    cancelled = true
+    cancel()
+  })
+
+  return readonly(ready)
+}
+
+/**
+ * Progressive-enhancement wrapper around the native View Transitions API
+ * (`document.startViewTransition`). Respects `prefers-reduced-motion: reduce`
+ * and degrades seamlessly on engines without View Transitions.
+ */
+export function runViewTransition(update: () => void | Promise<void>): Promise<void> {
+  if (typeof document === 'undefined') {
+    return Promise.resolve(update()).then(() => undefined)
+  }
+  const prefersReduced =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+  const docWithVT = document as Document & {
+    startViewTransition?: (cb: () => void | Promise<void>) => { finished: Promise<void> }
+  }
+
+  if (prefersReduced || typeof docWithVT.startViewTransition !== 'function') {
+    return Promise.resolve(update()).then(() => undefined)
+  }
+
+  try {
+    const transition = docWithVT.startViewTransition(update)
+    return transition.finished.catch(() => undefined)
+  } catch {
+    return Promise.resolve(update()).then(() => undefined)
+  }
+}

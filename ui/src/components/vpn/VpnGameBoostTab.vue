@@ -43,13 +43,13 @@
 
         <div class="d-flex align-center flex-wrap ga-3">
           <v-switch
-            v-model="config.enabled"
+            :model-value="config.enabled"
             color="primary"
             density="comfortable"
             hide-details
             :label="t('mh.vpn.gameBoost.enableToggle')"
             data-testid="game-boost-enable-toggle"
-            @update:model-value="onToggleEnabled"
+            @update:model-value="(v) => onToggleEnabled(Boolean(v))"
           />
         </div>
       </div>
@@ -456,7 +456,7 @@
           prepend-icon="mdi-content-save-outline"
           :loading="saving"
           data-testid="game-boost-save-btn"
-          @click="saveConfig"
+          @click="saveConfig()"
         >
           {{ t('common.save') }}
         </v-btn>
@@ -484,6 +484,7 @@ import {
 const props = withDefaults(
   defineProps<{
     deviceScopeKey?: string
+    refreshEpoch?: number
     isRemote?: boolean
     hideHeaderTitle?: boolean
     proxyNodes?: string[]
@@ -493,6 +494,7 @@ const props = withDefaults(
   }>(),
   {
     deviceScopeKey: 'local',
+    refreshEpoch: 0,
     isRemote: false,
     hideHeaderTitle: false,
     proxyNodes: () => [],
@@ -554,6 +556,7 @@ function createDefaultGameBoostConfig(): VpnGameBoostConfig {
 }
 
 const config = ref<VpnGameBoostConfig>(createDefaultGameBoostConfig())
+let confirmedConfig: VpnGameBoostConfig | null = null
 const customProcessesText = ref('')
 const customCidrsText = ref('')
 
@@ -563,9 +566,11 @@ function markUserEdit() {
   configRevision += 1
 }
 
-function onToggleEnabled() {
+function onToggleEnabled(nextEnabled: boolean) {
+  const baseline = confirmedConfig ? { ...confirmedConfig } : { ...config.value }
   markUserEdit()
-  void saveConfig()
+  config.value = { ...config.value, enabled: nextEnabled }
+  void saveConfig(baseline)
 }
 
 const entryMode = computed<VpnGameEntryMode>(() =>
@@ -1111,6 +1116,7 @@ function resetStateForScopeOrAccount() {
   probing.value = false
   error.value = ''
   notice.value = ''
+  confirmedConfig = null
   config.value = createDefaultGameBoostConfig()
   customProcessesText.value = ''
   customCidrsText.value = ''
@@ -1135,7 +1141,9 @@ async function loadConfig() {
       return
     }
     configRevision += 1
-    config.value = normalizeLoadedConfig(res)
+    const normalized = normalizeLoadedConfig(res)
+    config.value = normalized
+    confirmedConfig = { ...normalized }
     customProcessesText.value = (res.custom_processes ?? []).join(', ')
     customCidrsText.value = (res.custom_cidrs ?? []).join(', ')
   } catch {
@@ -1165,11 +1173,12 @@ async function loadConfig() {
   }
 }
 
-async function saveConfig() {
+async function saveConfig(rollbackSnapshot?: VpnGameBoostConfig) {
   const startScope = props.deviceScopeKey
   const reqFence = sessionFenceGen
   const reqSaveSeq = ++saveSeq
   const saveRev = ++configRevision
+  const prevConfig: VpnGameBoostConfig = rollbackSnapshot ?? { ...config.value }
   saving.value = true
   error.value = ''
   notice.value = ''
@@ -1260,7 +1269,9 @@ async function saveConfig() {
       }
       return
     }
-    config.value = normalizeLoadedConfig(saved)
+    const normalizedSaved = normalizeLoadedConfig(saved)
+    config.value = normalizedSaved
+    confirmedConfig = { ...normalizedSaved }
     customProcessesText.value = (saved.custom_processes ?? []).join(', ')
     customCidrsText.value = (saved.custom_cidrs ?? []).join(', ')
     notice.value = t('mh.vpn.gameBoost.saved')
@@ -1271,6 +1282,9 @@ async function saveConfig() {
       reqSaveSeq !== saveSeq
     ) {
       return
+    }
+    if (configRevision === saveRev) {
+      config.value = prevConfig
     }
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -1372,6 +1386,15 @@ watch(
       probeSeq += 1
     }
     void loadConfig()
+  },
+)
+
+watch(
+  () => props.refreshEpoch,
+  (next, prev) => {
+    if (prev !== undefined && next !== prev && !saving.value) {
+      void loadConfig()
+    }
   },
 )
 

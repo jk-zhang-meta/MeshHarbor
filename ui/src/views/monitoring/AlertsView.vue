@@ -213,6 +213,7 @@ import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
+import { useViewActive } from '@/composables/useKeepAliveState'
 import {
   getPlatformAdapter,
   isSuperAdminBuildEnabled,
@@ -225,6 +226,8 @@ import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { useDesktopContext } from '@/composables/useDesktopContext'
 
+defineOptions({ name: 'AlertsView' })
+
 const props = defineProps<{ tenantId?: string }>()
 const route = useRoute()
 const auth = useAuthStore()
@@ -232,6 +235,7 @@ const tenantStore = useTenantStore()
 const agentStore = useAgentStore()
 const desktopCtx = useDesktopContext()
 const { t, te } = useI18n()
+const { isActive, onActivate, onDeactivate } = useViewActive()
 
 const showScopeBar = computed(() => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace)
 const embeddedInMonitoring = computed(() => route.name === 'monitoring-alerts')
@@ -383,6 +387,7 @@ let loadGen = 0
 let scopeGen = 0
 let createGen = 0
 let lastScopeKey = currentScopeKey()
+const ruleToggleSeq = new Map<string, number>()
 
 function currentScopeKey(): string {
   return `${effectiveTenantId.value}|${showScopeBar.value ? '1' : '0'}|${scopeUserId.value ?? ''}|${scopeAgentId.value ?? ''}`
@@ -394,6 +399,7 @@ function clearIfScopeChanged(): void {
     lastScopeKey = nextKey
     scopeGen += 1
     createGen += 1
+    ruleToggleSeq.clear()
     // R4-P1-10 + R5-P1-04: Immediately clear previous scope's rules & events,
     // close the creation dialog, and reset ALL draft fields + error/busy states
     // so a previously open dialog can NEVER submit stale-scope owner/agent selections!
@@ -450,6 +456,8 @@ async function loadAll() {
       // R3-P1-11: Discard stale out-of-order responses after a Super-Admin scope switch!
       if (!isCurrentRequest()) return
       rules.value = rRes?.rules ?? rRes?.items ?? []
+      confirmedRuleEnabled.clear()
+      for (const item of rules.value) confirmedRuleEnabled.set(item.id, item.enabled)
       events.value = (eRes?.events ?? eRes?.items ?? []).map(normalizeAlertEvent)
       void loadPlatformAccountsIfNeeded()
     } else {
@@ -460,6 +468,8 @@ async function loadAll() {
       ])
       if (!isCurrentRequest()) return
       rules.value = r
+      confirmedRuleEnabled.clear()
+      for (const item of rules.value) confirmedRuleEnabled.set(item.id, item.enabled)
       events.value = e
     }
   } catch (err) {
@@ -520,17 +530,46 @@ async function createRule() {
   }
 }
 
+const confirmedRuleEnabled = new Map<string, boolean>()
+let dirtyScope = false
+let hasBeenDeactivated = false
+
 async function toggleRule(rule: AlertRule, enabled: boolean) {
   if (!effectiveTenantId.value && !showScopeBar.value) return
   const startScopeGen = scopeGen
   const startScopeKey = currentScopeKey()
   const capturedTenantId = effectiveTenantId.value
   const capturedShowScope = showScopeBar.value
-  const updated = capturedShowScope
-    ? await api.patch<AlertRule>(`/platform/alerts/rules/${encodeURIComponent(rule.id)}`, { enabled })
-    : await getPlatformAdapter().ops.updateAlertRule(capturedTenantId, rule.id, { enabled })
-  if (startScopeGen !== scopeGen || currentScopeKey() !== startScopeKey) return
-  rules.value = rules.value.map((r) => (r.id === rule.id ? updated : r))
+  if (!confirmedRuleEnabled.has(rule.id)) {
+    confirmedRuleEnabled.set(rule.id, rule.enabled)
+  }
+  const confirmedVal = confirmedRuleEnabled.get(rule.id) ?? rule.enabled
+  const reqSeq = (ruleToggleSeq.get(rule.id) ?? 0) + 1
+  ruleToggleSeq.set(rule.id, reqSeq)
+
+  // Optimistic toggle
+  rules.value = rules.value.map((r) => (r.id === rule.id ? { ...r, enabled } : r))
+  error.value = ''
+  try {
+    const updated = capturedShowScope
+      ? await api.patch<AlertRule>(`/platform/alerts/rules/${encodeURIComponent(rule.id)}`, { enabled })
+      : await getPlatformAdapter().ops.updateAlertRule(capturedTenantId, rule.id, { enabled })
+    if (
+      startScopeGen !== scopeGen ||
+      currentScopeKey() !== startScopeKey ||
+      ruleToggleSeq.get(rule.id) !== reqSeq
+    ) {
+      return
+    }
+    confirmedRuleEnabled.set(rule.id, updated.enabled)
+    rules.value = rules.value.map((r) => (r.id === rule.id ? updated : r))
+  } catch (err) {
+    if (startScopeGen !== scopeGen || currentScopeKey() !== startScopeKey) return
+    if (ruleToggleSeq.get(rule.id) === reqSeq) {
+      rules.value = rules.value.map((r) => (r.id === rule.id ? { ...r, enabled: confirmedVal } : r))
+    }
+    error.value = err instanceof Error ? err.message : String(err)
+  }
 }
 
 async function removeRule(id: string) {
@@ -539,13 +578,34 @@ async function removeRule(id: string) {
   const startScopeKey = currentScopeKey()
   const capturedTenantId = effectiveTenantId.value
   const capturedShowScope = showScopeBar.value
-  if (capturedShowScope) {
-    await api.delete(`/platform/alerts/rules/${encodeURIComponent(id)}`)
-  } else {
-    await getPlatformAdapter().ops.deleteAlertRule(capturedTenantId, id)
-  }
-  if (startScopeGen !== scopeGen || currentScopeKey() !== startScopeKey) return
+  const idx = rules.value.findIndex((r) => r.id === id)
+  if (idx < 0) return
+  const removed = rules.value[idx]
+
+  // Optimistic delete
   rules.value = rules.value.filter((r) => r.id !== id)
+  error.value = ''
+  try {
+    if (capturedShowScope) {
+      await api.delete(`/platform/alerts/rules/${encodeURIComponent(id)}`)
+    } else {
+      await getPlatformAdapter().ops.deleteAlertRule(capturedTenantId, id)
+    }
+  } catch (err) {
+    if (startScopeGen !== scopeGen || currentScopeKey() !== startScopeKey) return
+    if (!rules.value.some((r) => r.id === removed.id)) {
+      const next = [...rules.value]
+      next.splice(Math.min(idx, next.length), 0, removed)
+      rules.value = next
+    }
+    error.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+function syncQueryFromRoute() {
+  const q = route.query as Record<string, unknown>
+  scopeUserId.value = resolveScopeUser(q)
+  scopeAgentId.value = resolveScopeAgent(q)
 }
 
 watch(
@@ -556,10 +616,25 @@ watch(
     route.query.device_id,
   ],
   () => {
-    scopeUserId.value = resolveScopeUser(route.query as Record<string, unknown>)
-    scopeAgentId.value = resolveScopeAgent(route.query as Record<string, unknown>)
+    if (!isActive.value) return
+    syncQueryFromRoute()
   },
 )
+
+onDeactivate(() => {
+  hasBeenDeactivated = true
+})
+
+onActivate(() => {
+  if (!hasBeenDeactivated) return
+  syncQueryFromRoute()
+  if (dirtyScope) {
+    dirtyScope = false
+    clearIfScopeChanged()
+    confirmedRuleEnabled.clear()
+    void loadAll()
+  }
+})
 
 watch(dialogOpen, (open) => {
   if (open) {
@@ -577,6 +652,12 @@ watch(dialogOpen, (open) => {
 
 watch([scopeUserId, scopeAgentId, showScopeBar, effectiveTenantId], () => {
   clearIfScopeChanged()
+  confirmedRuleEnabled.clear()
+  if (!isActive.value) {
+    dirtyScope = true
+    return
+  }
+  dirtyScope = false
   void loadAll()
 })
 
