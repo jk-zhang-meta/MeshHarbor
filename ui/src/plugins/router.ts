@@ -218,6 +218,13 @@ const routes: RouteRecordRaw[] = [
         meta: { module: 'network', offlineLocal: true, titleKey: 'nav.vpn' },
       },
       {
+        // Standalone Game Boost route on Desktop (completely independent from VPN & Proxy).
+        path: 'game-boost',
+        name: 'desktop-game-boost',
+        component: () => import('@/views/desktop/DesktopGameBoostView.vue'),
+        meta: { offlineLocal: true, titleKey: 'mh.vpn.gameBoost.tab' },
+      },
+      {
         path: 'overview',
         name: 'desktop-overview',
         component: isDesktopBuild ? loadDesktopOverview : loadWebDashboard,
@@ -381,6 +388,13 @@ const routes: RouteRecordRaw[] = [
             name: 'vpn',
             component: loadVpnView,
             meta: { module: 'network', offlineLocal: true, titleKey: 'nav.vpn' },
+          },
+          {
+            // Standalone Game Boost console per device (completely independent from VPN & Proxy).
+            path: 'game-boost',
+            name: 'game-boost',
+            component: () => import('@/views/vpn/WebGameBoostView.vue'),
+            meta: { module: 'network', titleKey: 'mh.vpn.gameBoost.tab' },
           },
           {
             path: 'quickdrop',

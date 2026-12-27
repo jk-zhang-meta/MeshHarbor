@@ -48,6 +48,16 @@
           <span>{{ t('mh.vpn.groups.hideUnavailable') }}</span>
         </label>
         <button
+          v-if="allowProbe && groups.length > 0"
+          type="button"
+          class="pvg-action-btn pvg-action-btn--primary"
+          :disabled="Boolean(probingAll || probingGroup)"
+          data-testid="pvg-probe-all-btn"
+          @click="emit('probeAll')"
+        >
+          ⚡ {{ probingAll ? t('common.loading') : t('mh.vpn.actions.probeAll') }}
+        </button>
+        <button
           type="button"
           class="pvg-action-btn"
           data-testid="pvg-expand-all-btn"
@@ -202,6 +212,7 @@ const props = withDefaults(
     columns?: number
     viewportHeight?: number
     probingGroup?: string | null
+    probingAll?: boolean
     initialExpandedAll?: boolean
     allowProbe?: boolean
   }>(),
@@ -209,6 +220,7 @@ const props = withDefaults(
     columns: 3,
     viewportHeight: 520,
     probingGroup: null,
+    probingAll: false,
     initialExpandedAll: false,
     allowProbe: true,
   },
@@ -217,6 +229,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'selectNode', group: string, node: string): void
   (e: 'probeGroup', group: string): void
+  (e: 'probeAll'): void
 }>()
 
 const { t } = useI18n()

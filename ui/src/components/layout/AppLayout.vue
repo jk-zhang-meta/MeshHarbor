@@ -132,7 +132,7 @@
 
       <v-divider />
 
-      <!-- Complete Offline-First Desktop Sidebar -->
+      <!-- Grouped Apple-Native Offline-First Desktop Sidebar (Game Boost is a standalone item!) -->
       <v-list v-if="isDesktopLocalNav" density="compact" nav class="nav-main-list" data-testid="nav-desktop-offline">
         <v-list-subheader v-if="!railActive" class="nav-section-header">
           {{ t('nav.sectionWorkspace') }}
@@ -140,13 +140,25 @@
         <v-list-item to="/overview" prepend-icon="mdi-view-dashboard-outline" :title="t('mh.nav.overview')" data-testid="nav-desktop-overview" />
         <v-list-item to="/devices" prepend-icon="mdi-monitor-multiple" :title="t('mh.nav.devices')" data-testid="nav-desktop-devices" />
         <v-list-item to="/vpn" prepend-icon="mdi-shield-lock-outline" :title="t('nav.vpn')" data-testid="nav-desktop-vpn" />
+        <v-list-item to="/game-boost" prepend-icon="mdi-gamepad-variant-outline" :title="t('mh.vpn.gameBoost.tab')" data-testid="nav-desktop-game-boost" />
+
+        <v-divider class="my-2" />
+        <v-list-subheader v-if="!railActive" class="nav-section-header">
+          {{ isZhLocale ? '互联与共享' : 'Connect & Share' }}
+        </v-list-subheader>
         <v-list-item to="/sharing" prepend-icon="mdi-share-variant-outline" :title="t('mh.nav.sharing')" data-testid="nav-desktop-sharing" />
         <v-list-item to="/forwards" prepend-icon="mdi-transit-connection-variant" :title="t('mh.nav.servicesAndTunnels')" data-testid="nav-desktop-forwards" />
         <v-list-item to="/quickdrop" prepend-icon="mdi-send-circle-outline" :title="t('mh.quickDrop.title')" data-testid="nav-desktop-quickdrop" />
         <v-list-item to="/clipboard" prepend-icon="mdi-clipboard-text-multiple-outline" :title="t('mh.clipboard.title')" data-testid="nav-desktop-clipboard" />
-        <v-list-item to="/gpu" prepend-icon="mdi-expansion-card" :title="t('nav.gpuServers')" data-testid="nav-desktop-gpu" />
+
         <v-divider class="my-2" />
+        <v-list-subheader v-if="!railActive" class="nav-section-header">
+          {{ isZhLocale ? '算力与告警' : 'Compute & Alerts' }}
+        </v-list-subheader>
+        <v-list-item to="/gpu" prepend-icon="mdi-expansion-card" :title="t('nav.gpuServers')" data-testid="nav-desktop-gpu" />
         <v-list-item to="/alerts" prepend-icon="mdi-bell-alert-outline" :title="t('mh.alerts.title')" data-testid="nav-desktop-alerts" />
+
+        <v-divider class="my-2" />
         <v-list-item to="/onboarding" prepend-icon="mdi-account-circle-outline" :title="t('mh.nav.accounts')" data-testid="nav-desktop-onboarding" />
         <v-list-item to="/settings" prepend-icon="mdi-cog-outline" :title="t('nav.settings')" data-testid="nav-desktop-settings" />
       </v-list>
@@ -193,6 +205,13 @@
           prepend-icon="mdi-shield-lock-outline"
           :title="t('nav.vpn')"
           data-testid="nav-vpn"
+        />
+        <v-list-item
+          v-if="caps.has('network')"
+          :to="`/tenant/${tenantId}/game-boost`"
+          prepend-icon="mdi-gamepad-variant-outline"
+          :title="t('mh.vpn.gameBoost.tab')"
+          data-testid="nav-game-boost"
         />
         <v-list-item
           v-if="caps.has('network')"
@@ -477,6 +496,9 @@ import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContex
 const superAdminBuild = isSuperAdminBuildEnabled()
 const isDesktopLocalNav = computed(() => currentBuildTarget() === 'desktop' || isTauriRuntime())
 const desktopCtx = useDesktopContext()
+const { t: i18nT, locale: i18nLocale } = useI18n()
+const isZhLocale = computed(() => String(i18nLocale.value).startsWith('zh'))
+void i18nT
 
 const { mobile, xs } = useDisplay()
 const { showError: showCreateOrgError } = useSnackbar()
@@ -514,11 +536,11 @@ watch(
 
 // ── Resizable drawer ─────────────────────────────────────────────
 const NAV_WIDTH_KEY = 'meshharbor-nav-width'
-const NAV_WIDTH_DEFAULT = 260
+const NAV_WIDTH_DEFAULT = 224
 function loadNavWidth(): number {
   try {
     const v = Number(localStorage.getItem(NAV_WIDTH_KEY))
-    if (Number.isFinite(v) && v >= 220 && v <= 520) return v
+    if (Number.isFinite(v) && v >= 192 && v <= 520) return v
   } catch {
     /* private browsing */
   }
@@ -526,7 +548,7 @@ function loadNavWidth(): number {
 }
 const navWidth = ref(loadNavWidth())
 function onNavResizeMove(e: MouseEvent) {
-  navWidth.value = Math.min(520, Math.max(220, e.clientX))
+  navWidth.value = Math.min(520, Math.max(192, e.clientX))
 }
 function stopNavResize() {
   document.removeEventListener('mousemove', onNavResizeMove)
@@ -825,8 +847,10 @@ onUnmounted(() => {
 <style scoped>
 .app-brand-logo {
   display: block;
-  height: 32px;
+  height: 26px;
+  max-width: 138px;
   width: auto;
+  object-fit: contain;
 }
 
 .app-nav :deep(.v-navigation-drawer__content) {

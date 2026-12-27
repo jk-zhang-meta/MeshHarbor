@@ -1,20 +1,20 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container fluid class="pa-3 pa-md-5" data-testid="desktop-overview-view">
-    <!-- Hero Device & Account Banner -->
+  <v-container fluid class="pa-3 pa-md-5 dov-root" data-testid="desktop-overview-view">
+    <!-- Top Status & Account Header -->
     <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-4">
-      <div>
+      <div class="min-width-0">
         <div class="d-flex align-center flex-wrap ga-2">
           <h1 class="text-h5 font-weight-semibold mb-0">{{ deviceName }}</h1>
-          <v-chip
-            size="x-small"
-            variant="tonal"
-            :color="daemonOnline ? 'success' : 'error'"
+          <span
+            class="mh-presence dov-status-pill"
+            :class="daemonOnline ? 'mh-presence--online dov-status-pill--on' : 'mh-presence--offline'"
             data-testid="desktop-daemon-chip"
           >
-            {{ daemonOnline ? tr('服务运行中', 'Daemon Ready') : tr('服务离线', 'Daemon Offline') }}
-          </v-chip>
+            <span class="mh-presence__dot" />
+            {{ daemonOnline ? tr('本机服务正常', 'Local service ready') : tr('本机服务未运行', 'Local service stopped') }}
+          </span>
           <v-chip v-if="status?.agent_version" size="x-small" variant="outlined" class="mh-mono">
             {{ formatDisplayVersion(status.agent_version) }}
           </v-chip>
@@ -24,14 +24,15 @@
             {{ tr('已登录账号', 'Signed in as') }}: <strong>{{ accountEmail }}</strong>
           </template>
           <template v-else-if="status?.is_guest">
-            {{ tr('访客模式（本地 VPN 与邀请受控可用）', 'Guest mode (local VPN & temporary access active)') }}
+            {{ tr('临时协助模式（本机 VPN、游戏加速与临时受控均可用）', 'Temporary access mode (local VPN & Game Boost ready)') }}
           </template>
           <template v-else>
-            {{ tr('本地离线模式 — 可直接使用本地 VPN 与游戏加速，或登录账号同步全部设备', 'Offline local mode — local VPN & Game Boost ready; sign in to sync your fleet') }}
+            {{ tr('离线本地模式 — 可直接使用 VPN 与游戏加速；登录账号后同步全部设备', 'Offline mode — VPN & Game Boost ready; sign in to sync your devices') }}
           </template>
         </p>
       </div>
-      <div class="d-flex align-center flex-wrap ga-2">
+
+      <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
         <v-btn
           size="small"
           variant="outlined"
@@ -62,7 +63,7 @@
           data-testid="desktop-open-web-btn"
           @click="openWebConsole"
         >
-          {{ tr('打开网页控制台', 'Open Web Console') }}
+          {{ tr('打开网页控制台', 'Web Console') }}
         </v-btn>
       </div>
     </div>
@@ -78,9 +79,9 @@
     </v-alert>
 
     <!-- Pending Remote-Control Consents (Safety Priority) -->
-    <v-card v-if="pendingConsents.length > 0" variant="outlined" color="warning" class="pa-3 mb-4">
+    <v-card v-if="pendingConsents.length > 0" variant="outlined" color="warning" rounded="lg" class="pa-3 mb-4">
       <div class="text-subtitle-2 font-weight-semibold mb-2">
-        {{ tr('待审批远程控制请求', 'Pending Remote Control Requests') }}
+        {{ tr('待审批远程控制请求', 'Pending Remote Access Requests') }}
       </div>
       <div
         v-for="req in pendingConsents"
@@ -99,99 +100,159 @@
       </div>
     </v-card>
 
-    <!-- 4-Card Live Architecture Status Strip -->
-    <v-row dense class="mb-4">
-      <v-col cols="12" sm="6" lg="3">
-        <v-card variant="outlined" class="pa-3 h-100">
-          <div class="d-flex align-center justify-space-between mb-1">
-            <span class="text-caption text-medium-emphasis">{{ tr('控制平面', 'Control Plane') }}</span>
-            <v-icon size="18" :color="controlOnline ? 'success' : 'medium-emphasis'">mdi-cloud-check-outline</v-icon>
-          </div>
-          <div class="text-subtitle-1 font-weight-semibold">
-            {{ controlOnline ? tr('已连接', 'Connected') : tr('离线', 'Offline') }}
-          </div>
-          <div class="text-caption text-medium-emphasis text-truncate">
-            {{ status?.server_url || '—' }}
-          </div>
-        </v-card>
-      </v-col>
+    <!-- 4-Card Live Status Ribbon (Human Vocabulary Only) -->
+    <div class="dov-kpi-grid mb-4">
+      <div class="dov-kpi-card">
+        <div class="dov-kpi-head">
+          <span class="dov-kpi-label">{{ tr('管理服务器', 'Management Server') }}</span>
+          <v-icon size="17" :color="controlOnline ? 'success' : 'medium-emphasis'">mdi-cloud-check-outline</v-icon>
+        </div>
+        <div class="dov-kpi-val">
+          {{ controlOnline ? tr('已连接', 'Connected') : tr('未连接', 'Offline') }}
+        </div>
+        <div class="dov-kpi-sub text-truncate">
+          {{ serverHostLabel }}
+        </div>
+      </div>
 
-      <v-col cols="12" sm="6" lg="3">
-        <v-card variant="outlined" class="pa-3 h-100">
-          <div class="d-flex align-center justify-space-between mb-1">
-            <span class="text-caption text-medium-emphasis">HarborFabric Mesh</span>
-            <v-icon size="18" :color="overlayIp ? 'primary' : 'medium-emphasis'">mdi-lan-connect</v-icon>
-          </div>
-          <div class="text-subtitle-1 font-weight-semibold mh-mono">
-            {{ overlayIp || tr('未激活', 'Inactive') }}
-          </div>
-          <div class="text-caption text-medium-emphasis mh-tabular">
-            {{ tr(`在线对端 ${onlinePeers} 台`, `${onlinePeers} online peers`) }}
-          </div>
-        </v-card>
-      </v-col>
+      <div class="dov-kpi-card">
+        <div class="dov-kpi-head">
+          <span class="dov-kpi-label">{{ tr('我的设备网络', 'My Device Network') }}</span>
+          <v-icon size="17" :color="overlayIp ? 'primary' : 'medium-emphasis'">mdi-lan-connect</v-icon>
+        </div>
+        <div class="dov-kpi-val mh-mono">
+          {{ overlayIp || tr('未激活', 'Inactive') }}
+        </div>
+        <div class="dov-kpi-sub mh-tabular">
+          {{ tr(`在线对端 ${onlinePeers} 台`, `${onlinePeers} online peers`) }}
+        </div>
+      </div>
 
-      <v-col cols="12" sm="6" lg="3">
-        <v-card variant="outlined" class="pa-3 h-100" to="/vpn" hover>
-          <div class="d-flex align-center justify-space-between mb-1">
-            <span class="text-caption text-medium-emphasis">{{ t('nav.vpn') }}</span>
-            <v-icon size="18" :color="vpnSnap?.running ? 'success' : 'medium-emphasis'">mdi-shield-lock-outline</v-icon>
-          </div>
-          <div class="text-subtitle-1 font-weight-semibold">
-            {{ vpnSnap?.running ? `${(vpnSnap.gateway_mode || 'proxy').toUpperCase()} · ${(vpnSnap.route_mode || 'rule').toUpperCase()}` : tr('已停止', 'Stopped') }}
-          </div>
-          <div class="text-caption text-medium-emphasis mh-mono text-truncate">
-            {{ vpnSnap?.exit_region || vpnSnap?.exit_ip ? [vpnSnap.exit_region, vpnSnap.exit_ip].filter(Boolean).join(' · ') : (vpnSnap?.core_version || 'Mihomo') }}
-          </div>
-        </v-card>
-      </v-col>
+      <router-link to="/vpn" class="dov-kpi-card dov-kpi-card--link">
+        <div class="dov-kpi-head">
+          <span class="dov-kpi-label">{{ t('nav.vpn') }}</span>
+          <v-icon size="17" :color="vpnSnap?.running ? 'success' : 'medium-emphasis'">mdi-shield-lock-outline</v-icon>
+        </div>
+        <div class="dov-kpi-val">
+          {{ vpnSummaryHeadline }}
+        </div>
+        <div class="dov-kpi-sub text-truncate">
+          {{ vpnSummarySub }}
+        </div>
+      </router-link>
 
-      <v-col cols="12" sm="6" lg="3">
-        <v-card variant="outlined" class="pa-3 h-100" to="/devices" hover>
-          <div class="d-flex align-center justify-space-between mb-1">
-            <span class="text-caption text-medium-emphasis">{{ t('mh.nav.devices') }}</span>
-            <v-icon size="18" color="primary">mdi-monitor-multiple</v-icon>
-          </div>
-          <div class="text-subtitle-1 font-weight-semibold mh-tabular">
-            {{ onlineDeviceCount }} / {{ devices.length }}
-          </div>
-          <div class="text-caption text-medium-emphasis">
-            {{ tr('查看与远程连接设备', 'Manage & connect devices') }}
-          </div>
-        </v-card>
-      </v-col>
-    </v-row>
-
-    <!-- Quick Module Shortcuts -->
-    <div class="text-subtitle-2 font-weight-semibold mb-2">
-      {{ tr('核心功能', 'Quick Access') }}
+      <router-link to="/devices" class="dov-kpi-card dov-kpi-card--link">
+        <div class="dov-kpi-head">
+          <span class="dov-kpi-label">{{ t('mh.nav.devices') }}</span>
+          <v-icon size="17" color="primary">mdi-monitor-multiple</v-icon>
+        </div>
+        <div class="dov-kpi-val mh-tabular">
+          {{ onlineDeviceCount }} / {{ devices.length }}
+        </div>
+        <div class="dov-kpi-sub">
+          {{ tr('点击查看全部设备', 'View all devices') }}
+        </div>
+      </router-link>
     </div>
-    <v-row dense class="mb-4">
-      <v-col v-for="tile in quickTiles" :key="tile.to" cols="6" sm="4" md="3">
-        <v-card variant="outlined" :to="tile.to" hover class="pa-3 h-100">
-          <div class="d-flex align-center ga-2 mb-1">
-            <v-icon size="18" color="primary">{{ tile.icon }}</v-icon>
-            <span class="text-body-2 font-weight-medium">{{ tile.title }}</span>
-          </div>
-          <div class="text-caption text-medium-emphasis">{{ tile.desc }}</div>
-        </v-card>
-      </v-col>
-    </v-row>
 
-    <!-- Service & Self-Update Footer Card -->
-    <v-card variant="outlined" class="pa-4">
+    <!-- SIGNATURE CENTERPIECE: 3D Interactive Earth Globe + Online Devices Split -->
+    <div class="dov-hero-split mb-4" data-testid="desktop-overview-globe-split">
+      <DesktopMeshGlobeCard
+        :height="400"
+        :title="tr('全球设备网络', 'Global Device Network')"
+        :subtitle="tr('点击地球上的设备节点可查看详情、发起远程桌面或延迟测速', 'Click any device on the globe to inspect, connect, or ping')"
+        @select-device="openInspector"
+      />
+
+      <!-- Companion Nearby / Online Devices List -->
+      <section class="dov-devices-panel" data-testid="desktop-overview-devices-panel">
+        <div class="dov-panel-head">
+          <div>
+            <h2 class="dov-panel-title">{{ tr('在线与常用设备', 'Devices') }}</h2>
+            <div class="text-caption text-medium-emphasis mh-tabular">
+              {{ tr(`${onlineDeviceCount} 台在线 · 共 ${devices.length} 台`, `${onlineDeviceCount} online · ${devices.length} total`) }}
+            </div>
+          </div>
+          <v-btn size="x-small" variant="text" color="primary" to="/devices" append-icon="mdi-chevron-right">
+            {{ tr('全部', 'All') }}
+          </v-btn>
+        </div>
+
+        <div v-if="prioritizedDevices.length > 0" class="dov-device-list">
+          <div
+            v-for="dev in prioritizedDevices"
+            :key="dev.id"
+            class="dov-device-item"
+            role="button"
+            tabindex="0"
+            :data-testid="`desktop-overview-device-${dev.id}`"
+            @click="openInspector(dev)"
+            @keyup.enter="openInspector(dev)"
+          >
+            <div class="d-flex align-center ga-2 min-width-0">
+              <span class="dov-dev-dot" :class="dev.is_online ? 'is-on' : 'is-off'" />
+              <v-icon size="16" class="text-medium-emphasis flex-shrink-0">{{ osIcon(dev.os) }}</v-icon>
+              <div class="min-width-0">
+                <div class="text-body-2 font-weight-medium text-truncate">
+                  {{ dev.display_name || dev.name }}
+                  <span v-if="dev.is_self" class="dov-self-tag ml-1">{{ tr('本机', 'This') }}</span>
+                </div>
+                <div class="text-caption text-medium-emphasis text-truncate mh-mono">
+                  {{ deviceSubtitle(dev) }}
+                </div>
+              </div>
+            </div>
+
+            <div class="d-flex align-center ga-1 flex-shrink-0" @click.stop>
+              <v-btn
+                v-if="dev.is_online && !dev.is_self"
+                size="x-small"
+                color="primary"
+                variant="tonal"
+                @click="openRemote(dev)"
+              >
+                {{ tr('远控', 'Connect') }}
+              </v-btn>
+              <v-btn
+                size="x-small"
+                icon="mdi-chevron-right"
+                variant="text"
+                :aria-label="tr('查看详情', 'Inspect')"
+                @click="openInspector(dev)"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div v-else class="dov-empty-panel">
+          <v-icon size="34" color="medium-emphasis" class="mb-2">mdi-laptop</v-icon>
+          <div class="text-body-2 font-weight-medium mb-1">
+            {{ isSignedIn ? tr('暂无其他设备', 'No devices yet') : tr('登录后同步所有设备', 'Sign in to sync devices') }}
+          </div>
+          <div class="text-caption text-medium-emphasis mb-3">
+            {{ tr('在电脑、服务器或路由器上安装 MeshHarbor 后将自动显示在这里。', 'Install MeshHarbor on your computers or servers to reach them here.') }}
+          </div>
+          <v-btn v-if="!isSignedIn" size="small" color="primary" variant="flat" to="/onboarding">
+            {{ tr('登录账号', 'Sign In') }}
+          </v-btn>
+        </div>
+      </section>
+    </div>
+
+    <!-- Compact Service & Updates Footer -->
+    <v-card variant="outlined" rounded="lg" class="pa-4">
       <div class="d-flex align-center justify-space-between flex-wrap ga-3">
         <div>
           <div class="text-subtitle-2 font-weight-semibold">
-            {{ tr('后台服务与自动更新', 'Device Service & Updates') }}
+            {{ tr('本机服务与软件更新', 'Local Service & Updates') }}
           </div>
           <div class="text-caption text-medium-emphasis mt-1">
-            {{ tr('当前版本', 'Current') }}: <span class="mh-mono">{{ formatDisplayVersion(updateInfo?.current || status?.agent_version) || '—' }}</span>
+            {{ tr('当前版本', 'Version') }}: <span class="mh-mono">{{ formatDisplayVersion(updateInfo?.current || status?.agent_version) || '—' }}</span>
             <template v-if="updateInfo?.latest && updateInfo.update_available">
-              · {{ tr('发现新版本', 'Available') }}: <strong class="mh-mono">{{ formatDisplayVersion(updateInfo.latest) }}</strong>
+              · {{ tr('发现新版本', 'Update available') }}: <strong class="mh-mono">{{ formatDisplayVersion(updateInfo.latest) }}</strong>
             </template>
             <template v-else-if="updateInfo?.stage === 'up_to_date'">
-              · {{ tr('已是最新', 'Up to date') }}
+              · {{ tr('已是最新版本', 'Up to date') }}
             </template>
           </div>
         </div>
@@ -213,11 +274,17 @@
             {{ tr('重启服务', 'Restart Service') }}
           </v-btn>
           <v-btn size="x-small" variant="text" prepend-icon="mdi-folder-text-outline" @click="openLogs">
-            {{ tr('打开日志目录', 'Logs Folder') }}
+            {{ tr('日志目录', 'Logs') }}
           </v-btn>
         </div>
       </div>
     </v-card>
+
+    <!-- Shared Slide-Over Device Inspector -->
+    <DesktopDeviceInspectorDrawer
+      v-model="inspectorOpen"
+      :device="inspectedDevice"
+    />
   </v-container>
 </template>
 
@@ -227,12 +294,16 @@ import { useI18n } from 'vue-i18n'
 import {
   invokeDesktop,
   refreshDesktopDevices,
+  refreshDesktopMesh,
   refreshDesktopStatus,
   useDesktopContext,
+  type DesktopDeviceItem,
 } from '@/composables/useDesktopContext'
 import { getPlatformAdapter, type LocalVpnSnapshot } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
 import { formatDisplayVersion } from '@/utils/format'
+import DesktopMeshGlobeCard from '@/components/desktop/DesktopMeshGlobeCard.vue'
+import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInspectorDrawer.vue'
 
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
@@ -246,6 +317,12 @@ const pendingConsents = ref<Array<{ session: string; requester?: string }>>([])
 const checkingUpdate = ref(false)
 const notice = ref('')
 const error = ref('')
+const inspectorOpen = ref(false)
+const inspectedDeviceId = ref<string | null>(null)
+
+const inspectedDevice = computed(
+  () => devices.value.find((d) => d.id === inspectedDeviceId.value) ?? null,
+)
 
 const daemonOnline = computed(() => Boolean(status.value?.service_running || deviceView.value?.available))
 const controlOnline = computed(() => Boolean(deviceView.value?.status?.connected || platformStore.controlPlane === 'connected'))
@@ -255,16 +332,78 @@ const onlineDeviceCount = computed(() => devices.value.filter((d) => d.is_online
 const localVpnOverride = ref<LocalVpnSnapshot | null>(null)
 const vpnSnap = computed(() => localVpnOverride.value ?? platformStore.localVpnSnapshot)
 
-const quickTiles = computed(() => [
-  { to: '/vpn', icon: 'mdi-shield-lock-outline', title: t('nav.vpn'), desc: tr('分流、节点测速与游戏加速', 'Proxy, TUN & Game Boost') },
-  { to: '/devices', icon: 'mdi-monitor-multiple', title: t('mh.nav.devices'), desc: tr('原生远控、唤醒与电源管理', 'Remote control, WoL & power') },
-  { to: '/sharing', icon: 'mdi-share-variant-outline', title: t('mh.nav.sharing'), desc: tr('设备分享与临时邀请码', 'Device shares & invite codes') },
-  { to: '/forwards', icon: 'mdi-transit-connection-variant', title: t('mh.nav.servicesAndTunnels'), desc: tr('本机 127.0.0.1 私有端口转发', 'Loopback port forwards') },
-  { to: '/quickdrop', icon: 'mdi-send-circle-outline', title: t('mh.quickDrop.title'), desc: tr('跨设备文件与文本快传', 'Fast peer file & text drop') },
-  { to: '/clipboard', icon: 'mdi-clipboard-text-multiple-outline', title: t('mh.clipboard.title'), desc: tr('全设备端到端同步剪贴板', 'End-to-end clipboard sync') },
-  { to: '/gpu', icon: 'mdi-expansion-card', title: t('nav.gpuServers'), desc: tr('实时 GPU 显存与任务监控', 'Live GPU fleet telemetry') },
-  { to: '/settings', icon: 'mdi-cog-outline', title: tr('设置与权限', 'Settings'), desc: tr('开机自启、目录与服务配置', 'Autostart, folders & service') },
-])
+const serverHostLabel = computed(() => {
+  const url = status.value?.server_url
+  if (!url) return '—'
+  try {
+    return new URL(url).host
+  } catch {
+    return url
+  }
+})
+
+const vpnSummaryHeadline = computed(() => {
+  const s = vpnSnap.value
+  if (!s || !s.running) return tr('已停止', 'Stopped')
+  if (s.tun_enabled || s.gateway_mode === 'tun') return tr('运行中 · 设备流量', 'Running · TUN')
+  if (s.system_proxy) return tr('运行中 · 系统代理', 'Running · System proxy')
+  return tr('运行中 · 仅本地端口', 'Running · Local ports')
+})
+
+const vpnSummarySub = computed(() => {
+  const s = vpnSnap.value
+  if (!s) return tr('点击管理分流与节点', 'Manage proxy & routing')
+  if (s.exit_region || s.exit_ip) {
+    return [s.exit_region, s.exit_ip].filter(Boolean).join(' · ')
+  }
+  const route =
+    s.route_mode === 'global'
+      ? tr('全部走代理', 'All via proxy')
+      : s.route_mode === 'direct'
+        ? tr('全部直连', 'All direct')
+        : tr('按规则分流', 'Rules mode')
+  return s.running ? route : tr('点击开启代理或切换节点', 'Click to start or pick nodes')
+})
+
+const prioritizedDevices = computed(() =>
+  [...devices.value]
+    .sort((a, b) => {
+      if (a.is_online !== b.is_online) return a.is_online ? -1 : 1
+      if (Boolean(a.is_self) !== Boolean(b.is_self)) return a.is_self ? 1 : -1
+      return (a.display_name || a.name).localeCompare(b.display_name || b.name)
+    })
+    .slice(0, 12),
+)
+
+function osIcon(os?: string): string {
+  const low = (os || '').toLowerCase()
+  if (low.includes('win')) return 'mdi-microsoft-windows'
+  if (low.includes('mac') || low.includes('darwin')) return 'mdi-apple'
+  if (low.includes('android')) return 'mdi-android'
+  if (low.includes('ios')) return 'mdi-cellphone'
+  return 'mdi-linux'
+}
+
+function deviceSubtitle(dev: DesktopDeviceItem): string {
+  const loc = [dev.city, dev.country_code].filter(Boolean).join(', ')
+  if (loc && dev.overlay_ip) return `${loc} · ${dev.overlay_ip}`
+  return dev.overlay_ip || loc || (dev.os || '—')
+}
+
+function openInspector(dev: DesktopDeviceItem) {
+  inspectedDeviceId.value = dev.id
+  inspectorOpen.value = true
+}
+
+async function openRemote(dev: DesktopDeviceItem) {
+  error.value = ''
+  try {
+    await invokeDesktop('cmd_open_remote', { agentId: dev.id, org: null })
+    notice.value = tr(`正在打开「${dev.display_name || dev.name}」的远程桌面`, `Opening remote desktop for ${dev.display_name || dev.name}`)
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  }
+}
 
 let refreshSeq = 0
 
@@ -275,6 +414,7 @@ async function refreshAll() {
   await Promise.allSettled([
     refreshDesktopStatus(),
     refreshDesktopDevices(),
+    refreshDesktopMesh(),
     getPlatformAdapter().localVpn.getSnapshot().then((s) => {
       if (contextEpoch.value === startEpoch && reqSeq === refreshSeq) {
         localVpnOverride.value = s
@@ -319,7 +459,7 @@ async function checkUpdate() {
 async function applyUpdate() {
   try {
     await invokeDesktop('cmd_apply_update')
-    notice.value = tr('已触发后台更新', 'Update started in background')
+    notice.value = tr('已开始后台下载并更新', 'Update started in background')
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   }
@@ -328,7 +468,7 @@ async function applyUpdate() {
 async function restartDaemon() {
   try {
     await invokeDesktop('cmd_restart_daemon', { reason: 'desktop-overview' })
-    notice.value = tr('已发送重启服务指令', 'Service restart requested')
+    notice.value = tr('已发送重启本机服务指令', 'Local service restart requested')
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   }
@@ -351,6 +491,8 @@ watch(contextEpoch, () => {
   refreshSeq += 1
   pendingConsents.value = []
   localVpnOverride.value = null
+  inspectorOpen.value = false
+  inspectedDeviceId.value = null
   notice.value = ''
   error.value = ''
   void refreshAll()
@@ -360,3 +502,155 @@ onMounted(() => {
   void refreshAll()
 })
 </script>
+
+<style scoped>
+.dov-root {
+  min-width: 0;
+}
+.dov-status-pill {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-on-surface), 0.06);
+}
+.dov-status-pill--on {
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+}
+.dov-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 1020px) {
+  .dov-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 560px) {
+  .dov-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.dov-kpi-card {
+  min-width: 0;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
+  background: rgb(var(--v-theme-surface));
+  color: inherit;
+  text-decoration: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 160ms ease, transform 160ms ease;
+}
+.dov-kpi-card--link:hover {
+  border-color: rgba(var(--v-theme-primary), 0.55);
+}
+.dov-kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dov-kpi-label {
+  font-size: 0.75rem;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+}
+.dov-kpi-val {
+  font-size: 0.96rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dov-kpi-sub {
+  font-size: 0.74rem;
+  color: rgba(var(--v-theme-on-surface), 0.6);
+}
+.dov-hero-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(270px, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+@media (max-width: 1120px) {
+  .dov-hero-split {
+    grid-template-columns: 1fr;
+  }
+}
+.dov-devices-panel {
+  min-width: 0;
+  border-radius: 16px;
+  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
+  background: rgb(var(--v-theme-surface));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.dov-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+}
+.dov-panel-title {
+  font-size: 0.94rem;
+  font-weight: 600;
+  margin: 0;
+}
+.dov-device-list {
+  flex: 1;
+  overflow-y: auto;
+  max-height: 448px;
+}
+.dov-device-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.12));
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+.dov-device-item:last-child {
+  border-bottom: none;
+}
+.dov-device-item:hover {
+  background: rgba(var(--v-theme-primary), 0.05);
+}
+.dov-dev-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dov-dev-dot.is-on {
+  background: #10b981;
+}
+.dov-dev-dot.is-off {
+  background: #94a3b8;
+}
+.dov-self-tag {
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-primary), 0.12);
+  color: rgb(var(--v-theme-primary));
+}
+.dov-empty-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 28px 18px;
+}
+</style>

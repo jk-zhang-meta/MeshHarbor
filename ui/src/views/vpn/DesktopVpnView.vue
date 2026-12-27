@@ -2,7 +2,7 @@
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
   <v-container fluid class="pa-3 pa-md-5" data-testid="desktop-vpn-view">
-    <MetaCubeVpnWorkspace mode="local" />
+    <MetaCubeVpnWorkspace mode="local" hide-game-boost-tab />
   </v-container>
 </template>
 

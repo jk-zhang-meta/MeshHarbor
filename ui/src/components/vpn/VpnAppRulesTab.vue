@@ -174,7 +174,7 @@
       {{ t('mh.vpn.appRules.empty') }}
     </div>
 
-    <!-- Deterministic Compiled Mihomo Override Preview -->
+    <!-- Applied App Routing Rules Preview -->
     <v-card v-if="compiledRules.length > 0" variant="tonal" class="pa-3 mt-3" data-testid="app-rules-preview">
       <div class="text-caption font-weight-semibold mb-1">
         {{ t('mh.vpn.appRules.compiledPreview') }}

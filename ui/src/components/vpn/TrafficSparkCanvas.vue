@@ -148,6 +148,9 @@ onMounted(() => pushSample(props.upBps, props.downBps))
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 12px;
   border-radius: 10px;
   border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));

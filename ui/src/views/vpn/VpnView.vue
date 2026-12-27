@@ -3698,11 +3698,7 @@ const selectedDeviceCoreLabel = computed(() => {
   const engineRaw = (gw?.core_engine ?? '').trim()
   const verRaw = (gw?.core_version ?? '').trim()
   if (!engineRaw && !verRaw) return ''
-  const engine = engineRaw.toLowerCase().includes('mihomo') ? 'Mihomo' : engineRaw || 'Mihomo'
-  if (!verRaw) return engine
-  const cleanedVer = verRaw.replace(/[-+.\s]*itachi[-_]tls[-_]fallback$/i, '')
-  const verDisplay = /^v/i.test(cleanedVer) ? cleanedVer : `v${cleanedVer}`
-  return `${engine} ${verDisplay}`
+  return t('mh.vpn.settings.coreRuntimeTitle')
 })
 
 const targetDeviceItems = computed(() => {
@@ -4397,28 +4393,11 @@ const connectionsTabBadgeCount = computed(() => {
 
 const coreEngineBadgeLabel = computed(() => {
   const info = vpnStore.coreInfo
-  const engineRaw = info.engine.trim()
-  const isMihomo = engineRaw.toLowerCase().includes('mihomo')
-  const engineDisplay = isMihomo ? 'Mihomo' : engineRaw || 'Mihomo'
-  if (info.version) {
-    const cleanedVer = info.version
-      .trim()
-      .replace(/[-+.\s]*itachi[-_]tls[-_]fallback$/i, '')
-    const verDisplay = /^v/i.test(cleanedVer) ? cleanedVer : `v${cleanedVer}`
-    if (info.isCustomTlsFallback) {
-      return `${engineDisplay} ${verDisplay} · itachi-tls-fallback`
-    }
-    return `${engineDisplay} ${verDisplay}`
+  const base = t('mh.vpn.settings.coreRuntimeTitle')
+  if (info.reported && !info.installed) {
+    return `${base} · ${t('mh.vpn.home.coreNotInstalled')}`
   }
-  if (info.isCustomTlsFallback) {
-    const base = `${engineDisplay} (itachi-tls-fallback)`
-    return info.reported && !info.installed
-      ? `${base} · ${t('mh.vpn.home.coreNotInstalled')}`
-      : base
-  }
-  return info.reported && !info.installed
-    ? `${engineDisplay} · ${t('mh.vpn.home.coreNotInstalled')}`
-    : engineDisplay
+  return base
 })
 
 const showTlsFallbackBadge = computed(() => {

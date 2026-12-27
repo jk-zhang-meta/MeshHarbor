@@ -471,8 +471,10 @@ describe('Wave-2U: Codex-A R2 + Super-Admin §8 + Wave-2 M4/M12/M16 UI Polish', 
       expect.objectContaining({ gateway_mode: 'off', keep_core_running: false }),
     )
 
-    // Opening Profiles calls listSubscriptions(), preserves dirty draft on SAME-profile click, and prompts on OTHER-profile click
-    await wrapper.find('[data-testid="mcw-tab-profiles"]').trigger('click')
+    // Opening Proxies -> Profiles calls listSubscriptions(), preserves dirty draft on SAME-profile click, and prompts on OTHER-profile click
+    await wrapper.find('[data-testid="mcw-tab-proxies"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="mcw-subtab-profiles"]').trigger('click')
     await flushPromises()
     expect(listSubscriptions).toHaveBeenCalledTimes(1)
     expect(getProfileDoc).toHaveBeenCalledTimes(1)

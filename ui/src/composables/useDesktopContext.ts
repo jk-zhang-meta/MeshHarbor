@@ -43,8 +43,28 @@ export interface DesktopDeviceItem {
   status?: string
   presence?: string
   is_online?: boolean
+  reachable?: boolean
+  is_self?: boolean
+  is_relay?: boolean
+  is_outdated?: boolean
+  vpn_role?: string | null
+  last_seen_at?: string | null
   overlay_ip?: string | null
+  overlay_node_id?: string | null
   magic_dns_name?: string | null
+  public_ip?: string | null
+  physical_public_ip?: string | null
+  country_code?: string | null
+  country?: string | null
+  region?: string | null
+  city?: string | null
+  lat?: number | null
+  lon?: number | null
+  accuracy_radius_km?: number | null
+  geo_level?: 'coords' | 'city' | 'region' | 'country' | 'unknown' | null
+  effective_zone_id?: string | null
+  effective_zone_name?: string | null
+  relay_home?: string | null
   tags?: string[]
   has_gpu?: boolean
   gpu_server?: boolean
@@ -52,6 +72,59 @@ export interface DesktopDeviceItem {
   role?: string
   is_guest?: boolean
   tenant_id?: string | null
+}
+
+export interface DesktopMeshEdgeEnd {
+  node: string
+  carrier: string
+  relay?: string | null
+  rtt_ms?: number | null
+  stalled?: boolean
+}
+
+export interface DesktopMeshView {
+  org?: string
+  enabled?: boolean
+  center?: { id: string; name: string } | null
+  nodes: Array<{
+    id: string
+    label?: string
+    name?: string
+    overlay_ip?: string
+    agent_id_hex?: string | null
+    relay_home?: string | null
+    status?: string
+  }>
+  agents: Array<{
+    id: string
+    name?: string
+    display_name?: string | null
+    last_presence?: string
+    agent_version?: string
+    relay_home?: string | null
+    os?: string
+  }>
+  edges: Array<{
+    kind?: string
+    from: string
+    to: string
+    carrier: string
+    rtt_ms?: number | null
+    stalled?: boolean
+    reports?: number
+    ends?: DesktopMeshEdgeEnd[]
+  }>
+  self_node_id?: string | null
+  overlay?: string
+  acl_mode?: string
+}
+
+export interface DesktopEncoderCaps {
+  available?: boolean
+  codecs?: string[]
+  hardware?: string[]
+  summary?: string | null
+  [key: string]: unknown
 }
 
 export interface DesktopDeviceView {
@@ -94,13 +167,17 @@ const status = ref<DesktopStatusReport | null>(null)
 const accountState = ref<DesktopAccountState | null>(null)
 const deviceView = ref<DesktopDeviceView | null>(null)
 const devices = ref<DesktopDeviceItem[]>([])
+const mesh = ref<DesktopMeshView | null>(null)
+const encoderCaps = ref<DesktopEncoderCaps | null>(null)
 const loadingStatus = ref(false)
 const loadingDevices = ref(false)
+const loadingMesh = ref(false)
 const contextEpoch = ref(0)
 
 let observedAuthEpoch: number | null = null
 let statusSeq = 0
 let devicesSeq = 0
+let meshSeq = 0
 let initialized = false
 let listenersInstalled = false
 
@@ -112,6 +189,7 @@ export function clearDesktopAccountCaches(nextAuthEpoch?: number | null): void {
   contextEpoch.value += 1
   statusSeq += 1
   devicesSeq += 1
+  meshSeq += 1
   if (typeof nextAuthEpoch === 'number' && Number.isFinite(nextAuthEpoch) && nextAuthEpoch > 0) {
     const clean = Math.trunc(nextAuthEpoch)
     observedAuthEpoch = observedAuthEpoch === null ? clean : Math.max(observedAuthEpoch, clean)
@@ -120,8 +198,10 @@ export function clearDesktopAccountCaches(nextAuthEpoch?: number | null): void {
   accountState.value = null
   deviceView.value = null
   devices.value = []
+  mesh.value = null
   loadingStatus.value = false
   loadingDevices.value = false
+  loadingMesh.value = false
 }
 
 function ensureAccountResetListeners(): void {
@@ -134,8 +214,8 @@ function ensureAccountResetListeners(): void {
         ? Math.trunc(detail.epoch)
         : null
     clearDesktopAccountCaches(nextEpoch)
-    if (isTauriRuntime()) {
-      void refreshDesktopStatus().then(() => refreshDesktopDevices())
+    if (initialized && isTauriRuntime()) {
+      void refreshDesktopStatus().then(() => Promise.all([refreshDesktopDevices(), refreshDesktopMesh()]))
     }
   }
   window.addEventListener('mh:account-cleared', onCleared)
@@ -160,6 +240,15 @@ function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
     if (!id) continue
     const name = String(d.display_name || d.name || id)
     const presence = String(d.presence ?? d.status ?? '').toLowerCase()
+    const rawGeoLevel = typeof d.geo_level === 'string' ? d.geo_level : null
+    const geoLevel =
+      rawGeoLevel === 'coords' ||
+      rawGeoLevel === 'city' ||
+      rawGeoLevel === 'region' ||
+      rawGeoLevel === 'country' ||
+      rawGeoLevel === 'unknown'
+        ? rawGeoLevel
+        : null
     out.push({
       id,
       name: String(d.name ?? name),
@@ -174,8 +263,31 @@ function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
       status: typeof d.status === 'string' ? d.status : presence || undefined,
       presence: presence || undefined,
       is_online: typeof d.is_online === 'boolean' ? d.is_online : presence === 'online',
+      reachable: typeof d.reachable === 'boolean' ? d.reachable : undefined,
+      is_self: Boolean(d.is_self),
+      is_relay: Boolean(d.is_relay),
+      is_outdated: Boolean(d.is_outdated),
+      vpn_role: typeof d.vpn_role === 'string' ? d.vpn_role : null,
+      last_seen_at: typeof d.last_seen_at === 'string' ? d.last_seen_at : null,
       overlay_ip: typeof d.overlay_ip === 'string' ? d.overlay_ip : null,
+      overlay_node_id: typeof d.overlay_node_id === 'string' ? d.overlay_node_id : null,
       magic_dns_name: typeof d.magic_dns_name === 'string' ? d.magic_dns_name : null,
+      public_ip: typeof d.public_ip === 'string' ? d.public_ip : null,
+      physical_public_ip: typeof d.physical_public_ip === 'string' ? d.physical_public_ip : null,
+      country_code: typeof d.country_code === 'string' ? d.country_code : null,
+      country: typeof d.country === 'string' ? d.country : null,
+      region: typeof d.region === 'string' ? d.region : null,
+      city: typeof d.city === 'string' ? d.city : null,
+      lat: typeof d.lat === 'number' && Number.isFinite(d.lat) ? d.lat : null,
+      lon: typeof d.lon === 'number' && Number.isFinite(d.lon) ? d.lon : null,
+      accuracy_radius_km:
+        typeof d.accuracy_radius_km === 'number' && Number.isFinite(d.accuracy_radius_km)
+          ? d.accuracy_radius_km
+          : null,
+      geo_level: geoLevel,
+      effective_zone_id: typeof d.effective_zone_id === 'string' ? d.effective_zone_id : null,
+      effective_zone_name: typeof d.effective_zone_name === 'string' ? d.effective_zone_name : null,
+      relay_home: typeof d.relay_home === 'string' ? d.relay_home : null,
       tags: Array.isArray(d.tags) ? d.tags.map(String) : [],
       has_gpu: Boolean(d.has_gpu || d.gpu_server),
       gpu_count: typeof d.gpu_count === 'number' ? d.gpu_count : undefined,
@@ -280,11 +392,46 @@ export async function refreshDesktopDevices(): Promise<DesktopDeviceItem[]> {
   }
 }
 
-export function useDesktopContext() {
+export async function refreshDesktopMesh(): Promise<DesktopMeshView | null> {
+  if (!isTauriRuntime()) return null
   ensureAccountResetListeners()
-  if (!initialized && isTauriRuntime()) {
-    initialized = true
-    void refreshDesktopStatus().then(() => refreshDesktopDevices())
+  const startEpoch = contextEpoch.value
+  const reqSeq = ++meshSeq
+  loadingMesh.value = true
+  try {
+    const res = await invokeDesktop<DesktopMeshView>('cmd_mesh')
+    if (contextEpoch.value !== startEpoch || reqSeq !== meshSeq) return null
+    mesh.value = res ?? null
+    return mesh.value
+  } catch {
+    if (contextEpoch.value !== startEpoch || reqSeq !== meshSeq) return null
+    return mesh.value
+  } finally {
+    if (contextEpoch.value === startEpoch && reqSeq === meshSeq) {
+      loadingMesh.value = false
+    }
+  }
+}
+
+export async function refreshDesktopEncoderCaps(): Promise<DesktopEncoderCaps | null> {
+  if (!isTauriRuntime()) return null
+  try {
+    const res = await invokeDesktop<DesktopEncoderCaps>('cmd_encoder_caps')
+    encoderCaps.value = res ?? null
+    return encoderCaps.value
+  } catch {
+    return encoderCaps.value
+  }
+}
+
+export function useDesktopContext() {
+  if (isTauriRuntime()) {
+    ensureAccountResetListeners()
+    if (!initialized) {
+      initialized = true
+      void refreshDesktopStatus().then(() => Promise.all([refreshDesktopDevices(), refreshDesktopMesh()]))
+      void refreshDesktopEncoderCaps()
+    }
   }
 
   const deviceName = computed(() => status.value?.device_name || 'MeshHarbor')
@@ -307,15 +454,20 @@ export function useDesktopContext() {
     accountState,
     deviceView,
     devices,
+    mesh,
+    encoderCaps,
     contextEpoch,
     loadingStatus,
     loadingDevices,
+    loadingMesh,
     deviceName,
     accountEmail,
     isSignedIn,
     desktopTenantId,
     refreshDesktopStatus,
     refreshDesktopDevices,
+    refreshDesktopMesh,
+    refreshDesktopEncoderCaps,
     clearDesktopAccountCaches,
   }
 }

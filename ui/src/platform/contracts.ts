@@ -563,6 +563,93 @@ export interface LocalVpnSubscriptionItem {
   } | null
 }
 
+export interface LocalVpnRuleProvider {
+  name: string
+  behavior: string
+  format: string
+  vehicle_type: string
+  rule_count: number
+  updated_at: string
+}
+
+export interface LocalVpnTemplateItem {
+  id: string
+  name: string
+  description?: string
+  group_count?: number
+  rule_count?: number
+  sha256?: string
+}
+
+export interface LocalVpnEvalRuleRequest {
+  query: string
+  route_mode: string
+  active_group?: string | null
+  adblock_enabled: boolean
+  template_preset?: string | null
+  template_rules: string[]
+  custom_rules: string[]
+  control_plane_hosts?: string[]
+  transport_bypass_ips?: string[]
+}
+
+export interface LocalVpnEvalRuleResponse {
+  query: string
+  action: string
+  target: string
+  matched_rule?: string | null
+  rule_source: string
+  reason: string
+}
+
+export interface LocalVpnSiteTestResult {
+  ok: boolean
+  latency_ms?: number | null
+  status?: number | null
+  url: string
+  error?: string | null
+}
+
+export interface LocalVpnIpInfo {
+  ip?: string | null
+  country?: string | null
+  country_code?: string | null
+  region?: string | null
+  city?: string | null
+  isp?: string | null
+  org?: string | null
+  asn?: string | null
+}
+
+export interface LocalVpnApplyPatch {
+  enabled?: boolean
+  gateway_mode?: 'off' | 'proxy' | 'tun' | 'router_mix'
+  route_mode?: 'rule' | 'global' | 'direct'
+  listen_port?: number
+  allow_lan?: boolean
+  system_proxy?: boolean
+  system_proxy_guard?: boolean
+  system_proxy_guard_interval_secs?: number
+  system_proxy_bypass?: string[]
+  tun_stack?: string
+  tun_strict_route?: boolean
+  tun_mtu?: number
+  dns_enhanced_mode?: string
+  dns_nameservers?: string[]
+  dns_fallback?: string[]
+  dns_fake_ip_filter?: string[]
+  unified_delay?: boolean
+  tcp_concurrent?: boolean
+  ipv6_policy?: string
+  cn_bypass?: boolean
+  adblock_enabled?: boolean
+  log_level?: string
+  keep_core_running?: boolean
+  template_preset?: string
+  force_template_sync?: boolean
+  custom_rules?: string[]
+}
+
 export interface LocalVpnSnapshot {
   running: boolean
   gateway_mode: 'off' | 'proxy' | 'tun' | 'router_mix'
@@ -573,6 +660,44 @@ export interface LocalVpnSnapshot {
   core_version: string
   core_installed: boolean
   mixed_port?: number
+  listen_addr?: string | null
+  allow_lan?: boolean
+  template_preset?: string
+  template_sha256?: string | null
+  cn_bypass?: boolean
+  adblock_enabled?: boolean
+  ipv6_policy?: string
+  custom_rules?: string[]
+  active_rules?: string[]
+  rule_providers?: LocalVpnRuleProvider[]
+  active_flows_tcp?: number
+  active_flows_udp?: number
+  client_region?: string | null
+  tls_fallback_enabled?: boolean
+  active_profile_name?: string | null
+  subscription_node_count?: number
+  subscription_userinfo?: {
+    upload?: number
+    download?: number
+    total?: number
+    expire?: number
+  } | null
+  system_proxy_guard?: boolean
+  system_proxy_guard_interval_secs?: number
+  system_proxy_bypass?: string[]
+  tun_stack?: string
+  tun_strict_route?: boolean
+  tun_mtu?: number
+  dns_enhanced_mode?: string
+  dns_nameservers?: string[]
+  dns_fallback?: string[]
+  dns_fake_ip_filter?: string[]
+  unified_delay?: boolean
+  tcp_concurrent?: boolean
+  log_level?: string
+  keep_core_running?: boolean
+  apply_state?: string | null
+  apply_error?: string | null
   up_bps: number
   down_bps: number
   upload_total: number
@@ -677,16 +802,15 @@ export interface PlatformAdapter {
 
   readonly localVpn: {
     getSnapshot(): Promise<LocalVpnSnapshot>
-    apply(patch: {
-      enabled?: boolean
-      gateway_mode?: 'off' | 'proxy' | 'tun' | 'router_mix'
-      route_mode?: 'rule' | 'global' | 'direct'
-      system_proxy?: boolean
-      keep_core_running?: boolean
-    }): Promise<LocalVpnSnapshot>
+    apply(patch: LocalVpnApplyPatch): Promise<LocalVpnSnapshot>
     setMode(mode: 'rule' | 'global' | 'direct'): Promise<void>
     selectMember(group: string, member: string): Promise<void>
     probeGroup(group: string): Promise<Record<string, number | null>>
+    siteTest?(url: string, proxyPort?: number): Promise<LocalVpnSiteTestResult>
+    getIpInfo?(proxyPort?: number): Promise<LocalVpnIpInfo>
+    evalRule?(req: LocalVpnEvalRuleRequest): Promise<LocalVpnEvalRuleResponse>
+    listTemplates?(): Promise<LocalVpnTemplateItem[]>
+    refreshRuleProvider?(name?: string): Promise<LocalVpnSnapshot>
     getConnections(): Promise<LocalVpnConnectionRow[]>
     closeConnections(id?: string): Promise<void>
     getLogs(level?: string): Promise<LocalVpnLogRow[]>

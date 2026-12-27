@@ -1,12 +1,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container fluid class="pa-3 pa-md-5" data-testid="desktop-settings-view">
-    <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
+  <v-container fluid class="pa-3 pa-md-5 dset-root" data-testid="desktop-settings-view">
+    <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-4">
       <div>
-        <h1 class="text-h5 font-weight-semibold mb-0">{{ tr('桌面设置', 'Desktop Settings') }}</h1>
+        <h1 class="text-h5 font-weight-semibold mb-0">{{ tr('设置', 'Settings') }}</h1>
         <p class="text-caption text-medium-emphasis mt-1 mb-0">
-          {{ tr('开机自启、外观语言、文件接收目录、系统权限与守护进程配置。', 'Autostart, appearance, download directory, OS permissions, and daemon configuration.') }}
+          {{ tr('管理开机自启、外观与语言、文件目录、系统权限与本机服务。', 'Manage startup, appearance, language, downloads, permissions, and local service.') }}
         </p>
       </div>
       <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadAll">
@@ -21,119 +21,240 @@
       {{ error }}
     </v-alert>
 
-    <v-row dense class="mb-4">
-      <!-- General Preferences -->
-      <v-col cols="12" lg="6">
-        <v-card variant="outlined" class="pa-4 h-100">
-          <div class="text-subtitle-2 font-weight-semibold mb-3">{{ tr('常规偏好', 'General') }}</div>
-          <v-switch
-            :model-value="autostart"
-            color="primary"
-            density="compact"
-            hide-details
-            class="mb-3"
-            :label="tr('登录系统时后台静默启动 MeshHarbor', 'Start MeshHarbor silently on login')"
-            @update:model-value="(v) => toggleAutostart(Boolean(v))"
-          />
-          <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
-            <span class="text-body-2">{{ tr('文件保存目录', 'Download Directory') }}</span>
-            <div class="d-flex align-center ga-1">
-              <span class="text-caption mh-mono text-medium-emphasis">{{ filesDir || '—' }}</span>
+    <div class="dset-stack">
+      <!-- Group 1: General & Startup -->
+      <section class="dset-block">
+        <div class="dset-label">{{ tr('常规与启动', 'General & Startup') }}</div>
+        <div class="dset-group">
+          <div class="dset-row">
+            <div class="dset-copy">
+              <div class="dset-title">{{ tr('登录系统时后台静默启动', 'Start silently on login') }}</div>
+              <div class="dset-desc">{{ tr('保持本机设备网络与代理服务随时待命，不弹出窗口打扰。', 'Keep your device network and proxy service ready in the background.') }}</div>
+            </div>
+            <v-switch
+              :model-value="autostart"
+              color="primary"
+              density="compact"
+              hide-details
+              @update:model-value="(v) => toggleAutostart(Boolean(v))"
+            />
+          </div>
+
+          <div class="dset-row">
+            <div class="dset-copy">
+              <div class="dset-title">{{ tr('快传文件保存目录', 'Download Folder') }}</div>
+              <div class="dset-desc mh-mono text-truncate">{{ filesDir || '—' }}</div>
+            </div>
+            <div class="d-flex align-center ga-2 flex-shrink-0">
               <v-btn size="x-small" variant="outlined" @click="pickFilesDir">{{ tr('更改', 'Browse') }}</v-btn>
-              <v-btn size="x-small" variant="text" icon="mdi-folder-open-outline" @click="openFilesDir" />
+              <v-btn size="x-small" variant="text" icon="mdi-folder-open-outline" :title="tr('打开目录', 'Open folder')" @click="openFilesDir" />
             </div>
           </div>
-          <div class="d-flex flex-wrap ga-2">
-            <v-btn size="x-small" variant="outlined" prepend-icon="mdi-folder-cog-outline" @click="openConfigDir">
-              {{ tr('配置目录', 'Config Folder') }}
-            </v-btn>
-            <v-btn size="x-small" variant="outlined" prepend-icon="mdi-folder-text-outline" @click="openLogDir">
-              {{ tr('日志目录', 'Logs Folder') }}
-            </v-btn>
+        </div>
+      </section>
+
+      <!-- Group 2: Appearance & Language -->
+      <section class="dset-block">
+        <div class="dset-label">{{ tr('外观与语言', 'Appearance & Language') }}</div>
+        <div class="dset-group">
+          <div class="dset-row">
+            <div class="dset-copy">
+              <div class="dset-title">{{ tr('界面外观', 'Theme') }}</div>
+              <div class="dset-desc">{{ tr('选择浅色或深色界面外观。', 'Choose light or dark interface appearance.') }}</div>
+            </div>
+            <v-btn-toggle
+              :model-value="isDark ? 'dark' : 'light'"
+              mandatory
+              density="compact"
+              variant="outlined"
+              divided
+              class="mh-segmented"
+              @update:model-value="(v) => setTheme(String(v) === 'dark')"
+            >
+              <v-btn value="light" size="x-small" prepend-icon="mdi-weather-sunny">{{ tr('浅色', 'Light') }}</v-btn>
+              <v-btn value="dark" size="x-small" prepend-icon="mdi-weather-night">{{ tr('深色', 'Dark') }}</v-btn>
+            </v-btn-toggle>
+          </div>
+
+          <div class="dset-row">
+            <div class="dset-copy">
+              <div class="dset-title">{{ tr('显示语言', 'Language') }}</div>
+              <div class="dset-desc">{{ tr('切换应用界面使用的语言。', 'Choose the display language for MeshHarbor.') }}</div>
+            </div>
+            <v-btn-toggle
+              :model-value="isZh ? 'zh-CN' : 'en'"
+              mandatory
+              density="compact"
+              variant="outlined"
+              divided
+              class="mh-segmented"
+              @update:model-value="(v) => setLang(String(v))"
+            >
+              <v-btn value="zh-CN" size="x-small">简体中文</v-btn>
+              <v-btn value="en" size="x-small">English</v-btn>
+            </v-btn-toggle>
+          </div>
+        </div>
+      </section>
+
+      <!-- Group 3: System Permissions (when applicable, e.g. macOS) -->
+      <section v-if="permissions.length > 0" class="dset-block">
+        <div class="dset-label">{{ tr('隐私与系统权限', 'Privacy & Permissions') }}</div>
+        <div class="dset-group">
+          <div v-for="perm in permissions" :key="perm.id" class="dset-row">
+            <div class="dset-copy">
+              <div class="dset-title">{{ perm.label }}</div>
+              <div class="dset-desc">{{ perm.desc }}</div>
+            </div>
+            <div class="d-flex align-center ga-2 flex-shrink-0">
+              <v-chip size="x-small" variant="tonal" :color="perm.granted ? 'success' : 'warning'">
+                {{ perm.granted ? tr('已授权', 'Granted') : tr('需要授权', 'Needed') }}
+              </v-chip>
+              <v-btn v-if="!perm.granted" size="x-small" variant="outlined" @click="requestPerm(perm.id)">
+                {{ tr('前往授权', 'Grant') }}
+              </v-btn>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Group 4: Service, Folders & Troubleshooting -->
+      <section class="dset-block">
+        <div class="dset-label">{{ tr('本机服务与故障排查', 'Local Service & Troubleshooting') }}</div>
+        <div class="dset-group">
+          <div class="dset-row">
+            <div class="dset-copy">
+              <div class="dset-title">{{ tr('本机服务控制', 'Local Service') }}</div>
+              <div class="dset-desc">
+                {{ tr('当前版本', 'Version') }}:
+                <span class="mh-mono">{{ formatDisplayVersion(status?.agent_version) || '—' }}</span>
+                · {{ tr('遇到连接异常时可重启后台服务。', 'Restart the local service if connections stall.') }}
+              </div>
+            </div>
             <v-btn size="x-small" variant="tonal" color="primary" prepend-icon="mdi-restart" @click="restartDaemon">
-              {{ tr('重启后台服务', 'Restart Daemon') }}
+              {{ tr('重启服务', 'Restart Service') }}
             </v-btn>
           </div>
-        </v-card>
-      </v-col>
 
-      <!-- System Permissions -->
-      <v-col cols="12" lg="6">
-        <v-card variant="outlined" class="pa-4 h-100">
-          <div class="text-subtitle-2 font-weight-semibold mb-3">{{ tr('系统权限', 'System Permissions') }}</div>
-          <v-list v-if="permissions.length > 0" density="compact">
-            <v-list-item v-for="perm in permissions" :key="perm.id" class="px-0">
-              <v-list-item-title class="text-body-2">{{ perm.label }}</v-list-item-title>
-              <template #append>
-                <v-chip size="x-small" variant="tonal" :color="perm.granted ? 'success' : 'warning'" class="mr-2">
-                  {{ perm.granted ? tr('已授权', 'Granted') : tr('未授权', 'Needed') }}
-                </v-chip>
-                <v-btn
-                  v-if="!perm.granted"
-                  size="x-small"
-                  variant="outlined"
-                  @click="requestPerm(perm.id)"
-                >
-                  {{ tr('前往授权', 'Grant') }}
-                </v-btn>
-              </template>
-            </v-list-item>
-          </v-list>
-          <div v-else class="text-caption text-medium-emphasis py-3">
-            {{ tr('当前系统无需额外手动权限配置。', 'No extra OS permissions required on this platform.') }}
+          <div class="dset-row">
+            <div class="dset-copy">
+              <div class="dset-title">{{ tr('本地数据与日志目录', 'Data & Log Folders') }}</div>
+              <div class="dset-desc">{{ tr('打开配置文件或运行日志目录以便排查问题。', 'Open local config or log folders when troubleshooting.') }}</div>
+            </div>
+            <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
+              <v-btn size="x-small" variant="outlined" prepend-icon="mdi-folder-cog-outline" @click="openConfigDir">
+                {{ tr('配置目录', 'Config') }}
+              </v-btn>
+              <v-btn size="x-small" variant="outlined" prepend-icon="mdi-folder-text-outline" @click="openLogDir">
+                {{ tr('日志目录', 'Logs') }}
+              </v-btn>
+            </div>
           </div>
-        </v-card>
-      </v-col>
-    </v-row>
 
-    <!-- Daemon Config Entries -->
-    <v-card variant="outlined" class="pa-4">
-      <div class="text-subtitle-2 font-weight-semibold mb-2">
-        {{ tr('守护进程配置项', 'Daemon Configuration') }} ({{ configEntries.length }})
-      </div>
-      <v-table v-if="configEntries.length > 0" density="compact">
-        <thead>
-          <tr>
-            <th>Key</th>
-            <th>{{ tr('说明', 'Description') }}</th>
-            <th>{{ tr('当前值', 'Value') }}</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="entry in configEntries.slice(0, 40)" :key="entry.key">
-            <td class="mh-mono text-caption">{{ entry.key }}</td>
-            <td class="text-caption text-medium-emphasis">{{ entry.description }}</td>
-            <td class="mh-mono text-caption">{{ entry.value ?? 'default' }}</td>
-          </tr>
-        </tbody>
-      </v-table>
-      <div v-else class="text-caption text-medium-emphasis py-4 text-center">
-        {{ tr('连接守护进程后显示可调配置项。', 'Config entries load when the local daemon is running.') }}
-      </div>
-    </v-card>
+          <!-- Advanced Raw Local Service Config (quiet disclosure — never clutters primary Settings) -->
+          <div class="dset-row dset-row--stack">
+            <details class="dset-advanced" data-testid="desktop-settings-advanced">
+              <summary class="dset-advanced-summary">
+                <span>{{ tr('高级技术详情（本机服务参数）', 'Advanced Technical Details (Local Service Parameters)') }}</span>
+                <span class="text-caption text-medium-emphasis mh-tabular">{{ configEntries.length }}</span>
+              </summary>
+              <div class="mt-3">
+                <v-text-field
+                  v-model="configQuery"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  clearable
+                  prepend-inner-icon="mdi-magnify"
+                  :placeholder="tr('搜索参数名或说明…', 'Filter keys or descriptions…')"
+                  class="mb-2"
+                />
+                <v-table v-if="filteredConfigEntries.length > 0" density="compact" class="dset-raw-table">
+                  <thead>
+                    <tr>
+                      <th>Key</th>
+                      <th>{{ tr('说明', 'Description') }}</th>
+                      <th>{{ tr('当前值', 'Value') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="entry in filteredConfigEntries.slice(0, 60)" :key="entry.key">
+                      <td class="mh-mono text-caption">{{ entry.key }}</td>
+                      <td class="text-caption text-medium-emphasis">{{ entry.description }}</td>
+                      <td class="mh-mono text-caption">{{ entry.value ?? 'default' }}</td>
+                    </tr>
+                  </tbody>
+                </v-table>
+                <div v-else class="text-caption text-medium-emphasis py-3 text-center">
+                  {{ tr('暂无匹配的参数项。', 'No matching service parameters.') }}
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+    </div>
   </v-container>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { invokeDesktop } from '@/composables/useDesktopContext'
+import { useTheme } from 'vuetify'
+import { setLocale, type LocaleCode } from '@/plugins/i18n'
+import { isTauriRuntime } from '@/platform'
+import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
+import { formatDisplayVersion } from '@/utils/format'
 
 const { t, locale } = useI18n()
-const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
+const theme = useTheme()
+const isZh = computed(() => String(locale.value).startsWith('zh'))
+const tr = (zh: string, en: string) => (isZh.value ? zh : en)
+const isDark = computed(() => theme.global.current.value.dark)
+const { status } = useDesktopContext()
 
 const loading = ref(false)
 const autostart = ref(true)
 const filesDir = ref('')
-const permissions = ref<Array<{ id: string; label: string; granted: boolean }>>([])
+const permissions = ref<Array<{ id: string; label: string; desc: string; granted: boolean }>>([])
 const configEntries = ref<Array<{ key: string; value?: string | null; description: string }>>([])
+const configQuery = ref('')
 const notice = ref('')
 const error = ref('')
+
+const filteredConfigEntries = computed(() => {
+  const q = configQuery.value.trim().toLowerCase()
+  if (!q) return configEntries.value
+  return configEntries.value.filter((e) =>
+    [e.key, e.description, e.value].filter(Boolean).some((v) => String(v).toLowerCase().includes(q)),
+  )
+})
 
 interface PermissionStatePayload {
   applicable?: boolean
   screen_recording?: boolean
   accessibility?: boolean
+}
+
+function setTheme(dark: boolean) {
+  const name = dark ? 'dark' : 'light'
+  theme.global.name.value = name
+  try {
+    localStorage.setItem('meshharbor-theme', name)
+  } catch {
+    /* ignore */
+  }
+  if (isTauriRuntime()) {
+    void invokeDesktop('cmd_ui_appearance_set', { mode: name }).catch(() => {})
+  }
+}
+
+function setLang(code: string) {
+  const target: LocaleCode = code.startsWith('zh') ? 'zh-CN' : 'en'
+  setLocale(target)
+  if (isTauriRuntime()) {
+    void invokeDesktop('set_ui_language', { lang: target }).catch(() => {})
+  }
 }
 
 async function loadAll() {
@@ -156,12 +277,14 @@ async function loadAll() {
       permissions.value = [
         {
           id: 'screen',
-          label: tr('屏幕录制 (Screen Recording)', 'Screen Recording'),
+          label: tr('屏幕录制', 'Screen Recording'),
+          desc: tr('允许其他设备通过远程桌面查看本机画面。', 'Required for remote desktop screen capture on this device.'),
           granted: Boolean(perms.value.screen_recording),
         },
         {
           id: 'input',
-          label: tr('辅助功能 (Accessibility)', 'Accessibility'),
+          label: tr('辅助功能', 'Accessibility'),
+          desc: tr('允许远程桌面控制本机鼠标与键盘输入。', 'Required for remote mouse and keyboard control.'),
           granted: Boolean(perms.value.accessibility),
         },
       ]
@@ -189,7 +312,7 @@ async function pickFilesDir() {
   const picked = await invokeDesktop<string | null>('cmd_pick_files_dir').catch(() => null)
   if (picked) {
     filesDir.value = picked
-    notice.value = tr('已更新保存目录', 'Download directory updated')
+    notice.value = tr('已更新保存目录', 'Download folder updated')
   }
 }
 
@@ -200,7 +323,7 @@ async function requestPerm(which: string) {
   error.value = ''
   try {
     await invokeDesktop('cmd_request_permission', { which })
-    notice.value = tr('已打开系统权限设置，请授权后点击刷新', 'Opened system permission settings — refresh after granting')
+    notice.value = tr('已打开系统权限设置，授权后请点击刷新', 'Opened system permission settings — refresh after granting')
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   }
@@ -209,7 +332,7 @@ async function requestPerm(which: string) {
 async function restartDaemon() {
   try {
     await invokeDesktop('cmd_restart_daemon', { reason: 'desktop-settings' })
-    notice.value = tr('已请求重启后台服务', 'Service restart requested')
+    notice.value = tr('已发送重启本机服务指令', 'Local service restart requested')
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   }
@@ -219,3 +342,72 @@ onMounted(() => {
   void loadAll()
 })
 </script>
+
+<style scoped>
+.dset-root {
+  max-width: 920px;
+}
+.dset-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.dset-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+  margin-bottom: 6px;
+  padding-left: 4px;
+}
+.dset-group {
+  border-radius: 14px;
+  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
+  background: rgb(var(--v-theme-surface));
+  overflow: hidden;
+}
+.dset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+}
+.dset-row:last-child {
+  border-bottom: none;
+}
+.dset-row--stack {
+  display: block;
+}
+.dset-copy {
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.dset-title {
+  font-size: 0.88rem;
+  font-weight: 500;
+}
+.dset-desc {
+  font-size: 0.76rem;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+  margin-top: 2px;
+}
+.dset-advanced {
+  width: 100%;
+}
+.dset-advanced-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  user-select: none;
+  font-size: 0.84rem;
+  font-weight: 500;
+}
+.dset-raw-table {
+  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.16));
+  border-radius: 10px;
+  overflow: hidden;
+}
+</style>

@@ -2040,10 +2040,11 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
       onTemplatePresetChange: (preset: string) => Promise<void>
     }
 
-    // 1. Home Card 4 shows custom Mihomo version badge + TLS Fallback (🐟 漏网之鱼) badge
+    // 1. Home Card shows clean user-facing proxy service status (no internal Mihomo/build tag noise) + TLS Fallback badge
     expect(store.coreInfo.version).toBe('1.19.32')
     expect(store.coreInfo.isCustomTlsFallback).toBe(true)
-    expect(w.find('[data-testid="vpn-home-core-badge"]').text()).toContain('Mihomo v1.19.32 · itachi-tls-fallback')
+    expect(w.find('[data-testid="vpn-home-core-badge"]').text()).not.toContain('Mihomo')
+    expect(w.find('[data-testid="vpn-home-core-badge"]').text()).toContain('Proxy service ready')
     expect(w.find('[data-testid="vpn-home-tls-fallback-badge"]').text()).toContain('TLS Fallback (🐟 漏网之鱼)')
 
     // Switching to Single (`none`) hides the Smart Groups TLS Fallback badge

@@ -174,8 +174,9 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
     )
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('纯 Rust 原生加速通道')
-    expect(wrapper.find('[data-testid="game-boost-local-udp"]').text()).toContain('127.0.0.1:51920')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('加速已开启')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).not.toContain('Mihomo')
+    expect(wrapper.find('[data-testid="game-boost-standalone-toggle"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="game-boost-active-path"]').text()).toContain('[po0-gz + tencent-sh] → [jp-tokyo-01]')
     expect(wrapper.find('[data-testid="game-boost-pinned-chip"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="game-boost-dual-selector"]').exists()).toBe(true)
@@ -242,9 +243,9 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
     )
     await flushPromises()
 
-    // P1-11: Missing engine_mode reports unavailable, NEVER pure_rust_native!
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('引擎状态未就绪')
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).not.toContain('纯 Rust 原生加速通道')
+    // P1-11: Missing engine_mode reports unavailable, NEVER active!
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('状态暂不可用')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).not.toContain('加速已开启')
 
     // P1-13: Remote mode without remote probe callback disables button & NEVER invokes local probe!
     const probeBtn = wrapper.find('[data-testid="game-boost-probe-btn"]')
@@ -427,7 +428,7 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
     await wrapper.find('[data-testid="game-boost-save-btn"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="game-boost-rtt"]').text()).toContain('18.0 ms')
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('与日常 VPN 独立共存')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('加速已开启 · 与 VPN 共存')
 
     await procInput.setValue('unsaved-local-draft.exe')
     await flushPromises()
@@ -452,8 +453,8 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
 
     expect(wrapper.find('[data-testid="game-boost-rtt"]').text()).toContain('18.0 ms')
     expect(wrapper.find('[data-testid="game-boost-rtt"]').text()).not.toContain('999.0')
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('与日常 VPN 独立共存')
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).not.toContain('待命')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('加速已开启 · 与 VPN 共存')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).not.toContain('未开启')
     expect((procInput.element as HTMLInputElement).value).toBe('unsaved-local-draft.exe')
   })
 
@@ -575,8 +576,8 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
     )
     await flushPromises()
     const failedBadge = failedWrapper.find('[data-testid="game-boost-engine-badge"]').text()
-    expect(failedBadge).toContain('引擎状态未就绪')
-    expect(failedBadge).not.toContain('纯 Rust 加速引擎待命')
+    expect(failedBadge).toContain('状态暂不可用')
+    expect(failedBadge).not.toContain('加速已开启')
 
     // 2. Browser default fallback without live daemon telemetry -> engine_mode MUST be 'unavailable'
     const browser = createBrowserAdapter()
@@ -595,8 +596,8 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
     )
     await flushPromises()
     const browserBadge = browserWrapper.find('[data-testid="game-boost-engine-badge"]').text()
-    expect(browserBadge).toContain('引擎状态未就绪')
-    expect(browserBadge).not.toContain('纯 Rust 加速引擎待命')
+    expect(browserBadge).toContain('状态暂不可用')
+    expect(browserBadge).not.toContain('加速已开启')
 
     // 3. Explicit live telemetry reporting engine_mode === 'stopped' DOES render Ready ("待命")
     const stoppedWrapper = trackMount(
@@ -619,7 +620,7 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
     )
     await flushPromises()
     expect(stoppedWrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain(
-      '纯 Rust 加速引擎待命',
+      '加速未开启',
     )
   })
 
@@ -899,7 +900,7 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
       }),
     )
     await flushPromises()
-    await ws.find('[data-testid="mcw-tab-maintenance"]').trigger('click')
+    await ws.find('[data-testid="mcw-tab-settings"]').trigger('click')
     await flushPromises()
 
     // Trigger remote command on Device A (unadvertised rev 0 -> would auto-retry on 409 conflict!)
@@ -1437,7 +1438,7 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
     )
     await flushPromises()
     expect(wrapper.find('[data-testid="game-boost-rtt"]').text()).toContain('17.5 ms')
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('与日常 VPN 独立共存')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('加速已开启 · 与 VPN 共存')
     expect(wrapper.find('[data-testid="game-boost-probe-btn"]').attributes('disabled')).toBeUndefined()
 
     // 3. Even when a probe is already in flight across a pending save (ZERO user edits between
@@ -1463,7 +1464,7 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
     await flushPromises()
     expect(wrapper.find('[data-testid="game-boost-rtt"]').text()).toContain('14.2 ms')
     expect(wrapper.find('[data-testid="game-boost-nat"]').text()).toContain('NAT-A (Post-Save)')
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('纯 Rust 原生加速通道')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('加速已开启')
 
     resolveProbe!({
       ok: true,
@@ -1483,7 +1484,7 @@ describe('Wave-SOTA-2 Pure-Rust Zero-Mihomo Game Accelerator UI & Platform Bridg
     expect(wrapper.find('[data-testid="game-boost-rtt"]').text()).not.toContain('888.8')
     expect(wrapper.find('[data-testid="game-boost-nat"]').text()).toContain('NAT-A (Post-Save)')
     expect(wrapper.find('[data-testid="game-boost-nat"]').text()).not.toContain('Stale-Probe')
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('纯 Rust 原生加速通道')
-    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).not.toContain('待命')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).toContain('加速已开启')
+    expect(wrapper.find('[data-testid="game-boost-engine-badge"]').text()).not.toContain('未开启')
   })
 })

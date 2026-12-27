@@ -1310,7 +1310,7 @@ import * as maplibregl from 'maplibre-gl'
 import type { GeoJSONSource, Map as MapLibreMap, Marker } from 'maplibre-gl'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
-import { Protocol } from 'pmtiles'
+import { EtagMismatch, PMTiles, Protocol, type RangeResponse, type Source } from 'pmtiles'
 import { appPath } from '@/utils/deployment'
 import { formatDisplayVersion } from '@/utils/format'
 import { edgeSides, qualifiedCarrier } from '@/utils/mesh'
@@ -1406,6 +1406,89 @@ import {
 import { useFullPage } from './useFullPage'
 import SpiderfyOverlay from './SpiderfyOverlay.vue'
 
+const TAURI_PMTILES_KEY = 'mh-boundaries-v1'
+
+interface TauriInvokeLike {
+  <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>
+}
+
+function getTauriInvoke(): TauriInvokeLike | null {
+  const g = globalThis as unknown as { __TAURI__?: { core?: { invoke?: TauriInvokeLike } } }
+  return typeof g.__TAURI__?.core?.invoke === 'function' ? g.__TAURI__.core.invoke : null
+}
+
+function decodeBase64ToArrayBuffer(b64: string): ArrayBuffer {
+  const clean = String(b64 || '').trim()
+  if (!clean) return new ArrayBuffer(0)
+  const bin = atob(clean)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i)
+  }
+  return bytes.buffer
+}
+
+function normalizeStrongEtag(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim()
+  if (!s || s.startsWith('W/') || s.startsWith('w/')) return undefined
+  return s
+}
+
+function createTauriPmTilesSource(invokeFn: TauriInvokeLike): Source {
+  return {
+    getKey(): string {
+      return TAURI_PMTILES_KEY
+    },
+    async getBytes(
+      offset: number,
+      length: number,
+      signal?: AbortSignal,
+      etag?: string,
+    ): Promise<RangeResponse> {
+      if (signal?.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError')
+      }
+      const reqEtag = normalizeStrongEtag(etag)
+      let reply: {
+        data_b64?: string
+        etag?: string | null
+        cache_control?: string | null
+        expires?: string | null
+      }
+      try {
+        reply = await invokeFn('cmd_pmtiles_range', {
+          offset: Math.max(0, Math.floor(Number(offset) || 0)),
+          length: Math.max(0, Math.floor(Number(length) || 0)),
+          etag: reqEtag ?? null,
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || '')
+        if (msg.includes('ETAG_MISMATCH')) {
+          throw new EtagMismatch(msg)
+        }
+        throw err
+      }
+      if (signal?.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError')
+      }
+      const replyEtag = normalizeStrongEtag(reply?.etag)
+      if (reqEtag && replyEtag && replyEtag !== reqEtag) {
+        throw new EtagMismatch('PMTiles ETag changed')
+      }
+      if (!reply || typeof reply.data_b64 !== 'string' || reply.data_b64.length === 0) {
+        throw new Error('PMTiles range unavailable')
+      }
+      return {
+        data: decodeBase64ToArrayBuffer(reply.data_b64),
+        etag: replyEtag,
+        cacheControl: reply?.cache_control ?? undefined,
+        expires: reply?.expires ?? undefined,
+      }
+    },
+  }
+}
+
 // Module-level once-only MapLibre worker + PMTiles protocol setup (S1).
 let maplibreInitialized = false
 function ensureMapLibreSetup(): void {
@@ -1413,6 +1496,10 @@ function ensureMapLibreSetup(): void {
   maplibreInitialized = true
   maplibregl.setWorkerUrl(workerUrl)
   const protocol = new Protocol()
+  const tauriInvoke = getTauriInvoke()
+  if (tauriInvoke) {
+    protocol.add(new PMTiles(createTauriPmTilesSource(tauriInvoke)))
+  }
   maplibregl.addProtocol('pmtiles', protocol.tile)
 }
 
@@ -1568,7 +1655,11 @@ const prefersReducedMotion = computed(
 
 const tokens = computed(() => getGlobeTokens(props.themeMode))
 const attributionText = computed(() => BOUNDARY_ATTRIBUTION[props.lang])
-const resolvedPmtilesUrl = computed(() => props.pmtilesPath || appPath('/geo/mh-boundaries-v1.pmtiles'))
+const resolvedPmtilesUrl = computed(() => {
+  if (props.pmtilesPath) return props.pmtilesPath
+  if (getTauriInvoke()) return TAURI_PMTILES_KEY
+  return appPath('/geo/mh-boundaries-v1.pmtiles')
+})
 
 // Fix #5: Symmetrical 360° Fresnel rim glow colors per theme
 const fresnelColors = computed(() =>

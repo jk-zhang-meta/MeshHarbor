@@ -12,17 +12,17 @@
 -->
 <template>
   <div class="d-flex flex-column ga-3" data-testid="vpn-game-boost-tab">
-    <!-- Standalone Independence Banner & Master Control -->
-    <v-card variant="outlined" class="pa-4 gb-hero-card" data-testid="game-boost-engine-banner">
+    <!-- Clean Standalone Game Boost Hero & Master Control (ZERO redundant 'Run independently' toggle!) -->
+    <v-card variant="outlined" rounded="lg" class="pa-4 gb-hero-card" data-testid="game-boost-engine-banner">
       <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-3">
         <div class="d-flex align-center ga-3">
           <div class="gb-hero-icon">
-            <v-icon size="26" color="primary">mdi-gamepad-variant-outline</v-icon>
+            <v-icon size="24" color="primary">mdi-gamepad-variant-outline</v-icon>
           </div>
           <div>
             <div class="d-flex align-center flex-wrap ga-2">
               <span class="text-subtitle-1 font-weight-semibold">
-                {{ t('mh.vpn.gameBoost.title') }}
+                {{ hideHeaderTitle ? tr('运行状态', 'Boost Status') : t('mh.vpn.gameBoost.title') }}
               </span>
               <v-chip
                 size="x-small"
@@ -34,15 +34,6 @@
                 <v-icon start size="13">{{ engineBadgeIcon }}</v-icon>
                 {{ engineBadgeLabel }}
               </v-chip>
-              <v-chip
-                v-if="config.telemetry?.local_udp_endpoint"
-                size="x-small"
-                variant="outlined"
-                class="mh-mono"
-                data-testid="game-boost-local-udp"
-              >
-                UDP {{ config.telemetry.local_udp_endpoint }}
-              </v-chip>
             </div>
             <div class="text-caption text-medium-emphasis mt-1">
               {{ engineSubtitleText }}
@@ -51,15 +42,6 @@
         </div>
 
         <div class="d-flex align-center flex-wrap ga-3">
-          <v-switch
-            v-model="standaloneWithoutVpn"
-            color="primary"
-            density="compact"
-            hide-details
-            :label="tr('VPN 关闭时独立加速', 'Run independently without VPN')"
-            data-testid="game-boost-standalone-toggle"
-            @update:model-value="saveConfig"
-          />
           <v-switch
             v-model="config.enabled"
             color="primary"
@@ -72,7 +54,7 @@
         </div>
       </div>
 
-      <!-- Active Independent Path Strip -->
+      <!-- Active Game Path Strip -->
       <div
         v-if="activePathSummary"
         class="gb-path-strip d-flex align-center justify-space-between flex-wrap ga-2 mb-3"
@@ -80,7 +62,7 @@
       >
         <div class="d-flex align-center flex-wrap ga-2 text-caption">
           <v-icon size="16" color="primary">mdi-transit-connection-variant</v-icon>
-          <span class="font-weight-medium">{{ tr('当前游戏专网路径', 'Active Game Path') }}:</span>
+          <span class="font-weight-medium">{{ tr('当前加速链路', 'Active Game Path') }}:</span>
           <span class="mh-mono font-weight-semibold">{{ activePathSummary }}</span>
           <v-chip
             v-if="config.telemetry?.match_exit_pinned ?? config.pin_during_match"
@@ -89,17 +71,7 @@
             variant="tonal"
             data-testid="game-boost-pinned-chip"
           >
-            {{ tr('局内出口已锁定', 'Match Exit Pinned') }}
-          </v-chip>
-          <v-chip
-            v-if="config.telemetry?.fec_mode_active"
-            size="x-small"
-            color="info"
-            variant="tonal"
-            class="mh-mono"
-            data-testid="game-boost-active-fec-chip"
-          >
-            FEC: {{ config.telemetry.fec_mode_active }}
+            {{ tr('局内出口已锁定', 'Exit IP Locked') }}
           </v-chip>
         </div>
 
@@ -110,11 +82,11 @@
           prepend-icon="mdi-radar"
           :loading="probing"
           :disabled="probeUnavailable || probing || saving || loading"
-          :title="probeUnavailable ? tr('实时 UDP/STUN 探测仅支持本机设备', 'Live UDP/STUN probe is local-device only') : undefined"
+          :title="probeUnavailable ? tr('实时延迟与 NAT 检测仅支持本机设备', 'Live latency & NAT probe is local-device only') : undefined"
           data-testid="game-boost-probe-btn"
           @click="runRealProbe"
         >
-          {{ tr('实测 UDP 延迟与 NAT 类型', 'Probe UDP Latency & NAT') }}
+          {{ tr('检测延迟与 NAT', 'Test Latency & NAT') }}
         </v-btn>
       </div>
       <div v-else class="d-flex justify-end mb-3">
@@ -125,15 +97,15 @@
           prepend-icon="mdi-radar"
           :loading="probing"
           :disabled="probeUnavailable || probing || saving || loading"
-          :title="probeUnavailable ? tr('实时 UDP/STUN 探测仅支持本机设备', 'Live UDP/STUN probe is local-device only') : undefined"
+          :title="probeUnavailable ? tr('实时延迟与 NAT 检测仅支持本机设备', 'Live latency & NAT probe is local-device only') : undefined"
           data-testid="game-boost-probe-btn"
           @click="runRealProbe"
         >
-          {{ tr('实测 UDP 延迟与 NAT 类型', 'Probe UDP Latency & NAT') }}
+          {{ tr('检测延迟与 NAT', 'Test Latency & NAT') }}
         </v-btn>
       </div>
 
-      <!-- Real UDP Echo & RFC 5780 STUN Live Telemetry Dashboard -->
+      <!-- Live Game Network Telemetry (Human-readable metrics, zero RFC/GF jargon) -->
       <div class="gb-telemetry-grid" data-testid="game-boost-telemetry">
         <div class="gb-metric">
           <div class="text-caption text-medium-emphasis">{{ t('mh.vpn.gameBoost.metricRtt') }}</div>
@@ -150,8 +122,15 @@
         </div>
 
         <div class="gb-metric">
+          <div class="text-caption text-medium-emphasis">{{ t('mh.vpn.gameBoost.metricDirectRtt') }}</div>
+          <div class="text-h6 font-weight-semibold mh-tabular" data-testid="game-boost-direct-rtt">
+            {{ formatMs(config.telemetry?.direct_rtt_ms) }}
+          </div>
+        </div>
+
+        <div class="gb-metric">
           <div class="text-caption text-medium-emphasis">
-            {{ tr('RFC 3550 抖动', 'RFC 3550 Jitter') }}
+            {{ tr('网络抖动', 'Jitter') }}
           </div>
           <div class="text-h6 font-weight-semibold mh-tabular" data-testid="game-boost-jitter">
             {{ formatMs(config.telemetry?.jitter_ms) }}
@@ -160,7 +139,7 @@
 
         <div class="gb-metric">
           <div class="text-caption text-medium-emphasis">
-            {{ tr('原始 → 实效丢包', 'Raw → Effective Loss') }}
+            {{ tr('丢包率（原始 → 实效）', 'Packet Loss (Raw → Effective)') }}
           </div>
           <div class="text-h6 font-weight-semibold mh-tabular" data-testid="game-boost-loss">
             {{ formattedLossMetric }}
@@ -176,19 +155,7 @@
 
         <div class="gb-metric">
           <div class="text-caption text-medium-emphasis">
-            {{ tr('综合游戏评分', 'Composite Score') }}
-          </div>
-          <div class="text-h6 font-weight-semibold mh-tabular" data-testid="game-boost-score">
-            {{ formatScore(config.telemetry?.game_score) }}
-          </div>
-          <div class="text-caption text-medium-emphasis">
-            {{ tr('越低越稳', 'Lower is better') }}
-          </div>
-        </div>
-
-        <div class="gb-metric">
-          <div class="text-caption text-medium-emphasis">
-            {{ tr('RFC 5780 NAT 类型', 'RFC 5780 STUN NAT') }}
+            {{ tr('NAT 类型', 'NAT Type') }}
           </div>
           <div class="mt-1" data-testid="game-boost-nat">
             <v-chip size="x-small" :color="natBadgeColor" variant="tonal" class="font-weight-semibold">
@@ -206,22 +173,24 @@
 
         <div class="gb-metric">
           <div class="text-caption text-medium-emphasis">
-            {{ tr('下载 CDN 零冗余分流', 'Bulk CDN Bypass') }}
+            {{ tr('稳定评分', 'Stability Score') }}
           </div>
-          <div class="text-subtitle-2 font-weight-semibold mh-tabular mt-1" data-testid="game-boost-cdn-bypass">
-            {{ bulkCdnBypassLabel }}
+          <div class="text-h6 font-weight-semibold mh-tabular" data-testid="game-boost-score">
+            {{ formatScore(config.telemetry?.game_score) }}
           </div>
           <div class="text-caption text-medium-emphasis">
-            {{ tr('Steam/Epic 更新零 FEC', '0 FEC on patch downloads') }}
+            {{ tr('越低越稳', 'Lower is better') }}
           </div>
         </div>
+      </div>
 
-        <div class="gb-metric">
-          <div class="text-caption text-medium-emphasis">{{ t('mh.vpn.gameBoost.metricDirectRtt') }}</div>
-          <div class="text-h6 font-weight-semibold mh-tabular" data-testid="game-boost-direct-rtt">
-            {{ formatMs(config.telemetry?.direct_rtt_ms) }}
-          </div>
-        </div>
+      <div
+        v-if="config.telemetry?.bulk_cdn_bypassed_packets"
+        class="text-caption text-medium-emphasis mt-2 d-flex align-center ga-2"
+        data-testid="game-boost-cdn-bypass"
+      >
+        <v-icon size="14">mdi-download-outline</v-icon>
+        <span>{{ tr('游戏更新下载已自动直连分流：', 'Game patch downloads auto-bypassed: ') }}{{ bulkCdnBypassLabel }}</span>
       </div>
     </v-card>
 
@@ -240,10 +209,10 @@
           <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
             <div>
               <div class="text-subtitle-2 font-weight-semibold">
-                {{ tr('游戏接入入口（Game Entry）', 'Game Entry (Independent of VPN)') }}
+                {{ tr('接入入口', 'Game Entry') }}
               </div>
               <div class="text-caption text-medium-emphasis">
-                {{ tr('就近 HarborFabric 入口，支持双路先到先赢竞速与无感切换', 'Nearest HarborFabric entries with Dual-Path First-Packet-Wins racing') }}
+                {{ tr('选择就近接入节点，支持双线并发提速与自动切换', 'Nearest entry nodes with automatic dual-path failover') }}
               </div>
             </div>
             <v-btn-toggle
@@ -303,7 +272,7 @@
             color="primary"
             density="compact"
             hide-details
-            :label="tr('启用双入口先到先赢竞速与热备切换（Dual-Path Racing）', 'Enable Dual-Path First-Packet-Wins & warm failover')"
+            :label="tr('启用双入口并发提速与热备切换', 'Enable dual-path racing & warm failover')"
             data-testid="game-boost-dual-path-toggle"
           />
         </v-card>
@@ -315,10 +284,10 @@
           <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
             <div>
               <div class="text-subtitle-2 font-weight-semibold">
-                {{ tr('游戏区服出口（Game Exit）', 'Game Exit (Pinned Per Match)') }}
+                {{ tr('区服出口', 'Game Exit') }}
               </div>
               <div class="text-caption text-medium-emphasis">
-                {{ tr('完全独立于日常 VPN 出口；入口切换时保持公网 IP:Port 不变', 'Decoupled from daily VPN exit; preserves public IP:port across Entry failover') }}
+                {{ tr('独立选择游戏区服出口，入口切换时保持公网 IP 不变', 'Choose your game server exit — keeps public IP stable across failover') }}
               </div>
             </div>
           </div>
@@ -358,7 +327,7 @@
             color="primary"
             density="compact"
             hide-details
-            :label="tr('局内锁定出口（Pin During Match — 防止对局中途换 IP 断线）', 'Pin Exit during match (never change public IP mid-match)')"
+            :label="tr('对局中锁定出口 IP（防止中途换 IP 掉线）', 'Lock exit IP during match (prevent mid-match disconnects)')"
             data-testid="game-boost-pin-match-toggle"
           />
         </v-card>
@@ -384,7 +353,7 @@
         </v-chip>
       </div>
 
-      <!-- FEC Anti-Loss Policy & RS Ratio Controls -->
+      <!-- Packet-Loss Recovery Strategy & Strength -->
       <v-row dense class="mb-3 align-center">
         <v-col cols="12" sm="6">
           <v-select
@@ -395,7 +364,7 @@
             density="compact"
             variant="outlined"
             hide-details
-            :label="tr('FEC 与抗丢包策略', 'FEC & Anti-Loss Strategy')"
+            :label="tr('抗丢包策略', 'Packet-Loss Recovery')"
             data-testid="game-boost-fec-select"
             @update:model-value="(v) => setFecPolicy(String(v) as VpnGameFecPolicy)"
           />
@@ -409,7 +378,7 @@
             density="compact"
             variant="outlined"
             hide-details
-            :label="tr('Reed-Solomon GF(2⁸) 冗余比例 (k:r)', 'Reed-Solomon GF(2^8) Ratio (k:r)')"
+            :label="tr('抗丢包恢复强度', 'Recovery Strength')"
             data-testid="game-boost-rs-params"
             @update:model-value="(v) => setRsProfile(String(v))"
           />
@@ -516,6 +485,7 @@ const props = withDefaults(
   defineProps<{
     deviceScopeKey?: string
     isRemote?: boolean
+    hideHeaderTitle?: boolean
     proxyNodes?: string[]
     loadGameBoost?: (() => Promise<VpnGameBoostConfig>) | null
     saveGameBoost?: ((config: VpnGameBoostConfig) => Promise<VpnGameBoostConfig>) | null
@@ -524,6 +494,7 @@ const props = withDefaults(
   {
     deviceScopeKey: 'local',
     isRemote: false,
+    hideHeaderTitle: false,
     proxyNodes: () => [],
     loadGameBoost: null,
     saveGameBoost: null,
@@ -596,14 +567,6 @@ function onToggleEnabled() {
   markUserEdit()
   void saveConfig()
 }
-
-const standaloneWithoutVpn = computed({
-  get: () => config.value.standalone_without_vpn !== false,
-  set: (v: boolean) => {
-    markUserEdit()
-    config.value = { ...config.value, standalone_without_vpn: v }
-  },
-})
 
 const entryMode = computed<VpnGameEntryMode>(() =>
   config.value.entry_mode === 'manual' ? 'manual' : 'auto',
@@ -725,42 +688,27 @@ const fecPolicy = computed<VpnGameFecPolicy>(() => derivePolicyFromConfig(config
 const fecPolicyOptions = computed<Array<{ value: VpnGameFecPolicy; title: string }>>(() => [
   {
     value: 'adaptive',
-    title: tr(
-      '自适应 (Adaptive — 自动升降 XOR / RS / 双路)',
-      'Adaptive (Auto-scales Off → XOR → RS → Dual-Path)',
-    ),
+    title: tr('智能自适应（推荐）', 'Adaptive (Recommended)'),
   },
   {
     value: 'rs_parity',
-    title: tr(
-      'UDPspeeder Reed-Solomon (GF(2⁸) 4:2 抗连丢)',
-      'UDPspeeder Reed-Solomon (GF(2^8) 4:2 Burst Recovery)',
-    ),
+    title: tr('强力抗连续丢包', 'Strong burst recovery'),
   },
   {
     value: 'dual_path_race',
-    title: tr(
-      '双路先到先赢竞速 (Dual-Path Race)',
-      'Dual-Path First-Packet-Wins Race',
-    ),
+    title: tr('双线并发提速', 'Dual-path racing'),
   },
   {
     value: 'staggered_burst',
-    title: tr(
-      'Wi-Fi 4ms 交错双发 (Staggered Burst)',
-      'Wi-Fi 4ms Staggered Burst Duplicate',
-    ),
+    title: tr('Wi-Fi 防抖双发', 'Wi-Fi anti-jitter'),
   },
   {
     value: 'xor_parity',
-    title: tr(
-      '轻量 XOR-FEC (k=4 均衡低开销)',
-      'Lightweight XOR-FEC (k=4 Balanced)',
-    ),
+    title: tr('轻量丢包保护', 'Light packet protection'),
   },
   {
     value: 'off',
-    title: tr('关闭 (Off — 零冗余开销)', 'Off (Zero Redundancy Overhead)'),
+    title: tr('关闭（零额外流量）', 'Off (No overhead)'),
   },
 ])
 
@@ -881,39 +829,39 @@ const engineBadgeIcon = computed(() => {
 
 const engineBadgeLabel = computed(() => {
   if (effectiveEngineMode.value === 'pure_rust_native') {
-    return tr('纯 Rust 原生加速通道 · 零 Mihomo 跳转', 'Pure-Rust Native Engine · Zero Mihomo Hop')
+    return tr('加速已开启', 'Boost on')
   }
   if (effectiveEngineMode.value === 'coexist_with_mihomo') {
-    return tr('与日常 VPN 独立共存', 'Independent Coexistence with Daily VPN')
+    return tr('加速已开启 · 与 VPN 共存', 'Boost on · With VPN')
   }
   if (effectiveEngineMode.value === 'unavailable') {
-    return tr('引擎状态未就绪', 'Engine Status Unavailable')
+    return tr('状态暂不可用', 'Status unavailable')
   }
-  return tr('纯 Rust 加速引擎待命（无需开启 VPN）', 'Pure-Rust Engine Ready (Works with VPN Off)')
+  return tr('加速未开启', 'Boost off')
 })
 
 const engineSubtitleText = computed(() => {
   if (effectiveEngineMode.value === 'pure_rust_native') {
     return tr(
-      '日常 VPN 已关闭：游戏 UDP 直连纯 Rust 原生通道，零 Go GC 停顿，独立入口×出口独立选路。',
-      'Daily VPN is OFF: game UDP flows straight over pure-Rust native sockets with zero Go GC pauses.',
+      '游戏流量正在通过独立低延迟通道转发，与日常 VPN 互不影响。',
+      'Game traffic is flowing through the dedicated low-latency tunnel.',
     )
   }
   if (effectiveEngineMode.value === 'coexist_with_mihomo') {
     return tr(
-      '日常 VPN 与游戏加速互不干扰：浏览器走日常代理，游戏 UDP 走独立入口×锁定出口纯 Rust 通道。',
-      'Coexists cleanly with daily VPN: browser traffic stays on VPN while game UDP uses its independent Entry × Pinned Exit.',
+      '游戏流量使用独立入口与锁定区服出口，日常浏览器与 VPN 互不干扰。',
+      'Game traffic uses its independent entry and locked exit alongside your daily VPN.',
     )
   }
   if (effectiveEngineMode.value === 'unavailable') {
     return tr(
-      '尚未收到守护进程上报的实时加速引擎状态，请检查本机或目标设备守护进程连接。',
-      'No live accelerator engine status reported by the daemon yet.',
+      '尚未收到本机加速服务上报的状态，请确认服务正在运行。',
+      'No live accelerator status reported by the local service yet.',
     )
   }
   return tr(
-    '无需启动 Mihomo 日常 VPN 即可独立开启，支持双入口先到先赢、GF(2⁸) Reed-Solomon 抗连丢与真实 RFC 5780 NAT 检测。',
-    'Runs independently even when daily VPN is OFF, with Dual-Path racing, GF(2^8) Reed-Solomon FEC, and real RFC 5780 STUN NAT discovery.',
+    '选择游戏与区服出口即可开启，无需依赖日常 VPN。',
+    'Pick a game and server exit to start — works completely independently of VPN.',
   )
 })
 
@@ -1124,7 +1072,7 @@ function normalizeLoadedConfig(res: VpnGameBoostConfig): VpnGameBoostConfig {
   const exitPair = normalizeExitPair(res)
   const normalized: VpnGameBoostConfig = {
     ...res,
-    standalone_without_vpn: res.standalone_without_vpn ?? true,
+    standalone_without_vpn: true,
     entry_mode: res.entry_mode ?? 'auto',
     primary_entry_id: res.primary_entry_id ?? null,
     backup_entry_id: res.backup_entry_id ?? null,
@@ -1261,7 +1209,7 @@ async function saveConfig() {
       explicitExitPresent && cleanExitNodeId === null ? null : rawCleanTargetProxy
     const payload: VpnGameBoostConfig = {
       ...config.value,
-      standalone_without_vpn: standaloneWithoutVpn.value,
+      standalone_without_vpn: true,
       entry_mode: entryMode.value,
       primary_entry_id: primaryEntryId.value,
       backup_entry_id: backupEntryId.value,

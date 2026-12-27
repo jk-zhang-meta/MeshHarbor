@@ -16,9 +16,18 @@ import type {
   HarborFabricAxis,
   LanClientRule,
   LifecycleLeaseKind,
+  LocalVpnApplyPatch,
   LocalVpnConnectionRow,
+  LocalVpnEvalRuleRequest,
+  LocalVpnEvalRuleResponse,
+  LocalVpnIpInfo,
   LocalVpnLogRow,
+  LocalVpnProxyGroup,
+  LocalVpnProxyNode,
+  LocalVpnRuleProvider,
+  LocalVpnSiteTestResult,
   LocalVpnSnapshot,
+  LocalVpnTemplateItem,
   NativeViewerLaunchRequest,
   OpsSnippet,
   PlatformAdapter,
@@ -234,6 +243,137 @@ function classifyHarborFabric(view: DeviceViewTelemetry | null): {
   return { state: 'inactive', directPeers, relayPeers, overlayIp }
 }
 
+function normalizeGroupType(rawType: unknown): LocalVpnProxyGroup['type'] {
+  const s = String(rawType ?? '').trim().toLowerCase()
+  if (s === 'select' || s === 'selector') return 'Selector'
+  if (s === 'url-test' || s === 'urltest') return 'URLTest'
+  if (s === 'fallback') return 'Fallback'
+  if (s === 'load-balance' || s === 'loadbalance') return 'LoadBalance'
+  return String(rawType ?? 'Selector')
+}
+
+function parseMixedPort(raw: Record<string, unknown>): number | undefined {
+  if (typeof raw.mixed_port === 'number' && Number.isFinite(raw.mixed_port) && raw.mixed_port > 0) {
+    return Math.trunc(raw.mixed_port)
+  }
+  if (typeof raw.listen_addr === 'string' && raw.listen_addr.includes(':')) {
+    const portStr = raw.listen_addr.slice(raw.listen_addr.lastIndexOf(':') + 1).trim()
+    const parsed = Number.parseInt(portStr, 10)
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 65535) return parsed
+  }
+  return undefined
+}
+
+function parseGroupsAndNodes(raw: Record<string, unknown>): {
+  groups: LocalVpnProxyGroup[]
+  nodes: Record<string, LocalVpnProxyNode>
+} {
+  const nodes: Record<string, LocalVpnProxyNode> = {}
+  if (raw.nodes && typeof raw.nodes === 'object' && !Array.isArray(raw.nodes)) {
+    for (const [k, v] of Object.entries(raw.nodes as Record<string, unknown>)) {
+      if (v && typeof v === 'object') {
+        const rec = v as Record<string, unknown>
+        nodes[k] = {
+          name: String(rec.name ?? k),
+          type: typeof rec.type === 'string' ? rec.type : undefined,
+          protocol: typeof rec.protocol === 'string' ? rec.protocol : typeof rec.type === 'string' ? rec.type : undefined,
+          alive: typeof rec.alive === 'boolean' ? rec.alive : true,
+          delay_ms: typeof rec.delay_ms === 'number' ? rec.delay_ms : typeof rec.rtt_ms === 'number' ? rec.rtt_ms : null,
+          region: typeof rec.region === 'string' ? rec.region : null,
+          exit_ip: typeof rec.exit_ip === 'string' ? rec.exit_ip : null,
+          multiplier: typeof rec.multiplier === 'string' ? rec.multiplier : null,
+        }
+      }
+    }
+  }
+
+  const rawGroups = raw.groups
+  const groupList: unknown[] = Array.isArray(rawGroups)
+    ? rawGroups
+    : rawGroups && typeof rawGroups === 'object' && Array.isArray((rawGroups as Record<string, unknown>).groups)
+      ? ((rawGroups as Record<string, unknown>).groups as unknown[])
+      : []
+
+  if (
+    rawGroups &&
+    typeof rawGroups === 'object' &&
+    !Array.isArray(rawGroups) &&
+    Array.isArray((rawGroups as Record<string, unknown>).outbounds)
+  ) {
+    for (const item of (rawGroups as Record<string, unknown>).outbounds as unknown[]) {
+      if (!item || typeof item !== 'object') continue
+      const o = item as Record<string, unknown>
+      const name = String(o.name ?? '').trim()
+      if (!name) continue
+      const delay = typeof o.delay_ms === 'number' ? o.delay_ms : typeof o.rtt_ms === 'number' ? o.rtt_ms : null
+      const hasErr = typeof o.error === 'string' && o.error.trim().length > 0
+      nodes[name] = {
+        ...nodes[name],
+        name,
+        type: typeof o.type === 'string' ? o.type : nodes[name]?.type,
+        protocol: typeof o.protocol === 'string' ? o.protocol : typeof o.type === 'string' ? o.type : nodes[name]?.protocol,
+        delay_ms: delay !== null ? delay : (nodes[name]?.delay_ms ?? null),
+        alive: typeof o.alive === 'boolean' ? o.alive : !hasErr,
+        region: typeof o.region === 'string' ? o.region : (nodes[name]?.region ?? null),
+        multiplier: typeof o.multiplier === 'string' ? o.multiplier : (nodes[name]?.multiplier ?? null),
+      }
+    }
+  }
+
+  const groups: LocalVpnProxyGroup[] = []
+  for (const item of groupList) {
+    if (!item || typeof item !== 'object') continue
+    const g = item as Record<string, unknown>
+    const name = String(g.name ?? '').trim()
+    if (!name) continue
+    const type = normalizeGroupType(g.type)
+    const now = String(g.now ?? g.selected ?? '').trim()
+    const all: string[] = []
+    if (Array.isArray(g.all)) {
+      for (const m of g.all) {
+        const mn = typeof m === 'string' ? m : String((m as Record<string, unknown>)?.name ?? '')
+        if (mn) all.push(mn)
+      }
+    } else if (Array.isArray(g.members)) {
+      for (const m of g.members) {
+        if (typeof m === 'string') {
+          if (m) all.push(m)
+          continue
+        }
+        if (!m || typeof m !== 'object') continue
+        const mr = m as Record<string, unknown>
+        const mn = String(mr.name ?? '').trim()
+        if (!mn) continue
+        all.push(mn)
+        const delay = typeof mr.delay_ms === 'number' ? mr.delay_ms : typeof mr.rtt_ms === 'number' ? mr.rtt_ms : null
+        const hasErr = typeof mr.error === 'string' && mr.error.trim().length > 0
+        const prev = nodes[mn]
+        nodes[mn] = {
+          name: mn,
+          type: prev?.type ?? (typeof mr.type === 'string' ? mr.type : undefined),
+          protocol: prev?.protocol ?? (typeof mr.protocol === 'string' ? mr.protocol : undefined),
+          delay_ms: delay !== null ? delay : (prev?.delay_ms ?? null),
+          alive: typeof mr.alive === 'boolean' ? mr.alive : hasErr ? false : (prev?.alive ?? true),
+          region: prev?.region ?? null,
+          exit_ip: prev?.exit_ip ?? null,
+          multiplier: prev?.multiplier ?? null,
+        }
+      }
+    }
+    groups.push({
+      name,
+      type,
+      now,
+      all,
+      editable: typeof g.editable === 'boolean' ? g.editable : type === 'Selector',
+      exit_ip: typeof g.exit_ip === 'string' ? g.exit_ip : null,
+      exit_region: typeof g.exit_region === 'string' ? g.exit_region : null,
+    })
+  }
+
+  return { groups, nodes }
+}
+
 function normalizeVpnSnapshot(raw: Record<string, unknown>): LocalVpnSnapshot {
   const gatewayMode =
     raw.gateway_mode === 'off' ||
@@ -281,6 +421,10 @@ function normalizeVpnSnapshot(raw: Record<string, unknown>): LocalVpnSnapshot {
     raw.revision_epoch >= 0
       ? raw.revision_epoch
       : 0
+
+  const { groups, nodes } = parseGroupsAndNodes(raw)
+  const mixedPort = parseMixedPort(raw)
+
   return {
     running,
     gateway_mode: gatewayMode,
@@ -290,7 +434,52 @@ function normalizeVpnSnapshot(raw: Record<string, unknown>): LocalVpnSnapshot {
     core_engine: String(raw.core_engine ?? 'mihomo'),
     core_version: String(raw.core_version ?? ''),
     core_installed: Boolean(raw.core_installed ?? true),
-    mixed_port: typeof raw.mixed_port === 'number' ? raw.mixed_port : undefined,
+    mixed_port: mixedPort,
+    listen_addr: typeof raw.listen_addr === 'string' ? raw.listen_addr : null,
+    allow_lan: typeof raw.allow_lan === 'boolean' ? raw.allow_lan : false,
+    template_preset: typeof raw.template_preset === 'string' ? raw.template_preset : 'xboard',
+    template_sha256: typeof raw.template_sha256 === 'string' ? raw.template_sha256 : null,
+    cn_bypass: typeof raw.cn_bypass === 'boolean' ? raw.cn_bypass : true,
+    adblock_enabled: typeof raw.adblock_enabled === 'boolean' ? raw.adblock_enabled : false,
+    ipv6_policy: typeof raw.ipv6_policy === 'string' ? raw.ipv6_policy : 'prefer_ipv4',
+    custom_rules: Array.isArray(raw.custom_rules) ? raw.custom_rules.map(String) : [],
+    active_rules: Array.isArray(raw.active_rules) ? raw.active_rules.map(String) : [],
+    rule_providers: Array.isArray(raw.rule_providers)
+      ? (raw.rule_providers as LocalVpnRuleProvider[])
+      : [],
+    active_flows_tcp: Number(raw.active_flows_tcp ?? 0),
+    active_flows_udp: Number(raw.active_flows_udp ?? 0),
+    client_region: typeof raw.client_region === 'string' ? raw.client_region : null,
+    tls_fallback_enabled: Boolean(raw.tls_fallback_enabled),
+    active_profile_name: typeof raw.active_profile_name === 'string' ? raw.active_profile_name : null,
+    subscription_node_count: Number(raw.subscription_node_count ?? 0),
+    subscription_userinfo:
+      raw.subscription_userinfo && typeof raw.subscription_userinfo === 'object'
+        ? (raw.subscription_userinfo as LocalVpnSnapshot['subscription_userinfo'])
+        : null,
+    system_proxy_guard: Boolean(raw.system_proxy_guard),
+    system_proxy_guard_interval_secs: Number(raw.system_proxy_guard_interval_secs ?? 30),
+    system_proxy_bypass: Array.isArray(raw.system_proxy_bypass)
+      ? raw.system_proxy_bypass.map(String)
+      : [],
+    tun_stack: typeof raw.tun_stack === 'string' && raw.tun_stack ? raw.tun_stack : 'mixed',
+    tun_strict_route: typeof raw.tun_strict_route === 'boolean' ? raw.tun_strict_route : true,
+    tun_mtu: Number(raw.tun_mtu ?? 1500) || 1500,
+    dns_enhanced_mode:
+      typeof raw.dns_enhanced_mode === 'string' && raw.dns_enhanced_mode
+        ? raw.dns_enhanced_mode
+        : 'fake-ip',
+    dns_nameservers: Array.isArray(raw.dns_nameservers) ? raw.dns_nameservers.map(String) : [],
+    dns_fallback: Array.isArray(raw.dns_fallback) ? raw.dns_fallback.map(String) : [],
+    dns_fake_ip_filter: Array.isArray(raw.dns_fake_ip_filter)
+      ? raw.dns_fake_ip_filter.map(String)
+      : [],
+    unified_delay: typeof raw.unified_delay === 'boolean' ? raw.unified_delay : true,
+    tcp_concurrent: typeof raw.tcp_concurrent === 'boolean' ? raw.tcp_concurrent : true,
+    log_level: typeof raw.log_level === 'string' && raw.log_level ? raw.log_level : 'warning',
+    keep_core_running: Boolean(raw.keep_core_running),
+    apply_state: typeof raw.apply_state === 'string' ? raw.apply_state : null,
+    apply_error: typeof raw.apply_error === 'string' ? raw.apply_error : null,
     up_bps: Number(raw.up_bps ?? raw.tx_bps ?? 0),
     down_bps: Number(raw.down_bps ?? raw.rx_bps ?? 0),
     upload_total: Number(raw.upload_total ?? raw.bytes_tx ?? 0),
@@ -300,15 +489,15 @@ function normalizeVpnSnapshot(raw: Record<string, unknown>): LocalVpnSnapshot {
     revision: explicitDeviceRev ?? 0,
     revision_epoch: explicitEpoch,
     device_vpn_revision: explicitDeviceRev,
-    groups: Array.isArray(raw.groups) ? (raw.groups as LocalVpnSnapshot['groups']) : [],
-    nodes: (raw.nodes && typeof raw.nodes === 'object' ? raw.nodes : {}) as LocalVpnSnapshot['nodes'],
+    groups,
+    nodes,
     subscriptions: Array.isArray(raw.subscriptions)
       ? (raw.subscriptions as LocalVpnSnapshot['subscriptions'])
       : [],
     active_subscription_id: String(raw.active_subscription_id ?? 'auto'),
     app_rules: Array.isArray(raw.app_rules) ? (raw.app_rules as VpnAppRule[]) : undefined,
     game_boost: (raw.game_boost as VpnGameBoostConfig | null | undefined) ?? undefined,
-    error: (raw.error as string | null) ?? null,
+    error: (raw.error as string | null) ?? (raw.last_error as string | null) ?? null,
   }
 }
 
@@ -470,8 +659,48 @@ export function createTauriAdapter(): PlatformAdapter {
         const raw = await invoke<Record<string, unknown>>('cmd_vpn_status')
         return normalizeVpnSnapshot(raw)
       },
-      async apply(patch) {
+      async apply(patch: LocalVpnApplyPatch) {
         const raw = await invoke<Record<string, unknown>>('cmd_vpn_apply', { req: patch })
+        return normalizeVpnSnapshot(raw)
+      },
+      async siteTest(url: string, proxyPort?: number): Promise<LocalVpnSiteTestResult> {
+        const res = await invoke<LocalVpnSiteTestResult>('cmd_vpn_site_test', {
+          url,
+          proxyPort: proxyPort ?? null,
+        })
+        return res ?? { ok: false, url, error: 'Empty response' }
+      },
+      async getIpInfo(proxyPort?: number): Promise<LocalVpnIpInfo> {
+        return invoke<LocalVpnIpInfo>('cmd_vpn_ip_info', {
+          proxyPort: proxyPort ?? null,
+        })
+      },
+      async evalRule(req: LocalVpnEvalRuleRequest): Promise<LocalVpnEvalRuleResponse> {
+        return invoke<LocalVpnEvalRuleResponse>('cmd_vpn_eval_rule', { req })
+      },
+      async listTemplates(): Promise<LocalVpnTemplateItem[]> {
+        const raw = await invoke<unknown>('cmd_vpn_templates')
+        const list = Array.isArray(raw)
+          ? raw
+          : raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).templates)
+            ? ((raw as Record<string, unknown>).templates as unknown[])
+            : []
+        return list
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+          .map((x) => ({
+            id: String(x.id ?? ''),
+            name: String(x.name ?? x.id ?? ''),
+            description: typeof x.description === 'string' ? x.description : undefined,
+            group_count: typeof x.group_count === 'number' ? x.group_count : undefined,
+            rule_count: typeof x.rule_count === 'number' ? x.rule_count : undefined,
+            sha256: typeof x.sha256 === 'string' ? x.sha256 : undefined,
+          }))
+          .filter((x) => x.id.length > 0)
+      },
+      async refreshRuleProvider(name?: string): Promise<LocalVpnSnapshot> {
+        const raw = await invoke<Record<string, unknown>>('cmd_vpn_refresh_rule_provider', {
+          name: name ?? null,
+        })
         return normalizeVpnSnapshot(raw)
       },
       async setMode(mode) {

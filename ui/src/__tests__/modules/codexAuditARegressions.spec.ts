@@ -354,18 +354,18 @@ describe('Codex Audit A — P1 & P2 Regression Suite', () => {
     await flushPromises()
     expect(getRemoteSnapshot).toHaveBeenCalledWith('111111111111111111111111', '222222222222222222222222')
 
-    // Unsupported remote tabs are hidden cleanly
-    expect(wrapper.find('[data-testid="mcw-tab-profiles"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="mcw-tab-connections"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="mcw-tab-logs"]').exists()).toBe(false)
+    // Unsupported remote tabs/subtabs are hidden cleanly
+    expect(wrapper.find('[data-testid="mcw-tab-activity"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mcw-subtab-profiles"]').exists()).toBe(false)
 
     // Switch to proxies -> probe button is hidden on remote mode
-    await wrapper.findAll('.v-tab').find((b) => b.text().includes('Proxies'))!.trigger('click')
+    await wrapper.find('[data-testid="mcw-tab-proxies"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="mcw-subtab-profiles"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="pvg-probe-Proxy"]').exists()).toBe(false)
 
-    // Switch to maintenance -> restart_core is hidden; flush_fake_ip uses sendRemoteCommand & handles conflict!
-    await wrapper.find('[data-testid="mcw-tab-maintenance"]').trigger('click')
+    // Switch to settings (Troubleshooting & Repair) -> restart_core is hidden; flush_fake_ip uses sendRemoteCommand & handles conflict!
+    await wrapper.find('[data-testid="mcw-tab-settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="mcw-maint-restart-core"]').exists()).toBe(false)
     await wrapper.find('[data-testid="mcw-maint-flush-fake-ip"]').trigger('click')
@@ -380,8 +380,8 @@ describe('Codex Audit A — P1 & P2 Regression Suite', () => {
     expect(wrapper.text()).toContain('Stale revision 7; current is 9')
     expect(getRemoteSnapshot).toHaveBeenCalledTimes(2)
 
-    // Switch to App Rules tab and save -> uses sendRemoteCommand('set_app_rules'), NEVER localVpn.getAppRules/saveAppRules
-    await wrapper.find('[data-testid="mcw-tab-app-rules"]').trigger('click')
+    // Switch to Routing (App Routing) and save -> uses sendRemoteCommand('set_app_rules'), NEVER localVpn.getAppRules/saveAppRules
+    await wrapper.find('[data-testid="mcw-tab-routing"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="app-rules-save-btn"]').trigger('click')
     await flushPromises()
@@ -435,17 +435,19 @@ describe('Codex Audit A — P1 & P2 Regression Suite', () => {
     )
     await flushPromises()
 
-    // Opening Connections & Logs auto-fetches their datasets
-    await wrapper.find('[data-testid="mcw-tab-connections"]').trigger('click')
+    // Opening Activity (Connections & Logs) auto-fetches their datasets
+    await wrapper.find('[data-testid="mcw-tab-activity"]').trigger('click')
     await flushPromises()
     expect(getConnections).toHaveBeenCalledTimes(1)
 
-    await wrapper.find('[data-testid="mcw-tab-logs"]').trigger('click')
+    await wrapper.find('[data-testid="mcw-subtab-logs"]').trigger('click')
     await flushPromises()
     expect(getLogs).toHaveBeenCalledTimes(1)
 
-    // Opening Profiles loads existing YAML for 'auto'
-    await wrapper.find('[data-testid="mcw-tab-profiles"]').trigger('click')
+    // Opening Proxies -> Subscriptions & Profiles loads existing YAML for 'auto'
+    await wrapper.find('[data-testid="mcw-tab-proxies"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="mcw-subtab-profiles"]').trigger('click')
     await flushPromises()
     expect(getProfileDoc).toHaveBeenCalledWith('auto')
     const editor = wrapper.find('[data-testid="mcw-yaml-editor"] textarea')
@@ -1646,7 +1648,7 @@ describe('Codex Audit A R4 — Full Closure of R3-P1-01..R3-P1-11', () => {
       }),
     )
     await flushPromises()
-    await ws.find('[data-testid="mcw-tab-maintenance"]').trigger('click')
+    await ws.find('[data-testid="mcw-tab-settings"]').trigger('click')
     await flushPromises()
     await ws.find('[data-testid="mcw-maint-flush-fake-ip"]').trigger('click')
     await flushPromises()
@@ -1755,7 +1757,9 @@ describe('Codex Audit A R4 — Full Closure of R3-P1-01..R3-P1-11', () => {
     )
     await flushPromises()
 
-    await wrapper.find('[data-testid="mcw-tab-profiles"]').trigger('click')
+    await wrapper.find('[data-testid="mcw-tab-proxies"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="mcw-subtab-profiles"]').trigger('click')
     await flushPromises()
     expect(getProfileDoc).toHaveBeenCalledTimes(1)
 
@@ -2354,7 +2358,7 @@ describe('Codex Audit A R4 — Full Closure of R3-P1-01..R3-P1-11', () => {
       }),
     )
     await flushPromises()
-    await ws.find('[data-testid="mcw-tab-maintenance"]').trigger('click')
+    await ws.find('[data-testid="mcw-tab-settings"]').trigger('click')
     await flushPromises()
     await ws.find('[data-testid="mcw-maint-flush-fake-ip"]').trigger('click')
     await flushPromises()

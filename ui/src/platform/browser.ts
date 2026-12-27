@@ -1031,7 +1031,17 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
           typeof gw.revision_epoch === 'number' && Number.isFinite(gw.revision_epoch) && gw.revision_epoch >= 0
             ? gw.revision_epoch
             : 0
+        const rawGwExtra = gw as unknown as {
+          app_rules?: VpnAppRule[]
+          game_boost?: VpnGameBoostConfig | null
+        }
         snap.groups = groups
+        if (Array.isArray(rawGwExtra.app_rules)) {
+          snap.app_rules = rawGwExtra.app_rules
+        }
+        if (rawGwExtra.game_boost && typeof rawGwExtra.game_boost === 'object') {
+          snap.game_boost = rawGwExtra.game_boost
+        }
         return snap
       },
       async sendRemoteCommand(
