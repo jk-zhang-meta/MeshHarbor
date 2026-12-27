@@ -165,14 +165,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
-import { getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
+import { fetchSwr, getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
+import { scheduleAfterPaint } from '@/composables/useKeepAliveState'
 import { getPlatformAdapter, isSuperAdminBuildEnabled, isTauriRuntime, type PortForwardItem } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 
 const FORWARDS_CACHE_KEY = 'desktop:forwards:list'
+const FORWARDS_STALE_MS = 8_000
 
 const PRESETS = [
   { name: 'Jupyter', remote_port: 8888, local_port: 18888 },
@@ -205,6 +207,15 @@ const error = ref('')
 let scopeGen = 0
 let loadSeq = 0
 let hasBeenDeactivated = false
+let isPanelActive = true
+let cancelActivateRefresh: (() => void) | null = null
+
+function cancelPendingActivateRefresh() {
+  if (cancelActivateRefresh) {
+    cancelActivateRefresh()
+    cancelActivateRefresh = null
+  }
+}
 
 const form = reactive({
   name: '',
@@ -249,7 +260,7 @@ function normalizePlatformForward(raw: Record<string, unknown>): PortForwardItem
   }
 }
 
-async function loadForwards(silent = false) {
+async function loadForwards(silent = false, force = false) {
   const startScopeGen = scopeGen
   const reqSeq = ++loadSeq
   if (!silent) {
@@ -268,6 +279,12 @@ async function loadForwards(silent = false) {
       )
       const list = res?.forwards ?? res?.items ?? []
       next = list.map(normalizePlatformForward)
+    } else if (isTauriRuntime()) {
+      next = await fetchSwr(
+        FORWARDS_CACHE_KEY,
+        () => getPlatformAdapter().forwards.list(),
+        { staleTimeMs: FORWARDS_STALE_MS, force },
+      )
     } else {
       next = await getPlatformAdapter().forwards.list()
     }
@@ -366,15 +383,28 @@ watch([() => props.userId, () => props.agentId, isSuperAdmin], () => {
 })
 
 onActivated(() => {
+  isPanelActive = true
   if (!hasBeenDeactivated) return
-  void loadForwards(true)
+  cancelPendingActivateRefresh()
+  cancelActivateRefresh = scheduleAfterPaint(() => {
+    cancelActivateRefresh = null
+    if (isPanelActive) void loadForwards(true, false)
+  })
 })
 
 onDeactivated(() => {
+  isPanelActive = false
   hasBeenDeactivated = true
+  cancelPendingActivateRefresh()
 })
 
 onMounted(() => {
-  void loadForwards(Boolean(cachedForwards))
+  isPanelActive = true
+  void loadForwards(Boolean(cachedForwards), false)
+})
+
+onBeforeUnmount(() => {
+  isPanelActive = false
+  cancelPendingActivateRefresh()
 })
 </script>

@@ -222,8 +222,9 @@
       </div>
     </v-card>
 
-    <!-- Shared Slide-Over Device Inspector -->
+    <!-- Shared Slide-Over Device Inspector (lazy-mounted only when opened) -->
     <DesktopDeviceInspectorDrawer
+      v-if="inspectorOpen || Boolean(inspectedDevice)"
       v-model="inspectorOpen"
       :device="inspectedDevice"
     />
@@ -234,7 +235,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useDelayedBusy } from '@/composables/useAsyncResource'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
 import {
   invokeDesktop,
   refreshDesktopDevices,
@@ -293,6 +294,14 @@ let lastRefreshAt = 0
 let sweepInFlight = false
 let peerPollTimer: ReturnType<typeof setInterval> | null = null
 let pingSweepTimer: ReturnType<typeof setInterval> | null = null
+let cancelActivateRefresh: (() => void) | null = null
+
+function cancelPendingActivateRefresh() {
+  if (cancelActivateRefresh) {
+    cancelActivateRefresh()
+    cancelActivateRefresh = null
+  }
+}
 
 const inspectedDevice = computed(
   () => devices.value.find((d) => d.id === inspectedDeviceId.value) ?? null,
@@ -505,12 +514,12 @@ function openInspector(dev: DesktopDeviceItem) {
   inspectorOpen.value = true
 }
 
-async function reload() {
+async function reload(opts?: { skipAutoPing?: boolean }) {
   dirty = false
   lastRefreshAt = Date.now()
   error.value = ''
   await Promise.allSettled([refreshDesktopDevices(), refreshDesktopMesh(), refreshDesktopDeviceView()])
-  if (!unmounted && !deactivated && isActive.value) {
+  if (!opts?.skipAutoPing && !unmounted && !deactivated && isActive.value) {
     void pingAllOnline(false)
   }
 }
@@ -583,24 +592,38 @@ onActivate(() => {
   startTimers()
   if (dirty || Date.now() - lastRefreshAt > STALE_REFRESH_MS) {
     dirty = false
-    void reload()
+    cancelPendingActivateRefresh()
+    cancelActivateRefresh = scheduleAfterPaint(() => {
+      cancelActivateRefresh = null
+      if (!unmounted && !deactivated && isActive.value) {
+        void reload({ skipAutoPing: true })
+      }
+    })
   }
 })
 
 onDeactivate(() => {
   deactivated = true
+  cancelPendingActivateRefresh()
   stopTimers()
 })
 
 onMounted(() => {
   deactivated = false
-  void reload()
+  void reload({ skipAutoPing: true })
+  cancelActivateRefresh = scheduleAfterPaint(() => {
+    cancelActivateRefresh = null
+    if (!unmounted && !deactivated && isActive.value) {
+      void pingAllOnline(false)
+    }
+  })
   startTimers()
 })
 
 onBeforeUnmount(() => {
   unmounted = true
   deactivated = true
+  cancelPendingActivateRefresh()
   stopTimers()
 })
 </script>
@@ -622,6 +645,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
   flex-wrap: wrap;
   gap: 12px;
   padding: 12px 16px;

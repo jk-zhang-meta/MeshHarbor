@@ -13,19 +13,24 @@
        - Bumping `keepAliveEpoch` (logout, account switch, Personal <->
          Super-Admin) atomically evicts every cached view instance. -->
   <router-view v-slot="{ Component, route }">
-    <KeepAlive :key="keepAliveEpoch" :include="KEEP_ALIVE_INCLUDE" :max="KEEP_ALIVE_MAX">
+    <KeepAlive :key="keepAliveEpoch" :include="KEEP_ALIVE_INCLUDE" :max="keepAliveMax">
       <component :is="Component" :key="routeViewKey(route)" />
     </KeepAlive>
   </router-view>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
+import { currentBuildTarget, isTauriRuntime } from '@/platform'
 import { routeViewKey } from '@/plugins/routeViewKey'
 import {
   KEEP_ALIVE_INCLUDE,
-  KEEP_ALIVE_MAX,
+  resolveKeepAliveMax,
   useKeepAliveEpoch,
 } from '@/composables/useKeepAliveState'
 
 const keepAliveEpoch = useKeepAliveEpoch()
+const keepAliveMax = computed(() =>
+  resolveKeepAliveMax(currentBuildTarget() === 'desktop' || isTauriRuntime()),
+)
 </script>

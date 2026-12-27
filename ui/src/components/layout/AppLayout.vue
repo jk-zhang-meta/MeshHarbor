@@ -141,30 +141,30 @@
         <v-list-subheader v-if="!railActive" class="nav-section-header">
           {{ t('nav.sectionWorkspace') }}
         </v-list-subheader>
-        <v-list-item to="/overview" prepend-icon="mdi-view-dashboard-outline" :title="t('mh.nav.overview')" data-testid="nav-desktop-overview" />
-        <v-list-item to="/devices" prepend-icon="mdi-monitor-multiple" :title="t('mh.nav.devices')" data-testid="nav-desktop-devices" />
-        <v-list-item to="/vpn" prepend-icon="mdi-shield-lock-outline" :title="t('nav.vpn')" data-testid="nav-desktop-vpn" />
-        <v-list-item to="/game-boost" prepend-icon="mdi-gamepad-variant-outline" :title="t('mh.vpn.gameBoost.tab')" data-testid="nav-desktop-game-boost" />
+        <v-list-item to="/overview" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/overview' }" prepend-icon="mdi-view-dashboard-outline" :title="t('mh.nav.overview')" data-testid="nav-desktop-overview" />
+        <v-list-item to="/devices" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/devices' }" prepend-icon="mdi-monitor-multiple" :title="t('mh.nav.devices')" data-testid="nav-desktop-devices" />
+        <v-list-item to="/vpn" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/vpn' }" prepend-icon="mdi-shield-lock-outline" :title="t('nav.vpn')" data-testid="nav-desktop-vpn" />
+        <v-list-item to="/game-boost" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/game-boost' }" prepend-icon="mdi-gamepad-variant-outline" :title="t('mh.vpn.gameBoost.tab')" data-testid="nav-desktop-game-boost" />
 
         <v-divider class="my-2" />
         <v-list-subheader v-if="!railActive" class="nav-section-header">
           {{ isZhLocale ? '互联与共享' : 'Connect & Share' }}
         </v-list-subheader>
-        <v-list-item to="/sharing" prepend-icon="mdi-share-variant-outline" :title="t('mh.nav.sharing')" data-testid="nav-desktop-sharing" />
-        <v-list-item to="/forwards" prepend-icon="mdi-transit-connection-variant" :title="t('mh.nav.servicesAndTunnels')" data-testid="nav-desktop-forwards" />
-        <v-list-item to="/quickdrop" prepend-icon="mdi-send-circle-outline" :title="t('mh.quickDrop.title')" data-testid="nav-desktop-quickdrop" />
-        <v-list-item to="/clipboard" prepend-icon="mdi-clipboard-text-multiple-outline" :title="t('mh.clipboard.title')" data-testid="nav-desktop-clipboard" />
+        <v-list-item to="/sharing" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/sharing' }" prepend-icon="mdi-share-variant-outline" :title="t('mh.nav.sharing')" data-testid="nav-desktop-sharing" />
+        <v-list-item to="/forwards" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/forwards' }" prepend-icon="mdi-transit-connection-variant" :title="t('mh.nav.servicesAndTunnels')" data-testid="nav-desktop-forwards" />
+        <v-list-item to="/quickdrop" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/quickdrop' }" prepend-icon="mdi-send-circle-outline" :title="t('mh.quickDrop.title')" data-testid="nav-desktop-quickdrop" />
+        <v-list-item to="/clipboard" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/clipboard' }" prepend-icon="mdi-clipboard-text-multiple-outline" :title="t('mh.clipboard.title')" data-testid="nav-desktop-clipboard" />
 
         <v-divider class="my-2" />
         <v-list-subheader v-if="!railActive" class="nav-section-header">
           {{ isZhLocale ? '算力与告警' : 'Compute & Alerts' }}
         </v-list-subheader>
-        <v-list-item to="/gpu" prepend-icon="mdi-expansion-card" :title="t('nav.gpuServers')" data-testid="nav-desktop-gpu" />
-        <v-list-item to="/alerts" prepend-icon="mdi-bell-alert-outline" :title="t('mh.alerts.title')" data-testid="nav-desktop-alerts" />
+        <v-list-item to="/gpu" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/gpu' }" prepend-icon="mdi-expansion-card" :title="t('nav.gpuServers')" data-testid="nav-desktop-gpu" />
+        <v-list-item to="/alerts" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/alerts' }" prepend-icon="mdi-bell-alert-outline" :title="t('mh.alerts.title')" data-testid="nav-desktop-alerts" />
 
         <v-divider class="my-2" />
-        <v-list-item to="/onboarding" prepend-icon="mdi-account-circle-outline" :title="t('mh.nav.accounts')" data-testid="nav-desktop-onboarding" />
-        <v-list-item to="/settings" prepend-icon="mdi-cog-outline" :title="t('nav.settings')" data-testid="nav-desktop-settings" />
+        <v-list-item to="/onboarding" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/onboarding' }" prepend-icon="mdi-account-circle-outline" :title="t('mh.nav.accounts')" data-testid="nav-desktop-onboarding" />
+        <v-list-item to="/settings" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/settings' }" prepend-icon="mdi-cog-outline" :title="t('nav.settings')" data-testid="nav-desktop-settings" />
       </v-list>
 
       <!-- Calm, flat 7–8 item sidebar IA: zero collapsible sub-trees. -->
@@ -550,6 +550,26 @@ const mainRef = ref<{ $el: HTMLElement } | null>(null)
 const showRouteProgress = useDelayedBusy(isRouteNavigating, 150)
 const keepAliveEpoch = useKeepAliveEpoch()
 const scrollTopByPath = new Map<string, number>()
+const pendingNavPath = ref<string | null>(null)
+let pendingNavTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearPendingNav() {
+  if (pendingNavTimer !== null) {
+    clearTimeout(pendingNavTimer)
+    pendingNavTimer = null
+  }
+  pendingNavPath.value = null
+}
+
+function setPendingNav(path: string) {
+  clearPendingNav()
+  pendingNavPath.value = path
+  // Auto-clear if user drags pointer away before releasing click.
+  pendingNavTimer = setTimeout(() => {
+    pendingNavTimer = null
+    pendingNavPath.value = null
+  }, 450)
+}
 
 watch(keepAliveEpoch, () => {
   scrollTopByPath.clear()
@@ -558,6 +578,7 @@ watch(keepAliveEpoch, () => {
 watch(
   () => route.path,
   (nextPath, prevPath) => {
+    clearPendingNav()
     const el = mainRef.value?.$el
     if (!el) return
     if (prevPath) {
@@ -667,7 +688,12 @@ function onNavPointerOver(e: Event) {
 
 function onNavPointerDown(e: Event) {
   const path = extractNavPath(e.target)
-  if (path && path !== route.path) intentPrefetch.onIntent(path)
+  if (!path || path === route.path) return
+  intentPrefetch.onIntent(path)
+  const pe = e as PointerEvent
+  if (pe.button === 0 && !pe.ctrlKey && !pe.metaKey && !pe.shiftKey && !pe.altKey) {
+    setPendingNav(path)
+  }
 }
 
 function onNavFocusIn(e: Event) {
@@ -989,6 +1015,11 @@ onMounted(async () => {
       '/game-boost',
       '/gpu',
       '/sharing',
+      '/forwards',
+      '/quickdrop',
+      '/clipboard',
+      '/alerts',
+      '/settings',
     ])
     return
   }
@@ -1013,6 +1044,7 @@ onMounted(async () => {
 onUnmounted(() => {
   disposed = true
   wsResyncPending = false
+  clearPendingNav()
   intentPrefetch.cancel()
   cancelIdleWarmup?.()
   cancelIdleWarmup = null
@@ -1083,6 +1115,10 @@ onUnmounted(() => {
 .nav-secondary-list {
   padding-top: 4px !important;
   padding-bottom: 4px !important;
+}
+.mh-nav-pending {
+  background: rgba(var(--v-theme-primary), 0.14) !important;
+  color: rgb(var(--v-theme-primary)) !important;
 }
 
 .app-layout-root :deep(.v-application__wrap) {

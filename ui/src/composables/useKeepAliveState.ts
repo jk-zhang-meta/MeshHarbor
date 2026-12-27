@@ -65,8 +65,19 @@ export const MONITORING_KEEP_ALIVE_INCLUDE: string[] = [
   'AlertsView',
 ]
 
-/** Bounded LRU cap to keep DOM memory & WebGL2 contexts strictly bounded. */
+/** Bounded LRU cap on Web to keep DOM memory & WebGL2 contexts bounded. */
 export const KEEP_ALIVE_MAX = 6
+
+/**
+ * Desktop has 11 fixed cacheable sidebar views (plus excluded onboarding/remote/auth).
+ * Keeping all 11 warm prevents touring sibling tabs from evicting and rebuilding
+ * the 3D globe or VPN workspace; `keepAliveEpoch` still evicts all on account switch.
+ */
+export const KEEP_ALIVE_MAX_DESKTOP = 11
+
+export function resolveKeepAliveMax(isDesktop: boolean): number {
+  return isDesktop ? KEEP_ALIVE_MAX_DESKTOP : KEEP_ALIVE_MAX
+}
 
 const keepAliveEpoch = ref(0)
 let listenersInstalled = false
@@ -146,9 +157,72 @@ export interface DeferredMountOptions {
 }
 
 /**
- * Frame-slicing helper: lets lightweight chrome/headers/KPIs commit on frame 0
- * (< 8ms), then mounts heavy subtrees (WebGL globe, D3 charts, dense tables)
- * on frame 1 without stalling sidebar click feedback.
+ * Schedules `cb` AFTER the current frame's paint opportunity completes
+ * (`requestAnimationFrame` -> `MessageChannel` / `setTimeout(0)` macrotask).
+ *
+ * Unlike a bare single `requestAnimationFrame` — which runs BEFORE style,
+ * layout, and paint of the current frame — crossing into a post-rAF macrotask
+ * lets the lightweight shell commit and paint first, then runs heavy mounts
+ * or background revalidation on the next turn. Returns an idempotent cancel fn.
+ */
+export function scheduleAfterPaint(cb: () => void): () => void {
+  let cancelled = false
+  let rafId: number | null = null
+  let timerId: ReturnType<typeof setTimeout> | null = null
+  let channel: MessageChannel | null = null
+
+  const cancel = () => {
+    cancelled = true
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId)
+      rafId = null
+    }
+    if (timerId !== null) {
+      clearTimeout(timerId)
+      timerId = null
+    }
+    if (channel) {
+      channel.port1.onmessage = null
+      channel = null
+    }
+  }
+
+  const runAfterPaintTask = () => {
+    if (cancelled) return
+    if (typeof MessageChannel === 'function') {
+      channel = new MessageChannel()
+      channel.port1.onmessage = () => {
+        if (channel) {
+          channel.port1.onmessage = null
+          channel = null
+        }
+        if (!cancelled) cb()
+      }
+      channel.port2.postMessage(null)
+    } else {
+      timerId = setTimeout(() => {
+        timerId = null
+        if (!cancelled) cb()
+      }, 0)
+    }
+  }
+
+  if (typeof requestAnimationFrame === 'function') {
+    rafId = requestAnimationFrame(() => {
+      rafId = null
+      runAfterPaintTask()
+    })
+  } else {
+    runAfterPaintTask()
+  }
+
+  return cancel
+}
+
+/**
+ * Frame-slicing helper: lets lightweight chrome/headers/KPIs commit and paint
+ * on frame 0, then mounts heavy subtrees (WebGL globe, D3 charts, dense tables)
+ * genuinely AFTER that paint opportunity without stalling sidebar click feedback.
  */
 export function useDeferredMount(options: DeferredMountOptions = {}): Readonly<Ref<boolean>> {
   const frames = Math.max(0, Math.trunc(options.frames ?? 1))
@@ -165,12 +239,17 @@ export function useDeferredMount(options: DeferredMountOptions = {}): Readonly<R
 
   const ready = ref(shouldResolveSync)
   let rafId: number | null = null
+  let cancelPostPaint: (() => void) | null = null
   let cancelled = false
 
   const cancel = () => {
     if (rafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(rafId)
       rafId = null
+    }
+    if (cancelPostPaint) {
+      cancelPostPaint()
+      cancelPostPaint = null
     }
   }
 
@@ -183,12 +262,22 @@ export function useDeferredMount(options: DeferredMountOptions = {}): Readonly<R
       if (cancelled) return
       remaining -= 1
       if (remaining <= 0) {
-        ready.value = true
+        cancelPostPaint = scheduleAfterPaint(() => {
+          cancelPostPaint = null
+          if (!cancelled) ready.value = true
+        })
         return
       }
       rafId = requestAnimationFrame(step)
     }
-    rafId = requestAnimationFrame(step)
+    if (remaining <= 1) {
+      cancelPostPaint = scheduleAfterPaint(() => {
+        cancelPostPaint = null
+        if (!cancelled) ready.value = true
+      })
+    } else {
+      rafId = requestAnimationFrame(step)
+    }
   }
 
   onMounted(schedule)

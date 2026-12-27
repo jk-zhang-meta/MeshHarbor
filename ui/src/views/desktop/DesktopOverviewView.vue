@@ -289,8 +289,9 @@
       </div>
     </v-card>
 
-    <!-- Shared Slide-Over Device Inspector -->
+    <!-- Shared Slide-Over Device Inspector (lazy-mounted only when opened) -->
     <DesktopDeviceInspectorDrawer
+      v-if="inspectorOpen || Boolean(inspectedDevice)"
       v-model="inspectorOpen"
       :device="inspectedDevice"
     />
@@ -300,8 +301,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getCachedResource } from '@/composables/useAsyncResource'
-import { useDeferredMount, useViewActive } from '@/composables/useKeepAliveState'
+import { fetchSwr, getCachedResource } from '@/composables/useAsyncResource'
+import { scheduleAfterPaint, useDeferredMount, useViewActive } from '@/composables/useKeepAliveState'
 import {
   invokeDesktop,
   refreshDesktopDevices,
@@ -494,7 +495,11 @@ async function refreshAll() {
     refreshDesktopStatus(),
     refreshDesktopDevices(),
     refreshDesktopMesh(),
-    getPlatformAdapter().localVpn.getSnapshot().then((s) => {
+    fetchSwr(
+      'desktop:vpn:snapshot',
+      () => getPlatformAdapter().localVpn.getSnapshot(),
+      { staleTimeMs: 4_000 },
+    ).then((s) => {
       if (contextEpoch.value === startEpoch && reqSeq === refreshSeq) {
         localVpnOverride.value = s
       }
@@ -583,6 +588,14 @@ watch(contextEpoch, () => {
 })
 
 let overviewPeerTimer: ReturnType<typeof setInterval> | null = null
+let cancelActivateRefresh: (() => void) | null = null
+
+function cancelPendingActivateRefresh() {
+  if (cancelActivateRefresh) {
+    cancelActivateRefresh()
+    cancelActivateRefresh = null
+  }
+}
 
 function startPeerTimer() {
   if (overviewPeerTimer !== null) return
@@ -604,11 +617,16 @@ onActivate(() => {
   startPeerTimer()
   if (dirty || Date.now() - lastRefreshAt > STALE_REFRESH_MS) {
     dirty = false
-    void refreshAll()
+    cancelPendingActivateRefresh()
+    cancelActivateRefresh = scheduleAfterPaint(() => {
+      cancelActivateRefresh = null
+      if (isActive.value) void refreshAll()
+    })
   }
 })
 
 onDeactivate(() => {
+  cancelPendingActivateRefresh()
   stopPeerTimer()
 })
 
@@ -618,6 +636,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  cancelPendingActivateRefresh()
   stopPeerTimer()
 })
 </script>

@@ -227,12 +227,15 @@ export function scheduleIdleChunkWarmup(paths: readonly string[]): () => void {
   let timerId: ReturnType<typeof setTimeout> | null = null
   let idx = 0
 
-  const step = () => {
+  const step = async () => {
     if (cancelled || idx >= paths.length) return
     const nextPath = paths[idx++]
-    prefetchRouteChunks(nextPath)
-    if (idx < paths.length) {
-      queueNext(250)
+    const loaders = resolveLoadersForPath(nextPath)
+    // Await each route's chunk imports serially so background warming never
+    // overlaps multiple module parse/eval bursts with early user clicks.
+    await Promise.allSettled(loaders.map((load) => load()))
+    if (!cancelled && idx < paths.length) {
+      queueNext(180)
     }
   }
 
@@ -247,10 +250,10 @@ export function scheduleIdleChunkWarmup(paths: readonly string[]): () => void {
       if (typeof ric === 'function') {
         idleId = ric(() => {
           idleId = null
-          step()
+          void step()
         }, { timeout: 2000 })
       } else {
-        step()
+        void step()
       }
     }, delayMs)
   }

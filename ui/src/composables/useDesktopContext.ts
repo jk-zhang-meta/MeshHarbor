@@ -191,6 +191,8 @@ let meshInFlight: { promise: Promise<DesktopMeshView | null>; epoch: number } | 
 let lastStatusAt = -Infinity
 let lastDevicesAt = -Infinity
 let lastMeshAt = -Infinity
+let lastDeviceViewAt = -Infinity
+let hasLoadedDevices = false
 let initialized = false
 let listenersInstalled = false
 
@@ -219,6 +221,8 @@ export function clearDesktopAccountCaches(nextAuthEpoch?: number | null): void {
   lastStatusAt = -Infinity
   lastDevicesAt = -Infinity
   lastMeshAt = -Infinity
+  lastDeviceViewAt = -Infinity
+  hasLoadedDevices = false
   resetKeepAliveViews()
   if (typeof nextAuthEpoch === 'number' && Number.isFinite(nextAuthEpoch) && nextAuthEpoch > 0) {
     const clean = Math.trunc(nextAuthEpoch)
@@ -341,10 +345,10 @@ export async function refreshDesktopStatus(opts?: { force?: boolean }): Promise<
   loadingStatus.value = true
   const run = (async () => {
     try {
-      const [st, acct, view] = await Promise.allSettled([
+      const [st, acct] = await Promise.allSettled([
         invokeDesktop<DesktopStatusReport>('cmd_status'),
         invokeDesktop<DesktopAccountState>('cmd_account_state'),
-        invokeDesktop<DesktopDeviceView>('cmd_device_view'),
+        refreshDesktopDeviceView({ force: opts?.force }),
       ])
       if (contextEpoch.value !== startEpoch || reqSeq !== statusSeq) return
 
@@ -373,8 +377,6 @@ export async function refreshDesktopStatus(opts?: { force?: boolean }): Promise<
       }
       if (st.status === 'fulfilled' && st.value) status.value = st.value
       else if (st.status === 'rejected') status.value = null
-      if (view.status === 'fulfilled' && view.value) deviceView.value = view.value
-      else if (view.status === 'rejected') deviceView.value = null
       lastStatusAt = monotonicNow()
     } finally {
       if (contextEpoch.value === startEpoch && reqSeq === statusSeq) {
@@ -394,19 +396,27 @@ export async function refreshDesktopStatus(opts?: { force?: boolean }): Promise<
  * Lightweight local-only refresh of `cmd_device_view` (daemon peer RTT & carrier).
  * Safe to call on a short live-telemetry interval without touching the cloud API.
  */
-export async function refreshDesktopDeviceView(): Promise<DesktopDeviceView | null> {
+export async function refreshDesktopDeviceView(opts?: { force?: boolean }): Promise<DesktopDeviceView | null> {
   if (!isTauriRuntime()) return null
   ensureAccountResetListeners()
   const startEpoch = contextEpoch.value
-  if (deviceViewInFlight && deviceViewInFlight.epoch === startEpoch) {
-    return deviceViewInFlight.promise
+  if (!opts?.force) {
+    if (deviceViewInFlight && deviceViewInFlight.epoch === startEpoch) {
+      return deviceViewInFlight.promise
+    }
+    if (deviceView.value && monotonicNow() - lastDeviceViewAt < DESKTOP_SWR_FRESH_MS) {
+      return deviceView.value
+    }
   }
   const reqSeq = ++deviceViewSeq
   const run = (async (): Promise<DesktopDeviceView | null> => {
     try {
       const view = await invokeDesktop<DesktopDeviceView>('cmd_device_view')
       if (contextEpoch.value !== startEpoch || reqSeq !== deviceViewSeq) return null
-      if (view) deviceView.value = view
+      if (view) {
+        deviceView.value = view
+        lastDeviceViewAt = monotonicNow()
+      }
       return deviceView.value
     } catch {
       return deviceView.value
@@ -426,7 +436,7 @@ export async function refreshDesktopDevices(opts?: { force?: boolean }): Promise
   const startEpoch = contextEpoch.value
   if (!opts?.force) {
     if (devicesInFlight && devicesInFlight.epoch === startEpoch) return devicesInFlight.promise
-    if (devices.value.length > 0 && monotonicNow() - lastDevicesAt < DESKTOP_SWR_FRESH_MS) {
+    if (hasLoadedDevices && monotonicNow() - lastDevicesAt < DESKTOP_SWR_FRESH_MS) {
       return devices.value
     }
   }
@@ -464,6 +474,7 @@ export async function refreshDesktopDevices(opts?: { force?: boolean }): Promise
       }
       if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
       devices.value = list
+      hasLoadedDevices = true
       lastDevicesAt = monotonicNow()
       return list
     } finally {

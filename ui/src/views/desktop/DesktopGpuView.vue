@@ -417,8 +417,9 @@
       </div>
     </v-card>
 
-    <!-- Shared Slide-Over Device Inspector -->
+    <!-- Shared Slide-Over Device Inspector (lazy-mounted only when opened) -->
     <DesktopDeviceInspectorDrawer
+      v-if="inspectorOpen || Boolean(inspectedDevice)"
       v-model="inspectorOpen"
       :device="inspectedDevice"
     />
@@ -429,12 +430,13 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
+  fetchSwr,
   getCachedResource,
   invalidateSwrPrefix,
   setCachedResource,
   useDelayedBusy,
 } from '@/composables/useAsyncResource'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
 import {
   cardExportCmd,
   cardHasFault,
@@ -489,8 +491,16 @@ let dirty = false
 let hasBeenDeactivated = false
 let lastFleetRefreshAt = 0
 let fleetPollTimer: ReturnType<typeof setInterval> | null = null
+let cancelActivateRefresh: (() => void) | null = null
 let copiedCardTimer: ReturnType<typeof setTimeout> | null = null
 let copiedHostTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelPendingActivateRefresh() {
+  if (cancelActivateRefresh) {
+    cancelActivateRefresh()
+    cancelActivateRefresh = null
+  }
+}
 
 const inspectedDevice = computed(
   () => devices.value.find((d) => d.id === inspectedDeviceId.value) ?? null,
@@ -717,17 +727,26 @@ async function copyHostFree(h: GpuHostView) {
   }
 }
 
-async function loadFleet(silent = false) {
+async function loadFleet(silent = false, force = false) {
   const startEpoch = contextEpoch.value
   const reqSeq = ++loadSeq
   if (!silent) loading.value = true
   if (!silent) error.value = ''
   try {
-    const res = await invokeDesktop<{ hosts?: GpuHostView[]; summary?: GpuFleetSummary }>('cmd_gpu_fleet', {
-      org: null,
-      live: true,
-    })
+    const res = await fetchSwr(
+      GPU_FLEET_CACHE_KEY,
+      () =>
+        invokeDesktop<{ hosts?: GpuHostView[]; summary?: GpuFleetSummary }>('cmd_gpu_fleet', {
+          org: null,
+          live: true,
+        }),
+      { staleTimeMs: FLEET_STALE_MS, force },
+    )
     if (contextEpoch.value !== startEpoch || reqSeq !== loadSeq) return
+    if (!isActive.value) {
+      dirty = true
+      return
+    }
     hosts.value = Array.isArray(res?.hosts) ? res.hosts : []
     apiSummary.value = res?.summary ?? null
     setCachedResource(GPU_FLEET_CACHE_KEY, res)
@@ -774,7 +793,7 @@ async function loadUsers() {
 
 function refreshActive() {
   if (tab.value === 'users') void loadUsers()
-  else void loadFleet(false)
+  else void loadFleet(false, true)
 }
 
 async function openGpuWeb() {
@@ -814,7 +833,7 @@ function startFleetPoll() {
   fleetPollTimer = setInterval(() => {
     if (!isActive.value || tab.value !== 'fleet') return
     if (typeof document !== 'undefined' && document.hidden) return
-    void loadFleet(true)
+    void loadFleet(true, true)
   }, 3000)
 }
 
@@ -828,27 +847,39 @@ function stopFleetPoll() {
 onActivate(() => {
   startFleetPoll()
   if (!hasBeenDeactivated) return
-  if (dirty) {
+  const cached = getCachedResource<{ hosts?: GpuHostView[]; summary?: GpuFleetSummary }>(GPU_FLEET_CACHE_KEY)
+  if (cached && Array.isArray(cached.hosts)) {
+    hosts.value = cached.hosts
+    apiSummary.value = cached.summary ?? null
+  }
+  const shouldRefresh = dirty || (tab.value === 'fleet' && Date.now() - lastFleetRefreshAt > FLEET_STALE_MS)
+  if (shouldRefresh) {
+    const wasDirty = dirty
     dirty = false
-    void loadFleet(hosts.value.length > 0)
-    if (tab.value === 'users') void loadUsers()
-  } else if (tab.value === 'fleet' && Date.now() - lastFleetRefreshAt > FLEET_STALE_MS) {
-    void loadFleet(hosts.value.length > 0)
+    cancelPendingActivateRefresh()
+    cancelActivateRefresh = scheduleAfterPaint(() => {
+      cancelActivateRefresh = null
+      if (!isActive.value) return
+      void loadFleet(hosts.value.length > 0, wasDirty)
+      if (wasDirty && tab.value === 'users') void loadUsers()
+    })
   }
 })
 
 onDeactivate(() => {
   hasBeenDeactivated = true
+  cancelPendingActivateRefresh()
   stopFleetPoll()
   clearClipboardTimers()
 })
 
 onMounted(() => {
-  void loadFleet(hosts.value.length > 0)
+  void loadFleet(hosts.value.length > 0, false)
   startFleetPoll()
 })
 
 onBeforeUnmount(() => {
+  cancelPendingActivateRefresh()
   stopFleetPoll()
   clearClipboardTimers()
 })
@@ -968,6 +999,8 @@ onBeforeUnmount(() => {
   background: rgb(var(--v-theme-surface));
   overflow: hidden;
   box-shadow: 0 1px 6px rgba(15, 23, 42, 0.04);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
 }
 
 .dgpu-host--offline {

@@ -216,15 +216,19 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { fetchSwr, setCachedResource } from '@/composables/useAsyncResource'
 import {
   getPlatformAdapter,
+  isTauriRuntime,
   type QuickDropConfig,
   type QuickDropPendingRequest,
   type UnsubscribeFn,
 } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
+
+const KEY_QUICKDROP_CONFIG = 'desktop:quickdrop:config'
 
 const MAX_QUICKDROP_BYTES = 512 * 1024 * 1024
 const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'failed', 'rejected'])
@@ -297,12 +301,19 @@ let unsubProgress: UnsubscribeFn | null = null
 let accountClearSeq = 0
 let configLoadSeq = 0
 let isMounted = false
+let isViewActive = true
+let bufferedProgressEvent: {
+  transfer_id: string
+  status: string
+  error?: string | null
+} | null = null
 let lastLoadedAccountEpoch: number | null = null
 
 function resetAccountState() {
   accountClearSeq += 1
   configLoadSeq += 1
   lastLoadedAccountEpoch = null
+  bufferedProgressEvent = null
   selectedFile.value = null
   selectedFilePath.value = ''
   selectedFileName.value = ''
@@ -394,15 +405,27 @@ function handleProgressEvent(ev: {
     auth_epoch: ev.auth_epoch,
     account_epoch: ev.account_epoch,
   })
-  if (activeTransferId.value === ev.transfer_id) {
-    activeTransferStatus.value = ev.status
-  }
-  if (TERMINAL_STATUSES.has(ev.status)) {
+  // Always keep platformStore leases updated, but defer reactive presentation
+  // patches while deactivated inside KeepAlive until the user returns.
+  if (!isViewActive) {
     if (activeTransferId.value === ev.transfer_id) {
-      if (ev.status === 'failed' || ev.status === 'rejected') {
-        error.value = ev.error || t('mh.quickDrop.transferFailed')
+      bufferedProgressEvent = { transfer_id: ev.transfer_id, status: ev.status, error: ev.error }
+    }
+    return
+  }
+  applyProgressPresentation(ev.transfer_id, ev.status, ev.error)
+}
+
+function applyProgressPresentation(transferId: string, status: string, err?: string | null) {
+  if (activeTransferId.value === transferId) {
+    activeTransferStatus.value = status
+  }
+  if (TERMINAL_STATUSES.has(status)) {
+    if (activeTransferId.value === transferId) {
+      if (status === 'failed' || status === 'rejected') {
+        error.value = err || t('mh.quickDrop.transferFailed')
       } else {
-        notice.value = t('mh.quickDrop.sentStatus', { status: ev.status })
+        notice.value = t('mh.quickDrop.sentStatus', { status })
       }
       activeTransferId.value = null
       activeTransferStatus.value = null
@@ -476,12 +499,18 @@ async function pickDir() {
   }
 }
 
-async function loadConfig() {
+async function loadConfig(force = false) {
   const reqEpoch = platformStore.accountEpoch
   const clearSeq = accountClearSeq
   const seq = ++configLoadSeq
   try {
-    const loaded = await getPlatformAdapter().transfers.getQuickDropConfig()
+    const loaded = isTauriRuntime()
+      ? await fetchSwr(
+          KEY_QUICKDROP_CONFIG,
+          () => getPlatformAdapter().transfers.getQuickDropConfig(),
+          { staleTimeMs: 15_000, force },
+        )
+      : await getPlatformAdapter().transfers.getQuickDropConfig()
     // R3-P1-08: Discard stale config responses superseded by account switch / clear!
     if (
       platformStore.accountEpoch !== reqEpoch ||
@@ -525,6 +554,9 @@ async function saveConfig() {
       pending_requests: Array.isArray(saved?.pending_requests)
         ? saved.pending_requests
         : (config.value.pending_requests ?? []),
+    }
+    if (isTauriRuntime() && saved) {
+      setCachedResource(KEY_QUICKDROP_CONFIG, saved)
     }
     notice.value = t('mh.quickDrop.configSaved')
   } catch (e) {
@@ -696,8 +728,22 @@ async function cancelTransfer() {
   }
 }
 
+onActivated(() => {
+  isViewActive = true
+  if (bufferedProgressEvent) {
+    const pending = bufferedProgressEvent
+    bufferedProgressEvent = null
+    applyProgressPresentation(pending.transfer_id, pending.status, pending.error)
+  }
+})
+
+onDeactivated(() => {
+  isViewActive = false
+})
+
 onMounted(async () => {
   isMounted = true
+  isViewActive = true
   window.addEventListener('mh:account-cleared', resetAccountState)
   window.addEventListener('mh:session-ended', resetAccountState)
   lastLoadedAccountEpoch = platformStore.accountEpoch

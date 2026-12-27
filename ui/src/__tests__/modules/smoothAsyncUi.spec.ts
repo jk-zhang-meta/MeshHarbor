@@ -14,7 +14,10 @@ import {
 import {
   KEEP_ALIVE_INCLUDE,
   KEEP_ALIVE_MAX,
+  KEEP_ALIVE_MAX_DESKTOP,
   resetKeepAliveViews,
+  resolveKeepAliveMax,
+  scheduleAfterPaint,
   useDeferredMount,
   useKeepAliveEpoch,
   useViewActive,
@@ -217,6 +220,9 @@ describe('Smooth Async UI Core Primitives (8.4.0)', () => {
   it('KEEP_ALIVE_INCLUDE strictly excludes every meta.remountOn and ephemeral auth/embed view', () => {
     expect(KEEP_ALIVE_MAX).toBeGreaterThanOrEqual(4)
     expect(KEEP_ALIVE_MAX).toBeLessThanOrEqual(8)
+    expect(KEEP_ALIVE_MAX_DESKTOP).toBe(11)
+    expect(resolveKeepAliveMax(true)).toBe(KEEP_ALIVE_MAX_DESKTOP)
+    expect(resolveKeepAliveMax(false)).toBe(KEEP_ALIVE_MAX)
 
     const forbidden = [
       'RemoteControl',
@@ -259,7 +265,7 @@ describe('Smooth Async UI Core Primitives (8.4.0)', () => {
     )
   })
 
-  it('useDeferredMount defers heavy subtrees by 1 rAF when immediateInTest=false and cleans up on unmount', async () => {
+  it('useDeferredMount and scheduleAfterPaint genuinely defer heavy work until AFTER the first rAF paint opportunity and support cancellation', async () => {
     const callbacks: FrameRequestCallback[] = []
     const origRaf = globalThis.requestAnimationFrame
     const origCancel = globalThis.cancelAnimationFrame
@@ -283,10 +289,25 @@ describe('Smooth Async UI Core Primitives (8.4.0)', () => {
       const w = mount(Host)
       expect(w.vm.ready).toBe(false)
       expect(callbacks.length).toBe(1)
+
+      // Inside the first rAF (BEFORE paint completes), ready MUST still be false!
       callbacks[0](16)
+      await nextTick()
+      expect(w.vm.ready).toBe(false)
+
+      // Once the post-paint macrotask fires, ready flips to true.
+      await new Promise((r) => setTimeout(r, 0))
       await nextTick()
       expect(w.vm.ready).toBe(true)
       w.unmount()
+
+      // Verify scheduleAfterPaint cancels cleanly even after rAF fires before macrotask runs.
+      const spy = vi.fn()
+      const cancel = scheduleAfterPaint(spy)
+      callbacks[callbacks.length - 1](32)
+      cancel()
+      await new Promise((r) => setTimeout(r, 0))
+      expect(spy).not.toHaveBeenCalled()
     } finally {
       globalThis.requestAnimationFrame = origRaf
       globalThis.cancelAnimationFrame = origCancel

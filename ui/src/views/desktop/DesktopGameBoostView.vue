@@ -40,10 +40,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useViewActive } from '@/composables/useKeepAliveState'
-import { getPlatformAdapter, type VpnGameBoostConfig, type VpnGameProbeRequest } from '@/platform'
+import { fetchSwr, setCachedResource } from '@/composables/useAsyncResource'
+import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
+import { getPlatformAdapter, isTauriRuntime, type VpnGameBoostConfig, type VpnGameProbeRequest } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
 import VpnGameBoostTab from '@/components/vpn/VpnGameBoostTab.vue'
 
@@ -52,13 +53,34 @@ defineOptions({ name: 'DesktopGameBoostView' })
 const { t, locale } = useI18n()
 const isZh = computed(() => String(locale.value).startsWith('zh'))
 const platformStore = usePlatformStore()
-const { onActivate, onDeactivate } = useViewActive()
+const { isActive, onActivate, onDeactivate } = useViewActive()
 
 const proxyNodes = ref<string[]>(Object.keys(platformStore.localVpnSnapshot?.nodes ?? {}))
 let hasBeenDeactivated = false
+let cancelActivateRefresh: (() => void) | null = null
 
-const loadGameBoost = () => getPlatformAdapter().localVpn.getGameBoost()
-const saveGameBoost = (cfg: VpnGameBoostConfig) => getPlatformAdapter().localVpn.saveGameBoost(cfg)
+function cancelPendingActivateRefresh() {
+  if (cancelActivateRefresh) {
+    cancelActivateRefresh()
+    cancelActivateRefresh = null
+  }
+}
+
+const loadGameBoost = () =>
+  isTauriRuntime()
+    ? fetchSwr('desktop:game-boost:config', () => getPlatformAdapter().localVpn.getGameBoost(), {
+        staleTimeMs: 10_000,
+      })
+    : getPlatformAdapter().localVpn.getGameBoost()
+
+const saveGameBoost = async (cfg: VpnGameBoostConfig) => {
+  const saved = await getPlatformAdapter().localVpn.saveGameBoost(cfg)
+  if (isTauriRuntime()) {
+    setCachedResource('desktop:game-boost:config', saved)
+  }
+  return saved
+}
+
 const probeGameBoost = computed(() => {
   const adapter = getPlatformAdapter()
   return adapter.localVpn.probeGameBoost
@@ -68,7 +90,11 @@ const probeGameBoost = computed(() => {
 
 async function refreshProxyNodes() {
   try {
-    const snap = await getPlatformAdapter().localVpn.getSnapshot()
+    const snap = isTauriRuntime()
+      ? await fetchSwr('desktop:vpn:snapshot', () => getPlatformAdapter().localVpn.getSnapshot(), {
+          staleTimeMs: 4_000,
+        })
+      : await getPlatformAdapter().localVpn.getSnapshot()
     proxyNodes.value = Object.keys(snap.nodes ?? {})
   } catch {
     /* keep existing proxyNodes on transient error */
@@ -77,15 +103,24 @@ async function refreshProxyNodes() {
 
 onActivate(() => {
   if (!hasBeenDeactivated) return
-  void refreshProxyNodes()
+  cancelPendingActivateRefresh()
+  cancelActivateRefresh = scheduleAfterPaint(() => {
+    cancelActivateRefresh = null
+    if (isActive.value) void refreshProxyNodes()
+  })
 })
 
 onDeactivate(() => {
   hasBeenDeactivated = true
+  cancelPendingActivateRefresh()
 })
 
 onMounted(() => {
   void refreshProxyNodes()
+})
+
+onBeforeUnmount(() => {
+  cancelPendingActivateRefresh()
 })
 </script>
 

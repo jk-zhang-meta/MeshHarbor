@@ -190,10 +190,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { fetchSwr, getCachedResource, invalidateSwrPrefix } from '@/composables/useAsyncResource'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
 
 defineOptions({ name: 'DesktopSharingView' })
@@ -243,6 +243,14 @@ const shareForm = reactive({
 let loadSeq = 0
 let dirty = false
 let hasBeenDeactivated = false
+let cancelActivateRefresh: (() => void) | null = null
+
+function cancelPendingActivateRefresh() {
+  if (cancelActivateRefresh) {
+    cancelActivateRefresh()
+    cancelActivateRefresh = null
+  }
+}
 
 function hydrateFromCache(): boolean {
   const rx = getCachedResource<{ items?: DesktopShareRow[] }>(KEY_RECEIVED)
@@ -399,15 +407,24 @@ onActivate(() => {
   const force = dirty
   dirty = false
   hydrateFromCache()
-  void loadAll({ force, silent: true })
+  cancelPendingActivateRefresh()
+  cancelActivateRefresh = scheduleAfterPaint(() => {
+    cancelActivateRefresh = null
+    if (isActive.value) void loadAll({ force, silent: true })
+  })
 })
 
 onDeactivate(() => {
   hasBeenDeactivated = true
+  cancelPendingActivateRefresh()
 })
 
 onMounted(() => {
   const warm = hydrateFromCache()
   void loadAll({ silent: warm })
+})
+
+onBeforeUnmount(() => {
+  cancelPendingActivateRefresh()
 })
 </script>

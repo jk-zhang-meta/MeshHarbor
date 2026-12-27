@@ -198,11 +198,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useTheme } from 'vuetify'
 import { fetchSwr, getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
 import { setLocale, type LocaleCode } from '@/plugins/i18n'
 import { isTauriRuntime } from '@/platform'
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
@@ -225,7 +225,7 @@ const theme = useTheme()
 const isZh = computed(() => String(locale.value).startsWith('zh'))
 const tr = (zh: string, en: string) => (isZh.value ? zh : en)
 const isDark = computed(() => theme.global.current.value.dark)
-const { onActivate, onDeactivate } = useViewActive()
+const { isActive, onActivate, onDeactivate } = useViewActive()
 const { status } = useDesktopContext()
 
 const cachedAutostart = getCachedResource<{ enabled?: boolean } | boolean>(KEY_AUTOSTART)
@@ -250,6 +250,14 @@ let autostartSeq = 0
 let confirmedAutostart = autostart.value
 let lastLoadedAt = 0
 let hasBeenDeactivated = false
+let cancelActivateRefresh: (() => void) | null = null
+
+function cancelPendingActivateRefresh() {
+  if (cancelActivateRefresh) {
+    cancelActivateRefresh()
+    cancelActivateRefresh = null
+  }
+}
 
 const permissions = computed(() => {
   const p = permissionState.value
@@ -387,16 +395,25 @@ async function restartDaemon() {
 onActivate(() => {
   if (!hasBeenDeactivated) return
   if (Date.now() - lastLoadedAt > SETTINGS_STALE_MS) {
-    void loadAll({ silent: true })
+    cancelPendingActivateRefresh()
+    cancelActivateRefresh = scheduleAfterPaint(() => {
+      cancelActivateRefresh = null
+      if (isActive.value) void loadAll({ silent: true })
+    })
   }
 })
 
 onDeactivate(() => {
   hasBeenDeactivated = true
+  cancelPendingActivateRefresh()
 })
 
 onMounted(() => {
   void loadAll({ silent: cachedAutostart !== undefined || cachedPerms !== undefined })
+})
+
+onBeforeUnmount(() => {
+  cancelPendingActivateRefresh()
 })
 </script>
 

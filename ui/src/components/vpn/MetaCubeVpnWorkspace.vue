@@ -867,7 +867,8 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
+import { fetchSwr, getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
+import { scheduleAfterPaint } from '@/composables/useKeepAliveState'
 import {
   DEFAULT_GAME_BOOST_PRESETS,
   getPlatformAdapter,
@@ -1378,7 +1379,11 @@ async function fetchTemplates() {
   const adapter = getPlatformAdapter()
   if (!adapter.localVpn.listTemplates) return
   try {
-    templates.value = await adapter.localVpn.listTemplates()
+    templates.value = isTauriRuntime()
+      ? await fetchSwr('desktop:vpn:templates', () => adapter.localVpn.listTemplates!(), {
+          staleTimeMs: 30_000,
+        })
+      : await adapter.localVpn.listTemplates()
   } catch {
     /* keep built-in template fallback */
   }
@@ -1898,7 +1903,12 @@ async function refreshAll(opts?: {
         snapshotLoadedScopeGen = originScopeGen
         return true
       } else {
-        const nextSnap = await adapter.localVpn.getSnapshot()
+        const nextSnap = isTauriRuntime()
+          ? await fetchSwr('desktop:vpn:snapshot', () => adapter.localVpn.getSnapshot(), {
+              staleTimeMs: 4_000,
+              force: !opts?.silent,
+            })
+          : await adapter.localVpn.getSnapshot()
         if (originScopeGen !== deviceScopeGen || reqSeq !== refreshSeq) return false
         const mergedSnap: LocalVpnSnapshot =
           nextSnap.subscriptions.length === 0 && snapshot.value.subscriptions.length > 0
@@ -2680,7 +2690,7 @@ watch(
     const nextScopeKey = gameBoostDeviceScopeKey.value
     const modeChanged = prevMode !== undefined && nextMode !== prevMode
     resetScopeForKey(nextScopeKey, modeChanged)
-    void refreshAll()
+    void refreshAll({ silent: !isRemote.value && isTauriRuntime() && Boolean(getCachedResource('desktop:vpn:snapshot')) })
     if (!isRemote.value) {
       void fetchTemplates()
     }
@@ -2689,18 +2699,36 @@ watch(
 )
 
 let hasBeenDeactivated = false
+let isWorkspaceActive = true
+let cancelActivateRefresh: (() => void) | null = null
+
+function cancelPendingActivateRefresh() {
+  if (cancelActivateRefresh) {
+    cancelActivateRefresh()
+    cancelActivateRefresh = null
+  }
+}
 
 onActivated(() => {
+  isWorkspaceActive = true
   if (!hasBeenDeactivated) return
-  void refreshAll({ silent: true })
+  cancelPendingActivateRefresh()
+  cancelActivateRefresh = scheduleAfterPaint(() => {
+    cancelActivateRefresh = null
+    if (isWorkspaceActive) void refreshAll({ silent: true })
+  })
 })
 
 onDeactivated(() => {
+  isWorkspaceActive = false
   hasBeenDeactivated = true
+  cancelPendingActivateRefresh()
   clearCopiedEnvTimer()
 })
 
 onUnmounted(() => {
+  isWorkspaceActive = false
+  cancelPendingActivateRefresh()
   clearCopiedEnvTimer()
   clearYamlDirty()
 })

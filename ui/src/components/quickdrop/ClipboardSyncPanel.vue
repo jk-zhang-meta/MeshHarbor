@@ -150,33 +150,52 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { fetchSwr, getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
 import {
   DEFAULT_CLIPBOARD_EXCLUDED_APPS,
   DEFAULT_CLIPBOARD_MAX_BYTES,
   getPlatformAdapter,
+  isTauriRuntime,
   type ClipboardConfig,
   type ClipboardHistoryItem,
+  type ClipboardHistoryResponse,
 } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
 
 const MAX_HISTORY_ITEMS = 20
+const KEY_CLIPBOARD_CONFIG = 'desktop:clipboard:config'
+const KEY_CLIPBOARD_HISTORY = 'desktop:clipboard:history'
+const KEY_WEB_CLIPBOARD_HISTORY = 'web:clipboard:history'
 
 const { t } = useI18n()
 const platformStore = usePlatformStore()
 
-const config = ref<ClipboardConfig>({
-  enabled: true,
-  max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
-  ignore_concealed: true,
-  excluded_apps: [...DEFAULT_CLIPBOARD_EXCLUDED_APPS],
-})
+const cachedConfig = isTauriRuntime()
+  ? getCachedResource<ClipboardConfig>(KEY_CLIPBOARD_CONFIG)
+  : undefined
+const cachedHistory = getCachedResource<ClipboardHistoryResponse>(
+  isTauriRuntime() ? KEY_CLIPBOARD_HISTORY : KEY_WEB_CLIPBOARD_HISTORY,
+)
+
+const config = ref<ClipboardConfig>(
+  cachedConfig
+    ? cloneConfig(cachedConfig)
+    : {
+        enabled: true,
+        max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
+        ignore_concealed: true,
+        excluded_apps: [...DEFAULT_CLIPBOARD_EXCLUDED_APPS],
+      },
+)
 let confirmedConfig: ClipboardConfig = cloneConfig(config.value)
 let saveInFlight = false
 let pendingSaveConfig: ClipboardConfig | null = null
 let configMutationSeq = 0
 let historyReqSeq = 0
 
-const history = ref<ClipboardHistoryItem[]>([])
+const history = ref<ClipboardHistoryItem[]>(
+  Array.isArray(cachedHistory?.items) ? cachedHistory.items.slice(0, MAX_HISTORY_ITEMS) : [],
+)
 const newExcludedApp = ref('')
 
 function formatItemMeta(item: ClipboardHistoryItem): string {
@@ -217,7 +236,12 @@ async function loadAll() {
   const startMutationSeq = configMutationSeq
   const reqEpoch = platformStore.accountEpoch
   try {
-    const loaded = cloneConfig(await getPlatformAdapter().clipboard.getConfig())
+    const rawCfg = isTauriRuntime()
+      ? await fetchSwr(KEY_CLIPBOARD_CONFIG, () => getPlatformAdapter().clipboard.getConfig(), {
+          staleTimeMs: 15_000,
+        })
+      : await getPlatformAdapter().clipboard.getConfig()
+    const loaded = cloneConfig(rawCfg)
     if (
       platformStore.accountEpoch === reqEpoch &&
       configMutationSeq === startMutationSeq &&
@@ -232,15 +256,19 @@ async function loadAll() {
     /* keep defaults */
   }
   if (platformStore.accountEpoch === reqEpoch) {
-    await loadHistory()
+    await loadHistory(false)
   }
 }
 
-async function loadHistory() {
+async function loadHistory(force = true) {
   const reqEpoch = platformStore.accountEpoch
   const seq = ++historyReqSeq
   try {
-    const res = await getPlatformAdapter().clipboard.getHistory()
+    const cacheKey = isTauriRuntime() ? KEY_CLIPBOARD_HISTORY : KEY_WEB_CLIPBOARD_HISTORY
+    const res = await fetchSwr(cacheKey, () => getPlatformAdapter().clipboard.getHistory(), {
+      staleTimeMs: isTauriRuntime() ? 6_000 : 8_000,
+      force,
+    })
     if (platformStore.accountEpoch !== reqEpoch || seq !== historyReqSeq) return
     history.value = (res.items ?? []).slice(0, MAX_HISTORY_ITEMS)
     platformStore.clipboardHistory = history.value
@@ -268,6 +296,9 @@ async function drainSaveQueue() {
           }),
         )
         confirmedConfig = cloneConfig(saved)
+        if (isTauriRuntime()) {
+          setCachedResource(KEY_CLIPBOARD_CONFIG, saved)
+        }
         if (!pendingSaveConfig) {
           config.value = cloneConfig(saved)
           platformStore.clipboardConfig = cloneConfig(saved)

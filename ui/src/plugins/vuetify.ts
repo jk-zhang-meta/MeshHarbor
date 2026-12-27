@@ -3,8 +3,6 @@
 import 'vuetify/styles'
 import '@mdi/font/css/materialdesignicons.css'
 import { createVuetify } from 'vuetify'
-import * as components from 'vuetify/components'
-import * as directives from 'vuetify/directives'
 import type { ThemeDefinition } from 'vuetify'
 import { createVueI18nAdapter } from 'vuetify/locale/adapters/vue-i18n'
 import { useI18n } from 'vue-i18n'
@@ -88,8 +86,6 @@ export function getDefaultTheme(): string {
 }
 
 const vuetify = createVuetify({
-  components,
-  directives,
   locale: {
     adapter: createVueI18nAdapter({ i18n, useI18n }),
   },

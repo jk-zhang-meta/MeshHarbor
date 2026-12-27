@@ -1409,6 +1409,7 @@ import {
 } from './style'
 import { useFullPage } from './useFullPage'
 import SpiderfyOverlay from './SpiderfyOverlay.vue'
+import { scheduleAfterPaint } from '@/composables/useKeepAliveState'
 
 const TAURI_PMTILES_KEY = 'mh-boundaries-v1'
 
@@ -1794,9 +1795,45 @@ let lastFresnelR = ''
 const SYNC_COALESCE_WINDOW_MS = 250
 let syncCoalesceTimer: ReturnType<typeof setTimeout> | null = null
 let lastDataSyncAt = -Infinity
+let lastSyncedDataSig: string | null = null
 let sourcesDirty = false
 let isDeactivated = false
 let globalListenersAttached = false
+
+function computeGlobeDataSignature(): string {
+  const mode = activeViewMode.value
+  const carriers = Array.from(activeCarrierSet.value).sort().join(',')
+  const header = [
+    mode,
+    props.themeMode,
+    props.lang,
+    showDevices.value ? '1' : '0',
+    effectiveOnlyProblems.value ? '1' : '0',
+    String(effectiveMinRttMs.value),
+    carriers,
+    selectedNode.value?.id ?? '',
+    selectedLink.value?.key ?? '',
+    selectedBackboneArc.value?.key ?? '',
+    activeFocus.value ? '1' : '0',
+    activeSpiderfy.value ? '1' : '0',
+  ].join('|')
+  if (mode === 'backbone') {
+    const nPart = activeBackboneNodes.value
+      .map((n) => `${n.id}:${n.online ? 1 : 0}:${n.presence ?? ''}:${n.lat ?? ''},${n.lon ?? ''}:${n.pending ? 1 : 0}`)
+      .join(';')
+    const aPart = activeBackboneArcs.value
+      .map((a) => `${a.key}:${a.carrier}:${a.rttMs ?? ''}:${a.stalled ? 1 : 0}:${a.blocked ? 1 : 0}`)
+      .join(';')
+    return `${header}#${nPart}#${aPart}`
+  }
+  const nPart = allGlobeNodes.value
+    .map((n) => `${n.id}:${n.online ? 1 : 0}:${n.presence ?? ''}:${n.lat ?? ''},${n.lon ?? ''}:${n.isSelf ? 1 : 0}`)
+    .join(';')
+  const aPart = deviceDatasetArcs.value
+    .map((a) => `${a.key}:${a.carrier}:${a.rttMs ?? ''}:${a.stalled ? 1 : 0}:${a.blocked ? 1 : 0}`)
+    .join(';')
+  return `${header}#${nPart}#${aPart}`
+}
 
 function isGlobePaused(): boolean {
   return isDeactivated || (typeof document !== 'undefined' && document.hidden)
@@ -3416,6 +3453,7 @@ function syncMapSources(): void {
   }
 
   syncHoverLinkOverlay(map)
+  lastSyncedDataSig = computeGlobeDataSignature()
   emitMetrics()
 }
 
@@ -4242,8 +4280,10 @@ function handleVisibilityChange(): void {
   }
   if (sourcesDirty) {
     sourcesDirty = false
-    lastDataSyncAt = monotonicNow()
-    syncMapSources()
+    if (lastSyncedDataSig === null || computeGlobeDataSignature() !== lastSyncedDataSig) {
+      lastDataSyncAt = monotonicNow()
+      syncMapSources()
+    }
   }
   scheduleFresnelRimSync()
   resumeFlowingDashAfterVisibility()
@@ -4443,12 +4483,12 @@ onMounted(() => {
 })
 
 let deactivatedStageSize = { width: 0, height: 0 }
-let activateSyncRafId: number | null = null
+let cancelActivateSync: (() => void) | null = null
 
 function cancelActivateSyncRaf() {
-  if (activateSyncRafId !== null && typeof cancelAnimationFrame === 'function') {
-    cancelAnimationFrame(activateSyncRafId)
-    activateSyncRafId = null
+  if (cancelActivateSync) {
+    cancelActivateSync()
+    cancelActivateSync = null
   }
 }
 
@@ -4473,7 +4513,7 @@ onActivated(() => {
   viewportWidth.value = typeof window !== 'undefined' ? window.innerWidth : 1280
   cancelActivateSyncRaf()
   const runPostPaintSync = () => {
-    activateSyncRafId = null
+    cancelActivateSync = null
     if (isDeactivated) return
     const { width, height } = measureStageSize()
     const sizeChanged =
@@ -4507,19 +4547,19 @@ onActivated(() => {
     }
     if (sourcesDirty) {
       sourcesDirty = false
-      lastDataSyncAt = monotonicNow()
-      syncMapSources()
+      // Skip expensive GeoJSON / MapLibre source rebuilds when underlying data
+      // did not actually change while deactivated (new array refs from polling).
+      if (lastSyncedDataSig === null || computeGlobeDataSignature() !== lastSyncedDataSig) {
+        lastDataSyncAt = monotonicNow()
+        syncMapSources()
+      }
     }
     scheduleFresnelRimSync()
     resumeFlowingDashAfterVisibility()
   }
-  // Defer WebGL resize/source flush until after the KeepAlive activation frame commits
-  // so switching back to Overview never blocks the click frame (< 16ms switch).
-  if (typeof requestAnimationFrame === 'function') {
-    activateSyncRafId = requestAnimationFrame(runPostPaintSync)
-  } else {
-    void nextTick(runPostPaintSync)
-  }
+  // Truly defer WebGL resize/source flush until AFTER the activation frame paints
+  // (rAF -> post-paint macrotask), never blocking the click frame.
+  cancelActivateSync = scheduleAfterPaint(runPostPaintSync)
 })
 
 onBeforeUnmount(() => {
@@ -5091,9 +5131,8 @@ defineExpose({
   justify-content: space-between;
   gap: 8px;
   z-index: 9;
-  background: rgba(8, 19, 30, 0.88);
+  background: rgba(8, 19, 30, 0.94);
   border-bottom: 1px solid rgba(143, 163, 191, 0.25);
-  backdrop-filter: blur(10px);
 }
 .mh-gv2-shell--light .mh-gv2-mobile-topbar {
   background: rgba(255, 255, 255, 0.92);
@@ -5122,9 +5161,8 @@ defineExpose({
   gap: 8px;
   padding: 5px 10px;
   border-radius: 9px;
-  background: rgba(8, 19, 30, 0.84);
+  background: rgba(8, 19, 30, 0.92);
   border: 1px solid rgba(143, 163, 191, 0.3);
-  backdrop-filter: blur(8px);
   z-index: 6;
 }
 .mh-gv2-shell--light .mh-gv2-full-left {
@@ -5165,7 +5203,7 @@ defineExpose({
   padding: 0 8px;
   border-radius: 7px;
   border: 1px solid rgba(143, 163, 191, 0.35);
-  background: rgba(8, 19, 30, 0.84);
+  background: rgba(8, 19, 30, 0.92);
   color: #e6edf6;
   font-size: 14px;
   font-weight: 600;
@@ -5173,7 +5211,6 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  backdrop-filter: blur(8px);
 }
 .mh-gv2-shell--light .mh-gv2-icon-btn {
   background: rgba(255, 255, 255, 0.9);
@@ -5225,7 +5262,6 @@ defineExpose({
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
   z-index: 10;
   font-size: 12px;
-  backdrop-filter: blur(10px);
 }
 .mh-gv2-settings-popover--mobile-full {
   top: calc(54px + env(safe-area-inset-top, 0px));
@@ -5278,7 +5314,6 @@ defineExpose({
   border: 1px solid rgba(143, 163, 191, 0.35);
   font-size: 12px;
   z-index: 8;
-  backdrop-filter: blur(8px);
 }
 .mh-gv2-shell--light .mh-gv2-hover-card {
   background: rgba(255, 255, 255, 0.96);
@@ -5323,12 +5358,11 @@ defineExpose({
   max-width: min(460px, calc(100% - 24px));
   padding: 7px 10px;
   border-radius: 8px;
-  background: rgba(8, 19, 30, 0.84);
+  background: rgba(8, 19, 30, 0.92);
   color: #e6edf6;
   border: 1px solid rgba(143, 163, 191, 0.3);
   font-size: 11px;
   z-index: 5;
-  backdrop-filter: blur(8px);
 }
 .mh-gv2-legend--mobile.mh-gv2-legend--collapsed {
   padding: 4px 10px;
@@ -5356,7 +5390,6 @@ defineExpose({
   flex-direction: column;
   gap: 6px;
   z-index: 10;
-  backdrop-filter: blur(10px);
 }
 .mh-gv2-shell--light .mh-gv2-legend,
 .mh-gv2-shell--light .mh-gv2-legend-popover {
@@ -5484,7 +5517,6 @@ defineExpose({
   border: 1px solid rgba(143, 163, 191, 0.35);
   z-index: 7;
   font-size: 12px;
-  backdrop-filter: blur(10px);
 }
 .mh-gv2-panel--tablet {
   width: 320px;
