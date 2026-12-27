@@ -1301,6 +1301,52 @@ fn default_quick_drop_config() -> Value {
 }
 
 #[tauri::command]
+pub async fn cmd_quick_drop_resolve_recipient(recipient_account: String) -> Result<Value, String> {
+    let clean = recipient_account.trim();
+    if clean.is_empty() {
+        return Err("Recipient account cannot be empty".to_string());
+    }
+    let start_epoch = crate::commands::current_auth_epoch();
+    central_authed_json_for_epoch(
+        reqwest::Method::POST,
+        "/api/account/quick-drop/resolve-recipient",
+        Some(&json!({ "recipient_account": clean })),
+        Some(start_epoch),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_quick_drop_settings_get() -> Result<Value, String> {
+    let start_epoch = crate::commands::current_auth_epoch();
+    central_authed_json_for_epoch(
+        reqwest::Method::GET,
+        "/api/account/quick-drop/settings",
+        None,
+        Some(start_epoch),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_quick_drop_settings_set(
+    accept_cross_account_from: String,
+) -> Result<Value, String> {
+    let clean = accept_cross_account_from.trim();
+    if !matches!(clean, "none" | "shared_contacts" | "anyone_with_confirm") {
+        return Err(format!("Invalid accept_cross_account_from policy: {clean}"));
+    }
+    let start_epoch = crate::commands::current_auth_epoch();
+    central_authed_json_for_epoch(
+        reqwest::Method::PUT,
+        "/api/account/quick-drop/settings",
+        Some(&json!({ "accept_cross_account_from": clean })),
+        Some(start_epoch),
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn cmd_quick_drop_config_get() -> Result<Value, String> {
     if let Some(res) =
         try_local_daemon_http(reqwest::Method::GET, "/api/local/quick-drop/config", None).await

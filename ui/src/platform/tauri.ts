@@ -37,7 +37,9 @@ import type {
   PortForwardCreateRequest,
   PortForwardItem,
   PowerCommandResponse,
+  QuickDropAccountSettings,
   QuickDropConfig,
+  QuickDropResolveRecipientResponse,
   QuickDropSendRequest,
   QuickDropSendResponse,
   RouterLanPolicyResponse,
@@ -946,6 +948,43 @@ export function createTauriAdapter(): PlatformAdapter {
       },
       async saveQuickDropConfig(patch): Promise<QuickDropConfig> {
         return invoke<QuickDropConfig>('cmd_quick_drop_config_set', { patch })
+      },
+      async resolveQuickDropRecipient(
+        recipientAccount: string,
+      ): Promise<QuickDropResolveRecipientResponse> {
+        const clean = recipientAccount.trim()
+        if (!clean) {
+          throw new Error('Recipient account cannot be empty')
+        }
+        const res = await invoke<QuickDropResolveRecipientResponse>(
+          'cmd_quick_drop_resolve_recipient',
+          { recipientAccount: clean },
+        )
+        return {
+          recipient_user_id: String(res?.recipient_user_id ?? ''),
+          recipient_label: String(res?.recipient_label ?? clean),
+          devices: Array.isArray(res?.devices) ? res.devices : [],
+        }
+      },
+      async getQuickDropAccountSettings(): Promise<QuickDropAccountSettings> {
+        const res = await invoke<QuickDropAccountSettings>('cmd_quick_drop_settings_get')
+        const raw = res?.accept_cross_account_from
+        const normalized =
+          raw === 'none' || raw === 'shared_contacts' || raw === 'anyone_with_confirm'
+            ? raw
+            : 'anyone_with_confirm'
+        return { accept_cross_account_from: normalized }
+      },
+      async saveQuickDropAccountSettings(
+        settings: QuickDropAccountSettings,
+      ): Promise<QuickDropAccountSettings> {
+        const res = await invoke<QuickDropAccountSettings>('cmd_quick_drop_settings_set', {
+          acceptCrossAccountFrom: settings.accept_cross_account_from,
+        })
+        return {
+          accept_cross_account_from:
+            res?.accept_cross_account_from ?? settings.accept_cross_account_from,
+        }
       },
       async sendQuickDrop(req: QuickDropSendRequest): Promise<QuickDropSendResponse> {
         // R5-P1-01: Capture originating account epoch/generation at entry, re-validate

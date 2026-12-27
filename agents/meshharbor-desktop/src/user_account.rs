@@ -626,6 +626,29 @@ pub fn has_identity_for(server: &str, expected_device_id: Option<&str>) -> bool 
     })
 }
 
+/// Deterministic privacy-preserving partition key (`32` hex chars of 128-bit FNV-1a over
+/// `server|email`) for per-account desktop local storage (e.g. Safe Browser profiles).
+/// Returns `None` when signed out so switching accounts never exposes another account's
+/// isolated browser profiles or cookies on disk.
+pub fn active_account_partition_key() -> Option<String> {
+    let (server, email) = BADGE.lock().ok().and_then(|v| {
+        let srv = v.server.trim();
+        let em = v.email.as_deref()?.trim();
+        if srv.is_empty() || em.is_empty() {
+            return None;
+        }
+        Some((srv.to_ascii_lowercase(), em.to_ascii_lowercase()))
+    })?;
+    const FNV1A_128_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const FNV1A_128_PRIME: u128 = 0x0000000001000000000000000000013b;
+    let mut h = FNV1A_128_OFFSET;
+    for &b in server.as_bytes().iter().chain(b"|").chain(email.as_bytes()) {
+        h ^= u128::from(b);
+        h = h.wrapping_mul(FNV1A_128_PRIME);
+    }
+    Some(format!("{h:032x}"))
+}
+
 pub fn cached_email_for(
     server: Option<&str>,
     expected_device_id: Option<&str>,

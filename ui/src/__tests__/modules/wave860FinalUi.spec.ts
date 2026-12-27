@@ -592,7 +592,7 @@ describe('MeshHarbor 8.6.0 Final UI Wiring: Safe Browser, Cross-Account Quick Dr
     expect(typeof browser.transfers.getQuickDropAccountSettings).toBe('function')
     expect(typeof browser.transfers.saveQuickDropAccountSettings).toBe('function')
 
-    // Desktop TauriAdapter omits unregistered cross-account IPCs so receiver Save works cleanly
+    // Desktop TauriAdapter wires native cross-account Quick Drop IPCs cleanly alongside receiver Save
     const tauriInvoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'cmd_quick_drop_config_get') {
         return {
@@ -613,13 +613,29 @@ describe('MeshHarbor 8.6.0 Final UI Wiring: Safe Browser, Cross-Account Quick Dr
           pending_requests: [],
         }
       }
+      if (cmd === 'cmd_quick_drop_settings_get') {
+        return { accept_cross_account_from: 'anyone_with_confirm' }
+      }
+      if (cmd === 'cmd_quick_drop_settings_set') {
+        return { accept_cross_account_from: String(args?.acceptCrossAccountFrom ?? 'anyone_with_confirm') }
+      }
+      if (cmd === 'cmd_quick_drop_resolve_recipient') {
+        return {
+          recipient_user_id: 'u-bob',
+          recipient_label: 'bob (b***@example.com)',
+          devices: [{ device_id: 'dev-bob-1', display_name: 'Bob MacBook', os_kind: 'macos', online: true }],
+        }
+      }
       throw new Error(`Unexpected unregistered IPC command: ${cmd}`)
     })
     ;(globalThis as Record<string, unknown>).__TAURI__ = { core: { invoke: tauriInvoke } }
     const tauri = createTauriAdapter()
-    expect(tauri.transfers.resolveQuickDropRecipient).toBeUndefined()
-    expect(tauri.transfers.getQuickDropAccountSettings).toBeUndefined()
-    expect(tauri.transfers.saveQuickDropAccountSettings).toBeUndefined()
+    expect(typeof tauri.transfers.resolveQuickDropRecipient).toBe('function')
+    expect(typeof tauri.transfers.getQuickDropAccountSettings).toBe('function')
+    expect(typeof tauri.transfers.saveQuickDropAccountSettings).toBe('function')
+    const desktopLookup = await tauri.transfers.resolveQuickDropRecipient!('bob')
+    expect(desktopLookup.recipient_user_id).toBe('u-bob')
+    expect(desktopLookup.devices[0]?.display_name).toBe('Bob MacBook')
     setPlatformAdapterForTest(tauri)
 
     const deskQd = trackMount(
@@ -629,8 +645,8 @@ describe('MeshHarbor 8.6.0 Final UI Wiring: Safe Browser, Cross-Account Quick Dr
       }),
     )
     await flushPromises()
-    expect(deskQd.find('[data-testid="quickdrop-mode-toggle"]').exists()).toBe(false)
-    expect(deskQd.find('[data-testid="quickdrop-cross-policy-select"]').exists()).toBe(false)
+    expect(deskQd.find('[data-testid="quickdrop-mode-toggle"]').exists()).toBe(true)
+    expect(deskQd.find('[data-testid="quickdrop-cross-policy-select"]').exists()).toBe(true)
     await deskQd.find('[data-testid="quickdrop-save-cfg-btn"]').trigger('click')
     await flushPromises()
     expect(tauriInvoke).toHaveBeenCalledWith('cmd_quick_drop_config_set', {

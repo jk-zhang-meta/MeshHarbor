@@ -593,7 +593,14 @@ impl SafeBrowserStore {
     pub fn default_root() -> Result<PathBuf, String> {
         let dirs = meshharbor_node_core::appdirs::project_dirs()
             .ok_or_else(|| "Unable to resolve local application data directory".to_string())?;
-        Ok(dirs.data_local_dir().join("safe-browser"))
+        let acct_key = crate::user_account::active_account_partition_key().ok_or_else(|| {
+            "Sign in to a MeshHarbor account to access Safe Browser workspaces".to_string()
+        })?;
+        Ok(dirs
+            .data_local_dir()
+            .join("safe-browser")
+            .join("accounts")
+            .join(acct_key))
     }
 
     pub fn open_default() -> Result<Self, String> {
