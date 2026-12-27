@@ -653,15 +653,12 @@ impl Default for GameBoostConfig {
 
 pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
     vec![
+        // ── FPS ─────────────────────────────────────────────────────────────
         GameBoostPreset {
             id: "cs2".into(),
             name: "Counter-Strike 2".into(),
             processes: vec!["cs2.exe".into(), "cs2".into(), "cs2_linux64".into()],
-            bypass_domains: vec![
-                "steampowered.com".into(),
-                "steamserver.net".into(),
-                "steamcontent.com".into(),
-            ],
+            bypass_domains: vec!["steampowered.com".into(), "steamserver.net".into()],
         },
         GameBoostPreset {
             id: "valorant".into(),
@@ -676,22 +673,49 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
             id: "apex".into(),
             name: "Apex Legends".into(),
             processes: vec!["r5apex.exe".into(), "r5apex_dx12.exe".into()],
-            bypass_domains: vec!["ea.com".into(), "respawn.com".into()],
-        },
-        GameBoostPreset {
-            id: "lol".into(),
-            name: "League of Legends".into(),
-            processes: vec!["League of Legends.exe".into(), "LeagueClientUx.exe".into()],
-            bypass_domains: vec!["leagueoflegends.com".into(), "riotgames.com".into()],
-        },
-        GameBoostPreset {
-            id: "steam".into(),
-            name: "Steam Gaming".into(),
-            processes: vec!["steam.exe".into(), "steam".into(), "steamwebhelper.exe".into()],
             bypass_domains: vec![
-                "steampowered.com".into(),
-                "steamcommunity.com".into(),
-                "steamserver.net".into(),
+                "ea.com".into(),
+                "respawn.com".into(),
+                "easyanticheat.net".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "pubg".into(),
+            name: "PUBG: BATTLEGROUNDS".into(),
+            processes: vec!["TslGame.exe".into(), "ExecPubg.exe".into()],
+            bypass_domains: vec![
+                "pubg.com".into(),
+                "krafton.com".into(),
+                "battleye.com".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "delta_force".into(),
+            name: "Delta Force".into(),
+            processes: vec![
+                "DeltaForceClient-Win64-Shipping.exe".into(),
+                "DFLauncher.exe".into(),
+                "delta_force_launcher.exe".into(),
+            ],
+            bypass_domains: vec![
+                "playdeltaforce.com".into(),
+                "intlgame.com".into(),
+                "ace.qq.com".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "cod".into(),
+            name: "Call of Duty".into(),
+            processes: vec![
+                "cod.exe".into(),
+                "cod22-cod.exe".into(),
+                "ModernWarfare.exe".into(),
+            ],
+            bypass_domains: vec![
+                "activision.com".into(),
+                "callofduty.com".into(),
+                "demonware.net".into(),
+                "battle.net".into(),
             ],
         },
         GameBoostPreset {
@@ -701,16 +725,198 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
             bypass_domains: vec!["battle.net".into(), "blizzard.com".into()],
         },
         GameBoostPreset {
-            id: "discord".into(),
-            name: "Discord Voice".into(),
-            processes: vec!["Discord.exe".into(), "Discord".into()],
-            bypass_domains: vec!["discord.gg".into(), "discord.media".into()],
+            id: "tarkov".into(),
+            name: "Escape from Tarkov".into(),
+            processes: vec![
+                "EscapeFromTarkov.exe".into(),
+                "EscapeFromTarkov_BE.exe".into(),
+                "BsgLauncher.exe".into(),
+            ],
+            bypass_domains: vec![
+                "escapefromtarkov.com".into(),
+                "battlestategames.com".into(),
+                "battleye.com".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "r6s".into(),
+            name: "Rainbow Six Siege".into(),
+            processes: vec![
+                "RainbowSix.exe".into(),
+                "RainbowSix_Vulkan.exe".into(),
+                "RainbowSix_BE.exe".into(),
+            ],
+            bypass_domains: vec![
+                "ubisoft.com".into(),
+                "ubi.com".into(),
+                "battleye.com".into(),
+            ],
+        },
+        // ── MOBA / Action ───────────────────────────────────────────────────
+        GameBoostPreset {
+            id: "lol".into(),
+            name: "League of Legends".into(),
+            processes: vec![
+                "League of Legends.exe".into(),
+                "LeagueClientUx.exe".into(),
+                "LeagueClient.exe".into(),
+                "LeagueofLegends".into(),
+            ],
+            bypass_domains: vec![
+                "leagueoflegends.com".into(),
+                "riotgames.com".into(),
+                "pvp.net".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "dota2".into(),
+            name: "Dota 2".into(),
+            processes: vec!["dota2.exe".into(), "dota2".into()],
+            bypass_domains: vec![
+                "steampowered.com".into(),
+                "steamserver.net".into(),
+                "dota2.com".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "naraka".into(),
+            name: "NARAKA: BLADEPOINT".into(),
+            processes: vec!["NarakaBladepoint.exe".into()],
+            bypass_domains: vec![
+                "narakathegame.com".into(),
+                "neteasegames.com".into(),
+                "163.com".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "marvel_rivals".into(),
+            name: "Marvel Rivals".into(),
+            processes: vec![
+                "Marvel-Win64-Shipping.exe".into(),
+                "MarvelRivals_Launcher.exe".into(),
+            ],
+            bypass_domains: vec![
+                "marvelrivals.com".into(),
+                "neteasegames.com".into(),
+                "easebar.com".into(),
+            ],
+        },
+        // ── Coop / Sandbox / RPG ────────────────────────────────────────────
+        GameBoostPreset {
+            id: "mhwilds".into(),
+            name: "Monster Hunter Wilds".into(),
+            processes: vec!["MonsterHunterWilds.exe".into()],
+            bypass_domains: vec![
+                "capcom.com".into(),
+                "capcom-unity.com".into(),
+                "steampowered.com".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "helldivers2".into(),
+            name: "Helldivers 2".into(),
+            processes: vec!["helldivers2.exe".into()],
+            bypass_domains: vec![
+                "arrowheadgamestudios.com".into(),
+                "playstation.net".into(),
+                "nprotect.com".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "poe2".into(),
+            name: "Path of Exile 2".into(),
+            processes: vec![
+                "PathOfExile.exe".into(),
+                "PathOfExileSteam.exe".into(),
+                "PathOfExile_x64.exe".into(),
+                "PathOfExile_x64Steam.exe".into(),
+            ],
+            bypass_domains: vec!["pathofexile.com".into(), "grindinggear.com".into()],
+        },
+        GameBoostPreset {
+            id: "gta_online".into(),
+            name: "GTA Online".into(),
+            processes: vec![
+                "GTA5.exe".into(),
+                "GTA5_Enhanced.exe".into(),
+                "PlayGTAV.exe".into(),
+                "SocialClubHelper.exe".into(),
+            ],
+            bypass_domains: vec![
+                "rockstargames.com".into(),
+                "rsg.sc".into(),
+                "battleye.com".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "minecraft".into(),
+            name: "Minecraft".into(),
+            processes: vec![
+                "Minecraft.Windows.exe".into(),
+                "javaw.exe".into(),
+                "MinecraftLauncher.exe".into(),
+                "java".into(),
+            ],
+            bypass_domains: vec![
+                "minecraft.net".into(),
+                "mojang.com".into(),
+                "xboxlive.com".into(),
+            ],
+        },
+        // ── Platform / Voice ────────────────────────────────────────────────
+        GameBoostPreset {
+            id: "steam".into(),
+            name: "Steam Gaming".into(),
+            processes: vec![
+                "steam.exe".into(),
+                "steam".into(),
+                "steam_osx".into(),
+                "steamwebhelper.exe".into(),
+            ],
+            bypass_domains: vec![
+                "steampowered.com".into(),
+                "steamcommunity.com".into(),
+                "steamserver.net".into(),
+            ],
         },
         GameBoostPreset {
             id: "epic".into(),
             name: "Epic Games".into(),
-            processes: vec!["EpicGamesLauncher.exe".into(), "FortniteClient-Win64-Shipping.exe".into()],
-            bypass_domains: vec!["epicgames.com".into(), "unrealengine.com".into()],
+            processes: vec![
+                "EpicGamesLauncher.exe".into(),
+                "FortniteClient-Win64-Shipping.exe".into(),
+                "EpicWebHelper.exe".into(),
+            ],
+            bypass_domains: vec![
+                "epicgames.com".into(),
+                "unrealengine.com".into(),
+                "easyanticheat.net".into(),
+            ],
+        },
+        GameBoostPreset {
+            id: "battlenet".into(),
+            name: "Battle.net".into(),
+            processes: vec![
+                "Battle.net.exe".into(),
+                "Battle.net".into(),
+                "Agent.exe".into(),
+            ],
+            bypass_domains: vec!["battle.net".into(), "blizzard.com".into()],
+        },
+        GameBoostPreset {
+            id: "discord".into(),
+            name: "Discord Voice".into(),
+            processes: vec![
+                "Discord.exe".into(),
+                "Discord".into(),
+                "DiscordPTB.exe".into(),
+                "DiscordCanary.exe".into(),
+            ],
+            bypass_domains: vec![
+                "discord.gg".into(),
+                "discord.media".into(),
+                "discord.com".into(),
+            ],
         },
     ]
 }
@@ -988,7 +1194,7 @@ impl GameBoostConfig {
 
         if let Some(preset) = builtin_game_boost_presets()
             .into_iter()
-            .find(|p| p.id == self.active_preset_id)
+            .find(|p| p.id.eq_ignore_ascii_case(&self.active_preset_id))
         {
             for proc_name in preset.processes {
                 let line = format!("PROCESS-NAME,{proc_name},{target}");
@@ -1023,7 +1229,7 @@ impl GameBoostConfig {
         }
         let Some(preset) = builtin_game_boost_presets()
             .into_iter()
-            .find(|p| p.id == self.active_preset_id)
+            .find(|p| p.id.eq_ignore_ascii_case(&self.active_preset_id))
         else {
             return Vec::new();
         };
@@ -1370,5 +1576,108 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
         assert_eq!(slash_rt.exit_node_id, None);
         assert_eq!(slash_rt.target_proxy.as_deref(), Some("🇭🇰 HK/IPLC-01"));
+    }
+
+    #[test]
+    fn canonical_22_game_boost_presets_and_custom_validate_cleanly() {
+        let presets = builtin_game_boost_presets();
+        let expected_ids = [
+            "cs2",
+            "valorant",
+            "apex",
+            "pubg",
+            "delta_force",
+            "cod",
+            "overwatch",
+            "tarkov",
+            "r6s",
+            "lol",
+            "dota2",
+            "naraka",
+            "marvel_rivals",
+            "mhwilds",
+            "helldivers2",
+            "poe2",
+            "gta_online",
+            "minecraft",
+            "steam",
+            "epic",
+            "battlenet",
+            "discord",
+        ];
+        assert_eq!(presets.len(), expected_ids.len());
+        let actual_ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(actual_ids, expected_ids);
+
+        let mut seen = std::collections::HashSet::new();
+        for preset in &presets {
+            assert!(seen.insert(preset.id.as_str()), "duplicate preset id {}", preset.id);
+            assert!(!preset.name.is_empty());
+            assert!(!preset.processes.is_empty(), "preset {} has no processes", preset.id);
+            assert!(
+                !preset.bypass_domains.is_empty(),
+                "preset {} has no bypass_domains",
+                preset.id
+            );
+            for proc_name in &preset.processes {
+                assert!(
+                    !proc_name.is_empty()
+                        && proc_name == proc_name.trim()
+                        && !proc_name
+                            .chars()
+                            .any(|c| c.is_control() || matches!(c, ',' | '\n' | '\r' | '/' | '\\' | '\0')),
+                    "invalid process `{proc_name}` in preset {}",
+                    preset.id
+                );
+            }
+            for domain in &preset.bypass_domains {
+                assert!(
+                    !domain.is_empty()
+                        && domain == domain.trim()
+                        && !domain.chars().any(|c| c.is_control() || c.is_whitespace())
+                        && domain != "steamcontent.com"
+                        && domain != "blz-contentstack.com"
+                        && domain != "riotcdn.net",
+                    "invalid or bulk-CDN bypass_domain `{domain}` in preset {}",
+                    preset.id
+                );
+            }
+
+            let cfg = GameBoostConfig {
+                enabled: true,
+                active_preset_id: preset.id.clone(),
+                ..Default::default()
+            };
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("preset {} failed validate(): {e}", preset.id));
+            assert!(
+                !cfg.compile_mihomo_rules().is_empty(),
+                "preset {} compiled zero rules",
+                preset.id
+            );
+            assert!(
+                !cfg.compile_fake_ip_filters().is_empty(),
+                "preset {} compiled zero fake-ip filters",
+                preset.id
+            );
+        }
+
+        // `custom` preset is accepted cleanly with empty built-in processes/bypass_domains
+        let custom = GameBoostConfig {
+            enabled: true,
+            active_preset_id: "custom".into(),
+            custom_processes: vec!["MyGame.exe".into()],
+            custom_cidrs: vec!["203.0.113.0/24".into()],
+            ..Default::default()
+        };
+        custom.validate().unwrap();
+        assert!(custom.compile_fake_ip_filters().is_empty());
+        assert_eq!(
+            custom.compile_mihomo_rules(),
+            vec![
+                "PROCESS-NAME,MyGame.exe,🚀 节点选择".to_string(),
+                "IP-CIDR,203.0.113.0/24,🚀 节点选择,no-resolve".to_string(),
+            ]
+        );
     }
 }
