@@ -8,11 +8,13 @@ import type {
   ClipboardHistoryResponse,
   ClipboardPushRequest,
   ControlPlaneAxis,
+  DetectedLocalGame,
   DevicePowerAction,
   DeviceVpnCommandEnvelope,
   DeviceVpnCommandResponse,
   EventHubResyncSnapshot,
   EventHubTopic,
+  GameLibraryScanResponse,
   HarborFabricAxis,
   LanClientRule,
   LifecycleLeaseKind,
@@ -30,6 +32,7 @@ import type {
   LocalVpnTemplateItem,
   NativeViewerLaunchRequest,
   OpsSnippet,
+  PickedGameExecutable,
   PlatformAdapter,
   PortForwardCreateRequest,
   PortForwardItem,
@@ -873,6 +876,31 @@ export function createTauriAdapter(): PlatformAdapter {
           throw new Error('Account session changed')
         }
         return res
+      },
+      async scanLocalGames(): Promise<GameLibraryScanResponse> {
+        const entryGen = accountGeneration
+        const res = await invoke<GameLibraryScanResponse>('cmd_game_library_scan')
+        if (accountGeneration !== entryGen) {
+          throw new Error('Account session changed')
+        }
+        const games: DetectedLocalGame[] = Array.isArray(res?.games) ? res.games : []
+        return {
+          supported: Boolean(res?.supported),
+          os: res?.os === 'macos' || res?.os === 'linux' ? res.os : 'windows',
+          games,
+        }
+      },
+      async pickGameExecutable(): Promise<PickedGameExecutable> {
+        const entryGen = accountGeneration
+        const res = await invoke<PickedGameExecutable>('cmd_game_pick_executable')
+        if (accountGeneration !== entryGen) {
+          throw new Error('Account session changed')
+        }
+        return {
+          cancelled: res?.cancelled !== false && !res?.process_name,
+          process_name: res?.process_name ?? null,
+          display_name: res?.display_name ?? null,
+        }
       },
       async getRouterLanPolicy(): Promise<RouterLanPolicyResponse> {
         return invoke<RouterLanPolicyResponse>('cmd_router_lan_policy_get')

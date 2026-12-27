@@ -88,6 +88,7 @@
               </tr>
             </tbody>
           </v-table>
+          <DesktopPageLoadingShell v-else-if="!initialResolved && loading" compact />
           <div v-else class="text-caption text-medium-emphasis text-center py-6">
             {{ t('mh.alerts.emptyRules') }}
           </div>
@@ -109,6 +110,7 @@
               </v-list-item-subtitle>
             </v-list-item>
           </v-list>
+          <DesktopPageLoadingShell v-else-if="!initialResolved && loading" compact />
           <div v-else class="text-caption text-medium-emphasis text-center py-6">
             {{ t('mh.alerts.emptyEvents') }}
           </div>
@@ -209,11 +211,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import {
   getPlatformAdapter,
   isSuperAdminBuildEnabled,
@@ -264,6 +267,7 @@ const effectiveTenantId = computed(
 const rules = ref<AlertRule[]>([])
 const events = ref<AlertEvent[]>([])
 const platformAccounts = ref<Array<{ user_id: string; display_name?: string; username?: string; email?: string }>>([])
+const initialResolved = ref(false)
 const loading = ref(false)
 const creating = ref(false)
 const error = ref('')
@@ -405,6 +409,7 @@ function clearIfScopeChanged(): void {
     // so a previously open dialog can NEVER submit stale-scope owner/agent selections!
     rules.value = []
     events.value = []
+    initialResolved.value = false
     error.value = ''
     creating.value = false
     dialogOpen.value = false
@@ -477,6 +482,7 @@ async function loadAll() {
     error.value = err instanceof Error ? err.message : String(err)
   } finally {
     if (gen === loadGen) {
+      initialResolved.value = true
       loading.value = false
     }
   }
@@ -621,8 +627,18 @@ watch(
   },
 )
 
+let cancelActivateRefresh: (() => void) | null = null
+
+function cancelPendingActivateRefresh() {
+  if (cancelActivateRefresh) {
+    cancelActivateRefresh()
+    cancelActivateRefresh = null
+  }
+}
+
 onDeactivate(() => {
   hasBeenDeactivated = true
+  cancelPendingActivateRefresh()
 })
 
 onActivate(() => {
@@ -630,10 +646,19 @@ onActivate(() => {
   syncQueryFromRoute()
   if (dirtyScope) {
     dirtyScope = false
-    clearIfScopeChanged()
-    confirmedRuleEnabled.clear()
-    void loadAll()
+    cancelPendingActivateRefresh()
+    cancelActivateRefresh = scheduleAfterPaint(() => {
+      cancelActivateRefresh = null
+      if (!isActive.value) return
+      clearIfScopeChanged()
+      confirmedRuleEnabled.clear()
+      void loadAll()
+    })
   }
+})
+
+onBeforeUnmount(() => {
+  cancelPendingActivateRefresh()
 })
 
 watch(dialogOpen, (open) => {

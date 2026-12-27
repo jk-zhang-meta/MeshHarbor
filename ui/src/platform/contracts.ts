@@ -209,26 +209,70 @@ export interface VpnGameProbeResponse {
   config?: VpnGameBoostConfig | null
 }
 
+export interface DetectedLocalGame {
+  id: string
+  preset_id?: string | null
+  name: string
+  source: 'steam' | 'epic' | 'riot' | 'registry' | 'custom'
+  steam_app_id?: string | null
+  install_dir?: string | null
+  processes: string[]
+  /** Local Steam appcache/librarycache data URL (`data:image/...`, <= 256 KiB); never external URL. */
+  cover_data_url?: string | null
+}
+
+export interface GameLibraryScanResponse {
+  supported: boolean
+  os: 'windows' | 'macos' | 'linux'
+  games: DetectedLocalGame[]
+}
+
+export interface PickedGameExecutable {
+  cancelled: boolean
+  process_name?: string | null
+  display_name?: string | null
+}
+
 // ── M4 Router LAN Per-MAC/IP Policy & ShellCrash Read-Only Preview ─────────
 
-export type LanClientPolicyAction = 'vpn' | 'direct' | 'block' | 'game_boost'
+export type LanDeviceKind =
+  | 'phone'
+  | 'tv'
+  | 'ps5'
+  | 'switch'
+  | 'xbox'
+  | 'steam_deck'
+  | 'pc'
+  | 'iot'
+  | 'other'
 
+export type LanPolicyAction =
+  | { type: 'proxy' }
+  | { type: 'direct' }
+  | { type: 'group'; name: string }
+  | { type: 'game_nat_a'; region: string; target_proxy?: string | null }
+
+/** Wire contract matching Rust `meshharbor_vpn_core::router_lan_policy::LanClientRule`. */
 export interface LanClientRule {
-  id?: string
-  label?: string
-  mac?: string | null
-  ip_cidr?: string | null
-  policy: LanClientPolicyAction | string
+  mac: string
+  ip?: string | null
+  label: string
+  kind: LanDeviceKind
+  action: LanPolicyAction
   enabled: boolean
 }
 
 export interface RouterLanPolicyResponse {
   rules: LanClientRule[]
+  default_proxy_group?: string
   full_cone_supported: boolean
-  nat_cone_mode: 'persistent_snat_fallback' | 'full_cone' | string
+  nat_cone_mode: 'persistent_snat_fallback' | 'full_cone' | 'fullcone' | 'none' | string
   active_rule_count: number
+  mihomo_rules?: string[]
   compiled_rules?: string[]
+  nftables_fw4_snippet?: string | null
   fw4_snippet?: string | null
+  warnings?: string[]
 }
 
 export interface ShellCrashMigrationPreview {
@@ -266,13 +310,27 @@ export interface PowerCommandResponse {
 
 export const DEFAULT_GAME_BOOST_PRESETS: readonly VpnGamePreset[] = [
   { id: 'cs2', name: 'Counter-Strike 2', processes: ['cs2.exe', 'cs2'], bypass_domains: ['steampowered.com', 'steamserver.net'] },
-  { id: 'valorant', name: 'Valorant', processes: ['VALORANT-Win64-Shipping.exe'], bypass_domains: ['riotgames.com', 'pvp.net'] },
-  { id: 'apex', name: 'Apex Legends', processes: ['r5apex.exe'], bypass_domains: ['ea.com', 'respawn.com'] },
-  { id: 'lol', name: 'League of Legends', processes: ['League of Legends.exe'], bypass_domains: ['riotgames.com'] },
-  { id: 'overwatch', name: 'Overwatch 2', processes: ['Overwatch.exe'], bypass_domains: ['battle.net'] },
-  { id: 'steam', name: 'Steam', processes: ['steam.exe', 'steam_osx'], bypass_domains: ['steampowered.com', 'steamcommunity.com'] },
-  { id: 'discord', name: 'Discord Voice', processes: ['Discord.exe', 'Discord'], bypass_domains: ['discord.gg', 'discord.media'] },
-  { id: 'epic', name: 'Epic Games', processes: ['EpicGamesLauncher.exe'], bypass_domains: ['epicgames.com'] },
+  { id: 'valorant', name: 'Valorant', processes: ['VALORANT-Win64-Shipping.exe', 'VALORANT.exe'], bypass_domains: ['riotgames.com', 'pvp.net'] },
+  { id: 'apex', name: 'Apex Legends', processes: ['r5apex.exe', 'r5apex_dx12.exe'], bypass_domains: ['ea.com', 'respawn.com'] },
+  { id: 'pubg', name: 'PUBG: Battlegrounds', processes: ['TslGame.exe'], bypass_domains: ['pubg.com', 'krafton.com'] },
+  { id: 'delta_force', name: 'Delta Force', processes: ['DeltaForceClient-Win64-Shipping.exe', 'DFM.exe'], bypass_domains: ['playdeltaforce.com'] },
+  { id: 'cod', name: 'Call of Duty', processes: ['cod.exe', 'ModernWarfare.exe', 'BlackOps6.exe'], bypass_domains: ['callofduty.com', 'activision.com', 'battle.net'] },
+  { id: 'overwatch', name: 'Overwatch 2', processes: ['Overwatch.exe'], bypass_domains: ['battle.net', 'blizzard.com'] },
+  { id: 'tarkov', name: 'Escape from Tarkov', processes: ['EscapeFromTarkov.exe', 'BsgLauncher.exe'], bypass_domains: ['escapefromtarkov.com'] },
+  { id: 'r6s', name: 'Rainbow Six Siege', processes: ['RainbowSix.exe', 'RainbowSix_BE.exe', 'RainbowSix_Vulkan.exe'], bypass_domains: ['ubisoft.com', 'ubi.com'] },
+  { id: 'lol', name: 'League of Legends', processes: ['League of Legends.exe', 'LeagueClientUx.exe'], bypass_domains: ['riotgames.com', 'leagueoflegends.com'] },
+  { id: 'dota2', name: 'Dota 2', processes: ['dota2.exe', 'dota2'], bypass_domains: ['steampowered.com', 'dota2.com'] },
+  { id: 'naraka', name: 'Naraka: Bladepoint', processes: ['NarakaBladepoint.exe'], bypass_domains: ['narakathegame.com'] },
+  { id: 'marvel_rivals', name: 'Marvel Rivals', processes: ['Marvel-Win64-Shipping.exe', 'MarvelRivals_Launcher.exe'], bypass_domains: ['marvelrivals.com'] },
+  { id: 'mhwilds', name: 'Monster Hunter Wilds', processes: ['MonsterHunterWilds.exe'], bypass_domains: ['capcom.com'] },
+  { id: 'helldivers2', name: 'Helldivers 2', processes: ['helldivers2.exe'], bypass_domains: ['playstation.com', 'steampowered.com'] },
+  { id: 'poe2', name: 'Path of Exile 2', processes: ['PathOfExileSteam.exe', 'PathOfExile.exe', 'PathOfExile_x64.exe'], bypass_domains: ['pathofexile.com'] },
+  { id: 'gta_online', name: 'GTA Online', processes: ['GTA5.exe', 'GTA5_Enhanced.exe', 'PlayGTAV.exe'], bypass_domains: ['rockstargames.com'] },
+  { id: 'minecraft', name: 'Minecraft', processes: ['javaw.exe', 'Minecraft.Windows.exe'], bypass_domains: ['minecraft.net', 'mojang.com'] },
+  { id: 'steam', name: 'Steam', processes: ['steam.exe', 'steam_osx', 'steamwebhelper.exe'], bypass_domains: ['steampowered.com', 'steamcommunity.com', 'steamcontent.com'] },
+  { id: 'epic', name: 'Epic Games', processes: ['EpicGamesLauncher.exe'], bypass_domains: ['epicgames.com', 'unrealengine.com'] },
+  { id: 'battlenet', name: 'Battle.net', processes: ['Battle.net.exe', 'Agent.exe'], bypass_domains: ['battle.net', 'blizzard.com'] },
+  { id: 'discord', name: 'Discord Voice', processes: ['Discord.exe', 'Discord'], bypass_domains: ['discord.gg', 'discord.media', 'discord.com'] },
   { id: 'custom', name: 'Custom Game', processes: [], bypass_domains: [] },
 ] as const
 
@@ -836,6 +894,8 @@ export interface PlatformAdapter {
     getGameBoost(): Promise<VpnGameBoostConfig>
     saveGameBoost(config: VpnGameBoostConfig): Promise<VpnGameBoostConfig>
     probeGameBoost?(req?: VpnGameProbeRequest): Promise<VpnGameProbeResponse>
+    scanLocalGames?(): Promise<GameLibraryScanResponse>
+    pickGameExecutable?(): Promise<PickedGameExecutable>
     getRouterLanPolicy?(): Promise<RouterLanPolicyResponse>
     saveRouterLanPolicy?(rules: LanClientRule[]): Promise<RouterLanPolicyResponse>
     previewShellCrash?(req?: {

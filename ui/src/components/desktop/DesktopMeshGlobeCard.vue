@@ -5,7 +5,7 @@
     <div class="dm-globe-head">
       <div class="d-flex align-center flex-wrap ga-2 min-width-0">
         <span class="dm-globe-icon">
-          <v-icon size="18" color="primary">mdi-earth</v-icon>
+          <SfIcon name="network" :size="16" />
         </span>
         <div class="min-width-0">
           <div class="d-flex align-center flex-wrap ga-2">
@@ -201,6 +201,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useTheme } from 'vuetify'
+import SfIcon from '@/components/common/SfIcon.vue'
 import MeshGlobe from '@/components/globe/MeshGlobe.vue'
 import type { GlobeArc, GlobeCenter, GlobeNode } from '@/components/globe/types'
 import { getGlobeTokens } from '@/components/globe-v2/tokens'
@@ -565,13 +566,15 @@ onMounted(() => {
   padding: 14px 18px 10px;
 }
 .dm-globe-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-primary), 0.12);
+  background: rgba(var(--v-theme-on-surface), 0.045);
+  border: 1px solid var(--mh-hairline);
+  color: rgba(var(--v-theme-on-surface), 0.78);
   flex-shrink: 0;
 }
 .dm-globe-title {

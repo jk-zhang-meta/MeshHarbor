@@ -3,27 +3,25 @@
 <template>
   <v-container fluid class="pa-3 pa-md-5" data-testid="desktop-game-boost-view">
     <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-4">
-      <div class="d-flex align-center ga-3 min-width-0">
-        <span class="dgb-icon">
-          <v-icon size="22" color="primary">mdi-gamepad-variant-outline</v-icon>
-        </span>
-        <div class="min-width-0">
-          <div class="d-flex align-center flex-wrap ga-2">
-            <h1 class="text-h5 font-weight-semibold mb-0">
-              {{ t('mh.vpn.gameBoost.tab') }}
-            </h1>
-            <v-chip size="x-small" variant="tonal" color="primary">
-              {{ isZh ? '本机' : 'This device' }}
-            </v-chip>
-          </div>
-          <p class="text-caption text-medium-emphasis mt-1 mb-0">
-            {{
-              isZh
-                ? '独立于日常 VPN 运行：单独选择游戏入口与区服出口，支持双路低延迟竞速、抗丢包恢复与局内锁 IP。'
-                : 'Works independently of daily VPN: choose separate game entry and pinned server exit with dual-path racing and packet-loss recovery.'
-            }}
-          </p>
+      <div class="min-width-0">
+        <div class="d-flex align-center flex-wrap ga-2">
+          <span class="dgb-icon">
+            <SfIcon name="game-boost" :size="17" />
+          </span>
+          <h1 class="text-h5 font-weight-semibold mb-0">
+            {{ t('mh.vpn.gameBoost.tab') }}
+          </h1>
+          <v-chip size="x-small" variant="tonal" color="primary">
+            {{ isZh ? '本机' : 'This device' }}
+          </v-chip>
         </div>
+        <p class="text-caption text-medium-emphasis mt-1 mb-0">
+          {{
+            isZh
+              ? '独立于日常 VPN 运行：单独选择游戏入口与区服出口，支持双路低延迟竞速、抗丢包恢复与局内锁 IP。'
+              : 'Works independently of daily VPN: choose separate game entry and pinned server exit with dual-path racing and packet-loss recovery.'
+          }}
+        </p>
       </div>
     </div>
 
@@ -46,6 +44,7 @@ import { fetchSwr, setCachedResource } from '@/composables/useAsyncResource'
 import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
 import { getPlatformAdapter, isTauriRuntime, type VpnGameBoostConfig, type VpnGameProbeRequest } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
+import SfIcon from '@/components/common/SfIcon.vue'
 import VpnGameBoostTab from '@/components/vpn/VpnGameBoostTab.vue'
 
 defineOptions({ name: 'DesktopGameBoostView' })
@@ -126,13 +125,15 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .dgb-icon {
-  width: 40px;
-  height: 40px;
-  border-radius: 12px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-primary), 0.12);
+  background: rgba(var(--v-theme-on-surface), 0.045);
+  border: 1px solid var(--mh-hairline);
+  color: rgba(var(--v-theme-on-surface), 0.78);
   flex-shrink: 0;
 }
 </style>

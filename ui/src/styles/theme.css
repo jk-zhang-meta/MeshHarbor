@@ -12,15 +12,28 @@
  * own face, which is better hinted than any web font at UI sizes.
  */
 :root {
-  --mh-font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'PingFang SC',
-    'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', 'Segoe UI', system-ui, sans-serif;
-  --mh-font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
-  --mh-radius: 10px;
+  --mh-font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC',
+    'Hiragino Sans GB', 'Segoe UI Variable', 'Microsoft YaHei UI', 'IBM Plex Sans', 'Noto Sans SC',
+    system-ui, sans-serif;
+  --mh-font-mono: 'SF Mono', ui-monospace, 'IBM Plex Mono', Menlo, Consolas, monospace;
+  --mh-radius: 12px;
   --mh-hairline: rgba(var(--v-border-color), var(--v-border-opacity));
-  --mh-overlay-shadow: 0 10px 30px -8px rgba(16, 33, 43, 0.18), 0 2px 6px rgba(16, 33, 43, 0.06);
+  --mh-primary-ink: #0058cc;
+  --mh-sidebar-bg: #efeff2;
+  --mh-seg-track: rgba(118, 118, 128, 0.12);
+  --mh-seg-thumb: #ffffff;
+  --mh-seg-thumb-ink: #1d1d1f;
+  --mh-seg-thumb-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  --mh-overlay-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);
 }
 .v-theme--dark {
-  --mh-overlay-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(230, 238, 242, 0.06);
+  --mh-primary-ink: #64b5ff;
+  --mh-sidebar-bg: #18181a;
+  --mh-seg-track: rgba(118, 118, 128, 0.24);
+  --mh-seg-thumb: #3a3a3c;
+  --mh-seg-thumb-ink: #f5f5f7;
+  --mh-seg-thumb-shadow: 0 1px 3px rgba(0, 0, 0, 0.38), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  --mh-overlay-shadow: 0 14px 36px -8px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
 html,
@@ -45,6 +58,19 @@ body,
 .mh-route-view-active {
   animation: mh-view-settle 90ms cubic-bezier(0.2, 0, 0, 1);
   will-change: opacity;
+}
+
+/* Dedicated per-page scroll container for Desktop KeepAlive route shells.
+   Intentionally avoids transform/filter/contain so position:fixed fullscreen
+   overlays (e.g., MeshGlobeMap fullscreen) continue sizing to the viewport. */
+.mh-desktop-page-pane {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 /* Native View Transitions API defaults (progressive enhancement for drill-downs). */
@@ -139,13 +165,112 @@ body,
   box-shadow: var(--mh-overlay-shadow) !important;
   border-radius: var(--mh-radius) !important;
 }
-.v-menu > .v-overlay__content > .v-list {
+.v-menu > .v-overlay__content > .v-list,
+.v-select__content > .v-list,
+.v-autocomplete__content > .v-list,
+.v-combobox__content > .v-list {
   border: 1px solid var(--mh-hairline);
   padding: 4px;
+  background: rgb(var(--v-theme-surface));
 }
-.v-menu > .v-overlay__content > .v-list .v-list-item {
+.v-theme--dark .v-menu > .v-overlay__content > .v-list,
+.v-theme--dark .v-select__content > .v-list,
+.v-theme--dark .v-autocomplete__content > .v-list,
+.v-theme--dark .v-combobox__content > .v-list,
+.v-overlay__content.v-select__content .v-theme--dark.v-list,
+.v-overlay__content.v-autocomplete__content .v-theme--dark.v-list,
+.v-overlay__content.v-combobox__content .v-theme--dark.v-list,
+.v-menu > .v-overlay__content > .v-theme--dark.v-list {
+  background: rgb(var(--v-theme-surface-light)) !important;
+}
+.v-menu > .v-overlay__content > .v-list .v-list-item,
+.v-select__content .v-list-item,
+.v-autocomplete__content .v-list-item,
+.v-combobox__content .v-list-item {
   border-radius: 6px;
   min-height: 36px;
+  color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity));
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.v-menu > .v-overlay__content > .v-list .v-list-item > .v-list-item__overlay,
+.v-select__content .v-list-item > .v-list-item__overlay,
+.v-autocomplete__content .v-list-item > .v-list-item__overlay,
+.v-combobox__content .v-list-item > .v-list-item__overlay {
+  opacity: 0 !important;
+}
+.v-menu > .v-overlay__content > .v-list .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active),
+.v-select__content .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active),
+.v-autocomplete__content .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active),
+.v-combobox__content .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active) {
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  color: rgb(var(--v-theme-on-surface));
+}
+.v-theme--dark .v-menu > .v-overlay__content > .v-list .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active),
+.v-theme--dark .v-select__content .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active),
+.v-theme--dark .v-autocomplete__content .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active),
+.v-theme--dark .v-combobox__content .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active),
+.v-theme--dark.v-list .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active) {
+  background: rgba(var(--v-theme-on-surface), 0.09);
+  color: rgb(var(--v-theme-on-surface));
+}
+.v-menu > .v-overlay__content > .v-list .v-list-item--active:not(.v-list-item--disabled),
+.v-select__content .v-list-item--active:not(.v-list-item--disabled),
+.v-autocomplete__content .v-list-item--active:not(.v-list-item--disabled),
+.v-combobox__content .v-list-item--active:not(.v-list-item--disabled) {
+  background: rgba(var(--v-theme-primary), 0.11) !important;
+  color: var(--mh-primary-ink) !important;
+}
+.v-theme--dark .v-menu > .v-overlay__content > .v-list .v-list-item--active:not(.v-list-item--disabled),
+.v-theme--dark .v-select__content .v-list-item--active:not(.v-list-item--disabled),
+.v-theme--dark .v-autocomplete__content .v-list-item--active:not(.v-list-item--disabled),
+.v-theme--dark .v-combobox__content .v-list-item--active:not(.v-list-item--disabled),
+.v-theme--dark.v-list .v-list-item--active:not(.v-list-item--disabled) {
+  background: rgba(var(--v-theme-primary), 0.16) !important;
+  color: var(--mh-primary-ink) !important;
+}
+.v-menu > .v-overlay__content > .v-list .v-list-item--active:not(.v-list-item--disabled) .v-list-item-title,
+.v-select__content .v-list-item--active:not(.v-list-item--disabled) .v-list-item-title,
+.v-autocomplete__content .v-list-item--active:not(.v-list-item--disabled) .v-list-item-title,
+.v-combobox__content .v-list-item--active:not(.v-list-item--disabled) .v-list-item-title {
+  font-weight: 600;
+}
+.v-menu > .v-overlay__content > .v-list .v-list-item--active:hover:not(.v-list-item--disabled),
+.v-select__content .v-list-item--active:hover:not(.v-list-item--disabled),
+.v-autocomplete__content .v-list-item--active:hover:not(.v-list-item--disabled),
+.v-combobox__content .v-list-item--active:hover:not(.v-list-item--disabled) {
+  background: rgba(var(--v-theme-primary), 0.15) !important;
+  color: var(--mh-primary-ink) !important;
+}
+.v-theme--dark .v-menu > .v-overlay__content > .v-list .v-list-item--active:hover:not(.v-list-item--disabled),
+.v-theme--dark .v-select__content .v-list-item--active:hover:not(.v-list-item--disabled),
+.v-theme--dark .v-autocomplete__content .v-list-item--active:hover:not(.v-list-item--disabled),
+.v-theme--dark .v-combobox__content .v-list-item--active:hover:not(.v-list-item--disabled),
+.v-theme--dark.v-list .v-list-item--active:hover:not(.v-list-item--disabled) {
+  background: rgba(var(--v-theme-primary), 0.21) !important;
+  color: var(--mh-primary-ink) !important;
+}
+
+/* Tooltips: elevated semantic surface-variant pill with hairline border. */
+.v-tooltip > .v-overlay__content {
+  background: rgb(var(--v-theme-surface-variant)) !important;
+  color: rgb(var(--v-theme-on-surface-variant)) !important;
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-overlay-shadow);
+  border-radius: 8px;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  padding: 5px 10px;
+}
+
+/* General clickable list items inside cards/drawers/dialogs: avoid dark-mode white washout. */
+.v-list-item--link > .v-list-item__overlay {
+  opacity: 0 !important;
+}
+.v-list-item--link:hover:not(.v-list-item--disabled):not(.v-list-item--active) {
+  background: rgba(var(--v-theme-on-surface), 0.05);
+}
+.v-theme--dark .v-list-item--link:hover:not(.v-list-item--disabled):not(.v-list-item--active) {
+  background: rgba(var(--v-theme-on-surface), 0.08);
 }
 
 /* Tables: a quiet header, hairline rows, a faint tint on hover. */
@@ -161,6 +286,12 @@ body,
 }
 .v-table > .v-table__wrapper > table > tbody > tr:not(:last-child) > td {
   border-bottom: 1px solid var(--mh-hairline) !important;
+}
+.v-table.v-table--hover > .v-table__wrapper > table > tbody > tr:hover > td::after {
+  background: rgba(var(--v-theme-on-surface), 0.04) !important;
+}
+.v-theme--dark .v-table.v-table--hover > .v-table__wrapper > table > tbody > tr:hover > td::after {
+  background: rgba(var(--v-theme-on-surface), 0.06) !important;
 }
 
 /* Inputs: the outline is a hairline until focused. */
@@ -223,9 +354,10 @@ body,
   justify-content: center;
   width: 32px;
   height: 32px;
-  border-radius: 8px;
-  color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.1);
+  border-radius: 9px;
+  color: rgba(var(--v-theme-on-surface), 0.78);
+  background: rgba(var(--v-theme-on-surface), 0.045);
+  border: 1px solid var(--mh-hairline);
   vertical-align: middle;
 }
 .mh-stat__icon {
@@ -243,9 +375,9 @@ body,
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 
-/* ── App shell: a quiet sidebar and a hairline top bar. ── */
+/* ── App shell: true macOS Sequoia frosted-neutral sidebar & crisp hairline top bar. ── */
 .app-nav.v-navigation-drawer {
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-sidebar-bg) !important;
   border-inline-end: 1px solid var(--mh-hairline) !important;
 }
 .app-nav .v-list {
@@ -253,32 +385,70 @@ body,
   background: transparent;
 }
 .app-nav .v-list-item {
-  min-height: 36px !important;
-  border-radius: 8px !important;
+  min-height: 33px !important;
+  border-radius: 7px !important;
   margin-block: 1px;
   padding-inline: 10px !important;
+  color: rgba(var(--v-theme-on-surface), 0.84);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.app-nav .v-list-item > .v-list-item__overlay {
+  opacity: 0 !important;
+}
+.app-nav .v-list-item:hover:not(.v-list-item--active):not(.v-list-item--disabled) {
+  background: rgba(var(--v-theme-on-surface), 0.055);
+  color: rgb(var(--v-theme-on-surface));
+}
+.v-theme--dark .app-nav .v-list-item:hover:not(.v-list-item--active):not(.v-list-item--disabled) {
+  background: rgba(var(--v-theme-on-surface), 0.075);
+  color: rgb(var(--v-theme-on-surface));
+}
+.app-nav .v-list-item:hover:not(.v-list-item--active) .v-list-item__prepend > .v-icon,
+.app-nav .v-list-item:hover:not(.v-list-item--active) .mh-nav-sf-icon {
+  opacity: 0.92;
 }
 .app-nav .v-list-item-title {
-  font-size: 0.875rem !important;
+  font-size: 0.8125rem !important;
   font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  line-height: 1.25rem !important;
+  letter-spacing: -0.005em !important;
+  line-height: 1.2rem !important;
 }
 .app-nav .v-list-item__prepend > .v-icon {
-  font-size: 20px;
-  opacity: 0.62;
+  font-size: 18px;
+  opacity: 0.66;
+}
+.mh-nav-sf-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-inline-end: 10px;
+  opacity: 0.7;
+  flex-shrink: 0;
+  transition: opacity 120ms ease;
 }
 .app-nav .v-list-item__spacer {
-  width: 14px !important;
+  width: 12px !important;
 }
 .app-nav .v-list-item--active {
-  color: rgb(var(--v-theme-primary)) !important;
+  color: var(--mh-primary-ink) !important;
+  background: rgba(var(--v-theme-primary), 0.11) !important;
+}
+.v-theme--dark .app-nav .v-list-item--active {
+  background: rgba(var(--v-theme-primary), 0.17) !important;
+}
+.app-nav .v-list-item--active:hover {
+  background: rgba(var(--v-theme-primary), 0.15) !important;
+}
+.v-theme--dark .app-nav .v-list-item--active:hover {
+  background: rgba(var(--v-theme-primary), 0.22) !important;
 }
 .app-nav .v-list-item--active > .v-list-item__overlay {
-  background: rgb(var(--v-theme-primary));
-  opacity: 0.1 !important;
+  opacity: 0 !important;
 }
-.app-nav .v-list-item--active .v-list-item__prepend > .v-icon {
+.app-nav .v-list-item--active .v-list-item__prepend > .v-icon,
+.app-nav .v-list-item--active .mh-nav-sf-icon {
   opacity: 1;
 }
 .app-nav .v-list-group__items .v-list-item {
@@ -315,10 +485,198 @@ body,
   color: rgba(var(--v-theme-on-surface), 0.78);
 }
 .v-btn--variant-outlined {
-  border-color: rgba(var(--v-border-color), 0.2) !important;
+  border-color: rgba(var(--v-border-color), 0.18) !important;
 }
+.v-btn--variant-outlined:not(.v-btn--disabled) > .v-btn__overlay,
+.v-btn--variant-text:not(.v-btn--disabled) > .v-btn__overlay {
+  opacity: 0 !important;
+}
+.v-btn--variant-outlined:not(.v-btn--disabled):not(.v-btn--active):hover {
+  background: rgba(var(--v-theme-on-surface), 0.05);
+  border-color: rgba(var(--v-border-color), 0.28) !important;
+}
+.v-theme--dark .v-btn--variant-outlined:not(.v-btn--disabled):not(.v-btn--active):hover {
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  border-color: rgba(var(--v-border-color), 0.28) !important;
+}
+.v-btn--variant-text:not(.v-btn--disabled):not(.v-tab):hover {
+  background: rgba(var(--v-theme-on-surface), 0.06);
+}
+.v-theme--dark .v-btn--variant-text:not(.v-btn--disabled):not(.v-tab):hover {
+  background: rgba(var(--v-theme-on-surface), 0.09);
+}
+.v-btn--variant-text.text-primary:not(.v-btn--disabled):not(.v-tab),
+.v-btn--variant-outlined.text-primary:not(.v-btn--disabled),
+.v-btn--variant-tonal.text-primary:not(.v-btn--disabled) {
+  color: var(--mh-primary-ink) !important;
+}
+.v-btn--variant-text.text-primary:not(.v-btn--disabled):not(.v-tab):hover,
+.v-btn--variant-outlined.text-primary:not(.v-btn--disabled):hover {
+  background: rgba(var(--v-theme-primary), 0.12);
+}
+.v-theme--dark .v-btn--variant-text.text-primary:not(.v-btn--disabled):not(.v-tab):hover,
+.v-theme--dark .v-btn--variant-outlined.text-primary:not(.v-btn--disabled):hover {
+  background: rgba(var(--v-theme-primary), 0.16);
+}
+.v-btn--variant-text.text-error:not(.v-btn--disabled):hover,
+.v-btn--variant-outlined.text-error:not(.v-btn--disabled):hover {
+  background: rgba(var(--v-theme-error), 0.12);
+}
+.v-btn--variant-tonal:not(.v-btn--disabled):hover > .v-btn__overlay {
+  opacity: 0.08 !important;
+}
+.v-theme--dark .v-btn--variant-tonal.text-primary:not(.v-btn--disabled) > .v-btn__underlay {
+  opacity: 0.18 !important;
+}
+.v-theme--dark .v-btn--variant-tonal.text-primary:not(.v-btn--disabled):hover > .v-btn__overlay {
+  opacity: 0.06 !important;
+}
+.v-btn--variant-flat:not(.v-btn--disabled):hover > .v-btn__overlay {
+  opacity: 0.1 !important;
+}
+.v-btn--disabled.v-btn--variant-flat,
+.v-btn--disabled.v-btn--variant-elevated,
+.v-btn--disabled.v-btn--variant-tonal {
+  opacity: 0.44 !important;
+}
+.v-btn--disabled.v-btn--variant-tonal {
+  color: rgba(var(--v-theme-on-surface), 0.72) !important;
+  background: rgba(var(--v-theme-on-surface), 0.08) !important;
+}
+.v-btn--disabled.v-btn--variant-flat > .v-btn__overlay,
+.v-btn--disabled.v-btn--variant-elevated > .v-btn__overlay,
+.v-btn--disabled.v-btn--variant-tonal > .v-btn__overlay,
+.v-btn--disabled.v-btn--variant-tonal > .v-btn__underlay {
+  opacity: 0 !important;
+}
+
+/* ── macOS Sequoia / iOS Native Toggle Switch (replaces chunky Material switches) ── */
+.v-switch .v-selection-control {
+  min-height: 28px !important;
+  gap: 8px;
+}
+.v-switch .v-selection-control__wrapper {
+  width: 38px !important;
+  height: 22px !important;
+  flex: 0 0 auto;
+}
+.v-switch .v-switch__track {
+  width: 38px !important;
+  min-width: 38px !important;
+  height: 22px !important;
+  border-radius: 999px !important;
+  opacity: 1 !important;
+  background-color: rgba(120, 120, 128, 0.28) !important;
+  transition: background-color 160ms ease !important;
+}
+.v-theme--dark .v-switch .v-switch__track {
+  background-color: rgba(120, 120, 128, 0.4) !important;
+}
+.v-switch .v-selection-control--dirty .v-switch__track {
+  background-color: rgb(var(--v-theme-primary)) !important;
+}
+.v-switch .v-selection-control__input {
+  width: 22px !important;
+  height: 22px !important;
+  transform: translateX(-8px) !important;
+  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+}
+.v-switch .v-selection-control--dirty .v-selection-control__input {
+  transform: translateX(8px) !important;
+}
+.v-switch .v-selection-control__input::before {
+  display: none !important;
+}
+.v-switch .v-switch__thumb {
+  width: 18px !important;
+  height: 18px !important;
+  border-radius: 50% !important;
+  background-color: #ffffff !important;
+  color: #ffffff !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(0, 0, 0, 0.06) !important;
+  transform: none !important;
+}
+.v-switch .v-label {
+  font-size: 0.84rem;
+  opacity: 0.92;
+}
+
+/* Tabs: crisp active tint and clean hover without white overlay washout. */
+.v-tab {
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.v-tab > .v-btn__overlay {
+  opacity: 0 !important;
+}
+.v-tab:not(.v-tab--selected):not(.v-btn--disabled):hover {
+  color: rgb(var(--v-theme-on-surface));
+  background: rgba(var(--v-theme-on-surface), 0.05);
+}
+.v-theme--dark .v-tab:not(.v-tab--selected):not(.v-btn--disabled):hover {
+  color: rgb(var(--v-theme-on-surface));
+  background: rgba(var(--v-theme-on-surface), 0.08);
+}
+.v-tab.v-tab--selected {
+  color: var(--mh-primary-ink) !important;
+  background: rgba(var(--v-theme-primary), 0.08);
+  font-weight: 600;
+}
+.v-theme--dark .v-tab.v-tab--selected {
+  background: rgba(var(--v-theme-primary), 0.14);
+}
+.v-tab.v-tab--selected:hover {
+  background: rgba(var(--v-theme-primary), 0.12);
+}
+.v-theme--dark .v-tab.v-tab--selected:hover {
+  background: rgba(var(--v-theme-primary), 0.19);
+}
+
+/* Chips & chip groups: distinct selected tint and clean hover contrast. */
 .v-chip--variant-outlined:not([class*='text-']) {
   border-color: rgba(var(--v-border-color), 0.22) !important;
+}
+.v-chip--variant-outlined:not(.v-chip--disabled) > .v-chip__overlay {
+  opacity: 0 !important;
+}
+.v-chip--variant-outlined:not(.v-chip--selected):not(.v-chip--disabled):hover {
+  background: rgba(var(--v-theme-on-surface), 0.055);
+  border-color: rgba(var(--v-border-color), 0.3) !important;
+}
+.v-theme--dark .v-chip--variant-outlined:not(.v-chip--selected):not(.v-chip--disabled):hover {
+  background: rgba(var(--v-theme-on-surface), 0.09);
+  border-color: rgba(var(--v-border-color), 0.28) !important;
+}
+.v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled),
+.v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled) {
+  color: var(--mh-primary-ink) !important;
+  background: rgba(var(--v-theme-primary), 0.11) !important;
+  border-color: rgba(var(--v-theme-primary), 0.5) !important;
+  font-weight: 600;
+}
+.v-theme--dark .v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled),
+.v-theme--dark .v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled) {
+  background: rgba(var(--v-theme-primary), 0.16) !important;
+  border-color: rgba(var(--v-theme-primary), 0.55) !important;
+}
+.v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled) > .v-chip__overlay,
+.v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled) > .v-chip__overlay {
+  opacity: 0 !important;
+}
+.v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled):hover,
+.v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled):hover {
+  background: rgba(var(--v-theme-primary), 0.15) !important;
+}
+.v-theme--dark .v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled):hover,
+.v-theme--dark .v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled):hover {
+  background: rgba(var(--v-theme-primary), 0.22) !important;
+}
+.v-chip--variant-tonal.text-primary:not(.v-chip--disabled),
+.v-chip--variant-outlined.text-primary:not(.v-chip--disabled) {
+  color: var(--mh-primary-ink) !important;
+}
+.v-chip--variant-flat:not(.v-chip--disabled):hover > .v-chip__overlay {
+  opacity: 0.1 !important;
 }
 
 /* ── Presence: a dot and a word; online breathes, offline is hollow. ──
@@ -371,23 +729,54 @@ tr.mh-row--stale > td:first-child,
   box-shadow: inset 3px 0 0 rgb(var(--v-theme-warning)) !important;
 }
 
-/* ── Segmented control: one hairline group, the chosen part tinted. ── */
+/* ── macOS Sequoia Segmented Controls (`.mh-segmented` & default `v-btn-toggle`):
+   soft neutral pill track with elevated tactile thumb pill (11:1+ WCAG contrast). ── */
+.v-btn-toggle {
+  border-radius: 9px !important;
+  border: 0 !important;
+  background: var(--mh-seg-track) !important;
+  padding: 2px !important;
+  gap: 2px;
+  height: auto !important;
+}
+.v-btn-toggle > .v-btn {
+  border: 0 !important;
+  border-radius: 7px !important;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  background: transparent !important;
+  min-height: 26px !important;
+  height: 26px !important;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.v-btn-toggle > .v-btn > .v-btn__overlay {
+  opacity: 0 !important;
+}
+.v-btn-toggle > .v-btn:not(.v-btn--active):not(.v-btn--disabled):hover {
+  background: rgba(var(--v-theme-on-surface), 0.06) !important;
+  color: rgb(var(--v-theme-on-surface)) !important;
+}
+.v-theme--dark .v-btn-toggle > .v-btn:not(.v-btn--active):not(.v-btn--disabled):hover {
+  background: rgba(var(--v-theme-on-surface), 0.08) !important;
+  color: rgb(var(--v-theme-on-surface)) !important;
+}
+.v-btn-toggle > .v-btn.v-btn--active:not(.v-btn--disabled) {
+  color: var(--mh-seg-thumb-ink) !important;
+  background: var(--mh-seg-thumb) !important;
+  box-shadow: var(--mh-seg-thumb-shadow) !important;
+  font-weight: 600;
+}
+.v-btn-toggle > .v-btn.v-btn--active:not(.v-btn--disabled):hover {
+  color: var(--mh-seg-thumb-ink) !important;
+  background: var(--mh-seg-thumb) !important;
+}
 .mh-segmented.v-btn-toggle {
-  height: 32px !important;
-  border-radius: 8px !important;
-  border: 1px solid rgba(var(--v-border-color), 0.2) !important;
+  height: 30px !important;
+  border: 0 !important;
 }
 .mh-segmented.v-btn-toggle > .v-btn {
   border: 0 !important;
-  font-size: 0.8125rem;
-  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
-}
-.mh-segmented.v-btn-toggle > .v-btn.v-btn--active {
-  color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.1);
-}
-.mh-segmented.v-btn-toggle > .v-btn.v-btn--active > .v-btn__overlay {
-  opacity: 0;
+  font-size: 0.79rem;
+  padding-inline: 10px !important;
 }
 
 /* ── Links read as the brand colour, underlined only under the pointer. ── */

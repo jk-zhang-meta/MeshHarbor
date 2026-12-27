@@ -25,6 +25,38 @@ export function isTauriRuntime(): boolean {
   return typeof w.__TAURI__?.core?.invoke === 'function'
 }
 
+export type RuntimeOsKind = 'windows' | 'macos' | 'linux' | 'unknown'
+
+/** Detect host OS from navigator hints (UA-CH platform, navigator.platform, userAgent). */
+export function detectRuntimeOs(): RuntimeOsKind {
+  if (typeof navigator === 'undefined') return 'unknown'
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } }
+  const raw = [nav.userAgentData?.platform, nav.platform, nav.userAgent]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join(' ')
+    .toLowerCase()
+  if (!raw) return 'unknown'
+  if (/\bwin(?:32|64|dows)?\b|windows nt/.test(raw)) return 'windows'
+  if (/macintosh|mac os x|\bmacos\b|\bmacintel\b|\bmacarm\b|\bdarwin\b/.test(raw)) return 'macos'
+  if (/\blinux\b|\bx11\b/.test(raw)) return 'linux'
+  return 'unknown'
+}
+
+/**
+ * Local Desktop Game Accelerator is Windows-only on Desktop (macOS & Linux hide
+ * the desktop sidebar entry and redirect `/game-boost` to `/vpn`). Browser Web
+ * always keeps Game Boost available so users on any OS can manage Windows PCs
+ * and OpenWrt routers remotely.
+ */
+export function isDesktopGameBoostSupported(): boolean {
+  if (!isTauriRuntime() && currentBuildTarget() !== 'desktop') {
+    return true
+  }
+  const os = detectRuntimeOs()
+  if (os === 'macos' || os === 'linux') return false
+  return true
+}
+
 let cachedAdapter: PlatformAdapter | null = null
 
 export function getPlatformAdapter(): PlatformAdapter {

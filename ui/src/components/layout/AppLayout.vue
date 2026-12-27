@@ -28,20 +28,25 @@
       <!-- Brand = way home (org picker at '/'); the chevron owns the rail toggle. -->
       <v-list-item
         v-if="!mobile && rail"
-        prepend-icon="mdi-menu"
         title=""
         @click="rail = false"
-      />
+      >
+        <template #prepend>
+          <span class="mh-nav-sf-icon"><SfIcon name="sidebar-left" :size="17" /></span>
+        </template>
+      </v-list-item>
       <v-list-item v-else style="cursor: pointer" @click="goHome">
         <img :src="brandLogo" alt="MeshHarbor · 织港" width="160" height="32" class="app-brand-logo" />
         <template v-if="!mobile" #append>
           <v-btn
-            icon="mdi-chevron-double-left"
+            icon
             size="x-small"
             variant="text"
             :aria-label="t('mh.layout.collapseSidebar')"
             @click.stop="rail = true"
-          />
+          >
+            <SfIcon name="sidebar-left" :size="16" />
+          </v-btn>
         </template>
       </v-list-item>
 
@@ -49,12 +54,12 @@
 
       <!-- Desktop Local Device & Account Card (replaces Web Organization Switcher) -->
       <v-list v-if="!railActive && isDesktopLocalNav" density="compact">
-        <v-list-item
+        <DesktopNavItem
           to="/onboarding"
           :title="desktopCtx.deviceName.value"
           :subtitle="desktopCtx.accountEmail.value || (desktopCtx.status.value?.is_guest ? t('mh.dev.guestBadge') : t('mh.nav.overview'))"
-          prepend-icon="mdi-laptop"
-          data-testid="desktop-device-header"
+          sf-icon="laptop"
+          test-id="desktop-device-header"
         />
       </v-list>
 
@@ -91,6 +96,7 @@
               :title="tenant.name"
               :subtitle="tenant.slug"
               :active="tenantStore.current?.id === tenant.id"
+              color="primary"
               prepend-icon="mdi-domain"
               @click="selectTenant(tenant)"
             >
@@ -136,38 +142,44 @@
 
       <v-divider />
 
-      <!-- Grouped Apple-Native Offline-First Desktop Sidebar (Game Boost is a standalone item!) -->
+      <!-- Grouped Apple-Native Offline-First Desktop Sidebar (Game Boost is Windows-only on Desktop) -->
       <v-list v-if="isDesktopLocalNav" density="compact" nav class="nav-main-list" data-testid="nav-desktop-offline">
         <v-list-subheader v-if="!railActive" class="nav-section-header">
           {{ t('nav.sectionWorkspace') }}
         </v-list-subheader>
-        <v-list-item to="/overview" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/overview' }" prepend-icon="mdi-view-dashboard-outline" :title="t('mh.nav.overview')" data-testid="nav-desktop-overview" />
-        <v-list-item to="/devices" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/devices' }" prepend-icon="mdi-monitor-multiple" :title="t('mh.nav.devices')" data-testid="nav-desktop-devices" />
-        <v-list-item to="/vpn" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/vpn' }" prepend-icon="mdi-shield-lock-outline" :title="t('nav.vpn')" data-testid="nav-desktop-vpn" />
-        <v-list-item to="/game-boost" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/game-boost' }" prepend-icon="mdi-gamepad-variant-outline" :title="t('mh.vpn.gameBoost.tab')" data-testid="nav-desktop-game-boost" />
+        <DesktopNavItem to="/overview" sf-icon="overview" :title="t('mh.nav.overview')" test-id="nav-desktop-overview" />
+        <DesktopNavItem to="/devices" sf-icon="devices" :title="t('mh.nav.devices')" test-id="nav-desktop-devices" />
+        <DesktopNavItem to="/vpn" sf-icon="vpn" :title="t('nav.vpn')" test-id="nav-desktop-vpn" />
+        <DesktopNavItem
+          v-if="showDesktopGameBoost"
+          to="/game-boost"
+          sf-icon="game-boost"
+          :title="t('mh.vpn.gameBoost.tab')"
+          test-id="nav-desktop-game-boost"
+        />
 
         <v-divider class="my-2" />
         <v-list-subheader v-if="!railActive" class="nav-section-header">
           {{ isZhLocale ? '互联与共享' : 'Connect & Share' }}
         </v-list-subheader>
-        <v-list-item to="/sharing" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/sharing' }" prepend-icon="mdi-share-variant-outline" :title="t('mh.nav.sharing')" data-testid="nav-desktop-sharing" />
-        <v-list-item to="/forwards" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/forwards' }" prepend-icon="mdi-transit-connection-variant" :title="t('mh.nav.servicesAndTunnels')" data-testid="nav-desktop-forwards" />
-        <v-list-item to="/quickdrop" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/quickdrop' }" prepend-icon="mdi-send-circle-outline" :title="t('mh.quickDrop.title')" data-testid="nav-desktop-quickdrop" />
-        <v-list-item to="/clipboard" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/clipboard' }" prepend-icon="mdi-clipboard-text-multiple-outline" :title="t('mh.clipboard.title')" data-testid="nav-desktop-clipboard" />
+        <DesktopNavItem to="/sharing" sf-icon="sharing" :title="t('mh.nav.sharing')" test-id="nav-desktop-sharing" />
+        <DesktopNavItem to="/forwards" sf-icon="forwards" :title="t('mh.nav.servicesAndTunnels')" test-id="nav-desktop-forwards" />
+        <DesktopNavItem to="/quickdrop" sf-icon="quickdrop" :title="t('mh.quickDrop.title')" test-id="nav-desktop-quickdrop" />
+        <DesktopNavItem to="/clipboard" sf-icon="clipboard" :title="t('mh.clipboard.title')" test-id="nav-desktop-clipboard" />
 
         <v-divider class="my-2" />
         <v-list-subheader v-if="!railActive" class="nav-section-header">
           {{ isZhLocale ? '算力与告警' : 'Compute & Alerts' }}
         </v-list-subheader>
-        <v-list-item to="/gpu" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/gpu' }" prepend-icon="mdi-expansion-card" :title="t('nav.gpuServers')" data-testid="nav-desktop-gpu" />
-        <v-list-item to="/alerts" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/alerts' }" prepend-icon="mdi-bell-alert-outline" :title="t('mh.alerts.title')" data-testid="nav-desktop-alerts" />
+        <DesktopNavItem to="/gpu" sf-icon="gpu" :title="t('nav.gpuServers')" test-id="nav-desktop-gpu" />
+        <DesktopNavItem to="/alerts" sf-icon="alerts" :title="t('mh.alerts.title')" test-id="nav-desktop-alerts" />
 
         <v-divider class="my-2" />
-        <v-list-item to="/onboarding" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/onboarding' }" prepend-icon="mdi-account-circle-outline" :title="t('mh.nav.accounts')" data-testid="nav-desktop-onboarding" />
-        <v-list-item to="/settings" :ripple="false" :class="{ 'mh-nav-pending': pendingNavPath === '/settings' }" prepend-icon="mdi-cog-outline" :title="t('nav.settings')" data-testid="nav-desktop-settings" />
+        <DesktopNavItem to="/onboarding" sf-icon="accounts" :title="t('mh.nav.accounts')" test-id="nav-desktop-onboarding" />
+        <DesktopNavItem to="/settings" sf-icon="settings" :title="t('nav.settings')" test-id="nav-desktop-settings" />
       </v-list>
 
-      <!-- Calm, flat 7–8 item sidebar IA: zero collapsible sub-trees. -->
+      <!-- Calm, flat Apple-native Web sidebar IA: zero collapsible sub-trees. -->
       <v-list v-else-if="tenantId" density="compact" nav class="nav-main-list">
         <!-- 1. Workspace -->
         <v-list-subheader v-if="!railActive" class="nav-section-header">
@@ -175,75 +187,85 @@
         </v-list-subheader>
         <v-list-item
           :to="`/tenant/${tenantId}`"
-          prepend-icon="mdi-view-dashboard-outline"
           :title="t('mh.nav.overview')"
           exact
           data-testid="nav-overview"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="overview" :size="17" /></span></template>
+        </v-list-item>
         <v-list-item
           v-if="showFleetNav"
           :to="`/tenant/${tenantId}/devices`"
           :active="isDevicesActive"
-          prepend-icon="mdi-monitor-multiple"
           :title="t(auth.isSuperAdminWorkspace ? 'mh.platformAccess.inventory' : 'mh.nav.devices')"
           data-testid="nav-devices"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="devices" :size="17" /></span></template>
+        </v-list-item>
         <v-list-item
           v-if="caps.has('fleet')"
           :to="`/tenant/${tenantId}/sharing`"
           :active="isSharingActive"
-          prepend-icon="mdi-share-variant-outline"
           :title="t('mh.nav.sharing')"
           data-testid="nav-sharing"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="sharing" :size="17" /></span></template>
+        </v-list-item>
         <v-list-item
           v-if="showFleetNav"
           :to="`/tenant/${tenantId}/gpu`"
-          prepend-icon="mdi-expansion-card"
           :title="t('nav.gpuServers')"
           data-testid="nav-gpu-servers"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="gpu" :size="17" /></span></template>
+        </v-list-item>
         <v-list-item
           v-if="caps.has('network')"
           :to="`/tenant/${tenantId}/vpn`"
-          prepend-icon="mdi-shield-lock-outline"
           :title="t('nav.vpn')"
           data-testid="nav-vpn"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="vpn" :size="17" /></span></template>
+        </v-list-item>
         <v-list-item
           v-if="caps.has('network')"
           :to="`/tenant/${tenantId}/game-boost`"
-          prepend-icon="mdi-gamepad-variant-outline"
           :title="t('mh.vpn.gameBoost.tab')"
           data-testid="nav-game-boost"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="game-boost" :size="17" /></span></template>
+        </v-list-item>
         <v-list-item
           v-if="caps.has('network')"
           :to="`/tenant/${tenantId}/public-ingress`"
-          prepend-icon="mdi-web"
           :title="t('mh.nav.servicesAndTunnels')"
           data-testid="nav-public-ingress"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="forwards" :size="17" /></span></template>
+        </v-list-item>
         <v-list-item
           v-if="showFleetNav && caps.has('network')"
           :to="`/tenant/${tenantId}/network/servers`"
           :active="isNetworkActive"
-          prepend-icon="mdi-lan"
           :title="t('nav.network')"
           data-testid="nav-network"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="network" :size="17" /></span></template>
+        </v-list-item>
         <v-list-item
           :to="`/tenant/${tenantId}/quickdrop`"
-          prepend-icon="mdi-send-circle-outline"
           :title="t('mh.quickDrop.title')"
           data-testid="nav-quickdrop"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="quickdrop" :size="17" /></span></template>
+        </v-list-item>
         <v-list-item
           :to="`/tenant/${tenantId}/clipboard`"
-          prepend-icon="mdi-clipboard-text-multiple-outline"
           :title="t('mh.clipboard.title')"
           data-testid="nav-clipboard"
-        />
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="clipboard" :size="17" /></span></template>
+        </v-list-item>
 
         <!-- 2. Operations -->
         <template v-if="canSeeMonitoring || canSeeExecAudit">
@@ -254,16 +276,18 @@
           <v-list-item
             :to="monitoringTarget"
             :active="isMonitoringActive"
-            prepend-icon="mdi-radar"
             :title="t('mh.nav.monitoring')"
             data-testid="nav-monitoring"
-          />
+          >
+            <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="monitoring" :size="17" /></span></template>
+          </v-list-item>
           <v-list-item
             :to="`/tenant/${tenantId}/monitoring/alerts`"
-            prepend-icon="mdi-bell-alert-outline"
             :title="t('mh.alerts.title')"
             data-testid="nav-alerts"
-          />
+          >
+            <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="alerts" :size="17" /></span></template>
+          </v-list-item>
         </template>
       </v-list>
 
@@ -277,16 +301,18 @@
           <v-list-item
             to="/accounts"
             :active="isAccountsActive"
-            prepend-icon="mdi-account-multiple-outline"
             :title="t('mh.nav.accounts')"
             data-testid="nav-platform-accounts"
-          />
+          >
+            <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="accounts" :size="17" /></span></template>
+          </v-list-item>
           <v-list-item
             to="/observability"
-            prepend-icon="mdi-chart-timeline-variant-shimmer"
             :title="t('nav.observability')"
             data-testid="nav-observability"
-          />
+          >
+            <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="observability" :size="17" /></span></template>
+          </v-list-item>
         </v-list>
       </template>
     </v-navigation-drawer>
@@ -312,17 +338,22 @@
       </v-app-bar-title>
 
       <template #append>
-        <v-btn v-if="!isDesktopLocalNav" icon="mdi-magnify" size="small" :aria-label="t('common.search')" @click="showSearch = true" />
+        <v-btn v-if="!isDesktopLocalNav" variant="text" icon="mdi-magnify" size="small" :aria-label="t('common.search')" @click="showSearch = true" />
         <v-btn
-          :icon="isDark ? 'mdi-weather-sunny' : 'mdi-weather-night'"
+          variant="text"
+          icon
           size="small"
           class="d-none d-sm-inline-flex"
+          data-testid="appbar-theme-toggle"
           :aria-label="isDark ? t('mh.layout.lightMode') : t('mh.layout.darkMode')"
           @click="toggleTheme"
-        />
+        >
+          <SfIcon :name="isDark ? 'sun' : 'moon'" :size="17" />
+        </v-btn>
         <v-menu>
           <template #activator="{ props: langProps }">
             <v-btn
+              variant="text"
               icon="mdi-translate"
               size="small"
               v-bind="langProps"
@@ -337,6 +368,7 @@
               :key="l.code"
               :title="l.label"
               :active="currentLocale === l.code"
+              color="primary"
               :data-testid="`language-${l.code}`"
               @click="onPickLocale(l.code)"
             />
@@ -344,7 +376,7 @@
         </v-menu>
         <v-menu v-if="!isDesktopLocalNav" v-model="showNotifications" :close-on-content-click="false">
           <template #activator="{ props: menuProps }">
-            <v-btn icon size="small" v-bind="menuProps">
+            <v-btn variant="text" icon size="small" v-bind="menuProps">
               <v-badge
                 :content="notificationStore.unreadCount"
                 :model-value="notificationStore.unreadCount > 0"
@@ -359,7 +391,7 @@
         </v-menu>
         <v-menu v-if="auth.isAuthenticated">
           <template #activator="{ props }">
-            <v-btn icon v-bind="props" size="small">
+            <v-btn variant="text" icon v-bind="props" size="small">
               <v-avatar size="28" color="primary">
                 <span class="text-caption">{{ initials }}</span>
               </v-avatar>
@@ -396,7 +428,10 @@
     <v-main
       ref="mainRef"
       class="app-main-no-scroll"
-      :class="{ 'app-main--embed': embedChromeHidden }"
+      :class="{
+        'app-main--embed': embedChromeHidden,
+        'app-main--desktop-panes': isDesktopLocalNav && !embedChromeHidden,
+      }"
     >
       <div v-if="showRouteProgress" class="mh-route-progress-slot" aria-hidden="true">
         <v-progress-linear color="primary" indeterminate height="2" />
@@ -493,6 +528,8 @@ import { useOrgBadgesStore } from '@/stores/orgBadges'
 import { useWsStore } from '@/stores/ws'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import NotificationPanel from '@/components/layout/NotificationPanel.vue'
+import DesktopNavItem from '@/components/layout/DesktopNavItem.vue'
+import SfIcon from '@/components/common/SfIcon.vue'
 import KeyedRouterView from '@/components/layout/KeyedRouterView.vue'
 import SearchDialog from '@/components/layout/SearchDialog.vue'
 import BrowserPairingDialog from '@/components/layout/BrowserPairingDialog.vue'
@@ -501,18 +538,18 @@ import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
 import { immersiveViewer } from '@/composables/useImmersiveViewer'
 import { isEmbedChromeHidden } from '@/views/network/globeEmbedParams'
-import { currentBuildTarget, getPlatformAdapter, isSuperAdminBuildEnabled, isTauriRuntime } from '@/platform'
 import {
-  invokeDesktop,
-  refreshDesktopDeviceView,
-  refreshDesktopDevices,
-  refreshDesktopMesh,
-  refreshDesktopStatus,
-  useDesktopContext,
-} from '@/composables/useDesktopContext'
+  currentBuildTarget,
+  getPlatformAdapter,
+  isDesktopGameBoostSupported,
+  isSuperAdminBuildEnabled,
+  isTauriRuntime,
+} from '@/platform'
+import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
 
 const superAdminBuild = isSuperAdminBuildEnabled()
 const isDesktopLocalNav = computed(() => currentBuildTarget() === 'desktop' || isTauriRuntime())
+const showDesktopGameBoost = computed(() => isDesktopGameBoostSupported())
 const desktopCtx = useDesktopContext()
 const { t: i18nT, locale: i18nLocale } = useI18n()
 const isZhLocale = computed(() => String(i18nLocale.value).startsWith('zh'))
@@ -550,26 +587,6 @@ const mainRef = ref<{ $el: HTMLElement } | null>(null)
 const showRouteProgress = useDelayedBusy(isRouteNavigating, 150)
 const keepAliveEpoch = useKeepAliveEpoch()
 const scrollTopByPath = new Map<string, number>()
-const pendingNavPath = ref<string | null>(null)
-let pendingNavTimer: ReturnType<typeof setTimeout> | null = null
-
-function clearPendingNav() {
-  if (pendingNavTimer !== null) {
-    clearTimeout(pendingNavTimer)
-    pendingNavTimer = null
-  }
-  pendingNavPath.value = null
-}
-
-function setPendingNav(path: string) {
-  clearPendingNav()
-  pendingNavPath.value = path
-  // Auto-clear if user drags pointer away before releasing click.
-  pendingNavTimer = setTimeout(() => {
-    pendingNavTimer = null
-    pendingNavPath.value = null
-  }, 450)
-}
 
 watch(keepAliveEpoch, () => {
   scrollTopByPath.clear()
@@ -578,7 +595,9 @@ watch(keepAliveEpoch, () => {
 watch(
   () => route.path,
   (nextPath, prevPath) => {
-    clearPendingNav()
+    // Desktop pages each own their own `.mh-desktop-page-pane` scroll container
+    // (passive tracking + post-paint restore inside `defineDesktopPage`).
+    if (isDesktopLocalNav.value) return
     const el = mainRef.value?.$el
     if (!el) return
     if (prevPath) {
@@ -618,44 +637,7 @@ function extractNavPath(target: EventTarget | null): string | null {
 }
 
 function warmDataForPath(path: string): void {
-  if (disposed || !path || path === route.path) return
-  if (isDesktopLocalNav.value && isTauriRuntime()) {
-    const adapter = getPlatformAdapter()
-    if (path === '/overview') {
-      void refreshDesktopStatus()
-      void refreshDesktopDevices()
-      void refreshDesktopMesh()
-    } else if (path === '/devices') {
-      void refreshDesktopDevices()
-      void refreshDesktopMesh()
-      void refreshDesktopDeviceView()
-    } else if (path === '/vpn') {
-      prefetchResource('desktop:vpn:snapshot', () => adapter.localVpn.getSnapshot(), { staleTimeMs: 4_000 })
-      if (adapter.localVpn.listTemplates) {
-        prefetchResource('desktop:vpn:templates', () => adapter.localVpn.listTemplates!(), { staleTimeMs: 30_000 })
-      }
-    } else if (path === '/game-boost' && adapter.localVpn.getGameBoost) {
-      prefetchResource('desktop:game-boost:config', () => adapter.localVpn.getGameBoost!(), { staleTimeMs: 10_000 })
-    } else if (path === '/sharing') {
-      prefetchResource('desktop:sharing:received', () => invokeDesktop('cmd_received_device_shares'), { staleTimeMs: 12_000 })
-      prefetchResource('desktop:sharing:sent', () => invokeDesktop('cmd_sent_device_shares'), { staleTimeMs: 12_000 })
-      prefetchResource('desktop:sharing:owned', () => invokeDesktop('cmd_owned_account_devices'), { staleTimeMs: 12_000 })
-      prefetchResource('desktop:sharing:invites', () => invokeDesktop('cmd_invitations'), { staleTimeMs: 12_000 })
-    } else if (path === '/forwards') {
-      prefetchResource('desktop:forwards:list', () => adapter.forwards.list(), { staleTimeMs: 8_000 })
-    } else if (path === '/quickdrop') {
-      prefetchResource('desktop:quickdrop:config', () => adapter.transfers.getQuickDropConfig(), { staleTimeMs: 15_000 })
-    } else if (path === '/clipboard') {
-      prefetchResource('desktop:clipboard:config', () => adapter.clipboard.getConfig(), { staleTimeMs: 15_000 })
-      prefetchResource('desktop:clipboard:history', () => adapter.clipboard.getHistory(), { staleTimeMs: 6_000 })
-    } else if (path === '/gpu') {
-      prefetchResource('desktop:gpu:fleet', () => invokeDesktop('cmd_gpu_fleet', { org: null, live: true }), { staleTimeMs: 5_000 })
-    } else if (path === '/settings') {
-      prefetchResource('desktop:settings:autostart', () => invokeDesktop('cmd_autostart_get'), { staleTimeMs: 20_000 })
-      prefetchResource('desktop:settings:permissions', () => invokeDesktop('cmd_permissions'), { staleTimeMs: 20_000 })
-    }
-    return
-  }
+  if (disposed || !path || path === route.path || isDesktopLocalNav.value) return
 
   // Web tenant data warmers (strictly non-clobbering: skip filter-dependent or
   // live-polled singleton stores so hovering never overwrites active filters or scopes).
@@ -682,21 +664,22 @@ const intentPrefetch = createIntentPrefetcher({
 })
 
 function onNavPointerOver(e: Event) {
+  if (isDesktopLocalNav.value) return
   const path = extractNavPath(e.target)
   if (path && path !== route.path) intentPrefetch.onHover(path)
 }
 
 function onNavPointerDown(e: Event) {
+  // Desktop sidebar items navigate immediately on primary mouse pointerdown via
+  // `DesktopNavItem` without running speculative chunk/IPC warmers first.
+  if (isDesktopLocalNav.value) return
   const path = extractNavPath(e.target)
   if (!path || path === route.path) return
   intentPrefetch.onIntent(path)
-  const pe = e as PointerEvent
-  if (pe.button === 0 && !pe.ctrlKey && !pe.metaKey && !pe.shiftKey && !pe.altKey) {
-    setPendingNav(path)
-  }
 }
 
 function onNavFocusIn(e: Event) {
+  if (isDesktopLocalNav.value) return
   const path = extractNavPath(e.target)
   if (path && path !== route.path) intentPrefetch.onHover(path)
 }
@@ -744,7 +727,7 @@ function syncDocumentThemeGround(mode: 'light' | 'dark') {
   if (typeof document === 'undefined') return
   const root = document.documentElement
   root.setAttribute('data-mh-theme', mode)
-  root.style.backgroundColor = mode === 'dark' ? '#0E151A' : '#F5F7F9'
+  root.style.backgroundColor = mode === 'dark' ? '#141416' : '#F5F5F7'
   root.style.colorScheme = mode
 }
 
@@ -1008,19 +991,9 @@ onMounted(async () => {
     void router.replace({ query })
   }
   if (isDesktopLocalNav.value) {
-    cancelIdleWarmup = scheduleIdleChunkWarmup([
-      '/overview',
-      '/devices',
-      '/vpn',
-      '/game-boost',
-      '/gpu',
-      '/sharing',
-      '/forwards',
-      '/quickdrop',
-      '/clipboard',
-      '/alerts',
-      '/settings',
-    ])
+    // Desktop routes use instant synchronous page shells (`defineDesktopPage`)
+    // and load their selected body after the shell paints, avoiding background
+    // 11-tab import/eval bursts contending with early user clicks.
     return
   }
   await tenantStore.fetchTenants()
@@ -1044,7 +1017,6 @@ onMounted(async () => {
 onUnmounted(() => {
   disposed = true
   wsResyncPending = false
-  clearPendingNav()
   intentPrefetch.cancel()
   cancelIdleWarmup?.()
   cancelIdleWarmup = null
@@ -1116,10 +1088,6 @@ onUnmounted(() => {
   padding-top: 4px !important;
   padding-bottom: 4px !important;
 }
-.mh-nav-pending {
-  background: rgba(var(--v-theme-primary), 0.14) !important;
-  color: rgb(var(--v-theme-primary)) !important;
-}
 
 .app-layout-root :deep(.v-application__wrap) {
   min-height: 0 !important;
@@ -1135,6 +1103,9 @@ onUnmounted(() => {
   min-height: 0 !important;
   display: flex !important;
   flex-direction: column !important;
+}
+.app-main--desktop-panes {
+  overflow: hidden !important;
 }
 .app-main--embed {
   padding: 0 !important;

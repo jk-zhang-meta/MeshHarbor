@@ -8,66 +8,91 @@ import { createVueI18nAdapter } from 'vuetify/locale/adapters/vue-i18n'
 import { useI18n } from 'vue-i18n'
 import i18n from './i18n'
 
-// The flat theme (2026-11-23): a cool paper ground, harbor-ink text, the brand's
-// teal as the one strong colour, and buoy orange only where something asks for
-// attention. Surfaces are told apart by a hairline border, never a shadow; the
-// border and text tokens live in `styles/theme.css` beside the type scale.
+function isDesktopOverlayRuntime(): boolean {
+  const buildTarget = typeof __MH_BUILD_TARGET__ !== 'undefined' ? __MH_BUILD_TARGET__ : ''
+  if (buildTarget === 'desktop') return true
+  if (typeof window === 'undefined') return false
+  const w = window as unknown as { __TAURI__?: { core?: { invoke?: unknown } } }
+  return typeof w.__TAURI__?.core?.invoke === 'function'
+}
+
+// Apple HIG macOS/iOS semantic Light & Dark theme (2026-12-27): crisp neutral
+// grounds, system blue accent, explicit high-contrast `on-*` foreground tokens,
+// and neutral charcoal surfaces in Dark Mode (never light/white `surface-variant`
+// or `secondary` fills that cause white-on-white hover/selection washout).
 export const lightTheme: ThemeDefinition = {
   dark: false,
   colors: {
-    primary: '#0A8F86',
-    secondary: '#10212B',
-    accent: '#E07A2E',
-    background: '#F5F7F9',
+    primary: '#007AFF',
+    'on-primary': '#FFFFFF',
+    secondary: '#6E6E73',
+    'on-secondary': '#FFFFFF',
+    accent: '#FF9500',
+    'on-accent': '#FFFFFF',
+    background: '#F5F5F7',
+    'on-background': '#1D1D1F',
     surface: '#FFFFFF',
+    'on-surface': '#1D1D1F',
     'surface-bright': '#FFFFFF',
-    'surface-light': '#F0F3F5',
-    // Vuetify paints tooltips and snackbars with surface-variant: dark on light.
-    'surface-variant': '#1D2B33',
-    'on-surface-variant': '#EEF3F5',
-    success: '#1F9D57',
-    warning: '#B97E08',
-    error: '#D14343',
-    info: '#2F7BD8',
+    'surface-light': '#F2F2F7',
+    'surface-variant': '#E5E5EA',
+    'on-surface-variant': '#1D1D1F',
+    success: '#248A3D',
+    'on-success': '#FFFFFF',
+    warning: '#B26800',
+    'on-warning': '#FFFFFF',
+    error: '#D70015',
+    'on-error': '#FFFFFF',
+    info: '#007AFF',
+    'on-info': '#FFFFFF',
   },
   variables: {
-    'border-color': '#10212B',
-    'border-opacity': 0.1,
-    'high-emphasis-opacity': 0.9,
+    'border-color': '#1D1D1F',
+    'border-opacity': 0.10,
+    'high-emphasis-opacity': 0.92,
     'medium-emphasis-opacity': 0.62,
-    'disabled-opacity': 0.4,
-    'hover-opacity': 0.04,
-    'focus-opacity': 0.1,
-    'activated-opacity': 0.1,
+    'disabled-opacity': 0.38,
+    'hover-opacity': 0.05,
+    'focus-opacity': 0.12,
+    'activated-opacity': 0.12,
   },
 }
 
 export const darkTheme: ThemeDefinition = {
   dark: true,
   colors: {
-    primary: '#3CC7B9',
-    secondary: '#E6EEF2',
-    accent: '#F0965A',
-    background: '#0E151A',
-    surface: '#141D23',
-    'surface-bright': '#1B262D',
-    'surface-light': '#1A252C',
-    'surface-variant': '#E6EEF2',
-    'on-surface-variant': '#0E151A',
-    success: '#3CCB7F',
-    warning: '#E0A93B',
-    error: '#F06A6A',
-    info: '#5C9EF0',
+    primary: '#0A84FF',
+    'on-primary': '#FFFFFF',
+    secondary: '#8E8E93',
+    'on-secondary': '#141416',
+    accent: '#FF9F0A',
+    'on-accent': '#141416',
+    background: '#141416',
+    'on-background': '#F5F5F7',
+    surface: '#1C1C1E',
+    'on-surface': '#F5F5F7',
+    'surface-bright': '#2C2C2E',
+    'surface-light': '#242426',
+    'surface-variant': '#2C2C2E',
+    'on-surface-variant': '#F5F5F7',
+    success: '#30D158',
+    'on-success': '#08210E',
+    warning: '#FF9F0A',
+    'on-warning': '#261800',
+    error: '#FF453A',
+    'on-error': '#FFFFFF',
+    info: '#0A84FF',
+    'on-info': '#FFFFFF',
   },
   variables: {
-    'border-color': '#E6EEF2',
-    'border-opacity': 0.1,
-    'high-emphasis-opacity': 0.92,
-    'medium-emphasis-opacity': 0.64,
-    'disabled-opacity': 0.4,
-    'hover-opacity': 0.05,
-    'focus-opacity': 0.12,
-    'activated-opacity': 0.12,
+    'border-color': '#FFFFFF',
+    'border-opacity': 0.12,
+    'high-emphasis-opacity': 0.94,
+    'medium-emphasis-opacity': 0.66,
+    'disabled-opacity': 0.40,
+    'hover-opacity': 0.08,
+    'focus-opacity': 0.14,
+    'activated-opacity': 0.16,
   },
 }
 
@@ -84,6 +109,23 @@ export function getDefaultTheme(): string {
   }
   return globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
+
+const desktopOverlayDefaults = isDesktopOverlayRuntime()
+  ? {
+      // Desktop WebView has no mobile browser Back button; disabling Vuetify's
+      // `closeOnBack` prevents VOverlay's `useBackButton` from registering a
+      // global `setTimeout(0)` router.beforeEach guard that stalls Frame-1
+      // pointerdown route commits past the first VSync tick.
+      VOverlay: { closeOnBack: false },
+      VDialog: { closeOnBack: false },
+      VMenu: { closeOnBack: false },
+      VSnackbar: { rounded: 'lg', closeOnBack: false },
+      VTooltip: { openDelay: 250, closeOnBack: false },
+    }
+  : {
+      VSnackbar: { rounded: 'lg' },
+      VTooltip: { openDelay: 250 },
+    }
 
 const vuetify = createVuetify({
   locale: {
@@ -113,12 +155,11 @@ const vuetify = createVuetify({
     VTable: { hover: true },
     VDataTable: { hover: true },
     VDataTableServer: { hover: true },
-    VSnackbar: { rounded: 'lg' },
     VSwitch: { color: 'primary', inset: true, density: 'compact' },
     VCheckbox: { color: 'primary' },
     VRadio: { color: 'primary' },
     VProgressLinear: { rounded: true },
-    VTooltip: { openDelay: 250 },
+    ...desktopOverlayDefaults,
   },
 })
 

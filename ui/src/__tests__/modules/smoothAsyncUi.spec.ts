@@ -24,7 +24,10 @@ import {
 } from '@/composables/useKeepAliveState'
 import { usePolling } from '@/composables/usePolling'
 import { useVisibleClock } from '@/composables/useVisibleClock'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { createIntentPrefetcher, resolveLoadersForPath } from '@/plugins/routeLoaders'
+import { defineDesktopPage, setDesktopPageDeferInTests } from '@/plugins/defineDesktopPage'
+import DesktopNavItem from '@/components/layout/DesktopNavItem.vue'
 import router from '@/plugins/router'
 
 describe('Smooth Async UI Core Primitives (8.4.0)', () => {
@@ -344,5 +347,352 @@ describe('Smooth Async UI Core Primitives (8.4.0)', () => {
     expect(resolveLoadersForPath('/vpn').length).toBe(1)
     expect(resolveLoadersForPath('/tenant/t1/devices').length).toBe(1)
     expect(resolveLoadersForPath('/tenant/t1/monitoring/live').length).toBe(2)
+  })
+})
+
+describe('Desktop Instant Switch & Loading Shell (8.6.0)', () => {
+  afterEach(() => {
+    setDesktopPageDeferInTests(null)
+    vi.useRealTimers()
+  })
+
+  it('commits destination route and renders loading shell immediately while chunk import is pending, then mounts body after paint', async () => {
+    const origRaf = globalThis.requestAnimationFrame
+    const origCancel = globalThis.cancelAnimationFrame
+    const rafQueue: FrameRequestCallback[] = []
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    }) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = vi.fn()
+
+    setDesktopPageDeferInTests(true)
+    try {
+      let bodySetups = 0
+      let resolveBody!: (mod: { default: ReturnType<typeof defineComponent> }) => void
+      const BodyB = defineComponent({
+        name: 'BodyBInner',
+        setup() {
+          bodySetups += 1
+          return () => h('div', { 'data-testid': 'body-b-ready' }, 'Page B Ready')
+        },
+      })
+      const loadB = vi.fn(
+        () =>
+          new Promise<{ default: typeof BodyB }>((resolve) => {
+            resolveBody = resolve
+          }),
+      )
+
+      const PageA = defineDesktopPage({
+        name: 'DesktopOverviewView',
+        load: () => Promise.resolve({ default: defineComponent({ render: () => h('div', { 'data-testid': 'body-a' }, 'A') }) }),
+      })
+      const PageB = defineDesktopPage({
+        name: 'DesktopVpnView',
+        load: loadB,
+      })
+
+      const memRouter = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: '/overview', component: PageA },
+          { path: '/vpn', component: PageB },
+        ],
+      })
+      await memRouter.push('/overview')
+      await memRouter.isReady()
+
+      const Host = defineComponent({
+        render() {
+          return h(RouterView, null, {
+            default: ({ Component }: { Component?: unknown }) =>
+              h(KeepAlive, { include: KEEP_ALIVE_INCLUDE, max: KEEP_ALIVE_MAX_DESKTOP }, [
+                Component ? h(Component as ReturnType<typeof defineComponent>) : null,
+              ]),
+          })
+        },
+      })
+
+      const w = mount(Host, { global: { plugins: [memRouter] } })
+
+      // Switch to /vpn: route commits SYNCHRONOUSLY without waiting for loadB!
+      await memRouter.push('/vpn')
+      await nextTick()
+      expect(memRouter.currentRoute.value.path).toBe('/vpn')
+      expect(w.find('[data-testid="desktop-page-loading-shell"]').exists()).toBe(true)
+      // Neither the chunk loader nor BodyB setup has run before the post-paint boundary.
+      expect(loadB).not.toHaveBeenCalled()
+      expect(bodySetups).toBe(0)
+
+      // Fire rAF + post-paint macrotask -> now loadB is invoked, shell STILL visible until chunk resolves.
+      const pendingCbs = rafQueue.splice(0, rafQueue.length)
+      for (const cb of pendingCbs) cb(16)
+      await new Promise((r) => setTimeout(r, 0))
+      await nextTick()
+      expect(loadB).toHaveBeenCalledTimes(1)
+      expect(w.find('[data-testid="desktop-page-loading-shell"]').exists()).toBe(true)
+      expect(bodySetups).toBe(0)
+
+      // Chunk resolves -> BodyB mounts and replaces the loading shell.
+      resolveBody({ default: BodyB })
+      await flushPromises()
+      await nextTick()
+      expect(bodySetups).toBe(1)
+      expect(w.find('[data-testid="body-b-ready"]').exists()).toBe(true)
+      expect(w.find('[data-testid="desktop-page-loading-shell"]').exists()).toBe(false)
+
+      // Warm revisit: switch away to /overview and back to /vpn -> ZERO loading shell flash, same instance!
+      await memRouter.push('/overview')
+      await nextTick()
+      await memRouter.push('/vpn')
+      await nextTick()
+      expect(bodySetups).toBe(1)
+      expect(w.find('[data-testid="body-b-ready"]').exists()).toBe(true)
+      expect(w.find('[data-testid="desktop-page-loading-shell"]').exists()).toBe(false)
+      w.unmount()
+    } finally {
+      globalThis.requestAnimationFrame = origRaf
+      globalThis.cancelAnimationFrame = origCancel
+    }
+  })
+
+  it('fences rapid A -> B -> C switches, recovers via Retry on load error, and respects epoch eviction', async () => {
+    const origRaf = globalThis.requestAnimationFrame
+    const origCancel = globalThis.cancelAnimationFrame
+    const rafQueue: FrameRequestCallback[] = []
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    }) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = vi.fn()
+
+    setDesktopPageDeferInTests(true)
+    try {
+      let bSetups = 0
+      let resolveB!: (mod: { default: ReturnType<typeof defineComponent> }) => void
+      const loadB = vi.fn(
+        () =>
+          new Promise<{ default: ReturnType<typeof defineComponent> }>((resolve) => {
+            resolveB = resolve
+          }),
+      )
+      let failOnce = true
+      const loadC = vi.fn(async () => {
+        if (failOnce) {
+          failOnce = false
+          throw new Error('chunk network error')
+        }
+        return {
+          default: defineComponent({ render: () => h('div', { 'data-testid': 'body-c-ok' }, 'C OK') }),
+        }
+      })
+
+      const PageA = defineDesktopPage({
+        name: 'DesktopOverviewView',
+        load: () => Promise.resolve({ default: defineComponent({ render: () => h('div', 'A') }) }),
+      })
+      const PageB = defineDesktopPage({
+        name: 'DesktopGpuView',
+        load: loadB,
+      })
+      const PageC = defineDesktopPage({
+        name: 'DesktopSharingView',
+        load: loadC,
+      })
+
+      const memRouter = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: '/overview', component: PageA },
+          { path: '/gpu', component: PageB },
+          { path: '/sharing', component: PageC },
+        ],
+      })
+      await memRouter.push('/overview')
+      await memRouter.isReady()
+
+      const Host = defineComponent({
+        setup() {
+          const epoch = useKeepAliveEpoch()
+          return () =>
+            h(RouterView, null, {
+              default: ({ Component }: { Component?: unknown }) =>
+                h(
+                  KeepAlive,
+                  { key: epoch.value, include: KEEP_ALIVE_INCLUDE, max: KEEP_ALIVE_MAX_DESKTOP },
+                  [Component ? h(Component as ReturnType<typeof defineComponent>) : null],
+                ),
+            })
+        },
+      })
+
+      const w = mount(Host, { global: { plugins: [memRouter] } })
+
+      // Visit B -> fire post-paint -> start loadB -> immediately navigate away to C before B resolves!
+      await memRouter.push('/gpu')
+      await nextTick()
+      for (const cb of rafQueue.splice(0, rafQueue.length)) cb(16)
+      await new Promise((r) => setTimeout(r, 0))
+      expect(loadB).toHaveBeenCalledTimes(1)
+
+      await memRouter.push('/sharing')
+      await nextTick()
+
+      // Now stale B finishes while inactive: must NOT mount BodyB!
+      resolveB({
+        default: defineComponent({
+          setup() {
+            bSetups += 1
+            return () => h('div', { 'data-testid': 'body-b-late' }, 'B')
+          },
+        }),
+      })
+      await flushPromises()
+      expect(bSetups).toBe(0)
+
+      // Fire post-paint for C -> first attempt fails -> shows Retry button -> click Retry succeeds!
+      for (const cb of rafQueue.splice(0, rafQueue.length)) cb(32)
+      await new Promise((r) => setTimeout(r, 0))
+      await flushPromises()
+      await nextTick()
+      expect(w.find('[data-testid="desktop-page-load-retry"]').exists()).toBe(true)
+
+      await w.find('[data-testid="desktop-page-load-retry"]').trigger('click')
+      for (const cb of rafQueue.splice(0, rafQueue.length)) cb(48)
+      await new Promise((r) => setTimeout(r, 0))
+      await flushPromises()
+      await nextTick()
+      expect(w.find('[data-testid="body-c-ok"]').exists()).toBe(true)
+
+      // Epoch eviction destroys cached C cleanly.
+      resetKeepAliveViews()
+      await nextTick()
+      expect(w.find('[data-testid="desktop-page-loading-shell"]').exists()).toBe(true)
+      w.unmount()
+    } finally {
+      globalThis.requestAnimationFrame = origRaf
+      globalThis.cancelAnimationFrame = origCancel
+    }
+  })
+
+  it('DesktopNavItem navigates once on primary mouse pointerdown, consumes matching click, and preserves touch/keyboard/synthetic click', async () => {
+    const memRouter = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/overview', component: { render: () => h('div', 'Overview') } },
+        { path: '/vpn', component: { render: () => h('div', 'VPN') } },
+        { path: '/gpu', component: { render: () => h('div', 'GPU') } },
+      ],
+    })
+    await memRouter.push('/overview')
+    await memRouter.isReady()
+    const pushSpy = vi.spyOn(memRouter, 'push')
+
+    const Host = defineComponent({
+      render() {
+        return h('div', [
+          h(DesktopNavItem, { to: '/vpn', title: 'VPN', testId: 'nav-vpn' }),
+          h(DesktopNavItem, { to: '/gpu', title: 'GPU', testId: 'nav-gpu' }),
+        ])
+      },
+    })
+
+    const w = mount(Host, {
+      global: {
+        plugins: [memRouter],
+        stubs: {
+          VListItem: {
+            props: ['href', 'active', 'title'],
+            template: '<a :href="href" :data-active="String(Boolean(active))" v-bind="$attrs">{{ title }}</a>',
+          },
+        },
+      },
+    })
+
+    const vpnItem = w.find('[data-testid="nav-vpn"]')
+    const gpuItem = w.find('[data-testid="nav-gpu"]')
+
+    const firePointerDown = (
+      el: Element,
+      opts: { isPrimary: boolean; pointerType: string; button: number; pointerId: number; ctrlKey?: boolean },
+    ) => {
+      const ev = new MouseEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        button: opts.button,
+        ctrlKey: opts.ctrlKey ?? false,
+      })
+      Object.defineProperties(ev, {
+        isPrimary: { value: opts.isPrimary },
+        pointerType: { value: opts.pointerType },
+        pointerId: { value: opts.pointerId },
+      })
+      el.dispatchEvent(ev)
+    }
+
+    const fireClick = (el: Element, detail: number) => {
+      const ev = new MouseEvent('click', { bubbles: true, cancelable: true, detail })
+      el.dispatchEvent(ev)
+    }
+
+    // 1. Primary unmodified mouse pointerdown -> navigates immediately.
+    firePointerDown(vpnItem.element, { isPrimary: true, pointerType: 'mouse', button: 0, pointerId: 1 })
+    await flushPromises()
+    expect(memRouter.currentRoute.value.path).toBe('/vpn')
+    expect(pushSpy).toHaveBeenCalledTimes(1)
+
+    // 2. Follow-up mouse click (detail: 1) is consumed -> NO duplicate navigation!
+    fireClick(vpnItem.element, 1)
+    await flushPromises()
+    expect(pushSpy).toHaveBeenCalledTimes(1)
+
+    // 3. Touch pointerdown does NOT navigate early; click navigates normally.
+    firePointerDown(gpuItem.element, { isPrimary: true, pointerType: 'touch', button: 0, pointerId: 2 })
+    await flushPromises()
+    expect(memRouter.currentRoute.value.path).toBe('/vpn')
+    expect(pushSpy).toHaveBeenCalledTimes(1)
+
+    fireClick(gpuItem.element, 1)
+    await flushPromises()
+    expect(memRouter.currentRoute.value.path).toBe('/gpu')
+    expect(pushSpy).toHaveBeenCalledTimes(2)
+
+    // 4. Keyboard activation (click with detail: 0) works even after a prior mouse gesture.
+    fireClick(vpnItem.element, 0)
+    await flushPromises()
+    expect(memRouter.currentRoute.value.path).toBe('/vpn')
+    expect(pushSpy).toHaveBeenCalledTimes(3)
+
+    // 5. Modified press (ctrlKey) or secondary button (button: 2) does NOT navigate on pointerdown.
+    firePointerDown(gpuItem.element, { isPrimary: true, pointerType: 'mouse', button: 2, pointerId: 3 })
+    firePointerDown(gpuItem.element, { isPrimary: true, pointerType: 'mouse', button: 0, ctrlKey: true, pointerId: 4 })
+    await flushPromises()
+    expect(memRouter.currentRoute.value.path).toBe('/vpn')
+    expect(pushSpy).toHaveBeenCalledTimes(3)
+
+    w.unmount()
+  })
+
+  it('registers synchronous named desktop route wrappers aligned with KEEP_ALIVE_INCLUDE', () => {
+    const layout = router.options.routes.find((r) => r.path === '/' && Array.isArray(r.children))
+    const byName = new Map((layout?.children ?? []).map((r) => [String(r.name), r]))
+    const expectedCached: Array<[string, string]> = [
+      ['desktop-devices', 'DesktopDevicesView'],
+      ['desktop-game-boost', 'DesktopGameBoostView'],
+      ['desktop-sharing', 'DesktopSharingView'],
+      ['desktop-gpu', 'DesktopGpuView'],
+      ['desktop-settings', 'DesktopSettingsView'],
+    ]
+    for (const [routeName, compName] of expectedCached) {
+      const comp = byName.get(routeName)?.component as { name?: string } | undefined
+      expect(typeof comp).toBe('object')
+      expect(comp?.name).toBe(compName)
+      expect(KEEP_ALIVE_INCLUDE).toContain(compName)
+    }
+    const onboarding = byName.get('desktop-onboarding')?.component as { name?: string } | undefined
+    expect(typeof onboarding).toBe('object')
+    expect(onboarding?.name).toBe('DesktopOnboardingView')
+    expect(KEEP_ALIVE_INCLUDE).not.toContain('DesktopOnboardingView')
   })
 })

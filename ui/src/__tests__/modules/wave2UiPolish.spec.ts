@@ -634,6 +634,16 @@ describe('Wave-2U: Codex-A R2 + Super-Admin §8 + Wave-2 M4/M12/M16 UI Polish', 
     await wrapper.find('[data-testid="router-lan-save-btn"]').trigger('click')
     await flushPromises()
     expect(saveRouterLanPolicy).toHaveBeenCalledTimes(1)
+    expect(saveRouterLanPolicy).toHaveBeenCalledWith([
+      {
+        mac: 'aa:bb:cc:dd:ee:ff',
+        ip: '192.168.1.50',
+        label: 'PS5',
+        kind: 'other',
+        action: { type: 'game_nat_a', region: 'auto' },
+        enabled: true,
+      },
+    ])
 
     await wrapper.find('[data-testid="router-shellcrash-preview-btn"]').trigger('click')
     await flushPromises()

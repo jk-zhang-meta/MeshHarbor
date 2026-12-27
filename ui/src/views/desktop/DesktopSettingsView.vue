@@ -21,7 +21,13 @@
       {{ error }}
     </v-alert>
 
-    <div class="dset-stack">
+    <DesktopPageLoadingShell
+      v-if="!initialResolved && loading"
+      compact
+      :loading-label="tr('正在加载本机设置…', 'Loading settings…')"
+    />
+
+    <div v-else class="dset-stack">
       <!-- Group 1: General & Startup -->
       <section class="dset-block">
         <div class="dset-label">{{ tr('常规与启动', 'General & Startup') }}</div>
@@ -71,8 +77,14 @@
               class="mh-segmented"
               @update:model-value="(v) => setTheme(String(v) === 'dark')"
             >
-              <v-btn value="light" size="x-small" prepend-icon="mdi-weather-sunny">{{ tr('浅色', 'Light') }}</v-btn>
-              <v-btn value="dark" size="x-small" prepend-icon="mdi-weather-night">{{ tr('深色', 'Dark') }}</v-btn>
+              <v-btn value="light" size="x-small">
+                <template #prepend><SfIcon name="sun" :size="13" /></template>
+                {{ tr('浅色', 'Light') }}
+              </v-btn>
+              <v-btn value="dark" size="x-small">
+                <template #prepend><SfIcon name="moon" :size="13" /></template>
+                {{ tr('深色', 'Dark') }}
+              </v-btn>
             </v-btn-toggle>
           </div>
 
@@ -206,6 +218,8 @@ import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveSta
 import { setLocale, type LocaleCode } from '@/plugins/i18n'
 import { isTauriRuntime } from '@/platform'
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
+import SfIcon from '@/components/common/SfIcon.vue'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import { formatDisplayVersion } from '@/utils/format'
 
 defineOptions({ name: 'DesktopSettingsView' })
@@ -231,6 +245,7 @@ const { status } = useDesktopContext()
 const cachedAutostart = getCachedResource<{ enabled?: boolean } | boolean>(KEY_AUTOSTART)
 const cachedPerms = getCachedResource<PermissionStatePayload>(KEY_PERMS)
 
+const initialResolved = ref(cachedAutostart !== undefined && cachedPerms !== undefined)
 const loading = ref(false)
 const autostart = ref(
   cachedAutostart !== undefined
@@ -338,6 +353,7 @@ async function loadAll(opts: { silent?: boolean; force?: boolean } = {}) {
     configEntries.value = cfg.value
   }
   lastLoadedAt = Date.now()
+  initialResolved.value = true
   if (!silent) {
     loading.value = false
   }

@@ -113,7 +113,7 @@
         >
           <div class="ddv-identity min-width-0">
             <span class="ddv-os-tile" :class="{ 'is-online': dev.is_online }">
-              <v-icon size="18" :color="dev.is_online ? 'primary' : 'medium-emphasis'">
+              <v-icon size="17" :color="dev.is_online ? undefined : 'medium-emphasis'">
                 {{ osIcon(dev.os) }}
               </v-icon>
             </span>
@@ -208,6 +208,12 @@
         </div>
       </div>
 
+      <DesktopPageLoadingShell
+        v-else-if="loadingDevices && devices.length === 0"
+        compact
+        :loading-label="tr('正在同步设备列表…', 'Loading devices…')"
+      />
+
       <div v-else class="text-center py-8 px-4">
         <v-icon size="40" color="medium-emphasis" class="mb-2">mdi-laptop-off</v-icon>
         <div class="text-body-2 font-weight-medium mb-1">
@@ -245,8 +251,10 @@ import {
   type DesktopDeviceItem,
 } from '@/composables/useDesktopContext'
 import { formatDisplayVersion } from '@/utils/format'
+import { meshLatencyTier } from '@/utils/latencyTone'
 import DesktopMeshGlobeCard from '@/components/desktop/DesktopMeshGlobeCard.vue'
 import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInspectorDrawer.vue'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 
 defineOptions({ name: 'DesktopDevicesView' })
 
@@ -412,11 +420,12 @@ function formatPingLabel(dev: DesktopDeviceItem): string {
 
 function pingToneClass(dev: DesktopDeviceItem): string {
   const info = peerLatency(dev)
-  if (info.stalled) return 'is-warn'
-  if (info.rttMs == null) return info.failed ? 'is-high' : 'is-muted'
-  if (info.rttMs < 60) return 'is-good'
-  if (info.rttMs < 150) return 'is-warn'
-  return 'is-high'
+  const tier = meshLatencyTier(info.rttMs, { failed: info.failed, stalled: info.stalled })
+  if (tier === 'good') return 'is-good'
+  if (tier === 'mid') return 'is-mid'
+  if (tier === 'warn') return 'is-warn'
+  if (tier === 'error') return 'is-error'
+  return 'is-muted'
 }
 
 function pingTooltip(dev: DesktopDeviceItem): string {
@@ -667,17 +676,20 @@ onBeforeUnmount(() => {
   flex: 1 1 280px;
 }
 .ddv-os-tile {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--mh-hairline);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: rgba(var(--v-theme-on-surface), 0.04);
+  color: rgba(var(--v-theme-on-surface), 0.56);
   flex-shrink: 0;
 }
 .ddv-os-tile.is-online {
-  background: rgba(var(--v-theme-primary), 0.12);
+  background: rgba(var(--v-theme-on-surface), 0.055);
+  color: rgba(var(--v-theme-on-surface), 0.86);
 }
 .ddv-right {
   display: flex;
@@ -706,19 +718,24 @@ onBeforeUnmount(() => {
   opacity: 0.8;
 }
 .ddv-ping-pill.is-good {
-  color: #10b981;
-  background: rgba(16, 185, 129, 0.1);
-  border-color: rgba(16, 185, 129, 0.24);
+  color: rgb(var(--v-theme-success));
+  background: rgba(var(--v-theme-success), 0.12);
+  border-color: rgba(var(--v-theme-success), 0.28);
+}
+.ddv-ping-pill.is-mid {
+  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
+  background: rgba(var(--v-theme-info), 0.12);
+  border-color: rgba(var(--v-theme-info), 0.28);
 }
 .ddv-ping-pill.is-warn {
-  color: #d97706;
-  background: rgba(245, 158, 11, 0.11);
-  border-color: rgba(245, 158, 11, 0.28);
+  color: rgb(var(--v-theme-warning));
+  background: rgba(var(--v-theme-warning), 0.12);
+  border-color: rgba(var(--v-theme-warning), 0.28);
 }
-.ddv-ping-pill.is-high {
-  color: #ef4444;
-  background: rgba(239, 68, 68, 0.1);
-  border-color: rgba(239, 68, 68, 0.26);
+.ddv-ping-pill.is-error {
+  color: rgb(var(--v-theme-error));
+  background: rgba(var(--v-theme-error), 0.12);
+  border-color: rgba(var(--v-theme-error), 0.28);
 }
 .ddv-ping-pill.is-muted {
   color: rgba(var(--v-theme-on-surface), 0.58);

@@ -340,6 +340,13 @@ const draft = reactive({
   keep_core_running: false,
 })
 
+function normalizeIpv6Policy(raw?: string | null): 'prefer_ipv4' | 'dual_stack' | 'disable' {
+  const s = String(raw ?? '').trim().toLowerCase()
+  if (s === 'disable' || s === 'disabled' || s === 'off') return 'disable'
+  if (s === 'dual_stack' || s === 'prefer_ipv6' || s === 'dual') return 'dual_stack'
+  return 'prefer_ipv4'
+}
+
 function buildBaseline(s: LocalVpnSnapshot) {
   return {
     listen_port: s.mixed_port ?? 7890,
@@ -353,7 +360,7 @@ function buildBaseline(s: LocalVpnSnapshot) {
     template_preset: s.template_preset || 'xboard',
     cn_bypass: s.cn_bypass !== false,
     adblock_enabled: Boolean(s.adblock_enabled),
-    ipv6_policy: s.ipv6_policy || 'prefer_ipv4',
+    ipv6_policy: normalizeIpv6Policy(s.ipv6_policy),
     unified_delay: s.unified_delay !== false,
     tcp_concurrent: s.tcp_concurrent !== false,
     dns_enhanced_mode: s.dns_enhanced_mode || 'fake-ip',
@@ -406,8 +413,8 @@ const templateItems = computed(() => {
 
 const ipv6Items = computed(() => [
   { value: 'prefer_ipv4', title: isZh.value ? '优先 IPv4' : 'Prefer IPv4' },
-  { value: 'prefer_ipv6', title: isZh.value ? '优先 IPv6' : 'Prefer IPv6' },
-  { value: 'disabled', title: isZh.value ? '禁用 IPv6' : 'Disable IPv6' },
+  { value: 'dual_stack', title: isZh.value ? '双栈（IPv4 + IPv6）' : 'Dual Stack (IPv4 + IPv6)' },
+  { value: 'disable', title: isZh.value ? '禁用 IPv6' : 'Disable IPv6' },
 ])
 
 function splitList(raw: string): string[] {
@@ -433,7 +440,7 @@ function saveSettings() {
     template_preset: draft.template_preset,
     cn_bypass: draft.cn_bypass,
     adblock_enabled: draft.adblock_enabled,
-    ipv6_policy: draft.ipv6_policy,
+    ipv6_policy: normalizeIpv6Policy(draft.ipv6_policy),
     unified_delay: draft.unified_delay,
     tcp_concurrent: draft.tcp_concurrent,
     dns_enhanced_mode: draft.dns_enhanced_mode,

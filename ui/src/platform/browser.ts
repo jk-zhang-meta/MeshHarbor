@@ -16,12 +16,14 @@ import type {
   DeviceVpnCommandEnvelope,
   DeviceVpnCommandResponse,
   EventHubTopic,
+  GameLibraryScanResponse,
   LanClientRule,
   LocalVpnConnectionRow,
   LocalVpnLogRow,
   LocalVpnSnapshot,
   NativeViewerLaunchRequest,
   OpsSnippet,
+  PickedGameExecutable,
   PlatformAdapter,
   PortForwardCreateRequest,
   PortForwardItem,
@@ -978,6 +980,12 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
         const res = await api.post<VpnGameProbeResponse>('/local/vpn/game-boost/probe', req ?? {})
         assertAccountGenerationActive(entryGen)
         return res
+      },
+      async scanLocalGames(): Promise<GameLibraryScanResponse> {
+        return { supported: false, os: 'linux', games: [] }
+      },
+      async pickGameExecutable(): Promise<PickedGameExecutable> {
+        return { cancelled: true, process_name: null, display_name: null }
       },
       async getRouterLanPolicy(): Promise<RouterLanPolicyResponse> {
         return api.get<RouterLanPolicyResponse>('/local/router/lan-policy')

@@ -90,6 +90,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { scheduleAfterPaint } from '@/composables/useKeepAliveState'
 import type { LocalVpnConnectionRow } from '@/platform'
 
 const ROW_HEIGHT = 38
@@ -146,21 +147,43 @@ function detachResizeListener() {
   }
 }
 
+let cancelActivateMeasure: (() => void) | null = null
+let isTableActive = true
+
+function cancelPendingActivateMeasure() {
+  if (cancelActivateMeasure) {
+    cancelActivateMeasure()
+    cancelActivateMeasure = null
+  }
+}
+
 onMounted(() => {
+  isTableActive = true
   updateHeight()
   attachResizeListener()
 })
 
 onActivated(() => {
-  attachResizeListener()
-  updateHeight()
+  isTableActive = true
+  cancelPendingActivateMeasure()
+  // Retain prior measuredHeight for Frame 1; re-measure after paint.
+  cancelActivateMeasure = scheduleAfterPaint(() => {
+    cancelActivateMeasure = null
+    if (!isTableActive) return
+    attachResizeListener()
+    updateHeight()
+  })
 })
 
 onDeactivated(() => {
+  isTableActive = false
+  cancelPendingActivateMeasure()
   detachResizeListener()
 })
 
 onBeforeUnmount(() => {
+  isTableActive = false
+  cancelPendingActivateMeasure()
   detachResizeListener()
 })
 

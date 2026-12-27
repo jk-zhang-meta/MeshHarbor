@@ -10,7 +10,7 @@
       <v-col v-if="caps.has('fleet')" cols="6" sm="6" md="6">
         <v-card :to="showFleet ? `/tenant/${tenantId}/devices` : undefined" :hover="showFleet">
           <v-card-text class="mh-stat">
-            <span class="mh-stat__icon"><v-icon size="20">mdi-monitor-multiple</v-icon></span>
+            <span class="mh-stat__icon"><SfIcon name="devices" :size="17" /></span>
             <div class="mh-stat__value">{{ devicesOnlineLabel }}</div>
             <div class="mh-stat__label">{{ t('mh.dash.devicesOnline') }}</div>
           </v-card-text>
@@ -22,7 +22,7 @@
           :hover="showFleet"
         >
           <v-card-text class="mh-stat">
-            <span class="mh-stat__icon"><v-icon size="20">mdi-lan-pending</v-icon></span>
+            <span class="mh-stat__icon"><SfIcon name="forwards" :size="17" /></span>
             <div class="mh-stat__value">{{ tunnelsLabel }}</div>
             <div class="mh-stat__label">{{ t('mh.dash.tunnels') }}</div>
           </v-card-text>
@@ -82,7 +82,7 @@
       <v-col v-if="showFleet" cols="12" sm="6" md="3">
         <v-card :to="`/tenant/${tenantId}/devices`" hover>
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-monitor-multiple</v-icon></span>
+            <span class="mh-tile-icon mr-3"><SfIcon name="devices" :size="16" /></span>
             <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.devices') }}</span>
             <div class="text-body-2 text-medium-emphasis mt-1">
               {{ t('mh.dash.devicesHint') }}
@@ -93,7 +93,7 @@
       <v-col v-if="showNetwork" cols="12" sm="6" md="3">
         <v-card :to="`/tenant/${tenantId}/network`" hover>
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-lan</v-icon></span>
+            <span class="mh-tile-icon mr-3"><SfIcon name="network" :size="16" /></span>
             <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.network') }}</span>
             <div class="text-body-2 text-medium-emphasis mt-1">
               {{ t('mh.dash.networkHint') }}
@@ -104,7 +104,7 @@
       <v-col v-if="caps.has('network')" cols="12" sm="6" md="3">
         <v-card :to="`/tenant/${tenantId}/public-ingress`" hover data-testid="dash-public-ingress-tile">
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-web</v-icon></span>
+            <span class="mh-tile-icon mr-3"><SfIcon name="forwards" :size="16" /></span>
             <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.publicIngress') }}</span>
             <div class="text-body-2 text-medium-emphasis mt-1">
               {{ t('mh.dash.publicIngressHint') }}
@@ -115,7 +115,7 @@
       <v-col v-if="caps.has('network')" cols="12" sm="6" md="3">
         <v-card :to="`/tenant/${tenantId}/vpn`" hover data-testid="dash-vpn-tile">
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-shield-lock-outline</v-icon></span>
+            <span class="mh-tile-icon mr-3"><SfIcon name="vpn" :size="16" /></span>
             <span class="text-subtitle-1 font-weight-medium">{{ t('nav.vpn') }}</span>
             <div class="text-body-2 text-medium-emphasis mt-1">
               {{ t('mh.vpn.subtitle') }}
@@ -126,7 +126,7 @@
       <v-col v-if="caps.has('fleet')" cols="12" sm="6" md="3">
         <v-card :to="`/tenant/${tenantId}/sharing`" hover data-testid="dash-sharing-tile">
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-share-variant-outline</v-icon></span>
+            <span class="mh-tile-icon mr-3"><SfIcon name="sharing" :size="16" /></span>
             <span class="text-subtitle-1 font-weight-medium">{{ t('mh.nav.sharing') }}</span>
             <div class="text-body-2 text-medium-emphasis mt-1">
               {{ t('mh.sharing.subtitle') }}
@@ -137,7 +137,7 @@
       <v-col v-if="auth.isSuperAdminWorkspace" cols="12" sm="6" md="3">
         <v-card to="/accounts" hover>
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-account-group</v-icon></span>
+            <span class="mh-tile-icon mr-3"><SfIcon name="accounts" :size="16" /></span>
             <span class="text-subtitle-1 font-weight-medium">{{ t('mh.nav.accounts') }}</span>
             <div class="text-body-2 text-medium-emphasis mt-1">
               {{ t('mh.accounts.subtitle') }}
@@ -161,6 +161,7 @@ import { useCapabilitiesStore } from '@/stores/capabilities'
 import { usePolling } from '@/composables/usePolling'
 import { useDeferredMount, useViewActive } from '@/composables/useKeepAliveState'
 import { canManageInvites, canSeeFleetNav } from '@/utils/permissions'
+import SfIcon from '@/components/common/SfIcon.vue'
 import TimeSeriesChart from '@/components/stats/TimeSeriesChart.vue'
 import MeshGraph, { type MeshNode } from '@/components/stats/MeshGraph.vue'
 import { useI18n } from 'vue-i18n'

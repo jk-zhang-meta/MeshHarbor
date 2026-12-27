@@ -5,10 +5,10 @@
     <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
       <div>
         <h1 class="text-h5 font-weight-semibold mb-0">
-          {{ isWelcome ? tr('欢迎使用 MeshHarbor', 'Welcome to MeshHarbor') : tr('账号与设备加入', 'Account & Onboarding') }}
+          {{ isWelcome ? tr('欢迎使用 MeshHarbor', 'Welcome to MeshHarbor') : tr('账号与临时邀请', 'Account & Invitations') }}
         </h1>
         <p class="text-caption text-medium-emphasis mt-1 mb-0">
-          {{ tr('管理本机登录账号、切换已保存档案，或通过一次性邀请码临时接入协助。', 'Manage account sign-in, switch saved profiles, or join a temporary invitation.') }}
+          {{ tr('本机绑定单一主账号登录，同时支持接受多次临时邀请码协助与设备分享。', 'This device binds one primary account and supports multiple temporary invitations and device shares.') }}
         </p>
       </div>
       <v-btn v-if="isWelcome" size="small" color="primary" variant="flat" @click="finishWelcome">
@@ -24,24 +24,29 @@
     </v-alert>
 
     <v-row dense>
-      <!-- Account Sign-In & Device Name -->
+      <!-- Single Primary Account Sign-In & Sign-Out -->
       <v-col cols="12" lg="6">
-        <v-card variant="outlined" class="pa-4 mb-4">
+        <v-card variant="outlined" class="pa-4 h-100" data-testid="desktop-primary-account-card">
           <div class="d-flex align-center justify-space-between mb-3">
-            <span class="text-subtitle-2 font-weight-semibold">{{ tr('当前账号', 'Current Account') }}</span>
+            <span class="text-subtitle-2 font-weight-semibold">{{ tr('本机主账号', 'Primary Account') }}</span>
             <v-chip size="x-small" variant="tonal" :color="isSignedIn ? 'success' : 'default'">
               {{ isSignedIn ? tr('已登录', 'Signed In') : tr('未登录', 'Signed Out') }}
             </v-chip>
           </div>
 
-          <div v-if="isSignedIn" class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
-            <div>
-              <div class="text-body-2 font-weight-medium">{{ accountEmail || deviceName }}</div>
-              <div class="text-caption text-medium-emphasis">{{ status?.server_url || defaultServer }}</div>
+          <div v-if="isSignedIn" class="d-flex flex-column ga-3">
+            <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+              <div class="min-width-0">
+                <div class="text-body-2 font-weight-medium text-truncate">{{ accountEmail || deviceName }}</div>
+                <div class="text-caption text-medium-emphasis text-truncate">{{ status?.server_url || defaultServer }}</div>
+              </div>
+              <v-btn size="small" color="error" variant="tonal" :loading="busy" data-testid="desktop-sign-out-btn" @click="signOut">
+                {{ t('auth.logout') }}
+              </v-btn>
             </div>
-            <v-btn size="small" color="error" variant="tonal" :loading="busy" @click="signOut">
-              {{ t('auth.logout') }}
-            </v-btn>
+            <div class="text-caption text-medium-emphasis">
+              {{ tr('每台设备仅绑定一个主账号；如需更换账号，请先退出当前登录。', 'Each device binds one primary account. Sign out first to use a different account.') }}
+            </div>
           </div>
 
           <div v-else class="d-flex flex-column ga-3">
@@ -64,7 +69,7 @@
               <strong class="mh-mono ml-1">{{ pendingCode }}</strong>
             </v-alert>
             <div class="d-flex ga-2">
-              <v-btn color="primary" variant="flat" size="small" :loading="loggingIn" @click="startLogin">
+              <v-btn color="primary" variant="flat" size="small" :loading="loggingIn" data-testid="desktop-sign-in-btn" @click="startLogin">
                 {{ tr('在浏览器中登录', 'Sign In via Browser') }}
               </v-btn>
               <v-btn v-if="loggingIn" variant="text" size="small" @click="cancelLogin">
@@ -73,50 +78,16 @@
             </div>
           </div>
         </v-card>
-
-        <!-- Saved Profiles -->
-        <v-card variant="outlined" class="pa-4">
-          <div class="text-subtitle-2 font-weight-semibold mb-2">
-            {{ tr('已保存账号档案', 'Saved Profiles') }} ({{ profiles.length }})
-          </div>
-          <v-list v-if="profiles.length > 0" density="compact">
-            <v-list-item v-for="p in profiles" :key="p.profile_id" class="border-b">
-              <v-list-item-title class="text-body-2 font-weight-medium">
-                {{ p.email || p.label }}
-                <v-chip v-if="p.active" size="x-small" color="primary" variant="tonal" class="ml-1">
-                  {{ tr('当前', 'Active') }}
-                </v-chip>
-              </v-list-item-title>
-              <v-list-item-subtitle class="text-caption">
-                {{ [p.server_host, p.device_name].filter(Boolean).join(' · ') || '—' }}
-              </v-list-item-subtitle>
-              <template #append>
-                <v-btn
-                  v-if="!p.active"
-                  size="x-small"
-                  color="primary"
-                  variant="tonal"
-                  @click="switchProfile(p.profile_id)"
-                >
-                  {{ tr('切换', 'Switch') }}
-                </v-btn>
-              </template>
-            </v-list-item>
-          </v-list>
-          <div v-else class="text-caption text-medium-emphasis py-3">
-            {{ tr('暂无其他已保存账号', 'No saved profiles yet.') }}
-          </div>
-        </v-card>
       </v-col>
 
-      <!-- Join Temporary Invitation -->
+      <!-- Multiple Temporary Invitations (Join + Active List) -->
       <v-col cols="12" lg="6">
-        <v-card variant="outlined" class="pa-4">
+        <v-card variant="outlined" class="pa-4 mb-4" data-testid="desktop-join-invite-card">
           <div class="text-subtitle-2 font-weight-semibold mb-2">
             {{ tr('通过临时邀请码加入协助', 'Join via Temporary Invitation Code') }}
           </div>
           <p class="text-caption text-medium-emphasis mb-3">
-            {{ tr('无需登录个人账号，输入对方提供的一次性邀请码即可临时开放本机协助权限。', 'Join a temporary support session with an invitation code without signing in.') }}
+            {{ tr('无论是否已登录主账号，都可输入对方提供的一次性邀请码临时开放协助权限；同一台设备支持同时接受多个邀请。', 'Accept one-time invitation codes with or without a primary account; multiple active invitations are supported on this device.') }}
           </p>
           <v-text-field
             v-model="inviteCode"
@@ -126,6 +97,7 @@
             :label="tr('邀请码', 'Invitation Code')"
             placeholder="MH-XXXX-XXXX"
             class="mb-3"
+            data-testid="desktop-invite-code-input"
           />
           <v-btn
             color="primary"
@@ -133,10 +105,52 @@
             size="small"
             :loading="joining"
             :disabled="!inviteCode.trim()"
+            data-testid="desktop-invite-join-btn"
             @click="joinInvite"
           >
             {{ tr('接受并加入', 'Accept & Join') }}
           </v-btn>
+        </v-card>
+
+        <v-card variant="outlined" class="pa-4" data-testid="desktop-active-invitations-card">
+          <div class="d-flex align-center justify-space-between mb-2">
+            <span class="text-subtitle-2 font-weight-semibold">
+              {{ tr('本机当前生效的临时邀请', 'Active Temporary Invitations') }} ({{ invitations.length }})
+            </span>
+            <v-btn size="x-small" variant="text" to="/sharing">
+              {{ tr('管理分享', 'Manage Sharing') }}
+            </v-btn>
+          </div>
+          <v-list v-if="invitations.length > 0" density="compact" data-testid="desktop-active-invitations-list">
+            <v-list-item
+              v-for="inv in invitations"
+              :key="inv.id"
+              class="border-b"
+              :data-testid="`desktop-invitation-${inv.id}`"
+            >
+              <v-list-item-title class="text-body-2 font-weight-medium">
+                {{ inv.org_name || inv.id }}
+              </v-list-item-title>
+              <v-list-item-subtitle class="text-caption">
+                {{ inv.features || '—' }}
+              </v-list-item-subtitle>
+              <template #append>
+                <v-btn
+                  size="x-small"
+                  color="error"
+                  variant="text"
+                  :loading="leavingInviteId === inv.id"
+                  :data-testid="`desktop-invitation-leave-${inv.id}`"
+                  @click="leaveInvite(inv.id)"
+                >
+                  {{ tr('退出授权', 'Leave') }}
+                </v-btn>
+              </template>
+            </v-list-item>
+          </v-list>
+          <div v-else class="text-caption text-medium-emphasis py-2">
+            {{ tr('本机当前暂无生效的临时邀请。', 'No active temporary invitations on this device.') }}
+          </div>
         </v-card>
       </v-col>
     </v-row>
@@ -147,6 +161,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { invalidateSwrPrefix } from '@/composables/useAsyncResource'
 import {
   clearDesktopAccountCaches,
   invokeDesktop,
@@ -154,6 +169,11 @@ import {
   refreshDesktopStatus,
   useDesktopContext,
 } from '@/composables/useDesktopContext'
+import {
+  normalizeDesktopInvitations,
+  type NormalizedDesktopInvitation,
+  type RawDesktopInvitationsPayload,
+} from '@/utils/desktopInvitations'
 
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
@@ -169,30 +189,31 @@ const pendingCode = ref('')
 const loggingIn = ref(false)
 const busy = ref(false)
 const joining = ref(false)
+const leavingInviteId = ref<string | null>(null)
 const inviteCode = ref('')
 const notice = ref('')
 const error = ref('')
-const profiles = ref<Array<{ profile_id: string; label: string; email?: string; server_host: string; device_name?: string; active: boolean }>>([])
+const invitations = ref<NormalizedDesktopInvitation[]>([])
 let loadSeq = 0
 let loginSeq = 0
 
 async function load() {
   const startEpoch = contextEpoch.value
   const reqSeq = ++loadSeq
-  const [srv, defName, profs] = await Promise.allSettled([
+  const [srv, defName, inv] = await Promise.allSettled([
     invokeDesktop<string>('cmd_default_server_get'),
     invokeDesktop<string>('cmd_default_device_name'),
-    invokeDesktop<typeof profiles.value>('cmd_profiles_list'),
+    invokeDesktop<RawDesktopInvitationsPayload | null>('cmd_invitations'),
   ])
   if (contextEpoch.value !== startEpoch || reqSeq !== loadSeq) return
-  if (srv.status === 'fulfilled' && srv.value) {
-    defaultServer.value = srv.value
-    serverUrl.value = srv.value
+  if (srv.status === 'fulfilled' && typeof srv.value === 'string' && srv.value.trim()) {
+    defaultServer.value = srv.value.trim()
+    serverUrl.value = srv.value.trim()
   }
-  if (defName.status === 'fulfilled' && defName.value) {
-    draftDeviceName.value = defName.value
+  if (defName.status === 'fulfilled' && typeof defName.value === 'string' && defName.value.trim()) {
+    draftDeviceName.value = defName.value.trim()
   }
-  profiles.value = profs.status === 'fulfilled' && Array.isArray(profs.value) ? profs.value : []
+  invitations.value = inv.status === 'fulfilled' ? normalizeDesktopInvitations(inv.value) : []
 }
 
 async function startLogin() {
@@ -252,23 +273,6 @@ async function signOut() {
   }
 }
 
-async function switchProfile(profileId: string) {
-  busy.value = true
-  error.value = ''
-  try {
-    await invokeDesktop('cmd_profile_switch', { profileId })
-    clearDesktopAccountCaches()
-    notice.value = tr('已切换账号档案', 'Switched profile')
-    await refreshDesktopStatus()
-    await refreshDesktopDevices()
-    await load()
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    busy.value = false
-  }
-}
-
 async function joinInvite() {
   joining.value = true
   error.value = ''
@@ -281,11 +285,36 @@ async function joinInvite() {
     })
     inviteCode.value = ''
     notice.value = tr('已成功加入临时协助', 'Joined temporary invitation')
+    invalidateSwrPrefix('desktop:sharing:')
     await refreshDesktopStatus()
+    await load()
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
     joining.value = false
+  }
+}
+
+async function leaveInvite(inviteId: string) {
+  const cleanId = inviteId.trim()
+  if (!cleanId) return
+  const startEpoch = contextEpoch.value
+  leavingInviteId.value = cleanId
+  error.value = ''
+  try {
+    await invokeDesktop('cmd_leave', { inviteId: cleanId })
+    if (contextEpoch.value !== startEpoch) return
+    notice.value = tr('已退出临时协助授权', 'Left temporary invitation')
+    invalidateSwrPrefix('desktop:sharing:')
+    await load()
+  } catch (e) {
+    if (contextEpoch.value === startEpoch) {
+      error.value = e instanceof Error ? e.message : String(e)
+    }
+  } finally {
+    if (leavingInviteId.value === cleanId) {
+      leavingInviteId.value = null
+    }
   }
 }
 
@@ -299,7 +328,7 @@ watch(contextEpoch, () => {
   loginSeq += 1
   loggingIn.value = false
   pendingCode.value = ''
-  profiles.value = []
+  invitations.value = []
   notice.value = ''
   error.value = ''
   void load()

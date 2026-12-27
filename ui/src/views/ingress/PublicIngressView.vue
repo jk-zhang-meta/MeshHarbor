@@ -2468,8 +2468,8 @@ onUnmounted(() => {
 }
 
 .ingress-kpi-icon--accent {
-  color: rgb(var(--v-theme-secondary));
-  background: rgba(var(--v-theme-secondary), 0.14);
+  color: rgb(var(--v-theme-accent));
+  background: rgba(var(--v-theme-accent), 0.14);
 }
 
 .ingress-kpi-label {

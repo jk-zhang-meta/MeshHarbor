@@ -269,9 +269,16 @@ const RULE_TYPES = [
   'DOMAIN-KEYWORD',
   'IP-CIDR',
   'IP-CIDR6',
+  'SRC-IP-CIDR',
+  'DST-PORT',
+  'SRC-PORT',
+  'NETWORK',
   'GEOIP',
   'GEOSITE',
   'PROCESS-NAME',
+  'AND',
+  'OR',
+  'NOT',
   'MATCH',
 ]
 
@@ -346,6 +353,23 @@ function formatProviderUpdated(raw?: string | null): string {
   })
 }
 
+function splitTopLevelCommas(input: string): string[] {
+  const out: string[] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (ch === '(') depth += 1
+    else if (ch === ')' && depth > 0) depth -= 1
+    else if (ch === ',' && depth === 0) {
+      out.push(input.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  out.push(input.slice(start).trim())
+  return out
+}
+
 function parseRule(raw: unknown, source: 'custom' | 'template'): ParsedRuleRow | null {
   if (raw && typeof raw === 'object') {
     const rec = raw as Record<string, unknown>
@@ -358,7 +382,7 @@ function parseRule(raw: unknown, source: 'custom' | 'template'): ParsedRuleRow |
   }
   const s = String(raw || '').trim()
   if (!s || s.startsWith('#')) return null
-  const parts = s.split(',').map((p) => p.trim())
+  const parts = splitTopLevelCommas(s)
   const type = (parts[0] || '').toUpperCase()
   if (!type) return null
   if (type === 'MATCH' || type === 'FINAL') {

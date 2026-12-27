@@ -5,8 +5,15 @@ import type { RouteRecordRaw } from 'vue-router'
 import { readonly, ref } from 'vue'
 import { looksSignedIn } from '@/api/session'
 import { currentPlatformView, platformHistoryHint, rememberPlatformView } from '@/api/platformView'
-import { currentBuildTarget, getPlatformAdapter, isSuperAdminBuildEnabled, isTauriRuntime } from '@/platform'
+import {
+  currentBuildTarget,
+  getPlatformAdapter,
+  isDesktopGameBoostSupported,
+  isSuperAdminBuildEnabled,
+  isTauriRuntime,
+} from '@/platform'
 import { loadOverviewView, loadVpnView, routeLoaders } from '@/plugins/routeLoaders'
+import { defineDesktopPage } from '@/plugins/defineDesktopPage'
 import { useAuthStore } from '@/stores/auth'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import { useTenantStore } from '@/stores/tenant'
@@ -44,7 +51,76 @@ declare module 'vue-router' {
 const TabRouteSlot = { render: () => null }
 
 const isDesktopBuild = currentBuildTarget() === 'desktop'
+const useDesktopPageShells = isDesktopBuild || isTauriRuntime()
 const superAdminBuild = isSuperAdminBuildEnabled()
+
+// Synchronous named route shells for every Desktop sidebar destination:
+// clicking any sidebar item commits the route & paints a lightweight loading
+// shell immediately, then imports & mounts the heavy body after paint.
+// Wrapper component names match KEEP_ALIVE_INCLUDE verbatim so bounded LRU
+// KeepAlive and keepAliveEpoch eviction remain unchanged.
+const desktopPages = {
+  overview: defineDesktopPage({
+    name: 'DesktopOverviewView',
+    titleKey: 'mh.nav.overview',
+    load: routeLoaders.desktopOverview,
+  }),
+  devices: defineDesktopPage({
+    name: 'DesktopDevicesView',
+    titleKey: 'mh.nav.devices',
+    load: routeLoaders.desktopDevices,
+  }),
+  vpn: defineDesktopPage({
+    name: 'DesktopVpnView',
+    titleKey: 'nav.vpn',
+    load: routeLoaders.desktopVpn,
+  }),
+  gameBoost: defineDesktopPage({
+    name: 'DesktopGameBoostView',
+    titleKey: 'mh.vpn.gameBoost.tab',
+    load: routeLoaders.desktopGameBoost,
+  }),
+  sharing: defineDesktopPage({
+    name: 'DesktopSharingView',
+    titleKey: 'mh.nav.sharing',
+    load: routeLoaders.desktopSharing,
+  }),
+  gpu: defineDesktopPage({
+    name: 'DesktopGpuView',
+    titleKey: 'nav.gpuServers',
+    load: routeLoaders.desktopGpu,
+  }),
+  onboarding: defineDesktopPage({
+    name: 'DesktopOnboardingView',
+    titleKey: 'mh.nav.accounts',
+    load: routeLoaders.desktopOnboarding,
+  }),
+  settings: defineDesktopPage({
+    name: 'DesktopSettingsView',
+    titleKey: 'nav.settings',
+    load: routeLoaders.desktopSettings,
+  }),
+  quickDrop: defineDesktopPage({
+    name: 'QuickDropView',
+    titleKey: 'mh.quickDrop.title',
+    load: routeLoaders.quickDrop,
+  }),
+  clipboard: defineDesktopPage({
+    name: 'ClipboardView',
+    titleKey: 'mh.clipboard.title',
+    load: routeLoaders.clipboard,
+  }),
+  forwards: defineDesktopPage({
+    name: 'ForwardsView',
+    titleKey: 'mh.nav.servicesAndTunnels',
+    load: routeLoaders.forwards,
+  }),
+  alerts: defineDesktopPage({
+    name: 'AlertsView',
+    titleKey: 'mh.alerts.title',
+    load: routeLoaders.alerts,
+  }),
+} as const
 
 const _routeNavigating = ref(false)
 /** Reactive flag indicating an in-flight route transition (used with 150ms delayed top bar). */
@@ -214,44 +290,44 @@ const routes: RouteRecordRaw[] = [
         // Smart Mesh VPN shortcut route — renders local MetaCubeXD on Desktop or Web VPN view.
         path: 'vpn',
         name: 'vpn-shortcut',
-        component: loadVpnView,
+        component: useDesktopPageShells ? desktopPages.vpn : loadVpnView,
         meta: { module: 'network', offlineLocal: true, titleKey: 'nav.vpn' },
       },
       {
         // Standalone Game Boost route on Desktop (completely independent from VPN & Proxy).
         path: 'game-boost',
         name: 'desktop-game-boost',
-        component: routeLoaders.desktopGameBoost,
+        component: desktopPages.gameBoost,
         meta: { offlineLocal: true, titleKey: 'mh.vpn.gameBoost.tab' },
       },
       {
         path: 'overview',
         name: 'desktop-overview',
-        component: loadOverviewView,
+        component: useDesktopPageShells ? desktopPages.overview : loadOverviewView,
         meta: { offlineLocal: true, titleKey: 'mh.nav.overview' },
       },
       {
         path: 'devices',
         name: 'desktop-devices',
-        component: routeLoaders.desktopDevices,
+        component: desktopPages.devices,
         meta: { offlineLocal: true, titleKey: 'mh.nav.devices' },
       },
       {
         path: 'sharing',
         name: 'desktop-sharing',
-        component: routeLoaders.desktopSharing,
+        component: desktopPages.sharing,
         meta: { offlineLocal: true, titleKey: 'mh.nav.sharing' },
       },
       {
         path: 'gpu',
         name: 'desktop-gpu',
-        component: routeLoaders.desktopGpu,
+        component: desktopPages.gpu,
         meta: { offlineLocal: true, titleKey: 'nav.gpuServers' },
       },
       {
         path: 'onboarding',
         name: 'desktop-onboarding',
-        component: routeLoaders.desktopOnboarding,
+        component: desktopPages.onboarding,
         meta: { offlineLocal: true, titleKey: 'mh.nav.accounts' },
       },
       {
@@ -262,37 +338,37 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'welcome',
         name: 'desktop-welcome',
-        component: routeLoaders.desktopOnboarding,
+        component: desktopPages.onboarding,
         meta: { offlineLocal: true, titleKey: 'mh.nav.overview' },
       },
       {
         path: 'settings',
         name: 'desktop-settings',
-        component: routeLoaders.desktopSettings,
+        component: desktopPages.settings,
         meta: { offlineLocal: true, titleKey: 'nav.settings' },
       },
       {
         path: 'quickdrop',
         name: 'quickdrop-shortcut',
-        component: routeLoaders.quickDrop,
+        component: useDesktopPageShells ? desktopPages.quickDrop : routeLoaders.quickDrop,
         meta: { offlineLocal: true, titleKey: 'mh.quickDrop.title' },
       },
       {
         path: 'clipboard',
         name: 'clipboard-shortcut',
-        component: routeLoaders.clipboard,
+        component: useDesktopPageShells ? desktopPages.clipboard : routeLoaders.clipboard,
         meta: { offlineLocal: true, titleKey: 'mh.clipboard.title' },
       },
       {
         path: 'forwards',
         name: 'forwards-shortcut',
-        component: routeLoaders.forwards,
+        component: useDesktopPageShells ? desktopPages.forwards : routeLoaders.forwards,
         meta: { offlineLocal: true, titleKey: 'mh.nav.servicesAndTunnels' },
       },
       {
         path: 'alerts',
         name: 'alerts-shortcut',
-        component: routeLoaders.alerts,
+        component: useDesktopPageShells ? desktopPages.alerts : routeLoaders.alerts,
         meta: { offlineLocal: true, titleKey: 'mh.alerts.title' },
       },
       {
@@ -564,6 +640,9 @@ router.beforeEach((to) => {
   if (isDesktop && (to.fullPath === '/' || to.fullPath === '')) {
     return { name: 'desktop-overview' }
   }
+  if (isDesktop && to.name === 'desktop-game-boost' && !isDesktopGameBoostSupported()) {
+    return { name: 'vpn-shortcut' }
+  }
   const desktopOfflineAllowed = isDesktop && Boolean(to.meta.offlineLocal)
   if (to.meta.auth && !signedIn && !desktopOfflineAllowed) {
     if (to.fullPath === '/' || to.fullPath === '') {
@@ -608,7 +687,7 @@ router.beforeEach((to) => {
   }
 })
 
-router.beforeEach(async (to, from) => {
+router.beforeEach((to, from) => {
   const personal = ['my-devices', 'device-shares', 'shared-remote', 'device-login'].includes(String(to.name))
   const view = currentPlatformView()
   const auth = useAuthStore()
@@ -619,93 +698,18 @@ router.beforeEach(async (to, from) => {
     if (to.name === 'my-devices' && (to.query.platform === '1' || auth.platformAccess?.trusted_workspace === true)) {
       return { name: 'devices', params: { tenantId: view.tenantId } }
     }
-    await auth.exitPlatform(sanitizeRedirect(to.fullPath) ?? '/my-devices')
-    return false
+    return auth.exitPlatform(sanitizeRedirect(to.fullPath) ?? '/my-devices').then(() => false)
   }
   if (!to.meta.auth) return
   if ((isDesktopBuild || isTauriRuntime()) && to.meta.offlineLocal) return
+
   const hint = !view && !from.name && !personal && to.query.platform !== '1' ? platformHistoryHint() : null
-
-  const ensureAuthAndPlatform = async () => {
-    if (!auth.user) await auth.fetchMe()
-    if (!auth.user) return false
-    if (hint) await auth.restorePlatform(hint)
-    if (!auth.platformAccess) await auth.refreshPlatformAccess()
-    return true
-  }
-
-  const resolveDefaultTenantId = async (): Promise<string | null> => {
-    const tenantStore = useTenantStore()
-    if (tenantStore.current?.id) return tenantStore.current.id
-    if (auth.platformAccess?.tenant_id && auth.isSuperAdminWorkspace) {
-      return auth.platformAccess.tenant_id
-    }
-    if (tenantStore.tenants.length === 0) {
-      try {
-        await tenantStore.fetchTenants()
-      } catch {
-        return null
-      }
-    }
-    return tenantStore.current?.id || tenantStore.tenants[0]?.id || null
-  }
-
-  // Parallelize `/tenant` fetch with `ensureAuthAndPlatform()` ONLY when the
-  // workspace view cannot auto-switch into Super-Admin (`!superAdminBuild` or
-  // `platformAccess` already resolved). Otherwise await `ensureAuthAndPlatform()`
-  // first so `trusted_workspace` activates `selectPlatformView()` BEFORE `GET /tenant`.
-  const ensureAuthAndResolveTenant = async (): Promise<string | null> => {
-    const tenantStore = useTenantStore()
-    const canParallelFetchTenants =
-      (!superAdminBuild || Boolean(auth.platformAccess)) &&
-      !tenantStore.current?.id &&
-      tenantStore.tenants.length === 0
-    const tenantsKickoff = canParallelFetchTenants
-      ? tenantStore.fetchTenants().catch(() => null)
-      : null
-    await ensureAuthAndPlatform()
-    if (auth.isSuperAdminWorkspace && auth.platformAccess?.tenant_id) {
-      return auth.platformAccess.tenant_id
-    }
-    if (tenantsKickoff) await tenantsKickoff
-    if (!tenantStore.current?.id && tenantStore.tenants.length === 0) {
-      try {
-        await tenantStore.fetchTenants()
-      } catch {
-        return null
-      }
-    }
-    return tenantStore.current?.id || tenantStore.tenants[0]?.id || null
-  }
-
-  // Route `/device-shares` cleanly into the dedicated unified Sharing & Invitations
-  // module (`/tenant/:tid/sharing`, preserving `?direction=sent|received`, `share_device`,
-  // `invite`, and `desktop=1`). Route `/my-devices` (when not `?desktop=1`) to Devices.
-  if (to.name === 'device-shares') {
-    const tid = await ensureAuthAndResolveTenant()
-    if (tid) {
-      return { name: 'sharing', params: { tenantId: tid }, query: to.query, hash: to.hash }
-    }
-    return
-  }
-  if (to.name === 'my-devices' && to.query.desktop !== '1') {
-    const tid = await ensureAuthAndResolveTenant()
-    if (tid) {
-      return { name: 'devices', params: { tenantId: tid }, query: to.query, hash: to.hash }
-    }
-    return
-  }
-
-  // Keep the organization picker reachable from the app's Home link.
-  if (to.name === 'dashboard' && !hint &&
-    (!from.name || from.meta.guest || from.name === 'native-session-complete' || to.query.platform === '1')) {
-    const tid = await ensureAuthAndResolveTenant()
-    if (tid) {
-      return { name: 'devices', params: { tenantId: tid }, query: to.query, hash: to.hash }
-    }
-    return { name: 'my-devices', query: to.query, hash: to.hash }
-  }
-
+  const isDeviceSharesRedirect = to.name === 'device-shares'
+  const isMyDevicesRedirect = to.name === 'my-devices' && to.query.desktop !== '1'
+  const isDashboardRedirect =
+    to.name === 'dashboard' &&
+    !hint &&
+    (!from.name || from.meta.guest || from.name === 'native-session-complete' || to.query.platform === '1')
   const isTenantAdminRoute =
     to.name === 'admin-members' ||
     to.name === 'admin-settings' ||
@@ -717,29 +721,113 @@ router.beforeEach(async (to, from) => {
     to.name === 'account-approval' ||
     to.name === 'observability'
 
-  if (!hint && !operatorPage && !isTenantAdminRoute) return
-  const authed = await ensureAuthAndPlatform()
-  if (!authed) return { name: 'my-devices' }
+  if (!isDeviceSharesRedirect && !isMyDevicesRedirect && !isDashboardRedirect && !hint && !operatorPage && !isTenantAdminRoute) {
+    return
+  }
 
-  if (operatorPage) {
-    if (!auth.isSuperAdminWorkspace) {
-      const tid = await resolveDefaultTenantId()
+  return (async () => {
+    const ensureAuthAndPlatform = async () => {
+      if (!auth.user) await auth.fetchMe()
+      if (!auth.user) return false
+      if (hint) await auth.restorePlatform(hint)
+      if (!auth.platformAccess) await auth.refreshPlatformAccess()
+      return true
+    }
+
+    const resolveDefaultTenantId = async (): Promise<string | null> => {
+      const tenantStore = useTenantStore()
+      if (tenantStore.current?.id) return tenantStore.current.id
+      if (auth.platformAccess?.tenant_id && auth.isSuperAdminWorkspace) {
+        return auth.platformAccess.tenant_id
+      }
+      if (tenantStore.tenants.length === 0) {
+        try {
+          await tenantStore.fetchTenants()
+        } catch {
+          return null
+        }
+      }
+      return tenantStore.current?.id || tenantStore.tenants[0]?.id || null
+    }
+
+    // Parallelize `/tenant` fetch with `ensureAuthAndPlatform()` ONLY when the
+    // workspace view cannot auto-switch into Super-Admin (`!superAdminBuild` or
+    // `platformAccess` already resolved). Otherwise await `ensureAuthAndPlatform()`
+    // first so `trusted_workspace` activates `selectPlatformView()` BEFORE `GET /tenant`.
+    const ensureAuthAndResolveTenant = async (): Promise<string | null> => {
+      const tenantStore = useTenantStore()
+      const canParallelFetchTenants =
+        (!superAdminBuild || Boolean(auth.platformAccess)) &&
+        !tenantStore.current?.id &&
+        tenantStore.tenants.length === 0
+      const tenantsKickoff = canParallelFetchTenants
+        ? tenantStore.fetchTenants().catch(() => null)
+        : null
+      await ensureAuthAndPlatform()
+      if (auth.isSuperAdminWorkspace && auth.platformAccess?.tenant_id) {
+        return auth.platformAccess.tenant_id
+      }
+      if (tenantsKickoff) await tenantsKickoff
+      if (!tenantStore.current?.id && tenantStore.tenants.length === 0) {
+        try {
+          await tenantStore.fetchTenants()
+        } catch {
+          return null
+        }
+      }
+      return tenantStore.current?.id || tenantStore.tenants[0]?.id || null
+    }
+
+    // Route `/device-shares` cleanly into the dedicated unified Sharing & Invitations
+    // module (`/tenant/:tid/sharing`, preserving `?direction=sent|received`, `share_device`,
+    // `invite`, and `desktop=1`). Route `/my-devices` (when not `?desktop=1`) to Devices.
+    if (isDeviceSharesRedirect) {
+      const tid = await ensureAuthAndResolveTenant()
+      if (tid) {
+        return { name: 'sharing', params: { tenantId: tid }, query: to.query, hash: to.hash }
+      }
+      return
+    }
+    if (isMyDevicesRedirect) {
+      const tid = await ensureAuthAndResolveTenant()
+      if (tid) {
+        return { name: 'devices', params: { tenantId: tid }, query: to.query, hash: to.hash }
+      }
+      return
+    }
+
+    // Keep the organization picker reachable from the app's Home link.
+    if (isDashboardRedirect) {
+      const tid = await ensureAuthAndResolveTenant()
+      if (tid) {
+        return { name: 'devices', params: { tenantId: tid }, query: to.query, hash: to.hash }
+      }
+      return { name: 'my-devices', query: to.query, hash: to.hash }
+    }
+
+    const authed = await ensureAuthAndPlatform()
+    if (!authed) return { name: 'my-devices' }
+
+    if (operatorPage) {
+      if (!auth.isSuperAdminWorkspace) {
+        const tid = await resolveDefaultTenantId()
+        return tid
+          ? { name: 'devices', params: { tenantId: tid } }
+          : { name: 'my-devices' }
+      }
+      if (to.name === 'account-approval') {
+        return { name: 'platform-accounts', query: { status: 'pending' } }
+      }
+      return
+    }
+
+    if (isTenantAdminRoute && !auth.isSuperAdminWorkspace) {
+      const tid = String(to.params.tenantId || '') || (await resolveDefaultTenantId())
       return tid
         ? { name: 'devices', params: { tenantId: tid } }
         : { name: 'my-devices' }
     }
-    if (to.name === 'account-approval') {
-      return { name: 'platform-accounts', query: { status: 'pending' } }
-    }
-    return
-  }
-
-  if (isTenantAdminRoute && !auth.isSuperAdminWorkspace) {
-    const tid = String(to.params.tenantId || '') || (await resolveDefaultTenantId())
-    return tid
-      ? { name: 'devices', params: { tenantId: tid } }
-      : { name: 'my-devices' }
-  }
+  })()
 })
 
 router.afterEach((to, _from, failure) => {
@@ -764,21 +852,24 @@ router.onError(() => {
 // `to.matched` carries the parents' meta, so a `network` section child needs
 // no meta of its own. Fail-OPEN: an unanswered `/api/capabilities` gates
 // nothing (see `stores/capabilities.ts`).
-router.beforeEach(async (to) => {
+router.beforeEach((to) => {
   const wanted = to.matched.map((r) => r.meta.module).find((m): m is ModuleId => Boolean(m))
   if (!wanted) return true
   const caps = useCapabilitiesStore()
-  await caps.ready()
-  if (caps.has(wanted)) {
-    return true
+  const resolveModuleGate = () => {
+    if (caps.has(wanted)) {
+      return true
+    }
+    console.warn(
+      `[modules] route '${String(to.name)}' needs module '${wanted}', which this server does not mount`,
+    )
+    const tenantId = to.params.tenantId
+    return typeof tenantId === 'string' && tenantId !== ''
+      ? { name: 'tenant-dashboard', params: { tenantId } }
+      : { name: 'not-found' }
   }
-  console.warn(
-    `[modules] route '${String(to.name)}' needs module '${wanted}', which this server does not mount`,
-  )
-  const tenantId = to.params.tenantId
-  return typeof tenantId === 'string' && tenantId !== ''
-    ? { name: 'tenant-dashboard', params: { tenantId } }
-    : { name: 'not-found' }
+  if (caps.loaded) return resolveModuleGate()
+  return caps.ready().then(resolveModuleGate)
 })
 
 export default router

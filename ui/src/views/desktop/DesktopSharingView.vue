@@ -67,6 +67,11 @@
           </tr>
         </tbody>
       </v-table>
+      <DesktopPageLoadingShell
+        v-else-if="!initialResolved && !error"
+        compact
+        :loading-label="tr('正在加载收到的设备分享…', 'Loading shared devices…')"
+      />
       <div v-else class="text-caption text-medium-emphasis text-center py-8">
         {{ tr('暂无收到的设备分享', 'No shared devices received yet.') }}
       </div>
@@ -195,6 +200,12 @@ import { useI18n } from 'vue-i18n'
 import { fetchSwr, getCachedResource, invalidateSwrPrefix } from '@/composables/useAsyncResource'
 import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
+import {
+  normalizeDesktopInvitations,
+  type NormalizedDesktopInvitation,
+  type RawDesktopInvitationsPayload,
+} from '@/utils/desktopInvitations'
 
 defineOptions({ name: 'DesktopSharingView' })
 
@@ -231,7 +242,7 @@ const error = ref('')
 const received = ref<DesktopShareRow[]>([])
 const sent = ref<DesktopShareRow[]>([])
 const owned = ref<Array<{ id: string; name: string; display_name?: string }>>([])
-const invitations = ref<Array<{ id: string; org_name?: string; features?: string }>>([])
+const invitations = ref<NormalizedDesktopInvitation[]>([])
 
 const shareForm = reactive({
   deviceId: '',
@@ -256,15 +267,15 @@ function hydrateFromCache(): boolean {
   const rx = getCachedResource<{ items?: DesktopShareRow[] }>(KEY_RECEIVED)
   const tx = getCachedResource<{ items?: DesktopShareRow[] }>(KEY_SENT)
   const ow = getCachedResource<{ items?: Array<{ id: string; name: string; display_name?: string }> }>(KEY_OWNED)
-  const inv = getCachedResource<{ grants?: Array<{ id: string; org_name?: string; features?: string }> } | null>(KEY_INVITES)
+  const inv = getCachedResource<RawDesktopInvitationsPayload | null>(KEY_INVITES)
   if (rx) received.value = rx.items ?? []
   if (tx) sent.value = tx.items ?? []
   if (ow) owned.value = ow.items ?? []
-  if (inv) invitations.value = inv.grants ?? []
+  if (inv) invitations.value = normalizeDesktopInvitations(inv)
   return Boolean(rx || tx || ow || inv)
 }
 
-hydrateFromCache()
+const initialResolved = ref(hydrateFromCache())
 
 function resetForAccountChange() {
   loadSeq += 1
@@ -273,6 +284,7 @@ function resetForAccountChange() {
   sent.value = []
   owned.value = []
   invitations.value = []
+  initialResolved.value = false
   shareForm.deviceId = ''
   shareForm.recipient = ''
   shareForm.desktopView = true
@@ -305,7 +317,7 @@ async function loadAll(opts: { force?: boolean; silent?: boolean } = {}) {
     ),
     fetchSwr(
       KEY_INVITES,
-      () => invokeDesktop<{ grants?: Array<{ id: string; org_name?: string; features?: string }> } | null>('cmd_invitations'),
+      () => invokeDesktop<RawDesktopInvitationsPayload | null>('cmd_invitations'),
       swrOpts,
     ),
   ])
@@ -313,7 +325,8 @@ async function loadAll(opts: { force?: boolean; silent?: boolean } = {}) {
   if (rx.status === 'fulfilled') received.value = rx.value?.items ?? []
   if (tx.status === 'fulfilled') sent.value = tx.value?.items ?? []
   if (ow.status === 'fulfilled') owned.value = ow.value?.items ?? []
-  if (inv.status === 'fulfilled') invitations.value = inv.value?.grants ?? []
+  if (inv.status === 'fulfilled') invitations.value = normalizeDesktopInvitations(inv.value)
+  initialResolved.value = true
   dirty = false
   loading.value = false
 }
@@ -378,9 +391,11 @@ async function revokeShare(s: DesktopShareRow) {
 }
 
 async function leaveInvite(inviteId: string) {
+  const cleanId = inviteId.trim()
+  if (!cleanId) return
   const startEpoch = contextEpoch.value
   try {
-    await invokeDesktop('cmd_leave', { inviteId })
+    await invokeDesktop('cmd_leave', { inviteId: cleanId })
     if (contextEpoch.value !== startEpoch) return
     notice.value = tr('已退出临时协助授权', 'Left temporary invitation')
     invalidateSwrPrefix('desktop:sharing:')
@@ -406,11 +421,13 @@ onActivate(() => {
   if (!hasBeenDeactivated) return
   const force = dirty
   dirty = false
-  hydrateFromCache()
   cancelPendingActivateRefresh()
+  // Retain mounted lists for Frame 1; hydrate SWR cache and revalidate after paint.
   cancelActivateRefresh = scheduleAfterPaint(() => {
     cancelActivateRefresh = null
-    if (isActive.value) void loadAll({ force, silent: true })
+    if (!isActive.value) return
+    if (hydrateFromCache()) initialResolved.value = true
+    void loadAll({ force, silent: true })
   })
 })
 
@@ -420,7 +437,8 @@ onDeactivate(() => {
 })
 
 onMounted(() => {
-  const warm = hydrateFromCache()
+  const warm = initialResolved.value || hydrateFromCache()
+  if (warm) initialResolved.value = true
   void loadAll({ silent: warm })
 })
 

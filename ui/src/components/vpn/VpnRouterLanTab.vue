@@ -2,6 +2,8 @@
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <!--
   M4 Router LAN Per-MAC / IP Policy & Read-Only ShellCrash Migration Preview.
+  Wire contract matches `meshharbor_vpn_core::router_lan_policy::LanClientRule`:
+    { mac, ip, label, kind, action: { type: 'proxy'|'direct'|'group'|'game_nat_a', ... }, enabled }
   Wired to:
   - GET  /api/local/router/lan-policy
   - PUT  /api/local/router/lan-policy
@@ -59,20 +61,20 @@
         {{ notice }}
       </v-alert>
 
-      <!-- Add LAN Client Rule Form -->
+      <!-- Add LAN Client Rule Form (Rust LanClientRule schema) -->
       <v-row dense class="mb-3">
-        <v-col cols="12" sm="3">
+        <v-col cols="12" sm="6" md="2">
           <v-text-field
             v-model="draft.label"
             density="compact"
             variant="outlined"
             hide-details
             :label="t('mh.vpn.routerLan.colLabel')"
-            placeholder="Living Room Apple TV"
+            placeholder="Living Room PS5"
             data-testid="router-lan-draft-label"
           />
         </v-col>
-        <v-col cols="12" sm="3">
+        <v-col cols="12" sm="6" md="2">
           <v-text-field
             v-model="draft.mac"
             density="compact"
@@ -84,22 +86,35 @@
             data-testid="router-lan-draft-mac"
           />
         </v-col>
-        <v-col cols="12" sm="3">
+        <v-col cols="12" sm="6" md="2">
           <v-text-field
-            v-model="draft.ip_cidr"
+            v-model="draft.ip"
             density="compact"
             variant="outlined"
             hide-details
             class="mh-mono"
             :label="t('mh.vpn.routerLan.colIpCidr')"
-            placeholder="192.168.1.50/32"
+            placeholder="192.168.1.50"
             data-testid="router-lan-draft-ip"
           />
         </v-col>
-        <v-col cols="12" sm="2">
+        <v-col cols="12" sm="6" md="2">
           <v-select
-            v-model="draft.policy"
-            :items="policyChoices"
+            v-model="draft.kind"
+            :items="deviceKindChoices"
+            item-title="title"
+            item-value="value"
+            density="compact"
+            variant="outlined"
+            hide-details
+            :label="isZh ? '设备类型' : 'Device Kind'"
+            data-testid="router-lan-draft-kind"
+          />
+        </v-col>
+        <v-col cols="12" sm="6" md="2">
+          <v-select
+            v-model="draft.actionType"
+            :items="actionChoices"
             item-title="title"
             item-value="value"
             density="compact"
@@ -109,7 +124,31 @@
             data-testid="router-lan-draft-policy"
           />
         </v-col>
-        <v-col cols="12" sm="1" class="d-flex align-center">
+        <v-col v-if="draft.actionType === 'group'" cols="12" sm="6" md="1">
+          <v-text-field
+            v-model="draft.groupName"
+            density="compact"
+            variant="outlined"
+            hide-details
+            :label="isZh ? '策略组' : 'Group'"
+            placeholder="Proxy"
+            data-testid="router-lan-draft-group"
+          />
+        </v-col>
+        <v-col v-else-if="draft.actionType === 'game_nat_a'" cols="12" sm="6" md="1">
+          <v-select
+            v-model="draft.gameRegion"
+            :items="gameRegionChoices"
+            item-title="title"
+            item-value="value"
+            density="compact"
+            variant="outlined"
+            hide-details
+            :label="isZh ? '区服' : 'Region'"
+            data-testid="router-lan-draft-region"
+          />
+        </v-col>
+        <v-col cols="12" sm="6" :md="draft.actionType === 'group' || draft.actionType === 'game_nat_a' ? 1 : 2" class="d-flex align-center">
           <v-btn
             block
             size="small"
@@ -128,6 +167,7 @@
         <thead>
           <tr>
             <th>{{ t('mh.vpn.routerLan.colLabel') }}</th>
+            <th>{{ isZh ? '类型' : 'Kind' }}</th>
             <th>{{ t('mh.vpn.routerLan.colMac') }}</th>
             <th>{{ t('mh.vpn.routerLan.colIpCidr') }}</th>
             <th>{{ t('mh.vpn.routerLan.colPolicy') }}</th>
@@ -136,13 +176,18 @@
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(rule, idx) in rules" :key="rule.id || idx" :data-testid="`router-lan-rule-${idx}`">
+          <tr v-for="(rule, idx) in rules" :key="`${rule.mac}-${idx}`" :data-testid="`router-lan-rule-${idx}`">
             <td class="text-body-2">{{ rule.label || '—' }}</td>
+            <td>
+              <v-chip size="x-small" variant="outlined">
+                {{ kindLabel(rule.kind) }}
+              </v-chip>
+            </td>
             <td class="mh-mono text-caption">{{ rule.mac || '—' }}</td>
-            <td class="mh-mono text-caption">{{ rule.ip_cidr || '—' }}</td>
+            <td class="mh-mono text-caption">{{ rule.ip || '—' }}</td>
             <td>
               <v-chip size="x-small" variant="tonal" color="primary">
-                {{ policyLabel(rule.policy) }}
+                {{ actionLabel(rule.action) }}
               </v-chip>
             </td>
             <td>
@@ -305,13 +350,17 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   getPlatformAdapter,
-  type LanClientPolicyAction,
   type LanClientRule,
+  type LanDeviceKind,
+  type LanPolicyAction,
   type RouterLanPolicyResponse,
   type ShellCrashMigrationPreview,
 } from '@/platform'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const isZh = computed(() => String(locale.value).startsWith('zh'))
+
+const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i
 
 const loadingPolicy = ref(false)
 const savingPolicy = ref(false)
@@ -329,46 +378,194 @@ const policyMeta = ref<Pick<RouterLanPolicyResponse, 'full_cone_supported' | 'na
 const draft = reactive({
   label: '',
   mac: '',
-  ip_cidr: '',
-  policy: 'vpn' as LanClientPolicyAction,
+  ip: '',
+  kind: 'pc' as LanDeviceKind,
+  actionType: 'proxy' as LanPolicyAction['type'],
+  groupName: '',
+  gameRegion: 'auto',
 })
 
 const othersYamlOverride = ref('')
 const rulesYamlOverride = ref('')
 const preview = ref<ShellCrashMigrationPreview | null>(null)
 
-const policyChoices = computed<Array<{ value: LanClientPolicyAction; title: string }>>(() => [
-  { value: 'vpn', title: t('mh.vpn.routerLan.policies.vpn') },
+const deviceKindChoices = computed<Array<{ value: LanDeviceKind; title: string }>>(() => [
+  { value: 'pc', title: 'PC' },
+  { value: 'phone', title: isZh.value ? '手机' : 'Phone' },
+  { value: 'tv', title: isZh.value ? '电视 / 盒子' : 'TV' },
+  { value: 'ps5', title: 'PS5' },
+  { value: 'switch', title: 'Switch' },
+  { value: 'xbox', title: 'Xbox' },
+  { value: 'steam_deck', title: 'Steam Deck' },
+  { value: 'iot', title: 'IoT' },
+  { value: 'other', title: isZh.value ? '其他' : 'Other' },
+])
+
+const actionChoices = computed<Array<{ value: LanPolicyAction['type']; title: string }>>(() => [
+  { value: 'proxy', title: t('mh.vpn.routerLan.policies.vpn') },
   { value: 'direct', title: t('mh.vpn.routerLan.policies.direct') },
-  { value: 'game_boost', title: t('mh.vpn.routerLan.policies.game_boost') },
-  { value: 'block', title: t('mh.vpn.routerLan.policies.block') },
+  { value: 'group', title: isZh.value ? '指定策略组' : 'Policy Group' },
+  { value: 'game_nat_a', title: t('mh.vpn.routerLan.policies.game_boost') },
+])
+
+const gameRegionChoices = computed(() => [
+  { value: 'auto', title: isZh.value ? '自动' : 'Auto' },
+  { value: 'hk', title: 'HK' },
+  { value: 'jp', title: 'JP' },
+  { value: 'sg', title: 'SG' },
+  { value: 'us_west', title: 'US-W' },
+  { value: 'eu', title: 'EU' },
 ])
 
 const activeRuleCount = computed(() => rules.value.filter((r) => r.enabled).length)
-const canAddRule = computed(() => Boolean(draft.mac.trim() || draft.ip_cidr.trim()))
+const canAddRule = computed(() => {
+  const macOk = MAC_RE.test(normalizeMacInput(draft.mac))
+  if (!macOk) return false
+  if (draft.actionType === 'group' && !draft.groupName.trim()) return false
+  return true
+})
 const previewJson = computed(() => (preview.value ? JSON.stringify(preview.value, null, 2) : ''))
 
-function policyLabel(action: string): string {
-  const found = policyChoices.value.find((c) => c.value === action)
-  return found ? found.title : action
+function normalizeMacInput(raw?: string | null): string {
+  return String(raw ?? '').trim().replace(/-/g, ':').toLowerCase()
+}
+
+function normalizeBareIp(raw?: string | null): string | null {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return null
+  // Rust `validate_lan_ip` expects a bare `IpAddr`, never `/32` or `/128` CIDR suffix.
+  const bare = trimmed.replace(/\/(?:32|128)$/, '')
+  return bare || null
+}
+
+function normalizeKind(raw?: string | null): LanDeviceKind {
+  const s = String(raw ?? '').trim().toLowerCase()
+  if (
+    s === 'phone' ||
+    s === 'tv' ||
+    s === 'ps5' ||
+    s === 'switch' ||
+    s === 'xbox' ||
+    s === 'steam_deck' ||
+    s === 'pc' ||
+    s === 'iot' ||
+    s === 'other'
+  ) {
+    return s
+  }
+  if (s === 'console') return 'ps5'
+  return 'other'
+}
+
+/**
+ * Normalize either canonical Rust `LanClientRule` or legacy `{ policy, ip_cidr }` entries into
+ * the strict Rust `LanClientRule` shape so read/write never triggers HTTP 400.
+ */
+function normalizeIncomingRule(raw: unknown): LanClientRule | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  const mac = normalizeMacInput(typeof r.mac === 'string' ? r.mac : '')
+  if (!mac) return null
+  const ip = normalizeBareIp(
+    typeof r.ip === 'string' ? r.ip : typeof r.ip_cidr === 'string' ? r.ip_cidr : null,
+  )
+  const label = (typeof r.label === 'string' && r.label.trim()) || mac
+  const kind = normalizeKind(typeof r.kind === 'string' ? r.kind : null)
+  const enabled = r.enabled !== false
+
+  let action: LanPolicyAction = { type: 'proxy' }
+  if (r.action && typeof r.action === 'object') {
+    const a = r.action as Record<string, unknown>
+    const tpe = String(a.type ?? '').trim().toLowerCase()
+    if (tpe === 'direct') {
+      action = { type: 'direct' }
+    } else if (tpe === 'group') {
+      const name = String(a.name ?? a.group ?? '').trim()
+      action = name ? { type: 'group', name } : { type: 'proxy' }
+    } else if (tpe === 'game_nat_a') {
+      const region = String(a.region ?? 'auto').trim() || 'auto'
+      const target =
+        typeof a.target_proxy === 'string' && a.target_proxy.trim()
+          ? a.target_proxy.trim()
+          : typeof a.exit === 'string' && a.exit.trim()
+            ? a.exit.trim()
+            : null
+      action = target ? { type: 'game_nat_a', region, target_proxy: target } : { type: 'game_nat_a', region }
+    } else {
+      action = { type: 'proxy' }
+    }
+  } else if (typeof r.policy === 'string') {
+    const p = r.policy.trim().toLowerCase()
+    if (p === 'direct') action = { type: 'direct' }
+    else if (p === 'game_boost' || p === 'game_nat_a') action = { type: 'game_nat_a', region: 'auto' }
+    else action = { type: 'proxy' }
+  }
+
+  return { mac, ip, label, kind, action, enabled }
+}
+
+function toWireRule(rule: LanClientRule): LanClientRule {
+  const wire: LanClientRule = {
+    mac: normalizeMacInput(rule.mac),
+    label: (rule.label || rule.mac).trim(),
+    kind: normalizeKind(rule.kind),
+    action: rule.action,
+    enabled: Boolean(rule.enabled),
+  }
+  const bareIp = normalizeBareIp(rule.ip)
+  if (bareIp) wire.ip = bareIp
+  return wire
+}
+
+function kindLabel(kind: LanDeviceKind): string {
+  return deviceKindChoices.value.find((k) => k.value === kind)?.title ?? kind
+}
+
+function actionLabel(action: LanPolicyAction): string {
+  if (action.type === 'group') {
+    return `${isZh.value ? '策略组' : 'Group'}: ${action.name}`
+  }
+  if (action.type === 'game_nat_a') {
+    const suffix = action.target_proxy || action.region.toUpperCase()
+    return `${t('mh.vpn.routerLan.policies.game_boost')} (${suffix})`
+  }
+  const found = actionChoices.value.find((c) => c.value === action.type)
+  return found ? found.title : action.type
 }
 
 function addRule() {
-  if (!canAddRule.value) return
-  rules.value = [
-    ...rules.value,
-    {
-      id: `lan-${Date.now()}-${rules.value.length}`,
-      label: draft.label.trim() || draft.mac.trim() || draft.ip_cidr.trim(),
-      mac: draft.mac.trim() || null,
-      ip_cidr: draft.ip_cidr.trim() || null,
-      policy: draft.policy,
-      enabled: true,
-    },
-  ]
+  const mac = normalizeMacInput(draft.mac)
+  if (!MAC_RE.test(mac)) {
+    error.value = isZh.value
+      ? '请输入有效的 MAC 地址（例如 aa:bb:cc:dd:ee:ff）'
+      : 'Enter a valid MAC address (e.g. aa:bb:cc:dd:ee:ff)'
+    return
+  }
+  error.value = ''
+  let action: LanPolicyAction
+  if (draft.actionType === 'direct') {
+    action = { type: 'direct' }
+  } else if (draft.actionType === 'group') {
+    action = { type: 'group', name: draft.groupName.trim() }
+  } else if (draft.actionType === 'game_nat_a') {
+    action = { type: 'game_nat_a', region: draft.gameRegion || 'auto' }
+  } else {
+    action = { type: 'proxy' }
+  }
+
+  const nextRule: LanClientRule = {
+    mac,
+    ip: normalizeBareIp(draft.ip),
+    label: draft.label.trim() || mac,
+    kind: draft.kind,
+    action,
+    enabled: true,
+  }
+  rules.value = [...rules.value, nextRule]
   draft.label = ''
   draft.mac = ''
-  draft.ip_cidr = ''
+  draft.ip = ''
+  draft.groupName = ''
 }
 
 function removeRule(idx: number) {
@@ -382,7 +579,9 @@ async function loadLanPolicy() {
   error.value = ''
   try {
     const res = await fn()
-    rules.value = Array.isArray(res.rules) ? res.rules.map((r) => ({ ...r })) : []
+    rules.value = Array.isArray(res.rules)
+      ? res.rules.map(normalizeIncomingRule).filter((r): r is LanClientRule => r !== null)
+      : []
     policyMeta.value = {
       full_cone_supported: Boolean(res.full_cone_supported),
       nat_cone_mode: res.nat_cone_mode || 'persistent_snat_fallback',
@@ -402,8 +601,11 @@ async function saveLanPolicy() {
   error.value = ''
   notice.value = ''
   try {
-    const res = await fn(rules.value)
-    rules.value = Array.isArray(res.rules) ? res.rules.map((r) => ({ ...r })) : rules.value
+    const wireRules = rules.value.map(toWireRule)
+    const res = await fn(wireRules)
+    rules.value = Array.isArray(res.rules)
+      ? res.rules.map(normalizeIncomingRule).filter((r): r is LanClientRule => r !== null)
+      : wireRules
     policyMeta.value = {
       full_cone_supported: Boolean(res.full_cone_supported),
       nat_cone_mode: res.nat_cone_mode || policyMeta.value.nat_cone_mode,

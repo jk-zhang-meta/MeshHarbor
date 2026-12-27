@@ -322,15 +322,15 @@ function fmtRelative(iso: string): string {
   display: flex;
   gap: 8px;
   padding: 1px 4px;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.03);
+  border-bottom: 1px solid var(--mh-hairline);
   white-space: pre-wrap;
   word-break: break-word;
 }
 .log-line:hover {
-  background-color: rgba(0, 0, 0, 0.04);
+  background-color: rgba(var(--v-theme-on-surface), 0.05);
 }
 .log-ts {
-  color: #888;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   flex: 0 0 auto;
   white-space: nowrap;
 }
@@ -342,7 +342,7 @@ function fmtRelative(iso: string): string {
 .log-target {
   flex: 0 0 auto;
   width: 110px;
-  color: #6c6e80;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

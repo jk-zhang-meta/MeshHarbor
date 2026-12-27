@@ -3,33 +3,34 @@
 <template>
   <v-container fluid class="pa-3 pa-md-5" data-testid="web-game-boost-view">
     <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-4">
-      <div class="d-flex align-center ga-3 min-width-0">
-        <span class="wgb-icon">
-          <v-icon size="22" color="primary">mdi-gamepad-variant-outline</v-icon>
-        </span>
-        <div class="min-width-0">
-          <div class="d-flex align-center flex-wrap ga-2">
-            <h1 class="text-h5 font-weight-semibold mb-0">
-              {{ t('mh.vpn.gameBoost.tab') }}
-            </h1>
-            <v-chip
-              v-if="selectedDevice"
-              size="x-small"
-              variant="tonal"
-              :color="selectedDevice.is_online ? 'success' : 'default'"
-            >
-              {{ selectedDevice.display_name || selectedDevice.name }}
-              · {{ selectedDevice.is_online ? (isZh ? '在线' : 'Online') : (isZh ? '离线' : 'Offline') }}
-            </v-chip>
-          </div>
-          <p class="text-caption text-medium-emphasis mt-1 mb-0">
-            {{
-              isZh
-                ? '独立于日常 VPN，查看并管理指定设备的游戏接入入口、锁定区服出口与抗丢包策略。'
-                : 'Inspect and configure independent game entry, pinned exit, and packet-loss recovery per device.'
-            }}
-          </p>
+      <div class="min-width-0">
+        <div class="d-flex align-center flex-wrap ga-2">
+          <span class="wgb-icon">
+            <SfIcon name="game-boost" :size="17" />
+          </span>
+          <h1 class="text-h5 font-weight-semibold mb-0">
+            {{ t('mh.vpn.gameBoost.tab') }}
+          </h1>
+          <v-chip
+            v-if="selectedDevice"
+            size="x-small"
+            variant="tonal"
+            :color="selectedDevice.is_online ? 'success' : 'default'"
+          >
+            {{ selectedDevice.display_name || selectedDevice.name }}
+            <template v-if="devicePlatformBadge(selectedDevice)">
+              · {{ devicePlatformBadge(selectedDevice) }}
+            </template>
+            · {{ selectedDevice.is_online ? (isZh ? '在线' : 'Online') : (isZh ? '离线' : 'Offline') }}
+          </v-chip>
         </div>
+        <p class="text-caption text-medium-emphasis mt-1 mb-0">
+          {{
+            isZh
+              ? '独立于日常 VPN，查看并管理指定设备的游戏接入入口、锁定区服出口与抗丢包策略。'
+              : 'Inspect and configure independent game entry, pinned exit, and packet-loss recovery per device.'
+          }}
+        </p>
       </div>
 
       <div class="d-flex align-center flex-wrap ga-2">
@@ -62,7 +63,9 @@
     </v-alert>
 
     <v-card v-if="!selectedAgentId" variant="outlined" rounded="lg" class="pa-8 text-center">
-      <v-icon size="42" color="medium-emphasis" class="mb-2">mdi-gamepad-variant-outline</v-icon>
+      <div class="mb-2 d-flex justify-center text-medium-emphasis">
+        <SfIcon name="game-boost" :size="32" />
+      </div>
       <div class="text-body-2 font-weight-medium">
         {{ isZh ? '暂无可配置的设备' : 'No devices available to configure' }}
       </div>
@@ -140,6 +143,7 @@ import {
   type LocalVpnSnapshot,
   type VpnGameBoostConfig,
 } from '@/platform'
+import SfIcon from '@/components/common/SfIcon.vue'
 import VpnGameBoostTab from '@/components/vpn/VpnGameBoostTab.vue'
 
 defineOptions({ name: 'WebGameBoostView' })
@@ -168,11 +172,39 @@ let scopeGen = 0
 let loadedScopeKey = ''
 let dirtyTenant = false
 
+function deviceGameBoostRank(agent: { os?: string | null; is_online?: boolean }): number {
+  const os = String(agent.os ?? '').toLowerCase()
+  const isWinOrRouter =
+    os.includes('win') || os.includes('openwrt') || os.includes('router') || os.includes('asuswrt')
+  const onlineRank = agent.is_online ? 0 : 1
+  return (isWinOrRouter ? 0 : 2) + onlineRank
+}
+
+function devicePlatformBadge(agent: { os?: string | null }): string {
+  const os = String(agent.os ?? '').toLowerCase()
+  if (os.includes('win')) return 'Windows'
+  if (os.includes('openwrt') || os.includes('router') || os.includes('asuswrt')) {
+    return isZh.value ? '路由器' : 'Router'
+  }
+  if (os.includes('mac') || os.includes('darwin')) return 'macOS'
+  if (os.includes('linux')) return 'Linux'
+  return ''
+}
+
+const sortedAgents = computed(() =>
+  [...agentStore.agents].sort((a, b) => deviceGameBoostRank(a) - deviceGameBoostRank(b)),
+)
+
 const deviceOptions = computed(() =>
-  agentStore.agents.map((a) => ({
-    value: a.id,
-    title: `${a.display_name || a.name}${a.is_online ? '' : isZh.value ? '（离线）' : ' (Offline)'}`,
-  })),
+  sortedAgents.value.map((a) => {
+    const badge = devicePlatformBadge(a)
+    const badgePart = badge ? ` [${badge}]` : ''
+    const statusPart = a.is_online ? '' : isZh.value ? '（离线）' : ' (Offline)'
+    return {
+      value: a.id,
+      title: `${a.display_name || a.name}${badgePart}${statusPart}`,
+    }
+  }),
 )
 
 const selectedDevice = computed(
@@ -258,8 +290,8 @@ async function loadDevices() {
     if (queryId && agentStore.agents.some((a) => a.id === queryId)) {
       selectedAgentId.value = queryId
     } else if (!selectedAgentId.value || !agentStore.agents.some((a) => a.id === selectedAgentId.value)) {
-      const firstOnline = agentStore.agents.find((a) => a.is_online) ?? agentStore.agents[0]
-      selectedAgentId.value = firstOnline?.id ?? ''
+      const preferred = sortedAgents.value[0]
+      selectedAgentId.value = preferred?.id ?? ''
     }
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
@@ -376,13 +408,15 @@ onMounted(() => {
 
 <style scoped>
 .wgb-icon {
-  width: 40px;
-  height: 40px;
-  border-radius: 12px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-primary), 0.12);
+  background: rgba(var(--v-theme-on-surface), 0.045);
+  border: 1px solid var(--mh-hairline);
+  color: rgba(var(--v-theme-on-surface), 0.78);
   flex-shrink: 0;
 }
 </style>

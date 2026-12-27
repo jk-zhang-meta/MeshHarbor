@@ -6,7 +6,7 @@
     <div class="mcw-header mb-3">
       <div class="d-flex align-center flex-wrap ga-2 min-width-0">
         <span class="mcw-title-icon">
-          <v-icon size="20" color="primary">mdi-shield-lock-outline</v-icon>
+          <SfIcon name="vpn" :size="17" />
         </span>
         <h2 class="mcw-page-title mb-0">
           {{ title || (mode === 'remote' ? t('mh.vpn.devicePanel.title') : t('mh.vpn.title')) }}
@@ -99,6 +99,14 @@
       </div>
     </div>
 
+    <v-progress-linear
+      v-if="!initialResolved && loading"
+      indeterminate
+      color="primary"
+      height="2"
+      class="mb-2 rounded"
+      data-testid="mcw-initial-loading-bar"
+    />
     <v-alert v-if="error" type="error" variant="tonal" density="compact" closable class="mb-3" @click:close="error = ''">
       {{ error }}
     </v-alert>
@@ -888,8 +896,10 @@ import {
   type VpnAppRulesResponse,
   type VpnGameBoostConfig,
 } from '@/platform'
+import { vpnLatencyTier } from '@/utils/latencyTone'
 import { useAuthStore } from '@/stores/auth'
 import { usePlatformStore } from '@/stores/platform'
+import SfIcon from '@/components/common/SfIcon.vue'
 import ProxyVirtualGrid from './ProxyVirtualGrid.vue'
 import TrafficSparkCanvas from './TrafficSparkCanvas.vue'
 import ConnectionsVirtualTable from './ConnectionsVirtualTable.vue'
@@ -969,6 +979,7 @@ const proxiesSubTab = ref<'nodes' | 'profiles'>('nodes')
 const routingSubTab = ref<'rules' | 'providers' | 'app-rules'>('rules')
 const activitySubTab = ref<'connections' | 'logs'>('connections')
 const busyAction = ref<'starting' | 'stopping' | 'switching' | null>(null)
+const initialResolved = ref(false)
 const loading = ref(false)
 const savingSettings = ref(false)
 const error = ref('')
@@ -1143,6 +1154,7 @@ const runningStatusToneClass = computed(() => {
 const runningStatusLabel = computed(() => {
   if (busyAction.value === 'starting') return isZh.value ? '正在启动…' : 'Starting…'
   if (busyAction.value === 'stopping') return isZh.value ? '正在停止…' : 'Stopping…'
+  if (!initialResolved.value && loading.value) return isZh.value ? '正在同步状态…' : 'Syncing…'
   if (hasResidualSystemProxy.value) {
     return isZh.value ? '需要注意 · 系统代理仍开启' : 'Needs attention · System proxy still on'
   }
@@ -1286,9 +1298,10 @@ function formatRate(bps: number): string {
 }
 
 function rttClass(ms: number | null): string {
-  if (ms === null || ms <= 0) return 'mcw-rtt--bad'
-  if (ms < 150) return 'mcw-rtt--good'
-  if (ms < 350) return 'mcw-rtt--warn'
+  const tier = vpnLatencyTier(ms)
+  if (tier === 'good') return 'mcw-rtt--good'
+  if (tier === 'mid') return 'mcw-rtt--mid'
+  if (tier === 'warn') return 'mcw-rtt--warn'
   return 'mcw-rtt--bad'
 }
 
@@ -1467,6 +1480,9 @@ function resetScopeForKey(nextScopeKey: string, modeChanged: boolean) {
   deviceScopeGen += 1
   activeScopeKey = nextScopeKey
   snapshotLoadedScopeGen = -1
+  initialResolved.value = Boolean(
+    !isRemote.value && isTauriRuntime() && getCachedResource('desktop:vpn:snapshot'),
+  )
   inFlightRefresh = null
   lastRefreshedRemoteRaw = null
   refreshSeq += 1
@@ -1954,6 +1970,7 @@ async function refreshAll(opts?: {
         inFlightRefresh = null
       }
       if (originScopeGen === deviceScopeGen && reqSeq === refreshSeq) {
+        initialResolved.value = true
         loading.value = false
       }
     }
@@ -2747,13 +2764,15 @@ onUnmounted(() => {
   gap: 10px;
 }
 .mcw-title-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-primary), 0.12);
+  background: rgba(var(--v-theme-on-surface), 0.045);
+  border: 1px solid var(--mh-hairline);
+  color: rgba(var(--v-theme-on-surface), 0.78);
   flex-shrink: 0;
 }
 .mcw-page-title {
@@ -2769,12 +2788,12 @@ onUnmounted(() => {
   background: rgba(var(--v-theme-on-surface), 0.06);
 }
 .mcw-status-pill--on {
-  background: rgba(16, 185, 129, 0.14);
-  color: #10b981;
+  background: rgba(var(--v-theme-success), 0.14);
+  color: rgb(var(--v-theme-success));
 }
 .mcw-status-pill--warn {
-  background: rgba(245, 158, 11, 0.16);
-  color: #d97706;
+  background: rgba(var(--v-theme-warning), 0.15);
+  color: rgb(var(--v-theme-warning));
 }
 .mcw-state-note {
   display: flex;
@@ -2820,7 +2839,7 @@ onUnmounted(() => {
   transition: border-color 180ms ease-out;
 }
 .mcw-bento-card--active {
-  border-color: rgba(16, 185, 129, 0.34);
+  border-color: rgba(var(--v-theme-success), 0.36);
 }
 .mcw-card-head {
   display: flex;
@@ -2847,16 +2866,20 @@ onUnmounted(() => {
   border-radius: 999px;
 }
 .mcw-rtt--good {
-  color: #10b981;
-  background: rgba(16, 185, 129, 0.14);
+  color: rgb(var(--v-theme-success));
+  background: rgba(var(--v-theme-success), 0.14);
+}
+.mcw-rtt--mid {
+  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
+  background: rgba(var(--v-theme-info), 0.13);
 }
 .mcw-rtt--warn {
-  color: #f59e0b;
-  background: rgba(245, 158, 11, 0.14);
+  color: rgb(var(--v-theme-warning));
+  background: rgba(var(--v-theme-warning), 0.14);
 }
 .mcw-rtt--bad {
-  color: #ef4444;
-  background: rgba(239, 68, 68, 0.14);
+  color: rgb(var(--v-theme-error));
+  background: rgba(var(--v-theme-error), 0.14);
 }
 .mcw-quick-grid {
   display: grid;

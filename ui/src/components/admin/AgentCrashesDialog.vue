@@ -95,7 +95,7 @@
                     <strong>{{ t('mh.crash.pid') }}</strong> {{ c.pid }} ·
                     <strong>{{ t('mh.crash.reported') }}</strong> {{ fmtRelative(reportedAtUnix(c)) }}
                   </div>
-                  <pre class="crash-log-tail bg-grey-lighten-4 pa-2 rounded">{{
+                  <pre class="crash-log-tail pa-2 rounded">{{
                     c.logTail || t('mh.crash.noTail')
                   }}</pre>
                 </td>
@@ -249,7 +249,7 @@ function reportedAtUnix(c: AgentCrash): number {
   cursor: pointer;
 }
 .crash-row:hover {
-  background-color: rgba(0, 0, 0, 0.04);
+  background-color: rgba(var(--v-theme-on-surface), 0.05);
 }
 .crash-summary {
   max-width: 0; /* lets the cell respect table-layout truncation */
@@ -258,7 +258,7 @@ function reportedAtUnix(c: AgentCrash): number {
   white-space: nowrap;
 }
 .crash-detail-row {
-  background-color: rgba(0, 0, 0, 0.02);
+  background-color: rgba(var(--v-theme-on-surface), 0.03);
 }
 .crash-log-tail {
   font-family: ui-monospace, 'Cascadia Code', 'Consolas', monospace;
@@ -267,5 +267,8 @@ function reportedAtUnix(c: AgentCrash): number {
   word-break: break-all;
   max-height: 360px;
   overflow-y: auto;
+  background: rgb(var(--v-theme-surface-light));
+  color: rgb(var(--v-theme-on-surface));
+  border: 1px solid var(--mh-hairline);
 }
 </style>

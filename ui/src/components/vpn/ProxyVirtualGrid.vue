@@ -181,6 +181,8 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { scheduleAfterPaint } from '@/composables/useKeepAliveState'
+import { vpnLatencyTier } from '@/utils/latencyTone'
 import type { LocalVpnProxyGroup, LocalVpnProxyNode } from '@/platform'
 
 const HEADER_ROW_HEIGHT = 48
@@ -297,21 +299,43 @@ function detachResizeListeners() {
   resizeObserver = null
 }
 
+let cancelActivateMeasure: (() => void) | null = null
+let isGridActive = true
+
+function cancelPendingActivateMeasure() {
+  if (cancelActivateMeasure) {
+    cancelActivateMeasure()
+    cancelActivateMeasure = null
+  }
+}
+
 onMounted(() => {
+  isGridActive = true
   updateViewportMetrics()
   attachResizeListeners()
 })
 
 onActivated(() => {
-  attachResizeListeners()
-  updateViewportMetrics()
+  isGridActive = true
+  cancelPendingActivateMeasure()
+  // Retain prior measuredHeight/measuredColumns for Frame 1; re-measure after paint.
+  cancelActivateMeasure = scheduleAfterPaint(() => {
+    cancelActivateMeasure = null
+    if (!isGridActive) return
+    attachResizeListeners()
+    updateViewportMetrics()
+  })
 })
 
 onDeactivated(() => {
+  isGridActive = false
+  cancelPendingActivateMeasure()
   detachResizeListeners()
 })
 
 onBeforeUnmount(() => {
+  isGridActive = false
+  cancelPendingActivateMeasure()
   detachResizeListeners()
 })
 
@@ -545,10 +569,11 @@ function formatDelay(ms?: number | null): string {
 
 function rttClass(ms?: number | null): string {
   if (ms === null || ms === undefined) return 'pvg-rtt--none'
-  if (ms <= 0) return 'pvg-rtt--bad'
-  if (ms <= 150) return 'pvg-rtt--good'
-  if (ms <= 350) return 'pvg-rtt--mid'
-  return 'pvg-rtt--warn'
+  const tier = vpnLatencyTier(ms)
+  if (tier === 'good') return 'pvg-rtt--good'
+  if (tier === 'mid') return 'pvg-rtt--mid'
+  if (tier === 'warn') return 'pvg-rtt--warn'
+  return 'pvg-rtt--bad'
 }
 
 defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows, scrollTop })
@@ -830,16 +855,16 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   flex-shrink: 0;
 }
 .pvg-rtt--good {
-  color: #16a34a;
+  color: rgb(var(--v-theme-success));
 }
 .pvg-rtt--mid {
-  color: #ca8a04;
+  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
 }
 .pvg-rtt--warn {
-  color: #ea580c;
+  color: rgb(var(--v-theme-warning));
 }
 .pvg-rtt--bad {
-  color: #dc2626;
+  color: rgb(var(--v-theme-error));
 }
 .pvg-rtt--none {
   opacity: 0.55;

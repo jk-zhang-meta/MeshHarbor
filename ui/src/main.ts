@@ -37,7 +37,7 @@ if (typeof document !== 'undefined') {
   const initialTheme = getDefaultTheme() === 'dark' ? 'dark' : 'light'
   const root = document.documentElement
   root.setAttribute('data-mh-theme', initialTheme)
-  root.style.backgroundColor = initialTheme === 'dark' ? '#0E151A' : '#F5F7F9'
+  root.style.backgroundColor = initialTheme === 'dark' ? '#141416' : '#F5F5F7'
   root.style.colorScheme = initialTheme
 }
 

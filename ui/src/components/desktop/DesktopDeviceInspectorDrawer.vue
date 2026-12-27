@@ -108,7 +108,7 @@
 
       <!-- Live Ping Result -->
       <div v-if="pingResult" class="ddi-ping-pill" data-testid="desktop-inspector-ping-result">
-        <v-icon size="15" :color="pingResult.reachable ? 'success' : 'error'">
+        <v-icon size="15" :color="inspectorPingColor">
           {{ pingResult.reachable ? 'mdi-check-circle-outline' : 'mdi-alert-circle-outline' }}
         </v-icon>
         <span class="text-caption mh-tabular">
@@ -323,6 +323,7 @@ import {
   type DesktopDeviceItem,
 } from '@/composables/useDesktopContext'
 import { formatDisplayVersion } from '@/utils/format'
+import { meshLatencyTier } from '@/utils/latencyTone'
 
 const props = defineProps<{
   modelValue: boolean
@@ -342,6 +343,15 @@ const notice = ref('')
 const error = ref('')
 const copiedKey = ref('')
 const pingResult = ref<{ reachable?: boolean; rtt_ms?: number; path?: string } | null>(null)
+const inspectorPingColor = computed(() => {
+  if (!pingResult.value) return 'medium-emphasis'
+  if (!pingResult.value.reachable) return 'error'
+  const tier = meshLatencyTier(pingResult.value.rtt_ms)
+  if (tier === 'good') return 'success'
+  if (tier === 'mid') return 'info'
+  if (tier === 'warn') return 'warning'
+  return 'success'
+})
 const localTags = ref<string[]>([])
 const draftTag = ref('')
 const pendingPowerAction = ref<'sleep' | 'reboot' | 'shutdown' | null>(null)

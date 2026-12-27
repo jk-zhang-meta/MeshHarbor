@@ -105,7 +105,7 @@
       <div class="dov-kpi-card">
         <div class="dov-kpi-head">
           <span class="dov-kpi-label">{{ tr('管理服务器', 'Management Server') }}</span>
-          <v-icon size="17" :color="controlOnline ? 'success' : 'medium-emphasis'">mdi-cloud-check-outline</v-icon>
+          <SfIcon name="cloud" :size="16" :class="controlOnline ? 'text-success' : 'text-medium-emphasis'" />
         </div>
         <div class="dov-kpi-val">
           {{ controlOnline ? tr('已连接', 'Connected') : tr('未连接', 'Offline') }}
@@ -118,7 +118,7 @@
       <div class="dov-kpi-card">
         <div class="dov-kpi-head">
           <span class="dov-kpi-label">{{ tr('我的设备网络', 'My Device Network') }}</span>
-          <v-icon size="17" :color="overlayIp ? 'primary' : 'medium-emphasis'">mdi-lan-connect</v-icon>
+          <SfIcon name="mesh" :size="16" :class="overlayIp ? 'text-primary' : 'text-medium-emphasis'" />
         </div>
         <div class="dov-kpi-val mh-mono">
           {{ overlayIp || tr('未激活', 'Inactive') }}
@@ -131,7 +131,7 @@
       <router-link to="/vpn" class="dov-kpi-card dov-kpi-card--link">
         <div class="dov-kpi-head">
           <span class="dov-kpi-label">{{ t('nav.vpn') }}</span>
-          <v-icon size="17" :color="vpnSnap?.running ? 'success' : 'medium-emphasis'">mdi-shield-lock-outline</v-icon>
+          <SfIcon name="vpn" :size="16" :class="vpnSnap?.running ? 'text-success' : 'text-medium-emphasis'" />
         </div>
         <div class="dov-kpi-val">
           {{ vpnSummaryHeadline }}
@@ -144,7 +144,7 @@
       <router-link to="/devices" class="dov-kpi-card dov-kpi-card--link">
         <div class="dov-kpi-head">
           <span class="dov-kpi-label">{{ t('mh.nav.devices') }}</span>
-          <v-icon size="17" color="primary">mdi-monitor-multiple</v-icon>
+          <SfIcon name="devices" :size="16" class="text-medium-emphasis" />
         </div>
         <div class="dov-kpi-val mh-tabular">
           {{ onlineDeviceCount }} / {{ devices.length }}
@@ -301,6 +301,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import SfIcon from '@/components/common/SfIcon.vue'
 import { fetchSwr, getCachedResource } from '@/composables/useAsyncResource'
 import { scheduleAfterPaint, useDeferredMount, useViewActive } from '@/composables/useKeepAliveState'
 import {
@@ -315,6 +316,7 @@ import {
 import { getPlatformAdapter, isTauriRuntime, type LocalVpnSnapshot } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
 import { formatDisplayVersion } from '@/utils/format'
+import { meshLatencyTier } from '@/utils/latencyTone'
 import DesktopMeshGlobeCard from '@/components/desktop/DesktopMeshGlobeCard.vue'
 import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInspectorDrawer.vue'
 
@@ -446,9 +448,11 @@ function formatOverviewPing(ms: number): string {
 }
 
 function deviceRttTone(ms: number): string {
-  if (ms < 60) return 'is-good'
-  if (ms < 150) return 'is-warn'
-  return 'is-high'
+  const tier = meshLatencyTier(ms)
+  if (tier === 'good') return 'is-good'
+  if (tier === 'mid') return 'is-mid'
+  if (tier === 'error') return 'is-error'
+  return 'is-warn'
 }
 
 function osIcon(os?: string): string {
@@ -656,8 +660,8 @@ onBeforeUnmount(() => {
   background: rgba(var(--v-theme-on-surface), 0.06);
 }
 .dov-status-pill--on {
-  background: rgba(16, 185, 129, 0.14);
-  color: #10b981;
+  background: rgba(var(--v-theme-success), 0.14);
+  color: rgb(var(--v-theme-success));
 }
 .dov-kpi-grid {
   display: grid;
@@ -796,10 +800,10 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 .dov-dev-dot.is-on {
-  background: #10b981;
+  background: rgb(var(--v-theme-success));
 }
 .dov-dev-dot.is-off {
-  background: #94a3b8;
+  background: rgba(var(--v-theme-on-surface), 0.35);
 }
 .dov-self-tag {
   font-size: 0.68rem;
@@ -817,16 +821,20 @@ onBeforeUnmount(() => {
   margin-right: 2px;
 }
 .dov-ping-tag.is-good {
-  color: #10b981;
-  background: rgba(16, 185, 129, 0.11);
+  color: rgb(var(--v-theme-success));
+  background: rgba(var(--v-theme-success), 0.12);
+}
+.dov-ping-tag.is-mid {
+  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
+  background: rgba(var(--v-theme-info), 0.12);
 }
 .dov-ping-tag.is-warn {
-  color: #d97706;
-  background: rgba(245, 158, 11, 0.12);
+  color: rgb(var(--v-theme-warning));
+  background: rgba(var(--v-theme-warning), 0.12);
 }
-.dov-ping-tag.is-high {
-  color: #ef4444;
-  background: rgba(239, 68, 68, 0.11);
+.dov-ping-tag.is-error {
+  color: rgb(var(--v-theme-error));
+  background: rgba(var(--v-theme-error), 0.12);
 }
 .dov-empty-panel {
   flex: 1;

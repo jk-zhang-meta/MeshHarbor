@@ -4444,7 +4444,7 @@ onMounted(() => {
 
   if (typeof ResizeObserver !== 'undefined' && shellEl.value) {
     ro = new ResizeObserver(() => {
-      if (isDeactivated) return
+      if (isDeactivated || activatingPostPaintPending) return
       const rect = mapHostEl.value?.getBoundingClientRect()
       // Ignore hidden 0x0 resize ticks so cached dimensions & camera survive display:none.
       if (!rect || rect.width < 10 || rect.height < 10) return
@@ -4483,9 +4483,11 @@ onMounted(() => {
 })
 
 let deactivatedStageSize = { width: 0, height: 0 }
+let activatingPostPaintPending = false
 let cancelActivateSync: (() => void) | null = null
 
 function cancelActivateSyncRaf() {
+  activatingPostPaintPending = false
   if (cancelActivateSync) {
     cancelActivateSync()
     cancelActivateSync = null
@@ -4494,7 +4496,9 @@ function cancelActivateSyncRaf() {
 
 onDeactivated(() => {
   isDeactivated = true
-  deactivatedStageSize = measureStageSize()
+  // Use already-cached stage dimensions on leave instead of forcing a synchronous
+  // layout read after KeepAlive detaches the DOM subtree.
+  deactivatedStageSize = { width: cachedStageW, height: cachedStageH }
   cancelActivateSyncRaf()
   cancelFresnelRimSync()
   if (syncCoalesceTimer !== null) {
@@ -4512,10 +4516,16 @@ onActivated(() => {
   attachGlobalListeners()
   viewportWidth.value = typeof window !== 'undefined' ? window.innerWidth : 1280
   cancelActivateSyncRaf()
+  activatingPostPaintPending = true
   const runPostPaintSync = () => {
     cancelActivateSync = null
+    activatingPostPaintPending = false
     if (isDeactivated) return
     const { width, height } = measureStageSize()
+    if (width > 0 && height > 0) {
+      cachedStageW = width
+      cachedStageH = height
+    }
     const sizeChanged =
       width > 0 &&
       height > 0 &&
@@ -5763,14 +5773,14 @@ defineExpose({
   transition: transform 160ms ease;
 }
 .mh-gv2-switch-btn.is-on .mh-gv2-switch-track {
-  background: #0a8f86;
-  border-color: #0a8f86;
+  background: rgb(var(--v-theme-primary));
+  border-color: rgb(var(--v-theme-primary));
 }
 .mh-gv2-switch-btn.is-on .mh-gv2-switch-thumb {
   transform: translateX(14px);
 }
 .mh-gv2-switch-btn:focus-visible .mh-gv2-switch-track {
-  outline: 2px solid #0a8f86;
+  outline: 2px solid rgb(var(--v-theme-primary));
   outline-offset: 2px;
 }
 .mh-gv2-pager {
@@ -5786,8 +5796,8 @@ defineExpose({
   padding: 7px 10px;
   border-radius: 7px;
   border: 0;
-  background: #0a8f86;
-  color: #ffffff;
+  background: rgb(var(--v-theme-primary));
+  color: rgb(var(--v-theme-on-primary));
   font-weight: 600;
   font-size: 12px;
   cursor: pointer;

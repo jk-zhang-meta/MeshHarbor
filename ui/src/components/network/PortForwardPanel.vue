@@ -157,6 +157,7 @@
           </tr>
         </tbody>
       </v-table>
+      <DesktopPageLoadingShell v-else-if="!initialResolved && loading" compact />
       <div v-else class="text-caption text-medium-emphasis text-center py-6">
         {{ t('mh.forwards.empty') }}
       </div>
@@ -172,6 +173,7 @@ import { fetchSwr, getCachedResource, setCachedResource } from '@/composables/us
 import { scheduleAfterPaint } from '@/composables/useKeepAliveState'
 import { getPlatformAdapter, isSuperAdminBuildEnabled, isTauriRuntime, type PortForwardItem } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 
 const FORWARDS_CACHE_KEY = 'desktop:forwards:list'
 const FORWARDS_STALE_MS = 8_000
@@ -200,6 +202,7 @@ const cachedForwards =
     ? getCachedResource<PortForwardItem[]>(FORWARDS_CACHE_KEY)
     : undefined
 const forwards = ref<PortForwardItem[]>(Array.isArray(cachedForwards) ? cachedForwards : [])
+const initialResolved = ref(Array.isArray(cachedForwards))
 const loading = ref(false)
 const creating = ref(false)
 const error = ref('')
@@ -300,6 +303,7 @@ async function loadForwards(silent = false, force = false) {
     }
   } finally {
     if (startScopeGen === scopeGen && reqSeq === loadSeq) {
+      initialResolved.value = true
       loading.value = false
     }
   }

@@ -75,11 +75,11 @@ const facts = [
   display: flex;
   align-items: center;
   padding: clamp(32px, 6vw, 88px);
-  background: #10212b;
-  color: #eef6f8;
+  background: #1c1c1e;
+  color: #f5f5f7;
 }
 .v-theme--dark .mh-auth__brand {
-  background: #0a1216;
+  background: #141416;
   border-inline-end: 1px solid var(--mh-hairline);
 }
 .mh-auth__weave {
@@ -90,23 +90,23 @@ const facts = [
 }
 .mh-auth__weave path {
   fill: none;
-  stroke: #59ded2;
+  stroke: #0a84ff;
   stroke-width: 1;
-  opacity: 0.14;
+  opacity: 0.16;
 }
 .mh-auth__weave circle {
-  fill: #59ded2;
-  opacity: 0.22;
+  fill: #0a84ff;
+  opacity: 0.24;
 }
 /* The weave fades out behind the words, so they never sit on a line. */
 .mh-auth__brand::after {
   content: '';
   position: absolute;
   inset: 0;
-  background: linear-gradient(90deg, rgba(16, 33, 43, 0.96) 0%, rgba(16, 33, 43, 0.82) 48%, rgba(16, 33, 43, 0.2) 100%);
+  background: linear-gradient(90deg, rgba(28, 28, 30, 0.96) 0%, rgba(28, 28, 30, 0.82) 48%, rgba(28, 28, 30, 0.2) 100%);
 }
 .v-theme--dark .mh-auth__brand::after {
-  background: linear-gradient(90deg, rgba(10, 18, 22, 0.96) 0%, rgba(10, 18, 22, 0.82) 48%, rgba(10, 18, 22, 0.2) 100%);
+  background: linear-gradient(90deg, rgba(20, 20, 22, 0.96) 0%, rgba(20, 20, 22, 0.82) 48%, rgba(20, 20, 22, 0.2) 100%);
 }
 .mh-auth__brand-inner {
   position: relative;

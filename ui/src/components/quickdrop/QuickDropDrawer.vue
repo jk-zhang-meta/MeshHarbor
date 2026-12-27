@@ -98,7 +98,7 @@
             density="compact"
             variant="outlined"
             divided
-            class="mb-3"
+            class="mh-segmented mb-3"
           >
             <v-btn value="file" size="small" data-testid="quickdrop-kind-file">{{ t('mh.quickDrop.kindFile') }}</v-btn>
             <v-btn value="text" size="small" data-testid="quickdrop-kind-text">{{ t('mh.quickDrop.kindText') }}</v-btn>
@@ -219,6 +219,7 @@
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { fetchSwr, setCachedResource } from '@/composables/useAsyncResource'
+import { scheduleAfterPaint } from '@/composables/useKeepAliveState'
 import {
   getPlatformAdapter,
   isTauriRuntime,
@@ -728,17 +729,32 @@ async function cancelTransfer() {
   }
 }
 
+let cancelActivateFlush: (() => void) | null = null
+
+function cancelPendingActivateFlush() {
+  if (cancelActivateFlush) {
+    cancelActivateFlush()
+    cancelActivateFlush = null
+  }
+}
+
 onActivated(() => {
   isViewActive = true
   if (bufferedProgressEvent) {
-    const pending = bufferedProgressEvent
-    bufferedProgressEvent = null
-    applyProgressPresentation(pending.transfer_id, pending.status, pending.error)
+    cancelPendingActivateFlush()
+    cancelActivateFlush = scheduleAfterPaint(() => {
+      cancelActivateFlush = null
+      if (!isViewActive || !bufferedProgressEvent) return
+      const pending = bufferedProgressEvent
+      bufferedProgressEvent = null
+      applyProgressPresentation(pending.transfer_id, pending.status, pending.error)
+    })
   }
 })
 
 onDeactivated(() => {
   isViewActive = false
+  cancelPendingActivateFlush()
 })
 
 onMounted(async () => {
@@ -766,6 +782,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   isMounted = false
+  isViewActive = false
+  cancelPendingActivateFlush()
   window.removeEventListener('mh:account-cleared', resetAccountState)
   window.removeEventListener('mh:session-ended', resetAccountState)
   // P1-08: Unmount detaches presentation listeners ONLY; store retains transfer leases!

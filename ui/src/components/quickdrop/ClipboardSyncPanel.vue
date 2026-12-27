@@ -140,6 +140,7 @@
           </template>
         </v-list-item>
       </v-list>
+      <DesktopPageLoadingShell v-else-if="!historyResolved && historyLoading" compact />
       <div v-else class="text-caption text-medium-emphasis text-center py-6">
         {{ t('mh.clipboard.historyEmpty') }}
       </div>
@@ -161,6 +162,7 @@ import {
   type ClipboardHistoryResponse,
 } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 
 const MAX_HISTORY_ITEMS = 20
 const KEY_CLIPBOARD_CONFIG = 'desktop:clipboard:config'
@@ -196,6 +198,8 @@ let historyReqSeq = 0
 const history = ref<ClipboardHistoryItem[]>(
   Array.isArray(cachedHistory?.items) ? cachedHistory.items.slice(0, MAX_HISTORY_ITEMS) : [],
 )
+const historyResolved = ref(Boolean(cachedHistory))
+const historyLoading = ref(false)
 const newExcludedApp = ref('')
 
 function formatItemMeta(item: ClipboardHistoryItem): string {
@@ -263,6 +267,7 @@ async function loadAll() {
 async function loadHistory(force = true) {
   const reqEpoch = platformStore.accountEpoch
   const seq = ++historyReqSeq
+  if (!historyResolved.value) historyLoading.value = true
   try {
     const cacheKey = isTauriRuntime() ? KEY_CLIPBOARD_HISTORY : KEY_WEB_CLIPBOARD_HISTORY
     const res = await fetchSwr(cacheKey, () => getPlatformAdapter().clipboard.getHistory(), {
@@ -275,6 +280,11 @@ async function loadHistory(force = true) {
   } catch (e) {
     if (platformStore.accountEpoch !== reqEpoch || seq !== historyReqSeq) return
     error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    if (platformStore.accountEpoch === reqEpoch && seq === historyReqSeq) {
+      historyResolved.value = true
+      historyLoading.value = false
+    }
   }
 }
 

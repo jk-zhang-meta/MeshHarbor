@@ -95,10 +95,12 @@
         class="mh-segmented"
         data-testid="desktop-gpu-tabs"
       >
-        <v-btn value="fleet" size="small" prepend-icon="mdi-expansion-card" data-testid="desktop-gpu-tab-fleet">
+        <v-btn value="fleet" size="small" data-testid="desktop-gpu-tab-fleet">
+          <template #prepend><SfIcon name="gpu" :size="14" /></template>
           {{ tr('服务器算力', 'GPU Fleet') }}
         </v-btn>
-        <v-btn value="users" size="small" prepend-icon="mdi-account-group-outline" data-testid="desktop-gpu-tab-users">
+        <v-btn value="users" size="small" data-testid="desktop-gpu-tab-users">
+          <template #prepend><SfIcon name="sharing" :size="14" /></template>
           {{ tr('用户占用统计', 'GPU Users') }}
         </v-btn>
       </v-btn-toggle>
@@ -371,6 +373,12 @@
         </section>
       </div>
 
+      <DesktopPageLoadingShell
+        v-else-if="!initialResolved && !error"
+        compact
+        :loading-label="tr('正在加载 GPU 集群状态…', 'Loading GPU fleet…')"
+      />
+
       <v-card v-else variant="outlined" rounded="lg" class="pa-8 text-center">
         <v-icon size="40" color="medium-emphasis" class="mb-2">mdi-expansion-card-variant</v-icon>
         <div class="text-body-2 font-weight-medium">
@@ -451,7 +459,9 @@ import {
   type GpuUserRow,
 } from '@/api/gpu'
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
+import SfIcon from '@/components/common/SfIcon.vue'
 import DesktopDeviceInspectorDrawer from '@/components/desktop/DesktopDeviceInspectorDrawer.vue'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 
 defineOptions({ name: 'DesktopGpuView' })
 
@@ -472,6 +482,7 @@ const usersRange = ref<GpuRange>('24h')
 const cachedFleet = getCachedResource<{ hosts?: GpuHostView[]; summary?: GpuFleetSummary }>(GPU_FLEET_CACHE_KEY)
 const hosts = ref<GpuHostView[]>(Array.isArray(cachedFleet?.hosts) ? cachedFleet.hosts : [])
 const apiSummary = ref<GpuFleetSummary | null>(cachedFleet?.summary ?? null)
+const initialResolved = ref(hosts.value.length > 0 || cachedFleet !== undefined)
 const gpuUsers = ref<GpuUserRow[]>([])
 const loading = ref(false)
 const usersLoading = ref(false)
@@ -763,8 +774,9 @@ async function loadFleet(silent = false, force = false) {
       error.value = e instanceof Error ? e.message : String(e)
     }
   } finally {
-    if (!silent && contextEpoch.value === startEpoch && reqSeq === loadSeq) {
-      loading.value = false
+    if (contextEpoch.value === startEpoch && reqSeq === loadSeq) {
+      initialResolved.value = true
+      if (!silent) loading.value = false
     }
   }
 }
@@ -814,6 +826,7 @@ watch(contextEpoch, () => {
   invalidateSwrPrefix('desktop:gpu:')
   hosts.value = []
   apiSummary.value = null
+  initialResolved.value = false
   gpuUsers.value = []
   error.value = ''
   usersError.value = ''
@@ -847,23 +860,25 @@ function stopFleetPoll() {
 onActivate(() => {
   startFleetPoll()
   if (!hasBeenDeactivated) return
-  const cached = getCachedResource<{ hosts?: GpuHostView[]; summary?: GpuFleetSummary }>(GPU_FLEET_CACHE_KEY)
-  if (cached && Array.isArray(cached.hosts)) {
-    hosts.value = cached.hosts
-    apiSummary.value = cached.summary ?? null
-  }
   const shouldRefresh = dirty || (tab.value === 'fleet' && Date.now() - lastFleetRefreshAt > FLEET_STALE_MS)
-  if (shouldRefresh) {
-    const wasDirty = dirty
-    dirty = false
-    cancelPendingActivateRefresh()
-    cancelActivateRefresh = scheduleAfterPaint(() => {
-      cancelActivateRefresh = null
-      if (!isActive.value) return
+  const wasDirty = dirty
+  if (shouldRefresh) dirty = false
+  cancelPendingActivateRefresh()
+  // Retain the already-mounted snapshot for Frame 1; hydrate/refresh after paint.
+  cancelActivateRefresh = scheduleAfterPaint(() => {
+    cancelActivateRefresh = null
+    if (!isActive.value) return
+    const cached = getCachedResource<{ hosts?: GpuHostView[]; summary?: GpuFleetSummary }>(GPU_FLEET_CACHE_KEY)
+    if (cached && Array.isArray(cached.hosts) && hosts.value !== cached.hosts) {
+      hosts.value = cached.hosts
+      apiSummary.value = cached.summary ?? null
+      initialResolved.value = true
+    }
+    if (shouldRefresh) {
       void loadFleet(hosts.value.length > 0, wasDirty)
       if (wasDirty && tab.value === 'users') void loadUsers()
-    })
-  }
+    }
+  })
 })
 
 onDeactivate(() => {
@@ -888,16 +903,16 @@ onBeforeUnmount(() => {
 <style scoped>
 .dgpu-root {
   min-width: 0;
-  --nv-cool: #16a34a;
-  --nv-cool-soft: rgba(22, 163, 74, 0.13);
-  --nv-warm: #d97706;
-  --nv-warm-soft: rgba(217, 119, 6, 0.14);
-  --nv-held: #ea580c;
-  --nv-hot: #dc2626;
-  --nv-hot-soft: rgba(220, 38, 38, 0.13);
-  --nv-muted: rgba(var(--v-theme-on-surface), 0.6);
+  --nv-cool: rgb(var(--v-theme-success));
+  --nv-cool-soft: rgba(var(--v-theme-success), 0.14);
+  --nv-warm: rgb(var(--v-theme-warning));
+  --nv-warm-soft: rgba(var(--v-theme-warning), 0.14);
+  --nv-held: rgb(var(--v-theme-accent));
+  --nv-hot: rgb(var(--v-theme-error));
+  --nv-hot-soft: rgba(var(--v-theme-error), 0.14);
+  --nv-muted: rgba(var(--v-theme-on-surface), 0.62);
   --nv-track: rgba(var(--v-theme-on-surface), 0.09);
-  --nv-track-inset: inset 0 1px 2px rgba(15, 23, 42, 0.09);
+  --nv-track-inset: inset 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
 .dgpu-live-badge {
@@ -974,15 +989,15 @@ onBeforeUnmount(() => {
 }
 
 .dgpu-kpi--free .dgpu-kpi-val {
-  color: #10b981;
+  color: rgb(var(--v-theme-success));
 }
 
 .dgpu-kpi--warn .dgpu-kpi-val {
-  color: #f59e0b;
+  color: rgb(var(--v-theme-warning));
 }
 
 .dgpu-kpi--fault .dgpu-kpi-val {
-  color: #ef4444;
+  color: rgb(var(--v-theme-error));
 }
 
 /* Full-width nvitop Rack Bay Stack */
