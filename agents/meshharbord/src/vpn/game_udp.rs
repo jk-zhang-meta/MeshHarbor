@@ -42,16 +42,19 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinSet;
 
 #[cfg(feature = "vpn-client")]
-use meshharbor_vpn_core::game_fec::{GAME_FEC_MAGIC, GameFecDecoder, GameFecEncoder, GameFecMode};
+use meshharbor_vpn_core::game_fec::{GameFecDecoder, GameFecEncoder, GameFecMode};
 #[cfg(feature = "vpn-client")]
 use meshharbor_vpn_core::game_session::{
     AdaptiveFecController, AdaptiveWindowSample, GAME_DEFAULT_SAFE_MAX_PAYLOAD,
-    GAME_FEAT_DUAL_PATH, GAME_FEAT_RS_FEC, GAME_FEAT_STAGGERED_BURST, GAME_FEAT_XOR_FEC,
-    GameAccelEntrySelection, GameAccelExitSelection, GameEntryMode, GameExitMode, GameFecPolicy,
-    GameRouteCandidate, GameRouteSelector, GameTrafficClass, MHGP_PROBE_MAGIC,
-    RedundancyBudgetGuard, StunFilteringBehavior, StunMappingBehavior, StunNatReport,
-    TrafficClassifyInput, UdpEchoProbeReport, classify_game_traffic, compute_game_route_score,
-    is_bulk_cdn_host, probe_stun_nat_behavior, probe_udp_echo_rtt, set_udp_dscp_ef,
+    GAME_FEAT_DUAL_PATH, GAME_FEAT_KEEPALIVE, GAME_FEAT_RS_FEC, GAME_FEAT_STAGGERED_BURST,
+    GAME_FEAT_XOR_FEC, GameAcceptV1, GameAccelEntrySelection, GameAccelExitSelection,
+    GameControlMsg, GameEntryMode, GameExitMode, GameFecPolicy, GameRouteCandidate,
+    GameRouteSelector, GameTrafficClass, GameUdpFrameBody, MHGP_PROBE_MAGIC, MHGS_CONTROL_MAGIC,
+    MHGS_VERSION, OpenGameV1, RedundancyBudgetGuard, StunFilteringBehavior, StunMappingBehavior,
+    StunNatReport, TrafficClassifyInput, UdpEchoProbeReport, classify_game_traffic,
+    compute_game_route_score, decode_game_udp_frame, encode_game_udp_inline,
+    encode_game_udp_keepalive_into, is_bulk_cdn_host, probe_stun_nat_behavior, probe_udp_echo_rtt,
+    set_udp_dscp_ef,
 };
 
 const DEFAULT_PROBE_COUNT: u32 = 10;
@@ -66,6 +69,20 @@ const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MATCH_ACTIVITY_TTL_MS: u64 = 30_000;
 const MAX_ACTIVE_FLOWS: usize = 512;
 const FLOW_IDLE_TTL_MS: u64 = 120_000;
+#[cfg(feature = "vpn-client")]
+const MAX_DESTINATIONS_PER_SESSION: usize = 64;
+#[cfg(feature = "vpn-client")]
+const GAME_SESSION_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(feature = "vpn-client")]
+const GAME_UPLINK_TAIL_FLUSH_MS: u64 = 10;
+#[cfg(feature = "vpn-client")]
+const GAME_OPEN_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(feature = "vpn-client")]
+const GAME_REQUESTED_FEATURES_ALL: u16 = GAME_FEAT_XOR_FEC
+    | GAME_FEAT_RS_FEC
+    | GAME_FEAT_DUAL_PATH
+    | GAME_FEAT_STAGGERED_BURST
+    | GAME_FEAT_KEEPALIVE;
 /// Explicit unknown-telemetry penalty used ONLY for internal route ranking when a node
 /// descriptor lacks live jitter/loss probes (`None`), preventing unmeasured nodes from
 /// pretending to have synthetic `0.0` jitter/loss (`P1-07`). Never emitted in telemetry.
@@ -266,14 +283,53 @@ pub enum Socks5UdpTarget {
     Domain(String, u16),
 }
 
+/// Authenticated client credentials for real `MHGS1` `OpenGameV1` handshakes against
+/// `GameRelayServer`. Redacts `user_token` in [`std::fmt::Debug`] so bearer tokens never leak.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GameSessionAuthContext {
+    pub user_token: [u8; 32],
+    pub credential_revision: u64,
+    pub device_id: String,
+}
+
+impl std::fmt::Debug for GameSessionAuthContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GameSessionAuthContext")
+            .field("user_token", &"[REDACTED]")
+            .field("credential_revision", &self.credential_revision)
+            .field("device_id", &self.device_id)
+            .finish()
+    }
+}
+
+impl GameSessionAuthContext {
+    pub fn is_valid(&self) -> bool {
+        !self.user_token.iter().all(|&b| b == 0)
+            && !self.device_id.trim().is_empty()
+            && self.device_id.len() <= 64
+    }
+}
+
 /// Ephemeral loopback SOCKS5-UDP adapter credentials for Mihomo coexistence handoff.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LoopbackAdapterInfo {
     pub local_udp_addr: SocketAddr,
     pub socks5_tcp_addr: SocketAddr,
     pub username: String,
     pub password: String,
     pub dscp_ef_applied: bool,
+}
+
+impl std::fmt::Debug for LoopbackAdapterInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoopbackAdapterInfo")
+            .field("local_udp_addr", &self.local_udp_addr)
+            .field("socks5_tcp_addr", &self.socks5_tcp_addr)
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .field("dscp_ef_applied", &self.dscp_ef_applied)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -285,14 +341,44 @@ struct Socks5UdpAssociation {
     allowed_client_port: u16,
 }
 
-/// Unique per-flow relay key guaranteeing exact kernel-level reply demuxing even when multiple
-/// concurrent clients or destinations share the exact same `primary_relay` and `backup_relay`
-/// (`P0-01`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FlowKey {
-    assoc_id: u64,
-    client_udp: SocketAddr,
-    original_dst: SocketAddr,
+/// Flow/mapping ownership key:
+/// - `RelaySession`: RFC 4787 destination-independent mapping identity
+///   `(assoc_id, client_udp, addr_family_v6, exit_node_id)` so multiple game destinations from
+///   the same local UDP socket share ONE `MHGS1` session & Exit public `IP:port`!
+/// - `DirectBypass`: Bulk CDN direct UDP bypass (0 FEC bytes, no game relay session).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FlowKey {
+    RelaySession {
+        assoc_id: u64,
+        client_udp: SocketAddr,
+        addr_family_v6: bool,
+        exit_node_id: String,
+    },
+    DirectBypass {
+        assoc_id: u64,
+        client_udp: SocketAddr,
+        original_dst: SocketAddr,
+    },
+}
+
+impl FlowKey {
+    fn assoc_id(&self) -> u64 {
+        match self {
+            Self::RelaySession { assoc_id, .. } | Self::DirectBypass { assoc_id, .. } => *assoc_id,
+        }
+    }
+
+    fn client_udp(&self) -> SocketAddr {
+        match self {
+            Self::RelaySession { client_udp, .. } | Self::DirectBypass { client_udp, .. } => {
+                *client_udp
+            }
+        }
+    }
+
+    fn is_relay_session(&self) -> bool {
+        matches!(self, Self::RelaySession { .. })
+    }
 }
 
 #[cfg(feature = "vpn-client")]
@@ -301,7 +387,8 @@ struct FlowFecState {
     decoder: GameFecDecoder,
     policy_epoch: u64,
     wire_mode: GameFecMode,
-    raw_sent: u64,
+    pending_group_since_ms: Option<u64>,
+    last_used_tick: u64,
     prev_wire_received: u64,
     prev_fec_recovered: u64,
     prev_duplicate_dropped: u64,
@@ -309,7 +396,7 @@ struct FlowFecState {
 
 #[cfg(feature = "vpn-client")]
 impl FlowFecState {
-    fn new(wire_mode: GameFecMode, policy_epoch: u64) -> Self {
+    fn new(wire_mode: GameFecMode, policy_epoch: u64, tick: u64) -> Self {
         let encoder = GameFecEncoder::new(wire_mode)
             .unwrap_or_else(|_| GameFecEncoder::new(GameFecMode::Off).expect("Off FEC valid"));
         Self {
@@ -317,7 +404,8 @@ impl FlowFecState {
             decoder: GameFecDecoder::with_limits(256 * 1024, 250),
             policy_epoch,
             wire_mode,
-            raw_sent: 0,
+            pending_group_since_ms: None,
+            last_used_tick: tick,
             prev_wire_received: 0,
             prev_fec_recovered: 0,
             prev_duplicate_dropped: 0,
@@ -325,16 +413,72 @@ impl FlowFecState {
     }
 }
 
+#[cfg(feature = "vpn-client")]
+struct PerDestinationFecTable {
+    tick: u64,
+    entries: HashMap<SocketAddr, FlowFecState>,
+}
+
+#[cfg(feature = "vpn-client")]
+impl PerDestinationFecTable {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get_or_insert_mut(
+        &mut self,
+        dst: SocketAddr,
+        wire_mode: GameFecMode,
+        policy_epoch: u64,
+    ) -> &mut FlowFecState {
+        self.tick = self.tick.wrapping_add(1);
+        let cur_tick = self.tick;
+        if !self.entries.contains_key(&dst) && self.entries.len() >= MAX_DESTINATIONS_PER_SESSION {
+            if let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, st)| st.last_used_tick)
+                .map(|(a, _)| *a)
+            {
+                self.entries.remove(&victim);
+            }
+        }
+        let entry = self
+            .entries
+            .entry(dst)
+            .or_insert_with(|| FlowFecState::new(wire_mode, policy_epoch, cur_tick));
+        entry.last_used_tick = cur_tick;
+        entry
+    }
+}
+
 struct FlowShared {
     key: FlowKey,
+    mapping_id: u64,
     upstream_sock: Arc<UdpSocket>,
-    /// Optional companion upstream UDP socket matching the opposite IP address family for
-    /// mixed IPv4/IPv6 dual-path or direct Bulk-CDN sends (`P0-01`).
+    /// Optional companion upstream UDP socket for backup path / mixed IPv4-IPv6 dual-path (`P0-01`).
     backup_upstream_sock: StdMutex<Option<Arc<UdpSocket>>>,
     last_used_ms: AtomicU64,
     expected_peers: StdMutex<Vec<SocketAddr>>,
+    /// Active authenticated `MHGS1` session ID (`0` until `GameAcceptV1` commits).
+    session_id: AtomicU64,
+    /// Negotiated maximum raw UDP payload size from `GameAcceptV1`.
+    negotiated_max_payload: AtomicU64,
+    /// Negotiated capability bitmask (`GAME_FEAT_*`) from `GameAcceptV1`.
+    accepted_features: AtomicU64,
+    /// Active relay endpoint that currently owns this `MHGS1` session.
+    active_relay_addr: StdRwLock<Option<SocketAddr>>,
+    /// Backup relay endpoint already registered via `RegisterBackupPeer`.
+    registered_backup_addr: StdRwLock<Option<SocketAddr>>,
+    /// Serializes `OpenGameV1` / Entry-migration handshakes per mapping (`GameAcceptV1` has no req ID).
+    handshake_lock: AsyncMutex<()>,
     #[cfg(feature = "vpn-client")]
-    fec: StdMutex<FlowFecState>,
+    pending_accept: StdMutex<Option<(SocketAddr, tokio::sync::oneshot::Sender<GameAcceptV1>)>>,
+    #[cfg(feature = "vpn-client")]
+    per_dst_fec: StdMutex<PerDestinationFecTable>,
 }
 
 impl FlowShared {
@@ -374,6 +518,27 @@ impl FlowShared {
             .unwrap_or_else(|e| e.into_inner())
             .contains(&peer)
     }
+
+    /// Best-effort non-blocking `MHGS1` `CloseSession` notification when tearing down a session.
+    fn send_close_best_effort(&self) {
+        #[cfg(feature = "vpn-client")]
+        {
+            let sid = self.session_id.swap(0, Ordering::AcqRel);
+            if sid != 0
+                && let Some(relay_addr) =
+                    *self.active_relay_addr.read().unwrap_or_else(|e| e.into_inner())
+                && let Ok(wire) = (GameControlMsg::CloseSession {
+                    session_id: sid,
+                    reason: 0,
+                })
+                .encode()
+            {
+                if let Some(sock) = self.socket_for_family(relay_addr.is_ipv6()) {
+                    let _ = sock.try_send_to(&wire, relay_addr);
+                }
+            }
+        }
+    }
 }
 
 struct FlowEntry {
@@ -397,6 +562,7 @@ impl FlowEntry {
     }
 
     fn abort_all(&self) {
+        self.shared.send_close_best_effort();
         let handles = std::mem::take(
             &mut *self
                 .reader_aborts
@@ -752,16 +918,17 @@ fn registry_key(vpn_data_dir: &Path) -> PathBuf {
 /// methods and the live loopback SOCKS5-UDP relay tasks.
 struct GameAccelCore {
     config: StdRwLock<GameAccelRuntimeConfig>,
+    auth_ctx: StdRwLock<Option<GameSessionAuthContext>>,
     route: StdRwLock<ActiveRouteSnapshot>,
     probe_cache: StdRwLock<CachedProbeMeasurements>,
     counters: AtomicCounters,
     /// Explicit live-match expiration timestamp (Unix ms). `0` means no match is active.
     match_active_until_ms: AtomicU64,
     next_assoc_id: AtomicU64,
+    next_mapping_id: AtomicU64,
     active_sessions: AtomicUsize,
     associations: StdRwLock<HashMap<u64, Socks5UdpAssociation>>,
-    /// Per-flow dedicated ephemeral upstream UDP sockets & isolated FEC states keyed by
-    /// `(assoc_id, client_udp, original_dst)` (`P0-01`).
+    /// Per-mapping `MHGS1` relay sessions & Bulk-CDN direct bypass flows.
     flows: StdRwLock<HashMap<FlowKey, Arc<FlowEntry>>>,
     stagger_notify: Arc<Notify>,
     #[cfg(feature = "vpn-client")]
@@ -772,6 +939,7 @@ impl GameAccelCore {
     fn new() -> Self {
         Self {
             config: StdRwLock::new(GameAccelRuntimeConfig::default()),
+            auth_ctx: StdRwLock::new(None),
             route: StdRwLock::new(ActiveRouteSnapshot {
                 engine_mode: "stopped".to_string(),
                 standalone_without_vpn: true,
@@ -782,12 +950,41 @@ impl GameAccelCore {
             counters: AtomicCounters::default(),
             match_active_until_ms: AtomicU64::new(0),
             next_assoc_id: AtomicU64::new(1),
+            next_mapping_id: AtomicU64::new(1),
             active_sessions: AtomicUsize::new(0),
             associations: StdRwLock::new(HashMap::new()),
             flows: StdRwLock::new(HashMap::new()),
             stagger_notify: Arc::new(Notify::new()),
             #[cfg(feature = "vpn-client")]
             dataplane: StdMutex::new(DataPlaneState::new()),
+        }
+    }
+
+    fn set_auth_context(&self, next: Option<GameSessionAuthContext>) {
+        let changed = {
+            let mut slot = self.auth_ctx.write().unwrap_or_else(|e| e.into_inner());
+            if *slot != next {
+                *slot = next;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            // Credential rotation or revocation tears down existing MHGS1 relay sessions immediately
+            // so future datagrams authenticate cleanly with the fresh credential revision!
+            let evicted: Vec<Arc<FlowEntry>> = {
+                let mut flows = self.flows.write().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<FlowKey> = flows
+                    .keys()
+                    .filter(|k| k.is_relay_session())
+                    .cloned()
+                    .collect();
+                keys.into_iter().filter_map(|k| flows.remove(&k)).collect()
+            };
+            for f in evicted {
+                f.abort_all();
+            }
         }
     }
 
@@ -850,8 +1047,8 @@ impl GameAccelCore {
             let mut flows = self.flows.write().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<FlowKey> = flows
                 .keys()
-                .copied()
-                .filter(|k| k.assoc_id == assoc_id)
+                .filter(|k| k.assoc_id() == assoc_id)
+                .cloned()
                 .collect();
             let mut out = Vec::with_capacity(keys.len());
             for k in keys {
@@ -903,7 +1100,7 @@ impl GameAccelCore {
                 .iter()
                 .filter_map(|(k, entry)| {
                     let last = entry.shared.last_used_ms.load(Ordering::Relaxed);
-                    (now_ms.saturating_sub(last) >= FLOW_IDLE_TTL_MS).then_some(*k)
+                    (now_ms.saturating_sub(last) >= FLOW_IDLE_TTL_MS).then(|| k.clone())
                 })
                 .collect();
             let mut out = Vec::with_capacity(stale.len());
@@ -919,30 +1116,32 @@ impl GameAccelCore {
         }
     }
 
-    fn lookup_flow(&self, key: FlowKey, now_ms: u64) -> Option<Arc<FlowShared>> {
+    fn lookup_flow(&self, key: &FlowKey, now_ms: u64) -> Option<Arc<FlowShared>> {
         let flows = self.flows.read().unwrap_or_else(|e| e.into_inner());
-        let found = flows.get(&key)?;
+        let found = flows.get(key)?;
         found.shared.touch(now_ms);
         Some(Arc::clone(&found.shared))
     }
 
-    /// Atomically insert a per-flow entry ONLY while `entry.shared.key.assoc_id` is still live
+    /// Atomically insert a per-flow entry ONLY while `entry.shared.key.assoc_id()` is still live
     /// under strict lock order `associations -> flows` (`P1-02`). Aborts the candidate entry's
     /// reader task(s) and returns `None` if the association was already removed.
     fn insert_flow_if_associated(&self, entry: Arc<FlowEntry>) -> Option<Arc<FlowShared>> {
-        let key = entry.shared.key;
+        let key = entry.shared.key.clone();
+        let aid = key.assoc_id();
         let shared = Arc::clone(&entry.shared);
         let (inserted, replaced, evicted) = {
             let assocs = self.associations.read().unwrap_or_else(|e| e.into_inner());
-            if !assocs.contains_key(&key.assoc_id) {
+            if !assocs.contains_key(&aid) {
                 (false, None, None)
             } else {
                 let mut flows = self.flows.write().unwrap_or_else(|e| e.into_inner());
                 let mut evicted = None;
                 if flows.len() >= MAX_ACTIVE_FLOWS && !flows.contains_key(&key) {
-                    if let Some((&oldest_key, _)) = flows
+                    if let Some(oldest_key) = flows
                         .iter()
                         .min_by_key(|(_, f)| f.shared.last_used_ms.load(Ordering::Relaxed))
+                        .map(|(k, _)| k.clone())
                     {
                         evicted = flows.remove(&oldest_key);
                     }
@@ -964,22 +1163,23 @@ impl GameAccelCore {
         Some(shared)
     }
 
-    /// Atomically attach a companion mixed-family upstream UDP socket & reader task to an active
-    /// flow under strict lock order `associations -> flows` (`P0-01`, `P1-02`).
+    /// Atomically attach a companion backup/mixed-family upstream UDP socket & reader task to an
+    /// active flow under strict lock order `associations -> flows` (`P0-01`, `P1-02`).
     fn attach_companion_socket_if_associated(
         &self,
         flow: &Arc<FlowShared>,
         comp_sock: Arc<UdpSocket>,
         comp_abort: tokio::task::AbortHandle,
     ) -> Option<Arc<UdpSocket>> {
-        let key = flow.key;
+        let key = &flow.key;
+        let aid = key.assoc_id();
         let rejected_abort = {
             let assocs = self.associations.read().unwrap_or_else(|e| e.into_inner());
-            if !assocs.contains_key(&key.assoc_id) {
+            if !assocs.contains_key(&aid) {
                 Some(comp_abort)
             } else {
                 let flows = self.flows.read().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = flows.get(&key)
+                if let Some(entry) = flows.get(key)
                     && Arc::ptr_eq(&entry.shared, flow)
                 {
                     *flow
@@ -1135,15 +1335,56 @@ impl GameAccelCore {
                 )
             };
 
-            let frames = if let Some(flow_entry) = flow {
-                let mut f = flow_entry.fec.lock().unwrap_or_else(|e| e.into_inner());
+            let effective_wire_mode = if let Some(flow_entry) = flow {
+                // Honor negotiated server capabilities on this MHGS1 session!
+                let accepted = flow_entry.accepted_features.load(Ordering::Acquire) as u16;
+                if accepted == 0 {
+                    effective_wire_mode
+                } else {
+                    match effective_wire_mode {
+                        GameFecMode::RsParity { .. } if (accepted & GAME_FEAT_RS_FEC) == 0 => {
+                            if (accepted & GAME_FEAT_XOR_FEC) != 0 {
+                                GameFecMode::xor_parity(4).unwrap_or(GameFecMode::Off)
+                            } else {
+                                GameFecMode::Off
+                            }
+                        }
+                        GameFecMode::XorParity { .. } if (accepted & GAME_FEAT_XOR_FEC) == 0 => {
+                            GameFecMode::Off
+                        }
+                        GameFecMode::DualDuplicate
+                            if (accepted & (GAME_FEAT_DUAL_PATH | GAME_FEAT_STAGGERED_BURST))
+                                == 0 =>
+                        {
+                            GameFecMode::Off
+                        }
+                        other => other,
+                    }
+                }
+            } else {
+                effective_wire_mode
+            };
+
+            let frames = if let Some(flow_entry) = flow
+                && let Some(dst_key) = dst_addr
+            {
+                let mut table = flow_entry
+                    .per_dst_fec
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let f = table.get_or_insert_mut(dst_key, effective_wire_mode, policy_epoch);
                 if f.wire_mode != effective_wire_mode || f.policy_epoch != policy_epoch {
                     let _ = f.encoder.set_mode_flushing(effective_wire_mode)?;
                     f.wire_mode = effective_wire_mode;
                     f.policy_epoch = policy_epoch;
+                    f.pending_group_since_ms = None;
                 }
                 let encoded = f.encoder.encode_packet(payload)?;
-                f.raw_sent = f.raw_sent.saturating_add(1);
+                if f.encoder.has_pending_fec_group() {
+                    f.pending_group_since_ms.get_or_insert(now_ms);
+                } else {
+                    f.pending_group_since_ms = None;
+                }
                 encoded
             } else {
                 let mut dp = self.dataplane.lock().unwrap_or_else(|e| e.into_inner());
@@ -1182,19 +1423,38 @@ impl GameAccelCore {
                                 let rt = self.route.read().unwrap_or_else(|e| e.into_inner());
                                 rt.active_primary_udp.or(rt.active_exit_udp)
                             })
-                            .or(dst_addr)
                             .filter(|t| t.port() != 0);
                         let queued = if let Some(target) = resolved_target {
                             let up_sock = flow.and_then(|f| f.socket_for_family(target.is_ipv6()));
-                            let ok = self.enqueue_staggered_if_associated(
-                                now_ms,
-                                stagger_ms,
-                                assoc_id,
-                                target,
-                                up_sock,
-                                p1,
-                            );
-                            usize::from(ok)
+                            // Wrap staggered duplicate in MHGS1 inline envelope when on an active session!
+                            let wire_p1 = if let Some(f) = flow
+                                && let Some(orig_dst) = dst_addr
+                            {
+                                let sid = f.session_id.load(Ordering::Acquire);
+                                if sid != 0 {
+                                    match encode_game_udp_inline(sid, orig_dst, &p1) {
+                                        Ok(w) => Some(w),
+                                        Err(_) => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Some(p1)
+                            };
+                            if let Some(stagger_bytes) = wire_p1 {
+                                let ok = self.enqueue_staggered_if_associated(
+                                    now_ms,
+                                    stagger_ms,
+                                    assoc_id,
+                                    target,
+                                    up_sock,
+                                    stagger_bytes,
+                                );
+                                usize::from(ok)
+                            } else {
+                                0
+                            }
                         } else {
                             0
                         };
@@ -1251,12 +1511,17 @@ impl GameAccelCore {
     fn ingest_flow_inbound_mhg1(
         &self,
         flow: &FlowShared,
+        remote_src: SocketAddr,
         wire: &[u8],
         now_ms: u64,
     ) -> Result<Vec<Vec<u8>>> {
-        let mut f = flow.fec.lock().unwrap_or_else(|e| e.into_inner());
+        let (wire_mode, policy_epoch) = self.current_flow_fec_params();
+        let mut table = flow.per_dst_fec.lock().unwrap_or_else(|e| e.into_inner());
+        let f = table.get_or_insert_mut(remote_src, wire_mode, policy_epoch);
         let decoded = f.decoder.decode_packet_at(wire, now_ms)?;
-        let tel = f.decoder.telemetry(f.raw_sent);
+        // Pass `raw_sent = 0` so downlink loss uses the receiver's true observed downlink sequence
+        // span rather than conflating asymmetric client outbound counts as a downlink denominator!
+        let tel = f.decoder.telemetry(0);
         let wire_delta = tel.wire_received.saturating_sub(f.prev_wire_received);
         let rec_delta = tel.fec_recovered.saturating_sub(f.prev_fec_recovered);
         let dup_delta = tel
@@ -1265,7 +1530,7 @@ impl GameAccelCore {
         f.prev_wire_received = tel.wire_received;
         f.prev_fec_recovered = tel.fec_recovered;
         f.prev_duplicate_dropped = tel.duplicate_dropped;
-        drop(f);
+        drop(table);
 
         self.counters
             .wire_received
@@ -1582,6 +1847,13 @@ impl GameAccelRuntime {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// Update live authenticated `MHGS1` credentials (`user_token`, `credential_revision`, `device_id`).
+    /// Rotating or clearing credentials immediately tears down active relay sessions so stale
+    /// tokens are never reused.
+    pub fn set_auth_context(&self, ctx: Option<GameSessionAuthContext>) {
+        self.core.set_auth_context(ctx);
+    }
+
     /// Explicitly mark live match UDP activity so `pin_during_match` pins the current exit for
     /// `MATCH_ACTIVITY_TTL_MS` (also triggered automatically on every live game UDP packet).
     pub fn mark_match_activity(&self, now_ms: u64) {
@@ -1739,13 +2011,13 @@ impl GameAccelRuntime {
         } else {
             None
         };
-        let active_primary_udp = resolve_entry_node_udp(primary_entry.as_deref(), entries);
+        let active_primary_udp = resolve_entry_node_udp_async(primary_entry.as_deref(), entries).await;
         let active_backup_udp = if cfg.dual_path_enabled {
-            resolve_entry_node_udp(effective_backup_entry.as_deref(), entries)
+            resolve_entry_node_udp_async(effective_backup_entry.as_deref(), entries).await
         } else {
             None
         };
-        let active_exit_udp = resolve_exit_node_udp(exit_node.as_deref(), exits);
+        let active_exit_udp = resolve_exit_node_udp_async(exit_node.as_deref(), exits).await;
 
         // `dual_path_available` MUST require resolved, distinct primary & backup UDP endpoints (`P0-01`).
         let has_backup = cfg.dual_path_enabled
@@ -2634,7 +2906,7 @@ impl GameAccelRuntime {
 }
 
 /// Obtain an upstream socket matching `target`'s IP address family, lazily binding and
-/// registering a companion reader socket for mixed IPv4/IPv6 dual paths (`P0-01`).
+/// registering a companion reader socket for mixed IPv4/IPv6 paths (`P0-01`).
 async fn resolve_flow_socket_for_target(
     flow: &Arc<FlowShared>,
     target: SocketAddr,
@@ -2647,6 +2919,41 @@ async fn resolve_flow_socket_for_target(
     if let Some(existing) = flow.socket_for_family(want_v6) {
         return Some(existing);
     }
+    bind_and_attach_companion_socket(flow, want_v6, udp_core, udp_sock_loop, udp_notify, flow_readers).await
+}
+
+/// Obtain a dedicated backup upstream socket (distinct from primary `upstream_sock`) for
+/// `DualPathRace` backup attachment (`RegisterBackupPeer`) and mixed IPv4/IPv6 dual paths.
+async fn resolve_backup_socket_for_target(
+    flow: &Arc<FlowShared>,
+    target: SocketAddr,
+    udp_core: &Arc<GameAccelCore>,
+    udp_sock_loop: &Arc<UdpSocket>,
+    udp_notify: &Arc<Notify>,
+    flow_readers: &mut JoinSet<()>,
+) -> Option<Arc<UdpSocket>> {
+    let want_v6 = target.is_ipv6();
+    if let Some(existing) = flow
+        .backup_upstream_sock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|s| s.local_addr().is_ok_and(|a| a.is_ipv6() == want_v6))
+        .cloned()
+    {
+        return Some(existing);
+    }
+    bind_and_attach_companion_socket(flow, want_v6, udp_core, udp_sock_loop, udp_notify, flow_readers).await
+}
+
+async fn bind_and_attach_companion_socket(
+    flow: &Arc<FlowShared>,
+    want_v6: bool,
+    udp_core: &Arc<GameAccelCore>,
+    udp_sock_loop: &Arc<UdpSocket>,
+    udp_notify: &Arc<Notify>,
+    flow_readers: &mut JoinSet<()>,
+) -> Option<Arc<UdpSocket>> {
     let bind_addr = if want_v6 {
         SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
     } else {
@@ -2656,9 +2963,9 @@ async fn resolve_flow_socket_for_target(
         Ok(s) => Arc::new(s),
         Err(e) => {
             tracing::warn!(
-                target = %target,
+                want_v6,
                 error = %e,
-                "failed to bind mixed-family companion game UDP socket; degrading cleanly"
+                "failed to bind companion game UDP socket; degrading cleanly"
             );
             return None;
         }
@@ -2677,66 +2984,222 @@ async fn resolve_flow_socket_for_target(
             reader_core,
             reader_client_sock,
             reader_stop,
+            false,
         )
         .await;
     });
     udp_core.attach_companion_socket_if_associated(flow, comp_sock, comp_abort)
 }
 
-/// Dedicated per-flow upstream UDP reader task guaranteeing exact kernel-level reply demuxing
-/// back to `(assoc_id, client_udp, original_dst)` (`P0-01`).
+/// Dedicated per-flow upstream UDP reader task:
+/// - For `DirectBypass` (Bulk CDN): forwards raw datagrams strictly from `original_dst`.
+/// - For `RelaySession` (`MHGS1` + `MHG1`): routes `GameAcceptV1` responses to the serialized
+///   handshake, decodes `decode_game_udp_frame` (`InlineAddr` -> per-destination `GameFecDecoder`),
+///   NEVER forwards unrecognized/control/stale-session frames to the game client, drives periodic
+///   5-second keepalives (< 15s `transit_reconnect_grace`), and flushes overdue 10ms uplink partial
+///   FEC groups!
 async fn run_per_flow_upstream_reader(
     flow: Arc<FlowShared>,
     upstream_sock: Arc<UdpSocket>,
     core: Arc<GameAccelCore>,
     client_udp_sock: Arc<UdpSocket>,
     stop_notify: Arc<Notify>,
+    is_primary_reader: bool,
 ) {
     let mut up_buf = vec![0u8; 4096];
-    let key = flow.key;
+    let assoc_id = flow.key.assoc_id();
+    let client_udp = flow.key.client_udp();
+    let direct_dst = match flow.key {
+        FlowKey::DirectBypass { original_dst, .. } => Some(original_dst),
+        FlowKey::RelaySession { .. } => None,
+    };
+
+    #[cfg(feature = "vpn-client")]
+    let mut ka_seq: u32 = 0;
+    #[cfg(feature = "vpn-client")]
+    let mut ka_tick = tokio::time::interval(GAME_SESSION_KEEPALIVE_INTERVAL);
+    #[cfg(feature = "vpn-client")]
+    {
+        ka_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ka_tick.tick().await;
+    }
+    #[cfg(feature = "vpn-client")]
+    let mut tail_tick = tokio::time::interval(Duration::from_millis(GAME_UPLINK_TAIL_FLUSH_MS));
+    #[cfg(feature = "vpn-client")]
+    {
+        tail_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tail_tick.tick().await;
+    }
+
+    let drive_relay_timers = is_primary_reader && direct_dst.is_none();
+    #[cfg(not(feature = "vpn-client"))]
+    let _ = drive_relay_timers;
+
     loop {
-        tokio::select! {
-            biased;
-            _ = stop_notify.notified() => break,
-            recv_res = upstream_sock.recv_from(&mut up_buf) => {
-                let Ok((n, up_peer)) = recv_res else {
-                    break;
-                };
-                if n == 0 {
-                    continue;
-                }
-                if !core.is_association_alive(key.assoc_id) {
-                    break;
-                }
-                if !flow.accepts_peer(up_peer) {
-                    continue;
-                }
-                let now_ms = now_unix_ms();
-                flow.touch(now_ms);
-                let up_pkt = &up_buf[..n];
-
-                #[cfg(feature = "vpn-client")]
-                let is_mhg1 = n >= 4 && up_pkt[0..4] == GAME_FEC_MAGIC;
-                #[cfg(not(feature = "vpn-client"))]
-                let is_mhg1 = false;
-
-                if is_mhg1 {
-                    #[cfg(feature = "vpn-client")]
+        #[cfg(feature = "vpn-client")]
+        {
+            tokio::select! {
+                biased;
+                _ = stop_notify.notified() => break,
+                _ = ka_tick.tick(), if drive_relay_timers => {
+                    if !core.is_association_alive(assoc_id) {
+                        break;
+                    }
+                    let sid = flow.session_id.load(Ordering::Acquire);
+                    let relay_addr_opt = *flow
+                        .active_relay_addr
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if sid != 0
+                        && (flow.accepted_features.load(Ordering::Acquire) as u16 & GAME_FEAT_KEEPALIVE) != 0
+                        && let Some(relay_addr) = relay_addr_opt
                     {
-                        if let Ok(payloads) = core.ingest_flow_inbound_mhg1(&flow, up_pkt, now_ms) {
-                            core.mark_match_activity(now_ms);
-                            for body in payloads {
-                                if !core.is_association_alive(key.assoc_id) {
-                                    return;
-                                }
-                                let reply = build_socks5_udp_datagram(key.original_dst, &body);
-                                let _ = client_udp_sock.send_to(&reply, key.client_udp).await;
+                        let mut ka_buf = Vec::with_capacity(24);
+                        let ts_us = now_unix_ms().saturating_mul(1000);
+                        if encode_game_udp_keepalive_into(sid, ka_seq, ts_us, &mut ka_buf).is_ok() {
+                            ka_seq = ka_seq.wrapping_add(1);
+                            if let Some(sock) = flow.socket_for_family(relay_addr.is_ipv6()) {
+                                let _ = sock.send_to(&ka_buf, relay_addr).await;
                             }
                         }
                     }
-                } else {
-                    let reply = build_socks5_udp_datagram(key.original_dst, up_pkt);
-                    let _ = client_udp_sock.send_to(&reply, key.client_udp).await;
+                }
+                _ = tail_tick.tick(), if drive_relay_timers => {
+                    if !core.is_association_alive(assoc_id) {
+                        break;
+                    }
+                    let sid = flow.session_id.load(Ordering::Acquire);
+                    let relay_addr_opt = *flow
+                        .active_relay_addr
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if sid != 0
+                        && let Some(relay_addr) = relay_addr_opt
+                    {
+                        let now_ms = now_unix_ms();
+                        let mut flushed_wires: Vec<Vec<u8>> = Vec::new();
+                        {
+                            let mut table = flow.per_dst_fec.lock().unwrap_or_else(|e| e.into_inner());
+                            for (&dst, f) in table.entries.iter_mut() {
+                                if let Some(since) = f.pending_group_since_ms
+                                    && now_ms.saturating_sub(since) >= GAME_UPLINK_TAIL_FLUSH_MS
+                                {
+                                    f.pending_group_since_ms = None;
+                                    let _ = f.encoder.flush_parity_into(false, |mhg1| {
+                                        if let Ok(wire) = encode_game_udp_inline(sid, dst, mhg1) {
+                                            flushed_wires.push(wire);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        if !flushed_wires.is_empty()
+                            && let Some(sock) = flow.socket_for_family(relay_addr.is_ipv6())
+                        {
+                            for w in flushed_wires {
+                                let _ = sock.send_to(&w, relay_addr).await;
+                            }
+                        }
+                    }
+                }
+                recv_res = upstream_sock.recv_from(&mut up_buf) => {
+                    let Ok((n, up_peer)) = recv_res else {
+                        break;
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    if !core.is_association_alive(assoc_id) {
+                        break;
+                    }
+                    if !flow.accepts_peer(up_peer) {
+                        continue;
+                    }
+                    let now_ms = now_unix_ms();
+                    flow.touch(now_ms);
+                    let up_pkt = &up_buf[..n];
+
+                    // Direct Bulk-CDN bypass flow: raw UDP only from `original_dst`!
+                    if let Some(orig) = direct_dst {
+                        if up_peer == orig {
+                            let reply = build_socks5_udp_datagram(orig, up_pkt);
+                            let _ = client_udp_sock.send_to(&reply, client_udp).await;
+                        }
+                        continue;
+                    }
+
+                    // 1. MHGS1 control message: route GameAcceptV1 to active handshake ONLY;
+                    //    NEVER forward control messages to the game client!
+                    if n >= 4 && up_pkt[0..4] == MHGS_CONTROL_MAGIC {
+                        if let Ok(GameControlMsg::GameAccept(acc)) = GameControlMsg::decode(up_pkt) {
+                            let waiter = {
+                                let mut slot = flow.pending_accept.lock().unwrap_or_else(|e| e.into_inner());
+                                match slot.as_ref() {
+                                    Some((expected_peer, _)) if *expected_peer == up_peer => {
+                                        slot.take().map(|(_, tx)| tx)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(acc);
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 2. MHGS1 data-plane envelope (`[session_id:8B][dst_id:2B]...`):
+                    //    strictly verify session_id and decode MHG1; DROP malformed/unrecognized bytes!
+                    let expected_sid = flow.session_id.load(Ordering::Acquire);
+                    if expected_sid == 0 {
+                        continue;
+                    }
+                    let Ok(decoded) = decode_game_udp_frame(up_pkt) else {
+                        continue;
+                    };
+                    if decoded.session_id != expected_sid {
+                        continue;
+                    }
+                    match decoded.body {
+                        GameUdpFrameBody::InlineAddr { addr: src_dst, mhg1 } => {
+                            if let Ok(payloads) = core.ingest_flow_inbound_mhg1(&flow, src_dst, mhg1, now_ms) {
+                                core.mark_match_activity(now_ms);
+                                for body in payloads {
+                                    if !core.is_association_alive(assoc_id) {
+                                        return;
+                                    }
+                                    let reply = build_socks5_udp_datagram(src_dst, &body);
+                                    let _ = client_udp_sock.send_to(&reply, client_udp).await;
+                                }
+                            }
+                        }
+                        GameUdpFrameBody::Keepalive { .. }
+                        | GameUdpFrameBody::ProbeReq(_)
+                        | GameUdpFrameBody::ProbeResp(_)
+                        | GameUdpFrameBody::Registered { .. } => {
+                            // Control/keepalive/probe/unregistered frames never leak to game client.
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "vpn-client"))]
+        {
+            tokio::select! {
+                biased;
+                _ = stop_notify.notified() => break,
+                recv_res = upstream_sock.recv_from(&mut up_buf) => {
+                    let Ok((n, up_peer)) = recv_res else {
+                        break;
+                    };
+                    if n == 0 || !core.is_association_alive(assoc_id) || !flow.accepts_peer(up_peer) {
+                        continue;
+                    }
+                    flow.touch(now_unix_ms());
+                    if let Some(orig) = direct_dst && up_peer == orig {
+                        let reply = build_socks5_udp_datagram(orig, &up_buf[..n]);
+                        let _ = client_udp_sock.send_to(&reply, client_udp).await;
+                    }
                 }
             }
         }
@@ -2787,33 +3250,181 @@ fn descriptor_rank_score(n: &GameNodeDescriptor, default_rtt_ms: f64) -> f64 {
     compute_score_compat(rtt, jitter, loss)
 }
 
-fn resolve_entry_node_udp(
+async fn resolve_entry_node_udp_async(
     entry_id: Option<&str>,
     entries: &[GameNodeDescriptor],
 ) -> Option<SocketAddr> {
     let pid = entry_id?;
-    entries
+    let raw = entries
         .iter()
         .find(|n| n.id == pid && n.online)
-        .and_then(|n| n.udp_endpoint.as_deref())
-        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .and_then(|n| n.udp_endpoint.as_deref())?;
+    resolve_socket_addr(raw).await
 }
 
-fn resolve_exit_node_udp(
+async fn resolve_exit_node_udp_async(
     exit_id: Option<&str>,
     exits: &[GameNodeDescriptor],
 ) -> Option<SocketAddr> {
     let xid = exit_id?;
-    exits
+    let raw = exits
         .iter()
         .find(|n| n.id == xid && n.online)
-        .and_then(|n| n.udp_endpoint.as_deref())
-        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .and_then(|n| n.udp_endpoint.as_deref())?;
+    resolve_socket_addr(raw).await
 }
 
-/// Dispatch one authenticated SOCKS5 UDP datagram bound to an explicit `assoc_id`
-/// through per-flow ephemeral upstream sockets, isolated FEC state, Bulk CDN bypass,
-/// and mixed-family dual-path routing (`P0-01`, `P1-02`).
+/// Ensure `flow` has an authenticated, live `MHGS1` session on `relay_addr` (performing initial
+/// `OpenGameV1 -> GameAcceptV1` OR hitless Entry migration when `relay_addr` changes).
+/// Serialized per mapping via `flow.handshake_lock`.
+#[cfg(feature = "vpn-client")]
+async fn ensure_mhgs1_session_open(
+    flow: &Arc<FlowShared>,
+    relay_addr: SocketAddr,
+    pri_sock: &Arc<UdpSocket>,
+    requested_exit: &str,
+    addr_family_v6: bool,
+    auth: &GameSessionAuthContext,
+    configured_policy: GameFecPolicy,
+) -> Option<(u64, u16)> {
+    let cur_sid = flow.session_id.load(Ordering::Acquire);
+    let cur_relay = *flow
+        .active_relay_addr
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    if cur_sid != 0 && cur_relay == Some(relay_addr) {
+        let max_p = flow.negotiated_max_payload.load(Ordering::Acquire) as u16;
+        return Some((cur_sid, max_p));
+    }
+
+    let _hs_guard = flow.handshake_lock.lock().await;
+    let cur_sid = flow.session_id.load(Ordering::Acquire);
+    let cur_relay = *flow
+        .active_relay_addr
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    if cur_sid != 0 && cur_relay == Some(relay_addr) {
+        let max_p = flow.negotiated_max_payload.load(Ordering::Acquire) as u16;
+        return Some((cur_sid, max_p));
+    }
+
+    let open_msg = GameControlMsg::OpenGame(OpenGameV1 {
+        version: MHGS_VERSION,
+        credential_revision: auth.credential_revision,
+        user_token: auth.user_token,
+        device_id: auth.device_id.clone(),
+        requested_exit: requested_exit.to_string(),
+        mapping_id: flow.mapping_id,
+        addr_family_v6,
+        initial_destination: None,
+        requested_features: GAME_REQUESTED_FEATURES_ALL,
+        requested_max_payload: GAME_DEFAULT_SAFE_MAX_PAYLOAD,
+    });
+    let Ok(wire_open) = open_msg.encode() else {
+        return None;
+    };
+
+    flow.record_expected_peer(relay_addr);
+    for _attempt in 0..2 {
+        let (tx, rx) = tokio::sync::oneshot::channel::<GameAcceptV1>();
+        *flow
+            .pending_accept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((relay_addr, tx));
+        if pri_sock.send_to(&wire_open, relay_addr).await.is_err() {
+            *flow
+                .pending_accept
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            return None;
+        }
+        match tokio::time::timeout(GAME_OPEN_HANDSHAKE_TIMEOUT, rx).await {
+            Ok(Ok(acc)) if acc.is_ok() && acc.session_id != 0 => {
+                let effective_max = acc.max_payload.clamp(64, GAME_DEFAULT_SAFE_MAX_PAYLOAD);
+                flow.session_id.store(acc.session_id, Ordering::Release);
+                flow.negotiated_max_payload
+                    .store(effective_max as u64, Ordering::Release);
+                flow.accepted_features
+                    .store(acc.accepted_features as u64, Ordering::Release);
+                *flow
+                    .active_relay_addr
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(relay_addr);
+                *flow
+                    .registered_backup_addr
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                // Sync downlink FEC policy when non-Off so Exit downlink matches client config.
+                if configured_policy != GameFecPolicy::Off
+                    && let Ok(set_fec) = (GameControlMsg::SetDownlinkFec {
+                        session_id: acc.session_id,
+                        policy: configured_policy,
+                    })
+                    .encode()
+                {
+                    let _ = pri_sock.send_to(&set_fec, relay_addr).await;
+                }
+                return Some((acc.session_id, effective_max));
+            }
+            Ok(Ok(acc)) => {
+                tracing::debug!(
+                    relay = %relay_addr,
+                    status = acc.status,
+                    msg = %acc.message,
+                    "MHGS1 OpenGameV1 rejected by GameRelayServer"
+                );
+                return None;
+            }
+            Ok(Err(_)) | Err(_) => {
+                *flow
+                    .pending_accept
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+    None
+}
+
+/// Ensure backup relay socket has registered via `MHGS1` `RegisterBackupPeer` (NEVER opening a
+/// second `OpenGameV1`, which would migrate primary!).
+#[cfg(feature = "vpn-client")]
+async fn ensure_backup_peer_registered(
+    flow: &Arc<FlowShared>,
+    session_id: u64,
+    backup_relay: SocketAddr,
+    bak_sock: &Arc<UdpSocket>,
+) {
+    let already = *flow
+        .registered_backup_addr
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        == Some(backup_relay);
+    if already {
+        return;
+    }
+    flow.record_expected_peer(backup_relay);
+    if let Ok(wire) = (GameControlMsg::RegisterBackupPeer {
+        session_id,
+        backup_peer: None,
+    })
+    .encode()
+        && bak_sock.send_to(&wire, backup_relay).await.is_ok()
+    {
+        *flow
+            .registered_backup_addr
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(backup_relay);
+    }
+}
+
+/// Dispatch one authenticated SOCKS5 UDP datagram bound to an explicit `assoc_id`:
+/// - Bulk CDN hosts bypass the game relay completely (0 FEC bytes, direct UDP to `original_dst`).
+/// - Accelerated game UDP authenticates via real `MHGS1` `OpenGameV1` -> `GameAcceptV1` per
+///   RFC 4787 mapping `(assoc_id, client_udp, addr_family, exit_node_id)` with isolated
+///   per-destination `MHG1` FEC underneath, wrapped in `encode_game_udp_inline`.
+/// - Fail-closed when no relay endpoint or auth context is available (NO unaccelerated fallback
+///   to `original_dst`!).
 async fn process_socks5_udp_datagram(
     assoc_id: u64,
     peer: SocketAddr,
@@ -2853,171 +3464,272 @@ async fn process_socks5_udp_datagram(
         return;
     }
 
-    let (primary_relay, backup_relay, exit_relay) = {
-        let rt = udp_core.route.read().unwrap_or_else(|e| e.into_inner());
-        (rt.active_primary_udp, rt.active_backup_udp, rt.active_exit_udp)
-    };
-    let primary_target = primary_relay.or(exit_relay).or(Some(original_dst));
     let now_ms = now_unix_ms();
 
-    let flow_key = FlowKey {
-        assoc_id,
-        client_udp: peer,
-        original_dst,
-    };
-    let flow = match udp_core.lookup_flow(flow_key, now_ms) {
-        Some(existing) => existing,
-        None => {
-            let bind_addr = if primary_target.is_some_and(|a| a.is_ipv6()) {
-                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-            } else {
-                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-            };
-            let Ok(sock) = UdpSocket::bind(bind_addr).await else {
-                return;
-            };
-            let sock = Arc::new(sock);
-            #[cfg(feature = "vpn-client")]
-            let shared = {
+    // 1. Bulk CDN bypass runs BEFORE game relay / FEC (0 FEC bytes, direct UDP to `original_dst`).
+    let is_bulk_cdn = dst_host_owned
+        .as_deref()
+        .is_some_and(is_bulk_cdn_download_domain);
+    if is_bulk_cdn {
+        udp_core
+            .counters
+            .bulk_cdn_bypassed
+            .fetch_add(1, Ordering::Relaxed);
+        let bypass_key = FlowKey::DirectBypass {
+            assoc_id,
+            client_udp: peer,
+            original_dst,
+        };
+        let bypass_flow = match udp_core.lookup_flow(&bypass_key, now_ms) {
+            Some(existing) => existing,
+            None => {
+                let bind_addr = if original_dst.is_ipv6() {
+                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+                } else {
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+                };
+                let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+                    return;
+                };
+                let sock = Arc::new(sock);
+                let shared = Arc::new(FlowShared {
+                    key: bypass_key,
+                    mapping_id: 0,
+                    upstream_sock: Arc::clone(&sock),
+                    backup_upstream_sock: StdMutex::new(None),
+                    last_used_ms: AtomicU64::new(now_ms),
+                    expected_peers: StdMutex::new(vec![original_dst]),
+                    session_id: AtomicU64::new(0),
+                    negotiated_max_payload: AtomicU64::new(0),
+                    accepted_features: AtomicU64::new(0),
+                    active_relay_addr: StdRwLock::new(None),
+                    registered_backup_addr: StdRwLock::new(None),
+                    handshake_lock: AsyncMutex::new(()),
+                    #[cfg(feature = "vpn-client")]
+                    pending_accept: StdMutex::new(None),
+                    #[cfg(feature = "vpn-client")]
+                    per_dst_fec: StdMutex::new(PerDestinationFecTable::new()),
+                });
+                let reader_shared = Arc::clone(&shared);
+                let reader_sock = Arc::clone(&sock);
+                let reader_core = Arc::clone(udp_core);
+                let reader_client_sock = Arc::clone(client_reply_sock);
+                let reader_stop = Arc::clone(udp_notify);
+                let reader_abort = flow_readers.spawn(async move {
+                    run_per_flow_upstream_reader(
+                        reader_shared,
+                        reader_sock,
+                        reader_core,
+                        reader_client_sock,
+                        reader_stop,
+                        true,
+                    )
+                    .await;
+                });
+                let Some(registered) = udp_core
+                    .insert_flow_if_associated(Arc::new(FlowEntry::new(shared, reader_abort)))
+                else {
+                    return;
+                };
+                registered
+            }
+        };
+        bypass_flow.record_expected_peer(original_dst);
+        if let Err(e) = bypass_flow.upstream_sock.send_to(payload, original_dst).await {
+            tracing::debug!(dst = %original_dst, error = %e, "bulk CDN bypass UDP send failed");
+        }
+        return;
+    }
+
+    // 2. Accelerated game UDP: fail-closed if no relay endpoint or valid MHGS1 auth context!
+    //    NEVER silently fall back to sending unaccelerated UDP to `original_dst`!
+    #[cfg(feature = "vpn-client")]
+    {
+        let (primary_relay, backup_relay, exit_relay, exit_node_id) = {
+            let rt = udp_core.route.read().unwrap_or_else(|e| e.into_inner());
+            (
+                rt.active_primary_udp,
+                rt.active_backup_udp,
+                rt.active_exit_udp,
+                rt.active_exit_node.clone().unwrap_or_default(),
+            )
+        };
+        let Some(send_dst) = primary_relay.or(exit_relay) else {
+            tracing::debug!(
+                peer = %peer,
+                dst = %original_dst,
+                "dropped game UDP datagram: no active mhgame1 relay endpoint (fail-closed)"
+            );
+            return;
+        };
+        let Some(auth) = udp_core
+            .auth_ctx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(GameSessionAuthContext::is_valid)
+        else {
+            tracing::debug!(
+                peer = %peer,
+                dst = %original_dst,
+                "dropped game UDP datagram: missing valid MHGS1 auth credentials (fail-closed)"
+            );
+            return;
+        };
+
+        let addr_family_v6 = original_dst.is_ipv6();
+        let session_key = FlowKey::RelaySession {
+            assoc_id,
+            client_udp: peer,
+            addr_family_v6,
+            exit_node_id: exit_node_id.clone(),
+        };
+        let flow = match udp_core.lookup_flow(&session_key, now_ms) {
+            Some(existing) => existing,
+            None => {
+                let bind_addr = if send_dst.is_ipv6() {
+                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+                } else {
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+                };
+                let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+                    return;
+                };
+                let sock = Arc::new(sock);
                 let _ = set_udp_dscp_ef(&sock);
-                let (wire_mode, policy_epoch) = udp_core.current_flow_fec_params();
-                Arc::new(FlowShared {
-                    key: flow_key,
+                let mapping_id = udp_core.next_mapping_id.fetch_add(1, Ordering::Relaxed);
+                let shared = Arc::new(FlowShared {
+                    key: session_key,
+                    mapping_id,
                     upstream_sock: Arc::clone(&sock),
                     backup_upstream_sock: StdMutex::new(None),
                     last_used_ms: AtomicU64::new(now_ms),
                     expected_peers: StdMutex::new(Vec::new()),
-                    fec: StdMutex::new(FlowFecState::new(wire_mode, policy_epoch)),
-                })
-            };
-            #[cfg(not(feature = "vpn-client"))]
-            let shared = Arc::new(FlowShared {
-                key: flow_key,
-                upstream_sock: Arc::clone(&sock),
-                backup_upstream_sock: StdMutex::new(None),
-                last_used_ms: AtomicU64::new(now_ms),
-                expected_peers: StdMutex::new(Vec::new()),
-            });
+                    session_id: AtomicU64::new(0),
+                    negotiated_max_payload: AtomicU64::new(GAME_DEFAULT_SAFE_MAX_PAYLOAD as u64),
+                    accepted_features: AtomicU64::new(0),
+                    active_relay_addr: StdRwLock::new(None),
+                    registered_backup_addr: StdRwLock::new(None),
+                    handshake_lock: AsyncMutex::new(()),
+                    pending_accept: StdMutex::new(None),
+                    per_dst_fec: StdMutex::new(PerDestinationFecTable::new()),
+                });
 
-            let reader_shared = Arc::clone(&shared);
-            let reader_sock = Arc::clone(&sock);
-            let reader_core = Arc::clone(udp_core);
-            let reader_client_sock = Arc::clone(client_reply_sock);
-            let reader_stop = Arc::clone(udp_notify);
-            let reader_abort = flow_readers.spawn(async move {
-                run_per_flow_upstream_reader(
-                    reader_shared,
-                    reader_sock,
-                    reader_core,
-                    reader_client_sock,
-                    reader_stop,
-                )
-                .await;
-            });
-            let Some(registered) =
-                udp_core.insert_flow_if_associated(Arc::new(FlowEntry::new(shared, reader_abort)))
-            else {
-                return;
-            };
-            registered
-        }
-    };
+                let reader_shared = Arc::clone(&shared);
+                let reader_sock = Arc::clone(&sock);
+                let reader_core = Arc::clone(udp_core);
+                let reader_client_sock = Arc::clone(client_reply_sock);
+                let reader_stop = Arc::clone(udp_notify);
+                let reader_abort = flow_readers.spawn(async move {
+                    run_per_flow_upstream_reader(
+                        reader_shared,
+                        reader_sock,
+                        reader_core,
+                        reader_client_sock,
+                        reader_stop,
+                        true,
+                    )
+                    .await;
+                });
+                let Some(registered) = udp_core
+                    .insert_flow_if_associated(Arc::new(FlowEntry::new(shared, reader_abort)))
+                else {
+                    return;
+                };
+                registered
+            }
+        };
 
-    let dispatch = match udp_core.process_outbound_packet_with_target(
-        dst_host_owned.as_deref(),
-        Some(original_dst),
-        true,
-        true,
-        payload,
-        now_ms,
-        primary_target,
-        Some(assoc_id),
-        Some(&flow),
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::debug!(peer = %peer, %e, "dropped outbound game UDP packet");
+        let Some(pri_sock) = resolve_flow_socket_for_target(
+            &flow,
+            send_dst,
+            udp_core,
+            client_reply_sock,
+            udp_notify,
+            flow_readers,
+        )
+        .await
+        else {
+            return;
+        };
+
+        let configured_policy = udp_core
+            .dataplane
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .configured_policy;
+
+        let Some((session_id, negotiated_max_payload)) = ensure_mhgs1_session_open(
+            &flow,
+            send_dst,
+            &pri_sock,
+            &exit_node_id,
+            addr_family_v6,
+            &auth,
+            configured_policy,
+        )
+        .await
+        else {
+            return;
+        };
+
+        if !udp_core.is_association_alive(assoc_id) {
             return;
         }
-    };
-
-    match dispatch {
-        OutboundGameDispatch::BulkCdnBypass(raw_payload) => {
-            if let Some(sock) = resolve_flow_socket_for_target(
-                &flow,
-                original_dst,
-                udp_core,
-                client_reply_sock,
-                udp_notify,
-                flow_readers,
-            )
-            .await
-            {
-                flow.record_expected_peer(original_dst);
-                if let Err(e) = sock.send_to(&raw_payload, original_dst).await {
-                    tracing::debug!(
-                        dst = %original_dst,
-                        error = %e,
-                        "bulk CDN bypass UDP send failed"
-                    );
-                }
-            }
+        if payload.len() > negotiated_max_payload as usize {
+            tracing::debug!(
+                peer = %peer,
+                len = payload.len(),
+                negotiated_max_payload,
+                "dropped game UDP payload exceeding negotiated MHGS1 max_payload"
+            );
+            return;
         }
-        OutboundGameDispatch::DirectPassthrough(frames) => {
-            if let Some(send_dst) = primary_target
-                && let Some(sock) = resolve_flow_socket_for_target(
-                    &flow,
-                    send_dst,
-                    udp_core,
-                    client_reply_sock,
-                    udp_notify,
-                    flow_readers,
-                )
-                .await
-            {
+
+        let dispatch = match udp_core.process_outbound_packet_with_target(
+            dst_host_owned.as_deref(),
+            Some(original_dst),
+            true,
+            true,
+            payload,
+            now_ms,
+            Some(send_dst),
+            Some(assoc_id),
+            Some(&flow),
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::debug!(peer = %peer, %e, "dropped outbound game UDP packet");
+                return;
+            }
+        };
+
+        match dispatch {
+            OutboundGameDispatch::BulkCdnBypass(_) => {}
+            OutboundGameDispatch::DirectPassthrough(_) => {}
+            OutboundGameDispatch::FecProtected {
+                primary_frames,
+                backup_frames,
+                ..
+            } => {
+                udp_core.mark_match_activity(now_ms);
                 flow.record_expected_peer(send_dst);
-                for frame in frames {
-                    if let Err(e) = sock.send_to(&frame, send_dst).await {
+                for mhg1 in primary_frames {
+                    if let Ok(wire) = encode_game_udp_inline(session_id, original_dst, &mhg1)
+                        && let Err(e) = pri_sock.send_to(&wire, send_dst).await
+                    {
                         tracing::debug!(
                             dst = %send_dst,
                             error = %e,
-                            "direct passthrough UDP send failed"
+                            "primary MHGS1 game UDP relay send failed"
                         );
                     }
                 }
-            }
-        }
-        OutboundGameDispatch::FecProtected {
-            primary_frames,
-            backup_frames,
-            ..
-        } => {
-            udp_core.mark_match_activity(now_ms);
-            if let Some(send_dst) = primary_target {
-                if let Some(pri_sock) = resolve_flow_socket_for_target(
-                    &flow,
-                    send_dst,
-                    udp_core,
-                    client_reply_sock,
-                    udp_notify,
-                    flow_readers,
-                )
-                .await
-                {
-                    flow.record_expected_peer(send_dst);
-                    for frame in primary_frames {
-                        if let Err(e) = pri_sock.send_to(&frame, send_dst).await {
-                            tracing::debug!(
-                                dst = %send_dst,
-                                error = %e,
-                                "primary game UDP relay send failed"
-                            );
-                        }
-                    }
-                }
                 if !backup_frames.is_empty()
+                    && (flow.accepted_features.load(Ordering::Acquire) as u16 & GAME_FEAT_DUAL_PATH)
+                        != 0
                     && let Some(b_dst) = backup_relay.filter(|&b| b != send_dst)
-                    && let Some(bak_sock) = resolve_flow_socket_for_target(
+                    && let Some(bak_sock) = resolve_backup_socket_for_target(
                         &flow,
                         b_dst,
                         udp_core,
@@ -3027,19 +3739,25 @@ async fn process_socks5_udp_datagram(
                     )
                     .await
                 {
-                    flow.record_expected_peer(b_dst);
-                    for frame in backup_frames {
-                        if let Err(e) = bak_sock.send_to(&frame, b_dst).await {
+                    ensure_backup_peer_registered(&flow, session_id, b_dst, &bak_sock).await;
+                    for mhg1 in backup_frames {
+                        if let Ok(wire) = encode_game_udp_inline(session_id, original_dst, &mhg1)
+                            && let Err(e) = bak_sock.send_to(&wire, b_dst).await
+                        {
                             tracing::debug!(
                                 dst = %b_dst,
                                 error = %e,
-                                "backup dual-path game UDP relay send failed"
+                                "backup dual-path MHGS1 game UDP relay send failed"
                             );
                         }
                     }
                 }
             }
         }
+    }
+    #[cfg(not(feature = "vpn-client"))]
+    {
+        let _ = (payload, client_reply_sock, udp_notify, flow_readers);
     }
 }
 
@@ -3556,6 +4274,95 @@ fn _assert_probe_report_used(_r: &UdpEchoProbeReport) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "vpn-client")]
+    use meshharbor_vpn_core::game_fec::GAME_FEC_MAGIC;
+
+    fn test_auth_ctx() -> GameSessionAuthContext {
+        GameSessionAuthContext {
+            user_token: [0x5Au8; 32],
+            credential_revision: 3,
+            device_id: "test-pc-01".into(),
+        }
+    }
+
+    #[cfg(feature = "vpn-client")]
+    fn make_test_flow_shared(
+        key: FlowKey,
+        upstream_sock: Arc<UdpSocket>,
+        backup_upstream_sock: Option<Arc<UdpSocket>>,
+    ) -> FlowShared {
+        FlowShared {
+            key,
+            mapping_id: 1,
+            upstream_sock,
+            backup_upstream_sock: StdMutex::new(backup_upstream_sock),
+            last_used_ms: AtomicU64::new(now_unix_ms()),
+            expected_peers: StdMutex::new(Vec::new()),
+            session_id: AtomicU64::new(0),
+            negotiated_max_payload: AtomicU64::new(GAME_DEFAULT_SAFE_MAX_PAYLOAD as u64),
+            accepted_features: AtomicU64::new(0),
+            active_relay_addr: StdRwLock::new(None),
+            registered_backup_addr: StdRwLock::new(None),
+            handshake_lock: AsyncMutex::new(()),
+            pending_accept: StdMutex::new(None),
+            per_dst_fec: StdMutex::new(PerDestinationFecTable::new()),
+        }
+    }
+
+    #[cfg(feature = "vpn-client")]
+    fn decode_mhgs1_inline_mhg1(pkt: &[u8]) -> (u64, SocketAddr, &[u8]) {
+        let frame = decode_game_udp_frame(pkt).expect("expected valid MHGS1 data frame");
+        match frame.body {
+            GameUdpFrameBody::InlineAddr { addr, mhg1 } => (frame.session_id, addr, mhg1),
+            other => panic!("expected InlineAddr MHG1 frame, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "vpn-client")]
+    async fn handle_mock_open_if_control(
+        sock: &UdpSocket,
+        pkt: &[u8],
+        src: SocketAddr,
+        next_sid: &mut u64,
+        peer_sids: &mut HashMap<SocketAddr, u64>,
+    ) -> bool {
+        if pkt.len() >= 4 && pkt[0..4] == MHGS_CONTROL_MAGIC {
+            if let Ok(msg) = GameControlMsg::decode(pkt) {
+                match msg {
+                    GameControlMsg::OpenGame(open) => {
+                        let sid = *peer_sids.entry(src).or_insert_with(|| {
+                            let s = *next_sid;
+                            *next_sid += 1;
+                            s
+                        });
+                        let acc = GameAcceptV1 {
+                            status: 0,
+                            session_id: sid,
+                            relay_udp_port: sock.local_addr().unwrap().port(),
+                            destination_id: 0,
+                            max_payload: open.requested_max_payload,
+                            idle_timeout_secs: 300,
+                            accepted_features: open.requested_features,
+                            public_bind_port: 40000,
+                            message: String::new(),
+                        };
+                        let _ = sock
+                            .send_to(&GameControlMsg::GameAccept(acc).encode().unwrap(), src)
+                            .await;
+                    }
+                    GameControlMsg::SetDownlinkFec { .. }
+                    | GameControlMsg::RegisterBackupPeer { .. }
+                    | GameControlMsg::CloseSession { .. }
+                    | GameControlMsg::RegisterDest { .. }
+                    | GameControlMsg::RegisterDestAck { .. }
+                    | GameControlMsg::DownlinkTelemetry { .. }
+                    | GameControlMsg::GameAccept(_) => {}
+                }
+            }
+            return true;
+        }
+        false
+    }
 
     fn sample_nodes() -> (Vec<GameNodeDescriptor>, Vec<GameNodeDescriptor>) {
         let entries = vec![
@@ -3792,9 +4599,11 @@ mod tests {
     #[tokio::test]
     async fn live_end_to_end_socks5_udp_relay_rs_recovery_cdn_bypass_and_assoc_revocation() {
         let rt = GameAccelRuntime::new_isolated();
+        rt.set_auth_context(Some(test_auth_ctx()));
 
-        // Mock upstream MHG1 game relay: decodes RS(4,2), drops 2 consecutive outbound/return
-        // shards to prove real FEC recovery over the live SOCKS5 UDP relay loop (`P0-01`)!
+        // Mock upstream MHGS1 + MHG1 game relay: speaks OpenGameV1 -> GameAcceptV1, decodes
+        // InlineAddr MHG1 RS(4,2), drops 2 consecutive outbound/return shards to prove real FEC
+        // recovery over the live SOCKS5 UDP relay loop (`P0-01`)!
         let mock_relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let mock_relay_addr = mock_relay.local_addr().unwrap();
         let relay_sock = Arc::clone(&mock_relay);
@@ -3804,30 +4613,39 @@ mod tests {
             let mut buf = [0u8; 4096];
             let mut recv_idx = 0usize;
             let mut return_idx = 0usize;
+            let mut next_sid = 1001u64;
+            let mut peer_sids = HashMap::new();
             while let Ok(Ok((n, src))) =
                 tokio::time::timeout(Duration::from_secs(4), relay_sock.recv_from(&mut buf)).await
             {
                 let pkt = &buf[..n];
-                assert_eq!(&pkt[0..4], &GAME_FEC_MAGIC, "relay expects MHG1 frames");
+                if handle_mock_open_if_control(&relay_sock, pkt, src, &mut next_sid, &mut peer_sids)
+                    .await
+                {
+                    continue;
+                }
+                let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(pkt);
+                assert_eq!(&mhg1[0..4], &GAME_FEC_MAGIC, "relay expects MHG1 frames");
                 // Drop outbound shards 1 and 2 to verify RS(4,2) recovery at relay!
                 let idx = recv_idx;
                 recv_idx += 1;
                 if idx == 1 || idx == 2 {
                     continue;
                 }
-                if let Ok(recovered) = dec.decode_packet_at(pkt, now_unix_ms()) {
+                if let Ok(recovered) = dec.decode_packet_at(mhg1, now_unix_ms()) {
                     for p in recovered {
                         let mut reply_body = b"ack:".to_vec();
                         reply_body.extend_from_slice(&p.payload);
                         let out_frames = enc.encode_packet(&reply_body).unwrap();
-                        // Drop return data shards 1 and 2 so live `ingest_inbound_mhg1` recovers them via RS(4,2)!
+                        // Drop return data shards 1 and 2 so live decoder recovers them via RS(4,2)!
                         for f in out_frames {
                             let r_idx = return_idx;
                             return_idx += 1;
                             if r_idx == 1 || r_idx == 2 {
                                 continue;
                             }
-                            let _ = relay_sock.send_to(&f, src).await;
+                            let wire = encode_game_udp_inline(sid, dst, &f).unwrap();
+                            let _ = relay_sock.send_to(&wire, src).await;
                         }
                     }
                 }
@@ -3948,6 +4766,7 @@ mod tests {
     #[tokio::test]
     async fn staggered_burst_drains_live_to_real_target_and_budget_exhaustion_recovers() {
         let rt = GameAccelRuntime::new_isolated();
+        rt.set_auth_context(Some(test_auth_ctx()));
         let sink = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let sink_addr = sink.local_addr().unwrap();
 
@@ -3969,18 +4788,29 @@ mod tests {
         let (_tcp, relay_udp) =
             socks5_udp_associate_client(&info, client_udp.local_addr().unwrap().port()).await;
 
-        let pkt = build_socks5_udp_datagram(sink_addr, b"stagger-test-frame");
+        let game_dst = SocketAddr::from(([127, 0, 0, 1], 27015));
+        let pkt = build_socks5_udp_datagram(game_dst, b"stagger-test-frame");
         client_udp.send_to(&pkt, relay_udp).await.unwrap();
 
-        // Sink MUST receive BOTH primary frame AND delayed staggered replica within 200ms (`P1-06`)!
+        // Sink answers MHGS1 OpenGameV1 -> MUST receive BOTH primary frame AND delayed staggered
+        // InlineAddr MHG1 replica within 300ms (`P1-06`)!
         let mut received = 0usize;
         let mut buf = [0u8; 2048];
-        for _ in 0..2 {
-            let (n, _) = tokio::time::timeout(Duration::from_millis(300), sink.recv_from(&mut buf))
+        let mut next_sid = 2001u64;
+        let mut peer_sids = HashMap::new();
+        while received < 2 {
+            let (n, src) = tokio::time::timeout(Duration::from_millis(1500), sink.recv_from(&mut buf))
                 .await
                 .expect("staggered burst replica must drain via real timer")
                 .unwrap();
-            assert_eq!(&buf[..4.min(n)], &GAME_FEC_MAGIC);
+            if handle_mock_open_if_control(&sink, &buf[..n], src, &mut next_sid, &mut peer_sids)
+                .await
+            {
+                continue;
+            }
+            let (_sid, dst, mhg1) = decode_mhgs1_inline_mhg1(&buf[..n]);
+            assert_eq!(dst, game_dst);
+            assert_eq!(&mhg1[..4], &GAME_FEC_MAGIC);
             received += 1;
         }
         assert_eq!(received, 2);
@@ -4290,9 +5120,10 @@ mod tests {
         use meshharbor_vpn_core::game_fec::GameFecHeader;
 
         let rt = GameAccelRuntime::new_isolated();
+        rt.set_auth_context(Some(test_auth_ctx()));
 
-        // Shared primary relay supporting multiple simultaneous client flows keyed by per-flow
-        // ephemeral upstream SocketAddr (`P0-01`).
+        // Shared primary MHGS1 + MHG1 relay supporting multiple simultaneous client flows keyed
+        // by per-flow ephemeral upstream SocketAddr (`P0-01`).
         let primary_relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let primary_relay_addr = primary_relay.local_addr().unwrap();
         let primary_seen_count = Arc::new(AtomicUsize::new(0));
@@ -4301,11 +5132,19 @@ mod tests {
         let primary_task = tokio::spawn(async move {
             let mut per_peer: HashMap<SocketAddr, (GameFecDecoder, GameFecEncoder)> = HashMap::new();
             let mut buf = [0u8; 4096];
+            let mut next_sid = 3001u64;
+            let mut peer_sids = HashMap::new();
             while let Ok(Ok((n, src))) =
                 tokio::time::timeout(Duration::from_secs(6), p_sock.recv_from(&mut buf)).await
             {
                 let pkt = &buf[..n];
-                assert_eq!(&pkt[0..4], &GAME_FEC_MAGIC);
+                if handle_mock_open_if_control(&p_sock, pkt, src, &mut next_sid, &mut peer_sids)
+                    .await
+                {
+                    continue;
+                }
+                let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(pkt);
+                assert_eq!(&mhg1[0..4], &GAME_FEC_MAGIC);
                 p_cnt.fetch_add(1, Ordering::Relaxed);
                 let (dec, enc) = per_peer.entry(src).or_insert_with(|| {
                     (
@@ -4313,12 +5152,13 @@ mod tests {
                         GameFecEncoder::new(GameFecMode::Off).unwrap(),
                     )
                 });
-                if let Ok(decoded) = dec.decode_packet_at(pkt, now_unix_ms()) {
+                if let Ok(decoded) = dec.decode_packet_at(mhg1, now_unix_ms()) {
                     for p in decoded {
                         let mut body = b"pri:".to_vec();
                         body.extend_from_slice(&p.payload);
                         for f in enc.encode_packet(&body).unwrap() {
-                            let _ = p_sock.send_to(&f, src).await;
+                            let wire = encode_game_udp_inline(sid, dst, &f).unwrap();
+                            let _ = p_sock.send_to(&wire, src).await;
                         }
                     }
                 }
@@ -4427,8 +5267,10 @@ mod tests {
         rt.stop().await;
 
         // (b) Dual-Path Race: unresolvable backup UDP MUST NOT duplicate onto primary, and distinct
-        //     backup UDP sends idx=0 ONLY to primary and idx=1 ONLY to distinct backup (`P0-01`)!
+        //     backup UDP sends idx=0 ONLY to primary and idx=1 ONLY to distinct backup (after
+        //     RegisterBackupPeer, NEVER a second OpenGameV1!).
         let rt_dp = GameAccelRuntime::new_isolated();
+        rt_dp.set_auth_context(Some(test_auth_ctx()));
         let pri_sink = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let bak_sink = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let pri_addr = pri_sink.local_addr().unwrap();
@@ -4494,21 +5336,54 @@ mod tests {
 
         let mut pbuf = [0u8; 2048];
         let mut bbuf = [0u8; 2048];
-        let (pn, psrc) = tokio::time::timeout(Duration::from_secs(2), pri_sink.recv_from(&mut pbuf))
-            .await
-            .expect("primary relay must receive primary frame")
-            .unwrap();
-        let (bn, bsrc) = tokio::time::timeout(Duration::from_secs(2), bak_sink.recv_from(&mut bbuf))
-            .await
-            .expect("distinct backup relay must receive backup frame")
-            .unwrap();
-        let (phdr, ppay) = GameFecHeader::decode(&pbuf[..pn]).unwrap();
-        let (bhdr, bpay) = GameFecHeader::decode(&bbuf[..bn]).unwrap();
+        let mut dp_next_sid = 4001u64;
+        let mut dp_peer_sids = HashMap::new();
+        let (p_sid, p_dst, p_mhg1_bytes, psrc) = loop {
+            let (pn, psrc) = tokio::time::timeout(Duration::from_secs(2), pri_sink.recv_from(&mut pbuf))
+                .await
+                .expect("primary relay must receive OpenGameV1 and primary frame")
+                .unwrap();
+            if handle_mock_open_if_control(&pri_sink, &pbuf[..pn], psrc, &mut dp_next_sid, &mut dp_peer_sids)
+                .await
+            {
+                continue;
+            }
+            let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(&pbuf[..pn]);
+            break (sid, dst, mhg1.to_vec(), psrc);
+        };
+        let mut saw_register_backup = false;
+        let (b_sid, b_dst, b_mhg1_bytes, bsrc) = loop {
+            let (bn, bsrc) = tokio::time::timeout(Duration::from_secs(2), bak_sink.recv_from(&mut bbuf))
+                .await
+                .expect("distinct backup relay must receive RegisterBackupPeer and backup frame")
+                .unwrap();
+            if bn >= 4 && bbuf[..4] == MHGS_CONTROL_MAGIC {
+                match GameControlMsg::decode(&bbuf[..bn]).unwrap() {
+                    GameControlMsg::RegisterBackupPeer { session_id, .. } => {
+                        assert_eq!(session_id, p_sid);
+                        saw_register_backup = true;
+                        continue;
+                    }
+                    other => panic!("backup leg must ONLY send RegisterBackupPeer, never {other:?}"),
+                }
+            }
+            let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(&bbuf[..bn]);
+            break (sid, dst, mhg1.to_vec(), bsrc);
+        };
+        assert!(saw_register_backup, "backup leg must send RegisterBackupPeer before backup frames");
+        assert_eq!(p_sid, b_sid);
+        assert_eq!(p_dst, dp_dst);
+        assert_eq!(b_dst, dp_dst);
+        let (phdr, ppay) = GameFecHeader::decode(&p_mhg1_bytes).unwrap();
+        let (bhdr, bpay) = GameFecHeader::decode(&b_mhg1_bytes).unwrap();
         assert_eq!(phdr.idx, 0, "primary relay receives idx=0 frame only");
         assert_eq!(bhdr.idx, 1, "backup relay receives idx=1 frame only");
         assert_eq!(ppay, b"dual-race-pkt");
         assert_eq!(bpay, b"dual-race-pkt");
-        assert_eq!(psrc, bsrc, "both legs originate from the same per-flow ephemeral socket");
+        assert_ne!(
+            psrc, bsrc,
+            "backup leg must use a dedicated companion socket distinct from primary socket"
+        );
         // Verify primary did NOT receive a duplicate second copy!
         assert!(
             tokio::time::timeout(Duration::from_millis(80), pri_sink.recv_from(&mut pbuf))
@@ -4524,6 +5399,7 @@ mod tests {
     #[tokio::test]
     async fn staggered_burst_purged_immediately_on_tcp_eof() {
         let rt = GameAccelRuntime::new_isolated();
+        rt.set_auth_context(Some(test_auth_ctx()));
         let sink = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let sink_addr = sink.local_addr().unwrap();
 
@@ -4614,36 +5490,55 @@ mod tests {
         let info = rt.adapter_info().await.unwrap();
         let mut e2e_verified = false;
         let mut buf = [0u8; 2048];
+        let mut next_sid = 5001u64;
+        let mut peer_sids = HashMap::new();
+        let game_dst = SocketAddr::from(([127, 0, 0, 1], 27015));
         for _ in 0..3 {
             let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let (tcp_ctrl, relay_udp) =
                 socks5_udp_associate_client(&info, client_udp.local_addr().unwrap().port()).await;
             let sent_before = rt.staggered_sent_count();
 
-            let send_t = std::time::Instant::now();
+            let mut send_t = std::time::Instant::now();
             client_udp
                 .send_to(
-                    &build_socks5_udp_datagram(sink_addr, b"stagger-revoke-me"),
+                    &build_socks5_udp_datagram(game_dst, b"stagger-revoke-me"),
                     relay_udp,
                 )
                 .await
                 .unwrap();
 
-            let (n, _) = tokio::time::timeout(Duration::from_millis(300), sink.recv_from(&mut buf))
-                .await
-                .expect("primary frame must arrive immediately")
-                .unwrap();
-            assert_eq!(&buf[..4.min(n)], &GAME_FEC_MAGIC);
+            loop {
+                let (n, src) = tokio::time::timeout(Duration::from_millis(400), sink.recv_from(&mut buf))
+                    .await
+                    .expect("primary frame must arrive immediately")
+                    .unwrap();
+                if handle_mock_open_if_control(&sink, &buf[..n], src, &mut next_sid, &mut peer_sids)
+                    .await
+                {
+                    // Stagger countdown starts only AFTER GameAcceptV1 opens the session and the
+                    // primary data frame is encoded/queued; exclude handshake RTT from elapsed!
+                    send_t = std::time::Instant::now();
+                    continue;
+                }
+                let (_sid, dst, mhg1) = decode_mhgs1_inline_mhg1(&buf[..n]);
+                assert_eq!(dst, game_dst);
+                assert_eq!(&mhg1[..4], &GAME_FEC_MAGIC);
+                break;
+            }
 
             // Close TCP association BEFORE the 50ms stagger timer fires (`P1-02`)!
             drop(tcp_ctrl);
-            if send_t.elapsed() < Duration::from_millis(30) {
-                let second =
-                    tokio::time::timeout(Duration::from_millis(120), sink.recv_from(&mut buf)).await;
-                assert!(
-                    second.is_err(),
-                    "queued staggered burst copy MUST be dropped on TCP EOF and never transmitted"
-                );
+            if send_t.elapsed() < Duration::from_millis(35) {
+                // Note: TCP EOF may send a best-effort MHGS1 CloseSession control packet; ensure
+                // ZERO data (staggered) frames arrive!
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+                while let Ok(Ok((n, _))) = tokio::time::timeout_at(deadline, sink.recv_from(&mut buf)).await {
+                    if n >= 4 && buf[..4] == MHGS_CONTROL_MAGIC {
+                        continue;
+                    }
+                    panic!("queued staggered burst copy MUST be dropped on TCP EOF and never transmitted");
+                }
                 assert_eq!(rt.pending_staggered_count(), 0);
                 assert_eq!(rt.staggered_sent_count(), sent_before);
                 e2e_verified = true;
@@ -4929,28 +5824,38 @@ mod tests {
 
         // 1. Wildcard (`port == 0`) dual clients on the same loopback IP (`P0-01` 1a)
         let rt = GameAccelRuntime::new_isolated();
+        rt.set_auth_context(Some(test_auth_ctx()));
         let primary_relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let primary_relay_addr = primary_relay.local_addr().unwrap();
         let p_sock = Arc::clone(&primary_relay);
         let primary_task = tokio::spawn(async move {
             let mut per_peer: HashMap<SocketAddr, (GameFecDecoder, GameFecEncoder)> = HashMap::new();
             let mut buf = [0u8; 4096];
+            let mut next_sid = 6001u64;
+            let mut peer_sids = HashMap::new();
             while let Ok(Ok((n, src))) =
                 tokio::time::timeout(Duration::from_secs(6), p_sock.recv_from(&mut buf)).await
             {
                 let pkt = &buf[..n];
+                if handle_mock_open_if_control(&p_sock, pkt, src, &mut next_sid, &mut peer_sids)
+                    .await
+                {
+                    continue;
+                }
+                let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(pkt);
                 let (dec, enc) = per_peer.entry(src).or_insert_with(|| {
                     (
                         GameFecDecoder::with_limits(256 * 1024, 250),
                         GameFecEncoder::new(GameFecMode::Off).unwrap(),
                     )
                 });
-                if let Ok(decoded) = dec.decode_packet_at(pkt, now_unix_ms()) {
+                if let Ok(decoded) = dec.decode_packet_at(mhg1, now_unix_ms()) {
                     for p in decoded {
                         let mut body = b"wc:".to_vec();
                         body.extend_from_slice(&p.payload);
                         for f in enc.encode_packet(&body).unwrap() {
-                            let _ = p_sock.send_to(&f, src).await;
+                            let wire = encode_game_udp_inline(sid, dst, &f).unwrap();
+                            let _ = p_sock.send_to(&wire, src).await;
                         }
                     }
                 }
@@ -5076,23 +5981,21 @@ mod tests {
         let v6_bind = UdpSocket::bind("[::1]:0").await;
         if let Ok(v6_raw) = v6_bind {
             let v6_sock = Arc::new(v6_raw);
-            let test_shared = FlowShared {
-                key: FlowKey {
+            let test_shared = make_test_flow_shared(
+                FlowKey::DirectBypass {
                     assoc_id: 99,
                     client_udp: SocketAddr::from(([127, 0, 0, 1], 45000)),
                     original_dst: SocketAddr::from(([127, 0, 0, 1], 27015)),
                 },
-                upstream_sock: Arc::clone(&v4_sock),
-                backup_upstream_sock: StdMutex::new(Some(Arc::clone(&v6_sock))),
-                last_used_ms: AtomicU64::new(0),
-                expected_peers: StdMutex::new(Vec::new()),
-                fec: StdMutex::new(FlowFecState::new(GameFecMode::Off, 0)),
-            };
+                Arc::clone(&v4_sock),
+                Some(Arc::clone(&v6_sock)),
+            );
             assert!(test_shared.socket_for_family(false).unwrap().local_addr().unwrap().is_ipv4());
             assert!(test_shared.socket_for_family(true).unwrap().local_addr().unwrap().is_ipv6());
 
             // Live E2E Dual-Path Race with IPv4 primary + IPv6 backup relay!
             let rt_mix = GameAccelRuntime::new_isolated();
+            rt_mix.set_auth_context(Some(test_auth_ctx()));
             let pri_v4 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let bak_v6 = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
             let pri_v4_addr = pri_v4.local_addr().unwrap();
@@ -5134,17 +6037,38 @@ mod tests {
 
             let mut pbuf = [0u8; 2048];
             let mut bbuf = [0u8; 2048];
-            let (pn, _) = tokio::time::timeout(Duration::from_secs(2), pri_v4.recv_from(&mut pbuf))
-                .await
-                .expect("IPv4 primary relay must receive idx=0")
-                .unwrap();
-            let (bn, bsrc) =
-                tokio::time::timeout(Duration::from_secs(2), bak_v6.recv_from(&mut bbuf))
+            let mut mix_next_sid = 7001u64;
+            let mut mix_peer_sids = HashMap::new();
+            let (p_sid, p_mhg1_bytes) = loop {
+                let (pn, psrc) = tokio::time::timeout(Duration::from_secs(2), pri_v4.recv_from(&mut pbuf))
                     .await
-                    .expect("IPv6 backup relay must receive idx=1 via companion IPv6 socket")
+                    .expect("IPv4 primary relay must receive OpenGameV1 and idx=0")
                     .unwrap();
-            let (phdr, ppay) = GameFecHeader::decode(&pbuf[..pn]).unwrap();
-            let (bhdr, bpay) = GameFecHeader::decode(&bbuf[..bn]).unwrap();
+                if handle_mock_open_if_control(&pri_v4, &pbuf[..pn], psrc, &mut mix_next_sid, &mut mix_peer_sids)
+                    .await
+                {
+                    continue;
+                }
+                let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(&pbuf[..pn]);
+                assert_eq!(dst, mix_dst);
+                break (sid, mhg1.to_vec());
+            };
+            let (b_sid, b_mhg1_bytes, bsrc) = loop {
+                let (bn, bsrc) =
+                    tokio::time::timeout(Duration::from_secs(2), bak_v6.recv_from(&mut bbuf))
+                        .await
+                        .expect("IPv6 backup relay must receive RegisterBackupPeer and idx=1 via companion IPv6 socket")
+                        .unwrap();
+                if bn >= 4 && bbuf[..4] == MHGS_CONTROL_MAGIC {
+                    continue;
+                }
+                let (sid, dst, mhg1) = decode_mhgs1_inline_mhg1(&bbuf[..bn]);
+                assert_eq!(dst, mix_dst);
+                break (sid, mhg1.to_vec(), bsrc);
+            };
+            assert_eq!(p_sid, b_sid);
+            let (phdr, ppay) = GameFecHeader::decode(&p_mhg1_bytes).unwrap();
+            let (bhdr, bpay) = GameFecHeader::decode(&b_mhg1_bytes).unwrap();
             assert_eq!(phdr.idx, 0);
             assert_eq!(bhdr.idx, 1);
             assert_eq!(ppay, b"mixed-v4-v6-race");
@@ -5154,7 +6078,8 @@ mod tests {
             // Reply ONLY from the IPv6 backup relay -> companion reader must decode & forward to client!
             let mut b_enc = GameFecEncoder::new(GameFecMode::Off).unwrap();
             for frame in b_enc.encode_packet(b"bak-v6-reply").unwrap() {
-                bak_v6.send_to(&frame, bsrc).await.unwrap();
+                let wire = encode_game_udp_inline(p_sid, mix_dst, &frame).unwrap();
+                bak_v6.send_to(&wire, bsrc).await.unwrap();
             }
             let (cn, _) =
                 tokio::time::timeout(Duration::from_secs(2), mix_client.recv_from(&mut rbuf))
@@ -5204,18 +6129,15 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let reader_abort = reader_handle.abort_handle();
-        let shared = Arc::new(FlowShared {
-            key: FlowKey {
+        let shared = Arc::new(make_test_flow_shared(
+            FlowKey::DirectBypass {
                 assoc_id: aid,
                 client_udp: SocketAddr::from(([127, 0, 0, 1], 44123)),
                 original_dst: sink_addr,
             },
-            upstream_sock: Arc::clone(&orphan_sock),
-            backup_upstream_sock: StdMutex::new(None),
-            last_used_ms: AtomicU64::new(now_unix_ms()),
-            expected_peers: StdMutex::new(Vec::new()),
-            fec: StdMutex::new(FlowFecState::new(GameFecMode::Off, 0)),
-        });
+            Arc::clone(&orphan_sock),
+            None,
+        ));
         let inserted = rt
             .core
             .insert_flow_if_associated(Arc::new(FlowEntry::new(shared, reader_abort)));
@@ -5496,5 +6418,379 @@ mod tests {
         );
         assert_eq!(rt_vpn.telemetry_snapshot().probed_at_ms, None);
         rt_vpn.stop().await;
+    }
+
+    #[cfg(feature = "vpn-ingress")]
+    #[tokio::test]
+    async fn e2e_socks5_udp_through_live_game_relay_direct_exit_hybrid_and_entry_to_exit() {
+        use meshharbor_vpn_core::flow_proto::{NodeAuthTable, UserVpnGrant};
+        use meshharbor_vpn_core::ingress::game_relay::{GameRelayConfig, GameRelayServer};
+        use meshharbor_vpn_core::ingress::{IngressNodeRole, IngressRouter};
+        use meshharbor_vpn_core::types::NoopSocketBinder;
+        use std::collections::HashSet;
+
+        let auth_ctx = test_auth_ctx();
+        let auth_table = NodeAuthTable::new();
+        let mut allowed_exits = HashSet::new();
+        allowed_exits.insert("jp-tokyo-01".to_string());
+        allowed_exits.insert("hk-edge-01".to_string());
+        auth_table.upsert_with_raw_token(
+            &auth_ctx.user_token,
+            UserVpnGrant {
+                user_id: "u-gamer-1".into(),
+                credential_rev: auth_ctx.credential_revision,
+                allowed_exit_ids: allowed_exits,
+                allow_direct_exit: true,
+                expires_at_ms: (now_unix_ms() + 120_000) as i64,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+        );
+
+        // Two real UDP echo game servers (Echo 1 & Echo 2) that record the observed Exit source
+        // SocketAddr so we prove RFC 4787 Endpoint-Independent Mapping across destinations!
+        async fn spawn_udp_echo(prefix: &'static str, reply_every_n: usize) -> (SocketAddr, Arc<StdMutex<Vec<SocketAddr>>>, tokio::task::JoinHandle<()>) {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let addr = sock.local_addr().unwrap();
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let seen_c = Arc::clone(&seen);
+            let handle = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let mut count = 0usize;
+                while let Ok(Ok((n, src))) =
+                    tokio::time::timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await
+                {
+                    seen_c.lock().unwrap().push(src);
+                    count += 1;
+                    if reply_every_n == 0 || count % reply_every_n == 0 {
+                        let mut reply = prefix.as_bytes().to_vec();
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = sock.send_to(&reply, src).await;
+                    }
+                }
+            });
+            (addr, seen, handle)
+        }
+
+        let (echo1_addr, echo1_seen, echo1_task) = spawn_udp_echo("e1:", 1).await;
+        let (echo2_addr, echo2_seen, echo2_task) = spawn_udp_echo("e2:", 1).await;
+        let (asym_addr, _asym_seen, asym_task) = spawn_udp_echo("as:", 2).await;
+
+        // 1. Live Exit GameRelayServer (`jp-tokyo-01`)
+        let exit_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "jp-tokyo-01".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        let exit_relay = GameRelayServer::start_with_config(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&auth_table),
+            exit_router,
+            GameRelayConfig::default(),
+        )
+        .await
+        .expect("start exit GameRelayServer");
+
+        // 2. Live Entry-only GameRelayServer (`po0-gz`) transiting `jp-tokyo-01` -> exit_relay
+        let entry_transit_map = Arc::new(parking_lot::RwLock::new(HashMap::from([(
+            "jp-tokyo-01".to_string(),
+            exit_relay.local_addr(),
+        )])));
+        let entry_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Entry {
+                node_id: "po0-gz".into(),
+                exit_endpoints: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        let entry_relay = GameRelayServer::start_with_config(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&auth_table),
+            entry_router,
+            GameRelayConfig {
+                transit_exit_game_endpoints: Some(Arc::clone(&entry_transit_map)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start entry GameRelayServer");
+
+        // 3. Live Hybrid GameRelayServer (`hk-edge-01` locally, transits `jp-tokyo-01` remotely)
+        let hybrid_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Hybrid {
+                node_id: "hk-edge-01".into(),
+                exit_endpoints: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        let hybrid_relay = GameRelayServer::start_with_config(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&auth_table),
+            hybrid_router,
+            GameRelayConfig {
+                transit_exit_game_endpoints: Some(Arc::clone(&entry_transit_map)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start hybrid GameRelayServer");
+
+        // === Part A: Direct Exit + RFC 4787 EIM across 2 real game servers + asymmetric loss ===
+        let rt_direct = GameAccelRuntime::new_isolated();
+        rt_direct.set_auth_context(Some(auth_ctx.clone()));
+        let (mut entries, mut exits) = sample_nodes();
+        exits[0].udp_endpoint = Some(exit_relay.local_addr().to_string());
+        entries[0].udp_endpoint = None;
+        entries[1].udp_endpoint = None;
+        let cfg_direct = GameAccelRuntimeConfig {
+            enabled: true,
+            standalone_without_vpn: true,
+            entry_mode: "manual".into(),
+            primary_entry_id: Some("po0-gz".into()),
+            exit_region: "jp".into(),
+            exit_node_id: Some("jp-tokyo-01".into()),
+            fec_policy: "rs_parity".into(),
+            rs_k: 2,
+            rs_r: 1,
+            ..Default::default()
+        };
+        rt_direct
+            .reconcile(cfg_direct, false, &entries, &exits)
+            .await
+            .unwrap();
+        let info_direct = rt_direct.adapter_info().await.unwrap();
+        let c_direct = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tcp_direct, relay_direct) =
+            socks5_udp_associate_client(&info_direct, c_direct.local_addr().unwrap().port()).await;
+
+        let mut rbuf = [0u8; 2048];
+        for i in 0..2u8 {
+            c_direct
+                .send_to(
+                    &build_socks5_udp_datagram(echo1_addr, format!("d1-{i}").as_bytes()),
+                    relay_direct,
+                )
+                .await
+                .unwrap();
+            c_direct
+                .send_to(
+                    &build_socks5_udp_datagram(echo2_addr, format!("d2-{i}").as_bytes()),
+                    relay_direct,
+                )
+                .await
+                .unwrap();
+        }
+        let mut got_direct = Vec::new();
+        for _ in 0..4 {
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(3), c_direct.recv_from(&mut rbuf))
+                    .await
+                    .expect("direct exit E2E must deliver all 4 replies")
+                    .unwrap();
+            let (src, body) = parse_socks5_udp_datagram(&rbuf[..n]).unwrap();
+            got_direct.push((src, String::from_utf8_lossy(body).to_string()));
+        }
+        assert!(got_direct.contains(&(echo1_addr, "e1:d1-0".into())));
+        assert!(got_direct.contains(&(echo1_addr, "e1:d1-1".into())));
+        assert!(got_direct.contains(&(echo2_addr, "e2:d2-0".into())));
+        assert!(got_direct.contains(&(echo2_addr, "e2:d2-1".into())));
+
+        // RFC 4787 Endpoint-Independent Mapping: BOTH echo1 and echo2 MUST see the SAME Exit IP:port!
+        let exit_src_1 = echo1_seen.lock().unwrap()[0];
+        let exit_src_2 = echo2_seen.lock().unwrap()[0];
+        assert_eq!(
+            exit_src_1, exit_src_2,
+            "RFC 4787 EIM: single session MUST reuse one persistent Exit SocketAddr across game servers"
+        );
+
+        // Asymmetric traffic (6 outbound, only 3 downlink replies): downlink loss MUST remain 0.0%!
+        for i in 0..6u8 {
+            c_direct
+                .send_to(
+                    &build_socks5_udp_datagram(asym_addr, format!("asym-{i}").as_bytes()),
+                    relay_direct,
+                )
+                .await
+                .unwrap();
+        }
+        for _ in 0..3 {
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(3), c_direct.recv_from(&mut rbuf))
+                    .await
+                    .expect("asymmetric echo replies must arrive")
+                    .unwrap();
+            let (src, _) = parse_socks5_udp_datagram(&rbuf[..n]).unwrap();
+            assert_eq!(src, asym_addr);
+        }
+        assert_eq!(
+            rt_direct.telemetry_snapshot().raw_loss_pct,
+            0.0,
+            "asymmetric outbound/inbound packet counts must NOT fabricate false downlink loss"
+        );
+        drop(tcp_direct);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(rt_direct.active_flow_count(), 0);
+        rt_direct.stop().await;
+
+        // === Part B: Entry-only -> Exit authenticated UDP transit E2E ===
+        let rt_entry = GameAccelRuntime::new_isolated();
+        rt_entry.set_auth_context(Some(auth_ctx.clone()));
+        entries[0].udp_endpoint = Some(entry_relay.local_addr().to_string());
+        exits[0].udp_endpoint = None;
+        let cfg_entry = GameAccelRuntimeConfig {
+            enabled: true,
+            standalone_without_vpn: true,
+            entry_mode: "manual".into(),
+            primary_entry_id: Some("po0-gz".into()),
+            exit_region: "jp".into(),
+            exit_node_id: Some("jp-tokyo-01".into()),
+            fec_policy: "rs_parity".into(),
+            rs_k: 2,
+            rs_r: 1,
+            ..Default::default()
+        };
+        rt_entry
+            .reconcile(cfg_entry, false, &entries, &exits)
+            .await
+            .unwrap();
+        let info_entry = rt_entry.adapter_info().await.unwrap();
+        let c_entry = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tcp_entry, relay_entry) =
+            socks5_udp_associate_client(&info_entry, c_entry.local_addr().unwrap().port()).await;
+        for i in 0..2u8 {
+            c_entry
+                .send_to(
+                    &build_socks5_udp_datagram(echo1_addr, format!("e2x-{i}").as_bytes()),
+                    relay_entry,
+                )
+                .await
+                .unwrap();
+        }
+        for i in 0..2u8 {
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(3), c_entry.recv_from(&mut rbuf))
+                    .await
+                    .expect("Entry->Exit transit must deliver game reply")
+                    .unwrap();
+            let (src, body) = parse_socks5_udp_datagram(&rbuf[..n]).unwrap();
+            assert_eq!(src, echo1_addr);
+            assert_eq!(body, format!("e1:e2x-{i}").as_bytes());
+        }
+        drop(tcp_entry);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(rt_entry.active_flow_count(), 0);
+        rt_entry.stop().await;
+
+        // === Part C: Hybrid local Exit (`hk-edge-01`) + Hybrid -> Remote Exit (`jp-tokyo-01`) ===
+        let rt_hyb = GameAccelRuntime::new_isolated();
+        rt_hyb.set_auth_context(Some(auth_ctx.clone()));
+        entries[0].udp_endpoint = Some(hybrid_relay.local_addr().to_string());
+        for (target_exit, region, tag) in [
+            ("hk-edge-01", "hk", "hyb-local"),
+            ("jp-tokyo-01", "jp", "hyb-remote"),
+        ] {
+            let cfg_h = GameAccelRuntimeConfig {
+                enabled: true,
+                standalone_without_vpn: true,
+                entry_mode: "manual".into(),
+                primary_entry_id: Some("po0-gz".into()),
+                exit_region: region.into(),
+                exit_node_id: Some(target_exit.into()),
+                fec_policy: "off".into(),
+                ..Default::default()
+            };
+            rt_hyb
+                .reconcile(cfg_h, false, &entries, &exits)
+                .await
+                .unwrap();
+            let info_h = rt_hyb.adapter_info().await.unwrap();
+            let c_h = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tcp_h, relay_h) =
+                socks5_udp_associate_client(&info_h, c_h.local_addr().unwrap().port()).await;
+            c_h.send_to(&build_socks5_udp_datagram(echo2_addr, tag.as_bytes()), relay_h)
+                .await
+                .unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(3), c_h.recv_from(&mut rbuf))
+                .await
+                .unwrap_or_else(|_| panic!("{tag} must receive reply"))
+                .unwrap();
+            let (src, body) = parse_socks5_udp_datagram(&rbuf[..n]).unwrap();
+            assert_eq!(src, echo2_addr);
+            assert_eq!(body, format!("e2:{tag}").as_bytes());
+            drop(tcp_h);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        rt_hyb.stop().await;
+
+        // === Part D: Fail-closed guards (no auth_ctx / no relay endpoint => ZERO leak to original_dst!) ===
+        let rt_fc = GameAccelRuntime::new_isolated();
+        // Deliberately NO auth_ctx set!
+        let mut fc_entries = entries.clone();
+        fc_entries[0].udp_endpoint = Some(exit_relay.local_addr().to_string());
+        let cfg_fc = GameAccelRuntimeConfig {
+            enabled: true,
+            standalone_without_vpn: true,
+            entry_mode: "manual".into(),
+            primary_entry_id: Some("po0-gz".into()),
+            exit_region: "jp".into(),
+            exit_node_id: Some("jp-tokyo-01".into()),
+            fec_policy: "off".into(),
+            ..Default::default()
+        };
+        rt_fc
+            .reconcile(cfg_fc.clone(), false, &fc_entries, &exits)
+            .await
+            .unwrap();
+        let info_fc = rt_fc.adapter_info().await.unwrap();
+        let c_fc = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (_tcp_fc, relay_fc) =
+            socks5_udp_associate_client(&info_fc, c_fc.local_addr().unwrap().port()).await;
+        let before_e1 = echo1_seen.lock().unwrap().len();
+        c_fc.send_to(&build_socks5_udp_datagram(echo1_addr, b"no-auth-no-leak"), relay_fc)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(180), c_fc.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "missing auth_ctx MUST fail closed and never leak directly to original_dst"
+        );
+        assert_eq!(echo1_seen.lock().unwrap().len(), before_e1);
+
+        // With auth_ctx but NO relay endpoint -> STILL fail closed with zero leak to original_dst!
+        rt_fc.set_auth_context(Some(auth_ctx));
+        fc_entries[0].udp_endpoint = None;
+        let mut fc_exits = exits.clone();
+        fc_exits[0].udp_endpoint = None;
+        rt_fc
+            .reconcile(cfg_fc, false, &fc_entries, &fc_exits)
+            .await
+            .unwrap();
+        c_fc.send_to(&build_socks5_udp_datagram(echo1_addr, b"no-relay-no-leak"), relay_fc)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(180), c_fc.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "missing relay endpoint MUST fail closed and never fall back to original_dst"
+        );
+        assert_eq!(echo1_seen.lock().unwrap().len(), before_e1);
+
+        rt_fc.stop().await;
+        hybrid_relay.stop().await;
+        entry_relay.stop().await;
+        exit_relay.stop().await;
+        echo1_task.abort();
+        echo2_task.abort();
+        asym_task.abort();
     }
 }

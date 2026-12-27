@@ -204,7 +204,7 @@ pub async fn validate_mihomo_config(
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{}\n{}", stdout.trim(), stderr.trim());
-        let snippet: String = combined.trim().chars().take(600).collect();
+        let snippet = redact_mihomo_validation_snippet(combined.trim());
         bail!(
             "mihomo -t rejected config {} (exit {:?}): {snippet}",
             config_path.display(),
@@ -212,6 +212,32 @@ pub async fn validate_mihomo_config(
         );
     }
     Ok(())
+}
+
+/// Redact any leaked ephemeral loopback game credentials (`mhg-*` usernames, `username:` /
+/// `password:` / `secret:` YAML fragments) before surfacing `mihomo -t` child error output.
+fn redact_mihomo_validation_snippet(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(600));
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        let redacted = if lower.contains("password:")
+            || lower.contains("username:")
+            || lower.contains("mhg-")
+            || lower.contains("secret:")
+        {
+            "[REDACTED CREDENTIAL LINE]".to_string()
+        } else {
+            line.to_string()
+        };
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&redacted);
+        if out.len() >= 600 {
+            break;
+        }
+    }
+    out.chars().take(600).collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -287,6 +313,7 @@ impl MihomoProxiesSnapshot {
 
         let groups_json: Vec<Value> = ordered_group_names
             .into_iter()
+            .filter(|name| !super::mihomo_config::is_hidden_internal_outbound(name))
             .filter_map(|name| {
                 let entry = self.proxies.get(name)?;
                 let kind_str = match entry.kind.to_ascii_lowercase().as_str() {
@@ -301,6 +328,7 @@ impl MihomoProxiesSnapshot {
                     .as_deref()
                     .unwrap_or(&[])
                     .iter()
+                    .filter(|m| !super::mihomo_config::is_hidden_internal_outbound(m))
                     .map(|m| {
                         let rtt = self.proxies.get(m).and_then(MihomoProxyEntry::latest_rtt_ms);
                         json!({
@@ -310,10 +338,14 @@ impl MihomoProxiesSnapshot {
                         })
                     })
                     .collect();
+                let selected = entry
+                    .now
+                    .as_deref()
+                    .filter(|s| !super::mihomo_config::is_hidden_internal_outbound(s));
                 Some(json!({
                     "name": name,
                     "type": kind_str,
-                    "selected": entry.now,
+                    "selected": selected,
                     "members": members,
                 }))
             })
@@ -324,6 +356,7 @@ impl MihomoProxiesSnapshot {
             .iter()
             .filter(|(k, v)| {
                 !v.is_group()
+                    && !super::mihomo_config::is_hidden_internal_outbound(k)
                     && !k.eq_ignore_ascii_case("DIRECT")
                     && !k.eq_ignore_ascii_case("REJECT")
                     && !k.eq_ignore_ascii_case("REJECT-DROP")
@@ -1099,6 +1132,11 @@ impl MihomoRuntimeHandle {
 
     /// Select `member` inside selector group `group` via `PUT /proxies/{urlencoded_group}`.
     pub async fn select_proxy(&self, group: &str, member: &str) -> Result<()> {
+        if super::mihomo_config::is_hidden_internal_outbound(group)
+            || super::mihomo_config::is_hidden_internal_outbound(member)
+        {
+            bail!("cannot select reserved internal outbound");
+        }
         let enc = percent_encode_path_segment(group);
         let url = format!("{}/proxies/{enc}", self.ctrl_base_url);
         let resp = self
@@ -1148,6 +1186,9 @@ impl MihomoRuntimeHandle {
     /// Fetch a single live proxy or selector group entry (e.g. `GLOBAL`) via
     /// `GET /proxies/{urlencoded_name}`.
     pub async fn get_proxy(&self, name: &str) -> Result<MihomoProxyEntry> {
+        if super::mihomo_config::is_hidden_internal_outbound(name) {
+            bail!("cannot query reserved internal outbound");
+        }
         let enc = percent_encode_path_segment(name);
         let url = format!("{}/proxies/{enc}", self.ctrl_base_url);
         let resp = self
@@ -1161,6 +1202,23 @@ impl MihomoRuntimeHandle {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             bail!("Mihomo GET /proxies/{name} returned HTTP {status}: {body}");
+        }
+        if name.eq_ignore_ascii_case("GLOBAL") {
+            let mut entry = resp
+                .json::<MihomoProxyEntry>()
+                .await
+                .with_context(|| format!("parse Mihomo /proxies/{name} JSON"))?;
+            if let Some(ref mut all) = entry.all {
+                all.retain(|m| !super::mihomo_config::is_hidden_internal_outbound(m));
+            }
+            if entry
+                .now
+                .as_deref()
+                .is_some_and(super::mihomo_config::is_hidden_internal_outbound)
+            {
+                entry.now = None;
+            }
+            return Ok(entry);
         }
         resp.json::<MihomoProxyEntry>()
             .await
@@ -1266,6 +1324,9 @@ impl MihomoRuntimeHandle {
         url: Option<&str>,
         timeout_ms: u32,
     ) -> Result<Option<u32>> {
+        if super::mihomo_config::is_hidden_internal_outbound(name) {
+            bail!("cannot probe reserved internal outbound");
+        }
         let timeout_ms = timeout_ms.clamp(500, 15_000);
         let timeout = Duration::from_millis(timeout_ms as u64);
         let deadline = Instant::now() + timeout;
@@ -1494,6 +1555,7 @@ impl MihomoRuntimeHandle {
                 }
                 let mut out: Vec<(String, Option<u32>, Option<String>)> = map
                     .into_iter()
+                    .filter(|(name, _)| !super::mihomo_config::is_hidden_internal_outbound(name))
                     .map(|(name, delay)| {
                         if delay > 0 {
                             (name, Some(delay), None)
@@ -1525,6 +1587,9 @@ impl MihomoRuntimeHandle {
         let mut out = Vec::with_capacity(members.len());
         let mut to_probe = Vec::with_capacity(members.len());
         for m in members {
+            if super::mihomo_config::is_hidden_internal_outbound(&m) {
+                continue;
+            }
             if m.eq_ignore_ascii_case("DIRECT") || m.eq_ignore_ascii_case("REJECT") {
                 out.push((m, Some(0), None));
             } else {
@@ -3397,5 +3462,59 @@ mod tests {
         assert!(reqs[2].starts_with("POST /configs/geo "));
         assert!(reqs[3].starts_with("POST /upgrade/geo "));
         srv.abort();
+    }
+
+    #[test]
+    fn filters_hidden_game_accel_outbound_and_redacts_validation_secrets() {
+        let mut snap = MihomoProxiesSnapshot::default();
+        snap.proxies.insert(
+            "GLOBAL".into(),
+            MihomoProxyEntry {
+                name: "GLOBAL".into(),
+                kind: "Selector".into(),
+                now: Some(super::super::mihomo_config::HIDDEN_GAME_ACCEL_OUTBOUND.into()),
+                all: Some(vec![
+                    "JP-Tokyo-01".into(),
+                    super::super::mihomo_config::HIDDEN_GAME_ACCEL_OUTBOUND.into(),
+                    "DIRECT".into(),
+                ]),
+                history: Vec::new(),
+            },
+        );
+        snap.proxies.insert(
+            "JP-Tokyo-01".into(),
+            MihomoProxyEntry {
+                name: "JP-Tokyo-01".into(),
+                kind: "Shadowsocks".into(),
+                now: None,
+                all: None,
+                history: vec![MihomoDelayHistory { delay: 35 }],
+            },
+        );
+        snap.proxies.insert(
+            super::super::mihomo_config::HIDDEN_GAME_ACCEL_OUTBOUND.into(),
+            MihomoProxyEntry {
+                name: super::super::mihomo_config::HIDDEN_GAME_ACCEL_OUTBOUND.into(),
+                kind: "Socks5".into(),
+                now: None,
+                all: None,
+                history: Vec::new(),
+            },
+        );
+        let projected = snap.to_localapi_groups_json(&["GLOBAL".to_string()]);
+        let raw = projected.to_string();
+        assert!(
+            !raw.contains(super::super::mihomo_config::HIDDEN_GAME_ACCEL_OUTBOUND),
+            "hidden outbound must never leak into projected LocalAPI JSON: {raw}"
+        );
+        assert!(raw.contains("JP-Tokyo-01"));
+        assert!(projected["groups"][0]["selected"].is_null());
+
+        let leak = "error parsing proxy\n  username: \"mhg-deadbeef01020304\"\n  password: \"topsecret\"\nok line";
+        let clean = redact_mihomo_validation_snippet(leak);
+        assert!(!clean.contains("mhg-deadbeef01020304"));
+        assert!(!clean.contains("topsecret"));
+        assert!(clean.contains("error parsing proxy"));
+        assert!(clean.contains("ok line"));
     }
 }

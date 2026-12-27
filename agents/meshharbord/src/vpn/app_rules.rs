@@ -16,8 +16,26 @@ use meshharbor_node_core::atomic_io::write_atomic_0600_serialized;
 use meshharbor_node_core::vpn_policy::VpnAppRulesPayload;
 
 const APP_RULES_FILE: &str = "app-rules.json";
-const BEGIN_MARKER: &str = "  # BEGIN MESHHARBOR APP RULES";
-const END_MARKER: &str = "  # END MESHHARBOR APP RULES";
+pub const BEGIN_GAME_BOOST_MARKER: &str = "  # BEGIN MESHHARBOR GAME BOOST";
+pub const END_GAME_BOOST_MARKER: &str = "  # END MESHHARBOR GAME BOOST";
+pub const BEGIN_APP_RULES_MARKER: &str = "  # BEGIN MESHHARBOR APP RULES";
+pub const END_APP_RULES_MARKER: &str = "  # END MESHHARBOR APP RULES";
+pub const BEGIN_LAN_POLICY_MARKER: &str = "  # BEGIN MESHHARBOR LAN POLICY";
+pub const END_LAN_POLICY_MARKER: &str = "  # END MESHHARBOR LAN POLICY";
+
+const BEGIN_MARKER: &str = BEGIN_APP_RULES_MARKER;
+const END_MARKER: &str = END_APP_RULES_MARKER;
+
+/// Canonical deterministic precedence order for managed blocks inside `prepend-rules:`:
+/// 1. Game Boost (Bulk CDN DIRECT -> Game UDP -> Game TCP)
+/// 2. App Rules (per-process split tunneling)
+/// 3. Router LAN Policy (per-MAC/IP policy)
+/// 4. User-defined `prepend-rules` verbatim after all managed blocks.
+const CANONICAL_MANAGED_BLOCKS: [(&str, &str); 3] = [
+    (BEGIN_GAME_BOOST_MARKER, END_GAME_BOOST_MARKER),
+    (BEGIN_APP_RULES_MARKER, END_APP_RULES_MARKER),
+    (BEGIN_LAN_POLICY_MARKER, END_LAN_POLICY_MARKER),
+];
 
 pub fn app_rules_path(vpn_data_dir: &Path) -> PathBuf {
     vpn_data_dir.join(APP_RULES_FILE)
@@ -52,12 +70,18 @@ pub fn merge_app_rules_into_override_yaml(
 /// Structured, zero-dependency YAML merger for a named managed block inside top-level
 /// `prepend-rules:`.
 ///
+/// Guarantees canonical deterministic precedence regardless of save order:
+/// 1. `# BEGIN MESHHARBOR GAME BOOST` .. `# END MESHHARBOR GAME BOOST`
+/// 2. `# BEGIN MESHHARBOR APP RULES` .. `# END MESHHARBOR APP RULES`
+/// 3. `# BEGIN MESHHARBOR LAN POLICY` .. `# END MESHHARBOR LAN POLICY`
+/// 4. Any non-canonical custom managed block
+/// 5. User-defined `prepend-rules` preserved verbatim after managed blocks.
+///
 /// Handles valid alternative YAML formatting safely:
 /// - `prepend-rules: []`, `prepend-rules: null`, `prepend-rules: ~`, `prepend-rules: # comment`
 /// - inline flow lists (`prepend-rules: ["DOMAIN,a.com,DIRECT", 'DOMAIN,b.com,PROXY']`)
 /// - duplicate top-level `prepend-rules:` sections in existing input (coalesced into ONE!)
 /// - arbitrary sibling top-level sections (`append-rules`, `prepend-proxies`, `prepend-proxy-groups`, etc.)
-/// - sibling managed blocks (e.g. App Rules + Game Boost + Router LAN Policy coexist cleanly)
 /// - removes empty/dangling `prepend-rules:` section when no entries remain.
 pub fn merge_managed_prepend_rules_block(
     existing_override_yaml: Option<&str>,
@@ -68,8 +92,13 @@ pub fn merge_managed_prepend_rules_block(
     let begin_trimmed = begin_marker.trim();
     let end_trimmed = end_marker.trim();
 
+    let canonical_target_idx = CANONICAL_MANAGED_BLOCKS
+        .iter()
+        .position(|(b, e)| b.trim() == begin_trimmed && e.trim() == end_trimmed);
+
     let mut other_sections: Vec<Vec<String>> = Vec::new();
-    let mut kept_prepend_body: Vec<String> = Vec::new();
+    let mut canonical_bodies: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut user_prepend_body: Vec<String> = Vec::new();
 
     if let Some(raw) = existing_override_yaml {
         let cleaned_raw = raw.trim_start_matches('\u{feff}');
@@ -83,24 +112,47 @@ pub fn merge_managed_prepend_rules_block(
                 for item in parse_inline_flow_string_list(&inline_val) {
                     let escaped =
                         serde_json::to_string(&item).unwrap_or_else(|_| format!("\"{item}\""));
-                    kept_prepend_body.push(format!("  - {escaped}"));
+                    user_prepend_body.push(format!("  - {escaped}"));
                 }
 
-                // Walk block body lines, stripping ONLY our managed `(begin_marker..=end_marker)`
-                // block while preserving sibling managed blocks and user rules verbatim.
-                let mut skipping = false;
+                // Partition block body lines into canonical managed slots vs user lines,
+                // stripping the target managed block (to be replaced with `new_rules`).
+                enum ActiveBlock {
+                    Canonical(usize),
+                    CustomTarget,
+                }
+                let mut active: Option<ActiveBlock> = None;
                 for line in body_lines {
                     let t = line.trim();
-                    if t == begin_trimmed {
-                        skipping = true;
+                    if let Some(idx) = CANONICAL_MANAGED_BLOCKS
+                        .iter()
+                        .position(|(b, _)| b.trim() == t)
+                    {
+                        active = Some(ActiveBlock::Canonical(idx));
                         continue;
                     }
-                    if t == end_trimmed {
-                        skipping = false;
+                    if canonical_target_idx.is_none() && t == begin_trimmed {
+                        active = Some(ActiveBlock::CustomTarget);
                         continue;
                     }
-                    if !skipping && !t.is_empty() {
-                        kept_prepend_body.push(line);
+                    match active {
+                        Some(ActiveBlock::Canonical(idx)) => {
+                            if t == CANONICAL_MANAGED_BLOCKS[idx].1.trim() {
+                                active = None;
+                            } else if canonical_target_idx != Some(idx) && !t.is_empty() {
+                                canonical_bodies[idx].push(line);
+                            }
+                        }
+                        Some(ActiveBlock::CustomTarget) => {
+                            if t == end_trimmed {
+                                active = None;
+                            }
+                        }
+                        None => {
+                            if !t.is_empty() {
+                                user_prepend_body.push(line);
+                            }
+                        }
                     }
                 }
             } else {
@@ -116,16 +168,35 @@ pub fn merge_managed_prepend_rules_block(
         }
     }
 
-    let mut final_prepend: Vec<String> = Vec::new();
-    if !new_rules.is_empty() {
-        final_prepend.push(begin_marker.to_string());
-        for rule in new_rules {
+    let formatted_new: Vec<String> = new_rules
+        .iter()
+        .map(|rule| {
             let escaped = serde_json::to_string(rule).unwrap_or_else(|_| format!("\"{rule}\""));
-            final_prepend.push(format!("  - {escaped}"));
+            format!("  - {escaped}")
+        })
+        .collect();
+
+    let mut custom_new: Vec<String> = Vec::new();
+    if let Some(idx) = canonical_target_idx {
+        canonical_bodies[idx] = formatted_new;
+    } else {
+        custom_new = formatted_new;
+    }
+
+    let mut final_prepend: Vec<String> = Vec::new();
+    for (idx, (b_mark, e_mark)) in CANONICAL_MANAGED_BLOCKS.iter().enumerate() {
+        if !canonical_bodies[idx].is_empty() {
+            final_prepend.push((*b_mark).to_string());
+            final_prepend.extend(canonical_bodies[idx].iter().cloned());
+            final_prepend.push((*e_mark).to_string());
         }
+    }
+    if canonical_target_idx.is_none() && !custom_new.is_empty() {
+        final_prepend.push(begin_marker.to_string());
+        final_prepend.extend(custom_new);
         final_prepend.push(end_marker.to_string());
     }
-    final_prepend.extend(kept_prepend_body);
+    final_prepend.extend(user_prepend_body);
 
     // Confirm there is at least one actual YAML sequence entry (not just comments/blank lines)
     // before emitting `prepend-rules:`.
@@ -150,6 +221,18 @@ pub fn merge_managed_prepend_rules_block(
         out.push('\n');
     }
     out
+}
+
+/// Remove any legacy `# BEGIN MESHHARBOR GAME BOOST` .. `# END MESHHARBOR GAME BOOST` block
+/// from `__global__.override.yaml` while preserving App Rules, LAN Policy, user rules, and
+/// sibling top-level sections intact.
+pub fn strip_legacy_game_boost_block(existing_override_yaml: Option<&str>) -> String {
+    merge_managed_prepend_rules_block(
+        existing_override_yaml,
+        BEGIN_GAME_BOOST_MARKER,
+        END_GAME_BOOST_MARKER,
+        &[],
+    )
 }
 
 /// Split a YAML document into top-level `(Option<key>, header_line, inline_value, body_lines)` sections.
@@ -433,5 +516,75 @@ mod tests {
             "dangling empty prepend-rules section must be omitted: {cleaned}"
         );
         assert!(cleaned.contains("DOMAIN,only-append.example.com,DIRECT"));
+    }
+
+    #[test]
+    fn managed_blocks_always_render_in_canonical_order_regardless_of_save_order() {
+        let user_base = "prepend-rules:\n  - \"DOMAIN,user-custom.example.com,DIRECT\"\nappend-rules:\n  - \"DOMAIN,tail.example.com,PROXY\"\n";
+        let game_rules = vec![
+            "DOMAIN-SUFFIX,steamcontent.com,DIRECT".to_string(),
+            "PROCESS-NAME,cs2.exe,🇯🇵 日本节点".to_string(),
+        ];
+        let app_payload = VpnAppRulesPayload {
+            rules: vec![VpnAppRule {
+                id: "1".into(),
+                process_name: "cs2.exe".into(),
+                display_name: "CS2".into(),
+                action: "DIRECT".into(),
+                enabled: true,
+            }],
+        };
+        let lan_rules = vec!["SRC-IP-CIDR,192.168.1.50/32,DIRECT".to_string()];
+
+        // Order A: Game Boost -> App Rules -> LAN Policy
+        let a1 = merge_managed_prepend_rules_block(
+            Some(user_base),
+            BEGIN_GAME_BOOST_MARKER,
+            END_GAME_BOOST_MARKER,
+            &game_rules,
+        );
+        let a2 = merge_app_rules_into_override_yaml(Some(&a1), &app_payload);
+        let a3 = merge_managed_prepend_rules_block(
+            Some(&a2),
+            BEGIN_LAN_POLICY_MARKER,
+            END_LAN_POLICY_MARKER,
+            &lan_rules,
+        );
+
+        // Order B: LAN Policy -> App Rules -> Game Boost -> re-save App Rules!
+        let b1 = merge_managed_prepend_rules_block(
+            Some(user_base),
+            BEGIN_LAN_POLICY_MARKER,
+            END_LAN_POLICY_MARKER,
+            &lan_rules,
+        );
+        let b2 = merge_app_rules_into_override_yaml(Some(&b1), &app_payload);
+        let b3 = merge_managed_prepend_rules_block(
+            Some(&b2),
+            BEGIN_GAME_BOOST_MARKER,
+            END_GAME_BOOST_MARKER,
+            &game_rules,
+        );
+        let b4 = merge_app_rules_into_override_yaml(Some(&b3), &app_payload);
+
+        // Both save orders MUST produce byte-identical canonical output!
+        assert_eq!(a3, b4, "managed block precedence must be save-order independent");
+
+        let pos_game = a3.find(BEGIN_GAME_BOOST_MARKER).expect("game boost block");
+        let pos_app = a3.find(BEGIN_APP_RULES_MARKER).expect("app rules block");
+        let pos_lan = a3.find(BEGIN_LAN_POLICY_MARKER).expect("lan policy block");
+        let pos_user = a3
+            .find("DOMAIN,user-custom.example.com,DIRECT")
+            .expect("user prepend rule");
+        assert!(pos_game < pos_app, "GAME BOOST must precede APP RULES:\n{a3}");
+        assert!(pos_app < pos_lan, "APP RULES must precede LAN POLICY:\n{a3}");
+        assert!(pos_lan < pos_user, "LAN POLICY must precede user prepend rules:\n{a3}");
+
+        // Stripping legacy Game Boost block removes ONLY Game Boost, preserving App + LAN + User.
+        let stripped = strip_legacy_game_boost_block(Some(&a3));
+        assert!(!stripped.contains(BEGIN_GAME_BOOST_MARKER));
+        assert!(stripped.find(BEGIN_APP_RULES_MARKER).unwrap() < stripped.find(BEGIN_LAN_POLICY_MARKER).unwrap());
+        assert!(stripped.contains("DOMAIN,user-custom.example.com,DIRECT"));
+        assert!(stripped.contains("DOMAIN,tail.example.com,PROXY"));
     }
 }
