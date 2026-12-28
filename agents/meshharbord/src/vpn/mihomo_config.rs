@@ -665,6 +665,12 @@ pub struct MihomoRenderedConfig {
     pub hidden_game_accel_emitted: bool,
     /// Non-None when `strict_pinned_target` requested an Exit that does not exist in compiled targets.
     pub unresolved_pinned_game_target: Option<String>,
+    /// `true` when the rendered Mihomo YAML enables a TUN interface across ANY
+    /// mode (`GameOnly`, `Proxy+Game` surgical TUN, `Tun+Game`, or router `utun`) (`Codex R3 #7`).
+    pub tun_enabled: bool,
+    /// Exact normalized `extra_exclude_ips` snapshot baked into this rendered YAML
+    /// so `VpnRuntimeManager` commits it ONLY after activation succeeds (`Codex R3 #8`).
+    pub tun_extra_exclude_ips: Vec<String>,
 }
 
 impl MihomoRenderedConfig {
@@ -1782,6 +1788,7 @@ fn build_tun_exclude_cidrs(
     subscription_profile: Option<&ResolvedSubscriptionProfile>,
     overrides: &[Option<&ParsedProfileOverride>],
     extra_exclude_ips: &[String],
+    preserve_ipv6_fake_ip_fc00_16: bool,
 ) -> Vec<String> {
     use meshharbor_node_core::route_planner::{RoutePlanner, RoutePlannerInput};
 
@@ -1801,6 +1808,7 @@ fn build_tun_exclude_cidrs(
             "192.168.0.0/16".to_string(),
         ],
         ipv6_enabled: true,
+        preserve_ipv6_fake_ip_fc00_16,
     };
 
     let mut push_endpoint = |raw: &str, to_control: bool| {
@@ -2459,6 +2467,8 @@ fn render_game_only_mihomo_config(
     push_rule("IP-CIDR6,::1/128,DIRECT,no-resolve".to_string());
     push_rule("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".to_string());
     push_rule("IP-CIDR6,fd72:6f6f:6d6c::/48,DIRECT,no-resolve".to_string());
+    push_rule("PROCESS-NAME,meshharbord.exe,DIRECT".to_string());
+    push_rule("PROCESS-NAME,meshharbord,DIRECT".to_string());
     push_rule("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string());
     push_rule("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string());
     push_rule("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string());
@@ -2512,10 +2522,13 @@ fn render_game_only_mihomo_config(
         }
     }
     for ip_s in input.extra_exclude_ips {
-        if let Ok(ip) = ip_s.trim().parse::<IpAddr>() {
-            match ip {
-                IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
-                IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+        let trimmed = ip_s.trim();
+        if let Some((canon, is_v6)) = meshharbor_node_core::route_planner::canonicalize_cidr(trimmed)
+        {
+            if is_v6 {
+                push_rule(format!("IP-CIDR6,{canon},DIRECT,no-resolve"));
+            } else if canon != "100.64.0.0/10" {
+                push_rule(format!("IP-CIDR,{canon},DIRECT,no-resolve"));
             }
         }
     }
@@ -2566,6 +2579,7 @@ fn render_game_only_mihomo_config(
         input.subscription_profile,
         &[],
         input.extra_exclude_ips,
+        false,
     );
     // Never capture upstream router/Clash Fake-IP ranges (`198.18.0.0/15` + `fc00::/16`) in GameOnly!
     for cidr in ["198.18.0.0/15", "fc00::/16"] {
@@ -2604,8 +2618,6 @@ fn render_game_only_mihomo_config(
     // their native OS DNS and upstream LAN/router routing (including Fake-IP proxies) intact.
     yaml.push_str("  strict-route: false\n");
     yaml.push_str(&format!("  mtu: {GAME_BOOST_TUN_MTU}\n"));
-    yaml.push_str("  inet4-address:\n");
-    yaml.push_str("    - \"192.0.2.1/30\"\n");
     yaml.push_str(&format!("  udp-timeout: {DEFAULT_TUN_UDP_TIMEOUT_SECS}\n"));
     yaml.push_str("  auto-route: true\n");
     yaml.push_str("  auto-detect-interface: true\n");
@@ -2615,8 +2627,13 @@ fn render_game_only_mihomo_config(
     }
 
     // Explicitly disable Mihomo DNS interception in GameOnly so OS/router DNS stays untouched.
+    // Mihomo v1.19.32's `parseTun` derives the TUN IPv4 /30 from `dns.fake-ip-range` even when
+    // `dns.enable: false` (top-level `tun.inet4-address` is ignored by `RawTun`), so pinning
+    // `fake-ip-range: 192.0.2.1/30` keeps the Meta adapter strictly off `198.18.0.0/15`!
     yaml.push_str("dns:\n");
     yaml.push_str("  enable: false\n");
+    yaml.push_str("  enhanced-mode: redir-host\n");
+    yaml.push_str("  fake-ip-range: 192.0.2.1/30\n");
 
     yaml.push_str("sniffer:\n");
     yaml.push_str("  enable: true\n");
@@ -2671,6 +2688,8 @@ fn render_game_only_mihomo_config(
         game_only_mode: true,
         hidden_game_accel_emitted,
         unresolved_pinned_game_target,
+        tun_enabled: true,
+        tun_extra_exclude_ips: input.extra_exclude_ips.to_vec(),
     }
 }
 
@@ -3399,10 +3418,12 @@ pub fn render_mihomo_config_with_game_boost(
         }
     };
 
-    // Mandatory safety bypasses so MeshHarbor control plane and mesh overlay NEVER loop!
+    // Mandatory safety bypasses so MeshHarbor daemon, control plane, and mesh overlay NEVER loop!
     push_rule("DOMAIN-SUFFIX,itachi.fans,DIRECT".to_string());
     push_rule("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".to_string());
     push_rule("IP-CIDR6,fd72:6f6f:6d6c::/48,DIRECT,no-resolve".to_string());
+    push_rule("PROCESS-NAME,meshharbord.exe,DIRECT".to_string());
+    push_rule("PROCESS-NAME,meshharbord,DIRECT".to_string());
     if let Some(topo) = input.topology {
         for host in &topo.control_plane_hosts {
             let h = host.trim();
@@ -3466,10 +3487,13 @@ pub fn render_mihomo_config_with_game_boost(
         }
     }
     for ip_s in input.extra_exclude_ips {
-        if let Ok(ip) = ip_s.trim().parse::<IpAddr>() {
-            match ip {
-                IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
-                IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+        let trimmed = ip_s.trim();
+        if let Some((canon, is_v6)) = meshharbor_node_core::route_planner::canonicalize_cidr(trimmed)
+        {
+            if is_v6 {
+                push_rule(format!("IP-CIDR6,{canon},DIRECT,no-resolve"));
+            } else if canon != "100.64.0.0/10" {
+                push_rule(format!("IP-CIDR,{canon},DIRECT,no-resolve"));
             }
         }
     }
@@ -3896,6 +3920,7 @@ pub fn render_mihomo_config_with_game_boost(
             input.subscription_profile,
             &overrides_slice,
             input.extra_exclude_ips,
+            is_fake_ip && ipv6,
         );
         yaml.push_str("tun:\n");
         yaml.push_str("  enable: true\n");
@@ -3918,6 +3943,7 @@ pub fn render_mihomo_config_with_game_boost(
             input.subscription_profile,
             &overrides_slice,
             input.extra_exclude_ips,
+            false,
         );
         for cidr in ["198.18.0.0/15", "fc00::/16"] {
             if !excludes.iter().any(|c| c.eq_ignore_ascii_case(cidr)) {
@@ -3930,8 +3956,6 @@ pub fn render_mihomo_config_with_game_boost(
         yaml.push_str(&format!("  stack: {tun_stack_effective}\n"));
         yaml.push_str("  strict-route: false\n");
         yaml.push_str(&format!("  mtu: {tun_mtu}\n"));
-        yaml.push_str("  inet4-address:\n");
-        yaml.push_str("    - \"192.0.2.1/30\"\n");
         yaml.push_str(&format!("  udp-timeout: {DEFAULT_TUN_UDP_TIMEOUT_SECS}\n"));
         yaml.push_str("  auto-route: true\n");
         yaml.push_str("  auto-detect-interface: true\n");
@@ -4008,6 +4032,10 @@ pub fn render_mihomo_config_with_game_boost(
         if ipv6 {
             yaml.push_str("  fake-ip-range6: fc00::/16\n");
         }
+    } else if surgical_game_tun_with_proxy {
+        // Mihomo v1.19.32 `parseTun` derives the surgical Meta TUN adapter IPv4 /30 from
+        // `dns.fake-ip-range` even under `enhanced-mode: redir-host`.
+        yaml.push_str("  fake-ip-range: 192.0.2.1/30\n");
     }
     let effective_use_hosts = if !merged_hosts.is_empty() {
         Some(true)
@@ -4217,6 +4245,10 @@ pub fn render_mihomo_config_with_game_boost(
         game_only_mode: false,
         hidden_game_accel_emitted,
         unresolved_pinned_game_target,
+        tun_enabled: input.gateway_mode.eq_ignore_ascii_case("tun")
+            || surgical_game_tun_with_proxy
+            || router_mix_tun_mode,
+        tun_extra_exclude_ips: input.extra_exclude_ips.to_vec(),
     }
 }
 
@@ -6719,10 +6751,17 @@ append-rules:
         assert_eq!(go_rendered.proxy_names, vec!["JP-Tokyo-01".to_string()]);
         assert!(go_rendered.yaml.contains("mixed-port: 0\n"));
         assert!(go_rendered.yaml.contains("  strict-route: false\n"));
-        assert!(go_rendered.yaml.contains("  inet4-address:\n    - \"192.0.2.1/30\"\n"));
-        assert!(go_rendered.yaml.contains("    - \"198.18.0.0/15\"\n"));
-        assert!(go_rendered.yaml.contains("    - \"fc00::/16\"\n"));
-        assert!(go_rendered.yaml.contains("dns:\n  enable: false\n"));
+        assert!(!go_rendered.yaml.contains("inet4-address:"));
+        let go_tun = yaml_top_section(&go_rendered.yaml, "tun");
+        let go_excludes = yaml_nested_list(&go_tun, "route-exclude-address");
+        assert!(go_excludes.iter().any(|x| x == "198.18.0.0/15"));
+        assert!(go_excludes.iter().any(|x| x == "fc00::/16"));
+        let go_dns = yaml_top_section(&go_rendered.yaml, "dns");
+        assert_eq!(yaml_scalar_in_section(&go_dns, "enable").as_deref(), Some("false"));
+        assert_eq!(yaml_scalar_in_section(&go_dns, "enhanced-mode").as_deref(), Some("redir-host"));
+        assert_eq!(yaml_scalar_in_section(&go_dns, "fake-ip-range").as_deref(), Some("192.0.2.1/30"));
+        assert!(go_rendered.effective_rules.iter().any(|r| r == "PROCESS-NAME,meshharbord.exe,DIRECT"));
+        assert!(go_rendered.effective_rules.iter().any(|r| r == "PROCESS-NAME,meshharbord,DIRECT"));
         assert!(!go_rendered.yaml.contains("dns-hijack:"));
         assert!(go_rendered.yaml.contains("  mtu: 1360\n"));
         assert!(go_rendered.yaml.contains("proxy-groups: []\n"));
@@ -6766,11 +6805,14 @@ append-rules:
         assert!(sp_rendered.hidden_game_accel_emitted);
         assert!(sp_rendered.yaml.contains("mixed-port: 17890\n"));
         assert!(sp_rendered.yaml.contains("  strict-route: false\n"));
-        assert!(sp_rendered.yaml.contains("  inet4-address:\n    - \"192.0.2.1/30\"\n"));
-        assert!(sp_rendered.yaml.contains("    - \"198.18.0.0/15\"\n"));
-        assert!(sp_rendered.yaml.contains("    - \"fc00::/16\"\n"));
-        assert!(sp_rendered.yaml.contains("  enhanced-mode: redir-host\n"));
-        assert!(!sp_rendered.yaml.contains("fake-ip-range:"));
+        assert!(!sp_rendered.yaml.contains("inet4-address:"));
+        let sp_tun = yaml_top_section(&sp_rendered.yaml, "tun");
+        let sp_excludes = yaml_nested_list(&sp_tun, "route-exclude-address");
+        assert!(sp_excludes.iter().any(|x| x == "198.18.0.0/15"));
+        assert!(sp_excludes.iter().any(|x| x == "fc00::/16"));
+        let sp_dns = yaml_top_section(&sp_rendered.yaml, "dns");
+        assert_eq!(yaml_scalar_in_section(&sp_dns, "enhanced-mode").as_deref(), Some("redir-host"));
+        assert_eq!(yaml_scalar_in_section(&sp_dns, "fake-ip-range").as_deref(), Some("192.0.2.1/30"));
         assert!(!sp_rendered.yaml.contains("dns-hijack:"));
         let game_udp_pos = sp_rendered
             .effective_rules
@@ -7043,5 +7085,103 @@ prepend-rules:
             resolve_pinned_exit_outbound_name(Some(&topo), Some(&sub), &gb, None, true),
             (Some("000000000000000000000000".into()), true)
         );
+    }
+
+    fn yaml_top_section(yaml: &str, key: &str) -> String {
+        let header = format!("{key}:");
+        let mut inside = false;
+        let mut out = Vec::new();
+        for line in yaml.lines() {
+            if !inside {
+                if line.trim_end() == header {
+                    inside = true;
+                }
+                continue;
+            }
+            if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
+                break;
+            }
+            out.push(line);
+        }
+        out.join("\n")
+    }
+
+    fn yaml_scalar_in_section(section: &str, key: &str) -> Option<String> {
+        let prefix = format!("  {key}:");
+        for line in section.lines() {
+            if let Some(rest) = line.strip_prefix(&prefix) {
+                return Some(rest.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
+        }
+        None
+    }
+
+    fn yaml_nested_list(section: &str, key: &str) -> Vec<String> {
+        let header = format!("  {key}:");
+        let mut inside = false;
+        let mut items = Vec::new();
+        for line in section.lines() {
+            if !inside {
+                if line.trim_end() == header {
+                    inside = true;
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("    - ") {
+                items.push(rest.trim().trim_matches('"').trim_matches('\'').to_string());
+            } else if !line.starts_with("    ") && !line.trim().is_empty() {
+                break;
+            }
+        }
+        items
+    }
+
+    #[test]
+    fn tun_excludes_ordinary_overlay_peers_and_preserves_daily_ipv6_fake_ip() {
+        let extra = vec![
+            "100.65.72.0/22".to_string(),
+            "100.65.72.13".to_string(),
+            "203.0.113.77".to_string(),
+            "100.64.0.0/10".to_string(),
+        ];
+        // 1. Daily dual-stack Fake-IP TUN: excludes ordinary overlay peer & assigned /22,
+        //    never emits blanket 100.64.0.0/10, and preserves fc00::/16 Fake-IPv6!
+        let daily = render_mihomo_config(&MihomoConfigInput {
+            gateway_mode: "tun",
+            route_mode: "rule",
+            listen_port: 7890,
+            redir_port: DEFAULT_REDIR_PORT,
+            tproxy_port: DEFAULT_TPROXY_PORT,
+            dns_port: 1053,
+            routing_mark: None,
+            allow_lan: false,
+            ipv6_policy: "dual_stack",
+            cn_bypass: true,
+            adblock_enabled: false,
+            template_preset: "none",
+            custom_rules: &[],
+            topology: None,
+            subscription_profile: None,
+            template: None,
+            bridge_port: 41234,
+            bridge_secret: "s",
+            ctrl_port: 49090,
+            ctrl_secret: "c",
+            extra_exclude_ips: &extra,
+        });
+        let tun_sec = yaml_top_section(&daily.yaml, "tun");
+        let excludes = yaml_nested_list(&tun_sec, "route-exclude-address");
+        assert!(excludes.iter().any(|x| x == "100.65.72.0/22"));
+        assert!(excludes.iter().any(|x| x == "100.65.72.13/32"));
+        assert!(excludes.iter().any(|x| x == "203.0.113.77/32"));
+        assert!(!excludes.iter().any(|x| x == "100.64.0.0/10"));
+        assert!(!excludes.iter().any(|x| x == "fc00::/7"), "daily Fake-IPv6 MUST NOT exclude fc00::/7");
+        assert!(!excludes.iter().any(|x| x == "fc00::/16"), "daily Fake-IPv6 MUST NOT exclude fc00::/16");
+        assert!(excludes.iter().any(|x| x == "fd00::/8"), "daily Fake-IPv6 MUST still exclude fd00::/8 ULA");
+        assert!(excludes.iter().any(|x| x == "fd72:6f6f:6d6c::/48"));
+        let dns_sec = yaml_top_section(&daily.yaml, "dns");
+        assert_eq!(yaml_scalar_in_section(&dns_sec, "fake-ip-range6").as_deref(), Some("fc00::/16"));
+        assert!(daily.effective_rules.iter().any(|r| r == "PROCESS-NAME,meshharbord.exe,DIRECT"));
+        assert!(daily.effective_rules.iter().any(|r| r == "PROCESS-NAME,meshharbord,DIRECT"));
     }
 }

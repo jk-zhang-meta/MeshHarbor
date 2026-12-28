@@ -1092,6 +1092,9 @@ mod runtime {
         core_version: Option<String>,
         core_installed: bool,
         tls_fallback_enabled: bool,
+        /// `true` iff the currently active Mihomo process actually owns a TUN
+        /// interface (covers `GameOnly`, `Proxy+Game`, `Tun+Game`, and `router_mix` `utun`, `Codex R3 #7`).
+        mihomo_owns_tun: bool,
     }
 
     #[cfg(feature = "vpn-ingress")]
@@ -1451,6 +1454,12 @@ mod runtime {
         self_weak: std::sync::Weak<Self>,
         shutting_down: std::sync::atomic::AtomicBool,
         extra_tun_exclude_ips: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+        /// Wakes the debounced live TUN exclude watcher when carrier IPs are
+        /// added/removed while TUN is running (`P1-8`).
+        tun_exclude_notify: Arc<tokio::sync::Notify>,
+        /// Last normalized/sorted `extra_tun_exclude_ips_snapshot()` applied to an
+        /// active Mihomo TUN config (`P1-8`).
+        last_applied_tun_excludes: std::sync::Mutex<Option<Vec<String>>>,
         mihomo_recovery: Arc<std::sync::Mutex<MihomoRecoveryState>>,
         core_prewarm: Arc<std::sync::Mutex<CorePrewarmState>>,
         netwatch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1626,31 +1635,194 @@ mod runtime {
         pub fn add_extra_tun_exclude_ip(&self, ip: String) {
             let trimmed = ip.trim();
             if !trimmed.is_empty() {
-                let mut set = self
-                    .extra_tun_exclude_ips
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                set.insert(trimmed.to_string());
+                let changed = {
+                    let mut set = self
+                        .extra_tun_exclude_ips
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    set.insert(trimmed.to_string())
+                };
+                if changed {
+                    self.tun_exclude_notify.notify_one();
+                }
             }
         }
 
         /// Remove a carrier endpoint IP from the daily TUN exclude set.
         pub fn remove_extra_tun_exclude_ip(&self, ip: &str) {
-            let mut set = self
-                .extra_tun_exclude_ips
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            set.remove(ip.trim());
+            let changed = {
+                let mut set = self
+                    .extra_tun_exclude_ips
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                set.remove(ip.trim())
+            };
+            if changed {
+                self.tun_exclude_notify.notify_one();
+            }
         }
 
-        /// Snapshot all currently registered extra TUN exclude IPs.
+        /// Returns `true` if the current normalized TUN exclude snapshot differs
+        /// from the last set applied to an active Mihomo TUN instance (`P1-8`).
+        fn tun_excludes_drifted_from_last_applied(&self) -> Option<Vec<String>> {
+            let current = self.extra_tun_exclude_ips_snapshot();
+            let last = self
+                .last_applied_tun_excludes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.as_ref() != Some(&current) {
+                Some(current)
+            } else {
+                None
+            }
+        }
+
+        /// Trigger a serialized Mihomo hot-reload when dynamic overlay peer/CIDR
+        /// or carrier endpoint changes alter the TUN exclude set while ANY TUN
+        /// mode (`GameOnly`, `Proxy+Game`, or `Tun+Game`) is active, OR recover
+        /// a desired TUN after a previous refresh/activation failure (`P1-8`,
+        /// `Codex R3 #7`, `Codex R4 F5`).
+        ///
+        /// Returns `true` when bounded retry should be scheduled independently of
+        /// future overlay notifications.
+        /// Shared kernel/config decision for whether `router_mix` owns a Mihomo
+        /// TUN interface (used identically by candidate generation and drift
+        /// recovery so the two can never diverge, `Codex R6 #2`).
+        fn router_mix_needs_tun(gateway_mode: &str, ipv6_policy: &str) -> bool {
+            #[cfg(target_os = "linux")]
+            {
+                if gateway_mode != "router_mix" {
+                    return false;
+                }
+                let ipv6_enabled = ipv6_policy != "disable";
+                !openwrt_mix::kernel_supports_ipv4_tproxy()
+                    || (ipv6_enabled && !openwrt_mix::kernel_supports_ipv6_tproxy())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (gateway_mode, ipv6_policy);
+                false
+            }
+        }
+
+        async fn maybe_reconcile_tun_excludes_drift(&self, retry_pending: bool) -> bool {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            let _guard = self.reconcile_lock.lock().await;
+            let (tun_active, daily_tun_desired, daily_proxy_enabled, router_mix_tun_desired) = {
+                let st = self.state.lock().await;
+                let active = st.mihomo.is_some() && st.mihomo_owns_tun;
+                let daily_tun = st.cfg.enabled && st.cfg.gateway_mode == "tun";
+                let daily_proxy = st.cfg.enabled && st.cfg.gateway_mode == "proxy";
+                let router_tun = st.cfg.enabled
+                    && Self::router_mix_needs_tun(&st.cfg.gateway_mode, &st.cfg.ipv6_policy);
+                (active, daily_tun, daily_proxy, router_tun)
+            };
+            // Derive desired TUN ownership across ALL FOUR TUN-owning modes:
+            // Daily TUN, router_mix TUN fallback, Proxy+Game coexistence, and
+            // standalone GameOnly (`Codex R5 #2`, `Codex R6 #2`).
+            let proxy_game_desired =
+                daily_proxy_enabled && self.wants_coexistence_game_tun_mihomo().await;
+            let game_only_desired = !daily_tun_desired
+                && !daily_proxy_enabled
+                && !router_mix_tun_desired
+                && self.wants_standalone_game_only_mihomo().await;
+            let tun_desired =
+                daily_tun_desired || router_mix_tun_desired || proxy_game_desired || game_only_desired;
+            if !tun_active && !(retry_pending && tun_desired) {
+                return false;
+            }
+            let drifted = self.tun_excludes_drifted_from_last_applied();
+            if tun_active && drifted.is_none() && !retry_pending {
+                return false;
+            }
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            tracing::info!(
+                count = drifted.as_ref().map_or(0, Vec::len),
+                retry_pending,
+                tun_active,
+                tun_desired,
+                "vpn: reconciling Mihomo TUN after dynamic exclude drift or retry"
+            );
+            if let Err(e) = self.reconcile_gateway_locked(epoch).await {
+                tracing::warn!(
+                    %e,
+                    "vpn: Mihomo TUN hot-reload/recovery failed; scheduling bounded retry"
+                );
+                return true;
+            }
+            false
+        }
+
+        /// Snapshot all currently registered extra TUN exclude IPs/CIDRs, enriched
+        /// from authoritative live overlay state:
+        /// - Assigned org overlay v4 CIDRs (`tunnel_core::overlay_footprint::v4_nets()`,
+        ///   e.g. `100.65.72.0/22` — never blanket `100.64.0.0/10`);
+        /// - Local node `self_ip` / `self_ip6`;
+        /// - Every ordinary & relay peer's `overlay_ip` / `overlay_ip6`;
+        /// - Every peer's active outer carrier endpoint IP (`debug.dst`, `relay_dst`,
+        ///   `relay_server`) so `meshharbord` overlay UDP/TCP never loops into Mihomo TUN.
         pub fn extra_tun_exclude_ips_snapshot(&self) -> Vec<String> {
-            self.extra_tun_exclude_ips
+            let mut out = self
+                .extra_tun_exclude_ips
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .cloned()
-                .collect()
+                .clone();
+            for (net, plen) in tunnel_core::overlay_footprint::v4_nets() {
+                if plen > 10 && plen <= 32 {
+                    out.insert(format!("{net}/{plen}"));
+                }
+            }
+            let mut insert_ip_or_hostport = |raw: &str| {
+                let t = raw.trim();
+                if t.is_empty() {
+                    return;
+                }
+                if let Ok(sa) = t.parse::<SocketAddr>() {
+                    let ip = sa.ip().to_canonical();
+                    if !ip.is_unspecified() && !ip.is_loopback() {
+                        out.insert(ip.to_string());
+                    }
+                    return;
+                }
+                if let Ok(ip) = t.parse::<IpAddr>() {
+                    let ip = ip.to_canonical();
+                    if !ip.is_unspecified() && !ip.is_loopback() {
+                        out.insert(ip.to_string());
+                    }
+                }
+            };
+            {
+                let ov = self.overlay_rx.borrow();
+                if let Some(ip) = ov.self_ip.as_deref() {
+                    insert_ip_or_hostport(ip);
+                }
+                if let Some(ip6) = ov.self_ip6.as_deref() {
+                    insert_ip_or_hostport(ip6);
+                }
+                for peer in &ov.peers {
+                    if let Some(ip) = peer.overlay_ip.as_deref() {
+                        insert_ip_or_hostport(ip);
+                    }
+                    if let Some(ip6) = peer.overlay_ip6.as_deref() {
+                        insert_ip_or_hostport(ip6);
+                    }
+                    if let Some(dst) = peer.debug.as_ref().and_then(|d| d.dst.as_deref()) {
+                        insert_ip_or_hostport(dst);
+                    }
+                    if let Some(dst) = peer.relay_dst.as_deref() {
+                        insert_ip_or_hostport(dst);
+                    }
+                    if let Some(srv) = peer.relay_server.as_deref() {
+                        insert_ip_or_hostport(srv);
+                    }
+                }
+            }
+            out.into_iter().collect()
         }
 
         /// Return a read-only topology + overlay snapshot for Safe Browser fixed-Exit
@@ -1864,6 +2036,25 @@ mod runtime {
             self.reconcile_gateway_inner_locked(epoch).await
         }
 
+        /// Return `true` when Daily VPN is in `proxy` mode and Game Boost is
+        /// enabled with explicit selectors, a live loopback adapter, and a
+        /// cached Mihomo core (coexistence Proxy+Game TUN without requiring
+        /// `standalone_without_vpn`, `Codex R5 #2`).
+        async fn wants_coexistence_game_tun_mihomo(&self) -> bool {
+            let gb = game_boost::load_game_boost(&self.vpn_data_dir);
+            if !gb.enabled {
+                return false;
+            }
+            let (procs, cidrs) = game_boost::collect_game_boost_selectors(&gb);
+            if procs.is_empty() && cidrs.is_empty() {
+                return false;
+            }
+            if mihomo_core::inspect_cached_core(&self.vpn_data_dir).is_none() {
+                return false;
+            }
+            self.game_accel.adapter_info().await.is_some()
+        }
+
         /// Return `true` when Daily VPN is OFF yet Game Boost is enabled in standalone mode with
         /// at least one explicit process/CIDR selector, a live `GameAccelRuntime` loopback adapter,
         /// and a locally cached Mihomo core binary for minimal `GameOnly` TUN capture.
@@ -2023,6 +2214,8 @@ mod runtime {
                 extra_tun_exclude_ips: Arc::new(std::sync::Mutex::new(
                     std::collections::BTreeSet::new(),
                 )),
+                tun_exclude_notify: Arc::new(tokio::sync::Notify::new()),
+                last_applied_tun_excludes: std::sync::Mutex::new(None),
                 mihomo_recovery: Arc::new(std::sync::Mutex::new(MihomoRecoveryState::default())),
                 core_prewarm: Arc::new(std::sync::Mutex::new(CorePrewarmState::default())),
                 netwatch_task: std::sync::Mutex::new(None),
@@ -2109,6 +2302,7 @@ mod runtime {
                     core_version: init_version,
                     core_installed: init_installed,
                     tls_fallback_enabled: false,
+                    mihomo_owns_tun: false,
                 }),
                 throughput: std::sync::Mutex::new(ThroughputTracker::default()),
                 config_persist,
@@ -2150,6 +2344,72 @@ mod runtime {
                 let mgr_boot = Arc::clone(&mgr);
                 rt.spawn(async move {
                     mgr_boot.reconcile_game_accel_from_disk().await;
+                });
+            }
+            // Live debounced TUN exclude watcher (`P1-8`, `Codex R4 F5`): observes
+            // `overlay_rx` netmap/peer/CIDR updates and `add/remove_extra_tun_exclude_ip`
+            // mutations, triggers a serialized Mihomo hot-reload whenever the
+            // normalized exclude set drifts while TUN is active, AND schedules
+            // bounded exponential-backoff retries independently of new overlay
+            // notifications whenever a refresh or activation fails.
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let weak_mgr = Arc::downgrade(&mgr);
+                let mut ov_rx = mgr.overlay_rx.clone();
+                let notify = Arc::clone(&mgr.tun_exclude_notify);
+                rt.spawn(async move {
+                    const RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(5);
+                    const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+                    let mut retry_delay: Option<std::time::Duration> = None;
+                    loop {
+                        let woke_by_retry = match retry_delay {
+                            Some(wait) => {
+                                tokio::select! {
+                                    res = ov_rx.changed() => {
+                                        if res.is_err() {
+                                            break;
+                                        }
+                                        false
+                                    }
+                                    _ = notify.notified() => false,
+                                    _ = tokio::time::sleep(wait) => true,
+                                }
+                            }
+                            None => {
+                                tokio::select! {
+                                    res = ov_rx.changed() => {
+                                        if res.is_err() {
+                                            break;
+                                        }
+                                        false
+                                    }
+                                    _ = notify.notified() => false,
+                                }
+                            }
+                        };
+                        if !woke_by_retry {
+                            // Coalesce bursty netmap/carrier updates over 1.5s.
+                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        }
+                        let _ = ov_rx.borrow_and_update();
+                        let Some(mgr) = weak_mgr.upgrade() else {
+                            break;
+                        };
+                        if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        let failed = mgr
+                            .maybe_reconcile_tun_excludes_drift(retry_delay.is_some())
+                            .await;
+                        if failed {
+                            retry_delay = Some(
+                                retry_delay
+                                    .map(|d| (d * 2).min(RETRY_MAX))
+                                    .unwrap_or(RETRY_BASE),
+                            );
+                        } else {
+                            retry_delay = None;
+                        }
+                    }
                 });
             }
             mgr
@@ -2780,6 +3040,11 @@ mod runtime {
                 st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
                 st.groups_revision = st.groups_revision.wrapping_add(1);
                 st.tls_fallback_enabled = false;
+                st.mihomo_owns_tun = false;
+                *self
+                    .last_applied_tun_excludes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 (st.mihomo.take(), st.smart_bridge.take())
             };
             if let Some(m) = mihomo_opt {
@@ -5429,9 +5694,8 @@ mod runtime {
             #[cfg(target_os = "linux")]
             let (routing_mark, effective_tproxy_port) =
                 if !game_only_mode && cfg_snap.gateway_mode == "router_mix" {
-                    let ipv6_enabled = cfg_snap.ipv6_policy != "disable";
-                    let need_tun_for_udp = !openwrt_mix::kernel_supports_ipv4_tproxy()
-                        || (ipv6_enabled && !openwrt_mix::kernel_supports_ipv6_tproxy());
+                    let need_tun_for_udp =
+                        Self::router_mix_needs_tun(&cfg_snap.gateway_mode, &cfg_snap.ipv6_policy);
                     let tp = if need_tun_for_udp {
                         0
                     } else {
@@ -9204,6 +9468,7 @@ mod runtime {
                         true,
                     )
                     .await;
+                let extra_exclude_ips = self.extra_tun_exclude_ips_snapshot();
                 let compiled = mihomo_config::compile_candidate_with_game_boost(
                     &mihomo_config::MihomoConfigInput {
                         gateway_mode: &cfg_snap.gateway_mode,
@@ -9226,7 +9491,7 @@ mod runtime {
                         bridge_secret: "[REDACTED]",
                         ctrl_port: 1,
                         ctrl_secret: "[REDACTED]",
-                        extra_exclude_ips: &[],
+                        extra_exclude_ips: &extra_exclude_ips,
                     },
                     Some(&cfg_snap.advanced),
                     parsed_global_ov.as_ref(),
@@ -9294,6 +9559,7 @@ mod runtime {
                     true,
                 )
                 .await;
+            let extra_exclude_ips = self.extra_tun_exclude_ips_snapshot();
             let preview = mihomo_config::compile_candidate_with_game_boost(
                 &mihomo_config::MihomoConfigInput {
                     gateway_mode: &cfg_snap.gateway_mode,
@@ -9316,7 +9582,7 @@ mod runtime {
                     bridge_secret: "[REDACTED]",
                     ctrl_port: 1,
                     ctrl_secret: "[REDACTED]",
-                    extra_exclude_ips: &[],
+                    extra_exclude_ips: &extra_exclude_ips,
                 },
                 Some(&cfg_snap.advanced),
                 parsed_global_ov.as_ref(),
@@ -9412,6 +9678,7 @@ mod runtime {
                     let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
                     (st.cfg.clone(), st.topology.clone(), tpl)
                 };
+                let extra_exclude_ips = self.extra_tun_exclude_ips_snapshot();
                 let rendered = match mihomo_config::compile_candidate_with_options(
                     &mihomo_config::MihomoConfigInput {
                         gateway_mode: &cfg_snap.gateway_mode,
@@ -9434,7 +9701,7 @@ mod runtime {
                         bridge_secret: "validate-bridge",
                         ctrl_port: 1,
                         ctrl_secret: "validate-ctrl",
-                        extra_exclude_ips: &[],
+                        extra_exclude_ips: &extra_exclude_ips,
                     },
                     Some(&cfg_snap.advanced),
                     effective_global.as_ref(),
@@ -9684,6 +9951,7 @@ mod runtime {
                 (st.cfg.clone(), st.topology.clone(), tpl)
             };
 
+            let extra_exclude_ips = self.extra_tun_exclude_ips_snapshot();
             let compiled_res = mihomo_config::compile_candidate_with_options(
                 &mihomo_config::MihomoConfigInput {
                     gateway_mode: &cfg_snap.gateway_mode,
@@ -9706,7 +9974,7 @@ mod runtime {
                     bridge_secret: "validate-bridge",
                     ctrl_port: 1,
                     ctrl_secret: "validate-ctrl",
-                    extra_exclude_ips: &[],
+                    extra_exclude_ips: &extra_exclude_ips,
                 },
                 Some(&cfg_snap.advanced),
                 existing_global_ov.as_ref(),
@@ -10122,6 +10390,9 @@ mod runtime {
                 // game selectors and a locally cached Mihomo core, transition smoothly to minimal
                 // `GameOnly` TUN (`MATCH,DIRECT`, `st.running = false`) without ever claiming
                 // Daily VPN is running!
+                // On pre-activation refresh failure, preserve a working GameOnly TUN instance
+                // and propagate the error so bounded retry recovers cleanly (`Codex R4 F5`).
+                let mut game_only_err: Option<anyhow::Error> = None;
                 let game_only_started = if self.wants_standalone_game_only_mihomo().await {
                     match self
                         .try_reconcile_mihomo_locked(
@@ -10136,11 +10407,27 @@ mod runtime {
                         Ok(true) => true,
                         Ok(false) => false,
                         Err(e) => {
-                            tracing::warn!(
-                                %e,
-                                "vpn: standalone GameOnly Mihomo TUN unavailable; keeping pure-Rust GameAccelRuntime active"
-                            );
-                            false
+                            let still_running_game_only = {
+                                let st = self.state.lock().await;
+                                st.mihomo.is_some()
+                                    && st.mihomo_purpose == MihomoPurpose::GameOnly
+                                    && st.mihomo_owns_tun
+                            };
+                            if still_running_game_only {
+                                tracing::warn!(
+                                    %e,
+                                    "vpn: GameOnly Mihomo refresh failed pre-activation; preserving working GameOnly TUN for bounded retry"
+                                );
+                                game_only_err = Some(e);
+                                true
+                            } else {
+                                tracing::warn!(
+                                    %e,
+                                    "vpn: standalone GameOnly Mihomo TUN failed; keeping pure-Rust GameAccelRuntime active for bounded retry"
+                                );
+                                game_only_err = Some(e);
+                                false
+                            }
                         }
                     }
                 } else {
@@ -10149,17 +10436,24 @@ mod runtime {
                 if !game_only_started {
                     self.stop_mihomo_and_bridge().await;
                 }
-                let mut st = self.state.lock().await;
-                st.running = false;
-                st.listen_addr = None;
-                if !game_only_started {
-                    st.mihomo_purpose = MihomoPurpose::Off;
+                {
+                    let mut st = self.state.lock().await;
+                    st.running = false;
+                    st.listen_addr = None;
+                    if !game_only_started {
+                        st.mihomo_purpose = MihomoPurpose::Off;
+                    }
+                    if game_only_err.is_none() {
+                        self.clear_pending_mihomo_recovery();
+                    }
+                    // Retain disk-only template cache when OFF (freeing in-memory template payloads).
+                    if self.template_cache_dir.is_some() {
+                        st.cached_templates.clear();
+                        st.cached_templates.shrink_to_fit();
+                    }
                 }
-                self.clear_pending_mihomo_recovery();
-                // Retain disk-only template cache when OFF (freeing in-memory template payloads).
-                if self.template_cache_dir.is_some() {
-                    st.cached_templates.clear();
-                    st.cached_templates.shrink_to_fit();
+                if let Some(err) = game_only_err {
+                    return Err(err);
                 }
                 return Ok(());
             }
@@ -10847,7 +11141,7 @@ mod runtime {
                             Ok(h) => Arc::new(h),
                             Err(start_err) => {
                                 restore_prev_config();
-                                if has_subscription {
+                                if has_subscription || rendered.tun_enabled || game_only_mode {
                                     bail!("Mihomo restart failed after candidate activation: {start_err}");
                                 }
                                 tracing::warn!(
@@ -10877,7 +11171,7 @@ mod runtime {
                     Ok(h) => Arc::new(h),
                     Err(start_err) => {
                         restore_prev_config();
-                        if has_subscription {
+                        if has_subscription || rendered.tun_enabled || game_only_mode {
                             bail!("Mihomo startup failed after candidate activation: {start_err}");
                         }
                         tracing::warn!(
@@ -11181,7 +11475,11 @@ mod runtime {
                 )
                 .await;
                 self.state.lock().await.last_error = Some(reason.clone());
-                if has_subscription || cfg_snap.gateway_mode == "router_mix" {
+                if has_subscription
+                    || cfg_snap.gateway_mode == "router_mix"
+                    || rendered.tun_enabled
+                    || game_only_mode
+                {
                     bail!("Mihomo exited unexpectedly before activation completed: {reason}");
                 }
                 return Ok(false);
@@ -11239,6 +11537,12 @@ mod runtime {
                 st.core_version = Some(core_ver);
                 st.core_installed = true;
                 st.tls_fallback_enabled = rendered.tls_fallback_enabled;
+                st.mihomo_owns_tun = rendered.tun_enabled;
+                *self
+                    .last_applied_tun_excludes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    rendered.tun_enabled.then_some(rendered.tun_extra_exclude_ips);
                 st.running = !game_only_mode;
                 st.listen_addr = (!game_only_mode).then_some(listen_addr_str);
                 self.clear_pending_mihomo_recovery_keep_streak();
@@ -19994,6 +20298,8 @@ prepend-rules:
                 game_only_mode: false,
                 hidden_game_accel_emitted: false,
                 unresolved_pinned_game_target: None,
+                tun_enabled: false,
+                tun_extra_exclude_ips: vec![],
             };
             let mut selections = BTreeMap::new();
             selections.insert("Proxy".into(), "US-01".into());

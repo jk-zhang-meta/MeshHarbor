@@ -64,6 +64,13 @@ pub struct SubsystemContext {
     /// `Some` if authenticated as `ConnClass::ResumeOnly` (may ONLY send `Attach` or scoped `Mgmt`).
     pub resume_only: Option<ResumeLookup>,
     pub activity: Option<(crate::ssh::ActivitySink, Option<String>, String)>,
+    /// Unconditional lightweight lifecycle sink (`Ended` envelope only, never
+    /// commands/PTY content) so `BUG-01` completion signals work even when
+    /// `ssh_activity_log` is off.
+    pub lifecycle_activity: Option<(crate::ssh::ActivitySink, Option<String>, String)>,
+    /// Synchronously reserved before spawning `run_subsystem` so `Handler::drop`
+    /// cannot emit a premature `Ended` while an `Open` is queued or running (`Codex R3 #1`).
+    pub(crate) pending_open_guard: Option<super::PendingGrantOpenGuard>,
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -282,6 +289,32 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
                 }
             };
 
+            // Refuse immediately if the parent SSH generation was cancelled
+            // before opening (`Codex R4 F1`).
+            if ctx.cancel.is_cancelled() {
+                let _ = send_wire(
+                    &ctx.handle,
+                    ctx.channel,
+                    &WireFrame::Refused(RefuseReason::Revoked {
+                        detail: "SSH grant cancelled before durable PTY spawn".into(),
+                    }),
+                )
+                .await;
+                let _ = ctx.handle.close(ctx.channel).await;
+                return;
+            }
+
+            // Transfer the synchronously-reserved pending-open guard (or reserve
+            // one if invoked directly in tests) across consent wait and async spawn
+            // so a transport disconnect mid-open never marks the grant complete (`BUG-01`).
+            let _pending_open_guard = ctx.pending_open_guard.take().unwrap_or_else(|| {
+                super::begin_pending_open_for_grant(
+                    &ctx.org_id,
+                    auth.grant_id.as_deref(),
+                    ctx.lifecycle_activity.as_ref().or(ctx.activity.as_ref()),
+                )
+            });
+
             // Enforce the exact same operator consent gate as classic shells!
             if let Some(sentinel) = &auth.consent_sentinel
                 && let Err(why) = await_subsystem_consent(
@@ -296,6 +329,21 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
                     &ctx.handle,
                     ctx.channel,
                     &WireFrame::Refused(RefuseReason::Policy { detail: why }),
+                )
+                .await;
+                let _ = ctx.handle.close(ctx.channel).await;
+                return;
+            }
+
+            // Re-check generation cancellation AFTER consent wait so V1 Open
+            // cannot escape a `close_all_and_wait` sweep (`Codex R4 F1`).
+            if ctx.cancel.is_cancelled() {
+                let _ = send_wire(
+                    &ctx.handle,
+                    ctx.channel,
+                    &WireFrame::Refused(RefuseReason::Revoked {
+                        detail: "SSH grant cancelled before durable PTY spawn".into(),
+                    }),
                 )
                 .await;
                 let _ = ctx.handle.close(ctx.channel).await;
@@ -377,6 +425,7 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
             let v2_opts = SpawnV2Options {
                 ttl: Some(effective_ttl),
                 shell_or_cmd: open.command.clone(),
+                cancel: Some(ctx.cancel.clone()),
                 ..Default::default()
             };
 
@@ -429,13 +478,15 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
 
             match spawn_outcome {
                 IdempotentSpawnOutcome::Fresh(spawned) => {
-                    // Post-spawn tombstone re-check closes the async spawn window.
-                    if crate::ssh::is_grant_or_principal_revoked(
-                        &ctx.org_id,
-                        auth.grant_id.as_deref(),
-                        &auth.principal,
-                        &auth.caller_label,
-                    ) {
+                    // Post-spawn tombstone + generation-cancel re-check closes the async spawn window (`Codex R4 F1`).
+                    if ctx.cancel.is_cancelled()
+                        || crate::ssh::is_grant_or_principal_revoked(
+                            &ctx.org_id,
+                            auth.grant_id.as_deref(),
+                            &auth.principal,
+                            &auth.caller_label,
+                        )
+                    {
                         let _ = super::terminate_session_in_org(
                             &ctx.org_id,
                             &sid.to_hex(),
@@ -847,6 +898,31 @@ async fn handle_open_v2(
         }
     };
 
+    // Refuse immediately if the parent transport/grant was already cancelled or
+    // revoked before opening (`Codex R3 #1`).
+    if ctx.cancel.is_cancelled() {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::Revoked {
+                detail: "SSH grant cancelled before durable PTY spawn".into(),
+            }),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+
+    // Transfer the synchronously-reserved pending-open guard (or reserve one
+    // if invoked directly in tests) across consent wait and async spawn.
+    let _pending_open_guard = ctx.pending_open_guard.take().unwrap_or_else(|| {
+        super::begin_pending_open_for_grant(
+            &ctx.org_id,
+            auth.grant_id.as_deref(),
+            ctx.lifecycle_activity.as_ref().or(ctx.activity.as_ref()),
+        )
+    });
+
     if let Some(sentinel) = &auth.consent_sentinel
         && let Err(why) = await_subsystem_consent(
             &auth.asker,
@@ -860,6 +936,21 @@ async fn handle_open_v2(
             &ctx.handle,
             ctx.channel,
             &WireFrame::Refused(RefuseReason::Policy { detail: why }),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+
+    // Re-check cancellation AFTER consent wait so a revocation/disconnect
+    // during consent never spawns an orphaned durable PTY (`Codex R3 #1`).
+    if ctx.cancel.is_cancelled() {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::Revoked {
+                detail: "SSH grant cancelled before durable PTY spawn".into(),
+            }),
         )
         .await;
         let _ = ctx.handle.close(ctx.channel).await;
@@ -939,6 +1030,7 @@ async fn handle_open_v2(
         desired_carrier: open.desired_carrier,
         shell_or_cmd: open.command.clone(),
         host_name: None,
+        cancel: Some(ctx.cancel.clone()),
     };
 
     let (eff_ram, _) = catalog_ops::probe_effective_ram_and_avail();
@@ -998,12 +1090,14 @@ async fn handle_open_v2(
 
     match spawn_outcome {
         IdempotentSpawnOutcome::Fresh(spawned) => {
-            if crate::ssh::is_grant_or_principal_revoked(
-                &ctx.org_id,
-                auth.grant_id.as_deref(),
-                &auth.principal,
-                &auth.caller_label,
-            ) {
+            if ctx.cancel.is_cancelled()
+                || crate::ssh::is_grant_or_principal_revoked(
+                    &ctx.org_id,
+                    auth.grant_id.as_deref(),
+                    &auth.principal,
+                    &auth.caller_label,
+                )
+            {
                 let _ = super::terminate_session_in_org(
                     &ctx.org_id,
                     &spawned.entry.sid.to_hex(),
@@ -1761,6 +1855,8 @@ mod tests {
             open_auth: None,
             resume_only: None,
             activity: None,
+            lifecycle_activity: None,
+            pending_open_guard: None,
             cancel: cancel.clone(),
         };
         let sid = SessionId::generate();

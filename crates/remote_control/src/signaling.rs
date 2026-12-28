@@ -730,6 +730,27 @@ pub fn is_valid_hex_color(s: &str) -> bool {
 // Inbound from clients (agent or controller browser)
 // ────────────────────────────────────────────────────────────────────────────
 
+/// Classified outcome of a local backbone bridge admission/start attempt on a
+/// relay node (`BUG-03` / Codex R1 #5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayBridgeOutcomeReason {
+    /// Local HarborFabric carrier routing policy prohibits direct transport to
+    /// the target endpoint and no authorized managed `mh-bb-*` route exists.
+    CarrierPolicyRefused,
+    /// Grant-specific refusal (expired grant, invalid parameters, or destination
+    /// outside local destination policy). Must NOT globally demote the endpoint.
+    GrantRefused,
+    /// Shared managed `fabricd` route failed on a stale loopback transport.
+    StaleManagedRoute,
+    /// Local resource or socket failure unrelated to carrier policy.
+    LocalResourceFailed,
+    /// Local `fabricd` reconciled new/updated managed `mh-bb-*` routes, so
+    /// previously carrier-refused directed edges from this source relay to
+    /// `remote_endpoint` can be re-admitted immediately (`P2-7`).
+    CarrierRouteRecovered,
+}
+
 /// Messages the server receives.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
@@ -2392,6 +2413,22 @@ pub enum ClientMsg {
         request_id: u64,
     },
 
+    /// Authenticated outcome report from a relay agent when a server-minted
+    /// backbone bridge grant is refused or cannot start (`BUG-03` / Codex R1 #5).
+    /// Always reports the canonical real remote endpoint, never loopback.
+    #[serde(rename = "rc:overlay.relay_bridge_outcome")]
+    OverlayRelayBridgeOutcome {
+        #[serde(with = "oid_hex")]
+        trial_id: ObjectId,
+        generation: u64,
+        #[serde(with = "oid_hex")]
+        source_agent_id: ObjectId,
+        #[serde(with = "oid_hex")]
+        target_agent_id: ObjectId,
+        remote_endpoint: String,
+        reason: RelayBridgeOutcomeReason,
+    },
+
     /// ORG loss report: one closed window of the stream `peer_node_id` sends
     /// this member over their ORG session `vni`, read from the peer's WG
     /// transport counters. `packets` is how far the counters advanced, and
@@ -2838,6 +2875,7 @@ impl ClientMsg {
                 "rc:overlay.org_relay_fallback_request"
             }
             ClientMsg::OverlayOrgRelayLoss { .. } => "rc:overlay.org_relay_loss",
+            ClientMsg::OverlayRelayBridgeOutcome { .. } => "rc:overlay.relay_bridge_outcome",
             ClientMsg::OverlayPathQuality { .. } => "rc:overlay.path_quality",
             ClientMsg::OverlayPathTrialRequest { .. } => "rc:overlay.path_trial_request",
             ClientMsg::OverlayPathTrialReady { .. } => "rc:overlay.path_trial_ready",
@@ -2957,6 +2995,7 @@ impl ClientMsg {
             | ClientMsg::OverlayOrgRelayDiscover { .. }
             | ClientMsg::OverlayOrgRelayFallbackRequest { .. }
             | ClientMsg::OverlayOrgRelayLoss { .. }
+            | ClientMsg::OverlayRelayBridgeOutcome { .. }
             | ClientMsg::OverlayPathQuality { .. }
             | ClientMsg::OverlayPathTrialRequest { .. }
             | ClientMsg::OverlayPathTrialReady { .. }
@@ -3056,6 +3095,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:overlay.org_relay_discover", Owner::Network),
     ("rc:overlay.org_relay_fallback_request", Owner::Network),
     ("rc:overlay.org_relay_loss", Owner::Network),
+    ("rc:overlay.relay_bridge_outcome", Owner::Network),
     ("rc:overlay.path_quality", Owner::Network),
     ("rc:overlay.path_trial_request", Owner::Network),
     ("rc:overlay.path_trial_ready", Owner::Network),
@@ -3180,6 +3220,14 @@ mod namespace_tests {
                 escape_reason: None,
                 uplink_loss_permille: None,
                 ecn_ce_permille: None,
+            },
+            ClientMsg::OverlayRelayBridgeOutcome {
+                trial_id: ObjectId::new(),
+                generation: 1,
+                source_agent_id: ObjectId::new(),
+                target_agent_id: ObjectId::new(),
+                remote_endpoint: "203.0.113.10:3478".into(),
+                reason: RelayBridgeOutcomeReason::CarrierPolicyRefused,
             },
             ClientMsg::SessionQuality {
                 session_id: ObjectId::new(),

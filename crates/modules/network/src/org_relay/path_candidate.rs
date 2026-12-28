@@ -574,6 +574,12 @@ pub(super) async fn prepare_with_pair_fallback(
                                 ep,
                                 &network.cidr,
                             )
+                            && !state.org_relay.is_carrier_refused_edge(
+                                src.node_id,
+                                *dst_node,
+                                ep,
+                                std::time::Instant::now(),
+                            )
                     })
                     .cloned()
                     .collect();
@@ -613,6 +619,26 @@ pub(super) async fn prepare_with_pair_fallback(
                     });
             }
         }
+    }
+    // Exclude directed backbone edges authoritatively refused by the source
+    // relay's current carrier routing policy (both explicit & auto-mesh edges;
+    // Codex R1 #6). Unrelated directions and other sources stay eligible.
+    let node_by_agent: HashMap<ObjectId, ObjectId> =
+        inputs.iter().map(|r| (r.agent_id, r.node_id)).collect();
+    let refusal_now = std::time::Instant::now();
+    for src in &mut inputs {
+        let src_node = src.node_id;
+        src.approved_edges.retain(|e| {
+            let Some(dst_node) = ObjectId::parse_str(&e.relay_agent_id)
+                .ok()
+                .and_then(|aid| node_by_agent.get(&aid).copied())
+            else {
+                return true;
+            };
+            !state
+                .org_relay
+                .is_carrier_refused_edge(src_node, dst_node, &e.endpoint, refusal_now)
+        });
     }
     let (requester_gateways, peer_gateways) = member_relays_end_at_themselves(
         &nz_snap,

@@ -71,7 +71,7 @@ static LINK_FAILURES: std::sync::OnceLock<broadcast::Sender<SocketAddr>> =
     std::sync::OnceLock::new();
 
 fn link_failure_sender() -> &'static broadcast::Sender<SocketAddr> {
-    LINK_FAILURES.get_or_init(|| broadcast::channel(16).0)
+    LINK_FAILURES.get_or_init(|| broadcast::channel(256).0)
 }
 
 /// FR-125 P4 — subscribe to remote endpoints whose backbone leg just failed.
@@ -216,11 +216,12 @@ fn carrier_filter_slot() -> &'static std::sync::RwLock<Option<CarrierBackboneFil
 /// server-pushed automatic backbone policies. Returns `true` when the effective
 /// [`configured_local_policy`] changed.
 pub fn set_runtime_carrier_backbone_filter(filter: Option<CarrierBackboneFilter>) -> bool {
-    let before = configured_local_policy();
+    let before_local = configured_local_policy();
+    let before_dest = configured_destination_policy();
     *carrier_filter_slot()
         .write()
         .unwrap_or_else(|e| e.into_inner()) = filter;
-    configured_local_policy() != before
+    configured_local_policy() != before_local || configured_destination_policy() != before_dest
 }
 
 /// Returns `true` when the operator explicitly configured any manual backbone env
@@ -336,7 +337,8 @@ pub fn build_auto_local_policy_from_endpoints(endpoints: &[String]) -> Option<Lo
 /// Update the server-authorized runtime backbone policy from `PeerRelayServe`.
 /// Returns `true` when the effective [`configured_local_policy`] changed.
 pub fn set_runtime_server_backbone_endpoints(serve: bool, endpoints: &[String]) -> bool {
-    let before = configured_local_policy();
+    let before_local = configured_local_policy();
+    let before_dest = configured_destination_policy();
     #[cfg(target_os = "linux")]
     let next = if serve {
         build_auto_local_policy_from_endpoints(endpoints)
@@ -351,7 +353,7 @@ pub fn set_runtime_server_backbone_endpoints(serve: bool, endpoints: &[String]) 
     *server_authorized_slot()
         .write()
         .unwrap_or_else(|e| e.into_inner()) = next;
-    configured_local_policy() != before
+    configured_local_policy() != before_local || configured_destination_policy() != before_dest
 }
 
 /// Read explicit native configuration when any `RELAY_BACKBONE_*` / `BACKBONE_*`
@@ -361,6 +363,27 @@ pub fn set_runtime_server_backbone_endpoints(serve: bool, endpoints: &[String]) 
 #[cfg(not(target_os = "linux"))]
 pub fn configured_local_policy() -> Option<LocalBackbonePolicy> {
     None
+}
+
+/// Destination-authorized backbone policy BEFORE applying the local carrier
+/// direct-transport filter (`BUG-03` / Codex R1 #4). Used by `relay_server`
+/// route reconciliation and managed-route bridge admission so authorized
+/// `fabricd` managed routes (`mh-bb-*`) are never blocked just because direct
+/// UDP transport is prohibited for that carrier peer.
+#[cfg(not(target_os = "linux"))]
+pub fn configured_destination_policy() -> Option<LocalBackbonePolicy> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn configured_destination_policy() -> Option<LocalBackbonePolicy> {
+    if !has_manual_backbone_env_override() {
+        return server_authorized_slot()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+    }
+    configured_manual_policy()
 }
 
 #[cfg(target_os = "linux")]
@@ -384,6 +407,11 @@ pub fn configured_local_policy() -> Option<LocalBackbonePolicy> {
         }
         return Some(policy);
     }
+    configured_manual_policy()
+}
+
+#[cfg(target_os = "linux")]
+fn configured_manual_policy() -> Option<LocalBackbonePolicy> {
     if !crate::env::flag("RELAY_BACKBONE_ENABLED", false) {
         return None;
     }

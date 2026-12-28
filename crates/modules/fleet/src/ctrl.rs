@@ -207,6 +207,13 @@ pub async fn dispatch_vpn_command_cluster(
         ));
     }
     let (request_id, rx) = fleet.rc_hub.register_cluster_vpn_command_waiter(agent_id);
+    struct CancelVpnWaiter<'a>(&'a Hub, String);
+    impl Drop for CancelVpnWaiter<'_> {
+        fn drop(&mut self) {
+            self.0.cancel_vpn_command_waiter(&self.1);
+        }
+    }
+    let _cancel_guard = CancelVpnWaiter(&fleet.rc_hub, request_id.clone());
     let mut fields = serde_json::json!({
         "agent_id": agent_id.to_hex(),
         "request_id": request_id,
@@ -216,25 +223,91 @@ pub async fn dispatch_vpn_command_cluster(
         fields["tenant_id"] = serde_json::json!(tid.to_hex());
     }
     if let Err(e) = publish_rc_ctrl_checked(&fleet.core, "vpn_command_req", fields).await {
-        fleet.rc_hub.cancel_vpn_command_waiter(&request_id);
         return Err(meshharbor_core::ApiError::ServiceUnavailable(format!(
             "Failed to forward VPN command across cluster: {e}"
         )));
     }
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(_)) => {
-            fleet.rc_hub.cancel_vpn_command_waiter(&request_id);
-            Err(meshharbor_core::ApiError::ServiceUnavailable(
-                "Target device disconnected while executing VPN command".into(),
-            ))
+        Ok(Err(_)) => Err(meshharbor_core::ApiError::ServiceUnavailable(
+            "Target device disconnected while executing VPN command".into(),
+        )),
+        Err(_) => Err(meshharbor_core::ApiError::ServiceUnavailable(
+            "Timed out waiting for remote device VPN command response".into(),
+        )),
+    }
+}
+
+/// Dispatch a correlated `rc:ssh.mgmt_req` RPC to `agent_id` either directly on
+/// this pod or transparently forwarded to the owning sibling pod over Redis
+/// `rc_ctrl` (`ssh_mgmt_req` / `ssh_mgmt_resp`) (`P1-2`, `Codex R3 #9`).
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_ssh_mgmt_cluster(
+    fleet: &crate::FleetState,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+    op: String,
+    principal: Option<String>,
+    session_ref: Option<String>,
+    force: bool,
+    include_exited: bool,
+    timeout: std::time::Duration,
+) -> meshharbor_remote_control::error::Result<serde_json::Value> {
+    if fleet.rc_hub.is_agent_online(agent_id) {
+        return fleet
+            .rc_hub
+            .ssh_mgmt_on_agent(
+                agent_id,
+                tenant_id,
+                op,
+                principal,
+                session_ref,
+                force,
+                include_exited,
+            )
+            .await;
+    }
+    if fleet.core.redis_pubsub.is_none() {
+        return Err(meshharbor_remote_control::error::Error::AgentOffline(
+            agent_id.to_hex(),
+        ));
+    }
+    let (request_id, rx) = fleet.rc_hub.register_cluster_ssh_mgmt_waiter(agent_id);
+    // Cancellation-safe RAII cleanup so enclosing timeouts (e.g. `SshLease::watch`
+    // 3s poll timeout) never leak waiter entries (`Codex R3 #9`).
+    struct CancelSshMgmtWaiter<'a>(&'a Hub, String);
+    impl Drop for CancelSshMgmtWaiter<'_> {
+        fn drop(&mut self) {
+            self.0.cancel_ssh_mgmt_waiter(&self.1);
         }
-        Err(_) => {
-            fleet.rc_hub.cancel_vpn_command_waiter(&request_id);
-            Err(meshharbor_core::ApiError::ServiceUnavailable(
-                "Timed out waiting for remote device VPN command response".into(),
-            ))
-        }
+    }
+    let _cancel_guard = CancelSshMgmtWaiter(&fleet.rc_hub, request_id.clone());
+    let fields = serde_json::json!({
+        "agent_id": agent_id.to_hex(),
+        "tenant_id": tenant_id.to_hex(),
+        "request_id": request_id,
+        "op": op,
+        "principal": principal,
+        "session_ref": session_ref,
+        "force": force,
+        "include_exited": include_exited,
+    });
+    if publish_rc_ctrl_checked(&fleet.core, "ssh_mgmt_req", fields)
+        .await
+        .is_err()
+    {
+        return Err(meshharbor_remote_control::error::Error::AgentOffline(
+            agent_id.to_hex(),
+        ));
+    }
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(_)) => Err(meshharbor_remote_control::error::Error::AgentOffline(
+            agent_id.to_hex(),
+        )),
+        Err(_) => Err(meshharbor_remote_control::error::Error::ExecTimeout(
+            agent_id.to_hex(),
+        )),
     }
 }
 
@@ -766,6 +839,14 @@ pub fn apply_rc_ctrl(hub: &Hub, ctrl: &serde_json::Value) {
                 let _ = hub.deliver_vpn_command_result(agent_id, request_id, response.clone());
             }
         }
+        Some("ssh_mgmt_resp") => {
+            if let (Some(request_id), Some(response)) = (
+                ctrl.get("request_id").and_then(|v| v.as_str()),
+                ctrl.get("response"),
+            ) {
+                let _ = hub.deliver_ssh_mgmt_response(request_id, response.clone());
+            }
+        }
         // FR-130 P1b-2 — `resume_scope` is read from the store, which the hub
         // does not reach: [`apply_rc_ctrl_on`] takes it.
         _ => {}
@@ -873,6 +954,60 @@ pub fn apply_rc_ctrl_on(state: &crate::FleetState, ctrl: &serde_json::Value) {
                     }),
                 )
                 .await;
+            });
+        }
+        Some("ssh_mgmt_req") => {
+            let (Some(aid), Some(tid), Some(request_id), Some(op)) = (
+                oid("agent_id"),
+                oid("tenant_id"),
+                ctrl.get("request_id").and_then(|v| v.as_str()).map(str::to_string),
+                ctrl.get("op").and_then(|v| v.as_str()).map(str::to_string),
+            ) else {
+                return;
+            };
+            if !state.rc_hub.is_agent_online(aid)
+                || state.rc_hub.agent_org(aid) != Some(tid)
+            {
+                return;
+            }
+            let principal = ctrl
+                .get("principal")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let session_ref = ctrl
+                .get("session_ref")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let force = ctrl.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let include_exited = ctrl
+                .get("include_exited")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let st = state.clone();
+            tokio::spawn(async move {
+                if let Ok(response) = st
+                    .rc_hub
+                    .ssh_mgmt_on_agent(
+                        aid,
+                        tid,
+                        op,
+                        principal,
+                        session_ref,
+                        force,
+                        include_exited,
+                    )
+                    .await
+                {
+                    publish_rc_ctrl(
+                        &st.core,
+                        "ssh_mgmt_resp",
+                        serde_json::json!({
+                            "request_id": request_id,
+                            "response": response,
+                        }),
+                    )
+                    .await;
+                }
             });
         }
         _ => apply_rc_ctrl(&state.rc_hub, ctrl),

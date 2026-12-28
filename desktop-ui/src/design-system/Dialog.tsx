@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import type { ReactNode } from 'react'
+import { useRef, type ReactNode } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 import { cn } from '@/lib/cn'
@@ -30,6 +30,17 @@ export function Dialog({
   testId,
   className,
 }: DialogProps) {
+  // Capture the opener synchronously on false -> true transition so controlled
+  // Dialogs without a Radix Dialog.Trigger still restore focus on Escape (`Codex R4 F10`).
+  const openerRef = useRef<HTMLElement | null>(null)
+  const wasOpenRef = useRef(false)
+  if (open && !wasOpenRef.current) {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      openerRef.current = document.activeElement
+    }
+  }
+  wasOpenRef.current = open
+
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
@@ -37,6 +48,14 @@ export function Dialog({
         <DialogPrimitive.Content
           data-testid={testId}
           aria-describedby={description ? undefined : undefined}
+          onCloseAutoFocus={(e) => {
+            const target = openerRef.current
+            openerRef.current = null
+            if (target && target.isConnected) {
+              e.preventDefault()
+              target.focus()
+            }
+          }}
           style={{ maxWidth }}
           className={cn(
             'fixed left-1/2 top-1/2 z-50 flex max-h-[88vh] w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden',

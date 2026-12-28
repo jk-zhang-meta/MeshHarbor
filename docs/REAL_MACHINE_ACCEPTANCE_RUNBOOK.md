@@ -30,7 +30,7 @@ Serve `desktop-ui/dist` with the **EXACT `security.csp` HTTP header from `agents
   - Online status dots render authentic green (never black fallback); switch tracks visible in both ON and OFF states
 
 ### Mandatory Screenshot Matrix (Every PNG Visually Inspected via `read_file`)
-Capture & visually inspect ALL of the following states across **Light + Dark** (and narrow `1024×700` spot checks):
+Capture & visually inspect ALL of the following states across **Light + Dark** and the full authoritative viewport & zoom matrix (`1024×700`, `1280×720`, `1440×900`, `1920×1080`, `2560×1440`, `3840×2160` 4K; zoom `90%`, `100%`, `115%`, `125%`, `150%` across every view — zero missing cells):
 
 1. **Overview (`1440×900` Light, Dark; `1024×700` Light)**: KPI ribbon, 3D Globe / 2D Ring topology, online device rows with accurate OS icons & semantic latency pills, bottom service/update bar
 2. **Devices + Right Slide-Over Inspector Drawer (Light, Dark)**: device list + ping pills + Inspector drawer open showing network facts, tags, live ping result, and power confirmation box
@@ -55,10 +55,10 @@ Capture & visually inspect ALL of the following states across **Light + Dark** (
 
 ---
 
-## Gate 3 — Adversarial Review (Codex Fast Tier)
+## Gate 3 — Adversarial Review (Codex Read-Only Iterative Audit)
 
-- [ ] Run Windows Codex CLI (`gpt-6-astra`) review over new desktop UI + Tauri wiring focusing on IPC contracts, account-epoch isolation, CSP safety, performance, and accessibility.
-- [ ] Resolve all genuine P0/P1 findings until `NO_P0_P1_FINDINGS` (no infinite micro-nit loops).
+- [ ] Run Windows Codex CLI read-only adversarial review over the complete patch, full source context, desktop UI + Tauri wiring, Master QA Checklist, and real-device evidence focusing on correctness, security, lifecycle invariants, IPC contracts, account-epoch isolation, CSP safety, performance, and accessibility.
+- [ ] Iterate until **0 P0 / 0 P1 / 0 P2 findings** remain (`NO_P0_P1_P2_FINDINGS`), aligned strictly with the Master QA Checklist release gate.
 
 ---
 

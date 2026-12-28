@@ -28,6 +28,33 @@ pub(super) struct Link {
 }
 
 impl Link {
+    pub async fn valid_checked(
+        &self,
+        core: &Core,
+        target: ObjectId,
+        actor: ObjectId,
+        source: ObjectId,
+    ) -> Result<bool, ApiError> {
+        if !self.devices.contains(&source) {
+            return Ok(false);
+        }
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM tenants h, tenants t
+             WHERE h.id=$1 AND h.owner_id=$2 AND NOT h.is_archived AND h.deleted_at IS NULL
+             AND t.id=$3 AND NOT t.is_archived AND t.deleted_at IS NULL
+             AND ($5 OR $4::text IS NULL OR (t.owner_id=$4 AND EXISTS (
+                 SELECT 1 FROM management_grants g WHERE g.tenant_id=t.id))))",
+        )
+        .bind(self.home)
+        .bind(actor)
+        .bind(target)
+        .bind(self.owner)
+        .bind(self.is_admin_direct)
+        .fetch_one(core.db.pool())
+        .await
+        .map_err(unavailable)
+    }
+
     pub async fn valid(
         &self,
         core: &Core,
@@ -35,20 +62,7 @@ impl Link {
         actor: ObjectId,
         source: ObjectId,
     ) -> bool {
-        self.devices.contains(&source)
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM tenants h, tenants t
-                 WHERE h.id=$1 AND h.owner_id=$2 AND NOT h.is_archived AND h.deleted_at IS NULL
-                 AND t.id=$3 AND NOT t.is_archived AND t.deleted_at IS NULL
-                 AND ($5 OR $4::text IS NULL OR (t.owner_id=$4 AND EXISTS (
-                     SELECT 1 FROM management_grants g WHERE g.tenant_id=t.id))))",
-            )
-            .bind(self.home)
-            .bind(actor)
-            .bind(target)
-            .bind(self.owner)
-            .bind(self.is_admin_direct)
-            .fetch_one(core.db.pool())
+        self.valid_checked(core, target, actor, source)
             .await
             .unwrap_or(false)
     }

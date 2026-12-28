@@ -40,6 +40,10 @@ pub struct SpawnV2Options {
     pub desired_carrier: Option<CarrierKind>,
     pub shell_or_cmd: Option<String>,
     pub host_name: Option<String>,
+    /// Parent SSH session-generation cancellation token carried through
+    /// `pending_spawns` reservation and `sessions` publication so a generation
+    /// close (`close_all_and_wait`) can never race past an in-flight Open (`Codex R4 F1`).
+    pub cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// Directory storing Target B's durable crash-safe [`SessionCatalog`].
@@ -1318,13 +1322,19 @@ pub async fn handle_server_ssh_mgmt_request(
                 list_sessions_fresh(Some(org_id), principal, include_exited).await;
             MgmtResponseV2 {
                 ok: true,
-                error: None,
                 sessions,
-                session: None,
                 warnings,
-                text: None,
-                killed_verified: None,
-                doctor: None,
+                ..MgmtResponseV2::default()
+            }
+        }
+        "grant_status" => {
+            let Some(gid) = session_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+                return MgmtResponseV2::err("missing grant_id for grant_status");
+            };
+            MgmtResponseV2 {
+                ok: true,
+                grant_status: Some(super::grant_ownership_status(org_id, gid)),
+                ..MgmtResponseV2::default()
             }
         }
         "detach" => {
@@ -1334,13 +1344,7 @@ pub async fn handle_server_ssh_mgmt_request(
             match detach_session_v2(Some(org_id), principal, None, sref).await {
                 Ok(()) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
-                    session: None,
-                    warnings: Vec::new(),
-                    text: None,
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1352,13 +1356,9 @@ pub async fn handle_server_ssh_mgmt_request(
             match kill_session_v2(Some(org_id), principal, None, sref, force).await {
                 Ok(s) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
                     session: Some(s),
-                    warnings: Vec::new(),
-                    text: None,
                     killed_verified: Some(true),
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1370,13 +1370,7 @@ pub async fn handle_server_ssh_mgmt_request(
             match delete_ended_session_v2(Some(org_id), principal, None, sref).await {
                 Ok(_) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
-                    session: None,
-                    warnings: Vec::new(),
-                    text: None,
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1559,26 +1553,17 @@ pub async fn handle_mgmt_request_v2(
             }
             MgmtResponseV2 {
                 ok: true,
-                error: None,
                 sessions,
-                session: None,
                 warnings,
-                text: None,
-                killed_verified: None,
-                doctor: None,
+                ..MgmtResponseV2::default()
             }
         }
         MgmtRequestV2::Inspect { session_ref } => {
             match inspect_session_v2(Some(org_id), principal, bound_sid_only, &session_ref).await {
                 Ok(s) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
                     session: Some(s),
-                    warnings: Vec::new(),
-                    text: None,
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1587,13 +1572,8 @@ pub async fn handle_mgmt_request_v2(
             match rename_session_v2(Some(org_id), principal, bound_sid_only, &session_ref, &name) {
                 Ok(s) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
                     session: Some(s),
-                    warnings: Vec::new(),
-                    text: None,
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1602,13 +1582,8 @@ pub async fn handle_mgmt_request_v2(
             match tag_session_v2(Some(org_id), principal, bound_sid_only, &session_ref, &tags) {
                 Ok(s) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
                     session: Some(s),
-                    warnings: Vec::new(),
-                    text: None,
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1617,13 +1592,8 @@ pub async fn handle_mgmt_request_v2(
             match untag_session_v2(Some(org_id), principal, bound_sid_only, &session_ref, &tags) {
                 Ok(s) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
                     session: Some(s),
-                    warnings: Vec::new(),
-                    text: None,
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1634,13 +1604,8 @@ pub async fn handle_mgmt_request_v2(
             {
                 Ok(s) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
                     session: Some(s),
-                    warnings: Vec::new(),
-                    text: None,
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1653,13 +1618,7 @@ pub async fn handle_mgmt_request_v2(
         {
             Ok(()) => MgmtResponseV2 {
                 ok: true,
-                error: None,
-                sessions: Vec::new(),
-                session: None,
-                warnings: Vec::new(),
-                text: None,
-                killed_verified: None,
-                doctor: None,
+                ..MgmtResponseV2::default()
             },
             Err(e) => MgmtResponseV2::err(e),
         },
@@ -1667,13 +1626,7 @@ pub async fn handle_mgmt_request_v2(
             match detach_session_v2(Some(org_id), principal, bound_sid_only, &session_ref).await {
                 Ok(()) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
-                    session: None,
-                    warnings: Vec::new(),
-                    text: None,
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1684,13 +1637,9 @@ pub async fn handle_mgmt_request_v2(
             {
                 Ok(s) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
                     session: Some(s),
-                    warnings: Vec::new(),
-                    text: None,
                     killed_verified: Some(true),
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1699,13 +1648,8 @@ pub async fn handle_mgmt_request_v2(
             match delete_session_v2(Some(org_id), principal, bound_sid_only, &session_ref).await {
                 Ok(_) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
-                    session: None,
-                    warnings: Vec::new(),
-                    text: None,
                     killed_verified: Some(true),
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1716,13 +1660,8 @@ pub async fn handle_mgmt_request_v2(
             {
                 Ok(text) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
-                    session: None,
-                    warnings: Vec::new(),
                     text: Some(text),
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
@@ -1733,26 +1672,16 @@ pub async fn handle_mgmt_request_v2(
             {
                 Ok(text) => MgmtResponseV2 {
                     ok: true,
-                    error: None,
-                    sessions: Vec::new(),
-                    session: None,
-                    warnings: Vec::new(),
                     text: Some(text),
-                    killed_verified: None,
-                    doctor: None,
+                    ..MgmtResponseV2::default()
                 },
                 Err(e) => MgmtResponseV2::err(e),
             }
         }
         MgmtRequestV2::Doctor => MgmtResponseV2 {
             ok: true,
-            error: None,
-            sessions: Vec::new(),
-            session: None,
-            warnings: Vec::new(),
-            text: None,
-            killed_verified: None,
             doctor: Some(doctor_host_v2(Some(org_id), principal)),
+            ..MgmtResponseV2::default()
         },
     }
 }

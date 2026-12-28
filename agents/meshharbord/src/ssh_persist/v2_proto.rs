@@ -174,8 +174,30 @@ pub struct HostDoctorInfo {
     pub warnings: Vec<SessionWarning>,
 }
 
+/// Authoritative ownership snapshot for a single server-minted SSH grant on
+/// this device (`BUG-01` / Codex R1 #1, #10).
+///
+/// A grant is authoritatively complete ONLY when all four fields indicate no
+/// remaining work: `!grant_pending && !transport_open && !pending_open && live_durable_ptys == 0`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantOwnershipStatusV2 {
+    pub grant_pending: bool,
+    pub transport_open: bool,
+    pub pending_open: bool,
+    pub live_durable_ptys: usize,
+}
+
+impl GrantOwnershipStatusV2 {
+    pub fn is_complete(&self) -> bool {
+        !self.grant_pending
+            && !self.transport_open
+            && !self.pending_open
+            && self.live_durable_ptys == 0
+    }
+}
+
 /// Reply envelope for `MgmtRequestV2`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MgmtResponseV2 {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +214,8 @@ pub struct MgmtResponseV2 {
     pub killed_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doctor: Option<HostDoctorInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_status: Option<GrantOwnershipStatusV2>,
 }
 
 impl MgmtResponseV2 {
@@ -199,12 +223,7 @@ impl MgmtResponseV2 {
         Self {
             ok: false,
             error: Some(msg.into()),
-            sessions: Vec::new(),
-            session: None,
-            warnings: Vec::new(),
-            text: None,
-            killed_verified: None,
-            doctor: None,
+            ..Self::default()
         }
     }
 }

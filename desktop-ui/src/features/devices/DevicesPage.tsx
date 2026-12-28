@@ -262,9 +262,7 @@ export function DevicesPage() {
     (next: DevicesViewMode) => {
       const nextParam = next === 'list' ? undefined : next
       prevParamViewRef.current = nextParam
-      startViewTransition(() => {
-        setViewMode(next)
-      })
+      setViewMode(next)
       setRouteParams({ view: nextParam })
     },
     [setRouteParams],

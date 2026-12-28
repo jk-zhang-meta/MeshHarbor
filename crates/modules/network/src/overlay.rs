@@ -844,6 +844,28 @@ pub async fn relay_overlay_msg_from_node(
             handle_org_relay_fallback_request(state, ident, peer_node_id, request_id).await;
             None
         }
+        ClientMsg::OverlayRelayBridgeOutcome {
+            trial_id,
+            generation,
+            source_agent_id,
+            target_agent_id,
+            remote_endpoint,
+            reason,
+        } => {
+            crate::org_relay::handle_relay_bridge_outcome(
+                state,
+                ident,
+                connection_id,
+                trial_id,
+                generation,
+                source_agent_id,
+                target_agent_id,
+                remote_endpoint,
+                reason,
+            )
+            .await;
+            None
+        }
         ClientMsg::OverlayOrgRelayLoss {
             peer_node_id,
             vni,

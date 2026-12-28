@@ -3792,6 +3792,39 @@ async fn push_ssh_revoke_on_connect_if_disabled(
         } else {
             info!(%agent_id, reason, "fr141: pushed ssh revoke on connect (SSH disabled)");
         }
+        return;
+    }
+    // Replay any pending per-grant withdrawals persisted in `ssh_active_leases`
+    // immediately upon agent reconnect so server restarts or offline windows
+    // never drop a durable PTY revocation (`P1-4`, `P1-5`).
+    if let Ok(rows) = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT grant_id, revoke_reason \
+         FROM ssh_active_leases \
+         WHERE tenant_id = $1 AND agent_id = $2 AND status = 'revoking' \
+         ORDER BY updated_at ASC \
+         LIMIT 256",
+    )
+    .bind(tenant_id)
+    .bind(agent_id)
+    .fetch_all(state.core.db.pool())
+    .await
+    {
+        for (grant_id, revoke_reason) in rows {
+            let reason_str = revoke_reason.unwrap_or_else(|| "ssh_source_revoked".to_string());
+            if tx
+                .try_send(ServerMsg::SshRevoke {
+                    scope: "session".into(),
+                    principal: None,
+                    sid: Some(grant_id.clone()),
+                    reason: Some(reason_str),
+                })
+                .is_err()
+            {
+                debug!(%agent_id, %grant_id, "ssh-lease: pending revoke not queued on reconnect");
+                break;
+            }
+            info!(%agent_id, %grant_id, "ssh-lease: replayed persisted session revocation on reconnect");
+        }
     }
 }
 

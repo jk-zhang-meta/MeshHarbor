@@ -12,7 +12,10 @@ pub use policy::{Access, Capability, Check, Inventory, Policy};
 mod claims;
 pub mod pairing;
 pub mod platform;
-pub use claims::{ClaimKind, claim_kind, recheck, stamp, stamp_ssh_session};
+pub use claims::{
+    ClaimKind, claim_kind, claim_kind_checked, extend_ssh_session_if_valid, recheck, stamp,
+    stamp_ssh_session,
+};
 pub use platform::TRUSTED_PROXY_HEADER;
 
 use crate::{ApiError, Core};
@@ -216,15 +219,19 @@ pub async fn load(core: &Core, tid: ObjectId) -> Result<Option<(i64, Policy)>, A
     Ok(row.map(|(v, Json(p))| (v, p)))
 }
 
-pub async fn configured(core: &Core, tid: ObjectId) -> bool {
+pub async fn configured_checked(core: &Core, tid: ObjectId) -> Result<bool, ApiError> {
     if domain::managed(core, tid).unwrap_or(true) {
-        return true;
+        return Ok(true);
     }
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM management_grants WHERE tenant_id = $1)")
         .bind(tid)
         .fetch_one(core.db.pool())
         .await
-        .unwrap_or(true)
+        .map_err(unavailable)
+}
+
+pub async fn configured(core: &Core, tid: ObjectId) -> bool {
+    configured_checked(core, tid).await.unwrap_or(true)
 }
 
 /// The last-manager guard also uses this enrollment predicate under row locks.
@@ -238,19 +245,42 @@ pub(crate) const LIVE_SOURCE: &str = "SELECT a.machine_id FROM agents a
 
 /// Both the authenticated agent and the browser path use this same live
 /// enrollment check. Administrative roles cannot override quarantine.
-async fn live_source(core: &Core, tid: ObjectId, actor: ObjectId, source: ObjectId) -> bool {
+async fn live_source_checked(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    source: ObjectId,
+) -> Result<bool, ApiError> {
     let found = sqlx::query_scalar::<_, String>(LIVE_SOURCE)
         .bind(source)
         .bind(tid)
         .bind(actor)
         .fetch_optional(core.db.pool())
         .await
-        .is_ok_and(|row| row.is_some());
-    found
-        && matches!(
-            crate::containment::is_agent_contained(core, source, now_ms_truncated()).await,
-            Ok(false)
-        )
+        .map_err(unavailable)?
+        .is_some();
+    if !found {
+        return Ok(false);
+    }
+    let contained = crate::containment::is_agent_contained(core, source, now_ms_truncated())
+        .await?;
+    Ok(!contained)
+}
+
+async fn live_source(core: &Core, tid: ObjectId, actor: ObjectId, source: ObjectId) -> bool {
+    live_source_checked(core, tid, actor, source)
+        .await
+        .unwrap_or(false)
+}
+
+pub(super) async fn access_checked(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    origin: Option<ObjectId>,
+    target: ObjectId,
+) -> Result<Access, ApiError> {
+    check_checked(core, tid, actor, origin, Some(target), None).await
 }
 
 pub async fn access(
@@ -445,20 +475,20 @@ pub async fn share_ceiling(
     .await
 }
 
-async fn check(
+async fn check_checked(
     core: &Core,
     tid: ObjectId,
     actor: ObjectId,
     origin: Option<ObjectId>,
     target: Option<ObjectId>,
     shared_by: Option<ObjectId>,
-) -> Access {
+) -> Result<Access, ApiError> {
     if origin.is_none()
         && shared_by.is_none()
         && platform::is_trusted_workspace_for(core, actor)
     {
         let Ok(Some(home)) = domain::administrator(core, actor) else {
-            return Access::deny(-1);
+            return Ok(Access::deny(-1));
         };
         let tenant_active = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM tenants h, tenants t
@@ -470,9 +500,9 @@ async fn check(
         .bind(tid)
         .fetch_one(core.db.pool())
         .await
-        .unwrap_or(false);
+        .map_err(unavailable)?;
         if !tenant_active {
-            return Access::deny(-1);
+            return Ok(Access::deny(-1));
         }
         if let Some(id) = target {
             let target_ok = sqlx::query_scalar::<_, bool>(
@@ -482,34 +512,32 @@ async fn check(
             .bind(tid)
             .fetch_one(core.db.pool())
             .await
-            .unwrap_or(false);
+            .map_err(unavailable)?;
             if !target_ok {
-                return Access::deny(-1);
+                return Ok(Access::deny(-1));
             }
         }
         let revision = load(core, home)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .map_or(1, |(rev, _)| rev);
-        return Access::allow_all(revision);
+        return Ok(Access::allow_all(revision));
     }
     let Ok(link) = domain::link(core, tid, actor, shared_by) else {
-        return Access::deny(-1);
+        return Ok(Access::deny(-1));
     };
     let home = link.as_ref().map_or(tid, |l| l.home);
-    let (revision, policy) = match load(core, home).await {
-        Ok(Some(value)) => value,
-        Ok(None) if link.is_none() && matches!(domain::managed(core, tid), Ok(false)) => {
-            return Access::LEGACY;
+    let (revision, policy) = match load(core, home).await? {
+        Some(value) => value,
+        None if link.is_none() && matches!(domain::managed(core, tid), Ok(false)) => {
+            return Ok(Access::LEGACY);
         }
-        _ => return Access::deny(-1),
+        None => return Ok(Access::deny(-1)),
     };
     let source = match origin {
         Some(id) => id,
-        None => match pairing::resolve(core, home, actor, revision).await {
+        None => match pairing::resolve_checked(core, home, actor, revision).await? {
             Some((id, _)) => id,
-            None => return Access::deny(revision),
+            None => return Ok(Access::deny(revision)),
         },
     };
     let mut target_is_guest = false;
@@ -521,18 +549,18 @@ async fn check(
         .bind(tid)
         .fetch_optional(core.db.pool())
         .await
-        .ok()
-        .flatten();
+        .map_err(unavailable)?;
         match row {
             Some(is_guest) => target_is_guest = is_guest,
-            None => return Access::deny(revision),
+            None => return Ok(Access::deny(revision)),
         }
     }
-    if !live_source(core, home, actor, source).await {
-        return Access::deny(revision);
+    if !live_source_checked(core, home, actor, source).await? {
+        return Ok(Access::deny(revision));
     }
     let pinned = domain::pinned(core, home, actor, source);
-    let is_configured_admin = matches!(domain::administrator_id(core), Ok(Some(admin)) if admin == actor);
+    let is_configured_admin =
+        matches!(domain::administrator_id(core), Ok(Some(admin)) if admin == actor);
     // Guest devices are strictly super-admin-only from a pinned management device
     // (authenticated CLI origin or active confirmed management browser).
     if target_is_guest
@@ -540,39 +568,60 @@ async fn check(
         && (!is_configured_admin
             || !pinned
             || shared_by.is_some()
-            || (origin.is_none() && !platform::still_active(core, actor).await))
+            || (origin.is_none() && !platform::still_active_checked(core, actor).await?))
     {
-        return Access::deny(revision);
+        return Ok(Access::deny(revision));
     }
     // In a managed home a source cannot acquire device administration by
     // changing its local policy or by being listed under an equivalent tag.
     if matches!(domain::managed(core, home), Ok(true)) && !pinned {
-        if target.is_none()
-            || link.is_some()
-            || management_devices(core, tid).await.map_or(true, |ids| {
-                ids.is_some_and(|ids| target.is_some_and(|id| ids.contains(&id)))
-            })
-        {
-            return Access::deny(revision);
+        if target.is_none() || link.is_some() {
+            return Ok(Access::deny(revision));
         }
-        return policy
+        let target_is_mgmt = match management_devices(core, tid).await {
+            Ok(ids) => ids.is_some_and(|ids| target.is_some_and(|id| ids.contains(&id))),
+            Err(ApiError::Forbidden(_)) => true,
+            Err(e) => return Err(e),
+        };
+        if target_is_mgmt {
+            return Ok(Access::deny(revision));
+        }
+        return Ok(policy
             .evaluate(actor, source, target.unwrap_or(source), revision, |_, _| {})
-            .applications_only();
+            .applications_only());
     }
     if let Some(link) = link {
-        if origin.is_none() && shared_by.is_none() && !platform::still_active(core, actor).await {
-            return Access::deny(revision);
+        if origin.is_none()
+            && shared_by.is_none()
+            && !platform::still_active_checked(core, actor).await?
+        {
+            return Ok(Access::deny(revision));
         }
-        if !policy.can_pair(actor, source) || !link.valid(core, tid, actor, source).await {
-            return Access::deny(revision);
+        if !policy.can_pair(actor, source)
+            || !link.valid_checked(core, tid, actor, source).await?
+        {
+            return Ok(Access::deny(revision));
         }
         let ceiling = policy.decide(actor, source, None, revision, |_, _| {});
         if shared_by.is_none() && !ceiling.allows(Capability::Manage) {
-            return Access::deny(revision);
+            return Ok(Access::deny(revision));
         }
-        return ceiling;
+        return Ok(ceiling);
     }
-    policy.evaluate(actor, source, target.unwrap_or(source), revision, |_, _| {})
+    Ok(policy.evaluate(actor, source, target.unwrap_or(source), revision, |_, _| {}))
+}
+
+async fn check(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    origin: Option<ObjectId>,
+    target: Option<ObjectId>,
+    shared_by: Option<ObjectId>,
+) -> Access {
+    check_checked(core, tid, actor, origin, target, shared_by)
+        .await
+        .unwrap_or_else(|_| Access::deny(-1))
 }
 
 /// Administrative changes spanning a tenant require management authority

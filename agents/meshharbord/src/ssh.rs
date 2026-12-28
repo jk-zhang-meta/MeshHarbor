@@ -1817,7 +1817,9 @@ pub(crate) mod sshd {
                 );
             } else if matches!(
                 kind,
-                SshActivityKind::SessionOpen | SshActivityKind::SessionClose
+                SshActivityKind::SessionOpen
+                    | SshActivityKind::SessionClose
+                    | SshActivityKind::Ended
             ) && let Some(sink) = &self.ctx.services.lifecycle
             {
                 // Lightweight lifecycle envelope only — never ship commands,
@@ -2784,6 +2786,14 @@ pub(crate) mod sshd {
             self.agent_forward = None;
             self.cancellation().cancel();
             self.report(SshActivityKind::SessionClose, None, None, true);
+            // Emit `Ended` immediately when this grant has NO remaining transport,
+            // pending durable PTY creation, or live persistent PTY (`BUG-01`).
+            if let Some(gid) = self.policy.as_ref().and_then(|p| p.grant_id.as_deref())
+                && crate::ssh_persist::grant_ownership_status(&self.ctx.org_id, gid).is_complete()
+            {
+                self.report(SshActivityKind::Ended, None, None, true);
+                crate::ssh_persist::clear_grant_activity_sink(&self.ctx.org_id, gid);
+            }
             for (_, abort) in self.exec_aborts.drain() {
                 abort.cancel();
             }
@@ -2816,7 +2826,7 @@ pub(crate) mod sshd {
                 .authorized
                 .iter()
                 .any(|k| k.key_data() == key.key_data());
-            let grant = if self.shared_stream {
+            let (grant, _redeeming_guard) = if self.shared_stream {
                 if !self.stream_grant.as_ref().is_some_and(|g| {
                     g.deadline > std::time::Instant::now()
                         && PublicKey::from_openssh(&g.public_key)
@@ -2824,9 +2834,18 @@ pub(crate) mod sshd {
                 }) {
                     return Ok(Auth::reject());
                 }
-                self.stream_grant.take()
+                match self.stream_grant.take() {
+                    Some(g) => {
+                        let guard = super::begin_redeeming_grant(&self.ctx.org_id, &g.grant_id);
+                        (Some(g), Some(guard))
+                    }
+                    None => (None, None),
+                }
             } else {
-                super::take_grant_for(key, &self.ctx.org_id)
+                match super::take_grant_for(key, &self.ctx.org_id) {
+                    Some((g, guard)) => (Some(g), Some(guard)),
+                    None => (None, None),
+                }
             };
             if let Some(grant) = grant {
                 info!(
@@ -4019,9 +4038,30 @@ pub(crate) mod sshd {
                         .as_ref()
                         .map(|p| (sink, p.grant_id.clone(), p.caller.clone()))
                 });
+                let lifecycle_activity = self
+                    .ctx
+                    .services
+                    .activity
+                    .clone()
+                    .or_else(|| self.ctx.services.lifecycle.clone())
+                    .and_then(|sink| {
+                        self.policy
+                            .as_ref()
+                            .map(|p| (sink, p.grant_id.clone(), p.caller.clone()))
+                    });
                 session.channel_success(channel)?;
                 let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
                 self.channel_inputs.insert(channel, in_tx);
+                // Reserve pending-open ownership synchronously BEFORE spawning
+                // the subsystem task so `Handler::drop` can never emit `Ended`
+                // while an `Open` request is in flight (`Codex R3 #1`).
+                let pending_open_guard = open_auth.as_ref().map(|oa| {
+                    crate::ssh_persist::begin_pending_open_for_grant(
+                        &self.ctx.org_id,
+                        oa.grant_id.as_deref(),
+                        lifecycle_activity.as_ref().or(activity.as_ref()),
+                    )
+                });
                 let sub_ctx = crate::ssh_persist::subsystem::SubsystemContext {
                     handle: session.handle(),
                     channel,
@@ -4038,6 +4078,8 @@ pub(crate) mod sshd {
                     open_auth,
                     resume_only: self.resume_only.clone(),
                     activity,
+                    lifecycle_activity,
+                    pending_open_guard,
                     cancel: self.cancellation(),
                 };
                 self.tasks
@@ -5659,6 +5701,50 @@ static REVOKED_SSH_GRANTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<(String, String), std::time::Instant>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// Grants currently transitioning between `take_grant_for` (removed from `GRANTS`)
+/// and `register_live_classic_session` (inserted into `LIVE_CLASSIC_SSH`).
+/// Producer order: `GRANTS -> REDEEMING_SSH_GRANTS -> LIVE_CLASSIC_SSH`;
+/// reader order in `grant_ownership_status`: `has_pending_grant` (`GRANTS`, then
+/// `REDEEMING_SSH_GRANTS`) -> `has_live_transport_for_grant` (`LIVE_CLASSIC_SSH`).
+/// This monotonic handoff closes the ownership-reconciliation TOCTOU window (`P1-1`).
+#[cfg(feature = "ssh-server")]
+static REDEEMING_SSH_GRANTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(feature = "ssh-server")]
+pub(crate) struct RedeemingGrantGuard {
+    key: Option<(String, String)>,
+}
+
+#[cfg(feature = "ssh-server")]
+impl Drop for RedeemingGrantGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut map = REDEEMING_SSH_GRANTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cnt) = map.get_mut(&key) {
+                if *cnt <= 1 {
+                    map.remove(&key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) fn begin_redeeming_grant(org_id: &str, grant_id: &str) -> RedeemingGrantGuard {
+    let key = (org_id.to_string(), grant_id.to_string());
+    let mut map = REDEEMING_SSH_GRANTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *map.entry(key.clone()).or_insert(0) += 1;
+    RedeemingGrantGuard { key: Some(key) }
+}
+
 #[cfg(feature = "ssh-server")]
 static REVOKED_SSH_PRINCIPALS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<(String, String), std::time::Instant>>,
@@ -5780,14 +5866,62 @@ pub(crate) fn unregister_live_classic_session(id: u64) {
         .remove(&id);
 }
 
-/// After the redemption window the service only renews an active shell.
-#[cfg(all(windows, feature = "ssh-server"))]
-pub(crate) fn service_session_open(grant_id: &str) -> bool {
+#[cfg(feature = "ssh-server")]
+pub(crate) fn has_pending_grant(org_id: &str, grant_id: &str) -> bool {
+    let now = std::time::Instant::now();
+    let in_grants = GRANTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|g| {
+            g.deadline > now
+                && g.grant_id == grant_id
+                && g.org_id.as_deref() == Some(org_id)
+        });
+    if in_grants {
+        return true;
+    }
+    REDEEMING_SSH_GRANTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(org_id.to_string(), grant_id.to_string()))
+        .copied()
+        .unwrap_or(0)
+        > 0
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) fn has_live_transport_for_grant(org_id: &str, grant_id: &str) -> bool {
     LIVE_CLASSIC_SSH
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
+        .any(|s| s.org_id == org_id && s.grant_id.as_deref() == Some(grant_id))
+}
+
+/// After the redemption window the service only renews an active shell,
+/// in-flight grant redemption, or live/pending durable PTY (`P1-3`).
+#[cfg(all(windows, feature = "ssh-server"))]
+pub(crate) fn service_session_open(grant_id: &str) -> bool {
+    if REDEEMING_SSH_GRANTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&("service".to_string(), grant_id.to_string()))
+        .copied()
+        .unwrap_or(0)
+        > 0
+    {
+        return true;
+    }
+    if LIVE_CLASSIC_SSH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
         .any(|s| s.org_id == "service" && s.grant_id.as_deref() == Some(grant_id))
+    {
+        return true;
+    }
+    crate::ssh_persist::has_live_or_pending_durable_for_grant("service", grant_id)
 }
 
 /// 0.5.0 — Actively disconnect matching classic `russh` sessions within `org_id`.
@@ -6431,7 +6565,10 @@ fn prune(grants: &mut Vec<Grant>) {
 /// Single use and tenant-scoped: a grant issued for Org A can never be redeemed
 /// on Org B's listener on a multi-org device.
 #[cfg(feature = "ssh-server")]
-fn take_grant_for(key: &russh::keys::ssh_key::PublicKey, listener_org_id: &str) -> Option<Grant> {
+fn take_grant_for(
+    key: &russh::keys::ssh_key::PublicKey,
+    listener_org_id: &str,
+) -> Option<(Grant, RedeemingGrantGuard)> {
     let mut grants = GRANTS.lock().unwrap_or_else(|e| e.into_inner());
     prune(&mut grants);
     let idx = grants.iter().position(|g| {
@@ -6439,7 +6576,17 @@ fn take_grant_for(key: &russh::keys::ssh_key::PublicKey, listener_org_id: &str) 
             && russh::keys::ssh_key::PublicKey::from_openssh(&g.public_key)
                 .is_ok_and(|k| k.key_data() == key.key_data())
     })?;
-    Some(grants.remove(idx))
+    let guard_org = grants[idx]
+        .org_id
+        .as_deref()
+        .unwrap_or(listener_org_id)
+        .to_string();
+    let guard_gid = grants[idx].grant_id.clone();
+    // Acquire REDEEMING_SSH_GRANTS BEFORE removing from GRANTS so
+    // `grant_ownership_status()` can never observe a zero-ownership gap (`P1-1`).
+    let guard = begin_redeeming_grant(&guard_org, &guard_gid);
+    let grant = grants.remove(idx);
+    Some((grant, guard))
 }
 
 /// How many grants are pending — surfaced in diagnostics.
@@ -8165,7 +8312,8 @@ mod tests {
         grant_for_with_consent(&line, 30_000, Some(ConsentMode::Prompt)).unwrap();
 
         let parsed = russh::keys::ssh_key::PublicKey::from_openssh(&line).unwrap();
-        let taken = super::take_grant_for(&parsed, "any-org").expect("the grant is redeemable");
+        let (taken, _redeem_guard) =
+            super::take_grant_for(&parsed, "any-org").expect("the grant is redeemable");
         assert_eq!(taken.consent_mode, Some(ConsentMode::Prompt));
         let _ = key;
     }

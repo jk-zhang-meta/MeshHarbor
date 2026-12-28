@@ -142,45 +142,99 @@ pub async fn recheck(
     claim_kind(core, tid, target, cap, key).await.is_some()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Extend an already-valid, unexpired SSH `management_claims` row for an active
+/// durable PTY that outlives its initial `session_secs` budget (`P1-3`, `P1-4`, `Codex R3 #5`).
+/// Never resurrects an expired or deleted claim (`AND expires_at > now()`).
+/// Returns `Ok(true)` iff the row was extended, `Ok(false)` if absent/expired,
+/// or `Err(e)` on transient database failure.
+pub async fn extend_ssh_session_if_valid(
+    core: &Core,
+    tid: ObjectId,
+    target: ObjectId,
+    key: &str,
+    extend_secs: u64,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE management_claims \
+         SET expires_at = GREATEST(expires_at, now() + make_interval(secs => $5)) \
+         WHERE tenant_id = $1 AND target_id = $2 AND capability = $3 \
+           AND request_id = $4 AND expires_at > now()",
+    )
+    .bind(tid)
+    .bind(target)
+    .bind(format!("{:?}", Capability::Ssh))
+    .bind(key)
+    .bind(extend_secs.max(60) as f64)
+    .execute(core.db.pool())
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimKind {
+    /// Unenrolled org without a configured `management_domain` (no claim row required).
     Legacy,
+    /// Unenrolled org WITH `management_domain` configured: backed by an expiring
+    /// revision-0 `'legacy-local'` proof row in `management_claims` that MUST be
+    /// renewed for durable sessions (`Codex R4 F6`).
+    LegacyLocal,
+    /// Enrolled org backed by a revision > 0 row in `management_claims`.
     Managed,
 }
 
-pub async fn claim_kind(
+impl ClaimKind {
+    /// Whether this claim is backed by an expiring row in `management_claims`.
+    pub fn has_claim_row(self) -> bool {
+        matches!(self, Self::Managed | Self::LegacyLocal)
+    }
+}
+
+/// Typed claim validation that preserves transient PostgreSQL failures as
+/// `Err(ApiError::ServiceUnavailable(_))` instead of collapsing them to `None`
+/// (`Codex R4 F3`, `Codex R4 F6`).
+pub async fn claim_kind_checked(
     core: &Core,
     tid: ObjectId,
     target: ObjectId,
     cap: Capability,
     key: &str,
-) -> Option<ClaimKind> {
-    let enrolled = configured(core, tid).await;
+) -> Result<Option<ClaimKind>, ApiError> {
+    let enrolled = configured_checked(core, tid).await?;
     if !enrolled && core.settings.auth.management_domain.is_none() {
-        return Some(ClaimKind::Legacy);
+        return Ok(Some(ClaimKind::Legacy));
     }
-    let row = sqlx::query(
+    let Some(row) = sqlx::query(
         "SELECT user_id,origin_id,browser_digest,revision FROM management_claims c
          WHERE tenant_id=$1 AND target_id=$2 AND capability=$3 AND request_id=$4 AND expires_at>now()
          AND (origin_id IS NULL OR EXISTS (
             SELECT 1 FROM agents a WHERE a.id=c.origin_id
              AND a.machine_id=c.origin_machine AND a.token_gen=c.origin_generation
              AND a.external_exposure_epoch=c.origin_epoch AND a.owner_user_id=c.user_id
-         ))"
-    ).bind(tid).bind(target).bind(format!("{cap:?}")).bind(key).fetch_one(core.db.pool()).await.ok()?;
-    let actor: ObjectId = row.try_get("user_id").ok()?;
-    let origin: Option<ObjectId> = row.try_get("origin_id").ok()?;
-    let digest: Option<String> = row.try_get("browser_digest").ok()?;
-    let revision: i64 = row.try_get("revision").ok()?;
+         ))",
+    )
+    .bind(tid)
+    .bind(target)
+    .bind(format!("{cap:?}"))
+    .bind(key)
+    .fetch_optional(core.db.pool())
+    .await
+    .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    let actor: ObjectId = row.try_get("user_id").map_err(unavailable)?;
+    let origin: Option<ObjectId> = row.try_get("origin_id").map_err(unavailable)?;
+    let digest: Option<String> = row.try_get("browser_digest").map_err(unavailable)?;
+    let revision: i64 = row.try_get("revision").map_err(unavailable)?;
     if revision == 0 {
-        if enrolled
-            || origin.is_some()
-            || digest.as_deref() != Some("legacy-local")
-            || domain::link(core, tid, actor, None).ok()?.is_some()
-        {
-            return None;
+        if enrolled || origin.is_some() || digest.as_deref() != Some("legacy-local") {
+            return Ok(None);
         }
-        return sqlx::query_scalar::<_, bool>(
+        match domain::link(core, tid, actor, None) {
+            Ok(Some(_)) | Err(_) => return Ok(None),
+            Ok(None) => {}
+        }
+        let active_local = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM tenant_members m JOIN tenants t ON t.id=m.tenant_id
              JOIN users u ON u.id=m.user_id AND u.deleted_at IS NULL
              JOIN agents a ON a.id=$3 AND a.tenant_id=t.id AND a.deleted_at IS NULL
@@ -193,17 +247,35 @@ pub async fn claim_kind(
         .bind(target)
         .fetch_one(core.db.pool())
         .await
-        .ok()?
-        .then_some(ClaimKind::Legacy);
+        .map_err(unavailable)?;
+        return Ok(active_local.then_some(ClaimKind::LegacyLocal));
     }
     // Re-resolve the operator's home and membership, including the exact
     // origin enrollment, on every service renewal. The claim key is still
     // the destination tenant, target and operation, never the source tenant.
-    let home = authority_tenant(core, tid, actor).ok()?;
+    let Ok(home) = authority_tenant(core, tid, actor) else {
+        return Ok(None);
+    };
     let browser = match digest {
-        Some(d) => Some(platform::restore(core, home, actor, d).await?),
+        Some(d) => match platform::restore_checked(core, home, actor, d).await? {
+            Some(b) => Some(b),
+            None => return Ok(None),
+        },
         None => None,
     };
-    let auth = with_browser(browser, access(core, tid, actor, origin, target)).await;
-    (auth.revision() == Some(revision) && auth.allows(cap)).then_some(ClaimKind::Managed)
+    let auth = with_browser(browser, access_checked(core, tid, actor, origin, target)).await?;
+    Ok((auth.revision() == Some(revision) && auth.allows(cap)).then_some(ClaimKind::Managed))
+}
+
+pub async fn claim_kind(
+    core: &Core,
+    tid: ObjectId,
+    target: ObjectId,
+    cap: Capability,
+    key: &str,
+) -> Option<ClaimKind> {
+    claim_kind_checked(core, tid, target, cap, key)
+        .await
+        .ok()
+        .flatten()
 }

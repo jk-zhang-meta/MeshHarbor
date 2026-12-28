@@ -393,6 +393,9 @@ pub(super) async fn mint(
     let claim = trial::claim_mint(&state.org_relay, &mut session, |candidate| {
         if epoch != state.org_relay.eligibility_generation()
             || crate::overlay::org_fallback_forced_derp(state, &candidate.pair_key)
+            || state
+                .org_relay
+                .session_uses_carrier_refused_edge(candidate, Instant::now())
         {
             return false;
         }

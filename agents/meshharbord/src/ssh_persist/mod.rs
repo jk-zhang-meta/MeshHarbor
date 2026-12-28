@@ -250,6 +250,9 @@ struct RegistryState {
     /// Per-session termination mutex serializing concurrent revoke attempts so
     /// a second revoke never races the first host's child reap.
     terminate_locks: HashMap<SessionId, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// Active background termination retry workers keyed by `sid` so failed
+    /// revokes always retain a single deduplicated retry owner (`Codex R5 #4`).
+    terminate_retries_in_flight: std::collections::HashSet<SessionId>,
     /// Per-session supervisor IPC keepalive cancellations so healthy detached
     /// sessions keep `conns` non-empty while `meshharbord` is alive (and the
     /// 10-minute fail-closed orphan timer fires ONLY when the daemon dies).
@@ -262,6 +265,156 @@ struct RegistryState {
     /// confirmed by `terminate_entry` (so an absent entry in `sessions` is
     /// ONLY treated as already-dead if its `sid` is in this confirmed set).
     confirmed_dead: std::collections::HashSet<SessionId>,
+    /// Active in-flight `Open`/`OpenV2` subsystem requests (including consent waits)
+    /// keyed by `(org_id, grant_id)` so a transport close mid-open never marks the
+    /// grant complete prematurely (`BUG-01` / Codex R1 #1).
+    pending_grant_opens: HashMap<(String, String), usize>,
+    /// Best-effort activity sink + caller recorded when a grant opens a durable PTY
+    /// so we can emit `SshActivityKind::Ended` once the LAST PTY for that grant exits
+    /// after transport close.
+    grant_activity_sinks: HashMap<(String, String), (crate::ssh::ActivitySink, String)>,
+}
+
+/// RAII guard keeping `(org_id, grant_id)` marked as having a pending durable PTY
+/// creation across consent waits and async spawn until publication or failure.
+#[cfg(feature = "ssh-server")]
+pub(crate) struct PendingGrantOpenGuard {
+    key: Option<(String, String)>,
+}
+
+#[cfg(feature = "ssh-server")]
+impl Drop for PendingGrantOpenGuard {
+    fn drop(&mut self) {
+        if let Some((org_id, grant_id)) = self.key.take() {
+            {
+                let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                let key = (org_id.clone(), grant_id.clone());
+                if let Some(count) = g.pending_grant_opens.get_mut(&key) {
+                    if *count <= 1 {
+                        g.pending_grant_opens.remove(&key);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+            maybe_emit_grant_ended(&org_id, &grant_id);
+        }
+    }
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) fn begin_pending_open_for_grant(
+    org_id: &str,
+    grant_id: Option<&str>,
+    activity: Option<&(crate::ssh::ActivitySink, Option<String>, String)>,
+) -> PendingGrantOpenGuard {
+    let Some(gid) = grant_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PendingGrantOpenGuard { key: None };
+    };
+    let key = (org_id.to_string(), gid.to_string());
+    let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+    *g.pending_grant_opens.entry(key.clone()).or_insert(0) += 1;
+    if let Some((sink, _, caller)) = activity {
+        g.grant_activity_sinks
+            .insert(key.clone(), (sink.clone(), caller.clone()));
+    }
+    PendingGrantOpenGuard { key: Some(key) }
+}
+
+/// Returns `true` when `(org_id, grant_id)` owns at least one pending durable PTY
+/// open/spawn or live persistent PTY (`P1-3`).
+#[cfg(feature = "ssh-server")]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn has_live_or_pending_durable_for_grant(org_id: &str, grant_id: &str) -> bool {
+    let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if g.pending_grant_opens
+        .get(&(org_id.to_string(), grant_id.to_string()))
+        .copied()
+        .unwrap_or(0)
+        > 0
+    {
+        return true;
+    }
+    if g.pending_spawns.values().any(|p| {
+        p.descriptor.org_id == org_id && p.descriptor.grant_id.as_deref() == Some(grant_id)
+    }) {
+        return true;
+    }
+    g.sessions.values().any(|e| {
+        e.descriptor.org_id == org_id && e.descriptor.grant_id.as_deref() == Some(grant_id)
+    })
+}
+
+/// Authoritative ownership snapshot of a grant on this host across pending
+/// unredeemed grants, live classic SSH transports, pending durable PTY opens,
+/// and live persistent PTYs (`BUG-01` / Codex R1 #1, #10).
+#[cfg(feature = "ssh-server")]
+pub(crate) fn grant_ownership_status(
+    org_id: &str,
+    grant_id: &str,
+) -> v2_proto::GrantOwnershipStatusV2 {
+    let grant_pending = crate::ssh::has_pending_grant(org_id, grant_id);
+    let transport_open = crate::ssh::has_live_transport_for_grant(org_id, grant_id);
+    let (pending_open, live_durable_ptys) = {
+        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        let pending_by_map = g
+            .pending_grant_opens
+            .get(&(org_id.to_string(), grant_id.to_string()))
+            .copied()
+            .unwrap_or(0)
+            > 0;
+        let pending_by_spawn = g.pending_spawns.values().any(|p| {
+            p.descriptor.org_id == org_id && p.descriptor.grant_id.as_deref() == Some(grant_id)
+        });
+        let live_ptys = g
+            .sessions
+            .values()
+            .filter(|e| {
+                e.descriptor.org_id == org_id
+                    && e.descriptor.grant_id.as_deref() == Some(grant_id)
+            })
+            .count();
+        (pending_by_map || pending_by_spawn, live_ptys)
+    };
+    v2_proto::GrantOwnershipStatusV2 {
+        grant_pending,
+        transport_open,
+        pending_open,
+        live_durable_ptys,
+    }
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) fn clear_grant_activity_sink(org_id: &str, grant_id: &str) {
+    reg()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .grant_activity_sinks
+        .remove(&(org_id.to_string(), grant_id.to_string()));
+}
+
+/// Emit `SshActivityKind::Ended` once the grant owns zero live/pending work
+/// (transport closed, no pending open, and no remaining durable PTYs).
+#[cfg(feature = "ssh-server")]
+pub(crate) fn maybe_emit_grant_ended(org_id: &str, grant_id: &str) {
+    if !grant_ownership_status(org_id, grant_id).is_complete() {
+        return;
+    }
+    let sink_entry = reg()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .grant_activity_sinks
+        .remove(&(org_id.to_string(), grant_id.to_string()));
+    if let Some((sink, caller)) = sink_entry {
+        sink.report(
+            Some(grant_id.to_string()),
+            &caller,
+            meshharbor_remote_control::models::SshActivityKind::Ended,
+            None,
+            None,
+            true,
+        );
+    }
 }
 
 #[cfg(feature = "ssh-server")]
@@ -828,6 +981,21 @@ async fn spawn_session_inner(
     let sid = descriptor.sid;
     let mut slot_guard: SpawnSlotGuard = {
         let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        // Check generation cancellation atomically under `reg()` lock right
+        // before reserving `pending_spawns` so `close_all_and_wait` can never
+        // finish its sweep before this Open registers (`Codex R4 F1`).
+        if v2_opts
+            .cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            drop(g);
+            let r = RefuseReason::Revoked {
+                detail: "SSH generation cancelled before durable PTY reservation".into(),
+            };
+            record_pre_spawn_reject(&mut open_guard, &r);
+            return Err(r);
+        }
         let existing_metas: Vec<SessionMetadataV2> = g
             .sessions
             .values()
@@ -1202,12 +1370,19 @@ async fn spawn_session_inner(
         meta: session_meta.clone(),
     };
     slot_guard.launched = Some(entry.clone());
-    // Check revocation while STILL keeping `sid` in `pending_spawns` if revoked!
-    // Only remove from `pending_spawns` immediately on the healthy publish path.
+    // Check revocation AND generation cancellation while STILL keeping `sid`
+    // in `pending_spawns` if revoked/cancelled! Only remove from `pending_spawns`
+    // immediately on the healthy publish path (`Codex R4 F1`).
     let revoked_during_spawn: Option<TerminateReason> = {
         let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rev_reason) = g.pending_spawns.get(&sid).and_then(|p| p.revoked) {
             Some(rev_reason)
+        } else if v2_opts
+            .cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            Some(TerminateReason::CloseAccess)
         } else {
             let taken = slot_guard.slot.take();
             slot_guard.launched = None;
@@ -1661,13 +1836,18 @@ async fn connect_and_verify_host(
                 reaped_marker_path(&endpoint, sid).is_file()
             };
             if confirmed_dead {
-                let evicted = {
+                let evicted_grant = {
                     let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
                     if g.sessions.get(sid).is_some_and(|cur| !cur.revoking) {
                         if let Some(tok) = g.keepalives.remove(sid) {
                             tok.cancel();
                         }
-                        g.sessions.remove(sid);
+                        let gkey = g.sessions.remove(sid).and_then(|removed| {
+                            removed
+                                .descriptor
+                                .grant_id
+                                .map(|gid| (removed.descriptor.org_id, gid))
+                        });
                         if g.confirmed_dead.len() >= 512 {
                             g.confirmed_dead.clear();
                         }
@@ -1679,14 +1859,17 @@ async fn connect_and_verify_host(
                             RefuseReason::UnknownSession,
                             entry.descriptor.deadline_ms,
                         );
-                        true
+                        Some(gkey)
                     } else {
-                        false
+                        None
                     }
                 };
-                if evicted {
+                if let Some(grant_key) = evicted_grant {
                     let _ = std::fs::remove_file(reaped_marker_path(&endpoint, sid));
                     let _ = std::fs::remove_file(nochild_marker_path(&endpoint, sid));
+                    if let Some((org_id, grant_id)) = grant_key {
+                        maybe_emit_grant_ended(&org_id, &grant_id);
+                    }
                     return Err(RefuseReason::UnknownSession);
                 }
             }
@@ -2114,12 +2297,17 @@ pub fn mark_watcher_detached(sid: &SessionId) {
 /// Record that a session exited cleanly and remove it from live registry.
 #[cfg(feature = "ssh-server")]
 pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::ExitStatusInfo) {
-    let ended_meta = {
+    let (ended_meta, grant_key) = {
         let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tok) = g.keepalives.remove(sid) {
             tok.cancel();
         }
         if let Some(mut entry) = g.sessions.remove(sid) {
+            let gkey = entry
+                .descriptor
+                .grant_id
+                .clone()
+                .map(|gid| (entry.descriptor.org_id.clone(), gid));
             entry.meta.state = SessionStateV2::Exited;
             entry.meta.attached_clients = 0;
             entry.meta.watcher_clients = 0;
@@ -2133,13 +2321,16 @@ pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::Exi
                 RefuseReason::Ended { status },
                 entry.descriptor.deadline_ms,
             );
-            Some(meta_out)
+            (Some(meta_out), gkey)
         } else {
-            None
+            (None, None)
         }
     };
     if let Some(meta) = ended_meta {
         catalog_ops::persist_meta(&meta);
+    }
+    if let Some((org_id, grant_id)) = grant_key {
+        maybe_emit_grant_ended(&org_id, &grant_id);
     }
 }
 
@@ -2148,20 +2339,31 @@ pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::Exi
 /// preserve and return that existing reason instead of overwriting it.
 #[cfg(feature = "ssh-server")]
 fn remove_live_entry_with_reason(entry: &SessionEntry, fallback: RefuseReason) -> RefuseReason {
-    let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
-    if g.sessions.remove(&entry.sid).is_some() {
-        if let Some(tok) = g.keepalives.remove(&entry.sid) {
-            tok.cancel();
+    let removed = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if g.sessions.remove(&entry.sid).is_some() {
+            if let Some(tok) = g.keepalives.remove(&entry.sid) {
+                tok.cancel();
+            }
+            g.insert_tombstone(
+                entry.descriptor.org_id.clone(),
+                entry.sid,
+                entry.descriptor.client_key_fp.clone(),
+                fallback.clone(),
+                entry.descriptor.deadline_ms,
+            );
+            true
+        } else {
+            false
         }
-        g.insert_tombstone(
-            entry.descriptor.org_id.clone(),
-            entry.sid,
-            entry.descriptor.client_key_fp.clone(),
-            fallback.clone(),
-            entry.descriptor.deadline_ms,
-        );
+    };
+    if removed {
+        if let Some(gid) = entry.descriptor.grant_id.as_deref() {
+            maybe_emit_grant_ended(&entry.descriptor.org_id, gid);
+        }
         return fallback;
     }
+    let g = reg().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = g
         .tombstones
         .get(&(entry.descriptor.org_id.clone(), entry.sid))
@@ -2174,22 +2376,27 @@ fn remove_live_entry_with_reason(entry: &SessionEntry, fallback: RefuseReason) -
 
 #[cfg(feature = "ssh-server")]
 fn remove_entry_with_reason(entry: &SessionEntry, reason: RefuseReason) {
-    let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tok) = g.keepalives.remove(&entry.sid) {
-        tok.cancel();
+    {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tok) = g.keepalives.remove(&entry.sid) {
+            tok.cancel();
+        }
+        g.sessions.remove(&entry.sid);
+        if g.confirmed_dead.len() >= 512 {
+            g.confirmed_dead.clear();
+        }
+        g.confirmed_dead.insert(entry.sid);
+        g.insert_tombstone(
+            entry.descriptor.org_id.clone(),
+            entry.sid,
+            entry.descriptor.client_key_fp.clone(),
+            reason,
+            entry.descriptor.deadline_ms,
+        );
     }
-    g.sessions.remove(&entry.sid);
-    if g.confirmed_dead.len() >= 512 {
-        g.confirmed_dead.clear();
+    if let Some(gid) = entry.descriptor.grant_id.as_deref() {
+        maybe_emit_grant_ended(&entry.descriptor.org_id, gid);
     }
-    g.confirmed_dead.insert(entry.sid);
-    g.insert_tombstone(
-        entry.descriptor.org_id.clone(),
-        entry.sid,
-        entry.descriptor.client_key_fp.clone(),
-        reason,
-        entry.descriptor.deadline_ms,
-    );
 }
 
 /// Spawn a lightweight supervisor IPC keepalive connection to `endpoint` so
@@ -2263,7 +2470,7 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                             reaped_marker_path(&endpoint, &sid).is_file()
                         };
                         if confirmed_dead {
-                            let evicted = {
+                            let evicted_grant = {
                                 let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
                                 if !tok.is_cancelled()
                                     && g.sessions.get(&sid).is_some_and(|e| !e.revoking)
@@ -2273,11 +2480,16 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                         g.confirmed_dead.clear();
                                     }
                                     g.confirmed_dead.insert(sid);
-                                    if let Some(entry) = g.sessions.remove(&sid) {
+                                    let gkey = if let Some(entry) = g.sessions.remove(&sid) {
                                         debug!(
                                             sid = %sid.short_hex(),
                                             "ssh-persist: evicted confirmed-reaped ssh-pty-host from registry"
                                         );
+                                        let gk = entry
+                                            .descriptor
+                                            .grant_id
+                                            .clone()
+                                            .map(|gid| (entry.descriptor.org_id.clone(), gid));
                                         g.insert_tombstone(
                                             entry.descriptor.org_id,
                                             entry.sid,
@@ -2285,18 +2497,24 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                             RefuseReason::UnknownSession,
                                             entry.descriptor.deadline_ms,
                                         );
-                                    }
-                                    true
+                                        gk
+                                    } else {
+                                        None
+                                    };
+                                    Some(gkey)
                                 } else {
-                                    false
+                                    None
                                 }
                             };
-                            if evicted {
+                            if let Some(grant_key) = evicted_grant {
                                 let _ = std::fs::remove_file(reaped_marker_path(&endpoint, &sid));
                                 let _ = std::fs::remove_file(nochild_marker_path(&endpoint, &sid));
                                 #[cfg(unix)]
                                 if kind == std::io::ErrorKind::ConnectionRefused {
                                     let _ = std::fs::remove_file(&endpoint);
+                                }
+                                if let Some((org_id, grant_id)) = grant_key {
+                                    maybe_emit_grant_ended(&org_id, &grant_id);
                                 }
                                 break;
                             }
@@ -2944,17 +3162,50 @@ pub async fn announce_restart(reason: &str, eta_ms: u64, to_version: Option<Stri
 /// revocation via `reg().terminate_locks[sid]`.
 #[cfg(feature = "ssh-server")]
 fn spawn_background_terminate_retry(entry: SessionEntry) {
+    let sid = entry.sid;
+    {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if !g.terminate_retries_in_flight.insert(sid) {
+            return;
+        }
+    }
+    struct RetryFlightGuard(SessionId);
+    impl Drop for RetryFlightGuard {
+        fn drop(&mut self) {
+            reg()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .terminate_retries_in_flight
+                .remove(&self.0);
+        }
+    }
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         rt.spawn(async move {
-            for delay_ms in [0u64, 200, 500, 1000, 2000, 3000, 5000, 5000, 5000] {
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                if terminate_entry(&entry, TerminateReason::Revoked).await.is_ok() {
+            let _guard = RetryFlightGuard(sid);
+            let mut delay = Duration::from_millis(250);
+            loop {
+                tokio::time::sleep(delay).await;
+                let still_present = reg()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .get(&sid)
+                    .cloned();
+                let Some(cur) = still_present else {
+                    break;
+                };
+                if terminate_entry(&cur, TerminateReason::Revoked).await.is_ok() {
                     break;
                 }
+                delay = (delay * 2).min(Duration::from_secs(15));
             }
         });
+    } else {
+        reg()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminate_retries_in_flight
+            .remove(&sid);
     }
 }
 
@@ -3362,13 +3613,17 @@ async fn terminate_entry(entry: &SessionEntry, reason: TerminateReason) -> Resul
     }
 
     if !host_confirmed_gone {
-        if let Some(cur) = reg()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sessions
-            .get_mut(&entry.sid)
-        {
-            cur.failed_revoke = true;
+        let retry_entry = {
+            let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+            g.sessions.get_mut(&entry.sid).map(|cur| {
+                cur.failed_revoke = true;
+                cur.clone()
+            })
+        };
+        // Ensure a failed revocation NEVER loses its cleanup owner after
+        // keepalive cancellation (`Codex R5 #4`).
+        if let Some(cur) = retry_entry {
+            spawn_background_terminate_retry(cur);
         }
         return Err(format!(
             "SSH session {} host did not confirm child termination",
@@ -5184,5 +5439,58 @@ mod tests {
         assert_eq!(killed.state, SessionStateV2::Terminated);
         assert_eq!(live_session_count(), 0);
         let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
+
+    #[test]
+    fn grant_ownership_status_tracks_pending_open_guard_and_emits_ended_only_when_complete() {
+        let org = "org-bug01-ownership";
+        let grant_id = format!("grant-{}", SessionId::generate().short_hex());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let sink = crate::ssh::ActivitySink::always(tx);
+        let activity = (sink, Some(grant_id.clone()), "alice@example.com".to_string());
+
+        // Before any pending open, no live work exists.
+        assert!(grant_ownership_status(org, &grant_id).is_complete());
+
+        // Nested pending opens (e.g. concurrent multi-PTY open) keep grant incomplete until ALL drop.
+        let g1 = begin_pending_open_for_grant(org, Some(&grant_id), Some(&activity));
+        let g2 = begin_pending_open_for_grant(org, Some(&grant_id), Some(&activity));
+        let st1 = grant_ownership_status(org, &grant_id);
+        assert!(st1.pending_open);
+        assert!(!st1.is_complete());
+
+        drop(g1);
+        assert!(grant_ownership_status(org, &grant_id).pending_open);
+        assert!(rx.try_recv().is_err(), "must NOT emit Ended while 2nd pending open remains");
+
+        drop(g2);
+        let st_done = grant_ownership_status(org, &grant_id);
+        assert!(!st_done.pending_open);
+        assert!(st_done.is_complete());
+        match rx.try_recv().expect("must emit Ended when final pending open drops with 0 live PTYs") {
+            meshharbor_remote_control::signaling::ClientMsg::SshActivity {
+                grant_id: Some(gid),
+                kind: meshharbor_remote_control::models::SshActivityKind::Ended,
+                ..
+            } => assert_eq!(gid, grant_id),
+            other => panic!("unexpected activity msg: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grant_ownership_status_has_no_gap_during_redemption_handoff() {
+        let org = "org-p1-1-redeem";
+        let grant_id = format!("grant-redeem-{}", SessionId::generate().short_hex());
+        assert!(grant_ownership_status(org, &grant_id).is_complete());
+
+        // While RedeemingGrantGuard is held (between GRANTS removal and LIVE_CLASSIC_SSH
+        // registration), ownership reconciliation MUST observe grant_pending == true (`P1-1`).
+        let guard = crate::ssh::begin_redeeming_grant(org, &grant_id);
+        let st = grant_ownership_status(org, &grant_id);
+        assert!(st.grant_pending);
+        assert!(!st.is_complete());
+
+        drop(guard);
+        assert!(grant_ownership_status(org, &grant_id).is_complete());
     }
 }

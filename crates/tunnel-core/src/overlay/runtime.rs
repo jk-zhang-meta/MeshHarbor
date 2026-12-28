@@ -4644,7 +4644,7 @@ impl OverlayRuntime {
                 && (super::orgrelay::backbone::path_enabled() || self.backbone_enabled),
             relay_backbone_ready: self.org_primary
                 && self.ready_relay_port().is_some()
-                && super::orgrelay::backbone::configured_local_policy().is_some(),
+                && super::orgrelay::backbone::configured_destination_policy().is_some(),
             relay_port: self.ready_relay_port(),
             // Phase 1 — subnet routes we offer (admin must approve server-side).
             advertised_routes: self.advertised_routes.clone(),
@@ -8186,6 +8186,12 @@ impl OverlayRuntime {
                         }
                         merge_self_name(&mut network, &new_network);
                         network.cidrs = new_network.cidrs.clone();
+                        let updated_nat_cidrs: Vec<String> = if network.cidrs.is_empty() {
+                            vec![network.cidr.clone()]
+                        } else {
+                            network.cidrs.clone()
+                        };
+                        crate::overlay_footprint::note_v4_nets(&updated_nat_cidrs);
                         network.magic_domain = new_network.magic_domain.clone();
                         network.nameservers = new_network.nameservers.clone();
                         network.self_receive_only = new_network.self_receive_only;

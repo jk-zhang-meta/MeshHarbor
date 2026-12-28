@@ -220,13 +220,28 @@ pub async fn revoke(core: &Core, tid: ObjectId, actor: ObjectId) -> Result<(), A
     Ok(())
 }
 
+pub(super) async fn resolve_checked(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    revision: i64,
+) -> Result<Option<(ObjectId, i64)>, ApiError> {
+    let Some(proof) = current_digest(tid) else {
+        return Ok(None);
+    };
+    resolve_digest_checked(core, tid, actor, revision, proof).await
+}
+
 pub(super) async fn resolve(
     core: &Core,
     tid: ObjectId,
     actor: ObjectId,
     revision: i64,
 ) -> Option<(ObjectId, i64)> {
-    resolve_digest(core, tid, actor, revision, current_digest(tid)?).await
+    resolve_checked(core, tid, actor, revision)
+        .await
+        .ok()
+        .flatten()
 }
 
 // Keep the usual pairing lookup and the exceptional post-containment check
@@ -256,13 +271,13 @@ pub(super) const LOCK_EXPOSURE_PAIR: &str = pairing_select!(
      FOR SHARE OF p,a,m,u"
 );
 
-pub(super) async fn resolve_digest(
+pub(super) async fn resolve_digest_checked(
     core: &Core,
     tid: ObjectId,
     actor: ObjectId,
     revision: i64,
     proof: String,
-) -> Option<(ObjectId, i64)> {
+) -> Result<Option<(ObjectId, i64)>, ApiError> {
     sqlx::query_as(RESOLVE_DIGEST)
         .bind(proof)
         .bind(tid)
@@ -270,8 +285,7 @@ pub(super) async fn resolve_digest(
         .bind(revision)
         .fetch_optional(core.db.pool())
         .await
-        .ok()
-        .flatten()
+        .map_err(unavailable)
 }
 
 pub async fn status(

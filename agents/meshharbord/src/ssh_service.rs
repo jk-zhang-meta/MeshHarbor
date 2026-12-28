@@ -673,9 +673,10 @@ pub(crate) fn service_lease_status_revokes(status: Option<u16>) -> bool {
     matches!(status, Some(401 | 403 | 404 | 410))
 }
 
-/// The SYSTEM process owns the key and shell. Only an explicit revocation /
-/// expiry or hard deadline terminates the grant; transient HTTP/network errors
-/// retry rather than killing live sessions.
+/// The SYSTEM process owns the key and shell (and any durable PTYs spawned under
+/// it). Only an explicit revocation / expiry or completion of all classic + durable
+/// sessions terminates the grant; transient HTTP/network errors retry rather than
+/// killing live sessions (`P1-3`).
 #[cfg(all(windows, feature = "ssh-server"))]
 async fn watch_lease(
     client: reqwest::Client,
@@ -686,16 +687,56 @@ async fn watch_lease(
     use meshharbor_remote_control::models::ssh_limits;
     use tokio::time::Instant;
 
-    let url = format!(
+    let base_url = format!(
         "{}&check_only=true",
         claim_url(&anchor.server, &grant_id, &anchor.tenant_id)
     );
+    let durable_url = format!("{base_url}&durable=true");
     let redeem_by = Instant::now() + Duration::from_secs(ssh_limits::GRANT_TTL_SECS);
     let until = redeem_by + Duration::from_secs(ssh_limits::clamp_session_secs(session_secs));
+    let revoke_and_drain_durable = |gid: String| async move {
+        let mut delay = Duration::from_millis(500);
+        loop {
+            let terminated = crate::ssh_persist::terminate_by_revoke(
+                "service",
+                Some(std::slice::from_ref(&gid)),
+                None,
+                false,
+            )
+            .await;
+            let remaining =
+                crate::ssh_persist::has_live_or_pending_durable_for_grant("service", &gid);
+            if !remaining {
+                return;
+            }
+            tracing::warn!(
+                grant_id = %gid,
+                terminated,
+                remaining,
+                retry_ms = delay.as_millis() as u64,
+                "ssh-service: durable PTY revocation incomplete; retaining retry ownership"
+            );
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(15));
+        }
+    };
+
     loop {
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        let now_before = Instant::now();
+        let has_durable =
+            crate::ssh_persist::has_live_or_pending_durable_for_grant("service", &grant_id);
+        let sleep_dur = if now_before >= until && has_durable {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(3)
+        };
+        tokio::time::sleep(sleep_dur).await;
         let now = Instant::now();
-        if now >= until || (now >= redeem_by && !crate::ssh::service_session_open(&grant_id)) {
+        let has_durable =
+            crate::ssh_persist::has_live_or_pending_durable_for_grant("service", &grant_id);
+        if (now >= until && !has_durable)
+            || (now >= redeem_by && !crate::ssh::service_session_open(&grant_id))
+        {
             crate::ssh::revoke_classic_sessions(
                 "service",
                 "session",
@@ -703,10 +744,16 @@ async fn watch_lease(
                 Some(&grant_id),
                 Some("ssh_lease_ended"),
             );
+            revoke_and_drain_durable(grant_id).await;
             return;
         }
+        let poll_url = if has_durable {
+            durable_url.as_str()
+        } else {
+            base_url.as_str()
+        };
         let status = match client
-            .post(&url)
+            .post(poll_url)
             .bearer_auth(&anchor.service_token)
             .timeout(Duration::from_secs(3))
             .send()
@@ -723,7 +770,8 @@ async fn watch_lease(
             }
         };
         if service_lease_status_revokes(status) {
-            // Also tombstones a key between consumption and registration.
+            // Also tombstones a key between consumption and registration and
+            // retains retry ownership until all durable PTYs are confirmed gone (`P1-3`, `Codex R5 #4`).
             crate::ssh::revoke_classic_sessions(
                 "service",
                 "session",
@@ -731,6 +779,7 @@ async fn watch_lease(
                 Some(&grant_id),
                 Some("ssh_lease_ended"),
             );
+            revoke_and_drain_durable(grant_id).await;
             return;
         }
     }

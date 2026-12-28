@@ -723,6 +723,12 @@ pub struct HubInner {
     /// real-time monitoring console and active admin disconnect.
     live_ssh: DashMap<String, LiveSshSessionInfo>,
 
+    /// Bounded in-memory index of grants whose authoritative `Ended` (or
+    /// `SessionClose`) lifecycle signal has been observed, so `SshLease`
+    /// watchers terminate without repeated DB queries or lossy insert stalls.
+    ssh_ended_grants: DashMap<(ObjectId, ObjectId, String), std::time::Instant>,
+    ssh_session_closed_grants: DashMap<(ObjectId, ObjectId, String), std::time::Instant>,
+
     /// Per-controller-user connections (one user may have multiple browser tabs).
     controllers: DashMap<ObjectId, Vec<ClientTx>>,
 
@@ -1060,6 +1066,8 @@ impl Hub {
                 sessions: DashMap::new(),
                 agent_monitor_locks: DashMap::new(),
                 live_ssh: DashMap::new(),
+                ssh_ended_grants: DashMap::new(),
+                ssh_session_closed_grants: DashMap::new(),
                 controllers: DashMap::new(),
                 turn,
                 relay_load,
@@ -6008,6 +6016,22 @@ impl Hub {
         }
     }
 
+    pub fn register_cluster_ssh_mgmt_waiter(
+        &self,
+        agent_id: ObjectId,
+    ) -> (String, oneshot::Receiver<serde_json::Value>) {
+        let request_id = ObjectId::new().to_hex();
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .ssh_mgmt_waiters
+            .insert(request_id.clone(), (agent_id, tx));
+        (request_id, rx)
+    }
+
+    pub fn cancel_ssh_mgmt_waiter(&self, request_id: &str) {
+        self.inner.ssh_mgmt_waiters.remove(request_id);
+    }
+
     /// Deliver a `rc:ssh.mgmt_resp` frame to the parked HTTP caller.
     /// Returns `false` if no waiter is registered (late or duplicate reply).
     pub fn deliver_ssh_mgmt_response(&self, request_id: &str, payload: serde_json::Value) -> bool {
@@ -6310,10 +6334,17 @@ impl Hub {
             .filter(|g| !g.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("keylist:{agent_id}:{caller}"));
-        if matches!(kind, SshActivityKind::SessionClose) {
+        if matches!(kind, SshActivityKind::SessionClose | SshActivityKind::Ended) {
             self.inner
                 .live_ssh
                 .remove_if(&key, |_, s| s.tenant_id == tenant_id && s.agent_id == agent_id);
+            if let Some(gid) = grant_id.filter(|g| !g.is_empty()) {
+                if matches!(kind, SshActivityKind::Ended) {
+                    self.note_ssh_grant_ended(tenant_id, agent_id, gid);
+                } else {
+                    self.note_ssh_grant_session_closed(tenant_id, agent_id, gid);
+                }
+            }
             return;
         }
         let now = now_ms_truncated();
@@ -6364,6 +6395,90 @@ impl Hub {
                 },
             },
         );
+    }
+
+    fn insert_bounded_grant_marker(
+        map: &DashMap<(ObjectId, ObjectId, String), std::time::Instant>,
+        key: (ObjectId, ObjectId, String),
+    ) {
+        const MAX_TRACKED: usize = 8192;
+        const TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+        let now = std::time::Instant::now();
+        if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < TTL);
+            if map.len() >= MAX_TRACKED {
+                // Hard-cap eviction: drop oldest batch so map NEVER exceeds MAX_TRACKED (`P2-2`).
+                let mut entries: Vec<((ObjectId, ObjectId, String), std::time::Instant)> =
+                    map.iter().map(|e| (e.key().clone(), *e.value())).collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                let evict_count = (entries.len() + 1)
+                    .saturating_sub(MAX_TRACKED)
+                    .max(MAX_TRACKED / 16);
+                for (old_key, _) in entries.into_iter().take(evict_count) {
+                    map.remove(&old_key);
+                }
+            }
+        }
+        map.insert(key, now);
+    }
+
+    fn has_fresh_grant_marker(
+        map: &DashMap<(ObjectId, ObjectId, String), std::time::Instant>,
+        key: &(ObjectId, ObjectId, String),
+    ) -> bool {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+        let now = std::time::Instant::now();
+        match map.get(key).map(|ts| *ts) {
+            Some(ts) if now.saturating_duration_since(ts) < TTL => true,
+            Some(_) => {
+                map.remove_if(key, |_, ts| now.saturating_duration_since(*ts) >= TTL);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn note_ssh_grant_ended(&self, tenant_id: ObjectId, agent_id: ObjectId, grant_id: &str) {
+        Self::insert_bounded_grant_marker(
+            &self.inner.ssh_ended_grants,
+            (tenant_id, agent_id, grant_id.to_string()),
+        );
+    }
+
+    pub fn note_ssh_grant_session_closed(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        grant_id: &str,
+    ) {
+        Self::insert_bounded_grant_marker(
+            &self.inner.ssh_session_closed_grants,
+            (tenant_id, agent_id, grant_id.to_string()),
+        );
+    }
+
+    pub fn has_ssh_grant_ended(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        grant_id: &str,
+    ) -> bool {
+        Self::has_fresh_grant_marker(
+            &self.inner.ssh_ended_grants,
+            &(tenant_id, agent_id, grant_id.to_string()),
+        )
+    }
+
+    pub fn has_ssh_grant_session_closed(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        grant_id: &str,
+    ) -> bool {
+        Self::has_fresh_grant_marker(
+            &self.inner.ssh_session_closed_grants,
+            &(tenant_id, agent_id, grant_id.to_string()),
+        )
     }
 
     pub fn remove_live_ssh_scoped(

@@ -15,7 +15,7 @@ import type {
   SourceSpecification,
   StyleSpecification,
 } from 'maplibre-gl'
-import type { RangeResponse, Source } from 'pmtiles'
+import type { Protocol, RangeResponse, Source } from 'pmtiles'
 import {
   getGlobeTokens,
   MAPLIBRE_LOCAL_TEXT_FONT,
@@ -169,11 +169,67 @@ function createTauriFetcher(
   }
 }
 
-// Module-level once-only PMTiles protocol registration with swappable fetcher delegation.
-let protocolRegistered = false
-let dynamicFetcher: PmTilesFetcher | null = null
+// Module-level once-only PMTiles protocol registration with per-key isolated
+// reference-counted sources so removing/replacing a custom fetcher NEVER
+// inherits an earlier fetcher AND NEVER leaks registrations past the bounded
+// globe pool lifetime (`Codex R4 F8`, `Codex R5 #8`).
+let pmtilesProtocol: Protocol | null = null
+const registeredProtocolKeys = new Set<string>()
+const customSourceRefCounts = new Map<string, number>()
 
-function createDelegatedPmTilesSource(
+function acquireCustomSourceRef(key: string): void {
+  customSourceRefCounts.set(key, (customSourceRefCounts.get(key) ?? 0) + 1)
+}
+
+function releaseCustomSourceRef(key: string | null): void {
+  if (!key) return
+  const next = (customSourceRefCounts.get(key) ?? 0) - 1
+  if (next > 0) {
+    customSourceRefCounts.set(key, next)
+    return
+  }
+  customSourceRefCounts.delete(key)
+  registeredProtocolKeys.delete(key)
+  pmtilesProtocol?.tiles?.delete(key)
+}
+
+/** Diagnostic counts for automated lifetime-bound regression tests (`Codex R5 #8`). */
+export function getGlobePoolDebugCounts(): {
+  pooledCount: number
+  registeredCustomKeys: number
+  activeCustomRefs: number
+} {
+  let registeredCustomKeys = 0
+  for (const k of registeredProtocolKeys) {
+    if (k.startsWith('mh-custom-fetcher-')) registeredCustomKeys += 1
+  }
+  return {
+    pooledCount: pooledGlobes.length,
+    registeredCustomKeys,
+    activeCustomRefs: customSourceRefCounts.size,
+  }
+}
+
+function createFetcherPmTilesSource(
+  sourceKey: string,
+  fetcher: PmTilesFetcher,
+): Source {
+  return {
+    getKey(): string {
+      return sourceKey
+    },
+    async getBytes(
+      offset: number,
+      length: number,
+      signal?: AbortSignal,
+      etag?: string,
+    ): Promise<RangeResponse> {
+      return fetcher(offset, length, signal, etag)
+    },
+  }
+}
+
+function createTauriPmTilesSource(
   EtagMismatchCtor: new (message?: string) => Error,
 ): Source {
   return {
@@ -186,34 +242,146 @@ function createDelegatedPmTilesSource(
       signal?: AbortSignal,
       etag?: string,
     ): Promise<RangeResponse> {
-      const fetcher =
-        dynamicFetcher ??
-        (() => {
-          const inv = getTauriInvoke()
-          return inv ? createTauriFetcher(inv, EtagMismatchCtor) : null
-        })()
-      if (!fetcher) {
-        throw new Error('PMTiles fetcher unavailable')
+      const inv = getTauriInvoke()
+      if (!inv) {
+        throw new Error('Tauri PMTiles runtime unavailable')
       }
-      return fetcher(offset, length, signal, etag)
+      return createTauriFetcher(inv, EtagMismatchCtor)(offset, length, signal, etag)
     },
   }
 }
 
-/** Detect WebGL2 availability without leaking contexts or throwing in headless/jsdom. */
+let cachedWebGL2Support: boolean | null = null
+const fetcherPoolIds = new WeakMap<PmTilesFetcher, number>()
+let nextFetcherPoolId = 1
+
+function getFetcherPoolId(fetcher: PmTilesFetcher | undefined): number {
+  if (!fetcher) return 0
+  let id = fetcherPoolIds.get(fetcher)
+  if (id === undefined) {
+    id = nextFetcherPoolId++
+    fetcherPoolIds.set(fetcher, id)
+  }
+  return id
+}
+
+interface PooledGlobeCallbacks {
+  onSelectNode?: (nodeId: string) => void
+  onHoverNode?: (event: GlobeHoverEvent | null) => void
+  onBasemapError?: () => void
+  onMapLoaded?: () => void
+  nodeIndex: Map<string, GlobeNode>
+  isDestroyed: () => boolean
+}
+
+interface PooledGlobeEntry {
+  key: string
+  sourceKey: string
+  customSourceKey: string | null
+  map: MapLibreMap
+  mountEl: HTMLDivElement
+  loaded: boolean
+  hasFittedOnce: boolean
+  appliedTheme: GlobeThemeMode | null
+  appliedLang: GlobeLang | null
+  appliedDataKey: string | null
+  lastWidth: number
+  lastHeight: number
+  callbacksRef: { current: PooledGlobeCallbacks }
+}
+
+function buildDataFingerprint(
+  nodes: ReadonlyArray<GlobeNode>,
+  arcs: ReadonlyArray<GlobeArc>,
+  selectedId: string | null,
+): string {
+  const nPart = nodes
+    .map(
+      (n) =>
+        `${n.id}:${n.name}:${n.lat ?? ''},${n.lon ?? ''},${n.presence},${n.isSelf ? 1 : 0},${n.isManagement ? 1 : 0},${n.carrier ?? ''},${n.latencyMs ?? ''}`,
+    )
+    .join('|')
+  const aPart = arcs
+    .map((a) => `${a.id}:${a.carrier}:${a.sourceId}>${a.targetId}:${a.stalled ? 1 : 0}:${a.active ? 1 : 0}`)
+    .join('|')
+  return `${selectedId ?? ''}#${nPart}#${aPart}`
+}
+
+// Bounded 2-slot LRU pool of MapLibre GL instances keyed by (source, sizeBucket)
+// so switching between Overview (~770px) and Devices Map (~1160px) never causes
+// WebGL2 framebuffer resize churn or synchronous teardown stalls.
+const MAX_POOLED_GLOBES = 2
+const pooledGlobes: PooledGlobeEntry[] = []
+let unloadListenerBound = false
+
+function disposePooledEntry(entry: PooledGlobeEntry): void {
+  releaseCustomSourceRef(entry.customSourceKey)
+  entry.customSourceKey = null
+  try {
+    entry.mountEl.remove()
+  } catch {
+    // Already detached
+  }
+  try {
+    entry.map.remove()
+  } catch {
+    // Ignore teardown errors during page unload
+  }
+}
+
+function disposeAllPooledGlobes(): void {
+  while (pooledGlobes.length > 0) {
+    const entry = pooledGlobes.pop()
+    if (entry) disposePooledEntry(entry)
+  }
+}
+
+function takePooledGlobe(key: string): PooledGlobeEntry | null {
+  const idx = pooledGlobes.findIndex((e) => e.key === key)
+  if (idx === -1) return null
+  const [entry] = pooledGlobes.splice(idx, 1)
+  return entry ?? null
+}
+
+function storePooledGlobe(entry: PooledGlobeEntry): void {
+  const existingIdx = pooledGlobes.findIndex((e) => e.key === entry.key)
+  if (existingIdx !== -1) {
+    const [old] = pooledGlobes.splice(existingIdx, 1)
+    if (old && old.map !== entry.map) disposePooledEntry(old)
+  }
+  pooledGlobes.push(entry)
+  while (pooledGlobes.length > MAX_POOLED_GLOBES) {
+    const evicted = pooledGlobes.shift()
+    if (evicted) disposePooledEntry(evicted)
+  }
+}
+
+function ensureUnloadCleanup(): void {
+  if (unloadListenerBound || typeof window === 'undefined') return
+  unloadListenerBound = true
+  window.addEventListener('beforeunload', disposeAllPooledGlobes, { once: true })
+}
+
+/** Detect WebGL2 availability once per process without leaking contexts or throwing in headless/jsdom. */
 export function detectWebGL2Support(): boolean {
+  if (cachedWebGL2Support !== null) return cachedWebGL2Support
   if (typeof document === 'undefined') return false
   try {
     const canvas = document.createElement('canvas')
     const gl = canvas.getContext('webgl2', {
-      failIfMajorPerformanceCaveat: false,
+      failIfMajorPerformanceCaveat: true,
       antialias: true,
     })
-    if (!gl) return false
+    if (!gl) {
+      cachedWebGL2Support = false
+      return false
+    }
     const ext = gl.getExtension('WEBGL_lose_context')
     ext?.loseContext()
+    cachedWebGL2Support = true
     return true
   } catch {
+    cachedWebGL2Support = false
     return false
   }
 }
@@ -689,6 +857,11 @@ function buildStyle(
 
 export class GlobeController {
   private map: MapLibreMap | null = null
+  private mountEl: HTMLDivElement | null = null
+  private sourceKey: string
+  private customSourceKey: string | null = null
+  private poolKey: string
+  private callbacksRef: { current: PooledGlobeCallbacks }
   private resizeObserver: ResizeObserver | null = null
   private nodeIndex = new Map<string, GlobeNode>()
   private currentTheme: GlobeThemeMode
@@ -701,10 +874,104 @@ export class GlobeController {
   private loaded = false
   private destroyed = false
   private hasFittedOnce = false
+  private appliedTheme: GlobeThemeMode | null = null
+  private appliedLang: GlobeLang | null = null
+  private appliedDataKey: string | null = null
+  private lastResizedWidth = 0
+  private lastResizedHeight = 0
 
   constructor(opts: GlobeControllerOptions) {
     this.currentTheme = opts.theme
     this.currentLang = opts.lang
+    // Bind explicit isolated pool identity per source mode + container size
+    // bucket: direct URL, custom fetcher identity, native Tauri runtime, or
+    // offline (no PMTiles source). Omitting `pmtilesFetcher` never inherits an
+    // earlier custom fetcher (`Codex R4 F8`, `Codex R5 #8`).
+    if (opts.pmtilesUrl) {
+      this.sourceKey = `url:${opts.pmtilesUrl}`
+      this.customSourceKey = null
+    } else if (opts.pmtilesFetcher) {
+      const fid = getFetcherPoolId(opts.pmtilesFetcher)
+      this.sourceKey = `fetcher:${fid}`
+      this.customSourceKey = `mh-custom-fetcher-${fid}`
+    } else if (getTauriInvoke()) {
+      this.sourceKey = `tauri:${TAURI_PMTILES_KEY}`
+      this.customSourceKey = null
+    } else {
+      this.sourceKey = '__offline__'
+      this.customSourceKey = null
+    }
+    const wBucket = Math.round((opts.container.clientWidth || 0) / 16) * 16
+    const hBucket = Math.round((opts.container.clientHeight || 0) / 16) * 16
+    this.poolKey = `${this.sourceKey}@${wBucket}x${hBucket}`
+    const cb: PooledGlobeCallbacks = {
+      onSelectNode: opts.onSelectNode,
+      onHoverNode: opts.onHoverNode,
+      onBasemapError: opts.onBasemapError,
+      onMapLoaded: () => {
+        this.handleMapLoaded()
+      },
+      nodeIndex: this.nodeIndex,
+      isDestroyed: () => this.destroyed,
+    }
+    this.callbacksRef = { current: cb }
+    ensureUnloadCleanup()
+
+    // Fast-path: reuse already-compiled WebGL2 MapLibre instance matching exact
+    // (sourceKey, sizeBucket) so Overview <-> Devices Map never triggers resize churn!
+    const reused = takePooledGlobe(this.poolKey)
+    if (reused) {
+      // Transfer reference ownership from the pooled slot back to this active controller.
+      this.customSourceKey = reused.customSourceKey
+      reused.customSourceKey = null
+      reused.callbacksRef.current = cb
+      this.callbacksRef = reused.callbacksRef
+      this.map = reused.map
+      this.mountEl = reused.mountEl
+      this.loaded = reused.loaded
+      this.hasFittedOnce = reused.hasFittedOnce
+      this.appliedTheme = reused.appliedTheme
+      this.appliedLang = reused.appliedLang
+      this.appliedDataKey = reused.appliedDataKey
+      this.lastResizedWidth = reused.lastWidth
+      this.lastResizedHeight = reused.lastHeight
+      const attachMount = () => {
+        if (this.destroyed || this.mountEl !== reused.mountEl) return
+        opts.container.appendChild(reused.mountEl)
+        if (typeof ResizeObserver !== 'undefined') {
+          const ro = new ResizeObserver(() => {
+            this.resize()
+          })
+          ro.observe(opts.container)
+          this.resizeObserver = ro
+        }
+        if (this.loaded) {
+          this.setTheme(this.currentTheme)
+          this.setLang(this.currentLang)
+        }
+      }
+      if (typeof requestAnimationFrame !== 'undefined') {
+        requestAnimationFrame(() => {
+          if (!this.destroyed) setTimeout(attachMount, 20)
+        })
+      } else {
+        attachMount()
+      }
+      return
+    }
+
+    if (this.customSourceKey) {
+      acquireCustomSourceRef(this.customSourceKey)
+    }
+
+    // Evict any pooled map bound to a different source identity so removing or
+    // switching PMTiles sources never keeps stale source instances alive.
+    for (let i = pooledGlobes.length - 1; i >= 0; i -= 1) {
+      if (pooledGlobes[i].sourceKey !== this.sourceKey) {
+        const [stale] = pooledGlobes.splice(i, 1)
+        if (stale) disposePooledEntry(stale)
+      }
+    }
     void this.initAsync(opts)
   }
 
@@ -720,27 +987,57 @@ export class GlobeController {
       const maplibregl = maplibreMod.default
       const { EtagMismatch, PMTiles, Protocol } = pmtilesMod
 
-      if (opts.pmtilesFetcher) {
-        dynamicFetcher = opts.pmtilesFetcher
-      }
-      if (!protocolRegistered) {
-        protocolRegistered = true
-        const protocol = new Protocol()
-        protocol.add(new PMTiles(createDelegatedPmTilesSource(EtagMismatch)))
+      let protocol = pmtilesProtocol
+      if (!protocol) {
+        protocol = new Protocol()
         maplibregl.addProtocol('pmtiles', protocol.tile)
+        pmtilesProtocol = protocol
       }
 
-      const hasNativePmTiles = Boolean(opts.pmtilesFetcher || dynamicFetcher || getTauriInvoke())
-      const pmtilesKeyOrUrl = opts.pmtilesUrl
-        ? opts.pmtilesUrl
-        : hasNativePmTiles
-          ? TAURI_PMTILES_KEY
-          : null
+      // Resolve exact isolated PMTiles protocol key for this controller instance
+      // so replacing or removing `pmtilesFetcher` never leaks into another source (`Codex R4 F8`, `Codex R5 #8`).
+      let pmtilesKeyOrUrl: string | null = null
+      if (opts.pmtilesUrl) {
+        pmtilesKeyOrUrl = opts.pmtilesUrl
+      } else if (opts.pmtilesFetcher && this.customSourceKey) {
+        const customKey = this.customSourceKey
+        if (!registeredProtocolKeys.has(customKey)) {
+          protocol.add(
+            new PMTiles(createFetcherPmTilesSource(customKey, opts.pmtilesFetcher)),
+          )
+          registeredProtocolKeys.add(customKey)
+        }
+        pmtilesKeyOrUrl = customKey
+      } else if (getTauriInvoke()) {
+        if (!registeredProtocolKeys.has(TAURI_PMTILES_KEY)) {
+          protocol.add(new PMTiles(createTauriPmTilesSource(EtagMismatch)))
+          registeredProtocolKeys.add(TAURI_PMTILES_KEY)
+        }
+        pmtilesKeyOrUrl = TAURI_PMTILES_KEY
+      }
+
+      // Yield one paint frame before allocating the WebGL2 context & compiling
+      // MapLibre shaders so Overview's KPIs/layout paint immediately and rapid
+      // click-throughs past Overview never waste a WebGL context.
+      await new Promise<void>((resolve) => {
+        if (typeof requestAnimationFrame !== 'undefined') {
+          requestAnimationFrame(() => resolve())
+        } else {
+          setTimeout(resolve, 0)
+        }
+      })
+      if (this.destroyed) return
 
       const style = buildStyle(this.currentTheme, this.currentLang, pmtilesKeyOrUrl)
 
+      const mountEl = document.createElement('div')
+      mountEl.style.width = '100%'
+      mountEl.style.height = '100%'
+      opts.container.appendChild(mountEl)
+      this.mountEl = mountEl
+
       const map = new maplibregl.Map({
-        container: opts.container,
+        container: mountEl,
         style,
         center: [108, 28],
         zoom: 1.55,
@@ -753,9 +1050,12 @@ export class GlobeController {
       })
 
       this.map = map
+      this.lastResizedWidth = Math.round(mountEl.clientWidth)
+      this.lastResizedHeight = Math.round(mountEl.clientHeight)
+      const cbRef = this.callbacksRef
 
       map.on('style.load', () => {
-        if (this.destroyed) return
+        if (cbRef.current.isDestroyed()) return
         try {
           map.setProjection({ type: 'globe' })
         } catch {
@@ -764,23 +1064,22 @@ export class GlobeController {
       })
 
       map.on('load', () => {
-        if (this.destroyed) return
-        this.loaded = true
-        // Re-apply latest theme/lang in case props changed while MapLibre was booting.
-        this.setTheme(this.currentTheme)
-        this.setLang(this.currentLang)
-        if (this.pendingData) {
-          const { nodes, arcs, selectedId } = this.pendingData
-          this.pendingData = null
-          this.applyData(nodes, arcs, selectedId)
+        for (const entry of pooledGlobes) {
+          if (entry.map === map) {
+            entry.loaded = true
+          }
         }
+        // Route load completion to whoever currently owns the pooled map so a
+        // map reused while still loading always marks its new owner ready and
+        // flushes pending data (`Codex R3 #13`).
+        cbRef.current.onMapLoaded?.()
       })
 
       // Swallow missing basemap tile errors cleanly in offline/mock environments.
       map.on('error', (ev) => {
         const msg = ev?.error?.message ?? ''
         if (msg.includes('pmtiles') || msg.includes('Failed to fetch') || msg.includes('404')) {
-          opts.onBasemapError?.()
+          cbRef.current.onBasemapError?.()
         }
       })
 
@@ -790,19 +1089,19 @@ export class GlobeController {
 
       map.on('mouseleave', 'mh-nodes-dot', () => {
         map.getCanvas().style.cursor = ''
-        opts.onHoverNode?.(null)
+        cbRef.current.onHoverNode?.(null)
       })
 
       map.on('mousemove', 'mh-nodes-dot', (e) => {
         const feature = e.features?.[0]
         const id = typeof feature?.properties?.id === 'string' ? feature.properties.id : null
         if (!id) {
-          opts.onHoverNode?.(null)
+          cbRef.current.onHoverNode?.(null)
           return
         }
-        const node = this.nodeIndex.get(id)
+        const node = cbRef.current.nodeIndex.get(id)
         if (node) {
-          opts.onHoverNode?.({ node, x: e.point.x, y: e.point.y })
+          cbRef.current.onHoverNode?.({ node, x: e.point.x, y: e.point.y })
         }
       })
 
@@ -810,13 +1109,13 @@ export class GlobeController {
         const feature = e.features?.[0]
         const id = typeof feature?.properties?.id === 'string' ? feature.properties.id : null
         if (id) {
-          opts.onSelectNode?.(id)
+          cbRef.current.onSelectNode?.(id)
         }
       })
 
       if (typeof ResizeObserver !== 'undefined') {
         const ro = new ResizeObserver(() => {
-          if (!this.destroyed) this.map?.resize()
+          this.resize()
         })
         ro.observe(opts.container)
         this.resizeObserver = ro
@@ -826,11 +1125,25 @@ export class GlobeController {
     }
   }
 
+  private handleMapLoaded(): void {
+    this.loaded = true
+    if (this.destroyed) return
+    this.setTheme(this.currentTheme)
+    this.setLang(this.currentLang)
+    if (this.pendingData) {
+      const { nodes, arcs, selectedId } = this.pendingData
+      this.pendingData = null
+      this.setData(nodes, arcs, selectedId)
+    }
+  }
+
   /** Mutate theme in-place with ZERO setStyle() reload. */
   setTheme(theme: GlobeThemeMode): void {
     this.currentTheme = theme
     const map = this.map
     if (!map || this.destroyed || !this.loaded) return
+    if (this.appliedTheme === theme) return
+    this.appliedTheme = theme
     const t = getGlobeTokens(theme)
     const [op0, op1, op2] = t.borderOpacity
     const coastOpacity = theme === 'dark' ? 0.82 : 0.85
@@ -882,6 +1195,8 @@ export class GlobeController {
     this.currentLang = lang
     const map = this.map
     if (!map || this.destroyed || !this.loaded) return
+    if (this.appliedLang === lang) return
+    this.appliedLang = lang
     if (map.getLayer('label-admin0')) {
       map.setLayoutProperty('label-admin0', 'text-field', buildAdmin0TextField(lang))
     }
@@ -901,6 +1216,13 @@ export class GlobeController {
       this.pendingData = { nodes, arcs, selectedId }
       return
     }
+    const fp = buildDataFingerprint(nodes, arcs, selectedId)
+    if (this.appliedDataKey === fp) {
+      this.nodeIndex.clear()
+      for (const n of nodes) this.nodeIndex.set(n.id, n)
+      return
+    }
+    this.appliedDataKey = fp
     this.applyData(nodes, arcs, selectedId)
   }
 
@@ -940,7 +1262,16 @@ export class GlobeController {
   }
 
   resize(): void {
-    if (!this.destroyed) this.map?.resize()
+    if (this.destroyed || !this.map || !this.mountEl || !this.mountEl.isConnected) return
+    const w = Math.round(this.mountEl.clientWidth)
+    const h = Math.round(this.mountEl.clientHeight)
+    if (w <= 0 || h <= 0) return
+    if (w === this.lastResizedWidth && h === this.lastResizedHeight) {
+      return
+    }
+    this.lastResizedWidth = w
+    this.lastResizedHeight = h
+    this.map.resize()
   }
 
   destroy(): void {
@@ -950,8 +1281,55 @@ export class GlobeController {
     this.resizeObserver = null
     this.nodeIndex.clear()
     this.pendingData = null
-    this.map?.remove()
+    this.callbacksRef.current = {
+      nodeIndex: this.nodeIndex,
+      isDestroyed: () => true,
+    }
+    const mountEl = this.mountEl
+    this.mountEl = null
+    // Preserve dimensions recorded while mounted because React passive effect
+    // cleanups run after the parent tree is detached (`clientWidth === 0`).
+    const lastWidth = this.lastResizedWidth || (mountEl ? Math.round(mountEl.clientWidth) : 0)
+    const lastHeight = this.lastResizedHeight || (mountEl ? Math.round(mountEl.clientHeight) : 0)
+    if (mountEl) {
+      try {
+        mountEl.remove()
+      } catch {
+        // Already detached
+      }
+    }
+    const map = this.map
     this.map = null
+    if (map && mountEl) {
+      try {
+        map.stop()
+      } catch {
+        // Ignore if map was never interactive
+      }
+      const wBucket = Math.round(lastWidth / 16) * 16
+      const hBucket = Math.round(lastHeight / 16) * 16
+      const storeKey = lastWidth > 0 && lastHeight > 0 ? `${this.sourceKey}@${wBucket}x${hBucket}` : this.poolKey
+      const transferredCustomKey = this.customSourceKey
+      this.customSourceKey = null
+      storePooledGlobe({
+        key: storeKey,
+        sourceKey: this.sourceKey,
+        customSourceKey: transferredCustomKey,
+        map,
+        mountEl,
+        loaded: this.loaded,
+        hasFittedOnce: this.hasFittedOnce,
+        appliedTheme: this.appliedTheme,
+        appliedLang: this.appliedLang,
+        appliedDataKey: this.appliedDataKey,
+        lastWidth,
+        lastHeight,
+        callbacksRef: this.callbacksRef,
+      })
+    } else if (this.customSourceKey) {
+      releaseCustomSourceRef(this.customSourceKey)
+      this.customSourceKey = null
+    }
   }
 
   private tryPaint(layerId: string, prop: string, value: unknown): void {

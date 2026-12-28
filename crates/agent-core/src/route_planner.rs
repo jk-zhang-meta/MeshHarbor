@@ -51,6 +51,12 @@ pub struct RoutePlannerInput {
     /// [`Default`] and serde deserialization).
     #[serde(default = "default_true")]
     pub ipv6_enabled: bool,
+    /// When `true` (daily dual-stack Fake-IP TUN using `fc00::/16`), exclude the exact
+    /// complement `fc00::/7 \ fc00::/16` (`fd00::/8` + `fc01::/16..fc80::/9`) instead of
+    /// blanket `fc00::/7`, so Mihomo's own IPv6 Fake-IP pool stays captured by TUN while
+    /// all other ULA space (including MeshHarbor `fd72:6f6f:6d6c::/48`) remains excluded.
+    #[serde(default)]
+    pub preserve_ipv6_fake_ip_fc00_16: bool,
 }
 
 impl Default for RoutePlannerInput {
@@ -63,6 +69,7 @@ impl Default for RoutePlannerInput {
             dns_bootstrap_ips: Vec::new(),
             extra_lan_exclusions: Vec::new(),
             ipv6_enabled: default_true(),
+            preserve_ipv6_fake_ip_fc00_16: false,
         }
     }
 }
@@ -147,7 +154,26 @@ impl RoutePlanner {
         if input.ipv6_enabled {
             v6.insert("::1/128".to_string());
             v6.insert("fe80::/10".to_string());
-            v6.insert("fc00::/7".to_string());
+            if input.preserve_ipv6_fake_ip_fc00_16 {
+                // Exact binary complement of `fc00::/16` inside `fc00::/7`:
+                // leaves Mihomo's daily Fake-IPv6 pool `fc00::/16` captured by TUN
+                // while excluding every other ULA address (including `fd00::/8`).
+                for cidr in [
+                    "fd00::/8",
+                    "fc80::/9",
+                    "fc40::/10",
+                    "fc20::/11",
+                    "fc10::/12",
+                    "fc08::/13",
+                    "fc04::/14",
+                    "fc02::/15",
+                    "fc01::/16",
+                ] {
+                    v6.insert(cidr.to_string());
+                }
+            } else {
+                v6.insert("fc00::/7".to_string());
+            }
             v6.insert("ff00::/8".to_string());
         }
 
@@ -300,6 +326,7 @@ mod tests {
             dns_bootstrap_ips: vec!["1.1.1.1".parse().unwrap()],
             extra_lan_exclusions: vec!["100.64.0.0/10".into(), "192.168.0.0/16".into()],
             ipv6_enabled: true,
+            preserve_ipv6_fake_ip_fc00_16: false,
         });
 
         assert!(plan.cgnat_overlap_detected);
@@ -313,6 +340,22 @@ mod tests {
         assert!(plan.ipv4_cidrs.contains(&"198.51.100.20/32".to_string()));
         assert!(plan.ipv4_cidrs.contains(&"1.1.1.1/32".to_string()));
         assert!(plan.ipv6_cidrs.contains(&"2001:db8::10/128".to_string()));
+    }
+
+    #[test]
+    fn daily_fake_ip_v6_preserves_fc00_16_while_excluding_all_other_ula() {
+        let plan = RoutePlanner::plan(&RoutePlannerInput {
+            assigned_overlay_cidrs: vec!["100.65.72.0/22".into()],
+            ipv6_enabled: true,
+            preserve_ipv6_fake_ip_fc00_16: true,
+            ..Default::default()
+        });
+        assert!(!plan.ipv6_cidrs.contains(&"fc00::/7".to_string()));
+        assert!(!plan.ipv6_cidrs.contains(&"fc00::/16".to_string()));
+        assert!(plan.ipv6_cidrs.contains(&"fd00::/8".to_string()));
+        assert!(plan.ipv6_cidrs.contains(&"fc01::/16".to_string()));
+        assert!(plan.ipv6_cidrs.contains(&"fc80::/9".to_string()));
+        assert!(plan.ipv4_cidrs.contains(&"100.65.72.0/22".to_string()));
     }
 
     #[test]

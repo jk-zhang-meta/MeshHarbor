@@ -31,7 +31,7 @@
 
 use meshharbor_id::ObjectId;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -321,6 +321,14 @@ fn prune_prohibited_direct_bridges(
             local_node = %cp.local_node_id,
             "org-relay: terminating active direct backbone bridge prohibited by updated HarborFabric carrier policy"
         );
+        emit_bridge_outcome(
+            trial_id,
+            bridge.generation,
+            bridge.source_agent_id,
+            bridge.target_agent_id,
+            bridge.remote,
+            meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierPolicyRefused,
+        );
         drop(bridge);
     }
     count
@@ -339,6 +347,263 @@ static CONTROLLER: OnceLock<tokio::sync::Mutex<Option<RelayController>>> = OnceL
 static DERP_FABRIC_UPSTREAMS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 /// Monotonic revision signal waking the `fabricd` supervisor on endpoint/policy/DERP changes.
 static FABRIC_RECONCILE_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
+/// Unified state serializing sink generation, local agent identity, active
+/// drain-worker cancellation, and FIFO outcome queue under ONE lock so
+/// generation validation, dequeue, and synchronous `permit.send(msg)` can NEVER
+/// race with sink replacement or `RelayWsSinkGuard::drop` (`Codex R5 #5 / F12`).
+#[derive(Default)]
+struct OutcomeDeliveryState {
+    sink_gen: u64,
+    local_agent_id: Option<ObjectId>,
+    active_cancel: Option<tokio_util::sync::CancellationToken>,
+    queue: VecDeque<(std::time::Instant, meshharbor_remote_control::signaling::ClientMsg)>,
+}
+
+static OUTCOME_DELIVERY: OnceLock<Mutex<OutcomeDeliveryState>> = OnceLock::new();
+static OUTCOME_WS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PENDING_OUTCOME_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+static OUTCOME_DELIVERY_DROPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const MAX_PENDING_BRIDGE_OUTCOMES: usize = 64;
+const PENDING_BRIDGE_OUTCOME_TTL: Duration = Duration::from_secs(120);
+
+fn outcome_delivery() -> &'static Mutex<OutcomeDeliveryState> {
+    OUTCOME_DELIVERY.get_or_init(|| Mutex::new(OutcomeDeliveryState::default()))
+}
+
+fn pending_outcome_notify() -> &'static Arc<tokio::sync::Notify> {
+    PENDING_OUTCOME_NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
+pub fn outcome_delivery_dropped_count() -> u64 {
+    OUTCOME_DELIVERY_DROPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn same_bridge_outcome(
+    a: &meshharbor_remote_control::signaling::ClientMsg,
+    b: &meshharbor_remote_control::signaling::ClientMsg,
+) -> bool {
+    use meshharbor_remote_control::signaling::ClientMsg::OverlayRelayBridgeOutcome;
+    match (a, b) {
+        (
+            OverlayRelayBridgeOutcome {
+                trial_id: t1,
+                generation: g1,
+                source_agent_id: s1,
+                target_agent_id: d1,
+                remote_endpoint: e1,
+                reason: r1,
+            },
+            OverlayRelayBridgeOutcome {
+                trial_id: t2,
+                generation: g2,
+                source_agent_id: s2,
+                target_agent_id: d2,
+                remote_endpoint: e2,
+                reason: r2,
+            },
+        ) => t1 == t2 && g1 == g2 && s1 == s2 && d1 == d2 && e1 == e2 && r1 == r2,
+        _ => false,
+    }
+}
+
+fn prune_expired_locked(
+    q: &mut VecDeque<(std::time::Instant, meshharbor_remote_control::signaling::ClientMsg)>,
+    now: std::time::Instant,
+) {
+    while q
+        .front()
+        .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) >= PENDING_BRIDGE_OUTCOME_TTL)
+    {
+        q.pop_front();
+    }
+}
+
+fn enqueue_pending_bridge_outcome(msg: meshharbor_remote_control::signaling::ClientMsg) {
+    let now = std::time::Instant::now();
+    let mut st = outcome_delivery().lock().unwrap_or_else(|e| e.into_inner());
+    prune_expired_locked(&mut st.queue, now);
+    if st
+        .queue
+        .iter()
+        .any(|(_, existing)| same_bridge_outcome(existing, &msg))
+    {
+        return;
+    }
+    if st.queue.len() >= MAX_PENDING_BRIDGE_OUTCOMES {
+        st.queue.pop_front();
+        OUTCOME_DELIVERY_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    st.queue.push_back((now, msg));
+    drop(st);
+    pending_outcome_notify().notify_one();
+}
+
+fn peek_has_fresh_pending_bridge_outcome() -> bool {
+    let now = std::time::Instant::now();
+    let mut st = outcome_delivery().lock().unwrap_or_else(|e| e.into_inner());
+    prune_expired_locked(&mut st.queue, now);
+    !st.queue.is_empty()
+}
+
+/// Atomically validate `sink_gen`, pop the oldest fresh queued report, AND
+/// deliver it through the already-reserved `permit` while holding the single
+/// `OUTCOME_DELIVERY` lock (`Codex R5 #5 / F12`). `permit.send(msg)` is O(1)
+/// non-blocking, so a retired worker can NEVER dequeue or deliver on an old
+/// channel once `attach_ws_sink` or `RelayWsSinkGuard::drop` rotates `sink_gen`.
+fn try_pop_and_deliver_for_sink(
+    sink_gen: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+    permit: tokio::sync::mpsc::Permit<'_, meshharbor_remote_control::signaling::ClientMsg>,
+) -> bool {
+    let now = std::time::Instant::now();
+    let mut st = outcome_delivery().lock().unwrap_or_else(|e| e.into_inner());
+    if st.sink_gen != sink_gen || cancel.is_cancelled() {
+        return false;
+    }
+    prune_expired_locked(&mut st.queue, now);
+    if let Some((_, msg)) = st.queue.pop_front() {
+        permit.send(msg);
+        true
+    } else {
+        false
+    }
+}
+
+/// RAII guard clearing the relay bridge outcome WS sink and stopping its
+/// capacity-driven drain worker when the primary WS disconnects (`Codex R3 #10`, `Codex R5 #5`).
+pub struct RelayWsSinkGuard {
+    sink_gen: u64,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for RelayWsSinkGuard {
+    fn drop(&mut self) {
+        // Rotate/clear sink ownership under the SAME lock that gates dequeue+send!
+        let mut st = outcome_delivery().lock().unwrap_or_else(|e| e.into_inner());
+        self.cancel.cancel();
+        if st.sink_gen == self.sink_gen {
+            st.sink_gen = 0;
+            st.local_agent_id = None;
+            st.active_cancel = None;
+        }
+    }
+}
+
+/// Bind the primary agent WS outbound channel so backbone bridge refusals and
+/// managed-route recoveries are delivered in strict FIFO order by a single
+/// connection-owned reserve-before-pop drain worker atomically serialized
+/// against sink replacement (`BUG-03`, `P2-7`, `P2-10`, `Codex R4 F12`, `Codex R5 #5`).
+pub fn attach_ws_sink(
+    local_agent_id: Option<ObjectId>,
+    tx: tokio::sync::mpsc::Sender<meshharbor_remote_control::signaling::ClientMsg>,
+) -> RelayWsSinkGuard {
+    let sink_gen = OUTCOME_WS_GEN
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1)
+        .max(1);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // Atomically supersede any previous sink and flush immediately-available
+    // capacity under the SAME lock before spawning the sole drain worker.
+    {
+        let mut st = outcome_delivery().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev_cancel) = st.active_cancel.take() {
+            prev_cancel.cancel();
+        }
+        st.sink_gen = sink_gen;
+        st.local_agent_id = local_agent_id;
+        st.active_cancel = Some(cancel.clone());
+        let now = std::time::Instant::now();
+        prune_expired_locked(&mut st.queue, now);
+        while !st.queue.is_empty() {
+            match tx.try_reserve() {
+                Ok(permit) => {
+                    if let Some((_, msg)) = st.queue.pop_front() {
+                        permit.send(msg);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let cancel_task = cancel.clone();
+        let notify = Arc::clone(pending_outcome_notify());
+        rt.spawn(async move {
+            loop {
+                if cancel_task.is_cancelled() {
+                    return;
+                }
+                if peek_has_fresh_pending_bridge_outcome() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_task.cancelled() => return,
+                        permit = tx.reserve() => {
+                            match permit {
+                                Ok(p) => {
+                                    if !try_pop_and_deliver_for_sink(sink_gen, &cancel_task, p)
+                                        && cancel_task.is_cancelled()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel_task.cancelled() => break,
+                    _ = notify.notified() => {}
+                }
+            }
+        });
+    }
+    RelayWsSinkGuard { sink_gen, cancel }
+}
+
+fn emit_bridge_outcome(
+    trial_id: ObjectId,
+    generation: u64,
+    source_agent_id: ObjectId,
+    target_agent_id: ObjectId,
+    remote: SocketAddr,
+    reason: meshharbor_remote_control::signaling::RelayBridgeOutcomeReason,
+) {
+    let canonical = canonical_sock_addr(remote);
+    if canonical.ip().is_loopback() || canonical.ip().is_unspecified() {
+        return;
+    }
+    let msg = meshharbor_remote_control::signaling::ClientMsg::OverlayRelayBridgeOutcome {
+        trial_id,
+        generation,
+        source_agent_id,
+        target_agent_id,
+        remote_endpoint: canonical.to_string(),
+        reason,
+    };
+    enqueue_pending_bridge_outcome(msg);
+}
+
+fn emit_carrier_route_recovered(remote: SocketAddr) {
+    let local_agent_id = outcome_delivery()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .local_agent_id;
+    let Some(aid) = local_agent_id else {
+        return;
+    };
+    emit_bridge_outcome(
+        ObjectId::new(),
+        0,
+        aid,
+        aid,
+        remote,
+        meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierRouteRecovered,
+    );
+}
 
 fn running_slot() -> &'static RwLock<Option<Running>> {
     RUNNING.get_or_init(|| RwLock::new(None))
@@ -488,6 +753,8 @@ struct Running {
 }
 struct NativeBridge {
     generation: u64,
+    source_agent_id: ObjectId,
+    target_agent_id: ObjectId,
     remote: SocketAddr,
     via_fabric: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
@@ -961,7 +1228,7 @@ async fn apply_server_policy_on_port(
     }
 
     let serve_changed = current_serve != Some(serve);
-    let was_backbone_ready = backbone::configured_local_policy().is_some();
+    let was_backbone_ready = backbone::configured_destination_policy().is_some();
     let next_endpoints = if serve {
         backbone_endpoints.to_vec()
     } else {
@@ -984,7 +1251,7 @@ async fn apply_server_policy_on_port(
     if endpoints_changed || backbone_changed || serve_changed {
         notify_fabric_reconcile();
     }
-    let is_backbone_ready = backbone::configured_local_policy().is_some();
+    let is_backbone_ready = backbone::configured_destination_policy().is_some();
     let backbone_readiness_changed = was_backbone_ready != is_backbone_ready;
     orgrelay::set_runtime_relay_server_enabled(Some(serve));
     if let Err(e) = remote_cfg.persist_relay_server_enabled(serve).await {
@@ -1087,7 +1354,7 @@ fn default_relay_fabric_config() -> Option<FabricClientConfig> {
 fn default_relay_desired_provider() -> RelayDesiredSnapshotFn {
     Arc::new(|| {
         (
-            backbone::configured_local_policy(),
+            backbone::configured_destination_policy(),
             runtime_server_backbone_endpoints(),
             registered_derp_upstreams(),
         )
@@ -1345,15 +1612,21 @@ async fn run_relay_fabric_supervisor(
     let managed_prefixes = [RELAY_FABRIC_BACKBONE_PREFIX, RELAY_FABRIC_DERP_PREFIX];
     let mut backoff = FABRIC_RETRY_BASE;
     let mut active_client: Option<FabricClientHandle> = None;
+    let mut route_events_rx: Option<watch::Receiver<u64>> = None;
     let mut cached_carrier_table: Option<FabricCarrierRoutingTable> = None;
     let mut active_carrier_policy: Option<CarrierRoutingPolicy> = None;
+    let mut last_seen_bb_target_gen: std::collections::HashMap<SocketAddr, u64> =
+        std::collections::HashMap::new();
 
     loop {
         if *stop_rx.borrow() {
             break;
         }
-        // Mark any pending reconcile notification seen before computing this pass.
+        // Mark any pending reconcile or route-event notification seen before computing this pass.
         let _ = *reconcile_rx.borrow_and_update();
+        if let Some(rx) = route_events_rx.as_mut() {
+            let _ = *rx.borrow_and_update();
+        }
 
         // 1. Connect to `fabricd` if not yet connected (cancellable immediately on stop).
         if active_client.is_none() {
@@ -1370,6 +1643,8 @@ async fn run_relay_fabric_supervisor(
             match connect_res {
                 Some(client) => {
                     *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
+                    route_events_rx = client.subscribe_route_events();
+                    last_seen_bb_target_gen.clear();
                     active_client = Some(client);
                     cached_carrier_table = None;
                     backoff = FABRIC_RETRY_BASE;
@@ -1480,6 +1755,11 @@ async fn run_relay_fabric_supervisor(
 
         let next_wait = {
             client.set_policy(business_policy).await;
+            let desired_bb_targets: Vec<SocketAddr> = desired
+                .iter()
+                .filter(|r| r.route_id.starts_with(RELAY_FABRIC_BACKBONE_PREFIX))
+                .filter_map(|r| r.target_addr.parse::<SocketAddr>().ok())
+                .collect();
             let has_tracked = !client.tracked_route_ids().await.is_empty();
             let sync_res = if desired.is_empty() && !has_tracked {
                 Ok::<Option<fabric_client::ReconcileReport>, fabric_client::FabricClientError>(None)
@@ -1516,6 +1796,24 @@ async fn run_relay_fabric_supervisor(
                             "org-relay: reconciled local fabricd routes"
                         );
                     }
+                    // Compare per-target monotonic availability generations from
+                    // `FabricClientHandle` so invalidation + background recovery
+                    // occurring between periodic supervisor ticks (even when the
+                    // next reconcile reports `kept`) ALWAYS emits
+                    // `CarrierRouteRecovered` (`Codex R3 #11`, `Codex R4 F7`).
+                    let mut next_seen_gen = std::collections::HashMap::new();
+                    for ep in &desired_bb_targets {
+                        if let Some(avail_gen) = client.managed_udp_route_availability_gen(
+                            &[RELAY_FABRIC_BACKBONE_PREFIX],
+                            &ep.to_string(),
+                        ) {
+                            next_seen_gen.insert(*ep, avail_gen);
+                            if last_seen_bb_target_gen.get(ep).copied() != Some(avail_gen) {
+                                emit_carrier_route_recovered(*ep);
+                            }
+                        }
+                    }
+                    last_seen_bb_target_gen = next_seen_gen;
                     if report.failed == 0 {
                         backoff = FABRIC_RETRY_BASE;
                         FABRIC_RECONCILE_INTERVAL
@@ -1526,10 +1824,26 @@ async fn run_relay_fabric_supervisor(
                     }
                 }
                 Ok(None) => {
+                    last_seen_bb_target_gen.clear();
                     backoff = FABRIC_RETRY_BASE;
                     FABRIC_RECONCILE_INTERVAL
                 }
                 Err(e) => {
+                    // Reconcile errors still reflect live availability transitions
+                    // (both invalidations and background recoveries) (`Codex R4 F7`).
+                    let mut next_seen_gen = std::collections::HashMap::new();
+                    for ep in &desired_bb_targets {
+                        if let Some(avail_gen) = client.managed_udp_route_availability_gen(
+                            &[RELAY_FABRIC_BACKBONE_PREFIX],
+                            &ep.to_string(),
+                        ) {
+                            next_seen_gen.insert(*ep, avail_gen);
+                            if last_seen_bb_target_gen.get(ep).copied() != Some(avail_gen) {
+                                emit_carrier_route_recovered(*ep);
+                            }
+                        }
+                    }
+                    last_seen_bb_target_gen = next_seen_gen;
                     tracing::debug!(
                         %e,
                         "org-relay: fabricd route sync failed; retaining direct fallback and retrying"
@@ -1549,6 +1863,14 @@ async fn run_relay_fabric_supervisor(
                 }
             }
             _ = reconcile_rx.changed() => {}
+            _ = async {
+                match route_events_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
             _ = tokio::time::sleep(next_wait) => {}
         }
     }
@@ -1826,7 +2148,17 @@ pub fn install_bridge_from_wire(grant: meshharbor_remote_control::signaling::Rel
     let Some(running) = active_running() else {
         return;
     };
-    let Some(policy) = backbone::configured_local_policy() else {
+    let Some(policy) = backbone::configured_destination_policy() else {
+        if let Ok(remote) = grant.remote_endpoint.parse::<SocketAddr>() {
+            emit_bridge_outcome(
+                grant.trial_id,
+                grant.generation,
+                grant.source_agent_id,
+                grant.target_agent_id,
+                remote,
+                meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::GrantRefused,
+            );
+        }
         return;
     };
     install_bridge_for(&running, grant, policy);
@@ -1840,20 +2172,24 @@ fn install_bridge_for(
     policy: backbone::LocalBackbonePolicy,
 ) {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use meshharbor_remote_control::signaling::RelayBridgeOutcomeReason;
     let Some(port) = *running.readiness.borrow() else {
         return;
     };
-    let Ok(remote) = grant.remote_endpoint.parse::<SocketAddr>() else {
+    let Ok(raw_remote) = grant.remote_endpoint.parse::<SocketAddr>() else {
         return;
     };
-    if carrier_blocks_direct(&running.carrier_policy, remote.ip()) {
-        tracing::warn!(
-            %remote,
-            "org-relay: refusing direct backbone bridge to carrier-forbidden target in enforce mode"
-        );
-        return;
-    }
+    let remote = canonical_sock_addr(raw_remote);
+    // 1. Destination authorization (separate from direct-transport eligibility, Codex R1 #4).
     if !policy.permits(remote) {
+        emit_bridge_outcome(
+            grant.trial_id,
+            grant.generation,
+            grant.source_agent_id,
+            grant.target_agent_id,
+            remote,
+            RelayBridgeOutcomeReason::GrantRefused,
+        );
         return;
     }
     let secret_bytes = |s: &str| -> Option<[u8; 32]> {
@@ -1866,26 +2202,75 @@ fn install_bridge_for(
         secret_bytes(&grant.local_bind_secret),
         secret_bytes(&grant.remote_bind_secret),
     ) else {
+        emit_bridge_outcome(
+            grant.trial_id,
+            grant.generation,
+            grant.source_agent_id,
+            grant.target_agent_id,
+            remote,
+            RelayBridgeOutcomeReason::GrantRefused,
+        );
         return;
     };
+    // 2. Resolve any authorized managed `fabricd` route BEFORE evaluating direct-transport
+    //    carrier prohibition and BEFORE inserting into `running.bridges` (`BUG-03` / Codex R1 #4, #12).
+    let fabric_client = running
+        .fabric
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let remote_key = remote.to_string();
+    let initial_via_route = fabric_client.as_ref().and_then(|c| {
+        c.lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &remote_key)
+    });
     let mut entries = running.bridges.lock().unwrap_or_else(|e| e.into_inner());
-    if carrier_blocks_direct(&running.carrier_policy, remote.ip()) {
+    // 2a. Resolve existing same/stale-generation ownership FIRST so duplicate
+    //     redeliveries of a live managed bridge never emit false carrier refusals
+    //     even if a sibling transiently invalidated the shared route cache (`Codex R3 #12`).
+    match bridge_slot_decision(&entries, grant.trial_id, grant.generation) {
+        BridgeSlotDecision::Allow => {}
+        BridgeSlotDecision::AlreadyInstalled | BridgeSlotDecision::Stale => {
+            return;
+        }
+        BridgeSlotDecision::CapacityFull => {
+            emit_bridge_outcome(
+                grant.trial_id,
+                grant.generation,
+                grant.source_agent_id,
+                grant.target_agent_id,
+                remote,
+                RelayBridgeOutcomeReason::LocalResourceFailed,
+            );
+            return;
+        }
+    }
+    if initial_via_route.is_none() && carrier_blocks_direct(&running.carrier_policy, remote.ip()) {
         tracing::warn!(
             %remote,
-            "org-relay: refusing direct backbone bridge to carrier-forbidden target in enforce mode"
+            "org-relay: refusing direct backbone bridge to carrier-forbidden target in enforce mode (no managed fabricd route); notifying control plane"
+        );
+        emit_bridge_outcome(
+            grant.trial_id,
+            grant.generation,
+            grant.source_agent_id,
+            grant.target_agent_id,
+            remote,
+            RelayBridgeOutcomeReason::CarrierPolicyRefused,
         );
         return;
     }
-    if !bridge_slot_allows(&entries, grant.trial_id, grant.generation) {
-        return;
-    }
     let registry = Arc::downgrade(&running.bridges);
-    let fabric_slot = Arc::clone(&running.fabric);
     let carrier_slot = Arc::clone(&running.carrier_policy);
-    let via_fabric = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Atomically initialize `via_fabric` from the resolved managed route so
+    // `prune_prohibited_direct_bridges` can never misclassify a pending managed bridge (Codex R1 #12).
+    let via_fabric = Arc::new(std::sync::atomic::AtomicBool::new(
+        initial_via_route.is_some(),
+    ));
     let via_fabric_task = Arc::clone(&via_fabric);
     let id = grant.trial_id;
     let generation = grant.generation;
+    let source_agent_id = grant.source_agent_id;
+    let target_agent_id = grant.target_agent_id;
     let local = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let received = std::time::Instant::now();
     #[cfg(all(any(test, feature = "backbone-test-support"), target_os = "linux"))]
@@ -1897,8 +2282,8 @@ fn install_bridge_for(
             let lifetime = std::time::Duration::from_secs(u64::from(grant.max_lifetime_secs))
                 .saturating_sub(received.elapsed());
             AuthorizedBridgeGrant {
-                source_relay_id: grant.source_agent_id.to_hex(),
-                target_relay_id: grant.target_agent_id.to_hex(),
+                source_relay_id: source_agent_id.to_hex(),
+                target_relay_id: target_agent_id.to_hex(),
                 local: BridgeLeg {
                     relay: local,
                     vni: grant.local_vni,
@@ -1914,19 +2299,11 @@ fn install_bridge_for(
                 lifetime,
             }
         };
-        let fabric_client = fabric_slot
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let remote_key = canonical_sock_addr(remote).to_string();
-        let via_route = fabric_client.as_ref().and_then(|c| {
-            c.lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &remote_key)
-        });
-        run_bridge_with_fabric_fallback(
+        if let Some(failure_reason) = run_bridge_with_fabric_fallback(
             build_grant,
             remote,
             fabric_client,
-            via_route,
+            initial_via_route,
             |grant, via| {
                 let policy = policy.clone();
                 let carrier_slot = Arc::clone(&carrier_slot);
@@ -1938,7 +2315,7 @@ fn install_bridge_for(
                     {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
-                            "direct backbone bridge forbidden by HarborFabric carrier routing table",
+                            CARRIER_POLICY_DIRECT_FORBIDDEN_ERR,
                         ));
                     }
                     backbone::start_authorized_bridge_via(grant, local, &policy, via).await
@@ -1950,7 +2327,17 @@ fn install_bridge_for(
                 socket_tx.send_replace(Some(_bridge.local_addrs()));
             },
         )
-        .await;
+        .await
+        {
+            emit_bridge_outcome(
+                id,
+                generation,
+                source_agent_id,
+                target_agent_id,
+                remote,
+                failure_reason,
+            );
+        }
         if let Some(registry) = registry.upgrade() {
             let mut entries = registry.lock().unwrap_or_else(|e| e.into_inner());
             if entries.get(&id).is_some_and(|e| e.generation == generation) {
@@ -1962,7 +2349,9 @@ fn install_bridge_for(
         id,
         NativeBridge {
             generation,
-            remote: canonical_sock_addr(remote),
+            source_agent_id,
+            target_agent_id,
+            remote,
             via_fabric,
             task,
             #[cfg(all(any(test, feature = "backbone-test-support"), target_os = "linux"))]
@@ -2221,6 +2610,26 @@ async fn classify_fabric_bridge_failure_with_timeout(
     probe_shared_fabric_route_coalesced(client, route, probe_timeout).await
 }
 
+const CARRIER_POLICY_DIRECT_FORBIDDEN_ERR: &str =
+    "direct backbone bridge forbidden by HarborFabric carrier routing table";
+
+fn classify_terminal_bridge_io_error(
+    err: &std::io::Error,
+    was_stale_managed_route: bool,
+) -> meshharbor_remote_control::signaling::RelayBridgeOutcomeReason {
+    use meshharbor_remote_control::signaling::RelayBridgeOutcomeReason;
+    if err.to_string().contains(CARRIER_POLICY_DIRECT_FORBIDDEN_ERR) {
+        return RelayBridgeOutcomeReason::CarrierPolicyRefused;
+    }
+    if was_stale_managed_route {
+        return RelayBridgeOutcomeReason::StaleManagedRoute;
+    }
+    if is_policy_or_grant_bridge_error(err) {
+        return RelayBridgeOutcomeReason::GrantRefused;
+    }
+    RelayBridgeOutcomeReason::LocalResourceFailed
+}
+
 async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnStart, B>(
     build_grant: impl Fn() -> AuthorizedBridgeGrant,
     remote: SocketAddr,
@@ -2229,7 +2638,8 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
     mut start_bridge: FStart,
     mut wait_bridge: FWait,
     mut on_started: FOnStart,
-) where
+) -> Option<meshharbor_remote_control::signaling::RelayBridgeOutcomeReason>
+where
     FStart: FnMut(AuthorizedBridgeGrant, Option<SocketAddr>) -> FutStart,
     FutStart: std::future::Future<Output = std::io::Result<B>>,
     FWait: FnMut(B) -> FutWait,
@@ -2246,6 +2656,7 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
 
     let remote_via_local = via_route.as_ref().map(|r| r.local_listen_addr);
     let mut used_fabric = remote_via_local.is_some();
+    let mut stale_managed_route = false;
     let bridge_res = match start_bridge(build_grant(), remote_via_local).await {
         Ok(bridge) => Ok(bridge),
         Err(err) if used_fabric => {
@@ -2265,6 +2676,7 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
                     used_fabric = false;
                     let retry_grant = build_grant();
                     if retry_grant.lifetime.is_zero() {
+                        stale_managed_route = true;
                         Err(err)
                     } else {
                         tracing::debug!(
@@ -2272,7 +2684,18 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
                             %remote,
                             "backbone bridge via local fabricd failed on local transport error; falling back to direct SO_BINDTODEVICE"
                         );
-                        start_bridge(retry_grant, None).await
+                        match start_bridge(retry_grant, None).await {
+                            Ok(direct) => Ok(direct),
+                            Err(direct_err) => {
+                                if !direct_err
+                                    .to_string()
+                                    .contains(CARRIER_POLICY_DIRECT_FORBIDDEN_ERR)
+                                {
+                                    stale_managed_route = true;
+                                }
+                                Err(direct_err)
+                            }
+                        }
                     }
                 }
             }
@@ -2298,6 +2721,7 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
                                 %remote,
                                 "established backbone bridge via local fabricd ended while shared mh-bb-* route remains healthy; keeping route for sibling bridges"
                             );
+                            return Some(classify_terminal_bridge_io_error(&err, false));
                         }
                         FabricBridgeFailureAction::InvalidateAndFallback => {
                             invalidate_route();
@@ -2318,7 +2742,12 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
                                                 %remote,
                                                 "direct fallback backbone bridge ended with error"
                                             );
+                                            return Some(classify_terminal_bridge_io_error(
+                                                &direct_err,
+                                                false,
+                                            ));
                                         }
+                                        return None;
                                     }
                                     Err(direct_err) => {
                                         tracing::warn!(
@@ -2326,6 +2755,12 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
                                             %remote,
                                             "direct fallback backbone bridge failed; active direct remains unchanged"
                                         );
+                                        return Some(classify_terminal_bridge_io_error(
+                                            &direct_err,
+                                            !direct_err
+                                                .to_string()
+                                                .contains(CARRIER_POLICY_DIRECT_FORBIDDEN_ERR),
+                                        ));
                                     }
                                 }
                             } else {
@@ -2334,32 +2769,67 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
                                     %remote,
                                     "established backbone bridge via local fabricd failed with no grant lifetime remaining"
                                 );
+                                return Some(classify_terminal_bridge_io_error(&err, true));
                             }
                         }
                     }
                 } else {
                     tracing::debug!(%err, %remote, "backbone bridge ended with error");
+                    return Some(classify_terminal_bridge_io_error(&err, false));
                 }
             }
+            None
         }
         Err(error) => {
             tracing::warn!(
                 %error,
                 "backbone bridge refused/failed; active direct remains unchanged"
-            )
+            );
+            Some(classify_terminal_bridge_io_error(
+                &error,
+                stale_managed_route,
+            ))
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeSlotDecision {
+    Allow,
+    AlreadyInstalled,
+    Stale,
+    CapacityFull,
+}
+
+fn bridge_slot_decision(
+    entries: &HashMap<ObjectId, NativeBridge>,
+    id: ObjectId,
+    generation: u64,
+) -> BridgeSlotDecision {
+    if let Some(existing) = entries.get(&id) {
+        if generation > existing.generation {
+            return BridgeSlotDecision::Allow;
+        }
+        if generation == existing.generation {
+            return BridgeSlotDecision::AlreadyInstalled;
+        }
+        return BridgeSlotDecision::Stale;
+    }
+    if entries.len() < meshharbor_remote_control::models::peer_relay_limits::MAX_SESSIONS_PER_RELAY
+    {
+        BridgeSlotDecision::Allow
+    } else {
+        BridgeSlotDecision::CapacityFull
+    }
+}
+
+#[cfg(test)]
 fn bridge_slot_allows(
     entries: &HashMap<ObjectId, NativeBridge>,
     id: ObjectId,
     generation: u64,
 ) -> bool {
-    if let Some(existing) = entries.get(&id) {
-        return generation > existing.generation;
-    }
-    entries.len() < meshharbor_remote_control::models::peer_relay_limits::MAX_SESSIONS_PER_RELAY
+    matches!(bridge_slot_decision(entries, id, generation), BridgeSlotDecision::Allow)
 }
 
 pub fn revoke_bridge_from_wire(id: ObjectId, generation: u64) {
@@ -2586,6 +3056,8 @@ machine_name = "box"
                 ObjectId::new(),
                 NativeBridge {
                     generation: 5,
+                    source_agent_id: ObjectId::new(),
+                    target_agent_id: ObjectId::new(),
                     remote: SocketAddr::from(([203, 0, 113, 1], 3478)),
                     via_fabric: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     task: tokio::spawn(std::future::pending()),
@@ -2595,6 +3067,16 @@ machine_name = "box"
             );
         }
         let id = *entries.keys().next().unwrap();
+        assert_eq!(
+            bridge_slot_decision(&entries, ObjectId::new(), 1),
+            BridgeSlotDecision::CapacityFull
+        );
+        assert_eq!(
+            bridge_slot_decision(&entries, id, 5),
+            BridgeSlotDecision::AlreadyInstalled
+        );
+        assert_eq!(bridge_slot_decision(&entries, id, 4), BridgeSlotDecision::Stale);
+        assert_eq!(bridge_slot_decision(&entries, id, 6), BridgeSlotDecision::Allow);
         assert!(!bridge_slot_allows(&entries, ObjectId::new(), 1));
         assert!(!bridge_slot_allows(&entries, id, 5));
         assert!(!bridge_slot_allows(&entries, id, 4));
@@ -2770,9 +3252,17 @@ machine_name = "box"
         })
         .await
         .unwrap();
-        // Duplicate/older grants must not replace active production tasks.
+        // Duplicate/older grants must not replace active production tasks AND
+        // must NOT emit any failure outcome (`P2-6`).
+        let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::channel(16);
+        let _sink_guard = attach_ws_sink(Some(ObjectId::new()), outcome_tx);
+        while outcome_rx.try_recv().is_ok() {}
         install_bridge_for(&source, grant(7), policy());
         install_bridge_for(&source, grant(6), policy());
+        assert!(
+            outcome_rx.try_recv().is_err(),
+            "idempotent/stale bridge redelivery must NOT emit any failure outcome (P2-6)"
+        );
         assert_eq!(source.bridges.lock().unwrap().len(), 1);
         assert_eq!(
             *source
@@ -5814,6 +6304,8 @@ machine_name = "box"
                 (
                     NativeBridge {
                         generation: 1,
+                        source_agent_id: ObjectId::new(),
+                        target_agent_id: ObjectId::new(),
                         remote,
                         via_fabric: Arc::new(AtomicBool::new(via_fabric_init)),
                         task,
@@ -6632,6 +7124,221 @@ machine_name = "box"
         fabric_client.shutdown().await;
         uds_stop_tx.send_replace(true);
         let _ = uds_task.await;
+    }
+
+    #[tokio::test]
+    async fn disconnected_bridge_outcomes_queue_dedup_and_flush_on_attach_ws_sink() {
+        let _guard = global_state_test_lock().lock().await;
+        {
+            let mut st = outcome_delivery().lock().unwrap();
+            st.queue.clear();
+            if let Some(c) = st.active_cancel.take() {
+                c.cancel();
+            }
+            st.sink_gen = 0;
+            st.local_agent_id = None;
+        }
+
+        let trial = ObjectId::new();
+        let src = ObjectId::new();
+        let dst = ObjectId::new();
+        let ep: SocketAddr = "198.51.100.77:3478".parse().unwrap();
+
+        // Emit twice while disconnected -> deduplicated to 1 queued entry (`P2-10`).
+        emit_bridge_outcome(
+            trial,
+            42,
+            src,
+            dst,
+            ep,
+            meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierPolicyRefused,
+        );
+        emit_bridge_outcome(
+            trial,
+            42,
+            src,
+            dst,
+            ep,
+            meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierPolicyRefused,
+        );
+        assert_eq!(outcome_delivery().lock().unwrap().queue.len(), 1);
+
+        // Attach WS sink -> flushed immediately!
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _sink = attach_ws_sink(Some(src), tx);
+        match rx
+            .try_recv()
+            .expect("queued bridge outcome must flush on attach_ws_sink")
+        {
+            meshharbor_remote_control::signaling::ClientMsg::OverlayRelayBridgeOutcome {
+                trial_id,
+                generation,
+                source_agent_id,
+                target_agent_id,
+                remote_endpoint,
+                reason,
+            } => {
+                assert_eq!(trial_id, trial);
+                assert_eq!(generation, 42);
+                assert_eq!(source_agent_id, src);
+                assert_eq!(target_agent_id, dst);
+                assert_eq!(remote_endpoint, "198.51.100.77:3478");
+                assert_eq!(
+                    reason,
+                    meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierPolicyRefused
+                );
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "duplicate outcome must be deduplicated");
+        assert!(outcome_delivery().lock().unwrap().queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn backpressured_outcomes_preserve_strict_refusal_before_recovery_order() {
+        let _guard = global_state_test_lock().lock().await;
+        {
+            let mut st = outcome_delivery().lock().unwrap();
+            st.queue.clear();
+            if let Some(c) = st.active_cancel.take() {
+                c.cancel();
+            }
+            st.sink_gen = 0;
+            st.local_agent_id = None;
+        }
+
+        let src = ObjectId::new();
+        let dst = ObjectId::new();
+        let ep: SocketAddr = "198.51.100.88:3478".parse().unwrap();
+
+        // Capacity-1 channel saturated by a dummy message so the single drain
+        // worker blocks inside `tx.reserve().await` BEFORE popping the refusal.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(meshharbor_remote_control::signaling::ClientMsg::OverlayRelayBridgeOutcome {
+            trial_id: ObjectId::new(),
+            generation: 1,
+            source_agent_id: src,
+            target_agent_id: dst,
+            remote_endpoint: "198.51.100.1:3478".into(),
+            reason: meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::LocalResourceFailed,
+        })
+        .unwrap();
+        let _sink = attach_ws_sink(Some(src), tx);
+
+        // Enqueue older refusal FIRST, yield so worker parks on `tx.reserve()`,
+        // then enqueue newer recovery. Recovery MUST NEVER overtake refusal (`Codex R4 F12`).
+        emit_bridge_outcome(
+            ObjectId::new(),
+            2,
+            src,
+            dst,
+            ep,
+            meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierPolicyRefused,
+        );
+        tokio::task::yield_now().await;
+        emit_carrier_route_recovered(ep);
+        tokio::task::yield_now().await;
+
+        // Drain dummy filler, then verify strict FIFO: refusal -> recovery!
+        let _filler = rx.recv().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first queued outcome timed out")
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("second queued outcome timed out")
+            .unwrap();
+
+        match first {
+            meshharbor_remote_control::signaling::ClientMsg::OverlayRelayBridgeOutcome {
+                reason,
+                remote_endpoint,
+                ..
+            } => {
+                assert_eq!(remote_endpoint, "198.51.100.88:3478");
+                assert_eq!(
+                    reason,
+                    meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierPolicyRefused
+                );
+            }
+            other => panic!("expected refusal first, got {other:?}"),
+        }
+        match second {
+            meshharbor_remote_control::signaling::ClientMsg::OverlayRelayBridgeOutcome {
+                reason,
+                remote_endpoint,
+                ..
+            } => {
+                assert_eq!(remote_endpoint, "198.51.100.88:3478");
+                assert_eq!(
+                    reason,
+                    meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierRouteRecovered
+                );
+            }
+            other => panic!("expected recovery second, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_sink_cannot_dequeue_or_deliver_after_sink_replacement() {
+        let _guard = global_state_test_lock().lock().await;
+        {
+            let mut st = outcome_delivery().lock().unwrap();
+            st.queue.clear();
+            if let Some(c) = st.active_cancel.take() {
+                c.cancel();
+            }
+            st.sink_gen = 0;
+            st.local_agent_id = None;
+        }
+
+        let src = ObjectId::new();
+        let ep: SocketAddr = "198.51.100.99:3478".parse().unwrap();
+
+        // Simulate old worker holding an already-reserved permit on `tx_old`
+        // right before sink replacement (`Codex R5 #5 / F12`).
+        let (tx_old, mut rx_old) = tokio::sync::mpsc::channel(4);
+        let old_guard = attach_ws_sink(Some(src), tx_old.clone());
+        let old_gen = old_guard.sink_gen;
+        let old_cancel = old_guard.cancel.clone();
+        let reserved_old_permit = tx_old.reserve().await.unwrap();
+
+        // Replace sink with new channel BEFORE the retired worker attempts delivery,
+        // then enqueue recovery.
+        let (tx_new, mut rx_new) = tokio::sync::mpsc::channel(4);
+        let _new_guard = attach_ws_sink(Some(src), tx_new);
+        emit_carrier_route_recovered(ep);
+
+        // Resumed retired worker MUST refuse delivery under the unified mutex!
+        assert!(
+            !try_pop_and_deliver_for_sink(old_gen, &old_cancel, reserved_old_permit),
+            "retired sink must never pop or deliver after replacement"
+        );
+        assert!(
+            rx_old.try_recv().is_err(),
+            "old channel must receive zero messages after replacement"
+        );
+
+        // Replacement channel receives the recovery cleanly!
+        let delivered = tokio::time::timeout(Duration::from_secs(2), rx_new.recv())
+            .await
+            .expect("replacement sink timed out delivering recovery")
+            .unwrap();
+        match delivered {
+            meshharbor_remote_control::signaling::ClientMsg::OverlayRelayBridgeOutcome {
+                reason,
+                remote_endpoint,
+                ..
+            } => {
+                assert_eq!(remote_endpoint, "198.51.100.99:3478");
+                assert_eq!(
+                    reason,
+                    meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierRouteRecovered
+                );
+            }
+            other => panic!("unexpected msg on replacement sink: {other:?}"),
+        }
     }
 }
 

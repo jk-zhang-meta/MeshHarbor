@@ -2030,6 +2030,11 @@ mod unix_impl {
         by_id: HashMap<String, ActiveFabricRoute>,
         tcp_by_target: HashMap<SocketAddr, Vec<String>>,
         udp_by_target: HashMap<String, Vec<String>>,
+        /// Monotonic generation bumped on every live-route upsert/invalidation/removal
+        /// so supervisors can detect recovery transitions that occur between samples
+        /// (`Codex R4 F7`).
+        availability_gen: u64,
+        udp_target_gen: HashMap<String, u64>,
     }
 
     impl LiveRouteTable {
@@ -2052,16 +2057,19 @@ mod unix_impl {
                         ids.retain(|id| id != route_id);
                         if ids.is_empty() {
                             self.udp_by_target.remove(&key);
+                            self.udp_target_gen.remove(&key);
                         }
                     }
                 }
             }
         }
 
-        fn upsert(&mut self, route: ActiveFabricRoute) {
+        fn upsert(&mut self, route: ActiveFabricRoute) -> u64 {
             if let Some(prev) = self.by_id.remove(&route.route_id) {
                 self.remove_from_target_index(&prev.route_id, &prev);
             }
+            self.availability_gen = self.availability_gen.wrapping_add(1).max(1);
+            let avail_gen = self.availability_gen;
             match route.protocol {
                 L4Protocol::Tcp => {
                     if let Ok(sa) = route.target_addr.trim().parse::<SocketAddr>() {
@@ -2075,19 +2083,22 @@ mod unix_impl {
                 }
                 L4Protocol::Udp => {
                     let key = canonical_target_key(&route.target_addr);
-                    let ids = self.udp_by_target.entry(key).or_default();
+                    let ids = self.udp_by_target.entry(key.clone()).or_default();
                     if !ids.iter().any(|id| id == &route.route_id) {
                         ids.push(route.route_id.clone());
                         ids.sort();
                     }
+                    self.udp_target_gen.insert(key, avail_gen);
                 }
             }
             self.by_id.insert(route.route_id.clone(), route);
+            avail_gen
         }
 
         fn remove(&mut self, route_id: &str) -> Option<ActiveFabricRoute> {
             let prev = self.by_id.remove(route_id)?;
             self.remove_from_target_index(route_id, &prev);
+            self.availability_gen = self.availability_gen.wrapping_add(1).max(1);
             Some(prev)
         }
 
@@ -2112,6 +2123,8 @@ mod unix_impl {
             self.by_id.clear();
             self.tcp_by_target.clear();
             self.udp_by_target.clear();
+            self.udp_target_gen.clear();
+            self.availability_gen = self.availability_gen.wrapping_add(1).max(1);
         }
 
         fn contains(&self, route_id: &str) -> bool {
@@ -2168,6 +2181,16 @@ mod unix_impl {
                 }
             }
             None
+        }
+
+        fn lookup_udp_availability_gen_with_prefixes(
+            &self,
+            target_addr: &str,
+            allowed_prefixes: Option<&[&str]>,
+        ) -> Option<u64> {
+            self.lookup_udp_by_target_with_prefixes(target_addr, allowed_prefixes)?;
+            let key = canonical_target_key(target_addr);
+            Some(self.udp_target_gen.get(&key).copied().unwrap_or(1))
         }
 
         fn snapshot(&self) -> Vec<ActiveFabricRoute> {
@@ -2231,6 +2254,10 @@ mod unix_impl {
         quota_sync_hook: std::sync::RwLock<Option<QuotaSyncHook>>,
         shutting_down: AtomicBool,
         cancel_tx: watch::Sender<bool>,
+        /// Notifies subscribers (e.g., org-relay supervisor) whenever live route
+        /// availability changes (registration, background recovery, invalidation,
+        /// removal) so recovery between periodic samples is never missed (`Codex R4 F7`).
+        route_event_tx: watch::Sender<u64>,
         heartbeat_task: std::sync::Mutex<Option<JoinHandle<()>>>,
         recovery_state: std::sync::Mutex<RecoveryState>,
     }
@@ -2480,7 +2507,8 @@ mod unix_impl {
                 local_listen_addr: resp.local_listen_addr,
                 kernel_fastpath: resp.kernel_fastpath,
             };
-            self.live_routes
+            let avail_gen = self
+                .live_routes
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .upsert(active);
@@ -2488,13 +2516,16 @@ mod unix_impl {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(req.route_id.clone(), req.clone());
+            let _ = self.route_event_tx.send(avail_gen);
         }
 
         fn remove_live_route(&self, route_id: &str) {
-            self.live_routes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(route_id);
+            let avail_gen = {
+                let mut table = self.live_routes.write().unwrap_or_else(|e| e.into_inner());
+                table.remove(route_id);
+                table.availability_gen
+            };
+            let _ = self.route_event_tx.send(avail_gen);
         }
 
         fn clear_live_routes(&self) {
@@ -3248,6 +3279,7 @@ mod unix_impl {
         );
 
         let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (route_event_tx, _route_event_rx) = watch::channel(0u64);
         Some(Arc::new(FabricClientInner {
             config,
             health,
@@ -3263,6 +3295,7 @@ mod unix_impl {
             quota_sync_hook: std::sync::RwLock::new(None),
             shutting_down: AtomicBool::new(false),
             cancel_tx,
+            route_event_tx,
             heartbeat_task: std::sync::Mutex::new(None),
             recovery_state: std::sync::Mutex::new(RecoveryState::default()),
         }))
@@ -4702,11 +4735,36 @@ mod unix_impl {
         route_id: &str,
         failed_addr: SocketAddr,
     ) -> bool {
+        let (invalidated, avail_gen) = {
+            let mut table = inner.live_routes.write().unwrap_or_else(|e| e.into_inner());
+            let inv = table.invalidate_if_addr_matches(route_id, failed_addr);
+            (inv, table.availability_gen)
+        };
+        if invalidated {
+            let _ = inner.route_event_tx.send(avail_gen);
+        }
+        invalidated
+    }
+
+    pub(super) fn managed_udp_route_availability_gen_unix(
+        inner: &FabricClientInner,
+        prefixes: &[&str],
+        target_addr: &str,
+    ) -> Option<u64> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
         inner
             .live_routes
-            .write()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
-            .invalidate_if_addr_matches(route_id, failed_addr)
+            .lookup_udp_availability_gen_with_prefixes(target_addr, Some(prefixes))
+    }
+
+    pub(super) fn subscribe_route_events_unix(
+        inner: &FabricClientInner,
+    ) -> watch::Receiver<u64> {
+        inner.route_event_tx.subscribe()
     }
 
     struct RecoveryInFlightGuard {
@@ -5239,6 +5297,21 @@ impl FabricClientHandle {
         unix_impl::trigger_background_recovery_unix(&self.inner);
     }
 
+    /// Monotonic availability generation for a currently active managed UDP route
+    /// targeting `target_addr`, bumped on every registration/adoption/recovery (`Codex R4 F7`).
+    pub fn managed_udp_route_availability_gen(
+        &self,
+        prefixes: &[&str],
+        target_addr: &str,
+    ) -> Option<u64> {
+        unix_impl::managed_udp_route_availability_gen_unix(&self.inner, prefixes, target_addr)
+    }
+
+    /// Subscribe to live-route availability transitions (registration, recovery, invalidation).
+    pub fn subscribe_route_events(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(unix_impl::subscribe_route_events_unix(&self.inner))
+    }
+
     /// Cancel the background heartbeat task cleanly and unregister all tracked L4 routes.
     pub async fn shutdown(&self) {
         unix_impl::shutdown_unix(&self.inner).await;
@@ -5548,6 +5621,18 @@ impl FabricClientHandle {
     }
 
     pub fn trigger_background_recovery(&self) {
+        match self._never {}
+    }
+
+    pub fn managed_udp_route_availability_gen(
+        &self,
+        _prefixes: &[&str],
+        _target_addr: &str,
+    ) -> Option<u64> {
+        match self._never {}
+    }
+
+    pub fn subscribe_route_events(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         match self._never {}
     }
 

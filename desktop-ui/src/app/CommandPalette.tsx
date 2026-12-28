@@ -59,6 +59,14 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const deferredQuery = useDeferredValue(query)
   const [activeIndex, setActiveIndex] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
+  const wasOpenRef = useRef(false)
+  if (open && !wasOpenRef.current) {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      openerRef.current = document.activeElement
+    }
+  }
+  wasOpenRef.current = open
 
   // Read cached devices without forcing extra network traffic when closed.
   const devicesQuery = useQuery({
@@ -273,6 +281,14 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
         <RadixDialog.Content
           aria-describedby={undefined}
           data-testid="command-palette"
+          onCloseAutoFocus={(e) => {
+            const target = openerRef.current
+            openerRef.current = null
+            if (target && target.isConnected) {
+              e.preventDefault()
+              target.focus()
+            }
+          }}
           onKeyDown={handleKeyDown}
           className={cn(
             'fixed left-1/2 top-[14%] z-50 w-[min(560px,calc(100vw-32px))] -translate-x-1/2',

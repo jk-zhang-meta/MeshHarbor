@@ -202,7 +202,7 @@ pub struct OrgSshSettings {
 }
 
 /// The acting principal, and how it reached us.
-#[derive(Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Caller {
     pub user_id: ObjectId,
     pub display: String,
@@ -431,9 +431,150 @@ pub(crate) struct SshLease {
     access_epoch: String,
     policy_digest: String,
     until: tokio::time::Instant,
+    until_unix_ms: i64,
+    claim_expires_unix_ms: std::sync::atomic::AtomicI64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSshLease {
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    caller: Caller,
+    grant_id: String,
+    managed: bool,
+    platform: bool,
+    via_service: bool,
+    resume_allowed: bool,
+    policy: SshPolicy,
+    access_epoch: String,
+    policy_digest: String,
+    until_unix_ms: i64,
+    #[serde(default)]
+    claim_expires_unix_ms: i64,
+}
+
+static ACTIVE_SSH_LEASE_WATCHERS: std::sync::LazyLock<dashmap::DashSet<String>> =
+    std::sync::LazyLock::new(dashmap::DashSet::new);
+
+struct ActiveLeaseWatcherGuard(String);
+
+impl Drop for ActiveLeaseWatcherGuard {
+    fn drop(&mut self) {
+        ACTIVE_SSH_LEASE_WATCHERS.remove(&self.0);
+    }
 }
 
 impl SshLease {
+    fn to_persisted(&self) -> PersistedSshLease {
+        PersistedSshLease {
+            tenant_id: self.tenant_id,
+            agent_id: self.agent_id,
+            caller: self.caller.clone(),
+            grant_id: self.grant_id.clone(),
+            managed: self.managed,
+            platform: self.platform,
+            via_service: self.via_service,
+            resume_allowed: self.resume_allowed,
+            policy: self.policy.clone(),
+            access_epoch: self.access_epoch.clone(),
+            policy_digest: self.policy_digest.clone(),
+            until_unix_ms: self.until_unix_ms,
+            claim_expires_unix_ms: self
+                .claim_expires_unix_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    fn from_persisted(p: PersistedSshLease) -> Self {
+        let now_ms = now_ms_truncated().timestamp_millis();
+        let rem_ms = p.until_unix_ms.saturating_sub(now_ms).max(0) as u64;
+        let claim_exp = if p.claim_expires_unix_ms > 0 {
+            p.claim_expires_unix_ms
+        } else {
+            p.until_unix_ms
+        };
+        Self {
+            tenant_id: p.tenant_id,
+            agent_id: p.agent_id,
+            caller: p.caller,
+            grant_id: p.grant_id,
+            managed: p.managed,
+            platform: p.platform,
+            via_service: p.via_service,
+            resume_allowed: p.resume_allowed,
+            policy: p.policy,
+            access_epoch: p.access_epoch,
+            policy_digest: p.policy_digest,
+            until: tokio::time::Instant::now() + std::time::Duration::from_millis(rem_ms),
+            until_unix_ms: p.until_unix_ms,
+            claim_expires_unix_ms: std::sync::atomic::AtomicI64::new(claim_exp),
+        }
+    }
+
+    async fn persist_active(&self, state: &NetworkState) -> Result<(), String> {
+        let json = serde_json::to_value(self.to_persisted())
+            .map_err(|e| format!("serialize active lease: {e}"))?;
+        let until_ts = from_millis(self.until_unix_ms);
+        sqlx::query(
+            "INSERT INTO ssh_active_leases \
+             (grant_id, tenant_id, agent_id, lease_json, status, until_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, 'active', $5, now(), now()) \
+             ON CONFLICT (grant_id) DO UPDATE \
+             SET lease_json = EXCLUDED.lease_json, updated_at = now() \
+             WHERE ssh_active_leases.status = 'active'",
+        )
+        .bind(&self.grant_id)
+        .bind(self.tenant_id)
+        .bind(self.agent_id)
+        .bind(json)
+        .bind(until_ts)
+        .execute(state.db.pool())
+        .await
+        .map_err(|e| format!("persist active lease: {e}"))?;
+        Ok(())
+    }
+
+    async fn persist_revoking(&self, state: &NetworkState, reason: &str) -> Result<(), String> {
+        let json = serde_json::to_value(self.to_persisted())
+            .map_err(|e| format!("serialize revoking lease: {e}"))?;
+        let until_ts = from_millis(self.until_unix_ms);
+        sqlx::query(
+            "INSERT INTO ssh_active_leases \
+             (grant_id, tenant_id, agent_id, lease_json, status, revoke_reason, until_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, 'revoking', $5, $6, now(), now()) \
+             ON CONFLICT (grant_id) DO UPDATE \
+             SET status = 'revoking', revoke_reason = EXCLUDED.revoke_reason, \
+                 lease_json = EXCLUDED.lease_json, updated_at = now()",
+        )
+        .bind(&self.grant_id)
+        .bind(self.tenant_id)
+        .bind(self.agent_id)
+        .bind(json)
+        .bind(reason)
+        .bind(until_ts)
+        .execute(state.db.pool())
+        .await
+        .map_err(|e| format!("persist revoking lease: {e}"))?;
+        Ok(())
+    }
+
+    async fn delete_persisted(&self, state: &NetworkState) {
+        let _ = sqlx::query("DELETE FROM ssh_active_leases WHERE grant_id = $1")
+            .bind(&self.grant_id)
+            .execute(state.db.pool())
+            .await;
+    }
+
+    async fn agent_permanently_deleted(&self, state: &NetworkState) -> bool {
+        matches!(
+            state
+                .fleet
+                .agents
+                .find_live_in_tenant(self.tenant_id, self.agent_id)
+                .await,
+            Err(DaoError::NotFound)
+        )
+    }
     pub(crate) async fn check_current(&self, state: &NetworkState) -> LeaseCheckOutcome {
         let (tid, aid) = (self.tenant_id, self.agent_id);
 
@@ -463,27 +604,58 @@ impl SshLease {
             Err(e) => return LeaseCheckOutcome::TransientError(format!("auth_epoch query: {e}")),
         }
 
-        // 4. Verify managed/legacy claim validity, guarding against transient DB errors
-        //    since `grants::claim_kind` and `grants::configured` collapse SQL errors.
-        let claim_valid = if self.managed {
-            grants::claim_kind(&state.core, tid, aid, Capability::Ssh, &self.grant_id).await
-                == Some(grants::ClaimKind::Managed)
-        } else {
-            !grants::configured(&state.core, tid).await
-        };
-        if !claim_valid {
-            // Confirm PostgreSQL connectivity before issuing an irrevocable SshRevoke.
-            if let Err(e) = sqlx::query_scalar::<_, i32>("SELECT 1")
-                .fetch_one(state.db.pool())
-                .await
+        // 4. Verify managed/legacy-local/legacy claim validity with typed DB
+        //    errors so transient PostgreSQL failures NEVER collapse into a
+        //    spurious irrevocable SshRevoke (`Codex R4 F3`, `Codex R4 F6`).
+        let has_legacy_local_claim = !self.managed
+            && self.via_service
+            && state.core.settings.auth.management_domain.is_some();
+        if self.managed {
+            match grants::claim_kind_checked(
+                &state.core,
+                tid,
+                aid,
+                Capability::Ssh,
+                &self.grant_id,
+            )
+            .await
             {
-                return LeaseCheckOutcome::TransientError(format!("db health check failed: {e}"));
+                Ok(Some(grants::ClaimKind::Managed)) => {}
+                Ok(_) => return LeaseCheckOutcome::Revoked("managed_claim_revoked"),
+                Err(e) => {
+                    return LeaseCheckOutcome::TransientError(format!(
+                        "managed claim check failed: {e}"
+                    ));
+                }
             }
-            return LeaseCheckOutcome::Revoked(if self.managed {
-                "managed_claim_revoked"
-            } else {
-                "management_grants_enabled"
-            });
+        } else if has_legacy_local_claim {
+            match grants::claim_kind_checked(
+                &state.core,
+                tid,
+                aid,
+                Capability::Ssh,
+                &self.grant_id,
+            )
+            .await
+            {
+                Ok(Some(grants::ClaimKind::LegacyLocal)) => {}
+                Ok(_) => return LeaseCheckOutcome::Revoked("legacy_local_claim_revoked"),
+                Err(e) => {
+                    return LeaseCheckOutcome::TransientError(format!(
+                        "legacy-local claim check failed: {e}"
+                    ));
+                }
+            }
+        } else {
+            match grants::configured_checked(&state.core, tid).await {
+                Ok(false) => {}
+                Ok(true) => return LeaseCheckOutcome::Revoked("management_grants_enabled"),
+                Err(e) => {
+                    return LeaseCheckOutcome::TransientError(format!(
+                        "grants configured check failed: {e}"
+                    ));
+                }
+            }
         }
 
         // 5. Verify policy fields & authorization gates.
@@ -518,21 +690,14 @@ impl SshLease {
                 }
             }
         }
-        if let Err(deny) = authorize_as(state, tid, &policy.split().0, &self.caller, platform).await
-        {
-            // `authorize_as` can fail closed on transient DB outages during tenant/containment reads.
-            if matches!(
-                deny,
-                SshDenyReason::OrgDisabled | SshDenyReason::OriginNotAllowed
-            ) && let Err(e) = sqlx::query_scalar::<_, i32>("SELECT 1")
-                .fetch_one(state.db.pool())
-                .await
-            {
-                return LeaseCheckOutcome::TransientError(format!(
-                    "db health check during authorize_as failed: {e}"
-                ));
+        match authorize_as_checked(state, tid, &policy.split().0, &self.caller, platform).await {
+            Ok(()) => {}
+            Err(AuthorizeAsError::Denied(_)) => {
+                return LeaseCheckOutcome::Revoked("caller_no_longer_authorized");
             }
-            return LeaseCheckOutcome::Revoked("caller_no_longer_authorized");
+            Err(AuthorizeAsError::Transient(msg)) => {
+                return LeaseCheckOutcome::TransientError(msg);
+            }
         }
         let _ = &self.policy_digest;
         LeaseCheckOutcome::Valid
@@ -594,61 +759,170 @@ impl SshLease {
         info!(agent = %aid, grant_id = %id, sent, "ssh: requested session withdrawal");
     }
 
-    async fn revoke(self: std::sync::Arc<Self>, state: &NetworkState) {
-        use tokio::time::{Duration, Instant, sleep_until, timeout};
+    async fn revoke(
+        self: std::sync::Arc<Self>,
+        state: &NetworkState,
+        durable_owned: bool,
+        reason: &'static str,
+    ) {
+        use tokio::time::{Duration, Instant, sleep, sleep_until, timeout};
         const POLL: Duration = Duration::from_secs(3);
         let mut previous = None;
-        let _ = timeout(POLL, self.withdraw_on_registration(state, &mut previous)).await;
+        // Persist `'revoking'` BEFORE attempting cancellation so server restarts
+        // always resume revocation on failure (`Codex R3 #3`).
+        let mut revoking_persisted = match self.persist_revoking(state, reason).await {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(agent = %self.agent_id, grant_id = %self.grant_id, %e, "ssh-lease: initial persist_revoking failed; will retry in revoker loop");
+                false
+            }
+        };
         if self.via_service {
-            // The service owns a separate key table and renews on any pod.
-            if let Err(e) = state
+            // Confirm `cancel_claimed` succeeds before deleting durable tracking;
+            // on transient DB failure keep retrying in background (`Codex R3 #3`).
+            if state
                 .ssh_pending
                 .cancel_claimed(&self.grant_id, self.agent_id)
                 .await
+                .is_ok()
             {
-                warn!(agent = %self.agent_id, grant_id = %self.grant_id, %e, "ssh: could not withdraw service lease");
+                self.delete_persisted(state).await;
+                return;
             }
+            if !ACTIVE_SSH_LEASE_WATCHERS.insert(self.grant_id.clone()) {
+                return;
+            }
+            let guard = ActiveLeaseWatcherGuard(self.grant_id.clone());
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                let mut delay = POLL;
+                loop {
+                    sleep(delay).await;
+                    if !revoking_persisted && self.persist_revoking(&state, reason).await.is_ok() {
+                        revoking_persisted = true;
+                    }
+                    match state
+                        .ssh_pending
+                        .cancel_claimed(&self.grant_id, self.agent_id)
+                        .await
+                    {
+                        Ok(_) => {
+                            self.delete_persisted(&state).await;
+                            return;
+                        }
+                        Err(e) => {
+                            warn!(agent = %self.agent_id, grant_id = %self.grant_id, %e, "ssh: retrying service lease withdrawal");
+                            if matches!(
+                                state.ssh_pending.is_claimed(&self.grant_id).await,
+                                Ok(false)
+                            ) {
+                                self.delete_persisted(&state).await;
+                                return;
+                            }
+                            delay = (delay * 2).min(Duration::from_secs(30));
+                        }
+                    }
+                }
+            });
             return;
         }
+        let _ = timeout(POLL, self.withdraw_on_registration(state, &mut previous)).await;
         // Denial is final even if permissions are restored between sockets.
-        // Keep the exact withdrawal until close or the original hard deadline.
+        // Keep withdrawing across reconnects WITHOUT an artificial 7-day cap
+        // until authoritative `Closed` (or permanent agent deletion), or `self.until`
+        // for strictly non-resumable grants (`P1-4`, `Codex R3 #3`).
         let state = state.clone();
+        let track_indefinitely = durable_owned || self.resume_allowed;
+        if !ACTIVE_SSH_LEASE_WATCHERS.insert(self.grant_id.clone()) {
+            return;
+        }
+        let guard = ActiveLeaseWatcherGuard(self.grant_id.clone());
         tokio::spawn(async move {
+            let _guard = guard;
             let mut delay = POLL;
             loop {
-                sleep_until(self.until.min(Instant::now() + delay)).await;
-                if Instant::now() >= self.until {
+                if !track_indefinitely && Instant::now() >= self.until {
+                    self.delete_persisted(&state).await;
                     return;
                 }
-                if matches!(timeout(POLL, self.closed(&state)).await, Ok(Ok(true))) {
+                let wake_at = if track_indefinitely {
+                    Instant::now() + delay
+                } else {
+                    self.until.min(Instant::now() + delay)
+                };
+                sleep_until(wake_at).await;
+                if !revoking_persisted && self.persist_revoking(&state, reason).await.is_ok() {
+                    revoking_persisted = true;
+                }
+                if matches!(
+                    timeout(POLL, self.closed_status(&state, true)).await,
+                    Ok(Ok(GrantCloseStatus::Closed))
+                ) {
+                    self.delete_persisted(&state).await;
+                    return;
+                }
+                if self.agent_permanently_deleted(&state).await {
+                    self.delete_persisted(&state).await;
                     return;
                 }
                 let _ = timeout(POLL, self.withdraw_on_registration(&state, &mut previous)).await;
-                delay = (delay * 2).min(Duration::from_secs(30));
+                delay = (delay * 2).min(if Instant::now() >= self.until {
+                    Duration::from_secs(300)
+                } else {
+                    Duration::from_secs(30)
+                });
             }
         });
     }
 
-    async fn closed(&self, state: &NetworkState) -> Result<bool, String> {
+    async fn closed_status(
+        &self,
+        state: &NetworkState,
+        allow_agent_reconcile: bool,
+    ) -> Result<GrantCloseStatus, String> {
         if self.via_service {
-            // A service renews its claimed row only while it holds this grant.
+            // A service renews its claimed row while holding a live classic shell
+            // OR durable PTY (`P1-3`). Past `self.until`, an active claimed row
+            // proves live durable ownership on the SYSTEM service.
             return state
                 .ssh_pending
                 .is_claimed(&self.grant_id)
                 .await
-                .map(|claimed| !claimed)
+                .map(|claimed| {
+                    if !claimed {
+                        GrantCloseStatus::Closed
+                    } else if self.resume_allowed && tokio::time::Instant::now() >= self.until {
+                        GrantCloseStatus::LiveDurable {
+                            transport_open: true,
+                        }
+                    } else {
+                        GrantCloseStatus::ActiveOrUnknown
+                    }
+                })
                 .map_err(|e| format!("ssh_pending.is_claimed: {e}"));
         }
-        // The hub's monitor can be empty while the audit insert is pending,
-        // on a control disconnect, or after a move to a different pod. Only
-        // an explicit close from the authenticated target ends an ordinary
-        // shell early. A transport close can leave a resumable PTY alive.
+        // Fast in-memory check (immune to lossy/failed DB inserts on this pod).
+        if state
+            .fleet
+            .rc_hub
+            .has_ssh_grant_ended(self.tenant_id, self.agent_id, &self.grant_id)
+            || (!self.resume_allowed
+                && state.fleet.rc_hub.has_ssh_grant_session_closed(
+                    self.tenant_id,
+                    self.agent_id,
+                    &self.grant_id,
+                ))
+        {
+            return Ok(GrantCloseStatus::Closed);
+        }
+        // Cross-pod durable audit check.
         let terminal = if self.resume_allowed {
             "ended"
         } else {
             "session_close"
         };
-        sqlx::query_scalar::<_, bool>(
+        let db_closed = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM ssh_activity
              WHERE tenant_id=$1 AND agent_id=$2 AND grant_id=$3 AND payload->>'kind'=$4)",
         )
@@ -658,30 +932,249 @@ impl SshLease {
         .bind(terminal)
         .fetch_one(state.db.pool())
         .await
-        .map_err(|e| format!("ssh_activity close check: {e}"))
+        .map_err(|e| format!("ssh_activity close check: {e}"))?;
+        if db_closed {
+            if self.resume_allowed {
+                state.fleet.rc_hub.note_ssh_grant_ended(
+                    self.tenant_id,
+                    self.agent_id,
+                    &self.grant_id,
+                );
+            } else {
+                state.fleet.rc_hub.note_ssh_grant_session_closed(
+                    self.tenant_id,
+                    self.agent_id,
+                    &self.grant_id,
+                );
+            }
+            return Ok(GrantCloseStatus::Closed);
+        }
+        // Authoritative reconciliation against the target agent (local OR cross-pod
+        // via Redis `ssh_mgmt_req`/`ssh_mgmt_resp`, `P1-2`, `P2-3`) covering BOTH
+        // resumable and non-resumable grants so dropped `SessionClose` frames never
+        // leak watchers until `self.until`.
+        if allow_agent_reconcile {
+            if let Ok(raw) = meshharbor_mod_fleet::ctrl::dispatch_ssh_mgmt_cluster(
+                &state.fleet,
+                self.agent_id,
+                self.tenant_id,
+                "grant_status".to_string(),
+                None,
+                Some(self.grant_id.clone()),
+                false,
+                false,
+                std::time::Duration::from_secs(3),
+            )
+            .await
+                && let Ok(parsed) = serde_json::from_value::<AgentSshMgmtResponseWire>(raw)
+            {
+                if parsed.ok
+                    && let Some(gs) = parsed.grant_status
+                {
+                    if !gs.grant_pending
+                        && !gs.transport_open
+                        && !gs.pending_open
+                        && gs.live_durable_ptys == 0
+                    {
+                        state.fleet.rc_hub.note_ssh_grant_ended(
+                            self.tenant_id,
+                            self.agent_id,
+                            &self.grant_id,
+                        );
+                        return Ok(GrantCloseStatus::Closed);
+                    }
+                    if gs.live_durable_ptys > 0 || gs.pending_open {
+                        return Ok(GrantCloseStatus::LiveDurable {
+                            transport_open: gs.transport_open,
+                        });
+                    }
+                } else if !parsed.ok
+                    && self.resume_allowed
+                    && tokio::time::Instant::now() >= self.until
+                {
+                    // Older pre-`grant_status` `ssh-resume` agent fallback:
+                    // if classic grant has expired AND agent reports 0 live durable
+                    // PTYs in `"list"`, ownership is authoritatively empty (`P1-2`).
+                    if let Ok(list_raw) = meshharbor_mod_fleet::ctrl::dispatch_ssh_mgmt_cluster(
+                        &state.fleet,
+                        self.agent_id,
+                        self.tenant_id,
+                        "list".to_string(),
+                        None,
+                        None,
+                        false,
+                        false,
+                        std::time::Duration::from_secs(3),
+                    )
+                    .await
+                        && let Ok(list_parsed) =
+                            serde_json::from_value::<AgentSshMgmtResponseWire>(list_raw)
+                        && list_parsed.ok
+                        && list_parsed.sessions.is_empty()
+                    {
+                        state.fleet.rc_hub.note_ssh_grant_ended(
+                            self.tenant_id,
+                            self.agent_id,
+                            &self.grant_id,
+                        );
+                        return Ok(GrantCloseStatus::Closed);
+                    }
+                }
+            }
+        }
+        Ok(GrantCloseStatus::ActiveOrUnknown)
     }
 
-    async fn watch(self: std::sync::Arc<Self>, state: NetworkState) {
+    async fn watch(self: std::sync::Arc<Self>, state: NetworkState, recovered: bool) {
         use tokio::time::{Duration, Instant, sleep, timeout};
         const POLL: Duration = Duration::from_secs(3);
+        const DETACHED_POLL: Duration = Duration::from_secs(15);
+        const OFFLINE_DURABLE_POLL: Duration = Duration::from_secs(60);
+        const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+        const CLAIM_RENEW_MARGIN_MS: i64 = 600_000;
+        if !ACTIVE_SSH_LEASE_WATCHERS.insert(self.grant_id.clone()) {
+            return;
+        }
+        let _watcher_guard = ActiveLeaseWatcherGuard(self.grant_id.clone());
+        let has_claim_row = self.managed
+            || (self.via_service && state.core.settings.auth.management_domain.is_some());
         let mut transient_streak: u32 = 0;
-        while Instant::now() < self.until {
-            let delay = if transient_streak == 0 {
-                POLL
-            } else {
-                POLL.saturating_mul(1u32 << transient_streak.min(3))
-                    .min(Duration::from_secs(24))
-            };
-            sleep(delay).await;
-            let closed_res = match timeout(POLL, self.closed(&state)).await {
-                Ok(Ok(v)) => Ok(v),
+        let mut durable_owned = false;
+        let mut detached_durable = false;
+        let mut last_reconcile = Instant::now();
+        let mut last_claim_extend = Instant::now();
+        let mut first_pass = true;
+        loop {
+            let now = Instant::now();
+            if now >= self.until && !self.resume_allowed {
+                self.delete_persisted(&state).await;
+                return;
+            }
+            // Recovered leases perform an immediate reconciliation & renewal
+            // pass before sleeping so a claim close to expiry cannot expire
+            // during a 60s sleep (`Codex R4 F4`).
+            let immediate_recovery_pass = recovered && first_pass;
+            first_pass = false;
+            if !immediate_recovery_pass {
+                let base_poll = if now >= self.until && !durable_owned {
+                    // Unresolved durable-capable grant past initial deadline (e.g. offline
+                    // agent): keep monitoring at gentle 60s cadence instead of expiring (`P1-2`).
+                    OFFLINE_DURABLE_POLL
+                } else if detached_durable || now >= self.until {
+                    DETACHED_POLL
+                } else {
+                    POLL
+                };
+                let mut delay = if transient_streak == 0 {
+                    base_poll
+                } else {
+                    POLL.saturating_mul(1u32 << transient_streak.min(3))
+                        .min(Duration::from_secs(24))
+                };
+                // Never sleep past the persisted claim renewal deadline (`Codex R4 F4`).
+                if has_claim_row {
+                    let now_ms = now_ms_truncated().timestamp_millis();
+                    let claim_exp_ms = self
+                        .claim_expires_unix_ms
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let ms_until_renew = claim_exp_ms
+                        .saturating_sub(CLAIM_RENEW_MARGIN_MS)
+                        .saturating_sub(now_ms);
+                    let max_sleep = if ms_until_renew <= 0 {
+                        POLL
+                    } else {
+                        Duration::from_millis((ms_until_renew as u64).max(POLL.as_millis() as u64))
+                    };
+                    delay = delay.min(max_sleep);
+                }
+                sleep(delay).await;
+            }
+
+            let past_until = Instant::now() >= self.until;
+            let session_closed_seen = state.fleet.rc_hub.has_ssh_grant_session_closed(
+                self.tenant_id,
+                self.agent_id,
+                &self.grant_id,
+            );
+            let allow_reconcile = immediate_recovery_pass
+                || session_closed_seen
+                || past_until
+                || last_reconcile.elapsed() >= RECONCILE_INTERVAL;
+            if allow_reconcile {
+                last_reconcile = Instant::now();
+            }
+
+            let closed_res = match timeout(POLL, self.closed_status(&state, allow_reconcile)).await
+            {
+                Ok(Ok(status)) => Ok(status),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err("closed check timed out".to_string()),
             };
+            match &closed_res {
+                // Short-circuit immediately BEFORE running `check_current()` (`Codex R1 #11`).
+                Ok(GrantCloseStatus::Closed) => {
+                    self.delete_persisted(&state).await;
+                    return;
+                }
+                Ok(GrantCloseStatus::LiveDurable { transport_open }) => {
+                    durable_owned = true;
+                    detached_durable = !*transport_open;
+                }
+                Ok(GrantCloseStatus::ActiveOrUnknown) | Err(_) => {}
+            }
+
             let check_res = match timeout(POLL, self.check_current(&state)).await {
                 Ok(outcome) => outcome,
                 Err(_) => LeaseCheckOutcome::TransientError("lease check timed out".into()),
             };
+            // Schedule claim renewal against the persisted claim deadline with a
+            // 10-minute safety margin for BOTH Managed and proof-backed LegacyLocal
+            // durable sessions (`Codex R3 #5`, `Codex R4 F4`, `Codex R4 F6`).
+            if matches!(check_res, LeaseCheckOutcome::Valid)
+                && has_claim_row
+                && (durable_owned
+                    || (self.resume_allowed && (past_until || immediate_recovery_pass)))
+            {
+                let now_ms = now_ms_truncated().timestamp_millis();
+                let claim_exp_ms = self
+                    .claim_expires_unix_ms
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let near_deadline = claim_exp_ms.saturating_sub(now_ms) <= CLAIM_RENEW_MARGIN_MS;
+                if near_deadline || last_claim_extend.elapsed() >= Duration::from_secs(300) {
+                    match grants::extend_ssh_session_if_valid(
+                        &state.core,
+                        self.tenant_id,
+                        self.agent_id,
+                        &self.grant_id,
+                        3600,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            last_claim_extend = Instant::now();
+                            let next_exp = claim_exp_ms.max(now_ms.saturating_add(3_600_000));
+                            self.claim_expires_unix_ms
+                                .store(next_exp, std::sync::atomic::Ordering::Release);
+                            let _ = self.persist_active(&state).await;
+                        }
+                        Ok(false) => {
+                            tracing::debug!(
+                                agent = %self.agent_id,
+                                grant_id = %self.grant_id,
+                                "ssh-lease: management claim extension matched 0 rows"
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                agent = %self.agent_id,
+                                grant_id = %self.grant_id,
+                                %e,
+                                "ssh-lease: transient error extending SSH claim; will retry on next poll"
+                            );
+                        }
+                    }
+                }
+            }
             if let LeaseCheckOutcome::TransientError(ref err) = check_res {
                 transient_streak = transient_streak.saturating_add(1);
                 warn!(
@@ -695,11 +1188,15 @@ impl SshLease {
                 transient_streak = 0;
             }
             let closed_ref = match &closed_res {
-                Ok(v) => Ok(*v),
+                Ok(GrantCloseStatus::Closed) => Ok(true),
+                Ok(_) => Ok(false),
                 Err(e) => Err(e.as_str()),
             };
             match evaluate_lease_watch_poll(closed_ref, check_res) {
-                LeaseWatchAction::StopClosed => return,
+                LeaseWatchAction::StopClosed => {
+                    self.delete_persisted(&state).await;
+                    return;
+                }
                 LeaseWatchAction::Continue => continue,
                 LeaseWatchAction::Revoke(reason) => {
                     info!(
@@ -708,12 +1205,141 @@ impl SshLease {
                         %reason,
                         "ssh: explicit lease invalidation; withdrawing session"
                     );
-                    self.revoke(&state).await;
+                    drop(_watcher_guard);
+                    self.revoke(&state, durable_owned, reason).await;
                     return;
                 }
             }
         }
     }
+}
+
+/// Restore ALL outstanding active and revoking SSH leases from `ssh_active_leases`
+/// on server startup using keyset pagination and bounded retry backoff so neither
+/// large fleets (>4096 rows) nor transient startup DB hiccups can skip leases
+/// (`P1-5`, `Codex R3 #2`).
+pub(crate) fn spawn_ssh_lease_recovery(state: NetworkState) {
+    tokio::spawn(async move {
+        use tokio::time::{Duration, sleep};
+        const PAGE_SIZE: i64 = 1024;
+        let mut backoff = Duration::from_secs(2);
+        let mut cursor_ts: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut cursor_gid = String::new();
+        let mut restored_active = 0usize;
+        let mut restored_revoking = 0usize;
+
+        loop {
+            let page_res = match cursor_ts {
+                None => {
+                    sqlx::query_as::<
+                        _,
+                        (
+                            chrono::DateTime<chrono::Utc>,
+                            String,
+                            serde_json::Value,
+                            String,
+                            Option<String>,
+                        ),
+                    >(
+                        "SELECT created_at, grant_id, lease_json, status, revoke_reason \
+                         FROM ssh_active_leases \
+                         WHERE status IN ('active', 'revoking') \
+                         ORDER BY created_at ASC, grant_id ASC \
+                         LIMIT $1",
+                    )
+                    .bind(PAGE_SIZE)
+                    .fetch_all(state.db.pool())
+                    .await
+                }
+                Some(ts) => {
+                    sqlx::query_as::<
+                        _,
+                        (
+                            chrono::DateTime<chrono::Utc>,
+                            String,
+                            serde_json::Value,
+                            String,
+                            Option<String>,
+                        ),
+                    >(
+                        "SELECT created_at, grant_id, lease_json, status, revoke_reason \
+                         FROM ssh_active_leases \
+                         WHERE status IN ('active', 'revoking') \
+                           AND (created_at > $1 OR (created_at = $1 AND grant_id > $2)) \
+                         ORDER BY created_at ASC, grant_id ASC \
+                         LIMIT $3",
+                    )
+                    .bind(ts)
+                    .bind(&cursor_gid)
+                    .bind(PAGE_SIZE)
+                    .fetch_all(state.db.pool())
+                    .await
+                }
+            };
+
+            let rows = match page_res {
+                Ok(r) => {
+                    backoff = Duration::from_secs(2);
+                    r
+                }
+                Err(e) => {
+                    warn!(%e, retry_secs = backoff.as_secs(), "ssh-lease: startup recovery page failed; retrying");
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            };
+
+            let page_len = rows.len();
+            for (created_at, grant_id, lease_json, status, revoke_reason) in rows {
+                cursor_ts = Some(created_at);
+                cursor_gid = grant_id;
+                let Ok(persisted) = serde_json::from_value::<PersistedSshLease>(lease_json) else {
+                    continue;
+                };
+                let lease = std::sync::Arc::new(SshLease::from_persisted(persisted));
+                if status == "revoking" {
+                    restored_revoking += 1;
+                    let st = state.clone();
+                    let reason: &'static str = match revoke_reason.as_deref() {
+                        Some("target_agent_not_found") => "target_agent_not_found",
+                        Some("tenant_inactive") => "tenant_inactive",
+                        Some("access_epoch_changed") => "access_epoch_changed",
+                        Some("ssh_policy_changed") => "ssh_policy_changed",
+                        Some("caller_no_longer_authorized") => "caller_no_longer_authorized",
+                        _ => "ssh_source_revoked",
+                    };
+                    tokio::spawn(async move {
+                        let resume_allowed = lease.resume_allowed;
+                        lease.revoke(&st, resume_allowed, reason).await;
+                    });
+                } else {
+                    restored_active += 1;
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        lease.watch(st, true).await;
+                    });
+                }
+            }
+            if (page_len as i64) < PAGE_SIZE {
+                break;
+            }
+        }
+        if restored_active > 0 || restored_revoking > 0 {
+            info!(
+                restored_active,
+                restored_revoking,
+                "ssh-lease: restored durable SSH leases after server startup"
+            );
+        }
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantCloseStatus {
+    Closed,
+    LiveDurable { transport_open: bool },
+    ActiveOrUnknown,
 }
 
 async fn operator_for_target(state: &NetworkState, agent_id: ObjectId, caller: &Caller) -> bool {
@@ -871,6 +1497,12 @@ pub async fn authorize(
     authorize_as(state, tenant_id, gates, caller, legacy).await
 }
 
+#[derive(Debug)]
+enum AuthorizeAsError {
+    Denied(SshDenyReason),
+    Transient(String),
+}
+
 async fn authorize_as(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -878,18 +1510,41 @@ async fn authorize_as(
     caller: &Caller,
     is_padmin: bool,
 ) -> Result<(), SshDenyReason> {
+    match authorize_as_checked(state, tenant_id, gates, caller, is_padmin).await {
+        Ok(()) => Ok(()),
+        Err(AuthorizeAsError::Denied(r)) => Err(r),
+        Err(AuthorizeAsError::Transient(_)) => Err(SshDenyReason::SshPolicyRecheck),
+    }
+}
+
+/// Typed authorization check preserving transient DB/cache errors separately
+/// from authoritative policy denials so live SSH lease polling never destroys
+/// valid sessions on a temporary lookup error (`Codex R5 #3`).
+async fn authorize_as_checked(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    gates: &SshGates,
+    caller: &Caller,
+    is_padmin: bool,
+) -> Result<(), AuthorizeAsError> {
     if !is_padmin
         && !grants::authority_tenant(&state.core, tenant_id, caller.user_id)
             .is_ok_and(|home| home == tenant_id)
     {
-        return Err(SshDenyReason::NoPermission);
+        return Err(AuthorizeAsError::Denied(SshDenyReason::NoPermission));
     }
 
-    // Gate 1 — active tenant + org kill-switch. First because it is the
-    // cheapest check and the most likely reason a whole fleet says no.
+    // Gate 1 — active tenant + org kill-switch.
     let tenant = match state.tenants.find_by_id(tenant_id).await {
         Ok(t) => t,
-        Err(_) => return Err(SshDenyReason::OrgDisabled),
+        Err(DaoError::NotFound) => {
+            return Err(AuthorizeAsError::Denied(SshDenyReason::OrgDisabled));
+        }
+        Err(e) => {
+            return Err(AuthorizeAsError::Transient(format!(
+                "authorize_as tenant lookup failed: {e}"
+            )));
+        }
     };
     let tenant_active = tenant.deleted_at.is_none() && !tenant.is_archived;
 
@@ -897,11 +1552,19 @@ async fn authorize_as(
     let perms = if is_padmin {
         permissions::ADMINISTRATOR
     } else {
-        state
+        match state
             .tenants
             .get_member_permissions(tenant_id, caller.user_id)
             .await
-            .unwrap_or(0)
+        {
+            Ok(p) => p,
+            Err(DaoError::NotAMember | DaoError::NotFound) => 0,
+            Err(e) => {
+                return Err(AuthorizeAsError::Transient(format!(
+                    "authorize_as member permissions lookup failed: {e}"
+                )));
+            }
+        }
     };
 
     // Gate 3 — the target device's own policy. Role ids are only fetched when
@@ -909,7 +1572,7 @@ async fn authorize_as(
     let role_ids = if is_padmin || gates.allowed_role_ids.is_empty() {
         Vec::new()
     } else {
-        state
+        match state
             .core
             .control_cache
             .tenant_members
@@ -917,10 +1580,15 @@ async fn authorize_as(
                 state.tenants.find_member(tenant_id, caller.user_id)
             })
             .await
-            .ok()
-            .flatten()
-            .map(|m| m.role_ids)
-            .unwrap_or_default()
+        {
+            Ok(Some(m)) => m.role_ids,
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                return Err(AuthorizeAsError::Transient(format!(
+                    "authorize_as member roles lookup failed: {e}"
+                )));
+            }
+        }
     };
     authorize_policy_gates(
         tenant_active,
@@ -930,7 +1598,8 @@ async fn authorize_as(
         gates,
         caller.user_id,
         &role_ids,
-    )?;
+    )
+    .map_err(AuthorizeAsError::Denied)?;
 
     // The device-originated leg only: the ORIGINATING device must be blessed
     // AND must NEVER be externally contained (`DeviceTrust::ReceiveOnly`), even
@@ -941,15 +1610,22 @@ async fn authorize_as(
     // Platform admins may originate cross-tenant from a live blessed device
     // they own.
     if let Some(origin) = caller.origin_agent_id {
-        let pdp_contained = meshharbor_core::containment::is_agent_contained(
+        let pdp_contained = match meshharbor_core::containment::is_agent_contained(
             &state.core,
             origin,
             now_ms_truncated(),
         )
         .await
-        .ok();
-        if pdp_contained.unwrap_or(true) {
-            return Err(SshDenyReason::OriginNotAllowed);
+        {
+            Ok(contained) => contained,
+            Err(e) => {
+                return Err(AuthorizeAsError::Transient(format!(
+                    "authorize_as origin containment check failed: {e}"
+                )));
+            }
+        };
+        if pdp_contained {
+            return Err(AuthorizeAsError::Denied(SshDenyReason::OriginNotAllowed));
         }
         let (origin_contained, origin_live, can_originate, same_tenant, caller_owns) =
             match state
@@ -965,27 +1641,40 @@ async fn authorize_as(
                     true,
                     a.owner_user_id == caller.user_id,
                 ),
-                Err(_) if is_padmin => match state.fleet.agents.find_by_id(origin).await {
-                    Ok(a) => (
-                        a.external_contained,
-                        a.deleted_at.is_none(),
-                        a.ssh_policy.can_originate,
-                        a.tenant_id == tenant_id,
-                        a.owner_user_id == caller.user_id,
-                    ),
-                    Err(_) => (false, false, false, false, false),
-                },
-                Err(_) => (false, false, false, false, false),
+                Err(DaoError::NotFound) if is_padmin => {
+                    match state.fleet.agents.find_by_id(origin).await {
+                        Ok(a) => (
+                            a.external_contained,
+                            a.deleted_at.is_none(),
+                            a.ssh_policy.can_originate,
+                            a.tenant_id == tenant_id,
+                            a.owner_user_id == caller.user_id,
+                        ),
+                        Err(DaoError::NotFound) => (false, false, false, false, false),
+                        Err(e) => {
+                            return Err(AuthorizeAsError::Transient(format!(
+                                "authorize_as origin agent lookup failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                Err(DaoError::NotFound) => (false, false, false, false, false),
+                Err(e) => {
+                    return Err(AuthorizeAsError::Transient(format!(
+                        "authorize_as origin tenant agent lookup failed: {e}"
+                    )));
+                }
             };
         authorize_origin_device(
-            pdp_contained,
+            Some(pdp_contained),
             origin_contained,
             origin_live,
             can_originate,
             same_tenant,
             is_padmin,
             caller_owns,
-        )?;
+        )
+        .map_err(AuthorizeAsError::Denied)?;
     }
 
     Ok(())
@@ -2186,6 +2875,9 @@ async fn decide_after_auth(
     let pushed_at = std::time::Instant::now();
     let redeem_by = tokio::time::Instant::from_std(pushed_at)
         + std::time::Duration::from_secs(ssh_limits::GRANT_TTL_SECS);
+    let until_unix_ms = now_ms_truncated()
+        .timestamp_millis()
+        .saturating_add(((ssh_limits::GRANT_TTL_SECS + session_secs) * 1000) as i64);
     let lease = std::sync::Arc::new(SshLease {
         tenant_id,
         agent_id,
@@ -2199,6 +2891,8 @@ async fn decide_after_auth(
         access_epoch: access_epoch.clone(),
         policy_digest: resume_policy_digest,
         until: redeem_by + std::time::Duration::from_secs(session_secs),
+        until_unix_ms,
+        claim_expires_unix_ms: std::sync::atomic::AtomicI64::new(until_unix_ms),
     });
     let msg = ServerMsg::SshGrant {
         return_context: None,
@@ -2237,6 +2931,52 @@ async fn decide_after_auth(
         }
         return Err(SshDenyReason::CallerNotAllowed);
     }
+    // Persist recoverable admission ownership BEFORE pushing any usable grant
+    // to the agent, and guard incomplete admission against future cancellation
+    // with an RAII cleanup guard (`Codex R4 F2`).
+    if let Err(e) = lease.persist_active(state).await {
+        warn!(agent = %agent_id, %grant_id, %e, "ssh-lease: could not persist durable lease before grant push; failing closed");
+        if via_service {
+            withdraw_service_grant(state, &grant_id, tenant_id).await;
+        }
+        return Err(SshDenyReason::GrantUnconfirmed);
+    }
+    struct PendingAdmissionCleanupGuard {
+        lease: Option<std::sync::Arc<SshLease>>,
+        state: Option<NetworkState>,
+        grant_pushed: bool,
+    }
+    impl PendingAdmissionCleanupGuard {
+        fn disarm(&mut self) {
+            self.lease = None;
+            self.state = None;
+        }
+    }
+    impl Drop for PendingAdmissionCleanupGuard {
+        fn drop(&mut self) {
+            if let (Some(lease), Some(state)) = (self.lease.take(), self.state.take()) {
+                let pushed = self.grant_pushed;
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        if pushed {
+                            let resume_allowed = lease.resume_allowed;
+                            lease
+                                .revoke(&state, resume_allowed, "admission_cancelled")
+                                .await;
+                        } else {
+                            lease.delete_persisted(&state).await;
+                        }
+                    });
+                }
+            }
+        }
+    }
+    let mut admission_guard = PendingAdmissionCleanupGuard {
+        lease: Some(std::sync::Arc::clone(&lease)),
+        state: Some(state.clone()),
+        grant_pushed: true,
+    };
+
     let acks = match state
         .fleet
         .rc_hub
@@ -2247,9 +2987,12 @@ async fn decide_after_auth(
         // honour it", and the caller needs that difference: one is wait and
         // retry, the other is upgrade the agent.
         Err(e) => {
+            admission_guard.grant_pushed = false;
+            lease.delete_persisted(state).await;
             if via_service {
                 withdraw_service_grant(state, &grant_id, tenant_id).await;
             }
+            admission_guard.disarm();
             return Err(match e {
                 meshharbor_remote_control::error::Error::ExecUnsupported(_) => {
                     SshDenyReason::Unsupported
@@ -2285,6 +3028,9 @@ async fn decide_after_auth(
                 // Withdrawn, so a claim racing the worker's refusal cannot
                 // take what the caller is about to be told was refused.
                 withdraw_service_grant(state, &grant_id, tenant_id).await;
+                admission_guard.grant_pushed = false;
+                lease.delete_persisted(state).await;
+                admission_guard.disarm();
                 warn!(
                     agent = %agent_id, caller = %caller.display, %grant_id, ?refusal,
                     "ssh: the device refused a grant for its SYSTEM service"
@@ -2305,7 +3051,22 @@ async fn decide_after_auth(
                     {
                         Some(pushed_at.elapsed().as_millis() as u64)
                     }
-                    _ => return Err(SshDenyReason::GrantUnconfirmed),
+                    Ok(true) => {
+                        admission_guard.grant_pushed = false;
+                        lease.delete_persisted(state).await;
+                        admission_guard.disarm();
+                        return Err(SshDenyReason::GrantUnconfirmed);
+                    }
+                    _ => {
+                        // Keep `admission_guard` ARMED across `lease.revoke(...)`
+                        // so cancellation mid-persist spawns a detached withdrawal (`Codex R5 #1`).
+                        let resume_allowed = lease.resume_allowed;
+                        lease
+                            .revoke(state, resume_allowed, "service_ack_unconfirmed")
+                            .await;
+                        admission_guard.disarm();
+                        return Err(SshDenyReason::GrantUnconfirmed);
+                    }
                 }
             }
         }
@@ -2314,16 +3075,26 @@ async fn decide_after_auth(
         match pending_ack.wait(bound).await {
             AckOutcome::Recorded => Some(pushed_at.elapsed().as_millis() as u64),
             AckOutcome::Refused(refusal) => {
+                admission_guard.grant_pushed = false;
+                lease.delete_persisted(state).await;
+                admission_guard.disarm();
                 warn!(
                     agent = %agent_id, caller = %caller.display, %grant_id, ?refusal,
                     "ssh: the device refused the grant"
                 );
                 return Err(refusal.deny_reason());
             }
-            // Refused, never answered with an address: the one thing known
-            // now is that the device has NOT confirmed. The grant may still
-            // land; it then expires unused within its TTL.
-            AckOutcome::Unconfirmed => return Err(SshDenyReason::GrantUnconfirmed),
+            // Refused, never answered with an address: the grant may still
+            // land on the target, so withdraw it cleanly while keeping
+            // `admission_guard` armed across `revoke` (`Codex R5 #1`).
+            AckOutcome::Unconfirmed => {
+                let resume_allowed = lease.resume_allowed;
+                lease
+                    .revoke(state, resume_allowed, "ack_unconfirmed")
+                    .await;
+                admission_guard.disarm();
+                return Err(SshDenyReason::GrantUnconfirmed);
+            }
         }
     } else {
         drop(pending_ack);
@@ -2334,14 +3105,22 @@ async fn decide_after_auth(
     if ssh_revision(state, tenant_id, caller, agent_id).await != Ok(revision)
         || !lease.current(state).await
     {
-        lease.revoke(state).await;
+        // Keep `admission_guard` ARMED across `revoke` so cancellation during
+        // persistence still hands off to an independent withdrawal task (`Codex R5 #1`).
+        let resume_allowed = lease.resume_allowed;
+        lease
+            .revoke(state, resume_allowed, "ack_fence_revoked")
+            .await;
+        admission_guard.disarm();
         return Err(SshDenyReason::CallerNotAllowed);
     }
+    // Hand durable ownership over to the lease watcher and disarm admission cleanup.
+    admission_guard.disarm();
     let lease_state = state.clone();
     tokio::spawn(grants::with_browser(
         grants::current_browser(),
         async move {
-            lease.watch(lease_state).await;
+            lease.watch(lease_state, false).await;
         },
     ));
 
@@ -3113,6 +3892,10 @@ pub struct ServiceClaimQuery {
     pub lease: bool,
     #[serde(default)]
     pub check_only: bool,
+    /// Set by `ssh_service::watch_lease` when the SYSTEM service owns at least
+    /// one live/pending durable PTY for this grant (`P1-3`).
+    #[serde(default)]
+    pub durable: bool,
 }
 
 /// `POST /api/agent/service/ssh/{grant_id}/claim`, with the service's own
@@ -3139,21 +3922,94 @@ pub async fn claim_service_grant(
     let (tid, aid) = (svc.tenant_id, svc.agent_id);
     // The SYSTEM service has no worker control socket. A renewal may land
     // on any pod and never hands back a key or performs a second claim.
-    let kind = grants::claim_kind(&state.core, tid, aid, Capability::Ssh, &grant_id).await;
+    // Use typed `claim_kind_checked` so transient DB failures return HTTP 503
+    // directly instead of collapsing to 404 (`Codex R4 F3`, `Codex R4 F6`).
+    let kind = match grants::claim_kind_checked(&state.core, tid, aid, Capability::Ssh, &grant_id)
+        .await
+    {
+        Ok(k) => k,
+        Err(e) => {
+            return Err(ApiError::ServiceUnavailable(format!(
+                "claim validation unavailable during service lease check: {e}"
+            )));
+        }
+    };
     let allowed = kind.is_some();
     if claim.check_only {
-        let live = allowed
-            && meshharbor_mod_fleet::device_invite::stored_service_epoch_current(
-                &state.fleet,
-                aid,
-                "ssh_pending",
-                "grant_id",
-                &grant_id,
+        if !allowed {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        let tenant = match state.tenants.find_by_id(tid).await {
+            Ok(t) => t,
+            Err(DaoError::NotFound) => return Ok(StatusCode::NOT_FOUND.into_response()),
+            Err(e) => {
+                return Err(ApiError::ServiceUnavailable(format!(
+                    "tenant lookup failed during service lease check: {e}"
+                )));
+            }
+        };
+        let agent = match state.fleet.agents.find_live_in_tenant(tid, aid).await {
+            Ok(a) => a,
+            Err(DaoError::NotFound) => return Ok(StatusCode::NOT_FOUND.into_response()),
+            Err(e) => {
+                return Err(ApiError::ServiceUnavailable(format!(
+                    "agent lookup failed during service lease check: {e}"
+                )));
+            }
+        };
+        let policy_live = tenant.deleted_at.is_none()
+            && !tenant.is_archived
+            && tenant.settings.remote_ssh_enabled
+            && agent.ssh_policy.mode != SshMode::Off;
+        if !policy_live {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        let epoch_ok = meshharbor_mod_fleet::device_invite::stored_service_epoch_current(
+            &state.fleet,
+            aid,
+            "ssh_pending",
+            "grant_id",
+            &grant_id,
+        )
+        .await?;
+        if !epoch_ok {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        let rows_affected = if claim.durable {
+            // Renew the backing `management_claims` row for BOTH Managed AND
+            // proof-backed LegacyLocal durable SYSTEM sessions (`Codex R4 F6`).
+            if kind.is_some_and(grants::ClaimKind::has_claim_row) {
+                match grants::extend_ssh_session_if_valid(&state.core, tid, aid, &grant_id, 3600)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(StatusCode::NOT_FOUND.into_response()),
+                    Err(e) => {
+                        return Err(ApiError::ServiceUnavailable(format!(
+                            "claim extension failed during service lease check: {e}"
+                        )));
+                    }
+                }
+            }
+            // Durable SYSTEM PTY renewal: keep `ssh_pending` rolling while the
+            // grant remains authorized and not cancelled (`P1-3`).
+            sqlx::query(
+                "UPDATE ssh_pending SET expires_at = now() + interval '45 seconds'
+                 WHERE tenant_id=$1 AND agent_id=$2 AND grant_id=$3 AND state=$4
+                   AND NOT one_command AND expires_at>now()",
             )
-            .await?
+            .bind(tid)
+            .bind(aid)
+            .bind(&grant_id)
+            .bind(SshPending::CLAIMED)
+            .execute(state.db.pool())
+            .await
+            .map_err(|e| ApiError::ServiceUnavailable(format!("ssh_pending durable renew failed: {e}")))?
+            .rows_affected()
+        } else {
             // Keep the claimed row briefly after the last heartbeat. Never
             // renew a cancelled or expired lease or extend the session budget.
-            && sqlx::query(
+            sqlx::query(
                 "UPDATE ssh_pending SET expires_at=LEAST(
                     now()+interval '30 seconds',
                     to_timestamp(expires_at_ms / 1000.0) + session_secs * interval '1 second')
@@ -3167,8 +4023,10 @@ pub async fn claim_service_grant(
             .bind(SshPending::CLAIMED)
             .execute(state.db.pool())
             .await
-            .is_ok_and(|result| result.rows_affected() == 1);
-        return Ok(if live {
+            .map_err(|e| ApiError::ServiceUnavailable(format!("ssh_pending renew failed: {e}")))?
+            .rows_affected()
+        };
+        return Ok(if rows_affected == 1 {
             StatusCode::NO_CONTENT
         } else {
             StatusCode::NOT_FOUND
@@ -3659,6 +4517,18 @@ pub struct WebSshSessionActionResponse {
     pub session: Option<WebSshSession>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentSshGrantOwnershipWire {
+    #[serde(default)]
+    pub grant_pending: bool,
+    #[serde(default)]
+    pub transport_open: bool,
+    #[serde(default)]
+    pub pending_open: bool,
+    #[serde(default)]
+    pub live_durable_ptys: usize,
+}
+
 /// Wire mirror of `meshharbord`'s `MgmtResponseV2` JSON returned by
 /// `ssh_persist::catalog_ops::handle_server_ssh_mgmt_request`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3674,6 +4544,8 @@ pub struct AgentSshMgmtResponseWire {
     pub warnings: Vec<AgentSshWarningWire>,
     #[serde(default)]
     pub killed_verified: Option<bool>,
+    #[serde(default)]
+    pub grant_status: Option<AgentSshGrantOwnershipWire>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3772,13 +4644,6 @@ impl WebSshMgmtTransport for LiveAgentSshMgmtTransport<'_> {
         principal: Option<&str>,
         op: WebSshMgmtOp,
     ) -> Result<AgentSshMgmtResponseWire, ApiError> {
-        if !self.state.fleet.rc_hub.is_agent_online(agent_id)
-            || self.state.fleet.rc_hub.agent_org(agent_id) != Some(tenant_id)
-        {
-            return Err(ApiError::Conflict(
-                "Target device is offline or not connected to this server".into(),
-            ));
-        }
         if !self.agent_supports_resume {
             return Err(ApiError::BadRequest(
                 "Target device agent does not support durable SSH sessions".into(),
@@ -3792,21 +4657,19 @@ impl WebSshMgmtTransport for LiveAgentSshMgmtTransport<'_> {
                 ("delete_ended", Some(session_id), false, true)
             }
         };
-        let raw = self
-            .state
-            .fleet
-            .rc_hub
-            .ssh_mgmt_on_agent(
-                agent_id,
-                tenant_id,
-                op_name.to_string(),
-                principal.map(str::to_string),
-                session_ref,
-                force,
-                include_exited,
-            )
-            .await
-            .map_err(|err| match err {
+        let raw = meshharbor_mod_fleet::ctrl::dispatch_ssh_mgmt_cluster(
+            &self.state.fleet,
+            agent_id,
+            tenant_id,
+            op_name.to_string(),
+            principal.map(str::to_string),
+            session_ref,
+            force,
+            include_exited,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map_err(|err| match err {
                 meshharbor_remote_control::error::Error::AgentOffline(_) => ApiError::Conflict(
                     "Target device is offline or not connected to this server".into(),
                 ),
@@ -5716,6 +6579,7 @@ mod service_route_tests {
                         session: None,
                         warnings: self.warnings.clone(),
                         killed_verified: None,
+                        grant_status: None,
                     })
                 }
                 WebSshMgmtOp::Detach { session_id } => {

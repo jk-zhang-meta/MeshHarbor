@@ -28,6 +28,10 @@ const PUBLIC_INGRESS_ALLOWED_USERS_SQL: &str =
     include_str!("../migrations/0011_public_ingress_allowed_users.sql");
 const VPN_FABRIC_OVERRIDES_SQL: &str =
     include_str!("../migrations/0012_vpn_fabric_overrides.sql");
+const DEVICE_INVITES_STAGED_AGENT_IDX_SQL: &str =
+    include_str!("../migrations/0013_device_invites_staged_agent_idx.sql");
+const SSH_ACTIVE_LEASES_SQL: &str =
+    include_str!("../migrations/0014_ssh_active_leases.sql");
 
 /// Single-block invariant index name toggled by [`Database::ensure_multi_block_index`].
 pub const OVERLAY_BLOCKS_SINGLE_ASSIGNED_INDEX: &str = "uq_overlay_blocks_single_assigned";
@@ -389,6 +393,22 @@ impl Database {
                 let res = match res {
                     Ok(_) => {
                         sqlx::raw_sql(VPN_FABRIC_OVERRIDES_SQL)
+                            .execute(&mut *conn)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                let res = match res {
+                    Ok(_) => {
+                        sqlx::raw_sql(DEVICE_INVITES_STAGED_AGENT_IDX_SQL)
+                            .execute(&mut *conn)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                let res = match res {
+                    Ok(_) => {
+                        sqlx::raw_sql(SSH_ACTIVE_LEASES_SQL)
                             .execute(&mut *conn)
                             .await
                     }

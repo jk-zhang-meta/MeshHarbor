@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import type { ReactNode } from 'react'
+import { useRef, type ReactNode } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 import { cn } from '@/lib/cn'
@@ -30,6 +30,17 @@ export function Drawer({
   testId,
   className,
 }: DrawerProps) {
+  // Capture the opener synchronously on false -> true transition so controlled
+  // Drawers without a Radix Dialog.Trigger still restore focus on Escape (`Codex R4 F10`).
+  const openerRef = useRef<HTMLElement | null>(null)
+  const wasOpenRef = useRef(false)
+  if (open && !wasOpenRef.current) {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      openerRef.current = document.activeElement
+    }
+  }
+  wasOpenRef.current = open
+
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
@@ -37,6 +48,14 @@ export function Drawer({
         <DialogPrimitive.Content
           data-testid={testId}
           aria-describedby={undefined}
+          onCloseAutoFocus={(e) => {
+            const target = openerRef.current
+            openerRef.current = null
+            if (target && target.isConnected) {
+              e.preventDefault()
+              target.focus()
+            }
+          }}
           style={{ width }}
           className={cn(
             'fixed inset-y-0 right-0 z-50 flex max-w-[92vw] flex-col',

@@ -107,30 +107,52 @@ pub async fn revalidate_trusted_superadmin(core: &Core, actor: ObjectId) -> bool
     .unwrap_or(false)
 }
 
-async fn manager(
+async fn manager_checked(
     core: &Core,
     home: ObjectId,
     actor: ObjectId,
     source: Option<ObjectId>,
-) -> Option<(ObjectId, i64)> {
-    let (revision, policy) = load(core, home).await.ok()??;
+) -> Result<Option<(ObjectId, i64)>, ApiError> {
+    let Some((revision, policy)) = load(core, home).await? else {
+        return Ok(None);
+    };
     let device = match source {
         Some(id) => id,
-        None => pairing::resolve(core, home, actor, revision).await?.0,
+        None => match pairing::resolve_checked(core, home, actor, revision).await? {
+            Some((id, _)) => id,
+            None => return Ok(None),
+        },
     };
     if !domain::pinned(core, home, actor, device)
         || !policy.can_pair(actor, device)
         || !policy
             .decide(actor, device, None, revision, |_, _| {})
             .allows(Capability::Manage)
-        || !live_source(core, home, actor, device).await
+        || !live_source_checked(core, home, actor, device).await?
     {
-        return None;
+        return Ok(None);
     }
-    let valid = sqlx::query_scalar::<_,bool>(
-        "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL AND NOT is_archived)"
-    ).bind(home).bind(actor).fetch_one(core.db.pool()).await.ok()?;
-    valid.then_some((device, revision))
+    let valid = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL AND NOT is_archived)",
+    )
+    .bind(home)
+    .bind(actor)
+    .fetch_one(core.db.pool())
+    .await
+    .map_err(unavailable)?;
+    Ok(valid.then_some((device, revision)))
+}
+
+async fn manager(
+    core: &Core,
+    home: ObjectId,
+    actor: ObjectId,
+    source: Option<ObjectId>,
+) -> Option<(ObjectId, i64)> {
+    manager_checked(core, home, actor, source)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Deployment binding used to identify the operator in an enrollment offer.
@@ -170,13 +192,13 @@ pub async fn status(core: &Core, actor: ObjectId) -> Result<Status, ApiError> {
         }
         return Ok(status);
     }
-    let Some((device, revision)) = manager(core, home, actor, None).await else {
+    let Some((device, revision)) = manager_checked(core, home, actor, None).await? else {
         return Ok(status);
     };
     status.paired = true;
     if let Some(key) = current_record(home)
         && let Some((confirmed, expires)) =
-            pairing::resolve_digest(core, home, actor, revision, key).await
+            pairing::resolve_digest_checked(core, home, actor, revision, key).await?
         && device == confirmed
         && expires > chrono::Utc::now().timestamp()
     {
@@ -276,11 +298,22 @@ pub fn selected() -> bool {
     current_browser().is_some_and(|p| p.2.is_some())
 }
 
-pub async fn still_active(core: &Core, actor: ObjectId) -> bool {
+pub async fn still_active_checked(core: &Core, actor: ObjectId) -> Result<bool, ApiError> {
     if is_trusted_workspace_for(core, actor) {
-        return true;
+        return Ok(true);
     }
-    active_for(actor) && status(core, actor).await.is_ok_and(|s| s.active)
+    if !active_for(actor) {
+        return Ok(false);
+    }
+    match status(core, actor).await {
+        Ok(s) => Ok(s.active),
+        Err(ApiError::Forbidden(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub async fn still_active(core: &Core, actor: ObjectId) -> bool {
+    still_active_checked(core, actor).await.unwrap_or(false)
 }
 
 /// Live watchdog check for long-lived WebSocket connections: validates both
@@ -322,41 +355,58 @@ pub(super) fn claim(tid: ObjectId) -> Option<String> {
     }
 }
 
-pub(super) async fn restore(
+pub(super) async fn restore_checked(
     core: &Core,
     home: ObjectId,
     actor: ObjectId,
     value: String,
-) -> Option<BrowserProof> {
+) -> Result<Option<BrowserProof>, ApiError> {
     if value == TRUSTED_WORKSPACE_CLAIM {
-        core.settings.auth.active_trusted_platform_proxy_secret()?;
-        let admin_home = domain::administrator(core, actor).ok()??;
-        if admin_home != home {
-            return None;
+        if core
+            .settings
+            .auth
+            .active_trusted_platform_proxy_secret()
+            .is_none()
+        {
+            return Ok(None);
         }
-        return Some(BrowserProof(
+        let admin_home = match domain::administrator(core, actor) {
+            Ok(Some(h)) => h,
+            Ok(None) | Err(ApiError::Forbidden(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if admin_home != home {
+            return Ok(None);
+        }
+        return Ok(Some(BrowserProof(
             Arc::new(BTreeMap::new()),
             None,
             Some((actor, chrono::Utc::now().timestamp() + 60)),
             true,
-        ));
+        )));
     }
     if let Some(rest) = value.strip_prefix("platform:") {
-        let (base, second) = rest.split_once(':')?;
+        let Some((base, second)) = rest.split_once(':') else {
+            return Ok(None);
+        };
         let proof = BrowserProof(
             Arc::new([(home, base.to_string())].into()),
             Some(second.to_string()),
             None,
             false,
         );
-        activate(core, actor, Some(proof)).await.ok()
+        match activate(core, actor, Some(proof)).await {
+            Ok(p) => Ok(Some(p)),
+            Err(ApiError::Forbidden(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     } else {
-        Some(BrowserProof(
+        Ok(Some(BrowserProof(
             Arc::new([(home, value)].into()),
             None,
             None,
             false,
-        ))
+        )))
     }
 }
 

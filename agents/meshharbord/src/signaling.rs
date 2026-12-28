@@ -3210,6 +3210,14 @@ async fn connect_once(
                 .map(|sup| sup.attach_ws_sink(outbound_tx.clone()))
         })
         .flatten();
+    // Org-Relay backbone bridge outcome reporting (BUG-03 / Codex R1 #5, P2-7).
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    let _relay_outcome_sink_guard = (ctx.is_primary && !ctx.unenrolled).then(|| {
+        crate::relay_server::attach_ws_sink(
+            meshharbor_id::ObjectId::parse_str(&cfg.agent_id).ok(),
+            outbound_tx.clone(),
+        )
+    });
     // FR-139 — GPU telemetry & host-load reporting belong strictly to the
     // primary organization (data is host-global; secondary orgs must neither
     // read host Linux usernames/processes nor inject desktop tray alerts).

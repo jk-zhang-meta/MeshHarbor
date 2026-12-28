@@ -46,27 +46,27 @@ pub const LOCK_HOST_FAMILY_AGENTS_SQL: &str = "\
 
 /// Active/pending `device_invites` exposure predicate evaluated across a
 /// host family (reused both outside and inside `FOR UPDATE` transactions).
+/// Uses indexed candidate selection across `agent_id`, `staged_agent_id`, and
+/// the GIN `jsonb_path_ops` index on `hosts` instead of expanding every row's JSON.
 pub const ACTIVE_INVITE_EXPOSURE_SQL: &str = "\
+    WITH candidate_invites AS ( \
+        SELECT id FROM device_invites WHERE agent_id = ANY($1) \
+        UNION \
+        SELECT id FROM device_invites WHERE staged_agent_id = ANY($1) \
+        UNION \
+        SELECT di.id \
+        FROM unnest($1::text[]) AS a(agent_id) \
+        JOIN device_invites di \
+          ON di.hosts @> jsonb_build_array(jsonb_build_object('agent_id', a.agent_id)) \
+    ) \
     SELECT EXISTS( \
         SELECT 1 \
-        FROM device_invites \
-        WHERE ( \
-            agent_id = ANY($1) \
-            OR staged_agent_id = ANY($1) \
-            OR EXISTS ( \
-                SELECT 1 \
-                FROM jsonb_array_elements( \
-                    CASE WHEN jsonb_typeof(hosts) = 'array' THEN hosts ELSE '[]'::jsonb END \
-                ) AS h \
-                WHERE h->>'agent_id' = ANY($1) \
-            ) \
-        ) \
-        AND ( \
-            (state <> 'ended' AND access_until > $2) \
-            OR revocation_pending = TRUE \
-            OR activation_pending = TRUE \
-            OR removal_pending = TRUE \
-        ) \
+        FROM candidate_invites c \
+        JOIN device_invites di ON di.id = c.id \
+        WHERE (di.state <> 'ended' AND di.access_until > $2) \
+           OR di.revocation_pending = TRUE \
+           OR di.activation_pending = TRUE \
+           OR di.removal_pending = TRUE \
     )";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +242,7 @@ async fn collect_host_family_agent_ids_on(
                 "SELECT id \
                  FROM agents \
                  WHERE machine_id = ANY($1) \
+                   AND machine_id <> '' \
                    AND deleted_at IS NULL \
                    AND NOT is_guest \
                  ORDER BY id ASC \
@@ -264,19 +265,22 @@ async fn collect_host_family_agent_ids_on(
         }
 
         // 2. Enrollments linked through `device_invites` (`agent_id`, `staged_agent_id`, `hosts`).
+        // Intentionally traverses historical links (no active-only filter) using indexed candidates.
         let invite_rows = sqlx::query(
-            "SELECT agent_id, staged_agent_id, hosts \
-             FROM device_invites \
-             WHERE agent_id = ANY($1) \
-                OR staged_agent_id = ANY($1) \
-                OR EXISTS ( \
-                    SELECT 1 \
-                    FROM jsonb_array_elements( \
-                        CASE WHEN jsonb_typeof(hosts) = 'array' THEN hosts ELSE '[]'::jsonb END \
-                    ) AS h \
-                    WHERE h->>'agent_id' = ANY($1) \
-                ) \
-             ORDER BY id ASC \
+            "WITH candidate_invites AS ( \
+                 SELECT id FROM device_invites WHERE agent_id = ANY($1) \
+                 UNION \
+                 SELECT id FROM device_invites WHERE staged_agent_id = ANY($1) \
+                 UNION \
+                 SELECT di.id \
+                 FROM unnest($1::text[]) AS a(agent_id) \
+                 JOIN device_invites di \
+                   ON di.hosts @> jsonb_build_array(jsonb_build_object('agent_id', a.agent_id)) \
+             ) \
+             SELECT di.agent_id, di.staged_agent_id, di.hosts \
+             FROM candidate_invites c \
+             JOIN device_invites di ON di.id = c.id \
+             ORDER BY di.id ASC \
              LIMIT $2",
         )
         .bind(&batch)
@@ -333,7 +337,7 @@ async fn collect_host_family_agent_ids_on(
 // a sibling's persisted containment flag has been reconciled.
 const EXPOSED_MACHINE_IDS: &str = "
     SELECT DISTINCT s.machine_id FROM agents s
-    WHERE s.machine_id = ANY($1) AND s.deleted_at IS NULL
+    WHERE s.machine_id = ANY($1) AND s.machine_id <> '' AND s.deleted_at IS NULL
     AND (
         (s.external_contained = TRUE AND NOT s.is_guest)
         OR EXISTS (
@@ -573,25 +577,23 @@ pub async fn contained_agents_in_tenant(
     // Live or pending device_invites referencing any agent in this tenant.
     let id_set: HashSet<ObjectId> = all_ids.iter().copied().collect();
     let invite_rows = sqlx::query(
-        "SELECT agent_id, staged_agent_id, hosts \
-         FROM device_invites \
-         WHERE ( \
-             agent_id = ANY($1) \
-             OR staged_agent_id = ANY($1) \
-             OR EXISTS ( \
-                 SELECT 1 \
-                 FROM jsonb_array_elements( \
-                     CASE WHEN jsonb_typeof(hosts) = 'array' THEN hosts ELSE '[]'::jsonb END \
-                 ) AS h \
-                 WHERE h->>'agent_id' = ANY($1) \
-             ) \
+        "WITH candidate_invites AS ( \
+             SELECT id FROM device_invites WHERE agent_id = ANY($1) \
+             UNION \
+             SELECT id FROM device_invites WHERE staged_agent_id = ANY($1) \
+             UNION \
+             SELECT di.id \
+             FROM unnest($1::text[]) AS a(agent_id) \
+             JOIN device_invites di \
+               ON di.hosts @> jsonb_build_array(jsonb_build_object('agent_id', a.agent_id)) \
          ) \
-         AND ( \
-             (state IN ('enrolled', 'redeemed') AND access_until > $2) \
-             OR revocation_pending = TRUE \
-             OR activation_pending = TRUE \
-             OR removal_pending = TRUE \
-         )",
+         SELECT di.agent_id, di.staged_agent_id, di.hosts \
+         FROM candidate_invites c \
+         JOIN device_invites di ON di.id = c.id \
+         WHERE (di.state IN ('enrolled', 'redeemed') AND di.access_until > $2) \
+            OR di.revocation_pending = TRUE \
+            OR di.activation_pending = TRUE \
+            OR di.removal_pending = TRUE",
     )
     .bind(&all_ids)
     .bind(now)
@@ -1991,14 +1993,17 @@ mod tests {
         assert!(LOCK_HOST_FAMILY_AGENTS_SQL.contains("ORDER BY id ASC FOR UPDATE"));
 
         // Active-invite check evaluated under the transaction lock covers
-        // agent_id, staged_agent_id, JSONB hosts, expiry, and pending flags.
+        // agent_id, staged_agent_id, indexed JSONB hosts containment, expiry, and pending flags.
         assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("agent_id = ANY($1)"));
         assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("staged_agent_id = ANY($1)"));
-        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("h->>'agent_id' = ANY($1)"));
-        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("state <> 'ended' AND access_until > $2"));
-        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("revocation_pending = TRUE"));
-        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("activation_pending = TRUE"));
-        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("removal_pending = TRUE"));
+        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains(
+            "di.hosts @> jsonb_build_array(jsonb_build_object('agent_id', a.agent_id))"
+        ));
+        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("di.state <> 'ended' AND di.access_until > $2"));
+        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("di.revocation_pending = TRUE"));
+        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("di.activation_pending = TRUE"));
+        assert!(ACTIVE_INVITE_EXPOSURE_SQL.contains("di.removal_pending = TRUE"));
+        assert!(EXPOSED_MACHINE_IDS.contains("s.machine_id <> ''"));
     }
 
     #[test]

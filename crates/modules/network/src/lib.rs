@@ -491,6 +491,8 @@ impl Module for NetworkState {
         org_relay::spawn_denial_audit_flusher(state.clone());
         // Single process-wide 5s batched DERP reconciler (replaces per-socket watchdogs).
         derp::spawn_derp_reconciler(state.clone());
+        // Restore persisted SSH active/revoking leases across server restarts (`P1-5`).
+        routes::agent_ssh::spawn_ssh_lease_recovery(state.clone());
 
         // Unified Smart Mesh VPN — wire cross-pod Redis `vpn_sync` applier into Hub.
         let (vpn_sync_tx, vpn_sync_rx) = mpsc::channel::<serde_json::Value>(256);

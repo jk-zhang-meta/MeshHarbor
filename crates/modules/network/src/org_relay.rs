@@ -1400,6 +1400,10 @@ pub struct OrgRelayState {
     bound_upgrade_considered: DashMap<String, Instant>,
     // Conservative generation for membership/policy decisions spanning async IO.
     eligibility_epoch: AtomicU64,
+    // Dedicated policy/reconnect generation for `carrier_refused_edges` that is
+    // NEVER bumped by `revoke_matching_sync()`, so revoking a session after
+    // recording a carrier refusal never invalidates that refusal (`Codex R3 #6`).
+    carrier_policy_epoch: AtomicU64,
     /// Nodes whose control connection closed without a graceful leave, and
     /// the sessions they held at that moment ([`connection_lost`]).
     pending_leaves: DashMap<ObjectId, PendingLeave>,
@@ -1415,7 +1419,17 @@ pub struct OrgRelayState {
     /// `PeerRelayAuditDao::insert_batch` every 15 s, on audit read, and on
     /// graceful shutdown. Synchronous/fail-closed mint audits bypass this buffer.
     denial_audit_buffer: std::sync::Mutex<Vec<PeerRelayAuditEvent>>,
+    /// Directed `(source_node_id, target_node_id, canonical_endpoint)` backbone
+    /// edges reported authoritatively refused by the source relay's local carrier
+    /// routing policy (`BUG-03` / Codex R1 #5, #6). Bound to `eligibility_epoch`
+    /// + bounded TTL so any policy/route change restores eligibility immediately.
+    carrier_refused_edges: DashMap<(ObjectId, ObjectId, String), (u64, Instant)>,
 }
+
+/// TTL for temporary directed-edge ineligibility after an authoritative
+/// `CarrierPolicyRefused` report from the source relay (cleared earlier on any
+/// `eligibility_epoch` bump).
+const CARRIER_REFUSED_EDGE_TTL: Duration = Duration::from_secs(180);
 
 /// Outcome of an ORG-relay mint attempt from [`maybe_mint`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1475,8 +1489,15 @@ impl OrgRelayState {
     pub(crate) fn invalidate_eligibility(&self) {
         self.eligibility_epoch.fetch_add(1, Ordering::AcqRel);
     }
+    pub(crate) fn invalidate_carrier_policy_epoch(&self) {
+        self.carrier_policy_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    pub(crate) fn carrier_policy_generation(&self) -> u64 {
+        self.carrier_policy_epoch.load(Ordering::Acquire)
+    }
     pub fn bump_eligibility_generation(&self) {
         self.invalidate_eligibility();
+        self.invalidate_carrier_policy_epoch();
     }
     pub(crate) fn relay_port_of(&self, node_id: ObjectId) -> Option<u16> {
         self.join_extras.get(&node_id).and_then(|e| e.relay_port)
@@ -1542,6 +1563,7 @@ impl OrgRelayState {
     /// Bind `agent_id`'s live connection; returns the one it displaced.
     pub fn bind_live_conn(&self, agent_id: ObjectId, conn_id: &str) -> Option<String> {
         self.invalidate_eligibility();
+        self.invalidate_carrier_policy_epoch();
         let previous = match self.live_conns.entry(agent_id) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
                 let old = entry.insert(LiveConnection {
@@ -1702,6 +1724,7 @@ impl OrgRelayState {
 
     pub fn forget_node(&self, node_id: ObjectId) {
         self.invalidate_eligibility();
+        self.invalidate_carrier_policy_epoch();
         self.join_extras.remove(&node_id);
         let mut claims = self.kwg_claims.write().unwrap_or_else(|e| e.into_inner());
         if let Some((_, (old_net, old_adv))) = self.kwg_adverts.remove(&node_id)
@@ -2001,6 +2024,86 @@ impl OrgRelayState {
             }
             None => false,
         }
+    }
+
+    pub fn record_carrier_refused_edge(
+        &self,
+        source_node_id: ObjectId,
+        target_node_id: ObjectId,
+        canonical_endpoint: String,
+        now: Instant,
+    ) {
+        let epoch = self.carrier_policy_generation();
+        if self.carrier_refused_edges.len() >= MAX_PAIR_RELAY_MARKS {
+            self.carrier_refused_edges
+                .retain(|_, (g, until)| *g == epoch && *until > now);
+        }
+        self.carrier_refused_edges.insert(
+            (source_node_id, target_node_id, canonical_endpoint),
+            (epoch, now + CARRIER_REFUSED_EDGE_TTL),
+        );
+    }
+
+    pub fn is_carrier_refused_edge(
+        &self,
+        source_node_id: ObjectId,
+        target_node_id: ObjectId,
+        endpoint: &str,
+        now: Instant,
+    ) -> bool {
+        let canonical = endpoint
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .map(|sa| std::net::SocketAddr::new(sa.ip().to_canonical(), sa.port()).to_string())
+            .unwrap_or_else(|_| endpoint.trim().to_string());
+        let key = (source_node_id, target_node_id, canonical);
+        let epoch = self.carrier_policy_generation();
+        match self.carrier_refused_edges.get(&key).map(|e| *e) {
+            Some((g, until)) if g == epoch && until > now => true,
+            Some(_) => {
+                self.carrier_refused_edges
+                    .remove_if(&key, |_, (g, until)| *g != epoch || *until <= now);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn clear_carrier_refused_edges_for_source_endpoint(
+        &self,
+        source_node_id: ObjectId,
+        endpoint: &str,
+    ) -> usize {
+        let canonical = endpoint
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .map(|sa| std::net::SocketAddr::new(sa.ip().to_canonical(), sa.port()).to_string())
+            .unwrap_or_else(|_| endpoint.trim().to_string());
+        let mut removed = 0usize;
+        self.carrier_refused_edges.retain(|(src, _, ep), _| {
+            let drop_it = *src == source_node_id && ep == &canonical;
+            if drop_it {
+                removed += 1;
+            }
+            !drop_it
+        });
+        removed
+    }
+
+    pub fn session_uses_carrier_refused_edge(
+        &self,
+        session: &OrgRelaySession,
+        now: Instant,
+    ) -> bool {
+        let mut prev_node = session.relay.node_id;
+        for hop in &session.hops {
+            if self.is_carrier_refused_edge(prev_node, hop.relay.node_id, &hop.private_endpoint, now)
+            {
+                return true;
+            }
+            prev_node = hop.relay.node_id;
+        }
+        false
     }
 
     pub fn is_unbound_demoted(
@@ -5180,7 +5283,11 @@ async fn mint_line(
     let mut delivery = None;
     let mut epoch_stale = false;
     let current = match trial::claim_mint(&state.org_relay, &mut session, |allocated| {
-        if plan_epoch != state.org_relay.eligibility_generation() {
+        if plan_epoch != state.org_relay.eligibility_generation()
+            || state
+                .org_relay
+                .session_uses_carrier_refused_edge(allocated, Instant::now())
+        {
             epoch_stale = true;
             return false;
         }
@@ -7911,6 +8018,226 @@ pub async fn handle_relay_probe(
     }
 }
 
+/// `rc:overlay.relay_bridge_outcome` — authenticated refusal/failure report from
+/// the source relay agent for a server-minted backbone bridge (`BUG-03` / Codex R1 #5, #6).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_relay_bridge_outcome(
+    state: &NetworkState,
+    ident: NodeIdentity,
+    connection_id: &str,
+    trial_id: ObjectId,
+    generation: u64,
+    source_agent_id: ObjectId,
+    target_agent_id: ObjectId,
+    remote_endpoint: String,
+    reason: meshharbor_remote_control::signaling::RelayBridgeOutcomeReason,
+) {
+    use meshharbor_remote_control::signaling::RelayBridgeOutcomeReason;
+
+    // 1. Reporter must be the exact authenticated source relay agent on its live WS.
+    let NodeIdentity::Agent(reporting_agent_id) = ident else {
+        return;
+    };
+    if reporting_agent_id != source_agent_id {
+        return;
+    }
+    let Some(live_conn) = state.org_relay.live_conns.get(&reporting_agent_id) else {
+        return;
+    };
+    if live_conn.id != connection_id {
+        return;
+    }
+    drop(live_conn);
+
+    // 2. Reported destination must be a canonical real (non-loopback) socket address.
+    let Ok(raw_sa) = remote_endpoint.trim().parse::<std::net::SocketAddr>() else {
+        return;
+    };
+    let canonical_sa = std::net::SocketAddr::new(raw_sa.ip().to_canonical(), raw_sa.port());
+    if canonical_sa.ip().is_loopback() || canonical_sa.ip().is_unspecified() {
+        return;
+    }
+    let canonical_ep = canonical_sa.to_string();
+
+    let Some(source_node) = current_node(state, ident).await else {
+        return;
+    };
+    let Some(source_node_id) = source_node.id else {
+        return;
+    };
+    let tenant_id = source_node.tenant_id;
+
+    // Re-verify live connection ownership AFTER async node lookup (`P2-5`).
+    let conn_still_current = state
+        .org_relay
+        .live_conns
+        .get(&reporting_agent_id)
+        .is_some_and(|c| c.id == connection_id);
+    if !conn_still_current {
+        return;
+    }
+
+    // Source-scoped managed route recovery (`P2-7`): a relay may clear ONLY its
+    // own previously self-reported carrier refusals for `canonical_ep`.
+    if matches!(reason, RelayBridgeOutcomeReason::CarrierRouteRecovered) {
+        let cleared = state
+            .org_relay
+            .clear_carrier_refused_edges_for_source_endpoint(source_node_id, &canonical_ep);
+        if cleared > 0 {
+            info!(
+                reporter = %source_node_id,
+                endpoint = %canonical_ep,
+                cleared,
+                "org-relay: source relay reconciled managed fabricd route; cleared carrier refusal"
+            );
+        }
+        return;
+    }
+
+    // 3. Authorize strictly against an EXACT active issued bridge attempt.
+    //    Bridge generation MUST match the PREDECESSOR's generation (same contract as
+    //    `hop_revocations()`, `P1-6`), with exact `(trial_id, bridge_gen, source, target, ep)`
+    //    provenance (`P2-5`).
+    let mut matched_target_node_id: Option<ObjectId> = None;
+    let mut stale_generation = false;
+    for entry in state.org_relay.sessions.iter() {
+        let s = entry.value();
+        if s.tenant_id != tenant_id {
+            continue;
+        }
+        for (i, hop) in s.hops.iter().enumerate() {
+            if hop.bridge_id != trial_id {
+                continue;
+            }
+            let (prev_node, prev_agent, expected_bridge_gen) = if i == 0 {
+                (s.relay.node_id, s.relay_agent_id, s.generation)
+            } else {
+                (
+                    s.hops[i - 1].relay.node_id,
+                    s.hops[i - 1].relay_agent_id,
+                    s.hops[i - 1].generation,
+                )
+            };
+            let hop_ep = hop
+                .private_endpoint
+                .trim()
+                .parse::<std::net::SocketAddr>()
+                .map(|sa| {
+                    std::net::SocketAddr::new(sa.ip().to_canonical(), sa.port()).to_string()
+                })
+                .unwrap_or_else(|_| hop.private_endpoint.trim().to_string());
+            if generation != expected_bridge_gen {
+                stale_generation = true;
+            } else if prev_node == source_node_id
+                && prev_agent == source_agent_id
+                && hop.relay_agent_id == target_agent_id
+                && hop_ep == canonical_ep
+            {
+                matched_target_node_id = Some(hop.relay.node_id);
+            }
+        }
+    }
+    if stale_generation && matched_target_node_id.is_none() {
+        debug!(
+            reporter = %source_node_id,
+            %trial_id,
+            generation,
+            "org-relay: ignoring stale or mismatched-generation relay bridge outcome report"
+        );
+        return;
+    }
+    let Some(target_node_id) = matched_target_node_id else {
+        debug!(
+            reporter = %source_node_id,
+            %trial_id,
+            %target_agent_id,
+            endpoint = %canonical_ep,
+            ?reason,
+            "org-relay: dropping unauthorized or retired relay bridge outcome report"
+        );
+        return;
+    };
+
+    // Final ownership check immediately prior to mutating shared routing state (`P2-5`).
+    if !state
+        .org_relay
+        .live_conns
+        .get(&reporting_agent_id)
+        .is_some_and(|c| c.id == connection_id)
+    {
+        return;
+    }
+
+    match reason {
+        RelayBridgeOutcomeReason::CarrierPolicyRefused => {
+            state.org_relay.record_carrier_refused_edge(
+                source_node_id,
+                target_node_id,
+                canonical_ep.clone(),
+                Instant::now(),
+            );
+            let revoked = revoke_where(state, "backbone_carrier_refused", |s| {
+                if s.tenant_id != tenant_id {
+                    return false;
+                }
+                let mut prev = s.relay.node_id;
+                s.hops.iter().any(|hop| {
+                    let hop_ep = hop
+                        .private_endpoint
+                        .trim()
+                        .parse::<std::net::SocketAddr>()
+                        .map(|sa| {
+                            std::net::SocketAddr::new(sa.ip().to_canonical(), sa.port()).to_string()
+                        })
+                        .unwrap_or_else(|_| hop.private_endpoint.trim().to_string());
+                    let rides = prev == source_node_id
+                        && hop.relay.node_id == target_node_id
+                        && hop_ep == canonical_ep;
+                    prev = hop.relay.node_id;
+                    rides
+                })
+            })
+            .await;
+            info!(
+                reporter = %source_node_id,
+                target = %target_node_id,
+                endpoint = %canonical_ep,
+                revoked,
+                "org-relay: source relay reported carrier-policy bridge refusal; marked directed edge ineligible for current epoch"
+            );
+        }
+        RelayBridgeOutcomeReason::GrantRefused
+        | RelayBridgeOutcomeReason::StaleManagedRoute
+        | RelayBridgeOutcomeReason::LocalResourceFailed => {
+            // Do NOT globally demote a healthy shared endpoint on a single-grant or
+            // transient local failure; retire only the exact matching attempt using
+            // the predecessor's bridge generation (`P1-6`).
+            let revoked = revoke_where(state, "backbone_bridge_failed", |s| {
+                s.tenant_id == tenant_id
+                    && s.hops.iter().enumerate().any(|(i, hop)| {
+                        let expected_bridge_gen = if i == 0 {
+                            s.generation
+                        } else {
+                            s.hops[i - 1].generation
+                        };
+                        hop.bridge_id == trial_id && expected_bridge_gen == generation
+                    })
+            })
+            .await;
+            debug!(
+                reporter = %source_node_id,
+                target = %target_node_id,
+                %trial_id,
+                generation,
+                ?reason,
+                revoked,
+                "org-relay: single-grant backbone bridge failure handled without global edge demotion"
+            );
+        }
+        RelayBridgeOutcomeReason::CarrierRouteRecovered => unreachable!(),
+    }
+}
+
 /// The live session a member's loss report names: the reporter's own pair
 /// with `peer`, under the VNI it rides. `None` for anything else (a stale
 /// VNI, a session it is not a member of), and the report is dropped.
@@ -9105,5 +9432,139 @@ mod discovery_traversal_tests {
         assert_eq!(state.kwg_advert(net_a, node1), None);
         assert!(state.set_kwg_advert(net_a, node2, Some(adv2.clone())));
         assert_eq!(state.kwg_advert(net_a, node2), Some(adv2));
+    }
+
+    #[test]
+    fn carrier_refused_edge_is_directed_canonical_and_recovers_on_epoch_bump_or_source_recovery() {
+        let state = OrgRelayState::new();
+        let src = ObjectId::new();
+        let dst = ObjectId::new();
+        let other_src = ObjectId::new();
+        let now = Instant::now();
+        state.record_carrier_refused_edge(src, dst, "212.23.196.113:3478".into(), now);
+        state.record_carrier_refused_edge(other_src, dst, "212.23.196.113:3478".into(), now);
+        assert!(state.is_carrier_refused_edge(src, dst, "212.23.196.113:3478", now));
+        assert!(state.is_carrier_refused_edge(src, dst, "[::ffff:212.23.196.113]:3478", now));
+        // Reverse direction and other endpoints stay eligible!
+        assert!(!state.is_carrier_refused_edge(dst, src, "212.23.196.113:3478", now));
+        assert!(!state.is_carrier_refused_edge(src, dst, "212.23.196.114:3478", now));
+
+        // Source-scoped managed route recovery clears ONLY `src`'s refusal (`P2-7`).
+        assert_eq!(
+            state.clear_carrier_refused_edges_for_source_endpoint(src, "212.23.196.113:3478"),
+            1
+        );
+        assert!(!state.is_carrier_refused_edge(src, dst, "212.23.196.113:3478", now));
+        assert!(state.is_carrier_refused_edge(other_src, dst, "212.23.196.113:3478", now));
+
+        // Session revocation bumps `eligibility_epoch` ONLY and MUST preserve
+        // recorded carrier refusals so the next mint cannot re-pick the refused edge (`Codex R3 #6`)!
+        state.invalidate_eligibility();
+        assert!(state.is_carrier_refused_edge(other_src, dst, "212.23.196.113:3478", now));
+
+        // Policy/reconnect change bumps `carrier_policy_epoch` -> immediate recovery!
+        state.bump_eligibility_generation();
+        assert!(!state.is_carrier_refused_edge(other_src, dst, "212.23.196.113:3478", now));
+    }
+
+    #[test]
+    fn bridge_generation_matches_predecessor_for_two_and_three_relay_lines_and_claim_checks_refusal() {
+        let state = OrgRelayState::new();
+        let r0_node = ObjectId::new();
+        let r1_node = ObjectId::new();
+        let r2_node = ObjectId::new();
+        let r0_agent = ObjectId::new();
+        let r1_agent = ObjectId::new();
+        let r2_agent = ObjectId::new();
+        let bridge_01 = ObjectId::new();
+        let bridge_12 = ObjectId::new();
+        let m0 = ObjectId::new();
+        let m1 = ObjectId::new();
+        let now = Instant::now();
+
+        let session = OrgRelaySession {
+            tenant_id: ObjectId::new(),
+            pair_key: pair_key(m0, m1),
+            vni: 1001,
+            generation: 100, // predecessor gen for bridge_01!
+            relay: SessionParty {
+                node_id: r0_node,
+                node_ref: NodeRef::Agent { agent_id: r0_agent },
+            },
+            relay_agent_id: r0_agent,
+            implicit: false,
+            members: [
+                SessionMember {
+                    party: SessionParty {
+                        node_id: m0,
+                        node_ref: NodeRef::Agent { agent_id: ObjectId::new() },
+                    },
+                    wg_public_key: "pk0".into(),
+                    bind_secret: "sec0".into(),
+                },
+                SessionMember {
+                    party: SessionParty {
+                        node_id: m1,
+                        node_ref: NodeRef::Agent { agent_id: ObjectId::new() },
+                    },
+                    wg_public_key: "pk1".into(),
+                    bind_secret: "sec1".into(),
+                },
+            ],
+            relay_port: 3478,
+            endpoints: vec!["198.51.100.1:3478".into()],
+            expires_at: now + Duration::from_secs(300),
+            bind_by: now + Duration::from_secs(30),
+            hops: vec![
+                LineLeg {
+                    relay: SessionParty {
+                        node_id: r1_node,
+                        node_ref: NodeRef::Agent { agent_id: r1_agent },
+                    },
+                    relay_agent_id: r1_agent,
+                    vni: 1002,
+                    generation: 200, // target gen for bridge_01, predecessor gen for bridge_12!
+                    relay_port: 3478,
+                    endpoints: vec!["198.51.100.2:3478".into()],
+                    private_endpoint: "198.51.100.2:3478".into(),
+                    requires_cross_border_approval: true,
+                    bridge_id: bridge_01,
+                    bridge_secrets: ["b0".into(), "b1".into()],
+                },
+                LineLeg {
+                    relay: SessionParty {
+                        node_id: r2_node,
+                        node_ref: NodeRef::Agent { agent_id: r2_agent },
+                    },
+                    relay_agent_id: r2_agent,
+                    vni: 1003,
+                    generation: 300, // target gen for bridge_12!
+                    relay_port: 3478,
+                    endpoints: vec!["198.51.100.3:3478".into()],
+                    private_endpoint: "198.51.100.3:3478".into(),
+                    requires_cross_border_approval: true,
+                    bridge_id: bridge_12,
+                    bridge_secrets: ["b2".into(), "b3".into()],
+                },
+            ],
+        };
+
+        // Verify `hop_revocations()` contract matches predecessor generations 100 and 200 (`P1-6`).
+        let revokes = session.hop_revocations();
+        let bridge_revokes: Vec<(ObjectId, u64)> = revokes
+            .into_iter()
+            .filter_map(|(_, msg)| match msg {
+                ServerMsg::OverlayRelayBridgeRevoke { trial_id, generation } => {
+                    Some((trial_id, generation))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bridge_revokes, vec![(bridge_01, 100), (bridge_12, 200)]);
+
+        // Verify `session_uses_carrier_refused_edge()` catches refusal on hop 2 at claim time (`P2-8`).
+        assert!(!state.session_uses_carrier_refused_edge(&session, now));
+        state.record_carrier_refused_edge(r1_node, r2_node, "198.51.100.3:3478".into(), now);
+        assert!(state.session_uses_carrier_refused_edge(&session, now));
     }
 }
