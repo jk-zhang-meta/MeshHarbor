@@ -367,15 +367,15 @@ export function ToastProvider({ children }: ToastProviderProps) {
             key={item.id}
             role={item.tone === 'error' ? 'alert' : 'status'}
             className={cn(
-              'pointer-events-auto mh-fade-in flex items-center gap-2.5 rounded-[12px] border px-3.5 py-2.5',
+              'pointer-events-auto mh-fade-in flex max-w-full items-center gap-2.5 rounded-[12px] border px-3.5 py-2.5',
               '[border-color:var(--mh-border-strong)] [background:var(--mh-surface)] [box-shadow:var(--mh-overlay-shadow)]',
               'text-[12.5px] font-medium [color:var(--mh-ink)]',
             )}
           >
-            <span className={TOAST_ICON_COLOR[item.tone]}>
+            <span className={cn('shrink-0', TOAST_ICON_COLOR[item.tone])}>
               <ToneIcon tone={item.tone} />
             </span>
-            <span className="leading-snug">{item.message}</span>
+            <span className="min-w-0 break-words leading-snug">{item.message}</span>
             <button
               type="button"
               onClick={() => dismiss(item.id)}

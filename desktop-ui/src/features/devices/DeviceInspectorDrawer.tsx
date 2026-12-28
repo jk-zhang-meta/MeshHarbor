@@ -825,8 +825,11 @@ export function DeviceInspectorDrawer({
                   title={tr('组网 IP', 'Mesh IP')}
                 >
                   {overlayIp ? (
-                    <div className="flex items-center gap-1.5">
-                      <span className="mh-mono text-[12.5px] font-medium [color:var(--mh-ink)]">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        title={overlayIp}
+                        className="mh-mono max-w-[230px] truncate text-[12.5px] font-medium [color:var(--mh-ink)]"
+                      >
                         {overlayIp}
                       </span>
                       <Button
@@ -854,7 +857,10 @@ export function DeviceInspectorDrawer({
                 >
                   {device.magic_dns_name ? (
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="mh-mono max-w-[185px] truncate text-[12px] [color:var(--mh-ink-secondary)]">
+                      <span
+                        title={device.magic_dns_name}
+                        className="mh-mono max-w-[230px] truncate text-[12px] [color:var(--mh-ink-secondary)]"
+                      >
                         {device.magic_dns_name}
                       </span>
                       <Button
@@ -881,8 +887,11 @@ export function DeviceInspectorDrawer({
                   title={tr('公网 IP', 'Public IP')}
                 >
                   {publicIp ? (
-                    <div className="flex items-center gap-1.5">
-                      <span className="mh-mono text-[12.5px] [color:var(--mh-ink-secondary)]">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        title={publicIp}
+                        className="mh-mono max-w-[230px] truncate text-[12.5px] [color:var(--mh-ink-secondary)]"
+                      >
                         {publicIp}
                       </span>
                       <Button
@@ -908,7 +917,10 @@ export function DeviceInspectorDrawer({
                   icon={<MapPin className="h-3.5 w-3.5" aria-hidden="true" />}
                   title={tr('所在地区', 'Location')}
                 >
-                  <span className="max-w-[210px] truncate text-[12.5px] [color:var(--mh-ink-secondary)]">
+                  <span
+                    title={locationText || undefined}
+                    className="max-w-[240px] truncate text-[12.5px] [color:var(--mh-ink-secondary)]"
+                  >
                     {locationText || '—'}
                   </span>
                 </InsetRow>

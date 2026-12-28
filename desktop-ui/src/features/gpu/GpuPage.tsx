@@ -395,7 +395,7 @@ function KpiCardButton({
           : 'border-[var(--mh-hairline)] hover:border-[var(--mh-border-hover)] hover:shadow-[var(--mh-card-shadow-hover)]',
       )}
     >
-      <span className="w-full truncate text-[11.5px] font-medium leading-none text-[var(--mh-ink-muted)]">
+      <span className="w-full truncate text-[11.5px] font-medium leading-snug text-[var(--mh-ink-muted)]">
         {label}
       </span>
       <span
@@ -406,7 +406,7 @@ function KpiCardButton({
       >
         {value}
       </span>
-      <span className="mt-1.5 truncate w-full text-[11px] leading-none text-[var(--mh-ink-muted)]">
+      <span className="mt-1.5 w-full truncate text-[11px] leading-snug text-[var(--mh-ink-muted)]">
         {sublabel}
       </span>
     </button>
@@ -492,7 +492,7 @@ function GpuSlotRow({ host, card, nowMs, copiedKey, onCopyCmd }: GpuSlotRowProps
       )}
     >
       {/* Primary GPU Slot Line */}
-      <div className="grid grid-cols-1 items-center gap-2 md:grid-cols-[44px_minmax(152px,188px)_minmax(0,1.45fr)_minmax(0,1fr)] md:gap-2.5">
+      <div className="grid grid-cols-1 items-center gap-2 md:grid-cols-[44px_minmax(176px,220px)_minmax(0,1.45fr)_minmax(0,1fr)] xl:grid-cols-[44px_minmax(200px,260px)_minmax(0,1.45fr)_minmax(0,1fr)] md:gap-2.5">
         {/* Col 1: GPU Index Pill + State Indicator */}
         <div className="flex items-center gap-1.5">
           <span
@@ -645,7 +645,7 @@ function GpuSlotRow({ host, card, nowMs, copiedKey, onCopyCmd }: GpuSlotRowProps
 
                 {/* Aligned Process Telemetry Strip */}
                 <div className="flex min-w-0 items-center gap-2 rounded-[6px] bg-[var(--mh-surface-subtle)]/75 px-2.5 py-[3px] border border-[var(--mh-hairline-subtle)]">
-                  <span className="w-[68px] shrink-0 text-[11px] mh-mono text-[var(--mh-ink-muted)]">
+                  <span className="min-w-[78px] shrink-0 whitespace-nowrap text-[11px] mh-mono text-[var(--mh-ink-muted)]">
                     PID {proc.pid}
                   </span>
 
@@ -653,8 +653,9 @@ function GpuSlotRow({ host, card, nowMs, copiedKey, onCopyCmd }: GpuSlotRowProps
                     tone={card.state === 'held_idle' ? 'warning' : 'primary'}
                     size="xs"
                     mono
-                    className="max-w-[96px] shrink-0 truncate"
-                    title={proc.user ?? undefined}
+                    truncate
+                    className="max-w-[200px] shrink-0"
+                    title={proc.user || tr('未知', 'unknown')}
                   >
                     {proc.user || tr('未知', 'unknown')}
                   </Badge>
@@ -664,7 +665,8 @@ function GpuSlotRow({ host, card, nowMs, copiedKey, onCopyCmd }: GpuSlotRowProps
                       tone="neutral"
                       size="xs"
                       mono
-                      className="hidden sm:inline-flex max-w-[100px] shrink-0 truncate"
+                      truncate
+                      className="hidden sm:inline-flex max-w-[220px] shrink-0"
                       title={proc.container}
                     >
                       {proc.container}
@@ -688,7 +690,7 @@ function GpuSlotRow({ host, card, nowMs, copiedKey, onCopyCmd }: GpuSlotRowProps
                   {proc.sm_pct != null && Number.isFinite(proc.sm_pct) && (
                     <span
                       title={tr('进程算力占用', 'Process SM Utilization')}
-                      className="hidden sm:inline-block w-[36px] shrink-0 text-right mh-mono text-[11px] text-[var(--mh-ink-secondary)]"
+                      className="hidden sm:inline-block min-w-[38px] shrink-0 text-right mh-mono text-[11px] text-[var(--mh-ink-secondary)]"
                     >
                       {Math.round(proc.sm_pct)}%
                     </span>
@@ -778,7 +780,10 @@ function GpuHostBayCard({
 
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              <h3 className="truncate text-[13.5px] font-semibold leading-tight text-[var(--mh-ink)]">
+              <h3
+                title={host.display_name || host.name}
+                className="truncate text-[13.5px] font-semibold leading-tight text-[var(--mh-ink)]"
+              >
                 {host.display_name || host.name}
               </h3>
               <PresencePill status={presence.status} label={presence.label} />
@@ -1047,7 +1052,7 @@ function UsersUsagePanel({
       ) : (
         <Card padding="none" className="overflow-hidden">
           {/* Column Header */}
-          <div className="hidden md:grid md:grid-cols-[minmax(120px,1.1fr)_minmax(180px,1.7fr)_68px_84px_108px_minmax(108px,1fr)] items-center gap-2.5 border-b border-[var(--mh-hairline)] bg-[var(--mh-surface-subtle)]/75 px-4 py-2 text-[11px] font-semibold text-[var(--mh-ink-muted)]">
+          <div className="hidden md:grid md:grid-cols-[minmax(140px,1.15fr)_minmax(180px,1.65fr)_76px_88px_112px_minmax(128px,1fr)] items-center gap-2.5 border-b border-[var(--mh-hairline)] bg-[var(--mh-surface-subtle)]/75 px-4 py-2 text-[11px] font-semibold text-[var(--mh-ink-muted)]">
             <span>{tr('用户', 'User')}</span>
             <span>{tr('GPU 卡时 (计算 / 空转)', 'GPU-Hours (Busy / Idle)')}</span>
             <span className="text-right">{tr('实时卡数', 'Live GPUs')}</span>
@@ -1077,7 +1082,7 @@ function UsersUsagePanel({
                 <div
                   key={row.user}
                   data-testid="gpu-user-row"
-                  className="grid grid-cols-1 items-center gap-2 px-4 py-3 transition-colors hover:bg-[var(--mh-surface-subtle)]/45 md:grid-cols-[minmax(120px,1.1fr)_minmax(180px,1.7fr)_68px_84px_108px_minmax(108px,1fr)] md:gap-2.5"
+                  className="grid grid-cols-1 items-center gap-2 px-4 py-3 transition-colors hover:bg-[var(--mh-surface-subtle)]/45 md:grid-cols-[minmax(140px,1.15fr)_minmax(180px,1.65fr)_76px_88px_112px_minmax(128px,1fr)] md:gap-2.5"
                 >
                   {/* Username + Rank */}
                   <div className="flex min-w-0 items-center gap-2">
@@ -1087,7 +1092,10 @@ function UsersUsagePanel({
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--mh-tonal-primary)] text-[11px] font-semibold uppercase text-[var(--mh-primary-ink)]">
                       {row.user.slice(0, 1)}
                     </span>
-                    <span className="truncate text-[13px] font-semibold text-[var(--mh-ink)]">
+                    <span
+                      title={row.user}
+                      className="truncate text-[13px] font-semibold text-[var(--mh-ink)]"
+                    >
                       {row.user}
                     </span>
                   </div>
@@ -1156,7 +1164,15 @@ function UsersUsagePanel({
                   <div className="flex flex-wrap items-center gap-1 min-w-0">
                     {row.hosts.length > 0 ? (
                       row.hosts.map((hostName) => (
-                        <Badge key={hostName} tone="neutral" size="xs" mono>
+                        <Badge
+                          key={hostName}
+                          tone="neutral"
+                          size="xs"
+                          mono
+                          truncate
+                          title={hostName}
+                          className="max-w-full"
+                        >
                           {hostName}
                         </Badge>
                       ))

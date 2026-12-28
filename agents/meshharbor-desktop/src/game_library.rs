@@ -9,7 +9,8 @@
 //!   UNC/device paths, check-then-open TOCTOU races, and non-image payloads),
 //!   derives MIME strictly from JPEG/PNG/WebP magic bytes, bounds EVERY complete
 //!   `data:<mime>;base64,...` URL to `<= 256 KiB`, and enforces an aggregate
-//!   `<= 2 MiB` cover payload budget across the full scan response.
+//!   `<= 4 MiB` cover payload budget across the full scan response (installed
+//!   games + cached curated presets).
 //! - Bounded scan budgets everywhere (max 32 Steam libraries, max 4096 manifests,
 //!   max 1 MiB per metadata file, max 256 pre-dedup results, max 48 final games).
 //! - Riot Games requires actual installed product metadata/directories (never
@@ -33,7 +34,9 @@ pub const MAX_METADATA_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB per metadata file
 pub const MAX_SCAN_RESULTS: usize = 256;
 pub const MAX_DETECTED_GAMES: usize = 48;
 pub const MAX_COVER_DATA_URL_BYTES: usize = 256 * 1024; // 256 KiB complete data URL
-pub const MAX_AGGREGATE_COVER_BYTES: usize = 2 * 1024 * 1024; // 2 MiB aggregate cover budget
+pub const MAX_AGGREGATE_COVER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB aggregate cover budget
+const MAX_COVER_HASH_SUBDIRS: usize = 16;
+const MAX_COVER_SUBDIR_SCAN_ENTRIES: usize = 64;
 const MAX_EPIC_MANIFESTS: usize = 128;
 const MAX_EXE_SCAN_DEPTH: usize = 2;
 const MAX_EXE_SCAN_DIRS: usize = 64;
@@ -60,6 +63,8 @@ pub struct GameLibraryScanResponse {
     pub supported: bool,
     pub os: String, // "windows" | "macos" | "linux"
     pub games: Vec<DetectedLocalGame>,
+    #[serde(default)]
+    pub preset_covers: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +94,7 @@ pub async fn scan_local_games() -> GameLibraryScanResponse {
                 supported: true,
                 os: current_os_name().to_string(),
                 games: Vec::new(),
+                preset_covers: HashMap::new(),
             })
     }
     #[cfg(not(target_os = "windows"))]
@@ -97,29 +103,36 @@ pub async fn scan_local_games() -> GameLibraryScanResponse {
             supported: false,
             os: current_os_name().to_string(),
             games: Vec::new(),
+            preset_covers: HashMap::new(),
         }
     }
 }
 
+/// Canonical Steam AppIDs for our Steam-distributed curated presets.
+pub const STEAM_PRESET_APPIDS: &[(&str, &[&str])] = &[
+    ("cs2", &["730"]),
+    ("dota2", &["570"]),
+    ("apex", &["1172470"]),
+    ("pubg", &["578080"]),
+    ("delta_force", &["2507950"]),
+    ("cod", &["1938090"]),
+    ("overwatch", &["2357570"]),
+    ("r6s", &["359550"]),
+    ("naraka", &["1203220"]),
+    ("marvel_rivals", &["2767030"]),
+    ("mhwilds", &["2246340"]),
+    ("helldivers2", &["553850"]),
+    ("poe2", &["2694490"]),
+    ("gta_online", &["271590", "3240220"]),
+];
+
 /// Map canonical Steam AppIDs to our built-in 22-preset IDs.
 pub fn steam_appid_to_preset(appid: &str) -> Option<&'static str> {
-    match appid.trim() {
-        "730" => Some("cs2"),
-        "1172470" => Some("apex"),
-        "578080" => Some("pubg"),
-        "2507950" => Some("delta_force"),
-        "1938090" => Some("cod"),
-        "2357570" => Some("overwatch"),
-        "359550" => Some("r6s"),
-        "570" => Some("dota2"),
-        "1203220" => Some("naraka"),
-        "2767030" => Some("marvel_rivals"),
-        "2246340" => Some("mhwilds"),
-        "553850" => Some("helldivers2"),
-        "2694490" => Some("poe2"),
-        "271590" | "3240220" => Some("gta_online"),
-        _ => None,
-    }
+    let trimmed = appid.trim();
+    STEAM_PRESET_APPIDS
+        .iter()
+        .find(|(_, ids)| ids.contains(&trimmed))
+        .map(|(preset_id, _)| *preset_id)
 }
 
 fn find_builtin_preset(preset_id: &str) -> Option<GameBoostPreset> {
@@ -512,14 +525,31 @@ fn normalize_windows_final_path(raw: &str) -> Option<String> {
     Some(stripped.trim_end_matches('\\').to_ascii_lowercase())
 }
 
+fn is_sha1_hex_dir_name(name: &str) -> bool {
+    name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_disallowed_cover_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.contains("_blur") || lower.ends_with(".svg")
+}
+
 fn open_contained_regular_cover_file(
     canon_root: &Path,
-    subdir: Option<&str>,
-    rel_path: &str,
+    rel_dirs: &[&str],
+    file_name: &str,
 ) -> Option<(std::fs::File, std::fs::Metadata)> {
-    if let Some(dir_name) = subdir {
-        let dir_path = canon_root.join(dir_name);
-        let dir_meta = std::fs::symlink_metadata(&dir_path).ok()?;
+    if !is_safe_single_dir_name(file_name) || is_disallowed_cover_filename(file_name) {
+        return None;
+    }
+
+    let mut cur_dir = canon_root.to_path_buf();
+    for dir_name in rel_dirs {
+        if !is_safe_single_dir_name(dir_name) {
+            return None;
+        }
+        cur_dir.push(dir_name);
+        let dir_meta = std::fs::symlink_metadata(&cur_dir).ok()?;
         if !dir_meta.is_dir()
             || dir_meta.file_type().is_symlink()
             || is_windows_reparse_point(&dir_meta)
@@ -528,7 +558,7 @@ fn open_contained_regular_cover_file(
         }
     }
 
-    let candidate = canon_root.join(rel_path);
+    let candidate = cur_dir.join(file_name);
     let sym_meta = std::fs::symlink_metadata(&candidate).ok()?;
     if sym_meta.file_type().is_symlink()
         || !sym_meta.file_type().is_file()
@@ -570,8 +600,97 @@ fn open_contained_regular_cover_file(
     Some((file, open_meta))
 }
 
+fn try_read_contained_cover_data_url(
+    canon_root: &Path,
+    rel_dirs: &[&str],
+    file_name: &str,
+    max_possible_raw: usize,
+) -> Option<String> {
+    let (file, open_meta) = open_contained_regular_cover_file(canon_root, rel_dirs, file_name)?;
+    if open_meta.len() == 0 || open_meta.len() > max_possible_raw as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(open_meta.len().min(max_possible_raw as u64) as usize);
+    file.take(max_possible_raw as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > max_possible_raw {
+        return None;
+    }
+    let mime = detect_image_mime_from_magic(&bytes)?;
+    let prefix = format!("data:{mime};base64,");
+    let raw_limit = max_cover_raw_bytes_for_prefix(prefix.len());
+    if bytes.len() > raw_limit {
+        return None;
+    }
+    let b64 = crate::route_b_bridge::encode_base64_std(&bytes);
+    let data_url = format!("{prefix}{b64}");
+    if data_url.len() <= MAX_COVER_DATA_URL_BYTES {
+        Some(data_url)
+    } else {
+        None
+    }
+}
+
+/// Enumerate bounded depth-1 safe subdirectories inside `<librarycache>/<appid>/`
+/// (modern Steam 2025/2026 stores cover art under 40-hex SHA-1 subdirectories).
+fn collect_safe_appid_subdirs(canon_root: &Path, appid: &str) -> Vec<String> {
+    let appid_dir = canon_root.join(appid);
+    let Ok(dir_meta) = std::fs::symlink_metadata(&appid_dir) else {
+        return Vec::new();
+    };
+    if !dir_meta.is_dir()
+        || dir_meta.file_type().is_symlink()
+        || is_windows_reparse_point(&dir_meta)
+    {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&appid_dir) else {
+        return Vec::new();
+    };
+
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten().take(MAX_COVER_SUBDIR_SCAN_ENTRIES) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !is_safe_single_dir_name(&name) {
+            continue;
+        }
+        let Ok(sym_meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !sym_meta.is_dir()
+            || sym_meta.file_type().is_symlink()
+            || is_windows_reparse_point(&sym_meta)
+        {
+            continue;
+        }
+        subdirs.push(name);
+    }
+
+    // Prioritize 40-hex SHA-1 content-addressed dirs first, then deterministic lexicographic order.
+    subdirs.sort_by(|a, b| {
+        is_sha1_hex_dir_name(b)
+            .cmp(&is_sha1_hex_dir_name(a))
+            .then_with(|| a.cmp(b))
+    });
+    subdirs.truncate(MAX_COVER_HASH_SUBDIRS);
+    subdirs
+}
+
 /// Scheme A: read local Steam cover art from `<steam>/appcache/librarycache` with strict
 /// path containment, magic-byte MIME detection, and an exact `<= 256 KiB` complete data-URL cap.
+///
+/// Supports both legacy flat layouts (`<appid>_header.jpg`, `<appid>/header.jpg`) and modern
+/// Steam 2025/2026 SHA-1 hash subdirectories (`<appid>/<40-hex>/library_header.jpg`, etc.),
+/// prioritizing crisp landscape header banners before portrait capsules or logos.
 pub fn read_safe_local_cover_data_url(librarycache_dir: &Path, appid: &str) -> Option<String> {
     if !is_valid_steam_appid(appid) {
         return None;
@@ -588,49 +707,109 @@ pub fn read_safe_local_cover_data_url(librarycache_dir: &Path, appid: &str) -> O
     // Shortest valid prefix is `"data:image/png;base64,"` (22 bytes).
     let max_possible_raw = max_cover_raw_bytes_for_prefix("data:image/png;base64,".len());
 
-    let candidates: [(Option<&str>, String); 5] = [
-        (None, format!("{appid}_header.jpg")),
-        (None, format!("{appid}_library_capsule.jpg")),
-        (None, format!("{appid}_library_600x900.jpg")),
-        (Some(appid), format!("{appid}/header.jpg")),
-        (Some(appid), format!("{appid}/library_600x900.jpg")),
+    // Tier 1a: Flat & `<appid>/` landscape header artwork (ideal 460:215 ratio).
+    let flat_landscape: [(&[&str], String); 5] = [
+        (&[], format!("{appid}_header.jpg")),
+        (&[appid], "library_header.jpg".to_string()),
+        (&[appid], "header.jpg".to_string()),
+        (&[], format!("{appid}_capsule_616x353.jpg")),
+        (&[appid], "capsule_616x353.jpg".to_string()),
     ];
-
-    for (subdir, rel_path) in candidates {
-        let Some((file, open_meta)) =
-            open_contained_regular_cover_file(&canon_root, subdir, &rel_path)
-        else {
-            continue;
-        };
-        if open_meta.len() == 0 || open_meta.len() > max_possible_raw as u64 {
-            continue;
-        }
-        let mut bytes = Vec::with_capacity(open_meta.len().min(max_possible_raw as u64) as usize);
-        if file
-            .take(max_possible_raw as u64 + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
+    for (rel_dirs, file_name) in &flat_landscape {
+        if let Some(url) =
+            try_read_contained_cover_data_url(&canon_root, rel_dirs, file_name, max_possible_raw)
         {
-            continue;
-        }
-        if bytes.is_empty() || bytes.len() > max_possible_raw {
-            continue;
-        }
-        let Some(mime) = detect_image_mime_from_magic(&bytes) else {
-            continue;
-        };
-        let prefix = format!("data:{mime};base64,");
-        let raw_limit = max_cover_raw_bytes_for_prefix(prefix.len());
-        if bytes.len() > raw_limit {
-            continue;
-        }
-        let b64 = crate::route_b_bridge::encode_base64_std(&bytes);
-        let data_url = format!("{prefix}{b64}");
-        if data_url.len() <= MAX_COVER_DATA_URL_BYTES {
-            return Some(data_url);
+            return Some(url);
         }
     }
+
+    // Tier 1b: Modern Steam `<appid>/<hash>/` landscape header artwork.
+    let subdirs = collect_safe_appid_subdirs(&canon_root, appid);
+    for file_name in ["library_header.jpg", "header.jpg", "capsule_616x353.jpg"] {
+        for sub in &subdirs {
+            if let Some(url) = try_read_contained_cover_data_url(
+                &canon_root,
+                &[appid, sub.as_str()],
+                file_name,
+                max_possible_raw,
+            ) {
+                return Some(url);
+            }
+        }
+    }
+
+    // Tier 2a: Flat & `<appid>/` capsule / portrait / logo fallbacks.
+    let flat_fallback: [(&[&str], String); 5] = [
+        (&[], format!("{appid}_library_capsule.jpg")),
+        (&[], format!("{appid}_library_600x900.jpg")),
+        (&[appid], "library_capsule.jpg".to_string()),
+        (&[appid], "library_600x900.jpg".to_string()),
+        (&[appid], "logo.png".to_string()),
+    ];
+    for (rel_dirs, file_name) in &flat_fallback {
+        if let Some(url) =
+            try_read_contained_cover_data_url(&canon_root, rel_dirs, file_name, max_possible_raw)
+        {
+            return Some(url);
+        }
+    }
+
+    // Tier 2b: Modern Steam `<appid>/<hash>/` capsule / portrait / logo fallbacks.
+    for file_name in ["library_capsule.jpg", "library_600x900.jpg", "logo.png"] {
+        for sub in &subdirs {
+            if let Some(url) = try_read_contained_cover_data_url(
+                &canon_root,
+                &[appid, sub.as_str()],
+                file_name,
+                max_possible_raw,
+            ) {
+                return Some(url);
+            }
+        }
+    }
+
     None
+}
+
+/// Scan Steam `appcache/librarycache` for cached artwork of Steam-distributed curated presets
+/// (including uninstalled titles whose store/library art is cached locally), staying strictly
+/// within the remaining aggregate cover budget after installed `games`.
+pub fn scan_steam_preset_covers(
+    librarycache_dir: &Path,
+    games: &[DetectedLocalGame],
+    max_total_bytes: usize,
+) -> HashMap<String, String> {
+    let mut used_bytes: usize = games
+        .iter()
+        .filter_map(|g| g.cover_data_url.as_ref().map(String::len))
+        .sum();
+    let covered_presets: HashSet<String> = games
+        .iter()
+        .filter(|g| g.cover_data_url.is_some())
+        .filter_map(|g| g.preset_id.as_ref().map(|p| p.trim().to_ascii_lowercase()))
+        .collect();
+
+    let mut out = HashMap::new();
+    if used_bytes >= max_total_bytes || !librarycache_dir.is_dir() {
+        return out;
+    }
+
+    for &(preset_id, appids) in STEAM_PRESET_APPIDS {
+        if covered_presets.contains(preset_id) {
+            continue;
+        }
+        for &appid in appids {
+            let Some(url) = read_safe_local_cover_data_url(librarycache_dir, appid) else {
+                continue;
+            };
+            if used_bytes.saturating_add(url.len()) <= max_total_bytes {
+                used_bytes += url.len();
+                out.insert(preset_id.to_string(), url);
+            }
+            break;
+        }
+    }
+    out
 }
 
 // ─── Steam Executable Discovery & Root Directory Scanner ────────────────────
@@ -1520,10 +1699,16 @@ fn scan_windows_local_games_sync() -> GameLibraryScanResponse {
 
     all.extend(win_scan::scan_windows_uninstall_registry());
 
+    let games = dedup_and_sort_detected_games(all);
+    let librarycache_dir = steam_root.join("appcache").join("librarycache");
+    let preset_covers =
+        scan_steam_preset_covers(&librarycache_dir, &games, MAX_AGGREGATE_COVER_BYTES);
+
     GameLibraryScanResponse {
         supported: true,
         os: current_os_name().to_string(),
-        games: dedup_and_sort_detected_games(all),
+        games,
+        preset_covers,
     }
 }
 
@@ -1956,8 +2141,8 @@ mod tests {
             cover_data_url: Some(big_cover.clone()),
         });
 
-        // Add 14 unmatched games each with a ~200 KiB cover (> 2 MiB total)
-        for i in 0..14 {
+        // Add 24 unmatched games each with a ~200 KiB cover (> 4 MiB total)
+        for i in 0..24 {
             games.push(DetectedLocalGame {
                 id: format!("steam:{}", 10000 + i),
                 preset_id: None,
@@ -1971,8 +2156,8 @@ mod tests {
         }
 
         let res = dedup_and_sort_detected_games(games);
-        // 1 deduped cs2 + 14 unmatched = 15 games total (none dropped by cover cap)
-        assert_eq!(res.len(), 15);
+        // 1 deduped cs2 + 24 unmatched = 25 games total (none dropped by cover cap)
+        assert_eq!(res.len(), 25);
         assert_eq!(res[0].id, "cs2");
         assert_eq!(res[0].source, "steam");
         assert!(res[0].cover_data_url.is_some());
@@ -1982,8 +2167,141 @@ mod tests {
             .filter_map(|g| g.cover_data_url.as_ref().map(String::len))
             .sum();
         assert!(total_cover_bytes <= MAX_AGGREGATE_COVER_BYTES);
-        // Lower-priority tail games had their cover stripped to stay within 2 MiB
+        // Lower-priority tail games had their cover stripped to stay within MAX_AGGREGATE_COVER_BYTES
         assert!(res.last().unwrap().cover_data_url.is_none());
+    }
+
+    #[test]
+    fn local_cover_reader_scans_modern_steam_hashed_subdirs_and_enforces_security() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("librarycache");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let jpeg_header = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'H', b'D', b'R', b'1'];
+        let png_capsule = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xCA, 0xFE];
+        let webp_header = *b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+
+        // 1. Modern Steam Dota 2 layout: portrait capsule in one 40-hex subdir,
+        //    landscape `library_header.jpg` in another 40-hex subdir -> MUST pick landscape header!
+        let dota_capsule_dir = cache
+            .join("570")
+            .join("3840dc9a0398f9e8224be14d7c320bb53e22d169");
+        let dota_header_dir = cache
+            .join("570")
+            .join("af9f249ce0b6e7a0ed003285290c69b8b7ae1c16");
+        std::fs::create_dir_all(&dota_capsule_dir).unwrap();
+        std::fs::create_dir_all(&dota_header_dir).unwrap();
+        std::fs::write(dota_capsule_dir.join("library_capsule.jpg"), png_capsule).unwrap();
+        std::fs::write(dota_header_dir.join("library_header.jpg"), jpeg_header).unwrap();
+
+        let dota_url = read_safe_local_cover_data_url(&cache, "570").unwrap();
+        assert!(
+            dota_url.starts_with("data:image/jpeg;base64,"),
+            "should prefer landscape library_header.jpg over portrait library_capsule.jpg"
+        );
+
+        // 2. Modern Steam CS2 layout: `<appid>/<40-hex>/header.jpg`
+        let cs2_dir = cache
+            .join("730")
+            .join("162664aa5da85f418105350c5d67ca565f6c3713");
+        std::fs::create_dir_all(&cs2_dir).unwrap();
+        std::fs::write(cs2_dir.join("header.jpg"), webp_header).unwrap();
+        let cs2_url = read_safe_local_cover_data_url(&cache, "730").unwrap();
+        assert!(cs2_url.starts_with("data:image/webp;base64,"));
+
+        // 3. Oversized `library_header.jpg` (> 256 KiB data URL) cleanly falls back to `header.jpg`
+        let over_dir = cache
+            .join("578080")
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        std::fs::create_dir_all(&over_dir).unwrap();
+        let mut oversized = vec![0xABu8; MAX_COVER_DATA_URL_BYTES];
+        oversized[0..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        std::fs::write(over_dir.join("library_header.jpg"), &oversized).unwrap();
+        std::fs::write(over_dir.join("header.jpg"), jpeg_header).unwrap();
+        let pubg_url = read_safe_local_cover_data_url(&cache, "578080").unwrap();
+        assert!(pubg_url.starts_with("data:image/jpeg;base64,"));
+        assert!(pubg_url.len() <= MAX_COVER_DATA_URL_BYTES);
+
+        // 4. Blur / SVG-only hashed subdirs MUST be ignored (returns None)
+        let blur_dir = cache
+            .join("444")
+            .join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        std::fs::create_dir_all(&blur_dir).unwrap();
+        std::fs::write(blur_dir.join("library_hero_blur.jpg"), jpeg_header).unwrap();
+        std::fs::write(blur_dir.join("logo.svg"), b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+        assert_eq!(read_safe_local_cover_data_url(&cache, "444"), None);
+
+        // 5. Symlinked hashed subdir OR symlinked image inside hashed subdir MUST be rejected
+        #[cfg(unix)]
+        {
+            std::fs::write(outside.join("library_header.jpg"), jpeg_header).unwrap();
+            std::fs::create_dir_all(cache.join("888")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside,
+                cache
+                    .join("888")
+                    .join("cccccccccccccccccccccccccccccccccccccccc"),
+            )
+            .unwrap();
+            assert_eq!(read_safe_local_cover_data_url(&cache, "888"), None);
+
+            let safe_sub = cache
+                .join("889")
+                .join("dddddddddddddddddddddddddddddddddddddddd");
+            std::fs::create_dir_all(&safe_sub).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("library_header.jpg"),
+                safe_sub.join("library_header.jpg"),
+            )
+            .unwrap();
+            assert_eq!(read_safe_local_cover_data_url(&cache, "889"), None);
+        }
+    }
+
+    #[test]
+    fn scans_steam_preset_covers_for_uninstalled_curated_presets_within_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("librarycache");
+        let jpeg_bytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+
+        // CS2 (already covered in installed games) + Dota 2 & GTA Online (uninstalled, hashed cache)
+        let cs2_sub = cache
+            .join("730")
+            .join("162664aa5da85f418105350c5d67ca565f6c3713");
+        let dota_sub = cache
+            .join("570")
+            .join("af9f249ce0b6e7a0ed003285290c69b8b7ae1c16");
+        let gta_sub = cache
+            .join("3240220")
+            .join("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        std::fs::create_dir_all(&cs2_sub).unwrap();
+        std::fs::create_dir_all(&dota_sub).unwrap();
+        std::fs::create_dir_all(&gta_sub).unwrap();
+        std::fs::write(cs2_sub.join("header.jpg"), jpeg_bytes).unwrap();
+        std::fs::write(dota_sub.join("library_header.jpg"), jpeg_bytes).unwrap();
+        std::fs::write(gta_sub.join("header.jpg"), jpeg_bytes).unwrap();
+
+        let existing_games = vec![DetectedLocalGame {
+            id: "cs2".into(),
+            preset_id: Some("cs2".into()),
+            name: "Counter-Strike 2".into(),
+            source: "steam".into(),
+            steam_app_id: Some("730".into()),
+            install_dir: None,
+            processes: vec!["cs2.exe".into()],
+            cover_data_url: Some("data:image/jpeg;base64,/9j/4AAQ".into()),
+        }];
+
+        let covers = scan_steam_preset_covers(&cache, &existing_games, MAX_AGGREGATE_COVER_BYTES);
+        assert!(!covers.contains_key("cs2"), "already covered in games");
+        assert!(covers.get("dota2").is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+        assert!(covers.get("gta_online").is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+
+        // Tight budget caps preset_covers strictly
+        let tight = scan_steam_preset_covers(&cache, &existing_games, 40);
+        assert!(tight.is_empty());
     }
 
     #[tokio::test]
@@ -1994,6 +2312,7 @@ mod tests {
         {
             assert!(!resp.supported);
             assert!(resp.games.is_empty());
+            assert!(resp.preset_covers.is_empty());
         }
         #[cfg(target_os = "windows")]
         {
@@ -2012,6 +2331,15 @@ mod tests {
                     assert!(url.len() <= MAX_COVER_DATA_URL_BYTES);
                     total_cover_bytes += url.len();
                 }
+            }
+            for url in resp.preset_covers.values() {
+                assert!(
+                    url.starts_with("data:image/jpeg;base64,")
+                        || url.starts_with("data:image/png;base64,")
+                        || url.starts_with("data:image/webp;base64,")
+                );
+                assert!(url.len() <= MAX_COVER_DATA_URL_BYTES);
+                total_cover_bytes += url.len();
             }
             assert!(total_cover_bytes <= MAX_AGGREGATE_COVER_BYTES);
         }

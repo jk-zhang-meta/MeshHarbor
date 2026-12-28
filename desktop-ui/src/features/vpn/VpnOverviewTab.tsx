@@ -326,7 +326,7 @@ export function VpnOverviewTab({
             </div>
 
             {/* Takeover Switches Strip */}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,175px),1fr))] gap-2">
               <div className="flex items-center justify-between gap-2 rounded-[10px] border [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)] px-3 py-2.5">
                 <div className="min-w-0">
                   <div className="truncate text-[12.5px] font-medium [color:var(--mh-ink)]">
@@ -460,13 +460,14 @@ export function VpnOverviewTab({
                 )}
 
                 {/* Member Select Dropdown + Probe Button */}
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   <Select
                     size="sm"
                     value={activeGroup.now}
                     aria-label={tr('选择代理节点', 'Select proxy node')}
                     data-testid="vpn-quick-member-select"
                     disabled={activeGroup.editable === false}
+                    className="min-w-0 flex-1"
                     onChange={(e) => void onSelectMember(activeGroup.name, e.currentTarget.value)}
                     options={activeGroup.all.map((m) => {
                       const n = snapshot.nodes[m]
@@ -482,6 +483,7 @@ export function VpnOverviewTab({
                     size="sm"
                     loading={activeGroupProbing}
                     data-testid="vpn-quick-probe-btn"
+                    className="shrink-0"
                     icon={<Zap className="h-3.5 w-3.5" aria-hidden="true" />}
                     onClick={() => void onProbeGroup(activeGroup.name)}
                   >
@@ -490,7 +492,7 @@ export function VpnOverviewTab({
                 </div>
 
                 {/* Quick Pick Fastest Chips */}
-                <div className="grid grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-1 gap-1.5 xl:grid-cols-2">
                   {quickMembers.map((item) => {
                     const isCurrent = item.name === activeGroup.now
                     const timedOut = isNodeTimedOut(item.delay, item.alive)
@@ -498,10 +500,11 @@ export function VpnOverviewTab({
                       <button
                         key={item.name}
                         type="button"
+                        title={item.name}
                         disabled={activeGroup.editable === false}
                         onClick={() => void onSelectMember(activeGroup.name, item.name)}
                         className={cn(
-                          'flex items-center justify-between gap-1.5 rounded-[8px] border px-2.5 py-1.5 text-left transition-colors',
+                          'flex min-w-0 items-center justify-between gap-1.5 rounded-[8px] border px-2.5 py-1.5 text-left transition-colors',
                           isCurrent
                             ? 'border-[var(--mh-primary)] bg-[var(--mh-tonal-primary)]'
                             : 'border-[var(--mh-border-strong)] bg-[var(--mh-tile)] hover:border-[var(--mh-border-hover)] hover:bg-[var(--mh-tile-hover)]',
@@ -689,7 +692,7 @@ export function VpnOverviewTab({
               {tr('常用网站连通性测试', 'Website Connectivity Probe')}
             </SectionTitle>
 
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,118px),1fr))] gap-2.5">
               {PROBE_SITES.map((site) => {
                 const res = siteResults[site.id]
                 const probing = Boolean(probingSiteIds[site.id])
@@ -702,7 +705,7 @@ export function VpnOverviewTab({
                     disabled={probing}
                     onClick={() => void runSiteProbe(site)}
                     className={cn(
-                      'flex flex-col items-start justify-between gap-2.5 rounded-[10px] border p-3 text-left transition-colors',
+                      'flex min-w-0 flex-col items-start justify-between gap-2.5 rounded-[10px] border p-3 text-left transition-colors',
                       'border-[var(--mh-border-strong)] bg-[var(--mh-tile)] shadow-[var(--mh-tile-shadow)]',
                       'hover:border-[var(--mh-border-hover)] hover:bg-[var(--mh-tile-hover)]',
                     )}

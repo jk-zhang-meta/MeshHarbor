@@ -16,6 +16,7 @@
  *   multipath, custom process names, custom destination CIDRs).
  */
 import {
+  type ReactNode,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -308,15 +309,15 @@ function GameArtworkTile({
 }: GameArtworkTileProps) {
   const boxCls =
     size === 'lg'
-      ? 'h-14 w-14 rounded-[13px]'
+      ? 'h-[60px] w-[124px] rounded-[12px]'
       : size === 'md'
-        ? 'h-10 w-10 rounded-[10px]'
+        ? 'h-11 w-[88px] rounded-[10px]'
         : 'h-9 w-9 rounded-[9px]'
   const textCls =
     size === 'lg'
-      ? 'text-[14.5px]'
+      ? 'text-[17px]'
       : size === 'md'
-        ? 'text-[11.5px]'
+        ? 'text-[13px]'
         : 'text-[11px]'
 
   if (safeCoverUrl && !coverBroken) {
@@ -342,15 +343,18 @@ function GameArtworkTile({
     <div
       data-testid={testId}
       aria-hidden="true"
+      style={{
+        backgroundImage: `radial-gradient(circle at 20% 20%, color-mix(in srgb, ${tint} 24%, transparent), transparent 68%), linear-gradient(135deg, color-mix(in srgb, ${tint} 12%, var(--mh-surface-subtle)), var(--mh-surface-subtle))`,
+      }}
       className={cn(
         'relative flex shrink-0 items-center justify-center overflow-hidden border',
-        '[border-color:var(--mh-border-strong)] [background:var(--mh-surface-subtle)] [box-shadow:var(--mh-tile-shadow)]',
+        '[border-color:var(--mh-border-strong)] [box-shadow:var(--mh-tile-shadow)]',
         boxCls,
       )}
     >
       <span
         className={cn(
-          'font-bold tracking-[-0.02em] mh-mono [color:var(--mh-ink)] select-none',
+          'font-bold tracking-[-0.03em] mh-mono [color:var(--mh-ink)] select-none',
           textCls,
         )}
       >
@@ -360,6 +364,102 @@ function GameArtworkTile({
         className="absolute inset-x-0 bottom-0 h-[3px]"
         style={{ backgroundColor: tint }}
       />
+    </div>
+  )
+}
+
+interface GameCoverBannerProps {
+  title: string
+  monogram: string
+  subtitleTag?: string
+  tint: string
+  safeCoverUrl: string | null
+  coverBroken: boolean
+  onCoverError?: () => void
+  topLeftBadge?: ReactNode
+  selected: boolean
+  checkTestId?: string
+  testId?: string
+}
+
+/**
+ * Full-width Steam-header ratio (`460:215`) visual artwork banner for Installed
+ * Games and Curated Game Presets. Renders cached Scheme A `data:image/*` art
+ * when available, or a layered Apple Sequoia tonal monogram banner otherwise.
+ */
+function GameCoverBanner({
+  title,
+  monogram,
+  subtitleTag,
+  tint,
+  safeCoverUrl,
+  coverBroken,
+  onCoverError,
+  topLeftBadge,
+  selected,
+  checkTestId,
+  testId,
+}: GameCoverBannerProps) {
+  const showImage = Boolean(safeCoverUrl && !coverBroken)
+
+  return (
+    <div
+      data-testid={testId}
+      data-has-cover={showImage ? 'true' : 'false'}
+      className="relative aspect-[460/215] w-full overflow-hidden border-b [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)]"
+    >
+      {showImage ? (
+        <>
+          <img
+            src={safeCoverUrl!}
+            alt={title}
+            loading="lazy"
+            onError={onCoverError}
+            className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/40 via-transparent to-black/15"
+          />
+        </>
+      ) : (
+        <div
+          aria-hidden="true"
+          style={{
+            backgroundImage: `radial-gradient(circle at 18% 22%, color-mix(in srgb, ${tint} 28%, transparent), transparent 62%), radial-gradient(circle at 86% 84%, color-mix(in srgb, ${tint} 18%, transparent), transparent 58%), linear-gradient(135deg, color-mix(in srgb, ${tint} 10%, var(--mh-surface-subtle)), var(--mh-canvas))`,
+          }}
+          className="relative flex h-full w-full flex-col items-center justify-center px-4 text-center"
+        >
+          <span className="text-[26px] font-bold leading-none tracking-[-0.04em] mh-mono [color:var(--mh-ink)] opacity-90 select-none">
+            {monogram}
+          </span>
+          {subtitleTag && (
+            <span className="mt-1.5 max-w-[85%] truncate text-[10.5px] font-medium tracking-[0.02em] [color:var(--mh-ink-muted)] select-none">
+              {subtitleTag}
+            </span>
+          )}
+          <span
+            className="absolute inset-x-0 bottom-0 h-[3px]"
+            style={{ backgroundColor: tint }}
+          />
+        </div>
+      )}
+
+      {topLeftBadge && (
+        <div className="pointer-events-none absolute left-2.5 top-2.5 flex items-center gap-1">
+          {topLeftBadge}
+        </div>
+      )}
+
+      {selected && (
+        <span
+          data-testid={checkTestId}
+          aria-hidden="true"
+          className="absolute right-2.5 top-2.5 flex h-6 w-6 items-center justify-center rounded-full [background:var(--mh-primary)] text-white shadow-sm ring-2 ring-white/80"
+        >
+          <Check className="h-3.5 w-3.5" strokeWidth={2.75} />
+        </span>
+      )}
     </div>
   )
 }
@@ -429,6 +529,34 @@ export function GameBoostPage() {
     () => localGamesQuery.data?.games ?? [],
     [localGamesQuery.data?.games],
   )
+  const scanPresetCovers = useMemo(
+    () => localGamesQuery.data?.preset_covers ?? {},
+    [localGamesQuery.data?.preset_covers],
+  )
+
+  const installedPresetIds = useMemo(() => {
+    const set = new Set<string>()
+    for (const g of localGames) {
+      if (g.preset_id) set.add(g.preset_id.trim().toLowerCase())
+    }
+    return set
+  }, [localGames])
+
+  // Scheme A local cover map for every preset: prefers installed local game art,
+  // then falls back to cached Steam librarycache art (`preset_covers`) for uninstalled presets.
+  const coverByPresetId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const [presetId, rawUrl] of Object.entries(scanPresetCovers)) {
+      const safe = getSafeCoverDataUrl(rawUrl)
+      if (safe) map.set(presetId.trim().toLowerCase(), safe)
+    }
+    for (const g of localGames) {
+      if (!g.preset_id) continue
+      const safe = getSafeCoverDataUrl(g.cover_data_url)
+      if (safe) map.set(g.preset_id.trim().toLowerCase(), safe)
+    }
+    return map
+  }, [localGames, scanPresetCovers])
 
   const appendSparklineSample = useCallback((nextTelemetry: VpnGameTelemetry | null | undefined) => {
     if (!nextTelemetry) return
@@ -634,8 +762,12 @@ export function GameBoostPage() {
   }, [activePreset, activeLocalGame, activeGameTitle])
 
   const activeTint = activePreset?.tint ?? '#007AFF'
-  const activeSafeCover = getSafeCoverDataUrl(activeLocalGame?.cover_data_url)
-  const activeCoverKey = activeLocalGame?.id ?? 'hero'
+  const activeSafeCover =
+    getSafeCoverDataUrl(activeLocalGame?.cover_data_url) ??
+    (selectedPresetId && selectedPresetId !== 'custom'
+      ? coverByPresetId.get(selectedPresetId.toLowerCase()) ?? null
+      : null)
+  const activeCoverKey = activeLocalGame?.id ?? `preset:${selectedPresetId || 'hero'}`
 
   const activeProcessList = useMemo(
     () => mergeUniqueStrings(activePreset?.processes ?? [], config?.custom_processes ?? []),
@@ -1362,17 +1494,23 @@ export function GameBoostPage() {
               </div>
 
               <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] [color:var(--mh-ink-muted)]">
-                <span className="inline-flex min-w-0 items-center gap-1 truncate">
+                <span className="inline-flex min-w-0 max-w-full items-center gap-1">
                   <Route className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span className="truncate">
+                  <span
+                    className="min-w-0 truncate"
+                    title={`${activeEntryLabel} → ${activeExitLabel}`}
+                  >
                     {activeEntryLabel} → {activeExitLabel}
                   </span>
                 </span>
                 {activeProcessList.length > 0 && (
-                  <span className="inline-flex items-center gap-1 mh-mono text-[11px] [color:var(--mh-ink-secondary)]">
-                    <span>{activeProcessList.slice(0, 2).join(', ')}</span>
+                  <span
+                    title={activeProcessList.join(', ')}
+                    className="inline-flex min-w-0 max-w-full items-center gap-1 mh-mono text-[11px] [color:var(--mh-ink-secondary)]"
+                  >
+                    <span className="min-w-0 truncate">{activeProcessList.slice(0, 2).join(', ')}</span>
                     {activeProcessList.length > 2 && (
-                      <span className="[color:var(--mh-ink-muted)]">
+                      <span className="shrink-0 [color:var(--mh-ink-muted)]">
                         +{activeProcessList.length - 2}
                       </span>
                     )}
@@ -1423,7 +1561,7 @@ export function GameBoostPage() {
             className="flex min-w-0 flex-col justify-between gap-2 rounded-[12px] border [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)]/75 p-3.5"
           >
             <div className="flex items-center justify-between gap-1.5">
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
                 <Gauge className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span className="truncate">{tr('加速延迟', 'Boosted RTT')}</span>
               </span>
@@ -1432,6 +1570,7 @@ export function GameBoostPage() {
                 ms={boostedRtt}
                 probing={probeMutation.isPending}
                 testId="game-boost-rtt-pill"
+                className="shrink-0"
               />
             </div>
 
@@ -1470,12 +1609,12 @@ export function GameBoostPage() {
             className="flex min-w-0 flex-col justify-between gap-2 rounded-[12px] border [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)]/75 p-3.5"
           >
             <div className="flex items-center justify-between gap-1.5">
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span className="truncate">{tr('丢包修复', 'Loss & FEC')}</span>
               </span>
               {fecRecoveredCount > 0 && (
-                <Badge tone="success" size="xs" mono>
+                <Badge tone="success" size="xs" mono className="shrink-0">
                   {tr(`修复 ${fecRecoveredCount}`, `${fecRecoveredCount} fixed`)}
                 </Badge>
               )}
@@ -1531,11 +1670,11 @@ export function GameBoostPage() {
             className="flex min-w-0 flex-col justify-between gap-2 rounded-[12px] border [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)]/75 p-3.5"
           >
             <div className="flex items-center justify-between gap-1.5">
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
                 <Activity className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span className="truncate">{tr('延迟抖动', 'Jitter')}</span>
               </span>
-              <Badge tone={jitterAssessment.tone} size="xs">
+              <Badge tone={jitterAssessment.tone} size="xs" className="shrink-0">
                 {jitterAssessment.label}
               </Badge>
             </div>
@@ -1557,11 +1696,11 @@ export function GameBoostPage() {
             className="flex min-w-0 flex-col justify-between gap-2 rounded-[12px] border [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)]/75 p-3.5"
           >
             <div className="flex items-center justify-between gap-1.5">
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
                 <Network className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span className="truncate">{tr('NAT 类型与模式', 'NAT & Mode')}</span>
               </span>
-              <Badge tone={natDisplay.tone} size="xs">
+              <Badge tone={natDisplay.tone} size="xs" className="shrink-0">
                 {natDisplay.badge}
               </Badge>
             </div>
@@ -1947,12 +2086,21 @@ export function GameBoostPage() {
             )}
           />
         ) : (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,240px),1fr))] gap-2.5">
+          <div
+            data-testid="game-boost-local-games-grid"
+            className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] gap-3.5"
+          >
             {localGames.map((game) => {
               const matchedPreset = findCuratedGamePreset(game.preset_id)
-              const safeCover = getSafeCoverDataUrl(game.cover_data_url)
+              const displayTitle = matchedPreset
+                ? tr(matchedPreset.nameZh, matchedPreset.name)
+                : game.name
+              const safeCover =
+                getSafeCoverDataUrl(game.cover_data_url) ??
+                (game.preset_id ? coverByPresetId.get(game.preset_id.toLowerCase()) ?? null : null)
               const selected = isLocalGameSelected(game)
               const primaryProc = game.processes[0] ?? ''
+              const sourceLabel = formatGameSourceLabel(game.source, tr)
 
               return (
                 <button
@@ -1963,50 +2111,64 @@ export function GameBoostPage() {
                   onClick={() => handleSelectLocalGame(game)}
                   data-testid={`local-game-${game.id}`}
                   className={cn(
-                    'group relative flex min-w-0 items-center gap-3 rounded-[12px] border p-3 text-left',
-                    'transition-[border-color,box-shadow,background-color] duration-150 ease-out',
+                    'group relative flex min-w-0 flex-col overflow-hidden rounded-[14px] border text-left',
+                    'transition-[border-color,box-shadow,background-color,transform] duration-150 ease-out',
                     'disabled:opacity-60',
                     selected
-                      ? '[border-color:var(--mh-primary)] [background:var(--mh-tonal-primary)]/40 [box-shadow:0_0_0_2px_var(--mh-tonal-primary)]'
-                      : '[border-color:var(--mh-hairline)] [background:var(--mh-tile)] hover:[border-color:var(--mh-border-hover)] hover:[background:var(--mh-tile-hover)]',
+                      ? '[border-color:var(--mh-primary)] [background:var(--mh-tonal-primary)]/30 [box-shadow:0_0_0_2px_var(--mh-tonal-primary),var(--mh-card-shadow-hover)]'
+                      : '[border-color:var(--mh-border-strong)] [background:var(--mh-tile)] [box-shadow:var(--mh-tile-shadow)] hover:[border-color:var(--mh-border-hover)] hover:[background:var(--mh-tile-hover)] hover:[box-shadow:var(--mh-card-shadow-hover)]',
                   )}
                 >
-                  <GameArtworkTile
-                    title={game.name}
+                  <GameCoverBanner
+                    title={displayTitle}
                     monogram={matchedPreset?.monogram ?? buildGameMonogram(game.name)}
+                    subtitleTag={matchedPreset?.shortTag ?? sourceLabel}
                     tint={matchedPreset?.tint ?? '#007AFF'}
                     safeCoverUrl={safeCover}
                     coverBroken={failedCoverIds.has(game.id)}
                     onCoverError={() => markCoverFailed(game.id)}
-                    size="md"
+                    selected={selected}
+                    checkTestId={`local-game-check-${game.id}`}
                     testId={`local-game-art-${game.id}`}
+                    topLeftBadge={
+                      <span
+                        className={cn(
+                          'inline-flex items-center rounded-full px-2 py-[3px] text-[10.5px] font-semibold leading-none backdrop-blur-md',
+                          safeCover && !failedCoverIds.has(game.id)
+                            ? 'bg-black/55 text-white'
+                            : 'border [border-color:var(--mh-hairline)] [background:var(--mh-surface)]/85 [color:var(--mh-ink-secondary)]',
+                        )}
+                      >
+                        {sourceLabel}
+                      </span>
+                    }
                   />
 
-                  <div className="min-w-0 flex-1 pr-5">
-                    <div className="truncate text-[13px] font-semibold leading-snug [color:var(--mh-ink)]">
-                      {matchedPreset ? tr(matchedPreset.nameZh, matchedPreset.name) : game.name}
+                  <div className="flex min-w-0 flex-1 flex-col justify-between gap-1.5 px-3.5 py-3">
+                    <div
+                      title={displayTitle}
+                      className="truncate text-[13.5px] font-semibold leading-snug [color:var(--mh-ink)]"
+                    >
+                      {displayTitle}
                     </div>
-                    <div className="mt-1 flex items-center gap-1.5">
-                      <Badge tone="neutral" size="xs">
-                        {formatGameSourceLabel(game.source, tr)}
-                      </Badge>
-                      {primaryProc && (
-                        <span className="truncate text-[11px] mh-mono [color:var(--mh-ink-muted)]">
+                    <div className="flex min-w-0 items-center justify-between gap-2 text-[11.5px] [color:var(--mh-ink-muted)]">
+                      {primaryProc ? (
+                        <span
+                          title={game.processes.join(', ')}
+                          className="min-w-0 truncate mh-mono"
+                        >
                           {primaryProc}
                         </span>
+                      ) : (
+                        <span className="truncate">{sourceLabel}</span>
+                      )}
+                      {game.processes.length > 1 && (
+                        <Badge tone="neutral" size="xs" mono className="shrink-0">
+                          +{game.processes.length - 1}
+                        </Badge>
                       )}
                     </div>
                   </div>
-
-                  {selected && (
-                    <span
-                      data-testid={`local-game-check-${game.id}`}
-                      aria-hidden="true"
-                      className="absolute right-2.5 top-2.5 flex h-5 w-5 items-center justify-center rounded-full [background:var(--mh-primary)] text-white"
-                    >
-                      <Check className="h-3 w-3" strokeWidth={2.75} />
-                    </span>
-                  )}
                 </button>
               )
             })}
@@ -2085,11 +2247,17 @@ export function GameBoostPage() {
             }
           />
         ) : (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,230px),1fr))] gap-2.5">
+          <div
+            data-testid="game-boost-presets-grid"
+            className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,250px),1fr))] gap-3"
+          >
             {filteredPresets.map((preset) => {
               const isSelected = selectedPresetId === preset.id
               const title = tr(preset.nameZh, preset.name)
               const procCount = preset.processes.length
+              const coverKey = `preset:${preset.id}`
+              const presetCoverUrl = coverByPresetId.get(preset.id.toLowerCase()) ?? null
+              const isInstalled = installedPresetIds.has(preset.id.toLowerCase())
 
               return (
                 <button
@@ -2100,34 +2268,57 @@ export function GameBoostPage() {
                   onClick={() => handleSelectPreset(preset)}
                   data-testid={`game-preset-${preset.id}`}
                   className={cn(
-                    'group relative flex min-w-0 items-center gap-2.5 rounded-[11px] border p-2.5 text-left',
-                    'transition-[border-color,box-shadow,background-color] duration-150 ease-out',
+                    'group relative flex min-w-0 flex-col overflow-hidden rounded-[13px] border text-left',
+                    'transition-[border-color,box-shadow,background-color,transform] duration-150 ease-out',
                     'disabled:opacity-60',
                     isSelected
-                      ? '[border-color:var(--mh-primary)] [background:var(--mh-tonal-primary)]/40 [box-shadow:0_0_0_1.5px_var(--mh-tonal-primary)]'
-                      : '[border-color:var(--mh-hairline)] [background:var(--mh-tile)] hover:[border-color:var(--mh-border-hover)] hover:[background:var(--mh-tile-hover)]',
+                      ? '[border-color:var(--mh-primary)] [background:var(--mh-tonal-primary)]/30 [box-shadow:0_0_0_2px_var(--mh-tonal-primary),var(--mh-card-shadow-hover)]'
+                      : '[border-color:var(--mh-border-strong)] [background:var(--mh-tile)] [box-shadow:var(--mh-tile-shadow)] hover:[border-color:var(--mh-border-hover)] hover:[background:var(--mh-tile-hover)] hover:[box-shadow:var(--mh-card-shadow-hover)]',
                   )}
                 >
-                  <GameArtworkTile
+                  <GameCoverBanner
                     title={title}
                     monogram={preset.monogram}
+                    subtitleTag={
+                      preset.id === 'custom'
+                        ? tr('自定义进程 / 网段', 'Custom .exe / CIDR')
+                        : preset.shortTag
+                    }
                     tint={preset.tint}
-                    safeCoverUrl={null}
-                    coverBroken={false}
-                    size="sm"
+                    safeCoverUrl={presetCoverUrl}
+                    coverBroken={failedCoverIds.has(coverKey)}
+                    onCoverError={() => markCoverFailed(coverKey)}
+                    selected={isSelected}
+                    testId={`game-preset-art-${preset.id}`}
+                    topLeftBadge={
+                      isInstalled ? (
+                        <span
+                          className={cn(
+                            'inline-flex items-center rounded-full px-2 py-[3px] text-[10.5px] font-semibold leading-none backdrop-blur-md',
+                            presetCoverUrl && !failedCoverIds.has(coverKey)
+                              ? 'bg-emerald-600/85 text-white'
+                              : '[background:var(--mh-tonal-success)] [color:var(--mh-success-ink)]',
+                          )}
+                        >
+                          {tr('已安装', 'Installed')}
+                        </span>
+                      ) : undefined
+                    }
                   />
 
-                  <div className="min-w-0 flex-1 pr-4">
-                    <div className="truncate text-[12.5px] font-semibold leading-snug [color:var(--mh-ink)]">
+                  <div className="flex min-w-0 flex-1 flex-col justify-between gap-1 px-3 py-2.5">
+                    <div
+                      title={title}
+                      className="truncate text-[13.5px] font-semibold leading-snug [color:var(--mh-ink)]"
+                    >
                       {title}
                     </div>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] [color:var(--mh-ink-muted)]">
-                      <span className="truncate">
+                    <div className="flex min-w-0 items-center justify-between gap-1.5 text-[11.5px] [color:var(--mh-ink-muted)]">
+                      <span className="min-w-0 truncate">
                         {preset.id === 'custom'
                           ? tr('自定义进程 / 网段', 'Custom .exe / CIDR')
                           : preset.shortTag}
                       </span>
-                      <span aria-hidden="true">·</span>
                       <span className="shrink-0 mh-tabular">
                         {procCount > 0
                           ? tr(`${procCount} 进程`, `${procCount} proc`)
@@ -2135,15 +2326,6 @@ export function GameBoostPage() {
                       </span>
                     </div>
                   </div>
-
-                  {isSelected && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute right-2 top-2 flex h-[18px] w-[18px] items-center justify-center rounded-full [background:var(--mh-primary)] text-white"
-                    >
-                      <Check className="h-[11px] w-[11px]" strokeWidth={2.75} />
-                    </span>
-                  )}
                 </button>
               )
             })}
@@ -2280,7 +2462,7 @@ export function GameBoostPage() {
                         key={proc}
                         className="inline-flex items-center gap-1 rounded-full [background:var(--mh-tonal-neutral)] px-2 py-[2px] text-[11px] mh-mono [color:var(--mh-ink-secondary)]"
                       >
-                        <span className="max-w-[180px] truncate">{proc}</span>
+                        <span title={proc} className="max-w-[220px] truncate">{proc}</span>
                         <button
                           type="button"
                           aria-label={tr(`移除 ${proc}`, `Remove ${proc}`)}

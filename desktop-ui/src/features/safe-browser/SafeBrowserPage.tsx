@@ -1084,7 +1084,10 @@ export function SafeBrowserPage() {
                               )}
                             />
                             <div className="min-w-0">
-                              <h3 className="truncate text-[14.5px] font-semibold leading-snug [color:var(--mh-ink)]">
+                              <h3
+                                title={profile.name}
+                                className="truncate text-[14.5px] font-semibold leading-snug [color:var(--mh-ink)]"
+                              >
                                 {profile.name}
                               </h3>
                               <div className="mt-0.5 flex items-center gap-1 text-[12px] [color:var(--mh-ink-muted)]">
@@ -1116,6 +1119,7 @@ export function SafeBrowserPage() {
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Badge
                             tone={exit?.online === false ? 'warning' : 'primary'}
+                            title={exitRegionCode ? `${exitRegionCode} · ${exitLabel}` : exitLabel}
                             className="min-w-0 max-w-full overflow-hidden"
                           >
                             {exitRegionCode && (
@@ -1123,12 +1127,18 @@ export function SafeBrowserPage() {
                                 {exitRegionCode}
                               </span>
                             )}
-                            <span className="truncate">{exitLabel}</span>
+                            <span className="min-w-0 truncate">{exitLabel}</span>
                           </Badge>
 
                           {exit?.region_label && (
-                            <Badge tone="neutral" size="xs" className="min-w-0 max-w-full overflow-hidden">
-                              <span className="truncate">{exit.region_label}</span>
+                            <Badge
+                              tone="neutral"
+                              size="xs"
+                              truncate
+                              title={exit.region_label}
+                              className="max-w-full"
+                            >
+                              {exit.region_label}
                             </Badge>
                           )}
 
@@ -1228,14 +1238,20 @@ export function SafeBrowserPage() {
                                     aria-hidden="true"
                                   />
                                 )}
-                                <span className="font-medium [color:var(--mh-ink-secondary)]">
+                                <span className="shrink-0 whitespace-nowrap font-medium [color:var(--mh-ink-secondary)]">
                                   {tr('出口 IP', 'Exit IP')}
                                 </span>
-                                <span className="truncate font-semibold mh-mono [color:var(--mh-ink)]">
+                                <span
+                                  title={verifiedIp || undefined}
+                                  className="min-w-0 truncate font-semibold mh-mono [color:var(--mh-ink)]"
+                                >
                                   {verifiedIp || tr('待验证', 'Unverified')}
                                 </span>
                                 {verifiedLocation && (
-                                  <span className="truncate text-[11.5px] [color:var(--mh-ink-muted)]">
+                                  <span
+                                    title={verifiedLocation}
+                                    className="min-w-0 truncate text-[11.5px] [color:var(--mh-ink-muted)]"
+                                  >
                                     · {verifiedLocation}
                                   </span>
                                 )}

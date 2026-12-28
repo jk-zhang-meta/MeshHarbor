@@ -244,14 +244,14 @@ export function Select({
     : '[border-color:var(--mh-border-strong)] hover:[border-color:var(--mh-border-hover)]'
 
   return (
-    <div className={cn('relative inline-flex w-full items-center', className)}>
+    <div className={cn('relative inline-flex w-full min-w-0 items-center', className)}>
       <select
         ref={ref}
         className={cn(
           FIELD_BASE,
           heightCls,
           borderCls,
-          'appearance-none pl-3 pr-8 cursor-pointer [box-shadow:var(--mh-btn-shadow)]',
+          'min-w-0 truncate appearance-none pl-3 pr-8 cursor-pointer [box-shadow:var(--mh-btn-shadow)]',
         )}
         {...rest}
       >

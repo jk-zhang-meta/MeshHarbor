@@ -325,7 +325,13 @@ export function VpnConnectionsTab({ snapshot }: VpnActivityTabProps) {
                   {/* Col 4: Process (lg+) */}
                   <div className="hidden min-w-0 lg:flex">
                     {row.process ? (
-                      <Badge tone="neutral" size="xs" className="max-w-full truncate">
+                      <Badge
+                        tone="neutral"
+                        size="xs"
+                        truncate
+                        title={row.process}
+                        className="max-w-full"
+                      >
                         {row.process}
                       </Badge>
                     ) : (
@@ -534,7 +540,7 @@ export function VpnLogsTab({ snapshot: _snapshot }: VpnActivityTabProps) {
                     tone={logLevelTone(entry.level)}
                     size="xs"
                     mono
-                    className="w-[62px] shrink-0 justify-center uppercase"
+                    className="min-w-[66px] shrink-0 justify-center uppercase"
                   >
                     {entry.level}
                   </Badge>

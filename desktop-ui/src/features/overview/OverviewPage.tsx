@@ -976,18 +976,25 @@ export function OverviewPage() {
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[13px] font-medium [color:var(--mh-ink)]">
+                          <span
+                            title={dev.display_name?.trim() || dev.name}
+                            className="truncate text-[13px] font-medium [color:var(--mh-ink)]"
+                          >
                             {dev.display_name?.trim() || dev.name}
                           </span>
                           {isSelf && (
-                            <Badge tone="primary" size="xs">
+                            <Badge tone="primary" size="xs" className="shrink-0">
                               {tr('本机', 'This device')}
                             </Badge>
                           )}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11.5px] [color:var(--mh-ink-muted)]">
-                          <span className="mh-mono">{dev.overlay_ip || '—'}</span>
-                          {loc && <span className="truncate">· {loc}</span>}
+                        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] [color:var(--mh-ink-muted)]">
+                          <span className="shrink-0 mh-mono">{dev.overlay_ip || '—'}</span>
+                          {loc && (
+                            <span title={loc} className="min-w-0 truncate">
+                              · {loc}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>

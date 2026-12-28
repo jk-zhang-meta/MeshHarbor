@@ -218,26 +218,35 @@ function ImperativeGlobeCanvas({
       </div>
 
       {/* Hover node popover */}
-      {hover && (
-        <div
-          className="pointer-events-none absolute z-20 min-w-[152px] -translate-x-1/2 -translate-y-[calc(100%+12px)] rounded-[10px] border [border-color:var(--mh-border-strong)] [background:var(--mh-surface)] [box-shadow:var(--mh-overlay-shadow)] px-2.5 py-2 text-[11.5px]"
-          style={{ left: hover.x, top: hover.y }}
-        >
-          <div className="flex items-center gap-1.5 font-semibold [color:var(--mh-ink)]">
-            <OsIcon os={hover.node.os} size={13} className="[color:var(--mh-ink-secondary)]" />
-            <span className="truncate max-w-[140px]">{hover.node.name}</span>
-          </div>
-          {(hover.node.ip || hover.node.city || hover.node.latencyMs != null) && (
-            <div className="mt-1 flex items-center gap-2 text-[11px] [color:var(--mh-ink-muted)] mh-mono">
-              {hover.node.ip && <span>{hover.node.ip}</span>}
-              {hover.node.city && <span className="font-sans">{hover.node.city}</span>}
-              {typeof hover.node.latencyMs === 'number' && (
-                <span>{Math.round(hover.node.latencyMs)} ms</span>
-              )}
+      {hover && (() => {
+        const hostW = hostRef.current?.clientWidth ?? 0
+        const clampedX =
+          hostW > 260 ? Math.max(130, Math.min(hostW - 130, hover.x)) : hover.x
+        const flipBelow = hover.y < 76
+        return (
+          <div
+            className={cn(
+              'pointer-events-none absolute z-20 min-w-[152px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-[10px] border [border-color:var(--mh-border-strong)] [background:var(--mh-surface)] [box-shadow:var(--mh-overlay-shadow)] px-2.5 py-2 text-[11.5px]',
+              flipBelow ? 'translate-y-3' : '-translate-y-[calc(100%+12px)]',
+            )}
+            style={{ left: clampedX, top: hover.y }}
+          >
+            <div className="flex min-w-0 items-center gap-1.5 font-semibold [color:var(--mh-ink)]">
+              <OsIcon os={hover.node.os} size={13} className="shrink-0 [color:var(--mh-ink-secondary)]" />
+              <span className="min-w-0 truncate max-w-[240px]">{hover.node.name}</span>
             </div>
-          )}
-        </div>
-      )}
+            {(hover.node.ip || hover.node.city || hover.node.latencyMs != null) && (
+              <div className="mt-1 flex items-center gap-2 text-[11px] [color:var(--mh-ink-muted)] mh-mono">
+                {hover.node.ip && <span className="shrink-0">{hover.node.ip}</span>}
+                {hover.node.city && <span className="truncate font-sans">{hover.node.city}</span>}
+                {typeof hover.node.latencyMs === 'number' && (
+                  <span className="shrink-0">{Math.round(hover.node.latencyMs)} ms</span>
+                )}
+              </div>
+            )}
+          </div>
+        )
+      })()}
     </div>
   )
 }

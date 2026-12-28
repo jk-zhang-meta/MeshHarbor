@@ -62,6 +62,8 @@ export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
   tone?: BadgeTone
   mono?: boolean
   size?: 'xs' | 'sm'
+  /** Safely ellipsizes label text inside a child blockified span so inline-flex badges never hard-clip glyphs. */
+  truncate?: boolean
   children: ReactNode
 }
 
@@ -77,22 +79,35 @@ export function Badge({
   tone = 'neutral',
   mono = false,
   size = 'sm',
+  truncate = false,
   className,
   children,
   ...rest
 }: BadgeProps) {
+  const hasTruncateClass = typeof className === 'string' && /\btruncate\b/.test(className)
+  const shouldTruncate = truncate || hasTruncateClass
+  const sanitizedClassName =
+    hasTruncateClass && typeof className === 'string'
+      ? className.replace(/\btruncate\b/g, '').trim()
+      : className
+
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 rounded-full font-medium leading-none whitespace-nowrap',
-        size === 'xs' ? 'px-1.5 py-[2px] text-[10.5px]' : 'px-2 py-[3px] text-[11.5px]',
+        'inline-flex items-center gap-1 rounded-full font-medium leading-[1.25] whitespace-nowrap',
+        size === 'xs' ? 'px-1.5 py-[1.5px] text-[10.5px]' : 'px-2 py-[2.5px] text-[11.5px]',
         BADGE_TONE_CLASSES[tone],
         mono && 'mh-mono',
-        className,
+        shouldTruncate && 'min-w-0 max-w-full overflow-hidden',
+        sanitizedClassName,
       )}
       {...rest}
     >
-      {children}
+      {shouldTruncate ? (
+        <span className="min-w-0 truncate leading-[1.25]">{children}</span>
+      ) : (
+        children
+      )}
     </span>
   )
 }

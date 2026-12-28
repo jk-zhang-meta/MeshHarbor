@@ -619,7 +619,7 @@ export function QuickDropPage() {
             <span
               data-testid="quickdrop-download-dir"
               title={downloadDir}
-              className="inline-flex max-w-[200px] items-center gap-1.5 rounded-full border [border-color:var(--mh-hairline)] [background:var(--mh-surface)] px-2.5 py-1 text-[11.5px] [color:var(--mh-ink-secondary)]"
+              className="inline-flex max-w-[280px] sm:max-w-[340px] items-center gap-1.5 rounded-full border [border-color:var(--mh-hairline)] [background:var(--mh-surface)] px-2.5 py-1 text-[11.5px] [color:var(--mh-ink-secondary)]"
             >
               <FolderOpen className="h-3.5 w-3.5 shrink-0 [color:var(--mh-ink-muted)]" aria-hidden="true" />
               <span className="truncate mh-mono">{downloadDir}</span>

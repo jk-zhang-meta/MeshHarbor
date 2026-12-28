@@ -640,7 +640,7 @@ export function DevicesPage() {
         ) : (
           <Card padding="none" className="overflow-hidden" data-testid="devices-list-card">
             {/* Desktop Column Header */}
-            <div className="hidden items-center gap-3 border-b [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)] px-4 py-2 text-[11.5px] font-semibold [color:var(--mh-ink-muted)] md:grid md:grid-cols-[minmax(0,1fr)_88px_134px_116px_136px] xl:grid-cols-[minmax(0,1.4fr)_104px_156px_138px_82px_162px]">
+            <div className="hidden items-center gap-3 border-b [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)] px-4 py-2 text-[11.5px] font-semibold [color:var(--mh-ink-muted)] md:grid md:grid-cols-[minmax(0,1fr)_104px_138px_132px_164px] xl:grid-cols-[minmax(0,1.4fr)_112px_156px_146px_88px_174px]">
               <span>{tr('设备', 'Device')}</span>
               <span>{tr('状态', 'Status')}</span>
               <span>{tr('组网 IP', 'Mesh IP')}</span>
@@ -678,8 +678,8 @@ export function DevicesPage() {
                     onClick={() => setInspectedDeviceId(dev.id)}
                     className={cn(
                       'grid cursor-pointer grid-cols-1 items-center gap-2.5 px-4 py-3 transition-colors duration-100',
-                      'md:grid-cols-[minmax(0,1fr)_88px_134px_116px_136px] md:gap-3',
-                      'xl:grid-cols-[minmax(0,1.4fr)_104px_156px_138px_82px_162px]',
+                      'md:grid-cols-[minmax(0,1fr)_104px_138px_132px_164px] md:gap-3',
+                      'xl:grid-cols-[minmax(0,1.4fr)_112px_156px_146px_88px_174px]',
                       inspectedDeviceId === dev.id
                         ? '[background:var(--mh-tonal-primary)]'
                         : 'hover:[background:var(--mh-surface-hover)]',
@@ -699,7 +699,10 @@ export function DevicesPage() {
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-[13.5px] font-medium [color:var(--mh-ink)]">
+                          <span
+                            title={displayName}
+                            className="truncate text-[13.5px] font-medium [color:var(--mh-ink)]"
+                          >
                             {displayName}
                           </span>
                           {isSelf && (
@@ -764,7 +767,10 @@ export function DevicesPage() {
                     >
                       {dev.overlay_ip ? (
                         <>
-                          <span className="truncate mh-mono text-[12px] [color:var(--mh-ink-secondary)]">
+                          <span
+                            title={dev.overlay_ip}
+                            className="truncate mh-mono text-[12px] [color:var(--mh-ink-secondary)]"
+                          >
                             {dev.overlay_ip}
                           </span>
                           <button

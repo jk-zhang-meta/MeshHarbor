@@ -945,6 +945,7 @@ export interface GameLibraryScanResponse {
   supported: boolean
   os: 'windows' | 'macos' | 'linux'
   games: DetectedLocalGame[]
+  preset_covers?: Record<string, string>
 }
 
 export interface PickedGameExecutable {

@@ -2367,6 +2367,7 @@ export function createMockDesktopApi(): DesktopApi {
           supported: os === 'windows',
           os,
           games: os === 'windows' ? getState().localGames.map((g) => ({ ...g, processes: [...g.processes] })) : [],
+          preset_covers: {},
         }
       },
       async pickGameExecutable() {

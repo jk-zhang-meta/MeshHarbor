@@ -488,10 +488,19 @@ export function VpnRoutingTab({ snapshot, applying, onApply }: VpnRoutingTabProp
                           <Badge tone="neutral" size="xs" mono>
                             {parsed.type}
                           </Badge>
-                          <span className="truncate mh-mono [color:var(--mh-ink)]">
+                          <span
+                            title={parsed.pattern}
+                            className="truncate mh-mono [color:var(--mh-ink)]"
+                          >
                             {parsed.pattern}
                           </span>
-                          <Badge tone={policyBadgeTone(parsed.policy)} size="xs">
+                          <Badge
+                            tone={policyBadgeTone(parsed.policy)}
+                            size="xs"
+                            truncate
+                            title={parsed.policy}
+                            className="max-w-[200px]"
+                          >
                             {parsed.policy}
                           </Badge>
                         </div>
@@ -571,11 +580,20 @@ export function VpnRoutingTab({ snapshot, applying, onApply }: VpnRoutingTabProp
                           <Badge tone="neutral" size="xs" mono className="shrink-0">
                             {parsed.type}
                           </Badge>
-                          <span className="min-w-0 truncate mh-mono [color:var(--mh-ink)]">
+                          <span
+                            title={parsed.pattern}
+                            className="min-w-0 truncate mh-mono [color:var(--mh-ink)]"
+                          >
                             {parsed.pattern}
                           </span>
                         </div>
-                        <Badge tone={policyBadgeTone(parsed.policy)} size="xs" className="shrink-0">
+                        <Badge
+                          tone={policyBadgeTone(parsed.policy)}
+                          size="xs"
+                          truncate
+                          title={parsed.policy}
+                          className="max-w-[200px] shrink-0"
+                        >
                           {parsed.policy}
                         </Badge>
                       </div>
@@ -627,7 +645,10 @@ export function VpnRoutingTab({ snapshot, applying, onApply }: VpnRoutingTabProp
                 <Card key={p.name} padding="md" className="flex flex-col justify-between gap-3">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[13.5px] font-semibold mh-mono [color:var(--mh-ink)]">
+                      <span
+                        title={p.name}
+                        className="truncate text-[13.5px] font-semibold mh-mono [color:var(--mh-ink)]"
+                      >
                         {p.name}
                       </span>
                       <Badge tone="primary" size="xs" mono>

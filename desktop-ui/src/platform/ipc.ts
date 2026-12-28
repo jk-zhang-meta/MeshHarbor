@@ -1631,10 +1631,13 @@ function createTauriDesktopApi(): DesktopApi {
         const res = await invokeTauri<GameLibraryScanResponse>('cmd_game_library_scan')
         if (getAccountEpoch() !== entryEpoch) throw new Error('Account session changed')
         const games: DetectedLocalGame[] = Array.isArray(res?.games) ? res.games : []
+        const presetCovers: Record<string, string> =
+          res?.preset_covers && typeof res.preset_covers === 'object' ? res.preset_covers : {}
         return {
           supported: Boolean(res?.supported),
           os: res?.os === 'macos' || res?.os === 'linux' ? res.os : 'windows',
           games,
+          preset_covers: presetCovers,
         }
       },
       async pickGameExecutable() {

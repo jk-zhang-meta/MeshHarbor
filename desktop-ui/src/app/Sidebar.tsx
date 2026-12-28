@@ -190,7 +190,13 @@ export function Sidebar({ onOpenPalette, onNavigateComplete }: SidebarProps) {
                     : 'bg-[var(--mh-ink-muted)]',
               )}
             />
-            <span className="truncate">
+            <span
+              title={
+                status?.device_name ||
+                (isControlOnline ? tr('已连接', 'Connected') : tr('本机就绪', 'Local Ready'))
+              }
+              className="truncate"
+            >
               {status?.device_name ||
                 (isControlOnline ? tr('已连接', 'Connected') : tr('本机就绪', 'Local Ready'))}
             </span>
@@ -211,7 +217,7 @@ export function Sidebar({ onOpenPalette, onNavigateComplete }: SidebarProps) {
           )}
         >
           <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
-          <span className="flex-1 truncate text-left">{tr('快速跳转…', 'Quick Jump…')}</span>
+          <span className="min-w-0 flex-1 truncate text-left">{tr('快速跳转…', 'Quick Jump…')}</span>
           <kbd className="rounded-[4px] border border-[var(--mh-hairline)] bg-[var(--mh-surface-subtle)] px-1 py-[1px] text-[10px] font-medium text-[var(--mh-ink-muted)] mh-mono">
             {macLike ? '⌘K' : 'Ctrl K'}
           </kbd>
@@ -263,7 +269,14 @@ export function Sidebar({ onOpenPalette, onNavigateComplete }: SidebarProps) {
                   strokeWidth={1.8}
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-[12.5px] font-semibold leading-[1.2]">
+                  <div
+                    title={
+                      isSignedIn
+                        ? signedInEmail || tr('已登录账号', 'Signed In')
+                        : tr('登录账号', 'Sign In')
+                    }
+                    className="truncate text-[12.5px] font-semibold leading-[1.2]"
+                  >
                     {isSignedIn
                       ? signedInEmail || tr('已登录账号', 'Signed In')
                       : tr('登录账号', 'Sign In')}

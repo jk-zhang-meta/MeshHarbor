@@ -563,16 +563,19 @@ export function ClipboardPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2 text-[12px] [color:var(--mh-ink-secondary)]">
                         <OsIcon os={osHint} size={15} />
-                        <span className="truncate font-medium [color:var(--mh-ink)]">
+                        <span
+                          title={item.source_device_name}
+                          className="min-w-0 truncate font-medium [color:var(--mh-ink)]"
+                        >
                           {item.source_device_name}
                         </span>
-                        <Badge tone="neutral" size="xs">
+                        <Badge tone="neutral" size="xs" className="shrink-0">
                           {item.kind === 'image_png' ? 'PNG' : tr('文本', 'Text')}
                         </Badge>
-                        <span className="mh-mono text-[11px] [color:var(--mh-ink-muted)]">
+                        <span className="shrink-0 whitespace-nowrap mh-mono text-[11px] [color:var(--mh-ink-muted)]">
                           {formatBytes(item.size_bytes)}
                         </span>
-                        <span className="text-[11px] [color:var(--mh-ink-muted)]">
+                        <span className="shrink-0 whitespace-nowrap text-[11px] [color:var(--mh-ink-muted)]">
                           · {formatRelativeTime(item.created_at_ms, locale)}
                         </span>
                       </div>
@@ -605,7 +608,7 @@ export function ClipboardPage() {
                       </div>
                     </div>
 
-                    <pre className="max-h-[88px] overflow-hidden whitespace-pre-wrap break-all rounded-[9px] [background:var(--mh-surface-subtle)] px-3 py-2 text-[12px] leading-relaxed mh-mono [color:var(--mh-ink)]">
+                    <pre className="max-h-[96px] overflow-y-auto whitespace-pre-wrap break-all rounded-[9px] [background:var(--mh-surface-subtle)] px-3 py-2 text-[12px] leading-relaxed mh-mono mh-scroll [color:var(--mh-ink)]">
                       {item.preview}
                     </pre>
                   </div>

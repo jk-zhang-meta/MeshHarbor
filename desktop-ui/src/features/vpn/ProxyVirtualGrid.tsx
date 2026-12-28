@@ -426,18 +426,23 @@ function GroupVirtualSection({
                             </div>
 
                             {/* Bottom Row: Protocol / UDP / Multiplier + LatencyPill */}
-                            <div className="flex w-full items-center justify-between gap-1.5">
-                              <div className="flex min-w-0 items-center gap-1 overflow-hidden">
-                                <Badge tone={selected ? 'primary' : 'neutral'} size="xs">
+                            <div className="flex w-full min-w-0 items-center justify-between gap-1.5">
+                              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+                                <Badge
+                                  tone={selected ? 'primary' : 'neutral'}
+                                  size="xs"
+                                  truncate
+                                  title={proto}
+                                >
                                   {proto}
                                 </Badge>
                                 {showUdp && (
-                                  <span className="inline-flex items-center rounded-[4px] border border-[var(--mh-hairline)] bg-[var(--mh-surface-subtle)] px-1 py-[1px] text-[9.5px] font-semibold tracking-tight [color:var(--mh-ink-muted)]">
+                                  <span className="inline-flex shrink-0 items-center rounded-[4px] border border-[var(--mh-hairline)] bg-[var(--mh-surface-subtle)] px-1 py-[1px] text-[9.5px] font-semibold tracking-tight [color:var(--mh-ink-muted)]">
                                     UDP
                                   </span>
                                 )}
                                 {mult && (
-                                  <span className="truncate text-[10px] font-medium mh-mono [color:var(--mh-warning-ink)]">
+                                  <span className="shrink-0 text-[10px] font-medium mh-mono [color:var(--mh-warning-ink)]">
                                     {mult}
                                   </span>
                                 )}
