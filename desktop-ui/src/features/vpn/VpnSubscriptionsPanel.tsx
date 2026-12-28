@@ -308,7 +308,7 @@ export function VpnSubscriptionsPanel({ snapshot }: VpnSubscriptionsPanelProps) 
           />
         </Card>
       ) : (
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 2xl:grid-cols-3" data-testid="vpn-subscriptions-list">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,380px),1fr))] gap-3" data-testid="vpn-subscriptions-list">
           {items.map((sub) => {
             const isActive = sub.id === activeSubId
             const isOfficial = Boolean(sub.is_official || sub.id === 'auto')

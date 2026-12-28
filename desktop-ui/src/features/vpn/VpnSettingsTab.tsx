@@ -260,6 +260,8 @@ export function VpnSettingsTab({ snapshot, applying, onApply }: VpnSettingsTabPr
         </AlertBanner>
       )}
 
+      <div className="grid grid-cols-1 items-start gap-5 min-[1920px]:grid-cols-2">
+      <div className="space-y-5">
       {/* Group 1: Network & Ports */}
       <section>
         <SectionTitle>{tr('网络与端口', 'Network & Ports')}</SectionTitle>
@@ -466,6 +468,7 @@ export function VpnSettingsTab({ snapshot, applying, onApply }: VpnSettingsTabPr
           </InsetRow>
         </InsetGroup>
       </section>
+      </div>
 
       {/* Group 3: Routing & DNS */}
       <section>
@@ -636,6 +639,7 @@ export function VpnSettingsTab({ snapshot, applying, onApply }: VpnSettingsTabPr
           </InsetRow>
         </InsetGroup>
       </section>
+      </div>
 
       {/* Bottom Save Button Mirror when Dirty */}
       {isDirty && (

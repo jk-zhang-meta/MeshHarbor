@@ -70,13 +70,9 @@ const ROW_GAP = 10
 const ROW_ESTIMATE = TILE_HEIGHT + ROW_GAP
 
 function computeColumns(width: number, mode: ProxyColumnMode): number {
-  const maxSafe = width < 460 ? 1 : width < 680 ? 2 : width < 960 ? 3 : width < 1380 ? 4 : 5
+  const maxSafe = width < 460 ? 1 : width < 680 ? 2 : width < 960 ? 3 : width < 1380 ? 4 : 10
   if (mode === 'auto') {
-    if (width >= 1400) return 5
-    if (width >= 1060) return 4
-    if (width >= 720) return 3
-    if (width >= 460) return 2
-    return 1
+    return Math.max(1, Math.min(10, Math.floor((width + 10) / 310)))
   }
   const requested = Number.parseInt(mode, 10)
   return Math.max(1, Math.min(requested, maxSafe))
@@ -488,7 +484,7 @@ export function ProxyVirtualGrid({
   }, [])
 
   const maxCanvasHeight = useMemo(
-    () => Math.max(460, Math.min(840, windowHeight - 310)),
+    () => Math.max(460, windowHeight - 310),
     [windowHeight],
   )
 

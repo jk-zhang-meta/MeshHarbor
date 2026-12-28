@@ -310,7 +310,6 @@ export function OverviewPage() {
         if (rttA !== rttB) return rttA - rttB
         return (a.display_name || a.name).localeCompare(b.display_name || b.name)
       })
-      .slice(0, 48)
   }, [devices, peerLookup, livePings])
 
   const inspectedDevice = useMemo(

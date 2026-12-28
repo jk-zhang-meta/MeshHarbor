@@ -381,6 +381,7 @@ export function AccountPage() {
         )}
       />
 
+      <div className="grid grid-cols-1 items-start gap-5 min-[1920px]:grid-cols-2">
       {/* Primary Account Card (Single Primary Account — NO multi-account switcher) */}
       <section data-testid="account-primary-card">
         <SectionTitle>{tr('主账号', 'Primary Account')}</SectionTitle>
@@ -785,6 +786,7 @@ export function AccountPage() {
           </AlertBanner>
         )}
       </section>
+      </div>
 
       {/* Sign Out Confirmation Dialog */}
       <Dialog

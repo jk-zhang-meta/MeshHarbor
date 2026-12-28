@@ -212,6 +212,7 @@ export function SettingsPage() {
         )}
       />
 
+      <div className="grid grid-cols-1 items-start gap-5 min-[1920px]:grid-cols-2">
       {/* General */}
       <section data-testid="settings-general-group">
         <SectionTitle>{tr('常规', 'General')}</SectionTitle>
@@ -488,7 +489,7 @@ export function SettingsPage() {
       </section>
 
       {/* Advanced Service Parameters (Collapsible Read-Only Disclosure) */}
-      <section data-testid="settings-advanced-group">
+      <section data-testid="settings-advanced-group" className="min-[1920px]:col-span-2">
         <SectionTitle>{tr('高级排查', 'Advanced Diagnostics')}</SectionTitle>
         <InsetGroup>
           <button
@@ -627,6 +628,7 @@ export function SettingsPage() {
           )}
         </InsetGroup>
       </section>
+      </div>
     </div>
   )
 }

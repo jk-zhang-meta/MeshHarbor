@@ -1947,7 +1947,7 @@ export function GameBoostPage() {
             )}
           />
         ) : (
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,240px),1fr))] gap-2.5">
             {localGames.map((game) => {
               const matchedPreset = findCuratedGamePreset(game.preset_id)
               const safeCover = getSafeCoverDataUrl(game.cover_data_url)
@@ -2085,7 +2085,7 @@ export function GameBoostPage() {
             }
           />
         ) : (
-          <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-4">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,230px),1fr))] gap-2.5">
             {filteredPresets.map((preset) => {
               const isSelected = selectedPresetId === preset.id
               const title = tr(preset.nameZh, preset.name)

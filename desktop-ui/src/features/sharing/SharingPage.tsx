@@ -369,7 +369,7 @@ export function SharingPage() {
               />
             </Card>
           ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,420px),1fr))] gap-3">
               {received.map((share) => {
                 const name = share.device_display_name || share.device_name || share.device_id
                 const tokens = shareFeatureTokens(share)

@@ -1027,7 +1027,7 @@ export function SafeBrowserPage() {
               </Card>
             ) : (
               <div
-                className="grid grid-cols-1 gap-4 lg:grid-cols-2"
+                className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,440px),1fr))] gap-4"
                 data-testid="safe-browser-grid"
               >
                 {profiles.map((profile) => {
