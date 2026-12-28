@@ -38,9 +38,12 @@ import { cn } from '@/lib/cn'
 
 export type ProxySortMode = 'default' | 'latency' | 'name'
 export type ProxyColumnMode = '1' | '2' | '3' | '4' | 'auto'
+export type ProxyGroupColumnMode = '1' | '2' | '3' | 'auto'
 
 const PROXY_COLS_STORAGE_KEY = 'mh.vpn.proxyColumns'
+const PROXY_GROUP_COLS_STORAGE_KEY = 'mh.vpn.proxyGroupColumns'
 const DEFAULT_PROXY_COLUMN_MODE: ProxyColumnMode = '2'
+const DEFAULT_PROXY_GROUP_COLUMN_MODE: ProxyGroupColumnMode = '2'
 
 function readSavedColumnMode(): ProxyColumnMode {
   if (typeof window === 'undefined') return DEFAULT_PROXY_COLUMN_MODE
@@ -53,6 +56,30 @@ function readSavedColumnMode(): ProxyColumnMode {
     /* ignore storage errors */
   }
   return DEFAULT_PROXY_COLUMN_MODE
+}
+
+function readSavedGroupColumnMode(): ProxyGroupColumnMode {
+  if (typeof window === 'undefined') return DEFAULT_PROXY_GROUP_COLUMN_MODE
+  try {
+    const raw = window.localStorage.getItem(PROXY_GROUP_COLS_STORAGE_KEY)
+    if (raw === '1' || raw === '2' || raw === '3' || raw === 'auto') {
+      return raw
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return DEFAULT_PROXY_GROUP_COLUMN_MODE
+}
+
+function computeGroupColumns(outerWidth: number, mode: ProxyGroupColumnMode): number {
+  // Always gracefully fall back to 1 column on narrow windows so cards stay readable.
+  if (outerWidth < 1040) return 1
+  if (mode === 'auto') {
+    return Math.max(1, Math.min(4, Math.floor((outerWidth + 14) / 620)))
+  }
+  const requested = Number.parseInt(mode, 10)
+  const maxSafe = outerWidth < 1560 ? 2 : 3
+  return Math.max(1, Math.min(requested, maxSafe))
 }
 
 export interface ProxyVirtualGridProps {
@@ -456,16 +483,34 @@ export function ProxyVirtualGrid({
   const [searchInput, setSearchInput] = useState('')
   const deferredSearch = useDeferredValue(searchInput)
   const [sortMode, setSortMode] = useState<ProxySortMode>('default')
+  const [groupColumnMode, setGroupColumnMode] = useState<ProxyGroupColumnMode>(
+    readSavedGroupColumnMode,
+  )
   const [columnMode, setColumnMode] = useState<ProxyColumnMode>(readSavedColumnMode)
   const [hideUnavailable, setHideUnavailable] = useState(false)
   const [optimisticMap, setOptimisticMap] = useState<Record<string, string>>({})
+  const [groupsGridEl, setGroupsGridEl] = useState<HTMLDivElement | null>(null)
+  const [outerGridWidth, setOuterGridWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? Math.max(320, window.innerWidth - 260) : 1180,
+  )
   const [windowHeight, setWindowHeight] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerHeight : 900,
   )
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(() => {
-    const first = groups[0]?.name
-    return first ? { [first]: true } : {}
+    const init: Record<string, boolean> = {}
+    if (groups[0]?.name) init[groups[0].name] = true
+    if (groups[1]?.name && readSavedGroupColumnMode() !== '1') init[groups[1].name] = true
+    return init
   })
+
+  const handleGroupColumnModeChange = useCallback((next: ProxyGroupColumnMode) => {
+    setGroupColumnMode(next)
+    try {
+      window.localStorage.setItem(PROXY_GROUP_COLS_STORAGE_KEY, next)
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [])
 
   const handleColumnModeChange = useCallback((next: ProxyColumnMode) => {
     setColumnMode(next)
@@ -477,12 +522,26 @@ export function ProxyVirtualGrid({
   }, [])
 
   useEffect(() => {
+    if (!groupsGridEl) return
+    const update = () => {
+      const w = Math.floor(groupsGridEl.getBoundingClientRect().width)
+      if (w > 0) setOuterGridWidth(w)
+    }
+    update()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(update)
+    ro.observe(groupsGridEl)
+    return () => ro.disconnect()
+  }, [groupsGridEl])
+
+  useEffect(() => {
     if (typeof window === 'undefined') return
     const onResize = () => setWindowHeight(window.innerHeight)
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
+  const effectiveGroupCols = computeGroupColumns(outerGridWidth, groupColumnMode)
   const maxCanvasHeight = useMemo(
     () => Math.max(460, windowHeight - 310),
     [windowHeight],
@@ -490,14 +549,16 @@ export function ProxyVirtualGrid({
 
   const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({})
 
-  // Ensure the primary group opens automatically once snapshot groups arrive
+  // Ensure primary group(s) open automatically once snapshot groups arrive
   useEffect(() => {
     if (groups.length === 0) return
     setExpandedGroups((prev) => {
       if (Object.keys(prev).length > 0) return prev
-      return { [groups[0]!.name]: true }
+      const next: Record<string, boolean> = { [groups[0]!.name]: true }
+      if (groups[1]?.name && groupColumnMode !== '1') next[groups[1].name] = true
+      return next
     })
-  }, [groups])
+  }, [groups, groupColumnMode])
 
   const toggleGroup = useCallback((name: string) => {
     setExpandedGroups((prev) => ({ ...prev, [name]: !prev[name] }))
@@ -623,7 +684,25 @@ export function ProxyVirtualGrid({
           />
           <div className="flex items-center gap-1.5">
             <span className="text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
-              {tr('列数', 'Cols')}
+              {tr('分组列', 'Groups')}
+            </span>
+            <SegmentedControl
+              size="sm"
+              value={groupColumnMode}
+              onChange={handleGroupColumnModeChange}
+              ariaLabel={tr('策略分组排列列数', 'Proxy group layout columns')}
+              testId="vpn-proxy-group-columns"
+              options={[
+                { value: '1', label: '1', testId: 'vpn-group-cols-1' },
+                { value: '2', label: '2', testId: 'vpn-group-cols-2' },
+                { value: '3', label: '3', testId: 'vpn-group-cols-3' },
+                { value: 'auto', label: tr('自动', 'Auto'), testId: 'vpn-group-cols-auto' },
+              ]}
+            />
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
+              {tr('节点列', 'Nodes')}
             </span>
             <SegmentedControl
               size="sm"
@@ -682,8 +761,16 @@ export function ProxyVirtualGrid({
         </div>
       </Card>
 
-      {/* Expandable Group Accordions with Virtualized Bordered Tile Grids */}
-      <div className="space-y-3">
+      {/* Expandable Group Accordions arranged in responsive multi-column grid (default 2 cols, 1 col narrow) */}
+      <div
+        ref={setGroupsGridEl}
+        data-testid="vpn-proxy-groups-grid"
+        data-group-cols={effectiveGroupCols}
+        style={{
+          gridTemplateColumns: `repeat(${effectiveGroupCols}, minmax(0, 1fr))`,
+        }}
+        className="grid items-start gap-3.5"
+      >
         {groups.map((group, idx) => (
           <GroupVirtualSection
             key={group.name}
