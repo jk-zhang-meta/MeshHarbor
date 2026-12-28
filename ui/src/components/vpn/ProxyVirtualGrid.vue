@@ -92,6 +92,7 @@
             <div
               v-if="row.kind === 'header'"
               class="pvg-group-header"
+              :class="{ 'pvg-group-header--not-first': row.top > 0 }"
               :style="{ height: `${HEADER_ROW_HEIGHT}px` }"
               :data-group-name="row.group.name"
               :data-testid="`pvg-group-header-${row.group.name}`"
@@ -130,7 +131,7 @@
               </button>
             </div>
 
-            <!-- Virtualized Node Tile Row (64px fixed, N responsive columns) -->
+            <!-- Virtualized Node Tile Row (72px fixed, N responsive columns) -->
             <div
               v-else
               class="pvg-node-row"
@@ -186,7 +187,7 @@ import { vpnLatencyTier } from '@/utils/latencyTone'
 import type { LocalVpnProxyGroup, LocalVpnProxyNode } from '@/platform'
 
 const HEADER_ROW_HEIGHT = 48
-const NODE_ROW_HEIGHT = 64
+const NODE_ROW_HEIGHT = 72
 const OVERSCAN_ROWS = 4
 const FALLBACK_VIEWPORT_HEIGHT = 560
 const MIN_VIEWPORT_HEIGHT = 420
@@ -261,12 +262,20 @@ const effectiveColumns = computed(() => Math.max(1, props.columns ?? measuredCol
 
 let resizeObserver: ResizeObserver | null = null
 let resizeAttached = false
+const isVitestEnv =
+  typeof import.meta !== 'undefined' &&
+  Boolean(
+    (import.meta as unknown as { env?: { MODE?: string; VITEST?: boolean } }).env?.MODE ===
+      'test' ||
+      (import.meta as unknown as { env?: { VITEST?: boolean } }).env?.VITEST,
+  )
 
 function updateViewportMetrics() {
   if (typeof window === 'undefined') return
   const el = viewportRef.value
   if (!el) return
   const rect = el.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
   if (props.viewportHeight == null && window.innerHeight > 0) {
     const avail = Math.floor(window.innerHeight - rect.top - 24)
     if (Number.isFinite(avail) && avail > 0) {
@@ -300,6 +309,7 @@ function detachResizeListeners() {
 }
 
 let cancelActivateMeasure: (() => void) | null = null
+let mountMeasureRafId: number | null = null
 let isGridActive = true
 
 function cancelPendingActivateMeasure() {
@@ -309,14 +319,31 @@ function cancelPendingActivateMeasure() {
   }
 }
 
+function cancelPendingMountMeasure() {
+  if (mountMeasureRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(mountMeasureRafId)
+    mountMeasureRafId = null
+  }
+}
+
 onMounted(() => {
   isGridActive = true
-  updateViewportMetrics()
   attachResizeListeners()
+  if (isVitestEnv || typeof requestAnimationFrame !== 'function') {
+    updateViewportMetrics()
+    return
+  }
+  cancelPendingMountMeasure()
+  mountMeasureRafId = requestAnimationFrame(() => {
+    mountMeasureRafId = null
+    if (!isGridActive) return
+    updateViewportMetrics()
+  })
 })
 
 onActivated(() => {
   isGridActive = true
+  cancelPendingMountMeasure()
   cancelPendingActivateMeasure()
   // Retain prior measuredHeight/measuredColumns for Frame 1; re-measure after paint.
   cancelActivateMeasure = scheduleAfterPaint(() => {
@@ -329,12 +356,14 @@ onActivated(() => {
 
 onDeactivated(() => {
   isGridActive = false
+  cancelPendingMountMeasure()
   cancelPendingActivateMeasure()
   detachResizeListeners()
 })
 
 onBeforeUnmount(() => {
   isGridActive = false
+  cancelPendingMountMeasure()
   cancelPendingActivateMeasure()
   detachResizeListeners()
 })
@@ -583,14 +612,14 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
 .pvg-shell {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 .pvg-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px;
 }
 .pvg-toolbar-left,
 .pvg-toolbar-right {
@@ -601,31 +630,56 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
 }
 .pvg-search {
   height: 32px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: rgb(var(--v-theme-surface));
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-surface);
   color: rgb(var(--v-theme-on-surface));
   font-size: 13px;
-  min-width: 190px;
+  min-width: 196px;
+  outline: none;
+  box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.04);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.pvg-search::placeholder {
+  color: rgba(var(--v-theme-on-surface), 0.46);
+}
+.pvg-search:hover:not(:focus) {
+  border-color: var(--mh-border-hover);
+}
+.pvg-search:focus {
+  border-color: rgb(var(--v-theme-primary));
+  box-shadow: 0 0 0 3px rgba(var(--v-theme-primary), 0.16);
 }
 .pvg-segmented {
   display: inline-flex;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  border-radius: 8px;
-  overflow: hidden;
+  align-items: center;
+  background: var(--mh-seg-track);
+  border: 1px solid var(--mh-hairline-subtle);
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
 }
 .pvg-seg-btn {
-  padding: 5px 10px;
+  height: 26px;
+  padding: 0 10px;
   font-size: 12px;
+  font-weight: 500;
+  border-radius: 7px;
   background: transparent;
-  color: rgb(var(--v-theme-on-surface));
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   border: 0;
   cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.pvg-seg-btn:not(.is-active):hover {
+  color: rgb(var(--v-theme-on-surface));
+  background: rgba(var(--v-theme-on-surface), 0.05);
 }
 .pvg-seg-btn.is-active {
-  background: rgba(var(--v-theme-primary), 0.14);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-seg-thumb);
+  color: var(--mh-seg-thumb-ink);
+  box-shadow: var(--mh-seg-thumb-shadow);
   font-weight: 600;
 }
 .pvg-toggle-label {
@@ -654,27 +708,33 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   align-items: center;
   gap: 5px;
   height: 30px;
-  padding: 0 10px;
+  padding: 0 11px;
   border-radius: 8px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-surface);
   color: rgb(var(--v-theme-on-surface));
   font-size: 12px;
   font-weight: 500;
+  box-shadow: var(--mh-btn-shadow);
   cursor: pointer;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 .pvg-action-btn:hover:not(:disabled) {
-  border-color: rgba(var(--v-theme-primary), 0.5);
-  background: rgba(var(--v-theme-primary), 0.06);
+  border-color: var(--mh-border-hover);
+  background: var(--mh-surface-hover);
 }
 .pvg-action-btn--primary {
-  color: rgb(var(--v-theme-primary));
+  color: var(--mh-primary-ink);
   border-color: rgba(var(--v-theme-primary), 0.28);
-  background: rgba(var(--v-theme-primary), 0.08);
+  background: var(--mh-tonal-primary-bg);
+  box-shadow: none;
+}
+.pvg-action-btn--primary:hover:not(:disabled) {
+  border-color: rgba(var(--v-theme-primary), 0.45);
+  background: var(--mh-tonal-primary-hover);
 }
 .pvg-action-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: default;
 }
 .pvg-count-pill {
@@ -682,14 +742,16 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   font-weight: 500;
   padding: 3px 9px;
   border-radius: 999px;
-  color: rgba(var(--v-theme-on-surface), 0.72);
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  background: var(--mh-tonal-neutral-bg);
+  border: 1px solid var(--mh-hairline-subtle);
 }
 .pvg-viewport {
   overflow-y: auto;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  border-radius: 12px;
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-border-strong);
+  border-radius: 14px;
+  background: var(--mh-canvas);
+  box-shadow: var(--mh-card-shadow);
   contain: strict;
 }
 .pvg-spacer {
@@ -708,9 +770,12 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   align-items: center;
   justify-content: space-between;
   padding: 0 12px;
-  border-bottom: 1px solid rgba(var(--v-border-color), 0.12);
-  background: rgba(var(--v-theme-on-surface), 0.025);
+  border-bottom: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
   box-sizing: border-box;
+}
+.pvg-group-header--not-first {
+  border-top: 1px solid var(--mh-hairline);
 }
 .pvg-group-toggle {
   flex: 1 1 auto;
@@ -732,8 +797,11 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   width: 18px;
   height: 18px;
   flex-shrink: 0;
-  color: rgba(var(--v-theme-on-surface), 0.6);
-  transition: transform 140ms ease;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  transition: transform 140ms ease, color 140ms ease;
+}
+.pvg-group-toggle:hover .pvg-chevron {
+  color: rgb(var(--v-theme-on-surface));
 }
 .pvg-chevron.is-open {
   transform: rotate(90deg);
@@ -741,32 +809,39 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
 .pvg-group-name {
   font-weight: 600;
   font-size: 13px;
+  letter-spacing: -0.008em;
 }
 .pvg-group-kind {
   font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: rgba(var(--v-theme-primary), 0.12);
-  color: rgb(var(--v-theme-primary));
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 .pvg-group-now {
   font-size: 12px;
-  opacity: 0.78;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .pvg-exit-pill {
   font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: rgba(var(--v-theme-success), 0.12);
-  color: rgb(var(--v-theme-success));
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
 }
 .pvg-group-count {
   margin-left: auto;
   font-size: 11px;
-  opacity: 0.65;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--mh-tonal-neutral-bg);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 .pvg-probe-btn {
   display: inline-flex;
@@ -775,20 +850,25 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   width: 28px;
   height: 28px;
   margin-left: 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: transparent;
-  color: rgb(var(--v-theme-primary));
+  border-radius: 7px;
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
+  color: var(--mh-primary-ink);
+  box-shadow: var(--mh-btn-shadow);
   cursor: pointer;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 .pvg-probe-btn:hover:not(:disabled) {
-  border-color: rgba(var(--v-theme-primary), 0.5);
-  background: rgba(var(--v-theme-primary), 0.08);
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tonal-primary-bg);
+}
+.pvg-probe-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .pvg-node-row {
   display: grid;
-  gap: 8px;
+  gap: 10px;
   padding: 6px 12px;
   box-sizing: border-box;
 }
@@ -796,27 +876,36 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: rgb(var(--v-theme-surface));
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
   color: rgb(var(--v-theme-on-surface));
+  box-shadow: var(--mh-tile-shadow);
+  box-sizing: border-box;
   cursor: pointer;
   text-align: left;
-  contain: layout style paint;
+  contain: layout style;
   min-width: 0;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 .pvg-tile:hover:not(:disabled) {
-  border-color: rgba(var(--v-theme-primary), 0.45);
-  background: rgba(var(--v-theme-primary), 0.04);
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tile-hover);
+  box-shadow: var(--mh-card-shadow-hover);
 }
 .pvg-tile--selected {
+  border: 1.5px solid rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  box-shadow: 0 0 0 1px rgba(var(--v-theme-primary), 0.14), var(--mh-tile-shadow);
+}
+.pvg-tile--selected:hover:not(:disabled) {
   border-color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.08);
+  background: var(--mh-tonal-primary-hover);
+  box-shadow: 0 0 0 1px rgba(var(--v-theme-primary), 0.2), var(--mh-card-shadow-hover);
 }
 .pvg-tile--offline {
-  opacity: 0.58;
+  opacity: 0.56;
 }
 .pvg-tile--readonly {
   cursor: default;
@@ -831,42 +920,63 @@ defineExpose({ toggleExpandAll, toggleGroup, allExpanded, flatRows, visibleRows,
   min-width: 0;
 }
 .pvg-tile-name {
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.008em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .pvg-tile-check {
-  color: rgb(var(--v-theme-primary));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: rgb(var(--v-theme-primary));
+  color: #ffffff;
   font-weight: 700;
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 1;
+  box-shadow: 0 1px 2px rgba(var(--v-theme-primary), 0.35);
 }
 .pvg-tile-proto {
   font-size: 11px;
-  opacity: 0.68;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .pvg-tile-rtt {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
+  line-height: 1.35;
   flex-shrink: 0;
 }
 .pvg-rtt--good {
-  color: rgb(var(--v-theme-success));
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
 }
 .pvg-rtt--mid {
-  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 .pvg-rtt--warn {
-  color: rgb(var(--v-theme-warning));
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
 }
 .pvg-rtt--bad {
-  color: rgb(var(--v-theme-error));
+  background: var(--mh-tonal-error-bg);
+  color: var(--mh-error-ink);
 }
 .pvg-rtt--none {
-  opacity: 0.55;
+  background: var(--mh-tonal-neutral-bg);
+  color: rgba(var(--v-theme-on-surface), 0.56);
 }
 </style>

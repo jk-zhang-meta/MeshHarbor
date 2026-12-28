@@ -13,10 +13,10 @@
     </div>
 
     <v-tabs
-      :model-value="activeTab"
+      :model-value="tabSource"
       color="primary"
       density="comfortable"
-      class="mb-4"
+      class="org-tabs mb-4"
       data-testid="organization-tabs"
     >
       <v-tab
@@ -46,16 +46,25 @@
       </v-tab>
     </v-tabs>
 
+    <v-card v-if="isTabSwitching" variant="outlined" class="org-loading-card">
+      <DesktopPageLoadingShell
+        compact
+        :loading-label="tabLoadingLabel"
+        test-id="org-tab-loading"
+      />
+    </v-card>
+
     <!-- Tab 1: Members & Invites -->
-    <template v-if="activeTab === 'admin-members'">
+    <template v-else-if="renderedTab === 'admin-members'">
       <div v-if="canInvite" class="mb-4">
         <v-btn-toggle
-          :model-value="membersSub"
+          :model-value="membersSubSource"
           mandatory
           density="compact"
           variant="outlined"
           color="primary"
           divided
+          class="mh-segmented"
           data-testid="org-members-subtabs"
           @update:model-value="setMembersSub"
         >
@@ -78,43 +87,74 @@
         </v-btn-toggle>
       </div>
 
-      <MembersSection v-if="membersSub === 'members' || !canInvite" :tenant-id="tenantId" />
+      <v-card v-if="isMembersSubSwitching" variant="outlined" class="org-loading-card">
+        <DesktopPageLoadingShell
+          compact
+          :loading-label="membersSubLoadingLabel"
+          test-id="org-members-sub-loading"
+        />
+      </v-card>
+      <MembersSection v-else-if="renderedMembersSub === 'members' || !canInvite" :tenant-id="tenantId" />
       <InviteManageView v-else :tenant-id="tenantId" embedded />
     </template>
 
     <!-- Tab 2: Policies -->
-    <SettingsSection v-else-if="activeTab === 'admin-settings'" :tenant-id="tenantId" />
-    <GrantsSection v-else-if="activeTab === 'admin-grants' && tenantId" :key="tenantId" :tenant-id="tenantId" />
+    <SettingsSection v-else-if="renderedTab === 'admin-settings'" :tenant-id="tenantId" />
+    <GrantsSection v-else-if="renderedTab === 'admin-grants' && tenantId" :key="tenantId" :tenant-id="tenantId" />
   </v-container>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { useDeferredTab } from '@/composables/useKeepAliveState'
 import { useTenantStore } from '@/stores/tenant'
 import { useAuthStore } from '@/stores/auth'
 import { canManageInvites } from '@/utils/permissions'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import PlatformAccountsView from '@/views/admin/PlatformAccountsView.vue'
 import MembersSection from '@/components/admin/MembersSection.vue'
 import InviteManageView from '@/views/invite/InviteManageView.vue'
 import SettingsSection from '@/components/admin/SettingsSection.vue'
 import GrantsSection from '@/components/admin/GrantsSection.vue'
 
+type OrgTab = 'admin-members' | 'admin-settings' | 'admin-grants'
 type MembersSub = 'members' | 'invites'
 
 defineOptions({ name: 'OrganizationPanel' })
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const tenantStore = useTenantStore()
 
 const tenantId = computed(() => String(route.params.tenantId || tenantStore.current?.id || ''))
-const activeTab = computed(() =>
-  route.name === 'admin-settings' || route.name === 'admin-grants' ? route.name : 'admin-members',
+const activeTab = computed<OrgTab>(() =>
+  route.name === 'admin-settings' || route.name === 'admin-grants'
+    ? (route.name as OrgTab)
+    : 'admin-members',
 )
+const tabSource = ref<OrgTab>(activeTab.value)
+watch(
+  activeTab,
+  (next) => {
+    tabSource.value = next
+  },
+  { flush: 'sync' },
+)
+const { renderedTab, isSwitching: isTabSwitching } = useDeferredTab(tabSource, {
+  trackWarm: false,
+})
+const formatLoadingLabel = (label: string) =>
+  String(locale.value).startsWith('zh') ? `正在加载${label}…` : `Loading ${label}…`
+const tabLoadingLabel = computed(() => {
+  if (tabSource.value === 'admin-settings') return formatLoadingLabel(t('mh.org.tabs.policies'))
+  if (tabSource.value === 'admin-grants') return formatLoadingLabel(t('mh.org.tabs.grants'))
+  return formatLoadingLabel(t('mh.org.tabs.membersInvites'))
+})
+
 const canInvite = computed(() =>
   canManageInvites(tenantStore.myPermissions, tenantStore.isOwner),
 )
@@ -122,12 +162,44 @@ const canInvite = computed(() =>
 const membersSub = computed<MembersSub>(() =>
   canInvite.value && route.query.sub === 'invites' ? 'invites' : 'members',
 )
+const membersSubSource = ref<MembersSub>(membersSub.value)
+watch(
+  membersSub,
+  (next) => {
+    membersSubSource.value = next
+  },
+  { flush: 'sync' },
+)
+const { renderedTab: renderedMembersSub, isSwitching: isMembersSubSwitching } = useDeferredTab(
+  membersSubSource,
+  { trackWarm: false },
+)
+const membersSubLoadingLabel = computed(() =>
+  formatLoadingLabel(
+    membersSubSource.value === 'invites' ? t('mh.org.sub.invites') : t('mh.org.sub.members'),
+  ),
+)
 
 function setMembersSub(next: unknown) {
   const sub: MembersSub = canInvite.value && next === 'invites' ? 'invites' : 'members'
+  membersSubSource.value = sub
   const query = { ...route.query }
   if (sub === 'members') delete query.sub
   else query.sub = sub
   void router.replace({ name: 'admin-members', params: { tenantId: tenantId.value }, query })
 }
 </script>
+
+<style scoped>
+.org-tabs {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.org-loading-card {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
+</style>

@@ -1,12 +1,17 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container fluid class="pa-3 pa-md-5" data-testid="desktop-onboarding-view">
-    <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
-      <div>
-        <h1 class="text-h5 font-weight-semibold mb-0">
-          {{ isWelcome ? tr('欢迎使用 MeshHarbor', 'Welcome to MeshHarbor') : tr('账号与临时邀请', 'Account & Invitations') }}
-        </h1>
+  <v-container fluid class="pa-3 pa-md-5 donb-root" data-testid="desktop-onboarding-view">
+    <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-4">
+      <div class="min-width-0">
+        <div class="d-flex align-center flex-wrap ga-2">
+          <span class="donb-header-icon" aria-hidden="true">
+            <SfIcon name="accounts" :size="17" />
+          </span>
+          <h1 class="text-h5 font-weight-semibold mb-0">
+            {{ isWelcome ? tr('欢迎使用 MeshHarbor', 'Welcome to MeshHarbor') : tr('账号与临时邀请', 'Account & Invitations') }}
+          </h1>
+        </div>
         <p class="text-caption text-medium-emphasis mt-1 mb-0">
           {{ tr('本机绑定单一主账号登录，同时支持接受多次临时邀请码协助与设备分享。', 'This device binds one primary account and supports multiple temporary invitations and device shares.') }}
         </p>
@@ -23,11 +28,11 @@
       {{ error }}
     </v-alert>
 
-    <v-row dense>
+    <v-row class="donb-grid">
       <!-- Single Primary Account Sign-In & Sign-Out -->
       <v-col cols="12" lg="6">
-        <v-card variant="outlined" class="pa-4 h-100" data-testid="desktop-primary-account-card">
-          <div class="d-flex align-center justify-space-between mb-3">
+        <v-card variant="outlined" class="pa-4 pa-md-5 h-100 donb-card" data-testid="desktop-primary-account-card">
+          <div class="d-flex align-center justify-space-between ga-2 mb-3">
             <span class="text-subtitle-2 font-weight-semibold">{{ tr('本机主账号', 'Primary Account') }}</span>
             <v-chip size="x-small" variant="tonal" :color="isSignedIn ? 'success' : 'default'">
               {{ isSignedIn ? tr('已登录', 'Signed In') : tr('未登录', 'Signed Out') }}
@@ -35,10 +40,15 @@
           </div>
 
           <div v-if="isSignedIn" class="d-flex flex-column ga-3">
-            <div class="d-flex align-center justify-space-between flex-wrap ga-2">
-              <div class="min-width-0">
-                <div class="text-body-2 font-weight-medium text-truncate">{{ accountEmail || deviceName }}</div>
-                <div class="text-caption text-medium-emphasis text-truncate">{{ status?.server_url || defaultServer }}</div>
+            <div class="donb-account-box d-flex align-center justify-space-between flex-wrap ga-3">
+              <div class="d-flex align-center ga-3 min-width-0">
+                <span class="donb-account-avatar" aria-hidden="true">
+                  <SfIcon name="accounts" :size="18" />
+                </span>
+                <div class="min-width-0">
+                  <div class="text-body-2 font-weight-semibold text-truncate">{{ accountEmail || deviceName }}</div>
+                  <div class="text-caption text-medium-emphasis mh-mono text-truncate">{{ status?.server_url || defaultServer }}</div>
+                </div>
               </div>
               <v-btn size="small" color="error" variant="tonal" :loading="busy" data-testid="desktop-sign-out-btn" @click="signOut">
                 {{ t('auth.logout') }}
@@ -81,8 +91,8 @@
       </v-col>
 
       <!-- Multiple Temporary Invitations (Join + Active List) -->
-      <v-col cols="12" lg="6">
-        <v-card variant="outlined" class="pa-4 mb-4" data-testid="desktop-join-invite-card">
+      <v-col cols="12" lg="6" class="d-flex flex-column ga-4">
+        <v-card variant="outlined" class="pa-4 pa-md-5 donb-card" data-testid="desktop-join-invite-card">
           <div class="text-subtitle-2 font-weight-semibold mb-2">
             {{ tr('通过临时邀请码加入协助', 'Join via Temporary Invitation Code') }}
           </div>
@@ -112,8 +122,8 @@
           </v-btn>
         </v-card>
 
-        <v-card variant="outlined" class="pa-4" data-testid="desktop-active-invitations-card">
-          <div class="d-flex align-center justify-space-between mb-2">
+        <v-card variant="outlined" class="pa-4 pa-md-5 donb-card" data-testid="desktop-active-invitations-card">
+          <div class="d-flex align-center justify-space-between ga-2 mb-3">
             <span class="text-subtitle-2 font-weight-semibold">
               {{ tr('本机当前生效的临时邀请', 'Active Temporary Invitations') }} ({{ invitations.length }})
             </span>
@@ -121,11 +131,16 @@
               {{ tr('管理分享', 'Manage Sharing') }}
             </v-btn>
           </div>
-          <v-list v-if="invitations.length > 0" density="compact" data-testid="desktop-active-invitations-list">
+          <v-list
+            v-if="invitations.length > 0"
+            density="compact"
+            class="donb-list pa-0"
+            data-testid="desktop-active-invitations-list"
+          >
             <v-list-item
               v-for="inv in invitations"
               :key="inv.id"
-              class="border-b"
+              class="donb-list-item"
               :data-testid="`desktop-invitation-${inv.id}`"
             >
               <v-list-item-title class="text-body-2 font-weight-medium">
@@ -174,6 +189,7 @@ import {
   type NormalizedDesktopInvitation,
   type RawDesktopInvitationsPayload,
 } from '@/utils/desktopInvitations'
+import SfIcon from '@/components/common/SfIcon.vue'
 
 const { t, locale } = useI18n()
 const tr = (zh: string, en: string) => (String(locale.value).startsWith('zh') ? zh : en)
@@ -338,3 +354,70 @@ onMounted(() => {
   void load()
 })
 </script>
+
+<style scoped>
+.donb-root {
+  max-width: 1120px;
+}
+
+.donb-header-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(var(--v-theme-primary), 0.22);
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
+  flex-shrink: 0;
+}
+
+.donb-card {
+  border-radius: 14px;
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+}
+
+.donb-account-box {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
+}
+
+.donb-account-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
+  border: 1px solid rgba(var(--v-theme-primary), 0.22);
+}
+
+.donb-list {
+  background: transparent !important;
+  border: 1px solid var(--mh-hairline);
+  border-radius: 11px;
+  overflow: hidden;
+}
+
+.donb-list-item {
+  border-bottom: 1px solid var(--mh-hairline-subtle);
+  padding-block: 8px !important;
+  transition: background-color 120ms ease;
+}
+
+.donb-list-item:last-child {
+  border-bottom: none;
+}
+
+.donb-list-item:hover {
+  background: var(--mh-tile-hover);
+}
+</style>

@@ -1273,22 +1273,23 @@ onBeforeUnmount(() => {
 }
 
 .sb-header-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--mh-hairline);
-  background: rgba(var(--v-theme-on-surface), 0.045);
-  color: rgba(var(--v-theme-on-surface), 0.78);
+  border: 1px solid rgba(var(--v-theme-primary), 0.22);
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
   flex-shrink: 0;
 }
 
 .sb-surface {
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-surface);
   border: 1px solid var(--mh-hairline);
-  border-radius: 12px;
+  border-radius: 14px;
+  box-shadow: var(--mh-card-shadow);
 }
 
 .sb-notice-banner {
@@ -1300,10 +1301,11 @@ onBeforeUnmount(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 16px;
-  padding: 10px 16px;
+  padding: 12px 18px;
   border: 1px solid var(--mh-hairline);
-  border-radius: 10px;
-  background: rgba(var(--v-theme-on-surface), 0.02);
+  border-radius: 12px;
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
 }
 
 .sb-metric {
@@ -1318,13 +1320,14 @@ onBeforeUnmount(() => {
 }
 
 .sb-metric-value {
-  font-size: 0.85rem;
+  font-size: 0.86rem;
   font-weight: 600;
+  color: rgb(var(--v-theme-on-surface));
 }
 
 .sb-metric-divider {
   width: 1px;
-  height: 16px;
+  height: 18px;
   background: var(--mh-hairline);
 }
 
@@ -1340,11 +1343,12 @@ onBeforeUnmount(() => {
   width: 48px;
   height: 48px;
   border-radius: 14px;
-  border: 1px solid var(--mh-hairline);
+  border: 1px solid rgba(var(--v-theme-primary), 0.22);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-on-surface), 0.03);
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 .sb-empty-copy {
@@ -1364,17 +1368,19 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--mh-hairline);
-  background: transparent;
-  color: inherit;
+  border-radius: 11px;
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
+  color: rgb(var(--v-theme-on-surface));
   cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .sb-preset-card:hover {
-  border-color: rgba(var(--v-theme-primary), 0.45);
-  background: rgba(var(--v-theme-on-surface), 0.025);
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tile-hover);
+  box-shadow: var(--mh-card-shadow-hover);
 }
 
 .sb-workspace-grid {
@@ -1384,22 +1390,36 @@ onBeforeUnmount(() => {
 }
 
 .sb-card {
-  padding: 16px;
+  padding: 17px 18px;
+  border-radius: 14px;
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
   display: flex;
   flex-direction: column;
-  transition: border-color 140ms ease;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.sb-card:hover {
+  box-shadow: var(--mh-card-shadow-hover);
 }
 
 .sb-card--running {
   border-color: rgba(var(--v-theme-success), 0.45);
+  box-shadow: 0 0 0 3px rgba(var(--v-theme-success), 0.1), var(--mh-card-shadow);
+}
+
+.sb-card--running:hover {
+  border-color: rgba(var(--v-theme-success), 0.62);
+  box-shadow: 0 0 0 3px rgba(var(--v-theme-success), 0.14), var(--mh-card-shadow-hover);
 }
 
 .sb-fact-list {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  padding-top: 8px;
-  border-top: 1px solid var(--mh-hairline);
+  padding-top: 10px;
+  border-top: 1px solid var(--mh-hairline-subtle);
 }
 
 .sb-fact-row {
@@ -1428,20 +1448,20 @@ onBeforeUnmount(() => {
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 .sb-rtt--good {
-  color: rgb(var(--v-theme-success));
+  color: var(--mh-success-ink);
 }
 .sb-rtt--mid {
-  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
+  color: var(--mh-primary-ink);
 }
 .sb-rtt--warn {
-  color: rgb(var(--v-theme-warning));
+  color: var(--mh-warning-ink);
 }
 
 .sb-live-panel {
-  padding: 10px 12px;
-  border-radius: 8px;
+  padding: 11px 13px;
+  border-radius: 10px;
   border: 1px solid var(--mh-hairline);
-  background: rgba(var(--v-theme-on-surface), 0.025);
+  background: var(--mh-surface-subtle);
 }
 
 .sb-live-stats {
@@ -1455,19 +1475,22 @@ onBeforeUnmount(() => {
 
 .sb-underlay-pill {
   font-size: 0.68rem;
-  padding: 1px 6px;
+  font-weight: 600;
+  padding: 2px 7px;
   border-radius: 999px;
-  border: 1px solid var(--mh-hairline);
-  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  background: var(--mh-tonal-neutral-bg);
+  border: 1px solid var(--mh-hairline-subtle);
+  color: rgba(var(--v-theme-on-surface), 0.74);
 }
 
 .sb-inline-error {
   display: flex;
   align-items: flex-start;
   padding: 8px 10px;
-  border-radius: 8px;
-  background: rgba(var(--v-theme-error), 0.08);
-  color: rgb(var(--v-theme-error));
+  border-radius: 9px;
+  background: var(--mh-tonal-error-bg);
+  border: 1px solid rgba(var(--v-theme-error), 0.22);
+  color: var(--mh-error-ink);
 }
 
 .sb-card-actions {
@@ -1479,6 +1502,7 @@ onBeforeUnmount(() => {
 }
 
 .sb-dialog-card {
+  background: var(--mh-surface);
   border: 1px solid var(--mh-hairline);
   border-radius: 14px !important;
 }
@@ -1498,9 +1522,10 @@ onBeforeUnmount(() => {
 .sb-dialog-footnote {
   display: flex;
   align-items: flex-start;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: rgba(var(--v-theme-on-surface), 0.03);
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline-subtle);
 }
 
 /* Muted Sequoia-grade workspace indicator dots */
@@ -1530,10 +1555,15 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.sb-color-btn:hover:not(.sb-color-btn--active) {
+  background: var(--mh-tonal-neutral-bg);
 }
 
 .sb-color-btn--active {
   border-color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.1);
+  background: var(--mh-tonal-primary-bg);
 }
 </style>

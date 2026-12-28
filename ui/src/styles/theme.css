@@ -1,41 +1,207 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Copyright (C) 2026 G ROX EOOD */
 /*
- * The flat theme's type, borders and quiet surfaces (2026-11-23).
+ * MeshHarbor — Apple Native Experience (macOS Sequoia / iOS 18 HIG) Theme System.
  *
- * Colours are Vuetify theme colours (`plugins/vuetify.ts`); this file holds what the
- * theme cannot: the type stack, hairline borders instead of shadows, sentence-case
- * buttons, and the mono face for machine facts (addresses, versions, ids).
- *
- * Latin and digits set in IBM Plex, bundled with the app (no font CDN: one is not
- * reachable from everywhere the app is used). Chinese falls through to the system's
- * own face, which is better hinted than any web font at UI sizes.
+ * Design architecture:
+ *  - 3-tier spatial elevation:
+ *      1. Sidebar (#ECECEF / #18181B)
+ *      2. Window canvas (#F5F5F7 / #141416)
+ *      3. Grouped cards (#FFFFFF / #1E1E22) & elevated nested tiles (#FFFFFF / #26262B)
+ *  - Defense-in-depth static Vuetify theme variables: EVERY `--v-theme-*`,
+ *    `--v-border-*`, and `--v-*-opacity` custom property is emitted statically
+ *    for both Light and Dark themes so the UI remains 100% intact across every
+ *    WebView CSP engine (WKWebView / WebView2 / Chromium) even without runtime
+ *    `<style>` injection.
+ *  - Authentic Apple push buttons, readable tinted tonal pills, 38x22px native
+ *    toggle switches, elevated segmented controls, crisp hairline + subtle
+ *    tactile card depth, and WCAG AA (4.5:1+) typography across Light & Dark.
  */
-:root {
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   1. LIGHT THEME TOKENS (Static Vuetify Bridge + Apple Sequoia Semantic System)
+   ═══════════════════════════════════════════════════════════════════════════ */
+:root,
+.v-theme--light {
   --mh-font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC',
     'Hiragino Sans GB', 'Segoe UI Variable', 'Microsoft YaHei UI', 'IBM Plex Sans', 'Noto Sans SC',
     system-ui, sans-serif;
   --mh-font-mono: 'SF Mono', ui-monospace, 'IBM Plex Mono', Menlo, Consolas, monospace;
   --mh-radius: 12px;
-  --mh-hairline: rgba(var(--v-border-color), var(--v-border-opacity));
+  --mh-radius-lg: 14px;
+  --mh-radius-sm: 8px;
+
+  /* Static Vuetify Light Theme Variables (mirrors plugins/vuetify.ts lightTheme) */
+  --v-theme-background: 245, 245, 247;
+  --v-theme-on-background: 29, 29, 31;
+  --v-theme-surface: 255, 255, 255;
+  --v-theme-on-surface: 29, 29, 31;
+  --v-theme-surface-bright: 255, 255, 255;
+  --v-theme-surface-light: 242, 242, 247;
+  --v-theme-surface-variant: 229, 229, 234;
+  --v-theme-on-surface-variant: 29, 29, 31;
+  --v-theme-primary: 0, 122, 255;
+  --v-theme-on-primary: 255, 255, 255;
+  --v-theme-secondary: 110, 110, 115;
+  --v-theme-on-secondary: 255, 255, 255;
+  --v-theme-accent: 255, 149, 0;
+  --v-theme-on-accent: 255, 255, 255;
+  --v-theme-success: 36, 138, 61;
+  --v-theme-on-success: 255, 255, 255;
+  --v-theme-warning: 178, 104, 0;
+  --v-theme-on-warning: 255, 255, 255;
+  --v-theme-error: 215, 0, 21;
+  --v-theme-on-error: 255, 255, 255;
+  --v-theme-info: 0, 122, 255;
+  --v-theme-on-info: 255, 255, 255;
+
+  --v-border-color: 29, 29, 31;
+  --v-border-opacity: 0.1;
+  --v-high-emphasis-opacity: 0.92;
+  --v-medium-emphasis-opacity: 0.62;
+  --v-disabled-opacity: 0.38;
+  --v-idle-opacity: 0.04;
+  --v-hover-opacity: 0.05;
+  --v-focus-opacity: 0.12;
+  --v-selected-opacity: 0.08;
+  --v-activated-opacity: 0.12;
+  --v-pressed-opacity: 0.12;
+  --v-dragged-opacity: 0.08;
+  --v-theme-overlay-multiplier: 1;
+
+  /* Apple Sequoia Spatial & Surface Tokens */
+  --mh-canvas: #f5f5f7;
+  --mh-sidebar-bg: #ececef;
+  --mh-topbar-bg: rgba(255, 255, 255, 0.86);
+  --mh-surface: #ffffff;
+  --mh-surface-subtle: #f2f2f7;
+  --mh-surface-hover: #ececf1;
+  --mh-tile-bg: #ffffff;
+  --mh-tile-hover: #fafafe;
+
+  /* Concrete, never-invalid separator & boundary scales */
+  --mh-hairline: rgba(29, 29, 31, 0.09);
+  --mh-hairline-subtle: rgba(29, 29, 31, 0.06);
+  --mh-border-strong: rgba(29, 29, 31, 0.15);
+  --mh-border-hover: rgba(0, 122, 255, 0.48);
+
+  /* Restrained Apple tactile elevation shadows */
+  --mh-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 0 0 0.5px rgba(29, 29, 31, 0.04);
+  --mh-card-shadow-hover: 0 3px 10px -2px rgba(0, 0, 0, 0.07), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --mh-tile-shadow: 0 1px 2px rgba(0, 0, 0, 0.045), 0 0.5px 0 rgba(255, 255, 255, 0.9) inset;
+  --mh-btn-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.07), 0 0.5px 0 rgba(255, 255, 255, 0.85) inset;
+  --mh-overlay-shadow: 0 14px 36px -8px rgba(0, 0, 0, 0.16), 0 2px 10px rgba(0, 0, 0, 0.06);
+
+  /* High-contrast accessible ink & tonal pill fills */
   --mh-primary-ink: #0058cc;
-  --mh-sidebar-bg: #efeff2;
+  --mh-success-ink: #1e7a34;
+  --mh-warning-ink: #9c5900;
+  --mh-error-ink: #c40014;
+  --mh-tonal-neutral-bg: rgba(29, 29, 31, 0.06);
+  --mh-tonal-neutral-hover: rgba(29, 29, 31, 0.1);
+  --mh-tonal-primary-bg: rgba(0, 122, 255, 0.11);
+  --mh-tonal-primary-hover: rgba(0, 122, 255, 0.17);
+  --mh-tonal-success-bg: rgba(36, 138, 61, 0.12);
+  --mh-tonal-success-hover: rgba(36, 138, 61, 0.18);
+  --mh-tonal-warning-bg: rgba(178, 104, 0, 0.13);
+  --mh-tonal-warning-hover: rgba(178, 104, 0, 0.19);
+  --mh-tonal-error-bg: rgba(215, 0, 21, 0.11);
+  --mh-tonal-error-hover: rgba(215, 0, 21, 0.17);
+
+  /* Apple Segmented Control Tokens */
   --mh-seg-track: rgba(118, 118, 128, 0.12);
   --mh-seg-thumb: #ffffff;
   --mh-seg-thumb-ink: #1d1d1f;
-  --mh-seg-thumb-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
-  --mh-overlay-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);
-}
-.v-theme--dark {
-  --mh-primary-ink: #64b5ff;
-  --mh-sidebar-bg: #18181a;
-  --mh-seg-track: rgba(118, 118, 128, 0.24);
-  --mh-seg-thumb: #3a3a3c;
-  --mh-seg-thumb-ink: #f5f5f7;
-  --mh-seg-thumb-shadow: 0 1px 3px rgba(0, 0, 0, 0.38), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
-  --mh-overlay-shadow: 0 14px 36px -8px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --mh-seg-thumb-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.11), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+   2. DARK THEME TOKENS (Authentic macOS Sequoia Neutral Charcoal)
+   ═══════════════════════════════════════════════════════════════════════════ */
+html[data-mh-theme='dark'],
+.v-theme--dark {
+  /* Static Vuetify Dark Theme Variables (mirrors plugins/vuetify.ts darkTheme) */
+  --v-theme-background: 20, 20, 22;
+  --v-theme-on-background: 245, 245, 247;
+  --v-theme-surface: 28, 28, 30;
+  --v-theme-on-surface: 245, 245, 247;
+  --v-theme-surface-bright: 44, 44, 46;
+  --v-theme-surface-light: 36, 36, 38;
+  --v-theme-surface-variant: 44, 44, 46;
+  --v-theme-on-surface-variant: 245, 245, 247;
+  --v-theme-primary: 10, 132, 255;
+  --v-theme-on-primary: 255, 255, 255;
+  --v-theme-secondary: 142, 142, 147;
+  --v-theme-on-secondary: 20, 20, 22;
+  --v-theme-accent: 255, 159, 10;
+  --v-theme-on-accent: 20, 20, 22;
+  --v-theme-success: 48, 209, 88;
+  --v-theme-on-success: 8, 33, 14;
+  --v-theme-warning: 255, 159, 10;
+  --v-theme-on-warning: 38, 24, 0;
+  --v-theme-error: 255, 69, 58;
+  --v-theme-on-error: 255, 255, 255;
+  --v-theme-info: 10, 132, 255;
+  --v-theme-on-info: 255, 255, 255;
+
+  --v-border-color: 255, 255, 255;
+  --v-border-opacity: 0.12;
+  --v-high-emphasis-opacity: 0.94;
+  --v-medium-emphasis-opacity: 0.66;
+  --v-disabled-opacity: 0.4;
+  --v-idle-opacity: 0.08;
+  --v-hover-opacity: 0.08;
+  --v-focus-opacity: 0.14;
+  --v-selected-opacity: 0.12;
+  --v-activated-opacity: 0.16;
+  --v-pressed-opacity: 0.16;
+  --v-dragged-opacity: 0.12;
+  --v-theme-overlay-multiplier: 1;
+
+  --mh-canvas: #141416;
+  --mh-sidebar-bg: #18181b;
+  --mh-topbar-bg: rgba(28, 28, 30, 0.84);
+  --mh-surface: #1e1e22;
+  --mh-surface-subtle: #26262b;
+  --mh-surface-hover: #2c2c32;
+  --mh-tile-bg: #242429;
+  --mh-tile-hover: #2b2b31;
+
+  --mh-hairline: rgba(255, 255, 255, 0.1);
+  --mh-hairline-subtle: rgba(255, 255, 255, 0.065);
+  --mh-border-strong: rgba(255, 255, 255, 0.15);
+  --mh-border-hover: rgba(10, 132, 255, 0.62);
+
+  --mh-card-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.06), 0 1px 3px rgba(0, 0, 0, 0.36);
+  --mh-card-shadow-hover: inset 0 0.5px 0 rgba(255, 255, 255, 0.08), 0 4px 14px -2px rgba(0, 0, 0, 0.5);
+  --mh-tile-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.28);
+  --mh-btn-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.24);
+  --mh-overlay-shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.66), 0 0 0 1px rgba(255, 255, 255, 0.1);
+
+  --mh-primary-ink: #64b5ff;
+  --mh-success-ink: #30d158;
+  --mh-warning-ink: #ff9f0a;
+  --mh-error-ink: #ff6961;
+  --mh-tonal-neutral-bg: rgba(255, 255, 255, 0.08);
+  --mh-tonal-neutral-hover: rgba(255, 255, 255, 0.13);
+  --mh-tonal-primary-bg: rgba(10, 132, 255, 0.18);
+  --mh-tonal-primary-hover: rgba(10, 132, 255, 0.26);
+  --mh-tonal-success-bg: rgba(48, 209, 88, 0.16);
+  --mh-tonal-success-hover: rgba(48, 209, 88, 0.24);
+  --mh-tonal-warning-bg: rgba(255, 159, 10, 0.16);
+  --mh-tonal-warning-hover: rgba(255, 159, 10, 0.24);
+  --mh-tonal-error-bg: rgba(255, 69, 58, 0.16);
+  --mh-tonal-error-hover: rgba(255, 69, 58, 0.24);
+
+  --mh-seg-track: rgba(118, 118, 128, 0.26);
+  --mh-seg-thumb: #3a3a3f;
+  --mh-seg-thumb-ink: #f5f5f7;
+  --mh-seg-thumb-shadow: 0 1px 3px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   3. BASE CANVAS, TYPOGRAPHY & MOTION
+   ═══════════════════════════════════════════════════════════════════════════ */
 html,
 body,
 .v-application {
@@ -43,12 +209,18 @@ body,
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   font-feature-settings: 'kern';
+  background-color: var(--mh-canvas) !important;
+  color: rgb(var(--v-theme-on-background));
+}
+
+.v-main {
+  background-color: var(--mh-canvas);
 }
 
 /* Crisp GPU-composited micro-settle for route view switches (0ms blocking; never out-in). */
 @keyframes mh-view-settle {
   from {
-    opacity: 0.92;
+    opacity: 0.94;
   }
   to {
     opacity: 1;
@@ -110,12 +282,12 @@ body,
 .v-application .text-h3,
 .v-application .text-h4 {
   font-weight: 600 !important;
-  letter-spacing: -0.015em !important;
+  letter-spacing: -0.02em !important;
 }
 .v-application .text-h5,
 .v-application .text-h6 {
   font-weight: 600 !important;
-  letter-spacing: -0.01em !important;
+  letter-spacing: -0.014em !important;
 }
 
 /* Sentence case everywhere: an all-caps label shouts, and Chinese has no case. */
@@ -140,21 +312,57 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Flat surfaces: a card or sheet stands apart by its hairline, not a shadow. */
-.v-card,
+/* ═══════════════════════════════════════════════════════════════════════════
+   4. GROUPED SURFACES, CARDS & OVERLAYS (macOS Sequoia Tactile Depth)
+   ═══════════════════════════════════════════════════════════════════════════ */
 .v-sheet,
 .v-expansion-panel,
 .v-btn--variant-elevated {
   box-shadow: none !important;
 }
+
+.v-card {
+  background-color: var(--mh-surface);
+  border-radius: var(--mh-radius-lg);
+  box-shadow: var(--mh-card-shadow) !important;
+}
+
+.v-card--variant-outlined,
+.v-card--border {
+  background-color: var(--mh-surface) !important;
+  border: 1px solid var(--mh-hairline) !important;
+  box-shadow: var(--mh-card-shadow) !important;
+}
+
+.v-card--variant-flat:not(.v-card--border) {
+  box-shadow: none !important;
+}
+
+.v-card--variant-tonal {
+  box-shadow: none !important;
+}
+
 .v-expansion-panels:not(.v-expansion-panels--variant-accordion) > .v-expansion-panel {
   border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow) !important;
 }
 .v-expansion-panel__shadow {
   display: none;
 }
 
-/* What floats above the page keeps one soft shadow, or it would melt into it. */
+/* Alerts: crisp Apple tinted banners with subtle hairline boundary. */
+.v-alert--variant-tonal {
+  border: 1px solid var(--mh-hairline-subtle);
+}
+.v-alert--variant-tonal > .v-alert__underlay {
+  opacity: 0.11 !important;
+}
+.v-theme--dark .v-alert--variant-tonal > .v-alert__underlay {
+  opacity: 0.16 !important;
+}
+
+/* Floating popovers, menus, dialogs & selects keep soft Sequoia depth. */
 .v-overlay__content > .v-card,
 .v-overlay__content > .v-sheet,
 .v-overlay__content > .v-list,
@@ -169,9 +377,9 @@ body,
 .v-select__content > .v-list,
 .v-autocomplete__content > .v-list,
 .v-combobox__content > .v-list {
-  border: 1px solid var(--mh-hairline);
-  padding: 4px;
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-border-strong);
+  padding: 5px;
+  background: var(--mh-surface);
 }
 .v-theme--dark .v-menu > .v-overlay__content > .v-list,
 .v-theme--dark .v-select__content > .v-list,
@@ -181,14 +389,14 @@ body,
 .v-overlay__content.v-autocomplete__content .v-theme--dark.v-list,
 .v-overlay__content.v-combobox__content .v-theme--dark.v-list,
 .v-menu > .v-overlay__content > .v-theme--dark.v-list {
-  background: rgb(var(--v-theme-surface-light)) !important;
+  background: var(--mh-surface-subtle) !important;
 }
 .v-menu > .v-overlay__content > .v-list .v-list-item,
 .v-select__content .v-list-item,
 .v-autocomplete__content .v-list-item,
 .v-combobox__content .v-list-item {
-  border-radius: 6px;
-  min-height: 36px;
+  border-radius: 7px;
+  min-height: 34px;
   color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity));
   transition: background-color 120ms ease, color 120ms ease;
 }
@@ -210,22 +418,14 @@ body,
 .v-theme--dark .v-autocomplete__content .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active),
 .v-theme--dark .v-combobox__content .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active),
 .v-theme--dark.v-list .v-list-item:hover:not(.v-list-item--disabled):not(.v-list-item--active) {
-  background: rgba(var(--v-theme-on-surface), 0.09);
+  background: rgba(var(--v-theme-on-surface), 0.1);
   color: rgb(var(--v-theme-on-surface));
 }
 .v-menu > .v-overlay__content > .v-list .v-list-item--active:not(.v-list-item--disabled),
 .v-select__content .v-list-item--active:not(.v-list-item--disabled),
 .v-autocomplete__content .v-list-item--active:not(.v-list-item--disabled),
 .v-combobox__content .v-list-item--active:not(.v-list-item--disabled) {
-  background: rgba(var(--v-theme-primary), 0.11) !important;
-  color: var(--mh-primary-ink) !important;
-}
-.v-theme--dark .v-menu > .v-overlay__content > .v-list .v-list-item--active:not(.v-list-item--disabled),
-.v-theme--dark .v-select__content .v-list-item--active:not(.v-list-item--disabled),
-.v-theme--dark .v-autocomplete__content .v-list-item--active:not(.v-list-item--disabled),
-.v-theme--dark .v-combobox__content .v-list-item--active:not(.v-list-item--disabled),
-.v-theme--dark.v-list .v-list-item--active:not(.v-list-item--disabled) {
-  background: rgba(var(--v-theme-primary), 0.16) !important;
+  background: var(--mh-tonal-primary-bg) !important;
   color: var(--mh-primary-ink) !important;
 }
 .v-menu > .v-overlay__content > .v-list .v-list-item--active:not(.v-list-item--disabled) .v-list-item-title,
@@ -238,15 +438,7 @@ body,
 .v-select__content .v-list-item--active:hover:not(.v-list-item--disabled),
 .v-autocomplete__content .v-list-item--active:hover:not(.v-list-item--disabled),
 .v-combobox__content .v-list-item--active:hover:not(.v-list-item--disabled) {
-  background: rgba(var(--v-theme-primary), 0.15) !important;
-  color: var(--mh-primary-ink) !important;
-}
-.v-theme--dark .v-menu > .v-overlay__content > .v-list .v-list-item--active:hover:not(.v-list-item--disabled),
-.v-theme--dark .v-select__content .v-list-item--active:hover:not(.v-list-item--disabled),
-.v-theme--dark .v-autocomplete__content .v-list-item--active:hover:not(.v-list-item--disabled),
-.v-theme--dark .v-combobox__content .v-list-item--active:hover:not(.v-list-item--disabled),
-.v-theme--dark.v-list .v-list-item--active:hover:not(.v-list-item--disabled) {
-  background: rgba(var(--v-theme-primary), 0.21) !important;
+  background: var(--mh-tonal-primary-hover) !important;
   color: var(--mh-primary-ink) !important;
 }
 
@@ -254,7 +446,7 @@ body,
 .v-tooltip > .v-overlay__content {
   background: rgb(var(--v-theme-surface-variant)) !important;
   color: rgb(var(--v-theme-on-surface-variant)) !important;
-  border: 1px solid var(--mh-hairline);
+  border: 1px solid var(--mh-border-strong);
   box-shadow: var(--mh-overlay-shadow);
   border-radius: 8px;
   font-size: 0.78rem;
@@ -262,7 +454,7 @@ body,
   padding: 5px 10px;
 }
 
-/* General clickable list items inside cards/drawers/dialogs: avoid dark-mode white washout. */
+/* General clickable list items inside cards/drawers/dialogs: avoid dark-mode washout. */
 .v-list-item--link > .v-list-item__overlay {
   opacity: 0 !important;
 }
@@ -285,36 +477,53 @@ body,
   border-bottom: 1px solid var(--mh-hairline) !important;
 }
 .v-table > .v-table__wrapper > table > tbody > tr:not(:last-child) > td {
-  border-bottom: 1px solid var(--mh-hairline) !important;
+  border-bottom: 1px solid var(--mh-hairline-subtle) !important;
 }
 .v-table.v-table--hover > .v-table__wrapper > table > tbody > tr:hover > td::after {
-  background: rgba(var(--v-theme-on-surface), 0.04) !important;
+  background: rgba(var(--v-theme-on-surface), 0.035) !important;
 }
 .v-theme--dark .v-table.v-table--hover > .v-table__wrapper > table > tbody > tr:hover > td::after {
   background: rgba(var(--v-theme-on-surface), 0.06) !important;
 }
 
-/* Inputs: the outline is a hairline until focused. */
+/* Inputs & Selects: Apple Sequoia crisp field borders + subtle blue focus halo. */
+.v-field--variant-outlined {
+  background: var(--mh-surface);
+  border-radius: 9px;
+}
 .v-field--variant-outlined .v-field__outline {
   --v-field-border-opacity: 0.16;
+  color: var(--mh-border-strong);
+}
+.v-field--variant-outlined:hover:not(.v-field--focused):not(.v-field--disabled) .v-field__outline {
+  --v-field-border-opacity: 0.28;
+}
+.v-field--variant-outlined.v-field--focused {
+  box-shadow: 0 0 0 3px rgba(var(--v-theme-primary), 0.16);
+}
+.v-field--variant-outlined.v-field--focused .v-field__outline {
+  color: rgb(var(--v-theme-primary));
+  --v-field-border-opacity: 1;
 }
 
-/* Chips read as labels: lighter weight, no uppercase. */
+/* Chips read as clean semantic labels. */
 .v-chip {
   font-weight: 500;
   letter-spacing: 0;
 }
 
-/* Dividers match the hairline. */
+/* Dividers match the concrete hairline. */
 .v-divider {
-  border-color: rgba(var(--v-border-color), 1) !important;
-  opacity: var(--v-border-opacity) !important;
+  border-color: var(--mh-hairline) !important;
+  opacity: 1 !important;
 }
 
-/* Keyboard focus stays visible on everything we flattened. */
+/* Keyboard focus stays visible on everything. */
 .v-btn:focus-visible,
 .v-list-item:focus-visible,
-.v-chip:focus-visible {
+.v-chip:focus-visible,
+button:focus-visible,
+a:focus-visible {
   outline: 2px solid rgb(var(--v-theme-primary));
   outline-offset: 2px;
 }
@@ -328,12 +537,13 @@ body,
   }
 }
 
-/* ── Cards that lead somewhere: the border warms on hover instead of lifting. ── */
+/* Cards that lead somewhere: border warms & soft shadow lifts slightly. */
 .v-card--link {
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
 }
 .v-card--link:hover {
-  border-color: rgba(var(--v-theme-primary), 0.45) !important;
+  border-color: var(--mh-border-hover) !important;
+  box-shadow: var(--mh-card-shadow-hover) !important;
 }
 .v-card--link > .v-card__overlay {
   display: none;
@@ -356,7 +566,7 @@ body,
   height: 32px;
   border-radius: 9px;
   color: rgba(var(--v-theme-on-surface), 0.78);
-  background: rgba(var(--v-theme-on-surface), 0.045);
+  background: var(--mh-surface-subtle);
   border: 1px solid var(--mh-hairline);
   vertical-align: middle;
 }
@@ -375,7 +585,9 @@ body,
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 
-/* ── App shell: true macOS Sequoia frosted-neutral sidebar & crisp hairline top bar. ── */
+/* ═══════════════════════════════════════════════════════════════════════════
+   5. APP SHELL: AUTHENTIC MACOS SEQUOIA SIDEBAR & FROSTED TOP BAR
+   ═══════════════════════════════════════════════════════════════════════════ */
 .app-nav.v-navigation-drawer {
   background: var(--mh-sidebar-bg) !important;
   border-inline-end: 1px solid var(--mh-hairline) !important;
@@ -386,7 +598,7 @@ body,
 }
 .app-nav .v-list-item {
   min-height: 33px !important;
-  border-radius: 7px !important;
+  border-radius: 8px !important;
   margin-block: 1px;
   padding-inline: 10px !important;
   color: rgba(var(--v-theme-on-surface), 0.84);
@@ -400,12 +612,12 @@ body,
   color: rgb(var(--v-theme-on-surface));
 }
 .v-theme--dark .app-nav .v-list-item:hover:not(.v-list-item--active):not(.v-list-item--disabled) {
-  background: rgba(var(--v-theme-on-surface), 0.075);
+  background: rgba(var(--v-theme-on-surface), 0.08);
   color: rgb(var(--v-theme-on-surface));
 }
 .app-nav .v-list-item:hover:not(.v-list-item--active) .v-list-item__prepend > .v-icon,
 .app-nav .v-list-item:hover:not(.v-list-item--active) .mh-nav-sf-icon {
-  opacity: 0.92;
+  opacity: 0.94;
 }
 .app-nav .v-list-item-title {
   font-size: 0.8125rem !important;
@@ -415,7 +627,7 @@ body,
 }
 .app-nav .v-list-item__prepend > .v-icon {
   font-size: 18px;
-  opacity: 0.66;
+  opacity: 0.68;
 }
 .mh-nav-sf-icon {
   display: inline-flex;
@@ -424,7 +636,7 @@ body,
   width: 20px;
   height: 20px;
   margin-inline-end: 10px;
-  opacity: 0.7;
+  opacity: 0.72;
   flex-shrink: 0;
   transition: opacity 120ms ease;
 }
@@ -433,16 +645,13 @@ body,
 }
 .app-nav .v-list-item--active {
   color: var(--mh-primary-ink) !important;
-  background: rgba(var(--v-theme-primary), 0.11) !important;
+  background: var(--mh-tonal-primary-bg) !important;
 }
-.v-theme--dark .app-nav .v-list-item--active {
-  background: rgba(var(--v-theme-primary), 0.17) !important;
+.app-nav .v-list-item--active .v-list-item-title {
+  font-weight: 600 !important;
 }
 .app-nav .v-list-item--active:hover {
-  background: rgba(var(--v-theme-primary), 0.15) !important;
-}
-.v-theme--dark .app-nav .v-list-item--active:hover {
-  background: rgba(var(--v-theme-primary), 0.22) !important;
+  background: var(--mh-tonal-primary-hover) !important;
 }
 .app-nav .v-list-item--active > .v-list-item__overlay {
   opacity: 0 !important;
@@ -458,13 +667,16 @@ body,
   margin: 4px 12px;
 }
 .app-layout-root .v-app-bar.v-toolbar {
-  background: rgb(var(--v-theme-surface)) !important;
+  background: var(--mh-topbar-bg) !important;
+  -webkit-backdrop-filter: saturate(180%) blur(18px);
+  backdrop-filter: saturate(180%) blur(18px);
   border-bottom: 1px solid var(--mh-hairline);
 }
 .app-layout-root .v-app-bar .v-toolbar-title__placeholder,
 .app-layout-root .v-app-bar .v-app-bar-title {
   font-size: 0.9375rem;
   font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 /* ── Page and section titles: confident, not loud. ── */
@@ -476,28 +688,36 @@ body,
   font-size: clamp(1.25rem, 1.05rem + 0.6vw, 1.625rem) !important;
   line-height: 1.25 !important;
   font-weight: 600 !important;
-  letter-spacing: -0.015em !important;
+  letter-spacing: -0.018em !important;
 }
 .app-main-no-scroll .v-container > h2.text-h6 {
   font-size: 0.9375rem !important;
   font-weight: 600 !important;
-  letter-spacing: 0 !important;
+  letter-spacing: -0.005em !important;
   color: rgba(var(--v-theme-on-surface), 0.78);
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   6. BULLETPROOF APPLE BUTTONS & CHIPS (Zero Opaque-Blue / Zero Black-Border)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* Apple Push Button (outlined): crisp subtle border + elevated tactile surface */
 .v-btn--variant-outlined {
-  border-color: rgba(var(--v-border-color), 0.18) !important;
+  background-color: var(--mh-surface) !important;
+  border: 1px solid var(--mh-border-strong) !important;
+  box-shadow: var(--mh-btn-shadow) !important;
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+.v-theme--dark .v-btn--variant-outlined {
+  background-color: var(--mh-surface-subtle) !important;
 }
 .v-btn--variant-outlined:not(.v-btn--disabled) > .v-btn__overlay,
 .v-btn--variant-text:not(.v-btn--disabled) > .v-btn__overlay {
   opacity: 0 !important;
 }
 .v-btn--variant-outlined:not(.v-btn--disabled):not(.v-btn--active):hover {
-  background: rgba(var(--v-theme-on-surface), 0.05);
-  border-color: rgba(var(--v-border-color), 0.28) !important;
-}
-.v-theme--dark .v-btn--variant-outlined:not(.v-btn--disabled):not(.v-btn--active):hover {
-  background: rgba(var(--v-theme-on-surface), 0.08);
-  border-color: rgba(var(--v-border-color), 0.28) !important;
+  background-color: var(--mh-surface-hover) !important;
+  border-color: rgba(var(--v-border-color), 0.26) !important;
 }
 .v-btn--variant-text:not(.v-btn--disabled):not(.v-tab):hover {
   background: rgba(var(--v-theme-on-surface), 0.06);
@@ -505,31 +725,72 @@ body,
 .v-theme--dark .v-btn--variant-text:not(.v-btn--disabled):not(.v-tab):hover {
   background: rgba(var(--v-theme-on-surface), 0.09);
 }
+
+/* Bulletproof Tonal Buttons: never depend on Vuetify's `--v-activated-opacity` underlay! */
+.v-btn--variant-tonal > .v-btn__underlay {
+  opacity: 0 !important;
+}
+.v-btn--variant-tonal:not(.v-btn--disabled) > .v-btn__overlay {
+  opacity: 0 !important;
+}
+.v-btn--variant-tonal:not(.v-btn--disabled) {
+  background-color: var(--mh-tonal-neutral-bg) !important;
+  color: rgb(var(--v-theme-on-surface));
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.v-btn--variant-tonal:not(.v-btn--disabled):hover {
+  background-color: var(--mh-tonal-neutral-hover) !important;
+}
+.v-btn--variant-tonal.text-primary:not(.v-btn--disabled),
+.v-btn--variant-tonal.text-info:not(.v-btn--disabled) {
+  background-color: var(--mh-tonal-primary-bg) !important;
+  color: var(--mh-primary-ink) !important;
+}
+.v-btn--variant-tonal.text-primary:not(.v-btn--disabled):hover,
+.v-btn--variant-tonal.text-info:not(.v-btn--disabled):hover {
+  background-color: var(--mh-tonal-primary-hover) !important;
+}
+.v-btn--variant-tonal.text-success:not(.v-btn--disabled) {
+  background-color: var(--mh-tonal-success-bg) !important;
+  color: var(--mh-success-ink) !important;
+}
+.v-btn--variant-tonal.text-success:not(.v-btn--disabled):hover {
+  background-color: var(--mh-tonal-success-hover) !important;
+}
+.v-btn--variant-tonal.text-warning:not(.v-btn--disabled) {
+  background-color: var(--mh-tonal-warning-bg) !important;
+  color: var(--mh-warning-ink) !important;
+}
+.v-btn--variant-tonal.text-warning:not(.v-btn--disabled):hover {
+  background-color: var(--mh-tonal-warning-hover) !important;
+}
+.v-btn--variant-tonal.text-error:not(.v-btn--disabled) {
+  background-color: var(--mh-tonal-error-bg) !important;
+  color: var(--mh-error-ink) !important;
+}
+.v-btn--variant-tonal.text-error:not(.v-btn--disabled):hover {
+  background-color: var(--mh-tonal-error-hover) !important;
+}
+
+/* Text & Outlined semantic accents */
 .v-btn--variant-text.text-primary:not(.v-btn--disabled):not(.v-tab),
-.v-btn--variant-outlined.text-primary:not(.v-btn--disabled),
-.v-btn--variant-tonal.text-primary:not(.v-btn--disabled) {
+.v-btn--variant-outlined.text-primary:not(.v-btn--disabled) {
   color: var(--mh-primary-ink) !important;
 }
 .v-btn--variant-text.text-primary:not(.v-btn--disabled):not(.v-tab):hover,
 .v-btn--variant-outlined.text-primary:not(.v-btn--disabled):hover {
-  background: rgba(var(--v-theme-primary), 0.12);
-}
-.v-theme--dark .v-btn--variant-text.text-primary:not(.v-btn--disabled):not(.v-tab):hover,
-.v-theme--dark .v-btn--variant-outlined.text-primary:not(.v-btn--disabled):hover {
-  background: rgba(var(--v-theme-primary), 0.16);
+  background: var(--mh-tonal-primary-bg) !important;
+  border-color: rgba(var(--v-theme-primary), 0.42) !important;
 }
 .v-btn--variant-text.text-error:not(.v-btn--disabled):hover,
 .v-btn--variant-outlined.text-error:not(.v-btn--disabled):hover {
-  background: rgba(var(--v-theme-error), 0.12);
+  background: var(--mh-tonal-error-bg) !important;
+  border-color: rgba(var(--v-theme-error), 0.42) !important;
 }
-.v-btn--variant-tonal:not(.v-btn--disabled):hover > .v-btn__overlay {
-  opacity: 0.08 !important;
-}
-.v-theme--dark .v-btn--variant-tonal.text-primary:not(.v-btn--disabled) > .v-btn__underlay {
-  opacity: 0.18 !important;
-}
-.v-theme--dark .v-btn--variant-tonal.text-primary:not(.v-btn--disabled):hover > .v-btn__overlay {
-  opacity: 0.06 !important;
+
+/* Primary filled button: crisp Apple blue pill with gentle sheen */
+.v-btn--variant-flat.bg-primary:not(.v-btn--disabled) {
+  box-shadow: 0 1px 2px rgba(0, 122, 255, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.22) !important;
 }
 .v-btn--variant-flat:not(.v-btn--disabled):hover > .v-btn__overlay {
   opacity: 0.1 !important;
@@ -541,7 +802,7 @@ body,
 }
 .v-btn--disabled.v-btn--variant-tonal {
   color: rgba(var(--v-theme-on-surface), 0.72) !important;
-  background: rgba(var(--v-theme-on-surface), 0.08) !important;
+  background: var(--mh-tonal-neutral-bg) !important;
 }
 .v-btn--disabled.v-btn--variant-flat > .v-btn__overlay,
 .v-btn--disabled.v-btn--variant-elevated > .v-btn__overlay,
@@ -550,7 +811,7 @@ body,
   opacity: 0 !important;
 }
 
-/* ── macOS Sequoia / iOS Native Toggle Switch (replaces chunky Material switches) ── */
+/* ── macOS Sequoia / iOS Native Toggle Switch (38x22px) ── */
 .v-switch .v-selection-control {
   min-height: 28px !important;
   gap: 8px;
@@ -570,7 +831,7 @@ body,
   transition: background-color 160ms ease !important;
 }
 .v-theme--dark .v-switch .v-switch__track {
-  background-color: rgba(120, 120, 128, 0.4) !important;
+  background-color: rgba(120, 120, 128, 0.42) !important;
 }
 .v-switch .v-selection-control--dirty .v-switch__track {
   background-color: rgb(var(--v-theme-primary)) !important;
@@ -601,9 +862,10 @@ body,
   opacity: 0.92;
 }
 
-/* Tabs: crisp active tint and clean hover without white overlay washout. */
+/* Tabs: crisp Apple active tint and clean hover without washout. */
 .v-tab {
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  border-radius: 8px 8px 0 0;
   transition: background-color 120ms ease, color 120ms ease;
 }
 .v-tab > .v-btn__overlay {
@@ -632,32 +894,51 @@ body,
   background: rgba(var(--v-theme-primary), 0.19);
 }
 
-/* Chips & chip groups: distinct selected tint and clean hover contrast. */
-.v-chip--variant-outlined:not([class*='text-']) {
-  border-color: rgba(var(--v-border-color), 0.22) !important;
+/* Bulletproof Chips & Chip Groups (never turn solid opaque blue!) */
+.v-chip--variant-tonal > .v-chip__underlay {
+  opacity: 0 !important;
+}
+.v-chip--variant-tonal {
+  background-color: var(--mh-tonal-neutral-bg) !important;
+  color: rgb(var(--v-theme-on-surface));
+}
+.v-chip--variant-tonal.text-primary,
+.v-chip--variant-tonal.text-info {
+  background-color: var(--mh-tonal-primary-bg) !important;
+  color: var(--mh-primary-ink) !important;
+}
+.v-chip--variant-tonal.text-success {
+  background-color: var(--mh-tonal-success-bg) !important;
+  color: var(--mh-success-ink) !important;
+}
+.v-chip--variant-tonal.text-warning {
+  background-color: var(--mh-tonal-warning-bg) !important;
+  color: var(--mh-warning-ink) !important;
+}
+.v-chip--variant-tonal.text-error {
+  background-color: var(--mh-tonal-error-bg) !important;
+  color: var(--mh-error-ink) !important;
+}
+.v-chip--variant-outlined {
+  background-color: var(--mh-surface) !important;
+  border-color: var(--mh-border-strong) !important;
+}
+.v-theme--dark .v-chip--variant-outlined {
+  background-color: var(--mh-surface-subtle) !important;
 }
 .v-chip--variant-outlined:not(.v-chip--disabled) > .v-chip__overlay {
   opacity: 0 !important;
 }
 .v-chip--variant-outlined:not(.v-chip--selected):not(.v-chip--disabled):hover {
-  background: rgba(var(--v-theme-on-surface), 0.055);
-  border-color: rgba(var(--v-border-color), 0.3) !important;
-}
-.v-theme--dark .v-chip--variant-outlined:not(.v-chip--selected):not(.v-chip--disabled):hover {
-  background: rgba(var(--v-theme-on-surface), 0.09);
+  background: var(--mh-surface-hover) !important;
   border-color: rgba(var(--v-border-color), 0.28) !important;
 }
 .v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled),
 .v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled) {
   color: var(--mh-primary-ink) !important;
-  background: rgba(var(--v-theme-primary), 0.11) !important;
+  background: var(--mh-tonal-primary-bg) !important;
   border-color: rgba(var(--v-theme-primary), 0.5) !important;
   font-weight: 600;
-}
-.v-theme--dark .v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled),
-.v-theme--dark .v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled) {
-  background: rgba(var(--v-theme-primary), 0.16) !important;
-  border-color: rgba(var(--v-theme-primary), 0.55) !important;
 }
 .v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled) > .v-chip__overlay,
 .v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled) > .v-chip__overlay {
@@ -665,22 +946,17 @@ body,
 }
 .v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled):hover,
 .v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled):hover {
-  background: rgba(var(--v-theme-primary), 0.15) !important;
+  background: var(--mh-tonal-primary-hover) !important;
 }
-.v-theme--dark .v-chip-group .v-chip.v-chip--selected:not(.v-chip--variant-flat):not(.v-chip--disabled):hover,
-.v-theme--dark .v-chip-group .v-chip.text-primary:not(.v-chip--variant-flat):not(.v-chip--disabled):hover {
-  background: rgba(var(--v-theme-primary), 0.22) !important;
-}
-.v-chip--variant-tonal.text-primary:not(.v-chip--disabled),
 .v-chip--variant-outlined.text-primary:not(.v-chip--disabled) {
   color: var(--mh-primary-ink) !important;
+  border-color: rgba(var(--v-theme-primary), 0.45) !important;
 }
 .v-chip--variant-flat:not(.v-chip--disabled):hover > .v-chip__overlay {
   opacity: 0.1 !important;
 }
 
-/* ── Presence: a dot and a word; online breathes, offline is hollow. ──
-   The same three states colour a device row's left edge (the signature). */
+/* ── Presence: a dot and a word; online breathes, offline is hollow. ── */
 .mh-presence {
   display: inline-flex;
   align-items: center;
@@ -700,17 +976,17 @@ body,
 .mh-presence--online .mh-presence__dot,
 .mh-presence__dot.mh-presence--online {
   background: rgb(var(--v-theme-success));
-  box-shadow: 0 0 0 2px rgba(var(--v-theme-success), 0.22);
+  box-shadow: 0 0 0 2.5px rgba(var(--v-theme-success), 0.22);
 }
 .mh-presence--online {
-  color: rgb(var(--v-theme-success));
+  color: var(--mh-success-ink);
 }
 .mh-presence--stale .mh-presence__dot,
 .mh-presence__dot.mh-presence--stale {
   background: rgb(var(--v-theme-warning));
 }
 .mh-presence--stale {
-  color: rgb(var(--v-theme-warning));
+  color: var(--mh-warning-ink);
 }
 .mh-presence--offline {
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
@@ -729,21 +1005,22 @@ tr.mh-row--stale > td:first-child,
   box-shadow: inset 3px 0 0 rgb(var(--v-theme-warning)) !important;
 }
 
-/* ── macOS Sequoia Segmented Controls (`.mh-segmented` & default `v-btn-toggle`):
-   soft neutral pill track with elevated tactile thumb pill (11:1+ WCAG contrast). ── */
+/* ── macOS Sequoia Segmented Controls (`.mh-segmented` & default `v-btn-toggle`) ── */
 .v-btn-toggle {
   border-radius: 9px !important;
-  border: 0 !important;
+  border: 1px solid var(--mh-hairline-subtle) !important;
   background: var(--mh-seg-track) !important;
   padding: 2px !important;
   gap: 2px;
   height: auto !important;
+  box-shadow: none !important;
 }
 .v-btn-toggle > .v-btn {
   border: 0 !important;
   border-radius: 7px !important;
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   background: transparent !important;
+  box-shadow: none !important;
   min-height: 26px !important;
   height: 26px !important;
   transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
@@ -771,7 +1048,6 @@ tr.mh-row--stale > td:first-child,
 }
 .mh-segmented.v-btn-toggle {
   height: 30px !important;
-  border: 0 !important;
 }
 .mh-segmented.v-btn-toggle > .v-btn {
   border: 0 !important;
@@ -781,7 +1057,7 @@ tr.mh-row--stale > td:first-child,
 
 /* ── Links read as the brand colour, underlined only under the pointer. ── */
 .v-application a:not(.v-btn):not(.v-list-item):not(.v-card):not(.v-chip):not(.v-tab) {
-  color: rgb(var(--v-theme-primary));
+  color: var(--mh-primary-ink);
   text-decoration: none;
 }
 .v-application a:not(.v-btn):not(.v-list-item):not(.v-card):not(.v-chip):not(.v-tab):hover {
@@ -824,11 +1100,6 @@ tr.mh-row--stale > td:first-child,
   text-align: center;
   font-size: 0.875rem;
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
-}
-
-/* Outlined cards use the hairline too (Vuetify draws them in currentColor). */
-.v-card--variant-outlined {
-  border-color: var(--mh-hairline) !important;
 }
 
 @media (max-width: 599.98px) {

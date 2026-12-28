@@ -2,7 +2,7 @@
 <template>
   <v-container :fluid="embedded" :class="{ 'pa-0': embedded }">
     <h1 v-if="!embedded" class="text-h5 mb-3">{{ $t('mh.shares.title') }}</h1>
-    <v-tabs v-model="direction" show-arrows class="mb-3">
+    <v-tabs v-model="direction" color="primary" density="comfortable" show-arrows class="shares-tabs mb-3">
       <v-tab value="received" data-testid="share-received-tab">{{ $t('mh.shares.tabReceived') }}</v-tab>
       <v-tab value="sent">{{ $t('mh.shares.tabSent') }}</v-tab>
     </v-tabs>
@@ -76,33 +76,44 @@
       </v-form>
     </v-expansion-panel-text></v-expansion-panel></v-expansion-panels>
     <v-btn class="my-3" :loading="loading" @click="load">{{ $t('common.refresh') }}</v-btn>
-    <v-progress-linear v-if="showLoadingBar" indeterminate />
-    <v-table><thead><tr><th>{{ $t('mh.shares.col.device') }}</th><th>{{ $t('mh.shares.col.parties') }}</th><th>{{ $t('mh.shares.col.services') }}</th><th>{{ $t('mh.shares.col.created') }}</th><th>{{ $t('mh.shares.col.expires') }}</th><th>{{ $t('mh.shares.col.state') }}</th><th>{{ $t('mh.shares.col.revoked') }}</th><th>{{ $t('mh.shares.col.actions') }}</th></tr></thead><tbody>
-      <tr v-for="s in items" :key="s.id"><td>
-        {{ shareDeviceTitle(s) }}
-        <v-chip v-if="direction === 'received' && shareLive(s, now)" size="x-small" variant="tonal" class="ml-1" data-testid="shared-external-device">
-          {{ $t('mh.shares.external') }}
-        </v-chip>
-        <v-chip v-if="s.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ s.gpu_summary ? $t('mh.shares.gpuFree', { free: s.gpu_summary.gpu_free, total: s.gpu_summary.gpu_total }) : $t('mh.shares.gpuBadge') }}</v-chip><br v-if="s.device_display_name || s.device_name || (s.gpu_inventory && s.gpu_inventory.gpus.length)" /><small v-if="s.gpu_inventory && s.gpu_inventory.gpus.length" class="text-medium-emphasis d-block">{{ s.gpu_inventory.gpus.length }}× {{ s.gpu_inventory.gpus[0]?.name || 'GPU' }}</small><small v-if="s.device_display_name || s.device_name"><code>{{ s.device_id }}</code></small></td><td>{{ s.owner_username ?? s.owner_user_id }} → {{ s.recipient_username ?? s.recipient_user_id }}</td>
-      <td>
-        {{ serviceLabel(s) }}
-        <small v-if="s.permissions.ssh && s.ssh_recipient_authorized === true" class="d-block" data-testid="share-ssh-authorized">
-          {{ shareLive(s, now) ? $t('mh.shares.sshAuthorized') : $t('mh.shares.sshAuthorizationEnded') }}
-        </small>
-        <small v-if="s.trusted_share === true" class="d-block text-warning" data-testid="share-trusted-badge">
-          {{ $t('mh.shares.trustedShareBadge') }}
-        </small>
-      </td>
-      <td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
-        <v-btn v-if="direction === 'received'" size="small" :disabled="!shareLive(s, now) || !sharedRemotePermissions(s.permissions)" :to="nativeDesktop ? undefined : { name: 'shared-remote', params: { shareId: s.id } }" :href="nativeDesktop ? sharedRemoteUrl(s) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.shares.openRemote') }}</v-btn>
-        <v-btn v-if="direction === 'received' && s.permissions.ssh" size="small" class="ml-2" data-testid="shared-ssh-open" :data-share-id="s.id" :disabled="!shareLive(s, now)" @click="openSsh(s)">{{ $t('mh.shares.openSsh') }}</v-btn>
-        <v-btn v-if="direction === 'sent' && s.revoked_at_ms === null" size="small" color="error" :disabled="saving" @click="pendingRevoke = s">{{ $t('mh.shares.revoke') }}</v-btn>
-        <span v-if="s.revoked_at_ms !== null">{{ $t('mh.shares.revoked') }}</span>
-      </td></tr>
-      <tr v-if="!loading && !items.length"><td colspan="8">{{ $t('mh.shares.empty') }}</td></tr>
-    </tbody></v-table>
-    <p class="text-body-2 mt-2">{{ $t('mh.shares.listNote', { total }) }}</p>
-    <v-pagination v-model="page" :length="Math.max(1, Math.ceil(total / 20))" :disabled="loading" />
+    <div v-if="isDirectionSwitching" class="shares-table-surface">
+      <DesktopPageLoadingShell
+        compact
+        :loading-label="directionLoadingLabel"
+        test-id="device-shares-tab-loading"
+      />
+    </div>
+    <template v-else>
+      <div class="shares-table-surface">
+        <v-progress-linear v-if="showLoadingBar" indeterminate />
+        <v-table><thead><tr><th>{{ $t('mh.shares.col.device') }}</th><th>{{ $t('mh.shares.col.parties') }}</th><th>{{ $t('mh.shares.col.services') }}</th><th>{{ $t('mh.shares.col.created') }}</th><th>{{ $t('mh.shares.col.expires') }}</th><th>{{ $t('mh.shares.col.state') }}</th><th>{{ $t('mh.shares.col.revoked') }}</th><th>{{ $t('mh.shares.col.actions') }}</th></tr></thead><tbody>
+          <tr v-for="s in items" :key="s.id"><td>
+            {{ shareDeviceTitle(s) }}
+            <v-chip v-if="renderedDirection === 'received' && shareLive(s, now)" size="x-small" variant="tonal" class="ml-1" data-testid="shared-external-device">
+              {{ $t('mh.shares.external') }}
+            </v-chip>
+            <v-chip v-if="s.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ s.gpu_summary ? $t('mh.shares.gpuFree', { free: s.gpu_summary.gpu_free, total: s.gpu_summary.gpu_total }) : $t('mh.shares.gpuBadge') }}</v-chip><br v-if="s.device_display_name || s.device_name || (s.gpu_inventory && s.gpu_inventory.gpus.length)" /><small v-if="s.gpu_inventory && s.gpu_inventory.gpus.length" class="text-medium-emphasis d-block">{{ s.gpu_inventory.gpus.length }}× {{ s.gpu_inventory.gpus[0]?.name || 'GPU' }}</small><small v-if="s.device_display_name || s.device_name"><code>{{ s.device_id }}</code></small></td><td>{{ s.owner_username ?? s.owner_user_id }} → {{ s.recipient_username ?? s.recipient_user_id }}</td>
+          <td>
+            {{ serviceLabel(s) }}
+            <small v-if="s.permissions.ssh && s.ssh_recipient_authorized === true" class="d-block" data-testid="share-ssh-authorized">
+              {{ shareLive(s, now) ? $t('mh.shares.sshAuthorized') : $t('mh.shares.sshAuthorizationEnded') }}
+            </small>
+            <small v-if="s.trusted_share === true" class="d-block text-warning" data-testid="share-trusted-badge">
+              {{ $t('mh.shares.trustedShareBadge') }}
+            </small>
+          </td>
+          <td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
+            <v-btn v-if="renderedDirection === 'received'" size="small" :disabled="!shareLive(s, now) || !sharedRemotePermissions(s.permissions)" :to="nativeDesktop ? undefined : { name: 'shared-remote', params: { shareId: s.id } }" :href="nativeDesktop ? sharedRemoteUrl(s) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.shares.openRemote') }}</v-btn>
+            <v-btn v-if="renderedDirection === 'received' && s.permissions.ssh" size="small" class="ml-2" data-testid="shared-ssh-open" :data-share-id="s.id" :disabled="!shareLive(s, now)" @click="openSsh(s)">{{ $t('mh.shares.openSsh') }}</v-btn>
+            <v-btn v-if="renderedDirection === 'sent' && s.revoked_at_ms === null" size="small" color="error" :disabled="saving" @click="pendingRevoke = s">{{ $t('mh.shares.revoke') }}</v-btn>
+            <span v-if="s.revoked_at_ms !== null">{{ $t('mh.shares.revoked') }}</span>
+          </td></tr>
+          <tr v-if="!loading && !items.length"><td colspan="8">{{ $t('mh.shares.empty') }}</td></tr>
+        </tbody></v-table>
+      </div>
+      <p class="text-body-2 mt-2">{{ $t('mh.shares.listNote', { total }) }}</p>
+      <v-pagination v-model="page" :length="Math.max(1, Math.ceil(total / 20))" :disabled="loading" />
+    </template>
     <v-dialog :model-value="sshShare !== null" max-width="760" @update:model-value="v => { if (!v) closeSsh() }">
       <v-card data-testid="shared-ssh-instructions">
         <v-card-title>{{ $t('mh.shares.ssh.title') }}</v-card-title>
@@ -134,8 +145,9 @@ import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useVisibleClock } from '@/composables/useVisibleClock'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import { useDelayedBusy } from '@/composables/useAsyncResource'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
@@ -169,6 +181,15 @@ const startSharing = route.query.invite === 'account' && !route.query.direction
 const direction = ref<'received' | 'sent'>(
   startSharing || route.query.direction === 'sent' ? 'sent' : 'received',
 )
+const { renderedTab: renderedDirection, isSwitching: isDirectionSwitching } = useDeferredTab(
+  direction,
+  { trackWarm: false },
+)
+const directionLoadingLabel = computed(() => {
+  const label =
+    direction.value === 'sent' ? t('mh.shares.tabSent') : t('mh.shares.tabReceived')
+  return String(locale.value).startsWith('zh') ? `正在加载${label}…` : `Loading ${label}…`
+})
 const page = ref(1), total = ref(0)
 const items = ref<DeviceShare[]>([]), loading = ref(false), saving = ref(false), error = ref('')
 const showLoadingBar = useDelayedBusy(loading)
@@ -438,3 +459,17 @@ onActivate(() => {
 })
 onBeforeUnmount(() => { alive = false; clearIdentity() })
 </script>
+
+<style scoped>
+.shares-tabs {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.shares-table-surface {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
+</style>

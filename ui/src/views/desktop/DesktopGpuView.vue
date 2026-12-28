@@ -118,8 +118,14 @@
       </v-btn-toggle>
     </div>
 
+    <DesktopPageLoadingShell
+      v-if="isTabSwitching"
+      compact
+      :loading-label="tabLoadingLabel"
+    />
+
     <!-- TAB 1: FLEET (Authentic nvitop-aligned full-width rack bays with thick 20px segmented gauges) -->
-    <template v-if="tab === 'fleet'">
+    <template v-else-if="renderedTab === 'fleet'">
       <div v-if="filteredHosts.length > 0" class="dgpu-fleet">
         <section
           v-for="h in filteredHosts"
@@ -444,7 +450,7 @@ import {
   setCachedResource,
   useDelayedBusy,
 } from '@/composables/useAsyncResource'
-import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
+import { scheduleAfterPaint, useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import {
   cardExportCmd,
   cardHasFault,
@@ -476,6 +482,14 @@ const { isActive, onActivate, onDeactivate } = useViewActive()
 const { contextEpoch, devices } = useDesktopContext()
 
 const tab = ref<'fleet' | 'users'>('fleet')
+const { renderedTab, isSwitching: isTabSwitching, resetWarm: resetTabState } = useDeferredTab(tab, {
+  trackWarm: false,
+})
+const tabLoadingLabel = computed(() =>
+  tab.value === 'users'
+    ? tr('正在加载用户占用统计…', 'Loading GPU users…')
+    : tr('正在加载 GPU 集群状态…', 'Loading GPU fleet…'),
+)
 const stateFilter = ref<'all' | 'free' | 'busy' | 'held_idle' | 'fault'>('all')
 const usersRange = ref<GpuRange>('24h')
 
@@ -823,6 +837,7 @@ watch(usersRange, () => {
 watch(contextEpoch, () => {
   loadSeq += 1
   usersSeq += 1
+  resetTabState()
   invalidateSwrPrefix('desktop:gpu:')
   hosts.value = []
   apiSummary.value = null
@@ -858,6 +873,7 @@ function stopFleetPoll() {
 }
 
 onActivate(() => {
+  if (isTabSwitching.value) resetTabState()
   startFleetPoll()
   if (!hasBeenDeactivated) return
   const shouldRefresh = dirty || (tab.value === 'fleet' && Date.now() - lastFleetRefreshAt > FLEET_STALE_MS)
@@ -903,14 +919,14 @@ onBeforeUnmount(() => {
 <style scoped>
 .dgpu-root {
   min-width: 0;
-  --nv-cool: rgb(var(--v-theme-success));
-  --nv-cool-soft: rgba(var(--v-theme-success), 0.14);
-  --nv-warm: rgb(var(--v-theme-warning));
-  --nv-warm-soft: rgba(var(--v-theme-warning), 0.14);
-  --nv-held: rgb(var(--v-theme-accent));
-  --nv-hot: rgb(var(--v-theme-error));
-  --nv-hot-soft: rgba(var(--v-theme-error), 0.14);
-  --nv-muted: rgba(var(--v-theme-on-surface), 0.62);
+  --nv-cool: var(--mh-success-ink);
+  --nv-cool-soft: var(--mh-tonal-success-bg);
+  --nv-warm: var(--mh-warning-ink);
+  --nv-warm-soft: var(--mh-tonal-warning-bg);
+  --nv-held: var(--mh-warning-ink);
+  --nv-hot: var(--mh-error-ink);
+  --nv-hot-soft: var(--mh-tonal-error-bg);
+  --nv-muted: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   --nv-track: rgba(var(--v-theme-on-surface), 0.09);
   --nv-track-inset: inset 0 1px 2px rgba(0, 0, 0, 0.12);
 }
@@ -921,17 +937,19 @@ onBeforeUnmount(() => {
   gap: 5px;
   font-size: 0.72rem;
   font-weight: 600;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
-  background: var(--nv-cool-soft);
-  color: var(--nv-cool);
+  background: var(--mh-tonal-success-bg);
+  border: 1px solid rgba(var(--v-theme-success), 0.24);
+  color: var(--mh-success-ink);
 }
 
 .dgpu-live-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--nv-cool);
+  background: rgb(var(--v-theme-success));
+  box-shadow: 0 0 0 2px rgba(var(--v-theme-success), 0.22);
 }
 
 .dgpu-kpi-ribbon {
@@ -959,21 +977,33 @@ onBeforeUnmount(() => {
   gap: 4px;
   padding: 12px 14px;
   border-radius: 12px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
-  color: inherit;
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
+  color: rgb(var(--v-theme-on-surface));
   cursor: pointer;
-  transition: border-color 150ms ease, background 150ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 
-.dgpu-kpi:hover,
+.dgpu-kpi:hover:not(.is-active) {
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tile-hover);
+  box-shadow: var(--mh-card-shadow-hover);
+}
+
 .dgpu-kpi.is-active {
   border-color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.06);
+  background: var(--mh-tonal-primary-bg);
+  box-shadow: 0 0 0 2px rgba(var(--v-theme-primary), 0.16), var(--mh-tile-shadow);
+}
+
+.dgpu-kpi.is-active:hover {
+  background: var(--mh-tonal-primary-hover);
 }
 
 .dgpu-kpi-lbl {
   font-size: 0.74rem;
+  font-weight: 500;
   color: var(--nv-muted);
 }
 
@@ -989,15 +1019,15 @@ onBeforeUnmount(() => {
 }
 
 .dgpu-kpi--free .dgpu-kpi-val {
-  color: rgb(var(--v-theme-success));
+  color: var(--mh-success-ink);
 }
 
 .dgpu-kpi--warn .dgpu-kpi-val {
-  color: rgb(var(--v-theme-warning));
+  color: var(--mh-warning-ink);
 }
 
 .dgpu-kpi--fault .dgpu-kpi-val {
-  color: rgb(var(--v-theme-error));
+  color: var(--mh-error-ink);
 }
 
 /* Full-width nvitop Rack Bay Stack */
@@ -1010,10 +1040,10 @@ onBeforeUnmount(() => {
 .dgpu-host {
   min-width: 0;
   border-radius: 14px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
   overflow: hidden;
-  box-shadow: 0 1px 6px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--mh-card-shadow);
   content-visibility: auto;
   contain-intrinsic-size: auto 240px;
 }
@@ -1023,7 +1053,7 @@ onBeforeUnmount(() => {
 }
 
 .dgpu-host--fault {
-  border-color: rgba(220, 38, 38, 0.45);
+  border-color: rgba(var(--v-theme-error), 0.45);
 }
 
 .dgpu-host-head {
@@ -1032,8 +1062,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--mh-hairline);
 }
 
 .dgpu-pill {
@@ -1044,29 +1074,30 @@ onBeforeUnmount(() => {
 }
 
 .dgpu-pill--ok {
-  background: var(--nv-cool-soft);
-  color: var(--nv-cool);
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
 }
 
 .dgpu-pill--warn {
-  background: var(--nv-warm-soft);
-  color: var(--nv-warm);
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
 }
 
 .dgpu-pill--err {
-  background: var(--nv-hot-soft);
-  color: var(--nv-hot);
+  background: var(--mh-tonal-error-bg);
+  color: var(--mh-error-ink);
 }
 
 .dgpu-pill--off {
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-tonal-neutral-bg);
+  border: 1px solid var(--mh-hairline-subtle);
   color: var(--nv-muted);
 }
 
 .dgpu-pill--vendor {
-  background: rgba(var(--v-theme-on-surface), 0.06);
-  color: rgb(var(--v-theme-on-surface));
-  opacity: 0.85;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
+  color: rgba(var(--v-theme-on-surface), 0.86);
 }
 
 .dgpu-free-counter {
@@ -1074,13 +1105,15 @@ onBeforeUnmount(() => {
   font-weight: 700;
   padding: 3px 9px;
   border-radius: 6px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline-subtle);
   color: var(--nv-muted);
 }
 
 .dgpu-free-counter.has-free {
-  background: var(--nv-cool-soft);
-  color: var(--nv-cool);
+  background: var(--mh-tonal-success-bg);
+  border-color: rgba(var(--v-theme-success), 0.24);
+  color: var(--mh-success-ink);
 }
 
 /* Host Resource Mini-Bars (nvitop style) */
@@ -1089,9 +1122,9 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 10px 20px;
-  padding: 9px 16px;
-  background: rgba(var(--v-theme-on-surface), 0.025);
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  padding: 10px 16px;
+  background: var(--mh-surface-subtle);
+  border-bottom: 1px solid var(--mh-hairline);
   font-size: 0.74rem;
 }
 
@@ -1150,9 +1183,9 @@ onBeforeUnmount(() => {
 
 .dgpu-card {
   padding: 11px 16px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.13));
+  border-bottom: 1px solid var(--mh-hairline-subtle);
   border-left: 3px solid transparent;
-  transition: background 140ms ease;
+  transition: background-color 140ms ease;
 }
 
 .dgpu-card:last-child {
@@ -1160,25 +1193,25 @@ onBeforeUnmount(() => {
 }
 
 .dgpu-card:hover {
-  background: rgba(var(--v-theme-primary), 0.025);
+  background: var(--mh-tile-hover);
 }
 
 .dgpu-card.state-free {
-  border-left-color: var(--nv-cool);
+  border-left-color: rgb(var(--v-theme-success));
 }
 
 .dgpu-card.state-busy,
 .dgpu-card.state-unattributed {
-  border-left-color: var(--nv-warm);
+  border-left-color: rgb(var(--v-theme-warning));
 }
 
 .dgpu-card.state-held_idle {
-  border-left-color: var(--nv-held);
+  border-left-color: rgb(var(--v-theme-accent));
 }
 
 .dgpu-card.state-fault {
-  border-left-color: var(--nv-hot);
-  background: rgba(220, 38, 38, 0.03);
+  border-left-color: rgb(var(--v-theme-error));
+  background: rgba(var(--v-theme-error), 0.045);
 }
 
 .dgpu-card-main {
@@ -1200,7 +1233,8 @@ onBeforeUnmount(() => {
   font-weight: 700;
   padding: 2px 6px;
   border-radius: 5px;
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
   flex-shrink: 0;
 }
 
@@ -1229,7 +1263,7 @@ onBeforeUnmount(() => {
   font-size: 0.64rem;
   padding: 0 4px;
   border-radius: 3px;
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-tonal-neutral-bg);
   color: var(--nv-muted);
 }
 
@@ -1244,28 +1278,28 @@ onBeforeUnmount(() => {
 }
 
 .badge-free {
-  background: var(--nv-cool-soft);
-  color: var(--nv-cool);
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
 }
 
 .badge-busy {
-  background: var(--nv-warm-soft);
-  color: var(--nv-warm);
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
 }
 
 .badge-held_idle,
 .badge-unattributed {
-  background: rgba(234, 88, 12, 0.16);
-  color: var(--nv-held);
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
 }
 
 .badge-fault {
-  background: var(--nv-hot-soft);
-  color: var(--nv-hot);
+  background: var(--mh-tonal-error-bg);
+  color: var(--mh-error-ink);
 }
 
 .badge-unknown {
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-tonal-neutral-bg);
   color: var(--nv-muted);
 }
 
@@ -1470,7 +1504,7 @@ onBeforeUnmount(() => {
   font-size: 0.66rem;
   padding: 0 5px;
   border-radius: 4px;
-  background: rgba(var(--v-theme-on-surface), 0.07);
+  background: var(--mh-tonal-neutral-bg);
   color: var(--nv-muted);
 }
 
@@ -1499,7 +1533,7 @@ onBeforeUnmount(() => {
   border: none;
   padding: 1px 4px;
   font-size: 0.7rem;
-  color: var(--nv-muted);
+  color: var(--mh-primary-ink);
   cursor: pointer;
 }
 

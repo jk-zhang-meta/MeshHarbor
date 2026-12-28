@@ -105,10 +105,27 @@
       <div class="dov-kpi-card">
         <div class="dov-kpi-head">
           <span class="dov-kpi-label">{{ tr('管理服务器', 'Management Server') }}</span>
-          <SfIcon name="cloud" :size="16" :class="controlOnline ? 'text-success' : 'text-medium-emphasis'" />
+          <span
+            class="dov-kpi-icon"
+            :class="
+              controlOnline
+                ? 'dov-kpi-icon--success'
+                : controlReconnecting
+                  ? 'dov-kpi-icon--info'
+                  : undefined
+            "
+          >
+            <SfIcon name="cloud" :size="15" />
+          </span>
         </div>
-        <div class="dov-kpi-val">
-          {{ controlOnline ? tr('已连接', 'Connected') : tr('未连接', 'Offline') }}
+        <div class="dov-kpi-val" :class="{ 'dov-kpi-val--reconnecting': controlReconnecting }">
+          {{
+            controlOnline
+              ? tr('已连接', 'Connected')
+              : controlReconnecting
+                ? tr('正在同步…', 'Connecting…')
+                : tr('未连接', 'Offline')
+          }}
         </div>
         <div class="dov-kpi-sub text-truncate">
           {{ serverHostLabel }}
@@ -118,7 +135,9 @@
       <div class="dov-kpi-card">
         <div class="dov-kpi-head">
           <span class="dov-kpi-label">{{ tr('我的设备网络', 'My Device Network') }}</span>
-          <SfIcon name="mesh" :size="16" :class="overlayIp ? 'text-primary' : 'text-medium-emphasis'" />
+          <span class="dov-kpi-icon" :class="{ 'dov-kpi-icon--primary': Boolean(overlayIp) }">
+            <SfIcon name="mesh" :size="15" />
+          </span>
         </div>
         <div class="dov-kpi-val mh-mono">
           {{ overlayIp || tr('未激活', 'Inactive') }}
@@ -131,7 +150,9 @@
       <router-link to="/vpn" class="dov-kpi-card dov-kpi-card--link">
         <div class="dov-kpi-head">
           <span class="dov-kpi-label">{{ t('nav.vpn') }}</span>
-          <SfIcon name="vpn" :size="16" :class="vpnSnap?.running ? 'text-success' : 'text-medium-emphasis'" />
+          <span class="dov-kpi-icon" :class="{ 'dov-kpi-icon--success': Boolean(vpnSnap?.running) }">
+            <SfIcon name="vpn" :size="15" />
+          </span>
         </div>
         <div class="dov-kpi-val">
           {{ vpnSummaryHeadline }}
@@ -144,7 +165,9 @@
       <router-link to="/devices" class="dov-kpi-card dov-kpi-card--link">
         <div class="dov-kpi-head">
           <span class="dov-kpi-label">{{ t('mh.nav.devices') }}</span>
-          <SfIcon name="devices" :size="16" class="text-medium-emphasis" />
+          <span class="dov-kpi-icon" :class="{ 'dov-kpi-icon--primary': onlineDeviceCount > 0 }">
+            <SfIcon name="devices" :size="15" />
+          </span>
         </div>
         <div class="dov-kpi-val mh-tabular">
           {{ onlineDeviceCount }} / {{ devices.length }}
@@ -249,10 +272,10 @@
     </div>
 
     <!-- Compact Service & Updates Footer -->
-    <v-card variant="outlined" rounded="lg" class="pa-4">
+    <v-card variant="outlined" rounded="lg" class="pa-4 dov-footer-card">
       <div class="d-flex align-center justify-space-between flex-wrap ga-3">
-        <div>
-          <div class="text-subtitle-2 font-weight-semibold">
+        <div class="min-width-0">
+          <div class="text-subtitle-2 font-weight-semibold dov-footer-title">
             {{ tr('本机服务与软件更新', 'Local Service & Updates') }}
           </div>
           <div class="text-caption text-medium-emphasis mt-1">
@@ -265,7 +288,7 @@
             </template>
           </div>
         </div>
-        <div class="d-flex align-center flex-wrap ga-2">
+        <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
           <v-btn size="x-small" variant="outlined" prepend-icon="mdi-update" :loading="checkingUpdate" @click="checkUpdate">
             {{ tr('检查更新', 'Check Updates') }}
           </v-btn>
@@ -349,6 +372,9 @@ const daemonOnline = computed(() => Boolean(status.value?.service_running || dev
 const controlOnline = computed(() => Boolean(deviceView.value?.status?.connected || platformStore.controlPlane === 'connected'))
 const overlayIp = computed(() => deviceView.value?.status?.overlay_ip || null)
 const onlinePeers = computed(() => (deviceView.value?.peers ?? []).filter((p) => p.online).length)
+const controlReconnecting = computed(
+  () => !controlOnline.value && (loadingStatus.value || (daemonOnline.value && onlinePeers.value > 0)),
+)
 const onlineDeviceCount = computed(() => devices.value.filter((d) => d.is_online).length)
 const localVpnOverride = ref<LocalVpnSnapshot | null>(
   platformStore.localVpnSnapshot ??
@@ -456,12 +482,28 @@ function deviceRttTone(ms: number): string {
 }
 
 function osIcon(os?: string): string {
-  const low = (os || '').toLowerCase()
-  if (low.includes('win')) return 'mdi-microsoft-windows'
+  const low = (os || '').trim().toLowerCase()
+  if (!low) return 'mdi-laptop'
   if (low.includes('mac') || low.includes('darwin')) return 'mdi-apple'
+  if (low.includes('win')) return 'mdi-microsoft-windows'
   if (low.includes('android')) return 'mdi-android'
-  if (low.includes('ios')) return 'mdi-cellphone'
-  return 'mdi-linux'
+  if (/(?:^|[^a-z])ios(?:[^a-z]|$)/.test(low)) return 'mdi-cellphone'
+  if (
+    low.includes('linux') ||
+    low.includes('ubuntu') ||
+    low.includes('debian') ||
+    low.includes('centos') ||
+    low.includes('fedora') ||
+    low.includes('kali') ||
+    low.includes('alpine') ||
+    low.includes('openwrt') ||
+    low.includes('freebsd') ||
+    low.includes('unix') ||
+    /(?:^|[^a-z])arch(?:linux|[^a-z]|$)/.test(low)
+  ) {
+    return 'mdi-linux'
+  }
+  return 'mdi-laptop'
 }
 
 function deviceSubtitle(dev: DesktopDeviceItem): string {
@@ -657,11 +699,13 @@ onBeforeUnmount(() => {
   font-weight: 600;
   padding: 3px 10px;
   border-radius: 999px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-tonal-neutral-bg);
+  border: 1px solid var(--mh-hairline);
 }
 .dov-status-pill--on {
-  background: rgba(var(--v-theme-success), 0.14);
-  color: rgb(var(--v-theme-success));
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
+  border-color: rgba(var(--v-theme-success), 0.22);
 }
 .dov-kpi-grid {
   display: grid;
@@ -682,38 +726,80 @@ onBeforeUnmount(() => {
   min-width: 0;
   padding: 14px 16px;
   border-radius: 14px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
-  color: inherit;
-  text-decoration: none;
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
+  color: rgb(var(--v-theme-on-surface)) !important;
+  text-decoration: none !important;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  transition: border-color 160ms ease, transform 160ms ease;
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease, background-color 150ms ease;
 }
 .dov-kpi-card--link:hover {
-  border-color: rgba(var(--v-theme-primary), 0.55);
+  border-color: var(--mh-border-hover);
+  box-shadow: var(--mh-card-shadow-hover);
+  transform: translateY(-1px);
+  text-decoration: none !important;
+}
+.dov-kpi-card--link:active {
+  transform: translateY(0);
 }
 .dov-kpi-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  margin-bottom: 2px;
 }
 .dov-kpi-label {
   font-size: 0.75rem;
+  font-weight: 500;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+.dov-kpi-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
   color: rgba(var(--v-theme-on-surface), 0.62);
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+.dov-kpi-icon--success {
+  background: var(--mh-tonal-success-bg);
+  border-color: rgba(var(--v-theme-success), 0.22);
+  color: var(--mh-success-ink);
+}
+.dov-kpi-icon--primary {
+  background: var(--mh-tonal-primary-bg);
+  border-color: rgba(var(--v-theme-primary), 0.2);
+  color: var(--mh-primary-ink);
+}
+.dov-kpi-icon--info {
+  background: var(--mh-tonal-primary-bg);
+  border-color: rgba(var(--v-theme-primary), 0.16);
+  color: var(--mh-primary-ink);
 }
 .dov-kpi-val {
-  font-size: 0.96rem;
+  font-size: 0.98rem;
   font-weight: 600;
+  letter-spacing: -0.012em;
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.dov-kpi-val--reconnecting {
+  color: rgba(var(--v-theme-on-surface), 0.72);
+}
 .dov-kpi-sub {
   font-size: 0.74rem;
-  color: rgba(var(--v-theme-on-surface), 0.6);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 .dov-hero-split {
   display: grid;
@@ -745,15 +831,17 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 0;
   border-radius: 16px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
 }
 .dov-devices-panel {
   min-width: 0;
   min-height: 0;
   border-radius: 16px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -763,13 +851,14 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 14px 16px 10px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  padding: 14px 16px 11px;
+  border-bottom: 1px solid var(--mh-hairline);
   flex-shrink: 0;
 }
 .dov-panel-title {
   font-size: 0.94rem;
   font-weight: 600;
+  letter-spacing: -0.01em;
   margin: 0;
 }
 .dov-device-list {
@@ -782,16 +871,20 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.12));
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--mh-hairline-subtle);
   cursor: pointer;
-  transition: background 140ms ease;
+  transition: background-color 140ms ease;
 }
 .dov-device-item:last-child {
   border-bottom: none;
 }
 .dov-device-item:hover {
-  background: rgba(var(--v-theme-primary), 0.05);
+  background: var(--mh-surface-hover);
+}
+.dov-device-item:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: -2px;
 }
 .dov-dev-dot {
   width: 8px;
@@ -801,40 +894,59 @@ onBeforeUnmount(() => {
 }
 .dov-dev-dot.is-on {
   background: rgb(var(--v-theme-success));
+  box-shadow: 0 0 0 2.5px rgba(var(--v-theme-success), 0.2);
 }
 .dov-dev-dot.is-off {
-  background: rgba(var(--v-theme-on-surface), 0.35);
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px rgba(var(--v-theme-on-surface), 0.34);
 }
 .dov-self-tag {
   font-size: 0.68rem;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(var(--v-theme-primary), 0.12);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
+  border: 1px solid rgba(var(--v-theme-primary), 0.2);
+  vertical-align: middle;
 }
 .dov-ping-tag {
   font-size: 0.7rem;
   font-weight: 600;
-  padding: 2px 6px;
+  padding: 2px 7px;
   border-radius: 999px;
+  line-height: 1.25;
   margin-right: 2px;
+  border: 1px solid transparent;
 }
 .dov-ping-tag.is-good {
-  color: rgb(var(--v-theme-success));
-  background: rgba(var(--v-theme-success), 0.12);
+  color: var(--mh-success-ink);
+  background: var(--mh-tonal-success-bg);
+  border-color: rgba(var(--v-theme-success), 0.24);
 }
 .dov-ping-tag.is-mid {
-  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
-  background: rgba(var(--v-theme-info), 0.12);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
+  border-color: rgba(var(--v-theme-primary), 0.24);
 }
 .dov-ping-tag.is-warn {
-  color: rgb(var(--v-theme-warning));
-  background: rgba(var(--v-theme-warning), 0.12);
+  color: var(--mh-warning-ink);
+  background: var(--mh-tonal-warning-bg);
+  border-color: rgba(var(--v-theme-warning), 0.26);
 }
 .dov-ping-tag.is-error {
-  color: rgb(var(--v-theme-error));
-  background: rgba(var(--v-theme-error), 0.12);
+  color: var(--mh-error-ink);
+  background: var(--mh-tonal-error-bg);
+  border-color: rgba(var(--v-theme-error), 0.24);
+}
+.dov-footer-card {
+  border-radius: 14px !important;
+  background: var(--mh-surface) !important;
+  border: 1px solid var(--mh-hairline) !important;
+  box-shadow: var(--mh-card-shadow) !important;
+}
+.dov-footer-title {
+  letter-spacing: -0.008em;
 }
 .dov-empty-panel {
   flex: 1;

@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import {
+  computed,
   onActivated,
   onBeforeUnmount,
   onDeactivated,
   onMounted,
   readonly,
   ref,
+  shallowRef,
+  watch,
   type Ref,
 } from 'vue'
 import { clearAllSwrCaches } from './useAsyncResource'
@@ -290,6 +293,106 @@ export function useDeferredMount(options: DeferredMountOptions = {}): Readonly<R
   })
 
   return readonly(ready)
+}
+
+export interface DeferredTabOptions {
+  /** Resolve synchronously under Vitest so existing unit tests stay deterministic. */
+  immediateInTest?: boolean
+  /** Keep visited tabs marked warm so revisiting cached `v-show` panels is 0ms. */
+  trackWarm?: boolean
+}
+
+/**
+ * Two-phase non-blocking inner tab switcher:
+ *  - `sourceTab` updates immediately on Frame 0 so the clicked tab highlights
+ *    and a lightweight loading shell paints with 0ms freeze.
+ *  - `renderedTab` commits genuinely AFTER that paint completes
+ *    (`scheduleAfterPaint`), mounting heavy subtrees (ProxyVirtualGrid,
+ *    VpnRulesPanel, VpnSettingsPanel, 3D Globe, etc.) without stalling click
+ *    feedback.
+ */
+export function useDeferredTab<T extends string>(
+  sourceTab: Ref<T>,
+  options: DeferredTabOptions = {},
+) {
+  const immediateInTest = options.immediateInTest ?? true
+  const trackWarm = options.trackWarm ?? true
+  const isTestEnv =
+    typeof import.meta !== 'undefined' &&
+    Boolean(
+      (import.meta as unknown as { env?: { MODE?: string; VITEST?: boolean } }).env?.MODE ===
+        'test' ||
+        (import.meta as unknown as { env?: { VITEST?: boolean } }).env?.VITEST,
+    )
+  const syncMode = (immediateInTest && isTestEnv) || typeof requestAnimationFrame !== 'function'
+
+  const renderedTab = ref(sourceTab.value) as Ref<T>
+  const warmTabs = shallowRef<Set<T>>(new Set([sourceTab.value]))
+  let cancelPending: (() => void) | null = null
+
+  const markWarm = (key: T) => {
+    if (!warmTabs.value.has(key)) {
+      const nextSet = new Set(warmTabs.value)
+      nextSet.add(key)
+      warmTabs.value = nextSet
+    }
+  }
+
+  const cancel = () => {
+    if (cancelPending) {
+      cancelPending()
+      cancelPending = null
+    }
+  }
+
+  watch(sourceTab, (next) => {
+    cancel()
+    if (syncMode || (trackWarm && warmTabs.value.has(next))) {
+      renderedTab.value = next
+      markWarm(next)
+      return
+    }
+    cancelPending = scheduleAfterPaint(() => {
+      cancelPending = null
+      renderedTab.value = next
+      markWarm(next)
+    })
+  })
+
+  onActivated(() => {
+    if (renderedTab.value !== sourceTab.value) {
+      cancel()
+      if (syncMode || (trackWarm && warmTabs.value.has(sourceTab.value))) {
+        renderedTab.value = sourceTab.value
+        markWarm(sourceTab.value)
+        return
+      }
+      cancelPending = scheduleAfterPaint(() => {
+        cancelPending = null
+        renderedTab.value = sourceTab.value
+        markWarm(sourceTab.value)
+      })
+    }
+  })
+
+  onDeactivated(cancel)
+  onBeforeUnmount(cancel)
+
+  const isSwitching = computed(() => renderedTab.value !== sourceTab.value)
+  const isWarm = (key: T) => warmTabs.value.has(key)
+  const resetWarm = (keep?: T) => {
+    cancel()
+    const base = keep ?? sourceTab.value
+    renderedTab.value = sourceTab.value
+    warmTabs.value = new Set([base])
+  }
+
+  return {
+    renderedTab: readonly(renderedTab) as Readonly<Ref<T>>,
+    isSwitching,
+    isWarm,
+    resetWarm,
+  }
 }
 
 /**

@@ -46,31 +46,7 @@
       content="Remote desktop in a browser tab, private mesh network, interactive SSH, and GPU fleet monitoring."
     />
     <meta name="theme-color" content="#007AFF" />
-    <style>
-      html,
-      body {
-        margin: 0;
-        background-color: #f5f5f7;
-        color-scheme: light;
-      }
-      @media (prefers-color-scheme: dark) {
-        html:not([data-mh-theme='light']),
-        html:not([data-mh-theme='light']) body {
-          background-color: #141416;
-          color-scheme: dark;
-        }
-      }
-      html[data-mh-theme='dark'],
-      html[data-mh-theme='dark'] body {
-        background-color: #141416;
-        color-scheme: dark;
-      }
-      html[data-mh-theme='light'],
-      html[data-mh-theme='light'] body {
-        background-color: #f5f5f7;
-        color-scheme: light;
-      }
-    </style>
+    <link rel="stylesheet" href="%BASE_URL%prepaint.css" />
     <!--
       FR-102 (#2127): no analytics tag here. ui/src/utils/analytics.ts injects
       the tracker from main.ts, and only on the hosted site (an allowlisted

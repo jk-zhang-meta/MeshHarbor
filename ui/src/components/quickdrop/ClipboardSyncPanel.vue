@@ -6,7 +6,9 @@
     <v-card variant="outlined" class="pa-4 mb-4">
       <div class="d-flex align-center justify-space-between flex-wrap ga-3">
         <div class="d-flex align-center ga-3">
-          <v-icon size="28" color="primary">mdi-clipboard-text-multiple-outline</v-icon>
+          <span class="clip-header-icon" aria-hidden="true">
+            <v-icon size="20">mdi-clipboard-text-multiple-outline</v-icon>
+          </span>
           <div>
             <h2 class="text-h6 mb-0">{{ t('mh.clipboard.title') }}</h2>
             <p class="text-caption text-medium-emphasis mb-0">
@@ -113,12 +115,12 @@
         </v-btn>
       </div>
 
-      <v-list v-if="history.length > 0" density="compact" data-testid="clipboard-history-list">
+      <v-list v-if="history.length > 0" density="compact" class="clip-history-list" data-testid="clipboard-history-list">
         <v-list-item
           v-for="item in history"
           :key="item.id"
           :data-testid="`clipboard-item-${item.id}`"
-          class="border-b"
+          class="clip-history-row"
         >
           <v-list-item-title class="text-body-2 text-truncate">
             {{ item.preview }}
@@ -132,6 +134,7 @@
               color="primary"
               variant="tonal"
               prepend-icon="mdi-content-copy"
+              class="clip-copy-btn"
               :data-testid="`clipboard-apply-${item.id}`"
               @click="applyItem(item.id)"
             >
@@ -141,7 +144,7 @@
         </v-list-item>
       </v-list>
       <DesktopPageLoadingShell v-else-if="!historyResolved && historyLoading" compact />
-      <div v-else class="text-caption text-medium-emphasis text-center py-6">
+      <div v-else class="clip-history-empty text-caption text-medium-emphasis text-center py-6">
         {{ t('mh.clipboard.historyEmpty') }}
       </div>
     </v-card>
@@ -436,14 +439,131 @@ defineExpose({ clearHistoryOnAccountReset, history, config })
 </script>
 
 <style scoped>
+.clipboard-panel {
+  max-width: 1280px;
+  margin-inline: auto;
+}
+
+.clipboard-panel :deep(.v-card) {
+  background: var(--mh-surface) !important;
+  border: 1px solid var(--mh-hairline) !important;
+  border-radius: var(--mh-radius-lg) !important;
+  box-shadow: var(--mh-card-shadow) !important;
+}
+
+.clip-header-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid rgba(var(--v-theme-primary), 0.22);
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .clip-app-input {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: rgb(var(--v-theme-surface));
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--mh-radius-sm);
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
   color: rgb(var(--v-theme-on-surface));
-  font-size: 12px;
-  width: 140px;
+  font-size: 0.75rem;
+  width: 150px;
+  transition:
+    border-color 140ms ease-out,
+    box-shadow 140ms ease-out;
+}
+
+.clip-app-input::placeholder {
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.clip-app-input:hover {
+  border-color: var(--mh-border-hover);
+}
+
+.clip-app-input:focus {
+  outline: none;
+  border-color: rgb(var(--v-theme-primary));
+  box-shadow: 0 0 0 3px rgba(var(--v-theme-primary), 0.16);
+}
+
+.clip-history-list {
+  background: var(--mh-surface-subtle) !important;
+  border: 1px solid var(--mh-hairline);
+  border-radius: var(--mh-radius);
+  padding: 4px !important;
+  overflow: hidden;
+}
+
+.clip-history-row {
+  position: relative;
+  border-radius: var(--mh-radius-sm) !important;
+  padding: 8px 12px !important;
+  min-height: 48px !important;
+  background: transparent;
+  transition: background-color 130ms ease-out;
+}
+
+.clip-history-row:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 1px;
+  background: var(--mh-hairline-subtle);
+  pointer-events: none;
+}
+
+.clip-history-row:hover {
+  background: var(--mh-tile-bg);
+}
+
+.clip-history-row :deep(.v-list-item-title) {
+  font-weight: 500;
+  color: rgb(var(--v-theme-on-surface));
+}
+
+.clip-history-row :deep(.v-list-item-subtitle) {
+  margin-top: 2px;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  opacity: 1;
+}
+
+.clip-copy-btn {
+  border: 1px solid rgba(var(--v-theme-primary), 0.24) !important;
+  background: var(--mh-tonal-primary-bg) !important;
+  color: var(--mh-primary-ink) !important;
+  box-shadow: var(--mh-btn-shadow) !important;
+  border-radius: var(--mh-radius-sm) !important;
+  font-weight: 500;
+  transition:
+    background-color 130ms ease-out,
+    border-color 130ms ease-out;
+}
+
+.clip-copy-btn:hover {
+  background: var(--mh-tonal-primary-hover) !important;
+  border-color: var(--mh-border-hover) !important;
+}
+
+.clip-history-empty {
+  border: 1px dashed var(--mh-border-strong);
+  border-radius: var(--mh-radius);
+  background: var(--mh-surface-subtle);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clip-app-input,
+  .clip-history-row,
+  .clip-copy-btn {
+    transition: none;
+  }
 }
 </style>

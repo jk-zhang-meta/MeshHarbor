@@ -440,19 +440,21 @@ onBeforeUnmount(() => {
 .dset-stack {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 22px;
 }
 .dset-label {
-  font-size: 0.75rem;
+  font-size: 0.78rem;
   font-weight: 600;
-  color: rgba(var(--v-theme-on-surface), 0.62);
-  margin-bottom: 6px;
-  padding-left: 4px;
+  letter-spacing: -0.005em;
+  color: rgba(var(--v-theme-on-surface), 0.68);
+  margin-bottom: 7px;
+  padding-left: 6px;
 }
 .dset-group {
   border-radius: 14px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   overflow: hidden;
 }
 .dset-row {
@@ -461,8 +463,12 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
-  padding: 13px 16px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--mh-hairline-subtle);
+  transition: background-color 120ms ease;
+}
+.dset-row:not(.dset-row--stack):hover {
+  background: var(--mh-tile-hover);
 }
 .dset-row:last-child {
   border-bottom: none;
@@ -475,12 +481,15 @@ onBeforeUnmount(() => {
   flex: 1 1 240px;
 }
 .dset-title {
-  font-size: 0.88rem;
+  font-size: 0.875rem;
   font-weight: 500;
+  line-height: 1.35;
+  color: rgb(var(--v-theme-on-surface));
 }
 .dset-desc {
   font-size: 0.76rem;
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  line-height: 1.4;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   margin-top: 2px;
 }
 .dset-advanced {
@@ -490,14 +499,23 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   cursor: pointer;
   user-select: none;
   font-size: 0.84rem;
   font-weight: 500;
+  color: rgb(var(--v-theme-on-surface));
+  transition: color 120ms ease;
+}
+.dset-advanced-summary:hover {
+  color: var(--mh-primary-ink);
 }
 .dset-raw-table {
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.16));
+  border: 1px solid var(--mh-hairline);
   border-radius: 10px;
   overflow: hidden;
+}
+.dset-raw-table :deep(thead) {
+  background: var(--mh-surface-subtle);
 }
 </style>

@@ -76,7 +76,12 @@
       </v-tab>
     </v-tabs>
 
-    <div v-if="serviceTab === 'forwards'" data-testid="ingress-private-forwards-pane">
+    <DesktopPageLoadingShell
+      v-if="isSwitchingServiceTab"
+      compact
+      test-id="ingress-tab-loading-shell"
+    />
+    <div v-else-if="renderedServiceTab === 'forwards'" data-testid="ingress-private-forwards-pane">
       <ForwardsView embedded />
     </div>
 
@@ -1397,6 +1402,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 import { useI18n } from 'vue-i18n'
 import ForwardsView from '@/views/network/ForwardsView.vue'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAgentStore } from '@/stores/agents'
 import {
@@ -1431,7 +1437,7 @@ import {
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { useSnackbar } from '@/composables/useSnackbar'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import { useDelayedBusy } from '@/composables/useAsyncResource'
 
 defineOptions({ name: 'PublicIngressView' })
@@ -1483,13 +1489,31 @@ watch(
   },
 )
 
-const serviceTab = computed<'public' | 'forwards'>(() =>
+const serviceTab = ref<'public' | 'forwards'>(
   route.query.tab === 'forwards' ? 'forwards' : 'public',
+)
+const {
+  renderedTab: renderedServiceTab,
+  isSwitching: isSwitchingServiceTab,
+  resetWarm: resetServiceTab,
+} = useDeferredTab(serviceTab, { trackWarm: false })
+
+watch(
+  () => route.query.tab,
+  (tab) => {
+    if (!isActive.value) return
+    const next: 'public' | 'forwards' = tab === 'forwards' ? 'forwards' : 'public'
+    if (serviceTab.value !== next) {
+      serviceTab.value = next
+    }
+  },
 )
 
 function selectServiceTab(next: unknown) {
+  const target: 'public' | 'forwards' = next === 'forwards' ? 'forwards' : 'public'
+  serviceTab.value = target
   const query = { ...route.query }
-  if (next === 'forwards') query.tab = 'forwards'
+  if (target === 'forwards') query.tab = 'forwards'
   else delete query.tab
   void router.replace({ query })
 }
@@ -2498,6 +2522,12 @@ watch(
 onActivate(() => {
   scopeUserId.value = ingressScopeUserFromQuery(route.query as Record<string, unknown>)
   scopeAgentId.value = ingressScopeAgentFromQuery(route.query as Record<string, unknown>)
+  const queryTab: 'public' | 'forwards' = route.query.tab === 'forwards' ? 'forwards' : 'public'
+  if (serviceTab.value !== queryTab) {
+    serviceTab.value = queryTab
+  } else if (isSwitchingServiceTab.value) {
+    resetServiceTab()
+  }
   const wantedScopeKey = buildPublicIngressScopeKey({
     tenantId: tenantId.value || undefined,
     isPlatformAdmin: isPlatformAdmin.value,
@@ -2567,9 +2597,9 @@ onUnmounted(() => {
   border-radius: 999px;
   font-size: 0.72rem;
   font-weight: 600;
-  color: rgb(var(--v-theme-success));
-  background: rgba(var(--v-theme-success), 0.11);
-  border: 1px solid rgba(var(--v-theme-success), 0.25);
+  color: var(--mh-success-ink);
+  background: var(--mh-tonal-success-bg);
+  border: 1px solid rgba(var(--v-theme-success), 0.24);
 }
 
 .ingress-hero-actions {
@@ -2584,7 +2614,7 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
-/* ── 4-Card Glassmorphic KPI Strip ────────────────────────────────────── */
+/* ── 4-Card Apple Sequoia KPI Strip ───────────────────────────────────── */
 .ingress-kpi-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2596,27 +2626,25 @@ onUnmounted(() => {
   align-items: flex-start;
   gap: 12px;
   padding: 14px 16px;
-  border-radius: 14px;
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.12));
-  background: linear-gradient(
-    180deg,
-    rgba(var(--v-theme-surface), 0.84) 0%,
-    rgba(var(--v-theme-surface), 0.68) 100%
-  );
-  backdrop-filter: blur(16px) saturate(160%);
-  -webkit-backdrop-filter: blur(16px) saturate(160%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  transition: border-color 160ms ease-out;
+  border-radius: var(--mh-radius-lg);
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
+  transition:
+    border-color 160ms ease-out,
+    box-shadow 160ms ease-out;
 }
 
 .ingress-kpi-card:hover {
-  border-color: rgba(var(--v-theme-primary), 0.34);
+  border-color: var(--mh-border-strong);
+  box-shadow: var(--mh-card-shadow-hover);
 }
 
 .ingress-kpi-icon {
   width: 34px;
   height: 34px;
   border-radius: 10px;
+  border: 1px solid var(--mh-hairline-subtle);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2624,23 +2652,23 @@ onUnmounted(() => {
 }
 
 .ingress-kpi-icon--success {
-  color: rgb(var(--v-theme-success));
-  background: rgba(var(--v-theme-success), 0.13);
+  color: var(--mh-success-ink);
+  background: var(--mh-tonal-success-bg);
 }
 
 .ingress-kpi-icon--primary {
-  color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.12);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
 }
 
 .ingress-kpi-icon--info {
-  color: rgb(var(--v-theme-info));
-  background: rgba(var(--v-theme-info), 0.13);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
 }
 
 .ingress-kpi-icon--accent {
-  color: rgb(var(--v-theme-accent));
-  background: rgba(var(--v-theme-accent), 0.14);
+  color: var(--mh-warning-ink);
+  background: var(--mh-tonal-warning-bg);
 }
 
 .ingress-kpi-label {
@@ -2698,12 +2726,13 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 11px;
+  padding: 5px 12px;
   min-height: 30px;
   border-radius: 999px;
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.15));
-  background: rgb(var(--v-theme-surface));
-  color: rgba(var(--v-theme-on-surface), 0.84);
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
+  color: rgba(var(--v-theme-on-surface), 0.86);
   font-size: 0.77rem;
   font-weight: 500;
   cursor: pointer;
@@ -2712,11 +2741,14 @@ onUnmounted(() => {
     border-color 140ms ease-out,
     background-color 140ms ease-out,
     color 140ms ease-out,
+    box-shadow 140ms ease-out,
     transform 100ms ease-out;
 }
 
 .mh-pick-chip:hover:not(:disabled) {
-  border-color: rgba(var(--v-theme-primary), 0.45);
+  background: var(--mh-tile-hover);
+  border-color: var(--mh-border-hover);
+  color: rgb(var(--v-theme-on-surface));
 }
 
 .mh-pick-chip:active:not(:disabled) {
@@ -2731,30 +2763,40 @@ onUnmounted(() => {
 .mh-pick-chip:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+  box-shadow: none;
 }
 
 .mh-pick-chip--active {
-  border-color: rgba(var(--v-theme-primary), 0.55);
-  background: rgba(var(--v-theme-primary), 0.12);
-  color: rgb(var(--v-theme-primary));
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
+  box-shadow: none;
   font-weight: 600;
 }
 
+.mh-pick-chip--active:hover:not(:disabled) {
+  background: var(--mh-tonal-primary-hover);
+  color: var(--mh-primary-ink);
+}
+
 .mh-pick-chip--cta {
-  border-color: rgba(var(--v-theme-primary), 0.35);
-  background: rgba(var(--v-theme-primary), 0.08);
-  color: rgb(var(--v-theme-primary));
+  border-color: rgba(var(--v-theme-primary), 0.34);
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
+  box-shadow: var(--mh-tile-shadow);
   padding: 7px 14px;
   font-weight: 600;
 }
 
-.mh-pick-chip--cta:hover {
-  background: rgba(var(--v-theme-primary), 0.15);
+.mh-pick-chip--cta:hover:not(:disabled) {
+  background: var(--mh-tonal-primary-hover);
+  border-color: var(--mh-border-hover);
+  color: var(--mh-primary-ink);
 }
 
 .mh-pick-chip__count {
   font-size: 0.7rem;
-  opacity: 0.72;
+  opacity: 0.74;
 }
 
 /* ── Apple-Native iOS Toggle Switch (.mh-ios-switch) ──────────────────── */
@@ -2767,7 +2809,7 @@ onUnmounted(() => {
   padding: 2px;
   border: none;
   border-radius: 999px;
-  background: rgba(var(--v-theme-on-surface), 0.2);
+  background: rgba(120, 120, 128, 0.32);
   cursor: pointer;
   flex-shrink: 0;
   transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;
@@ -2796,7 +2838,7 @@ onUnmounted(() => {
   height: 20px;
   border-radius: 999px;
   background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.26);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.26), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
   transform: translateX(0);
   transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -2813,12 +2855,9 @@ onUnmounted(() => {
   text-align: center;
   padding: 40px 24px;
   border-radius: 16px;
-  border: 1px dashed var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.16));
-  background: linear-gradient(
-    180deg,
-    rgba(var(--v-theme-surface), 0.78) 0%,
-    rgba(var(--v-theme-primary), 0.03) 100%
-  );
+  border: 1px dashed var(--mh-border-strong);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
 }
 
 .ingress-empty-orb {
@@ -2828,8 +2867,9 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-primary), 0.11);
-  border: 1px solid rgba(var(--v-theme-primary), 0.22);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
+  border: 1px solid rgba(var(--v-theme-primary), 0.24);
   margin-bottom: 14px;
 }
 
@@ -2861,9 +2901,10 @@ onUnmounted(() => {
   flex-direction: column;
   align-items: center;
   padding: 40px 16px;
-  border-radius: 14px;
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.1));
-  background: rgb(var(--v-theme-surface));
+  border-radius: var(--mh-radius-lg);
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
 }
 
 /* ── Scannable Forwarding-Chain Service Cards ─────────────────────────── */
@@ -2878,26 +2919,42 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 11px;
   padding: 15px 18px;
-  border-radius: 14px;
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.12));
-  background: rgb(var(--v-theme-surface));
-  transition: border-color 150ms ease-out;
+  border-radius: var(--mh-radius-lg);
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
+  transition:
+    border-color 150ms ease-out,
+    box-shadow 150ms ease-out;
 }
 
 .ingress-service-card:hover {
-  border-color: rgba(var(--v-theme-primary), 0.36);
+  border-color: var(--mh-border-hover);
+  box-shadow: var(--mh-card-shadow-hover);
 }
 
 .ingress-service-card--active {
-  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success));
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success)), var(--mh-card-shadow);
+}
+
+.ingress-service-card--active:hover {
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success)), var(--mh-card-shadow-hover);
 }
 
 .ingress-service-card--paused {
-  box-shadow: inset 3px 0 0 rgb(var(--v-theme-warning));
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-warning)), var(--mh-card-shadow);
+}
+
+.ingress-service-card--paused:hover {
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-warning)), var(--mh-card-shadow-hover);
 }
 
 .ingress-service-card--alert {
-  box-shadow: inset 3px 0 0 rgb(var(--v-theme-error));
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-error)), var(--mh-card-shadow);
+}
+
+.ingress-service-card--alert:hover {
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-error)), var(--mh-card-shadow-hover);
 }
 
 .ingress-card-top {
@@ -2932,17 +2989,17 @@ onUnmounted(() => {
 
 .ingress-status-dot--active {
   background: rgb(var(--v-theme-success));
-  box-shadow: 0 0 0 3px rgba(var(--v-theme-success), 0.22);
+  box-shadow: 0 0 0 3px var(--mh-tonal-success-bg);
 }
 
 .ingress-status-dot--paused {
   background: rgb(var(--v-theme-warning));
-  box-shadow: 0 0 0 3px rgba(var(--v-theme-warning), 0.2);
+  box-shadow: 0 0 0 3px var(--mh-tonal-warning-bg);
 }
 
 .ingress-status-dot--alert {
   background: rgb(var(--v-theme-error));
-  box-shadow: 0 0 0 3px rgba(var(--v-theme-error), 0.22);
+  box-shadow: 0 0 0 3px var(--mh-tonal-error-bg);
 }
 
 .ingress-badge {
@@ -2957,33 +3014,33 @@ onUnmounted(() => {
 }
 
 .ingress-badge--primary {
-  color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.11);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
   border-color: rgba(var(--v-theme-primary), 0.24);
 }
 
 .ingress-badge--info {
-  color: rgb(var(--v-theme-info));
-  background: rgba(var(--v-theme-info), 0.11);
-  border-color: rgba(var(--v-theme-info), 0.24);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
+  border-color: rgba(var(--v-theme-primary), 0.24);
 }
 
 .ingress-badge--warning {
-  color: rgb(var(--v-theme-warning));
-  background: rgba(var(--v-theme-warning), 0.12);
-  border-color: rgba(var(--v-theme-warning), 0.26);
+  color: var(--mh-warning-ink);
+  background: var(--mh-tonal-warning-bg);
+  border-color: rgba(var(--v-theme-warning), 0.28);
 }
 
 .ingress-badge--error {
-  color: rgb(var(--v-theme-error));
-  background: rgba(var(--v-theme-error), 0.11);
-  border-color: rgba(var(--v-theme-error), 0.26);
+  color: var(--mh-error-ink);
+  background: var(--mh-tonal-error-bg);
+  border-color: rgba(var(--v-theme-error), 0.28);
 }
 
 .ingress-badge--neutral {
-  color: rgba(var(--v-theme-on-surface), 0.78);
-  background: rgba(var(--v-theme-on-surface), 0.06);
-  border-color: var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.12));
+  color: rgba(var(--v-theme-on-surface), 0.8);
+  background: var(--mh-tonal-neutral-bg);
+  border-color: var(--mh-hairline);
 }
 
 .ingress-card-controls {
@@ -3006,14 +3063,14 @@ onUnmounted(() => {
   gap: 8px;
   padding: 7px 11px;
   border-radius: 10px;
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.1));
-  background: rgba(var(--v-theme-on-surface), 0.03);
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface-subtle);
 }
 
 .ingress-url-link {
   font-size: 0.83rem;
   font-weight: 500;
-  color: rgb(var(--v-theme-primary));
+  color: var(--mh-primary-ink);
   text-decoration: none;
   flex: 1 1 auto;
 }
@@ -3034,24 +3091,31 @@ onUnmounted(() => {
   gap: 4px;
   padding: 3px 9px;
   border-radius: 999px;
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.14));
-  background: rgb(var(--v-theme-surface));
-  color: rgba(var(--v-theme-on-surface), 0.82);
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
+  color: rgba(var(--v-theme-on-surface), 0.86);
   font-size: 0.72rem;
   font-weight: 500;
   cursor: pointer;
-  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+  transition:
+    border-color 130ms ease-out,
+    color 130ms ease-out,
+    background-color 130ms ease-out,
+    box-shadow 130ms ease-out;
 }
 
 .ingress-copy-pill:hover {
-  border-color: rgba(var(--v-theme-primary), 0.45);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-tile-hover);
+  border-color: var(--mh-border-hover);
+  color: var(--mh-primary-ink);
 }
 
 .ingress-copy-pill--done {
-  border-color: rgba(var(--v-theme-success), 0.45);
-  background: rgba(var(--v-theme-success), 0.1);
-  color: rgb(var(--v-theme-success));
+  border-color: rgba(var(--v-theme-success), 0.42);
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
+  box-shadow: none;
 }
 
 .ingress-custom-domain-row {
@@ -3092,21 +3156,25 @@ onUnmounted(() => {
   padding: 2px 7px;
   min-height: 22px;
   border-radius: 6px;
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.14));
-  background: rgba(var(--v-theme-on-surface), 0.03);
-  color: rgba(var(--v-theme-on-surface), 0.8);
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
+  color: rgba(var(--v-theme-on-surface), 0.84);
   font-size: 0.69rem;
   font-weight: 600;
   letter-spacing: 0.02em;
   cursor: pointer;
   user-select: none;
-  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+  transition:
+    border-color 130ms ease-out,
+    color 130ms ease-out,
+    background-color 130ms ease-out;
 }
 
 .ingress-region-pill:hover {
-  border-color: rgba(var(--v-theme-primary), 0.45);
-  background: rgba(var(--v-theme-primary), 0.08);
-  color: rgb(var(--v-theme-primary));
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 .ingress-region-pill:focus-visible {
@@ -3115,15 +3183,16 @@ onUnmounted(() => {
 }
 
 .ingress-region-pill--done {
-  border-color: rgba(var(--v-theme-success), 0.45);
-  background: rgba(var(--v-theme-success), 0.11);
-  color: rgb(var(--v-theme-success));
+  border-color: rgba(var(--v-theme-success), 0.42);
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
+  box-shadow: none;
 }
 
 .ingress-regional-copied {
   font-size: 0.7rem;
   font-weight: 600;
-  color: rgb(var(--v-theme-success));
+  color: var(--mh-success-ink);
 }
 
 .ingress-domain-chip {
@@ -3131,12 +3200,12 @@ onUnmounted(() => {
   align-items: center;
   gap: 5px;
   padding: 3px 9px;
-  border-radius: 8px;
+  border-radius: var(--mh-radius-sm);
   font-size: 0.76rem;
   font-weight: 500;
-  color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.08);
-  border: 1px solid rgba(var(--v-theme-primary), 0.22);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
+  border: 1px solid rgba(var(--v-theme-primary), 0.24);
   text-decoration: none;
 }
 
@@ -3145,18 +3214,23 @@ onUnmounted(() => {
   align-items: center;
   gap: 4px;
   padding: 3px 9px;
-  border-radius: 8px;
+  border-radius: var(--mh-radius-sm);
   font-size: 0.72rem;
   font-weight: 500;
-  color: rgba(var(--v-theme-on-surface), 0.74);
-  background: rgba(var(--v-theme-on-surface), 0.05);
-  border: 1px dashed var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.18));
+  color: rgba(var(--v-theme-on-surface), 0.78);
+  background: var(--mh-surface-subtle);
+  border: 1px dashed var(--mh-border-strong);
   cursor: pointer;
+  transition:
+    border-color 130ms ease-out,
+    color 130ms ease-out,
+    background-color 130ms ease-out;
 }
 
 .ingress-dns-trigger:hover {
-  border-color: rgba(var(--v-theme-primary), 0.48);
-  color: rgb(var(--v-theme-primary));
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 .ingress-dns-code-row {
@@ -3164,18 +3238,18 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
-  border-radius: 8px;
+  border-radius: var(--mh-radius-sm);
   font-size: 0.74rem;
-  background: rgba(var(--v-theme-on-surface), 0.05);
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.1));
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
 }
 
 .ingress-dns-type {
   padding: 1px 5px;
   border-radius: 4px;
   font-weight: 700;
-  background: rgba(var(--v-theme-primary), 0.14);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 /* ── Visual 3-Hop Forwarding Chain Bar ────────────────────────────────── */
@@ -3186,7 +3260,7 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 10px 14px;
   padding-top: 10px;
-  border-top: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.09));
+  border-top: 1px solid var(--mh-hairline-subtle);
 }
 
 .ingress-chain-hops {
@@ -3201,25 +3275,25 @@ onUnmounted(() => {
   align-items: center;
   gap: 5px;
   padding: 3px 9px;
-  border-radius: 8px;
+  border-radius: var(--mh-radius-sm);
   font-size: 0.75rem;
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.12));
-  background: rgba(var(--v-theme-on-surface), 0.03);
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface-subtle);
 }
 
 .ingress-hop-pill--edge {
-  border-color: rgba(var(--v-theme-primary), 0.28);
-  background: rgba(var(--v-theme-primary), 0.07);
+  border-color: rgba(var(--v-theme-primary), 0.26);
+  background: var(--mh-tonal-primary-bg);
 }
 
 .ingress-hop-pill--target {
-  border-color: rgba(var(--v-theme-success), 0.28);
-  background: rgba(var(--v-theme-success), 0.07);
+  border-color: rgba(var(--v-theme-success), 0.26);
+  background: var(--mh-tonal-success-bg);
 }
 
 .ingress-hop-pill--offline {
-  border-color: rgba(var(--v-theme-error), 0.3);
-  background: rgba(var(--v-theme-error), 0.07);
+  border-color: rgba(var(--v-theme-error), 0.28);
+  background: var(--mh-tonal-error-bg);
 }
 
 .ingress-chain-arrow {
@@ -3230,7 +3304,7 @@ onUnmounted(() => {
 }
 
 .ingress-chain-arrow--encrypted {
-  color: rgb(var(--v-theme-success));
+  color: var(--mh-success-ink);
 }
 
 .ingress-chain-line {
@@ -3274,8 +3348,8 @@ onUnmounted(() => {
 .ingress-metric-chip--live {
   padding: 1px 7px;
   border-radius: 999px;
-  color: rgb(var(--v-theme-success));
-  background: rgba(var(--v-theme-success), 0.11);
+  color: var(--mh-success-ink);
+  background: var(--mh-tonal-success-bg);
   font-weight: 600;
 }
 
@@ -3284,6 +3358,7 @@ onUnmounted(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
+  background: var(--mh-surface);
 }
 
 .ingress-drawer-head {
@@ -3292,18 +3367,21 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 10px;
   padding: 15px 18px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.1));
+  border-bottom: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
   flex-shrink: 0;
 }
 
 .ingress-drawer-head-icon {
   width: 30px;
   height: 30px;
-  border-radius: 8px;
+  border-radius: var(--mh-radius-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-primary), 0.12);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
+  border: 1px solid rgba(var(--v-theme-primary), 0.2);
 }
 
 .ingress-drawer-title {
@@ -3320,13 +3398,15 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  background: var(--mh-canvas);
 }
 
 .ingress-step-card {
   padding: 13px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.1));
-  background: rgba(var(--v-theme-on-surface), 0.02);
+  border-radius: var(--mh-radius);
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
 }
 
 .ingress-step-head {
@@ -3346,8 +3426,8 @@ onUnmounted(() => {
   font-size: 0.72rem;
   font-weight: 700;
   flex-shrink: 0;
-  color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.13);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
   margin-top: 1px;
 }
 
@@ -3380,28 +3460,29 @@ onUnmounted(() => {
   border-radius: 5px;
   font-size: 0.68rem;
   font-weight: 600;
-  background: rgba(var(--v-theme-on-surface), 0.07);
-  color: rgba(var(--v-theme-on-surface), 0.74);
+  background: var(--mh-tonal-neutral-bg);
+  border: 1px solid var(--mh-hairline-subtle);
+  color: rgba(var(--v-theme-on-surface), 0.76);
 }
 
 .ingress-url-preview {
   padding: 8px 11px;
   border-radius: 9px;
   border: 1px solid rgba(var(--v-theme-primary), 0.24);
-  background: rgba(var(--v-theme-primary), 0.06);
+  background: var(--mh-tonal-primary-bg);
 }
 
 .ingress-url-preview-val {
   font-size: 0.8rem;
   font-weight: 600;
-  color: rgb(var(--v-theme-primary));
+  color: var(--mh-primary-ink);
 }
 
 .ingress-dns-live-box {
   padding: 9px 11px;
   border-radius: 9px;
-  border: 1px dashed rgba(var(--v-theme-primary), 0.34);
-  background: rgba(var(--v-theme-primary), 0.05);
+  border: 1px dashed rgba(var(--v-theme-primary), 0.36);
+  background: var(--mh-tonal-primary-bg);
 }
 
 .ingress-switch-row {
@@ -3409,21 +3490,21 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  border-top: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.1));
+  border-top: 1px solid var(--mh-hairline-subtle);
 }
 
 .ingress-password-box {
   padding: 10px 11px;
   border-radius: 10px;
-  border: 1px solid rgba(var(--v-theme-warning), 0.28);
-  background: rgba(var(--v-theme-warning), 0.05);
+  border: 1px solid rgba(var(--v-theme-warning), 0.3);
+  background: var(--mh-tonal-warning-bg);
 }
 
 .ingress-accounts-box {
   padding: 12px;
   border-radius: 10px;
   border: 1px solid rgba(var(--v-theme-primary), 0.26);
-  background: rgba(var(--v-theme-primary), 0.045);
+  background: var(--mh-tonal-primary-bg);
 }
 
 .ingress-drawer-foot {
@@ -3432,8 +3513,8 @@ onUnmounted(() => {
   justify-content: flex-end;
   gap: 8px;
   padding: 12px 18px;
-  border-top: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.1));
-  background: rgb(var(--v-theme-surface));
+  border-top: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
   flex-shrink: 0;
 }
 
@@ -3454,14 +3535,6 @@ onUnmounted(() => {
   }
 }
 
-@media (prefers-reduced-transparency: reduce) {
-  .ingress-kpi-card {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background: rgb(var(--v-theme-surface));
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .mh-pick-chip,
   .mh-ios-switch,
@@ -3469,7 +3542,8 @@ onUnmounted(() => {
   .ingress-kpi-card,
   .ingress-service-card,
   .ingress-copy-pill,
-  .ingress-region-pill {
+  .ingress-region-pill,
+  .ingress-dns-trigger {
     transition: none;
   }
 }

@@ -85,8 +85,16 @@
             {{ vpnStore.error }}
           </v-alert>
 
+          <section v-if="isSuperAdminTabSwitching" class="vpn-surface">
+            <DesktopPageLoadingShell
+              compact
+              :loading-label="superAdminTabLoadingLabel"
+              test-id="vpn-sa-tab-loading"
+            />
+          </section>
+
           <!-- Tab 1: 线路矩阵与节点 (2D Matrix + Lines & Exits + Node Roles & Capacity) -->
-          <section v-if="superAdminTab === 'matrix'" class="vpn-surface" data-testid="vpn-sa-panel-matrix">
+          <section v-else-if="renderedSuperAdminTab === 'matrix'" class="vpn-surface" data-testid="vpn-sa-panel-matrix">
             <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
               <v-btn-toggle
                 v-model="saMatrixSub"
@@ -105,8 +113,14 @@
                 </v-btn>
               </v-btn-toggle>
             </div>
+            <DesktopPageLoadingShell
+              v-if="isSaMatrixSubSwitching"
+              compact
+              :loading-label="saMatrixSubLoadingLabel"
+              test-id="vpn-sa-matrix-sub-loading"
+            />
             <vpn-admin-matrix-tab
-              v-if="saMatrixSub === 'matrix'"
+              v-else-if="renderedSaMatrixSub === 'matrix'"
               :tenant-id="tenantId"
               initial-section="matrix"
               :allowed-sections="['matrix', 'nodes']"
@@ -115,7 +129,7 @@
           </section>
 
           <!-- Tab 2: 账号订阅 (1 Account = 1 Unique Subscription, all platform accounts) -->
-          <section v-else-if="superAdminTab === 'subscriptions'" class="vpn-surface" data-testid="vpn-sa-panel-subscriptions">
+          <section v-else-if="renderedSuperAdminTab === 'subscriptions'" class="vpn-surface" data-testid="vpn-sa-panel-subscriptions">
             <vpn-admin-matrix-tab
               :tenant-id="tenantId"
               initial-section="subscriptions"
@@ -125,7 +139,7 @@
           </section>
 
           <!-- Tab 3: 权限分组、模板与转发策略 -->
-          <section v-else-if="superAdminTab === 'policies'" class="vpn-surface" data-testid="vpn-sa-panel-policies">
+          <section v-else-if="renderedSuperAdminTab === 'policies'" class="vpn-surface" data-testid="vpn-sa-panel-policies">
             <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
               <v-btn-toggle
                 v-model="saPoliciesSub"
@@ -148,13 +162,19 @@
               </v-btn-toggle>
             </div>
 
+            <DesktopPageLoadingShell
+              v-if="isSaPoliciesSubSwitching"
+              compact
+              :loading-label="saPoliciesSubLoadingLabel"
+              test-id="vpn-sa-policies-sub-loading"
+            />
             <vpn-admin-matrix-tab
-              v-if="saPoliciesSub === 'groups'"
+              v-else-if="renderedSaPoliciesSub === 'groups'"
               :tenant-id="tenantId"
               initial-section="groups"
               :allowed-sections="['groups']"
             />
-            <vpn-admin-transit-tab v-else-if="saPoliciesSub === 'transit'" :tenant-id="tenantId" />
+            <vpn-admin-transit-tab v-else-if="renderedSaPoliciesSub === 'transit'" :tenant-id="tenantId" />
             <div v-else data-testid="vpn-admin-templates-panel">
               <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
                 <div>
@@ -518,10 +538,18 @@
         {{ vpnStore.error }}
       </v-alert>
 
+      <section v-if="isMainTabSwitching" class="vpn-surface">
+        <DesktopPageLoadingShell
+          compact
+          :loading-label="mainTabLoadingLabel"
+          test-id="vpn-tab-loading"
+        />
+      </section>
+
       <!-- ═══════════════════════════════════════════════════════════════════════
            TAB 1: HOME — CLASH VERGE REV 3-ROW LAYOUT (NO SUBSCRIPTION, NO CLASH INFO)
       ═══════════════════════════════════════════════════════════════════════ -->
-      <template v-if="activeTab === 'home'">
+      <template v-else-if="renderedActiveTab === 'home'">
         <!-- REMOTE DEVICE HOME SURFACE (When a specific device is selected in top switcher) -->
         <div
           v-if="isDeviceMode"
@@ -1502,7 +1530,7 @@
       <!-- ═══════════════════════════════════════════════════════════════════════
            TAB 3: CONNECTIONS — LIVE MIHOMO CONNECTIONS + ENTRY LOAD + PATHS
       ═══════════════════════════════════════════════════════════════════════ -->
-      <template v-else-if="activeTab === 'connections'">
+      <template v-else-if="renderedActiveTab === 'connections'">
         <div class="d-flex flex-column ga-4">
           <div
             v-if="isDeviceMode"
@@ -1895,7 +1923,7 @@
       <!-- ═══════════════════════════════════════════════════════════════════════
            TAB 4: RULES — SHELLCRASH / YACD-META TWO-TAB LAYOUT (RULES + RULE PROVIDERS)
       ═══════════════════════════════════════════════════════════════════════ -->
-      <template v-else-if="activeTab === 'rules'">
+      <template v-else-if="renderedActiveTab === 'rules'">
         <div
           v-if="isDeviceMode"
           class="vpn-device-context-bar mb-4"
@@ -2006,8 +2034,15 @@
             </div>
           </div>
 
+          <DesktopPageLoadingShell
+            v-if="isRulesSubTabSwitching"
+            compact
+            :loading-label="rulesSubTabLoadingLabel"
+            test-id="vpn-rules-subtab-loading"
+          />
+
           <!-- SUB-TAB 1: RULES -->
-          <template v-if="rulesSubTab === 'rules'">
+          <template v-else-if="renderedRulesSubTab === 'rules'">
             <div class="vpn-rules-controls">
               <!-- Side-by-Side Search + Instant Domain/IP Tester -->
               <div class="vpn-rules-toolbar">
@@ -2353,7 +2388,7 @@
       <!-- ═══════════════════════════════════════════════════════════════════════
            TAB 5: SETTINGS — APPLE MACOS SYSTEM SETTINGS GROUPED INSET LIST
       ═══════════════════════════════════════════════════════════════════════ -->
-      <template v-else-if="activeTab === 'settings'">
+      <template v-else-if="renderedActiveTab === 'settings'">
         <!-- REMOTE DEVICE SETTINGS (When a specific device is selected) -->
         <div v-if="isDeviceMode" class="vpn-settings-layout" data-testid="vpn-device-settings-layout">
           <section class="vpn-settings-shell" data-testid="vpn-device-settings-card">
@@ -2891,7 +2926,7 @@
       ═══════════════════════════════════════════════════════════════════════ -->
       <div
         v-if="proxiesTabVisited"
-        v-show="activeTab === 'proxies'"
+        v-show="!isMainTabSwitching && renderedActiveTab === 'proxies'"
         data-testid="vpn-proxies-tab-panel"
       >
         <div
@@ -3065,7 +3100,8 @@ import { useTenantStore } from '@/stores/tenant'
 import { useVpnStore, type VpnDisplayedActivePath } from '@/stores/vpn'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { pairing } from '@/composables/useBrowserPairing'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import VpnTemplateGroupsCard from '@/views/vpn/VpnTemplateGroupsCard.vue'
 import VpnGatewayTab from '@/views/vpn/VpnGatewayTab.vue'
 import VpnAdminNodesTab from '@/views/vpn/VpnAdminNodesTab.vue'
@@ -3149,6 +3185,49 @@ function applyAdminQueryToSuperAdminTabs(raw: unknown) {
 }
 
 applyAdminQueryToSuperAdminTabs(route.query?.admin)
+
+const { renderedTab: renderedSuperAdminTab, isSwitching: isSuperAdminTabSwitching } = useDeferredTab(
+  superAdminTab,
+  { trackWarm: false },
+)
+const { renderedTab: renderedSaMatrixSub, isSwitching: isSaMatrixSubSwitching } = useDeferredTab(
+  saMatrixSub,
+  { trackWarm: false },
+)
+const { renderedTab: renderedSaPoliciesSub, isSwitching: isSaPoliciesSubSwitching } = useDeferredTab(
+  saPoliciesSub,
+  { trackWarm: false },
+)
+const formatLoadingTabLabel = (label: string) =>
+  String(locale.value || '').toLowerCase().startsWith('zh') ? `正在加载${label}…` : `Loading ${label}…`
+const superAdminTabLoadingLabel = computed(() => {
+  if (superAdminTab.value === 'subscriptions') {
+    return formatLoadingTabLabel(t('mh.vpn.superAdmin.tabs.subscriptions'))
+  }
+  if (superAdminTab.value === 'policies') {
+    return formatLoadingTabLabel(t('mh.vpn.superAdmin.tabs.policies'))
+  }
+  if (superAdminTab.value === 'devices') {
+    return formatLoadingTabLabel(t('mh.vpn.superAdmin.tabs.devicePanels'))
+  }
+  return formatLoadingTabLabel(t('mh.vpn.superAdmin.tabs.matrixNodes'))
+})
+const saMatrixSubLoadingLabel = computed(() =>
+  formatLoadingTabLabel(
+    saMatrixSub.value === 'nodes'
+      ? t('mh.vpn.tabs.adminNodes')
+      : t('mh.vpn.superAdmin.sub.matrixLines'),
+  ),
+)
+const saPoliciesSubLoadingLabel = computed(() => {
+  if (saPoliciesSub.value === 'templates') {
+    return formatLoadingTabLabel(t('mh.vpn.tabs.adminTemplates'))
+  }
+  if (saPoliciesSub.value === 'transit') {
+    return formatLoadingTabLabel(t('mh.vpn.tabs.adminTransit'))
+  }
+  return formatLoadingTabLabel(t('mh.vpn.superAdmin.sub.groups'))
+})
 
 const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
@@ -3749,9 +3828,21 @@ const lanFailPolicyItems = computed(() => [
 // Personal VPN tabs (Admin console is strictly isolated to PersonalWeb Super-Admin workspace)
 const initialRouteTab = queryTabFromRoute()
 const activeTab = ref<VpnMainTab>(initialRouteTab ?? 'home')
+const {
+  renderedTab: renderedActiveTab,
+  isSwitching: isMainTabSwitching,
+  resetWarm: resetMainTab,
+} = useDeferredTab(activeTab, { trackWarm: false })
+const mainTabLoadingLabel = computed(() => {
+  if (activeTab.value === 'proxies') return formatLoadingTabLabel(t('mh.vpn.tabs.proxies'))
+  if (activeTab.value === 'connections') return formatLoadingTabLabel(t('mh.vpn.tabs.connections'))
+  if (activeTab.value === 'rules') return formatLoadingTabLabel(t('mh.vpn.tabs.rules'))
+  if (activeTab.value === 'settings') return formatLoadingTabLabel(t('mh.vpn.tabs.settings'))
+  return formatLoadingTabLabel(t('mh.vpn.tabs.home'))
+})
 const proxiesTabVisited = ref(false)
 watch(
-  activeTab,
+  renderedActiveTab,
   (tab) => {
     if (tab === 'proxies') {
       proxiesTabVisited.value = true
@@ -3787,6 +3878,18 @@ watch(connectionSearch, () => {
   connectionDisplayLimit.value = 100
 })
 const rulesSubTab = ref<VpnRulesSubTab>('rules')
+const {
+  renderedTab: renderedRulesSubTab,
+  isSwitching: isRulesSubTabSwitching,
+  resetWarm: resetRulesSubTab,
+} = useDeferredTab(rulesSubTab, { trackWarm: false })
+const rulesSubTabLoadingLabel = computed(() =>
+  formatLoadingTabLabel(
+    rulesSubTab.value === 'providers'
+      ? t('mh.vpn.rules.tabProviders')
+      : t('mh.vpn.rules.tabRules'),
+  ),
+)
 const ruleSearch = ref('')
 const ruleTestInput = ref('')
 const showAddRuleForm = ref(false)
@@ -7035,7 +7138,9 @@ function resetAndLoadTenant(tid: string) {
     delete updatingProviders[key]
   }
   quickSelectedGroupName.value = GROUP_NODE_SELECT
-  proxiesTabVisited.value = activeTab.value === 'proxies'
+  resetMainTab()
+  resetRulesSubTab()
+  proxiesTabVisited.value = renderedActiveTab.value === 'proxies'
   throughputSamples.value = []
   lastThroughputSource = 'none'
   resetSiteChecks()
@@ -7154,12 +7259,13 @@ onUnmounted(() => {
   font-size: 0.74rem;
   font-weight: 500;
   border: 1px solid var(--mh-hairline);
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-surface);
 }
 
 .vpn-live-pill--online {
   border-color: rgba(var(--v-theme-success), 0.28);
-  background: rgba(var(--v-theme-success), 0.08);
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
 }
 
 .vpn-zone-pill {
@@ -7171,14 +7277,14 @@ onUnmounted(() => {
   font-size: 0.73rem;
   font-weight: 500;
   border: 1px solid var(--mh-hairline);
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-surface);
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 
 .vpn-zone-pill--active {
   border-color: rgba(var(--v-theme-primary), 0.28);
-  background: rgba(var(--v-theme-primary), 0.08);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 .vpn-tabs-bar {
@@ -7199,12 +7305,13 @@ onUnmounted(() => {
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 
-/* ── Shared Flat Hairline Surfaces ── */
+/* ── Shared Apple Sequoia Surfaces ── */
 .vpn-surface {
   border: 1px solid var(--mh-hairline);
-  border-radius: 12px;
+  border-radius: var(--mh-radius-lg, 14px);
   padding: 18px 20px;
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   min-width: 0;
 }
 
@@ -7244,7 +7351,7 @@ onUnmounted(() => {
   border-radius: 6px;
   font-size: 0.74rem;
   font-weight: 600;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-tonal-neutral-bg);
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 
@@ -7260,18 +7367,18 @@ onUnmounted(() => {
   border-radius: 6px;
   font-size: 0.72rem;
   font-weight: 500;
-  background: rgba(var(--v-theme-on-surface), 0.06);
-  color: rgba(var(--v-theme-on-surface), 0.78);
+  background: var(--mh-tonal-neutral-bg);
+  color: rgba(var(--v-theme-on-surface), 0.82);
 }
 
 .vpn-subtle-tag--primary {
-  background: rgba(var(--v-theme-primary), 0.1);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 .vpn-subtle-tag--warn {
-  background: rgba(var(--v-theme-warning), 0.12);
-  color: rgb(var(--v-theme-warning));
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
 }
 
 /* ── Home Layout: Clash Verge Rev 3-Row Grid ── */
@@ -7299,11 +7406,11 @@ onUnmounted(() => {
 }
 
 .vpn-mode-card {
-  box-shadow: inset 3px 0 0 rgba(var(--v-theme-on-surface), 0.16);
+  box-shadow: inset 3px 0 0 rgba(var(--v-theme-on-surface), 0.16), var(--mh-card-shadow);
 }
 
 .vpn-mode-card--online {
-  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success));
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success)), var(--mh-card-shadow);
 }
 
 .vpn-inline-status {
@@ -7487,8 +7594,8 @@ onUnmounted(() => {
   font-weight: 600;
   padding: 1px 7px;
   border-radius: 6px;
-  background: rgba(var(--v-theme-warning), 0.12);
-  color: rgb(var(--v-theme-warning));
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
 }
 
 /* ── Row 3: Website Quick Check & Exit Overview (Full-Width 2-Column Split) ── */
@@ -7536,16 +7643,18 @@ onUnmounted(() => {
   padding: 9px 11px;
   border-radius: var(--mh-radius, 10px);
   border: 1px solid var(--mh-hairline);
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
   color: inherit;
   cursor: pointer;
   text-align: left;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .vpn-site-tile:hover {
-  border-color: rgba(var(--v-theme-primary), 0.45);
-  background: rgba(var(--v-theme-primary), 0.03);
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tile-hover);
+  box-shadow: var(--mh-card-shadow-hover);
 }
 
 .vpn-site-tile:focus-visible {
@@ -7724,8 +7833,8 @@ onUnmounted(() => {
   border-radius: 6px;
   font-size: 0.72rem;
   font-weight: 500;
-  background: rgba(var(--v-theme-info), 0.1);
-  color: rgb(var(--v-theme-info));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 .vpn-protection-item {
@@ -7782,16 +7891,17 @@ onUnmounted(() => {
   padding: 11px 13px 11px 15px;
   border-radius: var(--mh-radius, 10px);
   border: 1px solid var(--mh-hairline);
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
   min-width: 0;
 }
 
 .vpn-load-card--online {
-  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success));
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success)), var(--mh-tile-shadow);
 }
 
 .vpn-load-card--offline {
-  box-shadow: inset 3px 0 0 rgba(var(--v-theme-on-surface), 0.2);
+  box-shadow: inset 3px 0 0 rgba(var(--v-theme-on-surface), 0.2), var(--mh-tile-shadow);
   opacity: 0.78;
 }
 
@@ -7810,15 +7920,16 @@ onUnmounted(() => {
   padding: 11px 14px 11px 16px;
   border-radius: var(--mh-radius, 10px);
   border: 1px solid var(--mh-hairline);
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
 }
 
 .vpn-path-row--healthy {
-  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success));
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success)), var(--mh-tile-shadow);
 }
 
 .vpn-path-row--degraded {
-  box-shadow: inset 3px 0 0 rgb(var(--v-theme-error));
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-error)), var(--mh-tile-shadow);
 }
 
 .vpn-path-meta {
@@ -7844,18 +7955,18 @@ onUnmounted(() => {
 }
 
 .vpn-tc-tag--primary {
-  background: rgba(var(--v-theme-primary), 0.1);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 .vpn-tc-tag--secondary {
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-tonal-neutral-bg);
   color: rgba(var(--v-theme-on-surface), 0.85);
 }
 
 .vpn-tc-tag--info {
-  background: rgba(var(--v-theme-info), 0.12);
-  color: rgb(var(--v-theme-info));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 .vpn-presence--error {
@@ -7900,7 +8011,7 @@ onUnmounted(() => {
   gap: 10px 14px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--mh-hairline);
-  background: rgba(var(--v-theme-on-surface), 0.014);
+  background: var(--mh-surface-subtle);
 }
 
 .vpn-subtab-count {
@@ -7937,7 +8048,7 @@ onUnmounted(() => {
   padding: 10px 12px;
   border-radius: 9px;
   border: 1px solid var(--mh-hairline);
-  background: rgba(var(--v-theme-on-surface), 0.018);
+  background: var(--mh-surface-subtle);
 }
 
 .vpn-rule-add-grid {
@@ -8037,9 +8148,10 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 8px;
   padding: 11px 13px;
-  border-radius: 10px;
+  border-radius: var(--mh-radius, 12px);
   border: 1px solid var(--mh-hairline);
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
   min-width: 0;
 }
 
@@ -8145,23 +8257,23 @@ onUnmounted(() => {
   border-radius: 6px;
   font-size: 0.75rem;
   font-weight: 500;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-tonal-neutral-bg);
   color: rgba(var(--v-theme-on-surface), 0.88);
 }
 
 .vpn-rule-target-pill--direct {
-  background: rgba(var(--v-theme-success), 0.12);
-  color: rgb(var(--v-theme-success));
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
 }
 
 .vpn-rule-target-pill--reject {
-  background: rgba(var(--v-theme-error), 0.12);
-  color: rgb(var(--v-theme-error));
+  background: var(--mh-tonal-error-bg);
+  color: var(--mh-error-ink);
 }
 
 .vpn-rule-target-pill--warn {
-  background: rgba(var(--v-theme-warning), 0.14);
-  color: rgb(var(--v-theme-warning));
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
 }
 
 .vpn-table-foot {
@@ -8209,8 +8321,9 @@ onUnmounted(() => {
 
 .vpn-settings-group {
   border: 1px solid var(--mh-hairline);
-  border-radius: 12px;
-  background: rgb(var(--v-theme-surface));
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   overflow: hidden;
 }
 
@@ -8221,7 +8334,7 @@ onUnmounted(() => {
   gap: 16px;
   min-height: 60px;
   padding: 12px 18px;
-  border-bottom: 1px solid var(--mh-hairline);
+  border-bottom: 1px solid var(--mh-hairline-subtle);
 }
 
 .vpn-setting-row:last-child {
@@ -8281,16 +8394,17 @@ onUnmounted(() => {
 .vpn-template-card {
   text-align: left;
   padding: 13px 15px;
-  border-radius: var(--mh-radius, 10px);
+  border-radius: var(--mh-radius, 12px);
   border: 1px solid var(--mh-hairline);
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
   color: inherit;
 }
 
 .vpn-template-card--active {
   border-color: rgba(var(--v-theme-primary), 0.45);
-  background: rgba(var(--v-theme-primary), 0.05);
-  box-shadow: inset 3px 0 0 rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-primary)), var(--mh-tile-shadow);
 }
 
 .vpn-admin-editor-wrap {
@@ -8355,12 +8469,12 @@ onUnmounted(() => {
 }
 
 .vpn-device-mode-pill--on {
-  background: rgba(var(--v-theme-success), 0.12);
-  color: rgb(var(--v-theme-success));
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
 }
 
 .vpn-device-mode-pill--off {
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-tonal-neutral-bg);
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 
@@ -8392,9 +8506,9 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   padding: 12px 14px;
-  border-radius: var(--mh-radius, 10px);
+  border-radius: var(--mh-radius, 12px);
   border: 1px solid var(--mh-hairline);
-  background: rgba(var(--v-theme-on-surface), 0.018);
+  background: var(--mh-surface-subtle);
 }
 
 .vpn-device-control-label {
@@ -8405,9 +8519,9 @@ onUnmounted(() => {
 
 .vpn-device-env-strip {
   padding: 12px 14px;
-  border-radius: var(--mh-radius, 10px);
+  border-radius: var(--mh-radius, 12px);
   border: 1px solid var(--mh-hairline);
-  background: rgba(var(--v-theme-on-surface), 0.025);
+  background: var(--mh-surface-subtle);
 }
 
 .vpn-device-env-code {
@@ -8426,9 +8540,9 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 8px 12px;
   padding: 9px 14px;
-  border-radius: 10px;
+  border-radius: var(--mh-radius, 12px);
   border: 1px solid rgba(var(--v-theme-primary), 0.24);
-  background: rgba(var(--v-theme-primary), 0.055);
+  background: var(--mh-tonal-primary-bg);
 }
 
 .vpn-device-settings-banner {
@@ -8438,9 +8552,9 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 12px 16px;
   padding: 14px 16px;
-  border-radius: 12px;
+  border-radius: var(--mh-radius-lg, 14px);
   border: 1px solid rgba(var(--v-theme-primary), 0.26);
-  background: rgba(var(--v-theme-primary), 0.055);
+  background: var(--mh-tonal-primary-bg);
 }
 
 .vpn-device-controls-disabled {
@@ -8467,7 +8581,8 @@ onUnmounted(() => {
   padding: 6px 12px;
   border-radius: 999px;
   border: 1px solid var(--mh-hairline);
-  background: rgb(var(--v-theme-surface));
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
   color: rgba(var(--v-theme-on-surface), 0.88);
   font-size: 0.78rem;
   font-weight: 500;
@@ -8480,13 +8595,14 @@ onUnmounted(() => {
 }
 
 .vpn-device-exit-chip:hover:not(:disabled) {
-  border-color: rgba(var(--v-theme-primary), 0.45);
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tile-hover);
 }
 
 .vpn-device-exit-chip--selected {
   border-color: rgba(var(--v-theme-primary), 0.5);
-  background: rgba(var(--v-theme-primary), 0.1);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 
 .vpn-device-exit-chip:disabled {
@@ -8500,14 +8616,14 @@ onUnmounted(() => {
 }
 
 .vpn-device-exit-chip--selected .vpn-device-exit-chip__region {
-  color: rgb(var(--v-theme-primary));
+  color: var(--mh-primary-ink);
   opacity: 0.85;
 }
 
 .vpn-device-exit-chip--stale {
   border-color: rgba(var(--v-theme-warning), 0.55);
-  background: rgba(var(--v-theme-warning), 0.12);
-  color: rgb(var(--v-theme-warning));
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
 }
 
 .vpn-device-exit-chip__remove {

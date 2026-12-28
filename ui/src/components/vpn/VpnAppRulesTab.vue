@@ -3,10 +3,12 @@
 <template>
   <div class="app-rules-panel" data-testid="vpn-app-rules-tab">
     <!-- Real Exit IP & Region Insights Card -->
-    <v-card variant="outlined" class="pa-3 mb-4" data-testid="vpn-real-exit-card">
+    <v-card variant="outlined" class="pa-4 mb-4 arp-exit-card" data-testid="vpn-real-exit-card">
       <div class="d-flex align-center justify-space-between flex-wrap ga-2">
-        <div class="d-flex align-center ga-2">
-          <v-icon color="primary" size="20">mdi-earth</v-icon>
+        <div class="d-flex align-center ga-3">
+          <span class="arp-icon-badge">
+            <v-icon color="primary" size="18">mdi-earth</v-icon>
+          </span>
           <div>
             <div class="text-subtitle-2 font-weight-semibold">
               {{ t('mh.vpn.appRules.exitInsightTitle') }}
@@ -27,160 +29,164 @@
       </div>
     </v-card>
 
-    <!-- Rule Builder Header -->
-    <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
-      <div>
-        <h3 class="text-subtitle-1 font-weight-semibold mb-0">
-          {{ t('mh.vpn.appRules.title') }}
-        </h3>
-        <p class="text-caption text-medium-emphasis mb-0">
-          {{ t('mh.vpn.appRules.subtitle') }}
-        </p>
-      </div>
-      <v-btn
-        size="small"
-        color="primary"
-        variant="flat"
-        prepend-icon="mdi-content-save-outline"
-        :loading="saving"
-        data-testid="app-rules-save-btn"
-        @click="save"
-      >
-        {{ t('common.save') }}
-      </v-btn>
-    </div>
-
-    <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mb-3">
-      {{ error }}
-    </v-alert>
-    <v-alert v-if="savedNotice" type="success" variant="tonal" density="compact" class="mb-3">
-      {{ savedNotice }}
-    </v-alert>
-
-    <!-- Quick App Preset Chips -->
-    <div class="d-flex align-center flex-wrap ga-2 mb-3">
-      <span class="text-caption text-medium-emphasis">{{ t('mh.vpn.appRules.presets') }}:</span>
-      <v-chip
-        v-for="preset in APP_PRESETS"
-        :key="preset.process_name"
-        size="x-small"
-        variant="outlined"
-        prepend-icon="mdi-plus"
-        :data-testid="`app-rule-preset-${preset.display_name}`"
-        @click="addPreset(preset)"
-      >
-        {{ preset.display_name }} ({{ preset.action }})
-      </v-chip>
-    </div>
-
-    <!-- Add Custom Process Rule Form -->
-    <v-row dense class="mb-3">
-      <v-col cols="12" sm="4">
-        <v-text-field
-          v-model="draftProcess"
-          density="compact"
-          variant="outlined"
-          hide-details
-          class="mh-mono"
-          :label="t('mh.vpn.appRules.processName')"
-          placeholder="WeChat.exe / curl"
-          data-testid="app-rule-process-input"
-        />
-      </v-col>
-      <v-col cols="12" sm="3">
-        <v-text-field
-          v-model="draftDisplay"
-          density="compact"
-          variant="outlined"
-          hide-details
-          :label="t('mh.vpn.appRules.displayName')"
-          placeholder="WeChat"
-          data-testid="app-rule-display-input"
-        />
-      </v-col>
-      <v-col cols="12" sm="3">
-        <v-select
-          v-model="draftAction"
-          :items="actionChoices"
-          density="compact"
-          variant="outlined"
-          hide-details
-          :label="t('mh.vpn.appRules.action')"
-          data-testid="app-rule-action-select"
-        />
-      </v-col>
-      <v-col cols="12" sm="2" class="d-flex align-center">
+    <!-- Rule Builder Card -->
+    <section class="arp-card">
+      <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+        <div>
+          <h3 class="text-subtitle-1 font-weight-semibold mb-0">
+            {{ t('mh.vpn.appRules.title') }}
+          </h3>
+          <p class="text-caption text-medium-emphasis mb-0">
+            {{ t('mh.vpn.appRules.subtitle') }}
+          </p>
+        </div>
         <v-btn
-          block
           size="small"
-          variant="tonal"
           color="primary"
-          prepend-icon="mdi-plus"
-          :disabled="!draftProcess.trim()"
-          data-testid="app-rule-add-btn"
-          @click="addCustomRule"
+          variant="flat"
+          prepend-icon="mdi-content-save-outline"
+          :loading="saving"
+          data-testid="app-rules-save-btn"
+          @click="save"
         >
-          {{ t('mh.vpn.rules.add') }}
+          {{ t('common.save') }}
         </v-btn>
-      </v-col>
-    </v-row>
-
-    <!-- Rules Table -->
-    <v-table v-if="rules.length > 0" density="compact" data-testid="app-rules-table">
-      <thead>
-        <tr>
-          <th>{{ t('mh.vpn.appRules.enabled') }}</th>
-          <th>{{ t('mh.vpn.appRules.displayName') }}</th>
-          <th>{{ t('mh.vpn.appRules.processName') }}</th>
-          <th>{{ t('mh.vpn.appRules.action') }}</th>
-          <th class="text-right">{{ t('common.actions') }}</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="rule in rules" :key="rule.id" :data-testid="`app-rule-row-${rule.process_name}`">
-          <td>
-            <v-checkbox
-              v-model="rule.enabled"
-              density="compact"
-              hide-details
-              color="primary"
-            />
-          </td>
-          <td class="font-weight-medium">{{ rule.display_name || rule.process_name }}</td>
-          <td class="mh-mono text-caption">{{ rule.process_name }}</td>
-          <td>
-            <v-select
-              v-model="rule.action"
-              :items="actionChoices"
-              density="compact"
-              variant="plain"
-              hide-details
-              style="max-width: 180px"
-            />
-          </td>
-          <td class="text-right">
-            <v-btn
-              icon="mdi-delete-outline"
-              size="x-small"
-              variant="text"
-              color="error"
-              @click="removeRule(rule.id)"
-            />
-          </td>
-        </tr>
-      </tbody>
-    </v-table>
-    <div v-else class="text-caption text-medium-emphasis py-4 text-center">
-      {{ t('mh.vpn.appRules.empty') }}
-    </div>
-
-    <!-- Applied App Routing Rules Preview -->
-    <v-card v-if="compiledRules.length > 0" variant="tonal" class="pa-3 mt-3" data-testid="app-rules-preview">
-      <div class="text-caption font-weight-semibold mb-1">
-        {{ t('mh.vpn.appRules.compiledPreview') }}
       </div>
-      <pre class="mh-mono text-caption mb-0">{{ compiledRules.join('\n') }}</pre>
-    </v-card>
+
+      <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mb-3">
+        {{ error }}
+      </v-alert>
+      <v-alert v-if="savedNotice" type="success" variant="tonal" density="compact" class="mb-3">
+        {{ savedNotice }}
+      </v-alert>
+
+      <!-- Quick App Preset Chips -->
+      <div class="arp-presets-row mb-3">
+        <span class="text-caption text-medium-emphasis">{{ t('mh.vpn.appRules.presets') }}:</span>
+        <v-chip
+          v-for="preset in APP_PRESETS"
+          :key="preset.process_name"
+          size="x-small"
+          variant="outlined"
+          prepend-icon="mdi-plus"
+          :data-testid="`app-rule-preset-${preset.display_name}`"
+          @click="addPreset(preset)"
+        >
+          {{ preset.display_name }} ({{ preset.action }})
+        </v-chip>
+      </div>
+
+      <!-- Add Custom Process Rule Form -->
+      <v-row dense class="mb-3">
+        <v-col cols="12" sm="4">
+          <v-text-field
+            v-model="draftProcess"
+            density="compact"
+            variant="outlined"
+            hide-details
+            class="mh-mono"
+            :label="t('mh.vpn.appRules.processName')"
+            placeholder="WeChat.exe / curl"
+            data-testid="app-rule-process-input"
+          />
+        </v-col>
+        <v-col cols="12" sm="3">
+          <v-text-field
+            v-model="draftDisplay"
+            density="compact"
+            variant="outlined"
+            hide-details
+            :label="t('mh.vpn.appRules.displayName')"
+            placeholder="WeChat"
+            data-testid="app-rule-display-input"
+          />
+        </v-col>
+        <v-col cols="12" sm="3">
+          <v-select
+            v-model="draftAction"
+            :items="actionChoices"
+            density="compact"
+            variant="outlined"
+            hide-details
+            :label="t('mh.vpn.appRules.action')"
+            data-testid="app-rule-action-select"
+          />
+        </v-col>
+        <v-col cols="12" sm="2" class="d-flex align-center">
+          <v-btn
+            block
+            size="small"
+            variant="tonal"
+            color="primary"
+            prepend-icon="mdi-plus"
+            :disabled="!draftProcess.trim()"
+            data-testid="app-rule-add-btn"
+            @click="addCustomRule"
+          >
+            {{ t('mh.vpn.rules.add') }}
+          </v-btn>
+        </v-col>
+      </v-row>
+
+      <!-- Rules Table -->
+      <div v-if="rules.length > 0" class="arp-table-wrap">
+        <v-table density="compact" data-testid="app-rules-table">
+          <thead>
+            <tr>
+              <th>{{ t('mh.vpn.appRules.enabled') }}</th>
+              <th>{{ t('mh.vpn.appRules.displayName') }}</th>
+              <th>{{ t('mh.vpn.appRules.processName') }}</th>
+              <th>{{ t('mh.vpn.appRules.action') }}</th>
+              <th class="text-right">{{ t('common.actions') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="rule in rules" :key="rule.id" :data-testid="`app-rule-row-${rule.process_name}`">
+              <td>
+                <v-checkbox
+                  v-model="rule.enabled"
+                  density="compact"
+                  hide-details
+                  color="primary"
+                />
+              </td>
+              <td class="font-weight-medium">{{ rule.display_name || rule.process_name }}</td>
+              <td class="mh-mono text-caption">{{ rule.process_name }}</td>
+              <td>
+                <v-select
+                  v-model="rule.action"
+                  :items="actionChoices"
+                  density="compact"
+                  variant="plain"
+                  hide-details
+                  style="max-width: 180px"
+                />
+              </td>
+              <td class="text-right">
+                <v-btn
+                  icon="mdi-delete-outline"
+                  size="x-small"
+                  variant="text"
+                  color="error"
+                  @click="removeRule(rule.id)"
+                />
+              </td>
+            </tr>
+          </tbody>
+        </v-table>
+      </div>
+      <div v-else class="arp-empty text-caption text-medium-emphasis text-center">
+        {{ t('mh.vpn.appRules.empty') }}
+      </div>
+
+      <!-- Applied App Routing Rules Preview -->
+      <v-card v-if="compiledRules.length > 0" variant="flat" class="arp-preview pa-3 mt-3" data-testid="app-rules-preview">
+        <div class="text-caption font-weight-semibold mb-1">
+          {{ t('mh.vpn.appRules.compiledPreview') }}
+        </div>
+        <pre class="arp-preview-code mh-mono text-caption mb-0">{{ compiledRules.join('\n') }}</pre>
+      </v-card>
+    </section>
   </div>
 </template>
 
@@ -332,3 +338,62 @@ onMounted(() => {
   void load()
 })
 </script>
+
+<style scoped>
+.app-rules-panel {
+  width: 100%;
+  min-width: 0;
+}
+.arp-icon-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-tile-shadow);
+  flex-shrink: 0;
+}
+.arp-card {
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
+}
+.arp-presets-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
+}
+.arp-table-wrap {
+  border-radius: 10px;
+  border: 1px solid var(--mh-hairline);
+  overflow: hidden;
+  background: var(--mh-surface);
+}
+.arp-empty {
+  padding: 20px 16px;
+  border-radius: 10px;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
+}
+.arp-preview {
+  border-radius: 10px !important;
+  border: 1px solid var(--mh-border-strong) !important;
+  background: var(--mh-surface-subtle) !important;
+  box-shadow: var(--mh-tile-shadow) !important;
+}
+.arp-preview-code {
+  line-height: 1.5;
+  overflow-x: auto;
+  color: rgb(var(--v-theme-on-surface));
+}
+</style>

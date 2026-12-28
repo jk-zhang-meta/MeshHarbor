@@ -645,6 +645,8 @@ const ALLOWED_VIEWS: &[&str] = &[
     "sharing",
     "gpu",
     "vpn",
+    "game-boost",
+    "safe-browser",
     "account",
     "quickdrop",
     "clipboard",

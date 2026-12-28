@@ -1,10 +1,15 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container fluid class="pa-3 pa-md-5" data-testid="desktop-sharing-view">
-    <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
-      <div>
-        <h1 class="text-h5 font-weight-semibold mb-0">{{ t('mh.sharing.title') }}</h1>
+  <v-container fluid class="pa-3 pa-md-5 dshr-root" data-testid="desktop-sharing-view">
+    <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-4">
+      <div class="min-width-0">
+        <div class="d-flex align-center flex-wrap ga-2">
+          <span class="dshr-header-icon" aria-hidden="true">
+            <SfIcon name="sharing" :size="17" />
+          </span>
+          <h1 class="text-h5 font-weight-semibold mb-0">{{ t('mh.sharing.title') }}</h1>
+        </div>
         <p class="text-caption text-medium-emphasis mt-1 mb-0">
           {{ t('mh.sharing.subtitle') }}
         </p>
@@ -21,7 +26,7 @@
       {{ error }}
     </v-alert>
 
-    <v-tabs v-model="tab" color="primary" density="compact" class="mb-4">
+    <v-tabs v-model="tab" color="primary" density="compact" class="dshr-tabs mb-4">
       <v-tab value="received" prepend-icon="mdi-inbox-arrow-down-outline">
         {{ tr('他人分享给我', 'Shared With Me') }} ({{ received.length }})
       </v-tab>
@@ -33,8 +38,12 @@
       </v-tab>
     </v-tabs>
 
+    <v-card v-if="isTabSwitching" variant="outlined" class="dshr-card">
+      <DesktopPageLoadingShell compact :loading-label="tabLoadingLabel" />
+    </v-card>
+
     <!-- Tab 1: Received Shares -->
-    <v-card v-if="tab === 'received'" variant="outlined">
+    <v-card v-else-if="renderedTab === 'received'" variant="outlined" class="dshr-card">
       <v-table v-if="received.length > 0" density="comfortable">
         <thead>
           <tr>
@@ -78,8 +87,8 @@
     </v-card>
 
     <!-- Tab 2: Sent Shares + Quick Share Form -->
-    <div v-else-if="tab === 'sent'" class="d-flex flex-column ga-4">
-      <v-card variant="outlined" class="pa-4">
+    <div v-else-if="renderedTab === 'sent'" class="d-flex flex-column ga-4">
+      <v-card variant="outlined" class="pa-4 pa-md-5 dshr-card">
         <div class="text-subtitle-2 font-weight-semibold mb-3">
           {{ tr('分享我的一台设备', 'Share One of My Devices') }}
         </div>
@@ -123,7 +132,7 @@
         </v-row>
       </v-card>
 
-      <v-card variant="outlined">
+      <v-card variant="outlined" class="dshr-card">
         <v-table v-if="sent.length > 0" density="comfortable">
           <thead>
             <tr>
@@ -163,8 +172,8 @@
     </div>
 
     <!-- Tab 3: Temporary Invitations Held by This Device -->
-    <v-card v-else variant="outlined" class="pa-4">
-      <div class="d-flex align-center justify-space-between mb-3">
+    <v-card v-else variant="outlined" class="pa-4 pa-md-5 dshr-card">
+      <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
         <div class="text-subtitle-2 font-weight-semibold">
           {{ tr('本机当前持有的临时协助授权', 'Active Temporary Invitations on This Device') }}
         </div>
@@ -172,8 +181,8 @@
           {{ tr('输入邀请码加入', 'Join With Code') }}
         </v-btn>
       </div>
-      <v-list v-if="invitations.length > 0" density="compact">
-        <v-list-item v-for="inv in invitations" :key="inv.id" class="border-b">
+      <v-list v-if="invitations.length > 0" density="compact" class="dshr-list pa-0">
+        <v-list-item v-for="inv in invitations" :key="inv.id" class="dshr-list-item">
           <v-list-item-title class="text-body-2 font-weight-medium">
             {{ inv.org_name || inv.id }}
           </v-list-item-title>
@@ -198,8 +207,9 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { fetchSwr, getCachedResource, invalidateSwrPrefix } from '@/composables/useAsyncResource'
-import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
+import { scheduleAfterPaint, useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import { invokeDesktop, useDesktopContext } from '@/composables/useDesktopContext'
+import SfIcon from '@/components/common/SfIcon.vue'
 import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import {
   normalizeDesktopInvitations,
@@ -234,6 +244,14 @@ const { isActive, onActivate, onDeactivate } = useViewActive()
 const { contextEpoch } = useDesktopContext()
 
 const tab = ref<'received' | 'sent' | 'invitations'>('received')
+const { renderedTab, isSwitching: isTabSwitching, resetWarm: resetTabState } = useDeferredTab(tab, {
+  trackWarm: false,
+})
+const tabLoadingLabel = computed(() => {
+  if (tab.value === 'sent') return tr('正在加载我分享的设备…', 'Loading outgoing shares…')
+  if (tab.value === 'invitations') return tr('正在加载临时邀请码…', 'Loading temporary invitations…')
+  return tr('正在加载收到的设备分享…', 'Loading shared devices…')
+})
 const loading = ref(false)
 const saving = ref(false)
 const notice = ref('')
@@ -279,6 +297,7 @@ const initialResolved = ref(hydrateFromCache())
 
 function resetForAccountChange() {
   loadSeq += 1
+  resetTabState()
   invalidateSwrPrefix('desktop:sharing:')
   received.value = []
   sent.value = []
@@ -418,6 +437,7 @@ watch(contextEpoch, () => {
 })
 
 onActivate(() => {
+  if (isTabSwitching.value) resetTabState()
   if (!hasBeenDeactivated) return
   const force = dirty
   dirty = false
@@ -446,3 +466,55 @@ onBeforeUnmount(() => {
   cancelPendingActivateRefresh()
 })
 </script>
+
+<style scoped>
+.dshr-root {
+  max-width: 1120px;
+}
+
+.dshr-header-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(var(--v-theme-primary), 0.22);
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
+  flex-shrink: 0;
+}
+
+.dshr-tabs {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.dshr-card {
+  border-radius: 14px;
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
+
+.dshr-list {
+  background: transparent !important;
+  border: 1px solid var(--mh-hairline);
+  border-radius: 11px;
+  overflow: hidden;
+}
+
+.dshr-list-item {
+  border-bottom: 1px solid var(--mh-hairline-subtle);
+  padding-block: 8px !important;
+  transition: background-color 120ms ease;
+}
+
+.dshr-list-item:last-child {
+  border-bottom: none;
+}
+
+.dshr-list-item:hover {
+  background: var(--mh-tile-hover);
+}
+</style>

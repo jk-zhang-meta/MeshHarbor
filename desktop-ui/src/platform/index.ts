@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+/**
+ * Public entrypoint for MeshHarbor 9.0.0 Desktop Platform IPC, Data Engine,
+ * and Query Synchronization primitives.
+ */
+export * from './types'
+export {
+  desktopApi,
+  isTauriRuntime,
+  isWindowsDesktop,
+  isMacDesktop,
+  isDesktopGameBoostSupported,
+  isDesktopSafeBrowserSupported,
+  detectRuntimeOs,
+  getAccountEpoch,
+  bumpAccountEpoch,
+  reconcileAuthChangedPayload,
+  useAccountEpoch,
+  resetSafeBrowserCapabilitiesCache,
+  type DesktopApi,
+  type RuntimeOsKind,
+} from './ipc'
+export {
+  queryClient,
+  createDesktopQueryClient,
+  queryKeys,
+  useDocumentVisible,
+} from './queryClient'
+export { resetMockState, readMockOsOverride, type MockOsKind } from './mockAdapter'

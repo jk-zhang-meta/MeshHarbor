@@ -1,16 +1,16 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container fluid class="pa-2 pa-md-4 pa-xl-6">
+  <v-container fluid class="pa-2 pa-md-4 pa-xl-6 tenant-dashboard">
     <h1 class="text-h5 text-md-h4 mb-1 mb-md-2">{{ tenantStore.current?.name }}</h1>
     <p class="text-subtitle-2 text-md-subtitle-1 text-medium-emphasis mb-2 mb-md-4">{{ t('mh.dash.overview') }}</p>
 
     <!-- Fleet tiles: Devices online | Tunnels -->
     <v-row>
       <v-col v-if="caps.has('fleet')" cols="6" sm="6" md="6">
-        <v-card :to="showFleet ? `/tenant/${tenantId}/devices` : undefined" :hover="showFleet">
+        <v-card class="dash-kpi-card" :to="showFleet ? `/tenant/${tenantId}/devices` : undefined" :hover="showFleet">
           <v-card-text class="mh-stat">
-            <span class="mh-stat__icon"><SfIcon name="devices" :size="17" /></span>
+            <span class="mh-stat__icon dash-kpi-icon--primary"><SfIcon name="devices" :size="17" /></span>
             <div class="mh-stat__value">{{ devicesOnlineLabel }}</div>
             <div class="mh-stat__label">{{ t('mh.dash.devicesOnline') }}</div>
           </v-card-text>
@@ -18,11 +18,12 @@
       </v-col>
       <v-col v-if="caps.has('network')" cols="6" sm="6" md="6">
         <v-card
+          class="dash-kpi-card"
           :to="showFleet ? `/tenant/${tenantId}/devices?type=tunnel` : undefined"
           :hover="showFleet"
         >
           <v-card-text class="mh-stat">
-            <span class="mh-stat__icon"><SfIcon name="forwards" :size="17" /></span>
+            <span class="mh-stat__icon dash-kpi-icon--success"><SfIcon name="forwards" :size="17" /></span>
             <div class="mh-stat__value">{{ tunnelsLabel }}</div>
             <div class="mh-stat__label">{{ t('mh.dash.tunnels') }}</div>
           </v-card-text>
@@ -32,14 +33,14 @@
 
     <!-- Insights (stats PR-4): the basic org graph, visible to every member. -->
     <template v-if="currentOverview?.enabled">
-      <h2 class="text-h6 mt-4 mb-2">{{ t('mh.dash.insights') }}</h2>
+      <h2 class="text-h6 dash-section-title mt-5 mb-2">{{ t('mh.dash.insights') }}</h2>
       <v-row>
         <v-col cols="12" md="6">
-          <v-card>
+          <v-card class="dash-surface-card">
             <v-card-title class="text-subtitle-1 d-flex align-center">
               {{ t('mh.dash.machinesOnline') }}
               <v-spacer />
-              <span class="text-h6">
+              <span class="dash-metric-pill mh-tabular">
                 {{ currentOverview?.machines?.online ?? 0 }}/{{
                   currentOverview?.machines?.total ?? 0
                 }}
@@ -61,8 +62,8 @@
 
     <!-- Overlay mesh: how this org's devices actually reach the control plane and each other. -->
     <template v-if="meshNodes.length">
-      <h2 class="text-h6 mt-4 mb-2">{{ t('mh.dash.network') }}</h2>
-      <v-card>
+      <h2 class="text-h6 dash-section-title mt-5 mb-2">{{ t('mh.dash.network') }}</h2>
+      <v-card class="dash-surface-card">
         <v-card-text>
           <mesh-graph
             v-if="meshReady"
@@ -77,69 +78,81 @@
     </template>
 
     <!-- Manage: every subsystem reachable from the org hub. -->
-    <h2 class="text-h6 mt-4 mb-2">{{ t('mh.dash.manage') }}</h2>
+    <h2 class="text-h6 dash-section-title mt-5 mb-2">{{ t('mh.dash.manage') }}</h2>
     <v-row>
       <v-col v-if="showFleet" cols="12" sm="6" md="3">
-        <v-card :to="`/tenant/${tenantId}/devices`" hover>
+        <v-card class="dash-nav-tile" :to="`/tenant/${tenantId}/devices`" hover>
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><SfIcon name="devices" :size="16" /></span>
-            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.devices') }}</span>
-            <div class="text-body-2 text-medium-emphasis mt-1">
+            <div class="dash-nav-tile__head">
+              <span class="mh-tile-icon"><SfIcon name="devices" :size="16" /></span>
+              <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.devices') }}</span>
+            </div>
+            <div class="text-body-2 text-medium-emphasis mt-2">
               {{ t('mh.dash.devicesHint') }}
             </div>
           </v-card-text>
         </v-card>
       </v-col>
       <v-col v-if="showNetwork" cols="12" sm="6" md="3">
-        <v-card :to="`/tenant/${tenantId}/network`" hover>
+        <v-card class="dash-nav-tile" :to="`/tenant/${tenantId}/network`" hover>
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><SfIcon name="network" :size="16" /></span>
-            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.network') }}</span>
-            <div class="text-body-2 text-medium-emphasis mt-1">
+            <div class="dash-nav-tile__head">
+              <span class="mh-tile-icon"><SfIcon name="network" :size="16" /></span>
+              <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.network') }}</span>
+            </div>
+            <div class="text-body-2 text-medium-emphasis mt-2">
               {{ t('mh.dash.networkHint') }}
             </div>
           </v-card-text>
         </v-card>
       </v-col>
       <v-col v-if="caps.has('network')" cols="12" sm="6" md="3">
-        <v-card :to="`/tenant/${tenantId}/public-ingress`" hover data-testid="dash-public-ingress-tile">
+        <v-card class="dash-nav-tile" :to="`/tenant/${tenantId}/public-ingress`" hover data-testid="dash-public-ingress-tile">
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><SfIcon name="forwards" :size="16" /></span>
-            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.publicIngress') }}</span>
-            <div class="text-body-2 text-medium-emphasis mt-1">
+            <div class="dash-nav-tile__head">
+              <span class="mh-tile-icon"><SfIcon name="forwards" :size="16" /></span>
+              <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.publicIngress') }}</span>
+            </div>
+            <div class="text-body-2 text-medium-emphasis mt-2">
               {{ t('mh.dash.publicIngressHint') }}
             </div>
           </v-card-text>
         </v-card>
       </v-col>
       <v-col v-if="caps.has('network')" cols="12" sm="6" md="3">
-        <v-card :to="`/tenant/${tenantId}/vpn`" hover data-testid="dash-vpn-tile">
+        <v-card class="dash-nav-tile" :to="`/tenant/${tenantId}/vpn`" hover data-testid="dash-vpn-tile">
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><SfIcon name="vpn" :size="16" /></span>
-            <span class="text-subtitle-1 font-weight-medium">{{ t('nav.vpn') }}</span>
-            <div class="text-body-2 text-medium-emphasis mt-1">
+            <div class="dash-nav-tile__head">
+              <span class="mh-tile-icon"><SfIcon name="vpn" :size="16" /></span>
+              <span class="text-subtitle-1 font-weight-medium">{{ t('nav.vpn') }}</span>
+            </div>
+            <div class="text-body-2 text-medium-emphasis mt-2">
               {{ t('mh.vpn.subtitle') }}
             </div>
           </v-card-text>
         </v-card>
       </v-col>
       <v-col v-if="caps.has('fleet')" cols="12" sm="6" md="3">
-        <v-card :to="`/tenant/${tenantId}/sharing`" hover data-testid="dash-sharing-tile">
+        <v-card class="dash-nav-tile" :to="`/tenant/${tenantId}/sharing`" hover data-testid="dash-sharing-tile">
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><SfIcon name="sharing" :size="16" /></span>
-            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.nav.sharing') }}</span>
-            <div class="text-body-2 text-medium-emphasis mt-1">
+            <div class="dash-nav-tile__head">
+              <span class="mh-tile-icon"><SfIcon name="sharing" :size="16" /></span>
+              <span class="text-subtitle-1 font-weight-medium">{{ t('mh.nav.sharing') }}</span>
+            </div>
+            <div class="text-body-2 text-medium-emphasis mt-2">
               {{ t('mh.sharing.subtitle') }}
             </div>
           </v-card-text>
         </v-card>
       </v-col>
       <v-col v-if="auth.isSuperAdminWorkspace" cols="12" sm="6" md="3">
-        <v-card to="/accounts" hover>
+        <v-card class="dash-nav-tile" to="/accounts" hover>
           <v-card-text>
-            <span class="mh-tile-icon mr-3"><SfIcon name="accounts" :size="16" /></span>
-            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.nav.accounts') }}</span>
-            <div class="text-body-2 text-medium-emphasis mt-1">
+            <div class="dash-nav-tile__head">
+              <span class="mh-tile-icon"><SfIcon name="accounts" :size="16" /></span>
+              <span class="text-subtitle-1 font-weight-medium">{{ t('mh.nav.accounts') }}</span>
+            </div>
+            <div class="text-body-2 text-medium-emphasis mt-2">
               {{ t('mh.accounts.subtitle') }}
             </div>
           </v-card-text>
@@ -338,3 +351,105 @@ onMounted(() => {
   }
 })
 </script>
+
+<style scoped>
+.tenant-dashboard {
+  max-width: 1280px;
+  margin-inline: auto;
+}
+
+.dash-section-title {
+  font-size: 0.9rem !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.008em;
+  color: rgba(var(--v-theme-on-surface), 0.76);
+}
+
+.dash-kpi-card,
+.dash-surface-card,
+.dash-nav-tile {
+  background: var(--mh-surface) !important;
+  border: 1px solid var(--mh-hairline) !important;
+  border-radius: var(--mh-radius-lg) !important;
+  box-shadow: var(--mh-card-shadow) !important;
+  transition:
+    border-color 150ms ease-out,
+    box-shadow 150ms ease-out,
+    background-color 150ms ease-out;
+}
+
+.dash-kpi-card:hover,
+.dash-nav-tile:hover {
+  border-color: var(--mh-border-hover) !important;
+  box-shadow: var(--mh-card-shadow-hover) !important;
+}
+
+.dash-surface-card:hover {
+  border-color: var(--mh-border-strong) !important;
+}
+
+.dash-kpi-icon--primary {
+  color: var(--mh-primary-ink) !important;
+  background: var(--mh-tonal-primary-bg) !important;
+  border-color: rgba(var(--v-theme-primary), 0.22) !important;
+}
+
+.dash-kpi-icon--success {
+  color: var(--mh-success-ink) !important;
+  background: var(--mh-tonal-success-bg) !important;
+  border-color: rgba(var(--v-theme-success), 0.22) !important;
+}
+
+.dash-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
+  border: 1px solid rgba(var(--v-theme-primary), 0.22);
+}
+
+.dash-nav-tile {
+  height: 100%;
+}
+
+.dash-nav-tile:hover {
+  background: var(--mh-tile-hover) !important;
+}
+
+.dash-nav-tile__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dash-nav-tile .mh-tile-icon {
+  background: var(--mh-tile-bg);
+  border: 1px solid var(--mh-border-strong);
+  box-shadow: var(--mh-tile-shadow);
+  color: rgba(var(--v-theme-on-surface), 0.82);
+  flex-shrink: 0;
+  transition:
+    background-color 150ms ease-out,
+    border-color 150ms ease-out,
+    color 150ms ease-out;
+}
+
+.dash-nav-tile:hover .mh-tile-icon {
+  background: var(--mh-tonal-primary-bg);
+  border-color: rgba(var(--v-theme-primary), 0.26);
+  color: var(--mh-primary-ink);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dash-kpi-card,
+  .dash-surface-card,
+  .dash-nav-tile,
+  .dash-nav-tile .mh-tile-icon {
+    transition: none;
+  }
+}
+</style>

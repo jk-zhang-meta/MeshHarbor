@@ -158,11 +158,11 @@
 
     <v-tabs
       v-if="managedView"
-      :model-value="activeTab"
+      :model-value="tabSource"
       color="primary"
       density="comfortable"
       show-arrows
-      class="mb-4"
+      class="devices-tabs mb-4"
       data-testid="devices-tabs"
       @update:model-value="selectTab"
     >
@@ -174,8 +174,15 @@
       </v-tab>
     </v-tabs>
 
+    <v-card v-if="isTabSwitching" variant="outlined" class="devices-loading-card">
+      <DesktopPageLoadingShell
+        compact
+        :loading-label="tabLoadingLabel"
+        test-id="devices-tab-loading"
+      />
+    </v-card>
     <ManagedDevicesSection
-      v-if="activeTab === 'managed' && managedView"
+      v-else-if="renderedTab === 'managed' && managedView"
       :key="`${managedView.userId}:${managedView.tenantId}:${managedView.trusted ? 'trusted' : managedView.expiresAt}`"
     />
     <agents-section v-else :tenant-id="tenantId" />
@@ -205,10 +212,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AgentsSection from '@/components/admin/AgentsSection.vue'
 import ManagedDevicesSection from '@/components/admin/ManagedDevicesSection.vue'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import DeviceHubDrawer, { type DeviceHubTarget } from '@/components/devices/DeviceHubDrawer.vue'
 import SshTerminalDrawer from '@/components/ssh/SshTerminalDrawer.vue'
 import { currentPlatformView } from '@/api/platformView'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import { getPlatformAdapter, isSuperAdminBuildEnabled } from '@/platform'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
@@ -224,7 +232,7 @@ import {
 
 defineOptions({ name: 'DevicesView' })
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -483,9 +491,30 @@ const managedView = computed(() => {
   return view.trusted ? view : null
 })
 
-const activeTab = computed(() => {
+type DevicesTab = 'fleet' | 'managed'
+
+const activeTab = computed<DevicesTab>(() => {
   if (route.query.tab === 'managed' && managedView.value) return 'managed'
   return 'fleet'
+})
+
+const tabSource = ref<DevicesTab>(activeTab.value)
+watch(
+  activeTab,
+  (next) => {
+    tabSource.value = next
+  },
+  { flush: 'sync' },
+)
+const { renderedTab, isSwitching: isTabSwitching } = useDeferredTab(tabSource, {
+  trackWarm: false,
+})
+const tabLoadingLabel = computed(() => {
+  const label =
+    tabSource.value === 'managed'
+      ? t('mh.managedDevices.title')
+      : t('mh.devicesPage.tabs.fleet')
+  return String(locale.value).startsWith('zh') ? `正在加载${label}…` : `Loading ${label}…`
 })
 
 function redirectLegacySharingTab(tab: unknown, tid: string) {
@@ -514,9 +543,25 @@ onActivate(() => {
 })
 
 function selectTab(next: unknown) {
+  const resolved: DevicesTab = next === 'managed' && managedView.value ? 'managed' : 'fleet'
+  tabSource.value = resolved
   const query = { ...route.query }
-  if (next === 'managed' && managedView.value) query.tab = 'managed'
+  if (resolved === 'managed') query.tab = 'managed'
   else delete query.tab
   void router.replace({ query })
 }
 </script>
+
+<style scoped>
+.devices-tabs {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.devices-loading-card {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
+</style>

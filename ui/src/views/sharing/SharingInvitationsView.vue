@@ -22,11 +22,11 @@
     />
 
     <v-tabs
-      :model-value="activeTab"
+      :model-value="tabSource"
       color="primary"
       density="comfortable"
       show-arrows
-      class="mb-4"
+      class="sharing-tabs mb-4"
       data-testid="sharing-tabs"
       @update:model-value="selectTab"
     >
@@ -54,8 +54,15 @@
       </v-tab>
     </v-tabs>
 
+    <v-card v-if="isTabSwitching" variant="outlined" class="sharing-loading-card">
+      <DesktopPageLoadingShell
+        compact
+        :loading-label="tabLoadingLabel"
+        test-id="sharing-tab-loading"
+      />
+    </v-card>
     <TemporaryDevicesSection
-      v-if="activeTab === 'invitations' && showInvitationsTab && tenantId"
+      v-else-if="renderedTab === 'invitations' && showInvitationsTab && tenantId"
       :key="`${auth.user?.id}:${tenantId}:${showSuperAdminScopeBar ? `${scopeAccountMode}:${scopedConcreteUserId ?? ''}:${scopeAgentId ?? ''}` : 'std'}`"
       :tenant-id="tenantId"
       :super-admin="showSuperAdminScopeBar"
@@ -73,9 +80,10 @@ import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import TemporaryDevicesSection from '@/components/admin/TemporaryDevicesSection.vue'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import DeviceSharesView from '@/views/account/DeviceSharesView.vue'
 import { ApiError, api } from '@/api/client'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { useCapabilitiesStore } from '@/stores/capabilities'
@@ -84,7 +92,7 @@ import { canManageAgents } from '@/utils/permissions'
 
 defineOptions({ name: 'SharingInvitationsView' })
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -169,7 +177,9 @@ const activeTempCount = ref(0)
 
 const showInvitationsTab = computed(() => canManageTemp.value && tempAvailable.value !== false)
 
-const activeTab = computed<'shares' | 'invitations'>(() => {
+type SharingTab = 'shares' | 'invitations'
+
+const activeTab = computed<SharingTab>(() => {
   const { tab, invite, direction, share_device } = route.query
   if (share_device || direction === 'sent' || direction === 'received' || invite === 'account') {
     return 'shares'
@@ -183,9 +193,31 @@ const activeTab = computed<'shares' | 'invitations'>(() => {
   return 'shares'
 })
 
+const tabSource = ref<SharingTab>(activeTab.value)
+watch(
+  activeTab,
+  (next) => {
+    tabSource.value = next
+  },
+  { flush: 'sync' },
+)
+const { renderedTab, isSwitching: isTabSwitching } = useDeferredTab(tabSource, {
+  trackWarm: false,
+})
+const tabLoadingLabel = computed(() => {
+  const label =
+    tabSource.value === 'invitations'
+      ? t('mh.sharing.tabs.invitations')
+      : t('mh.sharing.tabs.shares')
+  return String(locale.value).startsWith('zh') ? `正在加载${label}…` : `Loading ${label}…`
+})
+
 function selectTab(next: unknown) {
+  const resolved: SharingTab =
+    next === 'invitations' && showInvitationsTab.value ? 'invitations' : 'shares'
+  tabSource.value = resolved
   const query = { ...route.query }
-  if (next === 'invitations' && showInvitationsTab.value) {
+  if (resolved === 'invitations') {
     query.tab = 'invitations'
     delete query.invite
     delete query.direction
@@ -327,3 +359,17 @@ onActivate(() => {
   }
 })
 </script>
+
+<style scoped>
+.sharing-tabs {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.sharing-loading-card {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
+</style>

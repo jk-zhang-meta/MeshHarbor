@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <div>
-    <v-container v-if="showScopeBar" fluid class="pb-0 px-3 px-md-5">
+  <div :class="['forwards-view', { 'forwards-view--embedded': Boolean(embedded) }]">
+    <v-container v-if="showScopeBar" fluid class="pb-0 px-3 px-md-5 forwards-scope-container">
       <component
         :is="SuperAdminScopeBar"
         :user-id="scopeUserId"
@@ -124,3 +124,73 @@ onMounted(() => {
   }
 })
 </script>
+
+<style scoped>
+.forwards-scope-container,
+.forwards-view :deep(.port-forward-panel) {
+  max-width: 1280px;
+  margin-inline: auto;
+}
+
+.forwards-view--embedded :deep(.port-forward-panel) {
+  padding-inline: 0 !important;
+  padding-top: 4px !important;
+}
+
+.forwards-view :deep(.port-forward-panel .v-card) {
+  background: var(--mh-surface) !important;
+  border: 1px solid var(--mh-hairline) !important;
+  border-radius: var(--mh-radius-lg) !important;
+  box-shadow: var(--mh-card-shadow) !important;
+  transition:
+    border-color 150ms ease-out,
+    box-shadow 150ms ease-out;
+}
+
+.forwards-view :deep(.port-forward-panel .v-card:hover) {
+  border-color: var(--mh-border-strong) !important;
+  box-shadow: var(--mh-card-shadow-hover) !important;
+}
+
+.forwards-view :deep([data-testid^='forward-preset-']) {
+  background: var(--mh-tile-bg) !important;
+  border: 1px solid var(--mh-border-strong) !important;
+  box-shadow: var(--mh-tile-shadow);
+  color: rgba(var(--v-theme-on-surface), 0.86) !important;
+  transition:
+    background-color 130ms ease-out,
+    border-color 130ms ease-out,
+    color 130ms ease-out;
+}
+
+.forwards-view :deep([data-testid^='forward-preset-']:hover) {
+  background: var(--mh-tile-hover) !important;
+  border-color: var(--mh-border-hover) !important;
+  color: var(--mh-primary-ink) !important;
+}
+
+.forwards-view :deep([data-testid='forwards-table'] table thead th) {
+  background: var(--mh-surface-subtle);
+  border-bottom: 1px solid var(--mh-hairline) !important;
+}
+
+.forwards-view :deep([data-testid='forwards-table'] table tbody tr) {
+  transition: background-color 130ms ease-out;
+}
+
+.forwards-view :deep([data-testid='forwards-table'] table tbody tr:hover) {
+  background: var(--mh-surface-hover);
+}
+
+.forwards-view :deep([data-testid='forwards-table'] table tbody tr:not(:last-child) td) {
+  border-bottom: 1px solid var(--mh-hairline-subtle) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .forwards-view :deep(.port-forward-panel .v-card),
+  .forwards-view :deep([data-testid^='forward-preset-']),
+  .forwards-view :deep([data-testid='forwards-table'] table tbody tr) {
+    transition: none;
+  }
+}
+</style>

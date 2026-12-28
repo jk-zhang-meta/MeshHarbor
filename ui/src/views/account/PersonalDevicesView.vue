@@ -12,7 +12,7 @@
       :model-value="activeTab"
       color="primary"
       density="comfortable"
-      class="mb-4"
+      class="personal-tabs mb-4"
       data-testid="personal-tabs"
       @update:model-value="selectTab"
     >
@@ -24,19 +24,27 @@
       </v-tab>
     </v-tabs>
 
-    <template v-if="activeTab === 'devices'">
+    <v-card v-if="isTabSwitching" variant="outlined" class="personal-surface-card">
+      <DesktopPageLoadingShell
+        compact
+        :loading-label="tabLoadingLabel"
+        test-id="personal-tab-loading"
+      />
+    </v-card>
+
+    <template v-else-if="renderedTab === 'devices'">
       <v-alert v-if="error" type="warning" class="mb-3" data-testid="personal-devices-error">{{ error }}</v-alert>
       <v-btn :loading="loading" class="mb-3" data-testid="personal-refresh" @click="load">{{ $t('mh.mine.refresh') }}</v-btn>
       <v-row>
         <v-col cols="12" md="4">
-          <v-card variant="tonal" class="pa-4">
+          <v-card variant="tonal" class="personal-kpi-card pa-4">
             <h2 class="text-subtitle-1">{{ $t('mh.mine.myDevices') }}</h2>
             <strong class="text-h4" data-testid="owned-device-count">{{ owned?.total ?? '—' }}</strong>
             <p>{{ $t('mh.mine.ownedHint') }}</p>
           </v-card>
         </v-col>
         <v-col v-for="bucket in buckets" :key="bucket.key" cols="12" md="4">
-          <v-card variant="tonal" class="pa-4">
+          <v-card variant="tonal" class="personal-kpi-card pa-4">
             <h2 class="text-subtitle-1">{{ $t(bucket.label) }}</h2>
             <strong class="text-h4" :data-testid="bucket.key + '-device-count'">{{ summary?.[bucket.key].active_devices ?? '—' }}</strong>
             <p>{{ $t('mh.mine.distinctHint') }}</p>
@@ -47,8 +55,9 @@
       </v-row>
       <p class="text-body-2 my-3">{{ $t('mh.mine.countNote') }}</p>
       <h2 class="text-h6 mt-4">{{ $t('mh.mine.ownedTable') }}</h2>
-      <v-progress-linear v-if="showLoadingBar" indeterminate />
-      <v-table data-testid="owned-devices-table">
+      <div class="personal-surface-card mt-2">
+        <v-progress-linear v-if="showLoadingBar" indeterminate />
+        <v-table data-testid="owned-devices-table">
         <thead>
           <tr>
             <th>{{ $t('mh.mine.col.device') }}</th>
@@ -180,6 +189,7 @@
           </tr>
         </tbody>
       </v-table>
+      </div>
       <v-pagination v-if="owned && owned.total > 25" v-model="page" :length="Math.ceil(owned.total / 25)" :disabled="loading" />
       <p class="text-body-2 mt-2">{{ $t('mh.mine.footer') }}</p>
     </template>
@@ -195,8 +205,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import { usePolling } from '@/composables/usePolling'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import { useDelayedBusy } from '@/composables/useAsyncResource'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import { useAuthStore } from '@/stores/auth'
 import { appOrigin } from '@/utils/deployment'
 import {
@@ -243,7 +254,7 @@ defineOptions({ name: 'PersonalDevicesView' })
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const { isActive, onActivate } = useViewActive()
 
 function resolveTab(): PersonalTab {
@@ -251,6 +262,14 @@ function resolveTab(): PersonalTab {
 }
 
 const activeTab = ref<PersonalTab>(resolveTab())
+const { renderedTab, isSwitching: isTabSwitching } = useDeferredTab(activeTab, {
+  trackWarm: false,
+})
+const tabLoadingLabel = computed(() => {
+  const label =
+    activeTab.value === 'shares' ? t('mh.deviceInvitations.title') : t('mh.mine.myDevices')
+  return String(locale.value).startsWith('zh') ? `正在加载${label}…` : `Loading ${label}…`
+})
 watch(
   () => [route.name, route.query.tab] as const,
   () => {
@@ -425,6 +444,25 @@ onBeforeUnmount(() => {
 })
 </script>
 <style scoped>
+.personal-tabs {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.personal-surface-card {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
+
+.personal-kpi-card {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-tile-bg) !important;
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-tile-shadow) !important;
+}
+
 .device-loc-cell { display: flex; flex-direction: column; gap: 2px; line-height: 1.25; }
 .device-loc-primary { display: inline-flex; align-items: center; gap: 6px; }
 .device-loc-ip { display: inline-flex; align-items: center; line-height: 1.2; }
@@ -433,12 +471,12 @@ onBeforeUnmount(() => {
   display: inline-block;
   padding: 0 5px;
   border-radius: 4px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--mh-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 10px;
   font-weight: 600;
   line-height: 16px;
   letter-spacing: 0.4px;
-  background: rgba(var(--v-theme-on-surface), 0.07);
-  border: 1px solid rgba(var(--v-theme-on-surface), 0.14);
+  background: var(--mh-tonal-neutral-bg);
+  border: 1px solid var(--mh-hairline);
 }
 </style>

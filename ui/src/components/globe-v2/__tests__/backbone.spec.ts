@@ -462,6 +462,6 @@ describe('globe-v2 S12 Zone Backbone — visual specs, tokens, roles, links, and
     const lightActiveLine = lightStyle.layers.find((l) => l.id === 'mh-backbone-links-active') as {
       paint?: Record<string, unknown>
     }
-    expect(lightActiveLine.paint?.['line-color']).toBe('#1F2937')
+    expect(lightActiveLine.paint?.['line-color']).toBe('#1D1D1F')
   })
 })

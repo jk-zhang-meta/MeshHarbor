@@ -15,7 +15,7 @@
       <div class="ddi-head">
         <div class="d-flex align-center ga-3 min-width-0">
           <span class="ddi-os-badge" :class="{ 'ddi-os-badge--online': device.is_online }">
-            <v-icon size="20" :color="device.is_online ? 'primary' : 'medium-emphasis'">
+            <v-icon size="20" :color="device.is_online ? undefined : 'medium-emphasis'">
               {{ osIcon(device.os) }}
             </v-icon>
           </span>
@@ -107,7 +107,7 @@
       </div>
 
       <!-- Live Ping Result -->
-      <div v-if="pingResult" class="ddi-ping-pill" data-testid="desktop-inspector-ping-result">
+      <div v-if="pingResult" class="ddi-ping-pill" :class="inspectorPingTone" data-testid="desktop-inspector-ping-result">
         <v-icon size="15" :color="inspectorPingColor">
           {{ pingResult.reachable ? 'mdi-check-circle-outline' : 'mdi-alert-circle-outline' }}
         </v-icon>
@@ -115,7 +115,7 @@
           <template v-if="pingResult.reachable">
             {{ isZh ? '连通正常' : 'Reachable' }}
             <strong v-if="pingResult.rtt_ms != null" class="ml-1">{{ pingResult.rtt_ms.toFixed(1) }} ms</strong>
-            <span v-if="pingResult.path" class="text-medium-emphasis ml-1">({{ pingResult.path }})</span>
+            <span v-if="pingResult.path" class="ddi-ping-path ml-1">({{ pingResult.path }})</span>
           </template>
           <template v-else>
             {{ isZh ? '暂不可达' : 'Unreachable' }}
@@ -352,6 +352,15 @@ const inspectorPingColor = computed(() => {
   if (tier === 'warn') return 'warning'
   return 'success'
 })
+const inspectorPingTone = computed(() => {
+  if (!pingResult.value) return ''
+  if (!pingResult.value.reachable) return 'ddi-ping-pill--error'
+  const tier = meshLatencyTier(pingResult.value.rtt_ms)
+  if (tier === 'mid') return 'ddi-ping-pill--mid'
+  if (tier === 'warn') return 'ddi-ping-pill--warn'
+  if (tier === 'error') return 'ddi-ping-pill--error'
+  return 'ddi-ping-pill--good'
+})
 const localTags = ref<string[]>([])
 const draftTag = ref('')
 const pendingPowerAction = ref<'sleep' | 'reboot' | 'shutdown' | null>(null)
@@ -377,12 +386,28 @@ watch(
 )
 
 function osIcon(os?: string): string {
-  const low = (os || '').toLowerCase()
-  if (low.includes('win')) return 'mdi-microsoft-windows'
+  const low = (os || '').trim().toLowerCase()
+  if (!low) return 'mdi-laptop'
   if (low.includes('mac') || low.includes('darwin')) return 'mdi-apple'
+  if (low.includes('win')) return 'mdi-microsoft-windows'
   if (low.includes('android')) return 'mdi-android'
-  if (low.includes('ios')) return 'mdi-cellphone'
-  return 'mdi-linux'
+  if (/(?:^|[^a-z])ios(?:[^a-z]|$)/.test(low)) return 'mdi-cellphone'
+  if (
+    low.includes('linux') ||
+    low.includes('ubuntu') ||
+    low.includes('debian') ||
+    low.includes('centos') ||
+    low.includes('fedora') ||
+    low.includes('kali') ||
+    low.includes('alpine') ||
+    low.includes('openwrt') ||
+    low.includes('freebsd') ||
+    low.includes('unix') ||
+    /(?:^|[^a-z])arch(?:linux|[^a-z]|$)/.test(low)
+  ) {
+    return 'mdi-linux'
+  }
+  return 'mdi-laptop'
 }
 
 function formatTime(iso: string): string {
@@ -527,8 +552,13 @@ async function confirmPowerAction() {
 </script>
 
 <style scoped>
+:global(.v-navigation-drawer.ddi-drawer) {
+  background: var(--mh-canvas) !important;
+  border-inline-start: 1px solid var(--mh-hairline) !important;
+  box-shadow: var(--mh-overlay-shadow) !important;
+}
 .ddi-body {
-  padding: 18px;
+  padding: 20px 18px 24px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -538,19 +568,27 @@ async function confirmPowerAction() {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--mh-hairline);
 }
 .ddi-os-badge {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-tile-shadow);
+  color: rgba(var(--v-theme-on-surface), 0.56);
   flex-shrink: 0;
 }
 .ddi-os-badge--online {
-  background: rgba(var(--v-theme-primary), 0.12);
+  background: var(--mh-tonal-primary-bg);
+  border-color: rgba(var(--v-theme-primary), 0.22);
+  color: var(--mh-primary-ink);
+  box-shadow: none;
 }
 .ddi-presence {
   font-size: 0.72rem;
@@ -565,20 +603,53 @@ async function confirmPowerAction() {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 9px 12px;
   border-radius: 10px;
-  background: rgba(var(--v-theme-surface-variant), 0.24);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  font-weight: 500;
+}
+.ddi-ping-pill--good {
+  background: var(--mh-tonal-success-bg);
+  border-color: rgba(var(--v-theme-success), 0.24);
+  color: var(--mh-success-ink);
+  box-shadow: none;
+}
+.ddi-ping-pill--mid {
+  background: var(--mh-tonal-primary-bg);
+  border-color: rgba(var(--v-theme-primary), 0.24);
+  color: var(--mh-primary-ink);
+  box-shadow: none;
+}
+.ddi-ping-pill--warn {
+  background: var(--mh-tonal-warning-bg);
+  border-color: rgba(var(--v-theme-warning), 0.26);
+  color: var(--mh-warning-ink);
+  box-shadow: none;
+}
+.ddi-ping-pill--error {
+  background: var(--mh-tonal-error-bg);
+  border-color: rgba(var(--v-theme-error), 0.24);
+  color: var(--mh-error-ink);
+  box-shadow: none;
+}
+.ddi-ping-path {
+  opacity: 0.78;
 }
 .ddi-section-label {
   font-size: 0.74rem;
   font-weight: 600;
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  letter-spacing: -0.004em;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   margin-bottom: 6px;
+  padding-inline: 2px;
 }
 .ddi-group {
   border-radius: 12px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   overflow: hidden;
 }
 .ddi-row {
@@ -587,14 +658,14 @@ async function confirmPowerAction() {
   justify-content: space-between;
   gap: 12px;
   padding: 9px 12px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  border-bottom: 1px solid var(--mh-hairline-subtle);
   font-size: 0.82rem;
 }
 .ddi-row:last-child {
   border-bottom: none;
 }
 .ddi-key {
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   flex-shrink: 0;
 }
 .ddi-val {
@@ -602,9 +673,10 @@ async function confirmPowerAction() {
   min-width: 0;
 }
 .ddi-confirm-box {
-  padding: 10px;
-  border-radius: 8px;
-  background: rgba(239, 68, 68, 0.08);
-  border: 1px solid rgba(239, 68, 68, 0.24);
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--mh-tonal-error-bg);
+  border: 1px solid rgba(var(--v-theme-error), 0.26);
+  color: rgb(var(--v-theme-on-surface));
 }
 </style>

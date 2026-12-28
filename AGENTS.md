@@ -26,3 +26,25 @@ Read [CLAUDE.md](./CLAUDE.md) for the full product mission, architecture, and fi
    - **Packaging & semver metadata** (`Cargo.toml`, `ui/package.json`, Android `versionName`/`versionCode`, iOS `MARKETING_VERSION`/`CURRENT_PROJECT_VERSION`, Windows MSI `ProductVersion`, macOS `.pkg`, Debian `.deb`, self-updater `agent-v<version>`, and PersonalWeb download filenames): map `N.M` to `N.M.0` (`7.0.0`, `7.1.0`, `7.24.0`, staying within Windows MSI `Major <= 255`) so Cargo/MSI/semver upgrade checks remain natively compatible.
 6. **Zero User-Facing `v1`/`v2` Feature Generation Labels**:
    - Never expose internal protocol/feature generation tags (`v1`, `v2`, `SSH v2`, `StreamV2`, `QUIC v2`) in CLI `--help`, rendered tables, errors, TUI menus, Web/Desktop/Mobile UI, or user documentation. Present only the product version (`7.24` / `7.24.0`) and clean capability descriptions (`durable SSH`, `quic`, `tcp`). Internal wire routes (`/v1/*`, subsystem identifiers) and persisted storage keys remain untouched for backward compatibility.
+
+## Supreme Product & Delivery Principles (最高宗旨 — Permanent, Never Drop Across Compactions)
+
+7. **Product Craft Bar**:
+   - **高性能 · 高易用 · 秒响应 · UI 易懂简洁美丽好看 · 主题设计美观到位 · 人类极其友好**；遵循工程哲学与美学。
+   - **严格对齐 Apple Native Experience（`ui-ux-pro-max` + `frontend-design`，macOS Sequoia / iOS 18 HIG）**：清晰三层空间景深、明确卡片与子卡片边界感、零卡通化图标、零 Material 冗余与内部工程术语噪音（不暴露 `Mihomo`、`run independent` 等用户无感词）、零假红延迟配色（高延迟用蓝/琥珀，红色仅表超时/故障）、明暗双主题 WCAG AA ≥ 4.5:1 对比度。
+   - **全站零卡顿异步体验**：任何一级侧边栏切换、页内二级/三级 Tab、视图切换（列表↔3D 地球等）与长操作必须在 Frame 0/1 立刻响应并展示清爽加载态（`p95 ≤ 50ms`），杜绝点击冻结主线程；高延迟/大列表走虚拟滚动与并发渲染；账号切换原子清空缓存杜绝串号。
+   - **单期全量交付（不做"一期/二期"拆分）**：商定功能必须一次性做完并端到端验通，不留半成品或"后续再补"。
+
+8. **Authority & Permission Boundaries**:
+   - **超管最高权限**：超级管理员发起的任何行为（远控、快传、公网/私网服务访问、设备管理等），对方账号与设备默认同意、无需二次确认。
+   - **单一主账号 + 多临时邀请 + 设备分享**：单台设备仅绑定单一主账号，同时允许接受多次临时邀请与设备分享；剪贴板同步严格限定同一账号内；游戏加速仅 Windows 桌面端展示，非 Windows 端隐藏；安全浏览器仅 Windows & macOS 桌面端展示。
+   - **绝对保护红线**：严禁擅自重启 `macbook`；零触碰在线 `CrashCore`（`home-router`）、`Xboard`、`Berth`、`HarborFabric`/`fabricd`、`GhostDeskControlled`、`ModuleGuardHost`。
+
+9. **Detailed Checklist + Exhaustive Multi-State Visual Audit + Real-Machine Verification (Never Claim Done on Unit Tests Alone)**:
+   - **动工前必须落盘精细可勾选 Checklist**（精确到每个模块、页面、子 Tab、边缘态与真机项，绝不写粗略大纲）。
+   - **每个 UI 实现必须跑真实 Tauri 2 CSP 响应头下的全场景多状态 Playwright 截图验收**（Light + Dark 双主题 × 标准 `1440×900` + 窄窗 `1024×700` × macOS + Windows 平台态 × 全部 Tab/抽屉/弹窗/hover/空态/错误态，断言 0 条 CSP 报错、0 条 console.error、无水平溢出，并逐张肉眼审视 PNG 截图）。
+   - **所有新增与改动功能必须在真机跑完完整端到端验收并落盘实测证据文档**（参见 `docs/REAL_MACHINE_ACCEPTANCE_RUNBOOK.md`；覆盖 `Algorithm` Win、`surface` Win、`macbook` macOS、`isvoro-hk` 生产服务端、`home-router` OpenWrt），严禁用 unit test 或 `vite preview` 替代真机验收。
+
+10. **Multi-Subagent Parallelism & Bounded Codex Adversarial Review**:
+    - 独立模块默认多 subagent 并发开发（先锁共享契约，严格互斥文件所有权，及时回收已完工人）。
+    - 重要方案讨论与交付验收必须拉上 **Codex（fast tier）** 做对抗审核，但主 Agent 拍板把控全局——收敛至 `NO_P0_P1_FINDINGS` 即停，**严禁陷入病态死循环式反复微调**。

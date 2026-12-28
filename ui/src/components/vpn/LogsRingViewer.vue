@@ -22,7 +22,12 @@
           class="lrv-search"
           :placeholder="t('mh.vpn.logs.searchPlaceholder')"
         />
-        <v-btn size="x-small" variant="outlined" @click="paused = !paused">
+        <v-btn
+          size="x-small"
+          :variant="paused ? 'tonal' : 'outlined'"
+          :color="paused ? 'warning' : undefined"
+          @click="paused = !paused"
+        >
           {{ paused ? t('mh.vpn.logs.resume') : t('mh.vpn.logs.pause') }}
         </v-btn>
         <v-btn size="x-small" variant="tonal" color="error" @click="emit('clear')">
@@ -96,7 +101,7 @@ function formatTime(tsMs: number): string {
 .lrv-shell {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 .lrv-bar {
   display: flex;
@@ -105,70 +110,122 @@ function formatTime(tsMs: number): string {
   flex-wrap: wrap;
   gap: 8px;
 }
-.lrv-levels,
+.lrv-levels {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  background: var(--mh-seg-track);
+  border: 1px solid var(--mh-hairline-subtle);
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
+}
 .lrv-controls {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 .lrv-lvl-btn {
-  padding: 3px 8px;
+  height: 26px;
+  padding: 0 9px;
   font-size: 11px;
-  border-radius: 6px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  font-weight: 500;
+  border-radius: 7px;
+  border: 0;
   background: transparent;
-  color: rgb(var(--v-theme-on-surface));
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.lrv-lvl-btn:not(.is-active):hover {
+  color: rgb(var(--v-theme-on-surface));
+  background: rgba(var(--v-theme-on-surface), 0.05);
 }
 .lrv-lvl-btn.is-active {
-  background: rgba(var(--v-theme-primary), 0.14);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-seg-thumb);
+  color: var(--mh-seg-thumb-ink);
+  box-shadow: var(--mh-seg-thumb-shadow);
   font-weight: 600;
 }
 .lrv-search {
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: rgb(var(--v-theme-surface));
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-surface);
   color: rgb(var(--v-theme-on-surface));
   font-size: 12px;
+  min-width: 196px;
+  outline: none;
+  box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.04);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.lrv-search::placeholder {
+  color: rgba(var(--v-theme-on-surface), 0.46);
+}
+.lrv-search:hover:not(:focus) {
+  border-color: var(--mh-border-hover);
+}
+.lrv-search:focus {
+  border-color: rgb(var(--v-theme-primary));
+  box-shadow: 0 0 0 3px rgba(var(--v-theme-primary), 0.16);
 }
 .lrv-box {
   min-height: 400px;
   height: calc(100vh - 290px);
   overflow-y: auto;
-  border-radius: 12px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: rgb(var(--v-theme-surface));
+  border-radius: 14px;
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   padding: 10px 12px;
   font-size: 12px;
 }
 .lrv-line {
   display: flex;
+  align-items: baseline;
   gap: 8px;
-  padding: 2px 0;
-  line-height: 1.4;
+  padding: 3px 6px;
+  border-radius: 6px;
+  line-height: 1.45;
+  border-bottom: 1px solid var(--mh-hairline-subtle);
+}
+.lrv-line:last-child {
+  border-bottom: 0;
+}
+.lrv-line:hover {
+  background: var(--mh-surface-subtle);
 }
 .lrv-ts {
-  opacity: 0.6;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   flex-shrink: 0;
 }
 .lrv-badge {
-  min-width: 56px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 58px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
   text-transform: uppercase;
   font-weight: 600;
   flex-shrink: 0;
+  background: var(--mh-tonal-neutral-bg);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 .lrv-lvl--error .lrv-badge {
-  color: #dc2626;
+  background: var(--mh-tonal-error-bg);
+  color: var(--mh-error-ink);
 }
 .lrv-lvl--warning .lrv-badge {
-  color: #d97706;
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
 }
 .lrv-lvl--info .lrv-badge {
-  color: #0284c7;
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 .lrv-msg {
   word-break: break-word;
@@ -176,6 +233,6 @@ function formatTime(tsMs: number): string {
 .lrv-empty {
   text-align: center;
   padding: 36px 12px;
-  opacity: 0.6;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 </style>

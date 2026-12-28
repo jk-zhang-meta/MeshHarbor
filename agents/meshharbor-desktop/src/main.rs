@@ -264,6 +264,7 @@ fn main() {
             commands::cmd_gpu_users,
             commands::cmd_open_gpu_web,
             commands::cmd_open_vpn_web,
+            commands::cmd_open_meshharbor,
             // Unified Smart Mesh VPN & Proxy (LocalAPI + Rule Evaluator + Admin RBAC).
             commands::cmd_vpn_status,
             commands::cmd_vpn_apply,

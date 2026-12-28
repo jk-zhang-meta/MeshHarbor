@@ -3,7 +3,7 @@
 <template>
   <div class="history-monitor">
     <!-- Header & Summary -->
-    <v-card variant="outlined" class="mb-4">
+    <v-card variant="outlined" class="history-surface-card mb-4">
       <div class="d-flex align-center justify-space-between ga-3 flex-wrap pa-3 px-4">
         <div class="d-flex align-center ga-3 flex-wrap">
           <span class="history-dot" aria-hidden="true" />
@@ -26,7 +26,14 @@
         </div>
 
         <div class="d-flex align-center ga-2 flex-wrap">
-          <v-btn-toggle v-model="viewMode" density="compact" variant="outlined" color="primary" mandatory>
+          <v-btn-toggle
+            v-model="viewMode"
+            density="compact"
+            variant="outlined"
+            color="primary"
+            mandatory
+            class="mh-segmented"
+          >
             <v-btn value="grouped" size="small" prepend-icon="mdi-group">
               {{ t('mh.monitoring.history.viewGrouped') }}
             </v-btn>
@@ -171,8 +178,16 @@
       {{ historyError }}
     </v-alert>
 
+    <v-card v-if="isViewModeSwitching" variant="outlined" class="history-surface-card">
+      <DesktopPageLoadingShell
+        compact
+        :loading-label="viewModeLoadingLabel"
+        test-id="monitoring-history-mode-loading"
+      />
+    </v-card>
+
     <!-- Grouped by target device (GhostDesk default view) -->
-    <v-card v-if="viewMode === 'grouped'" variant="outlined">
+    <v-card v-else-if="renderedViewMode === 'grouped'" variant="outlined" class="history-surface-card">
       <v-progress-linear v-if="showLoadingBar" indeterminate color="primary" />
 
       <div v-if="groupedDevices.length" class="grouped-list">
@@ -299,7 +314,7 @@
     </v-card>
 
     <!-- Flat chronological table view -->
-    <v-card v-else variant="outlined">
+    <v-card v-else variant="outlined" class="history-surface-card">
       <v-progress-linear v-if="showLoadingBar" indeterminate color="primary" />
 
       <v-table v-if="items.length" density="comfortable" class="history-table">
@@ -462,8 +477,9 @@ import {
   type SshGrantActivityItem,
 } from '@/api/monitoring'
 import { useAuthStore } from '@/stores/auth'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import { useDelayedBusy } from '@/composables/useAsyncResource'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import PartyAttributionCell from './PartyAttributionCell.vue'
 
 defineOptions({ name: 'MonitoringHistoryTab' })
@@ -499,6 +515,17 @@ const showLoadingBar = useDelayedBusy(() => loading.value && !items.value.length
 const historyError = ref('')
 
 const viewMode = ref<'grouped' | 'flat'>('grouped')
+const { renderedTab: renderedViewMode, isSwitching: isViewModeSwitching } = useDeferredTab(
+  viewMode,
+  { trackWarm: false },
+)
+const viewModeLoadingLabel = computed(() => {
+  const label =
+    viewMode.value === 'flat'
+      ? t('mh.monitoring.history.viewFlat')
+      : t('mh.monitoring.history.viewGrouped')
+  return String(locale.value).startsWith('zh') ? `正在切换至${label}…` : `Switching to ${label}…`
+})
 const expandedGroups = ref<string[]>([])
 
 const searchQuery = ref('')
@@ -746,13 +773,21 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.history-surface-card {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
+
 .history-dot {
   display: inline-block;
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background: #3b82f6;
-  box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.2);
+  background: rgb(var(--v-theme-primary));
+  box-shadow: 0 0 0 4px rgba(var(--v-theme-primary), 0.2);
 }
 
 .history-filters {
@@ -808,7 +843,8 @@ onMounted(() => {
 }
 
 .mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--mh-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
 }
 
 .history-table :deep(td) {

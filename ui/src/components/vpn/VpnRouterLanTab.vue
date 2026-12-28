@@ -14,8 +14,10 @@
     <!-- Section A: Per-MAC / IP LAN Client Policy -->
     <v-card variant="outlined" class="pa-4">
       <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
-        <div class="d-flex align-center ga-2">
-          <v-icon color="primary">mdi-router-network</v-icon>
+        <div class="d-flex align-center ga-3">
+          <span class="rlt-icon-badge">
+            <v-icon color="primary" size="18">mdi-router-network</v-icon>
+          </span>
           <div>
             <div class="text-subtitle-1 font-weight-semibold">
               {{ t('mh.vpn.routerLan.title') }}
@@ -163,54 +165,56 @@
         </v-col>
       </v-row>
 
-      <v-table v-if="rules.length > 0" density="compact" data-testid="router-lan-rules-table">
-        <thead>
-          <tr>
-            <th>{{ t('mh.vpn.routerLan.colLabel') }}</th>
-            <th>{{ isZh ? '类型' : 'Kind' }}</th>
-            <th>{{ t('mh.vpn.routerLan.colMac') }}</th>
-            <th>{{ t('mh.vpn.routerLan.colIpCidr') }}</th>
-            <th>{{ t('mh.vpn.routerLan.colPolicy') }}</th>
-            <th>{{ t('mh.vpn.routerLan.colEnabled') }}</th>
-            <th class="text-right">{{ t('common.actions') }}</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="(rule, idx) in rules" :key="`${rule.mac}-${idx}`" :data-testid="`router-lan-rule-${idx}`">
-            <td class="text-body-2">{{ rule.label || '—' }}</td>
-            <td>
-              <v-chip size="x-small" variant="outlined">
-                {{ kindLabel(rule.kind) }}
-              </v-chip>
-            </td>
-            <td class="mh-mono text-caption">{{ rule.mac || '—' }}</td>
-            <td class="mh-mono text-caption">{{ rule.ip || '—' }}</td>
-            <td>
-              <v-chip size="x-small" variant="tonal" color="primary">
-                {{ actionLabel(rule.action) }}
-              </v-chip>
-            </td>
-            <td>
-              <v-switch
-                v-model="rule.enabled"
-                color="primary"
-                density="compact"
-                hide-details
-              />
-            </td>
-            <td class="text-right">
-              <v-btn
-                icon="mdi-delete-outline"
-                size="x-small"
-                variant="text"
-                color="error"
-                @click="removeRule(idx)"
-              />
-            </td>
-          </tr>
-        </tbody>
-      </v-table>
-      <div v-else class="text-caption text-medium-emphasis text-center py-4">
+      <div v-if="rules.length > 0" class="rlt-table-wrap">
+        <v-table density="compact" data-testid="router-lan-rules-table">
+          <thead>
+            <tr>
+              <th>{{ t('mh.vpn.routerLan.colLabel') }}</th>
+              <th>{{ isZh ? '类型' : 'Kind' }}</th>
+              <th>{{ t('mh.vpn.routerLan.colMac') }}</th>
+              <th>{{ t('mh.vpn.routerLan.colIpCidr') }}</th>
+              <th>{{ t('mh.vpn.routerLan.colPolicy') }}</th>
+              <th>{{ t('mh.vpn.routerLan.colEnabled') }}</th>
+              <th class="text-right">{{ t('common.actions') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(rule, idx) in rules" :key="`${rule.mac}-${idx}`" :data-testid="`router-lan-rule-${idx}`">
+              <td class="text-body-2">{{ rule.label || '—' }}</td>
+              <td>
+                <v-chip size="x-small" variant="outlined">
+                  {{ kindLabel(rule.kind) }}
+                </v-chip>
+              </td>
+              <td class="mh-mono text-caption">{{ rule.mac || '—' }}</td>
+              <td class="mh-mono text-caption">{{ rule.ip || '—' }}</td>
+              <td>
+                <v-chip size="x-small" variant="tonal" color="primary">
+                  {{ actionLabel(rule.action) }}
+                </v-chip>
+              </td>
+              <td>
+                <v-switch
+                  v-model="rule.enabled"
+                  color="primary"
+                  density="compact"
+                  hide-details
+                />
+              </td>
+              <td class="text-right">
+                <v-btn
+                  icon="mdi-delete-outline"
+                  size="x-small"
+                  variant="text"
+                  color="error"
+                  @click="removeRule(idx)"
+                />
+              </td>
+            </tr>
+          </tbody>
+        </v-table>
+      </div>
+      <div v-else class="rlt-empty text-caption text-medium-emphasis text-center">
         {{ t('mh.vpn.routerLan.emptyRules') }}
       </div>
 
@@ -232,8 +236,10 @@
     <!-- Section B: ShellCrash Read-Only Migration Preview -->
     <v-card variant="outlined" class="pa-4" data-testid="router-shellcrash-card">
       <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
-        <div class="d-flex align-center ga-2">
-          <v-icon color="info">mdi-file-eye-outline</v-icon>
+        <div class="d-flex align-center ga-3">
+          <span class="rlt-icon-badge">
+            <v-icon color="info" size="18">mdi-file-eye-outline</v-icon>
+          </span>
           <div>
             <div class="text-subtitle-1 font-weight-semibold">
               {{ t('mh.vpn.routerLan.shellcrashTitle') }}
@@ -297,7 +303,7 @@
         </v-col>
       </v-row>
 
-      <div v-if="preview" class="pa-3 rounded border" data-testid="router-shellcrash-preview-result">
+      <div v-if="preview" class="rlt-preview-box" data-testid="router-shellcrash-preview-result">
         <div class="d-flex align-center flex-wrap ga-2 mb-2">
           <v-chip size="x-small" variant="tonal" :color="preview.detected === false ? 'default' : 'success'">
             {{
@@ -642,14 +648,47 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.rlt-icon-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-tile-shadow);
+  flex-shrink: 0;
+}
+.rlt-table-wrap {
+  border-radius: 10px;
+  border: 1px solid var(--mh-hairline);
+  overflow: hidden;
+  background: var(--mh-surface);
+}
+.rlt-empty {
+  padding: 20px 16px;
+  border-radius: 10px;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
+}
+.rlt-preview-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-surface-subtle);
+  box-shadow: var(--mh-tile-shadow);
+}
 .router-preview-json {
   max-height: 240px;
   overflow: auto;
   margin: 0;
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: rgba(var(--v-theme-on-surface), 0.04);
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-canvas);
   font-size: 11px;
+  line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
 }

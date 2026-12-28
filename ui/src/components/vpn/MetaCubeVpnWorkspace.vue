@@ -155,10 +155,23 @@
       </v-tabs>
     </div>
 
+    <!-- Frame-1 instant loading shell while deferring first mount of heavy primary tab -->
+    <DesktopPageLoadingShell
+      v-if="isTabSwitching"
+      compact
+      :loading-label="switchingTabLabel"
+      test-id="mcw-tab-loading-shell"
+    />
+
     <!-- ═══════════════════════════════════════════════════════════════════════
          TAB 1: OVERVIEW — 3-ROW APPLE-NATIVE + CLASH-VERGE-REV BENTO DASHBOARD
     ═══════════════════════════════════════════════════════════════════════ -->
-    <div v-if="tab === 'overview'" class="d-flex flex-column ga-4" data-testid="mcw-panel-overview">
+    <div
+      v-if="isTabWarm('overview')"
+      v-show="!isTabSwitching && renderedTab === 'overview'"
+      class="d-flex flex-column ga-4"
+      data-testid="mcw-panel-overview"
+    >
       <!-- ROW 1: Current Proxy & Quick Selector | Gateway Mode, Template & Local Proxy -->
       <div class="mcw-grid-2">
         <!-- Card 1: Current Active Proxy & Inline Quick Switcher -->
@@ -485,7 +498,12 @@
     <!-- ═══════════════════════════════════════════════════════════════════════
          TAB 2: PROXIES — NODES + SUBSCRIPTIONS & PROFILES (2-WAY SUB-SWITCH)
     ═══════════════════════════════════════════════════════════════════════ -->
-    <div v-else-if="tab === 'proxies'" class="d-flex flex-column ga-3" data-testid="mcw-panel-proxies">
+    <div
+      v-if="isTabWarm('proxies')"
+      v-show="!isTabSwitching && renderedTab === 'proxies'"
+      class="d-flex flex-column ga-3"
+      data-testid="mcw-panel-proxies"
+    >
       <div class="mcw-subbar">
         <v-btn-toggle
           v-if="capabilities.canManageProfiles"
@@ -522,20 +540,42 @@
         </div>
       </div>
 
-      <ProxyVirtualGrid
-        v-if="proxiesSubTab === 'nodes' || !capabilities.canManageProfiles"
-        :groups="snapshot.groups"
-        :nodes="snapshot.nodes"
-        :probing-group="probingGroup"
-        :probing-all="probingAll"
-        :allow-probe="capabilities.canProbe"
-        @select-node="onSelectNode"
-        @probe-group="onProbeGroup"
-        @probe-all="onProbeAllGroups"
+      <DesktopPageLoadingShell
+        v-if="isProxiesSubSwitching"
+        compact
+        :loading-label="switchingProxiesSubLabel"
+        test-id="mcw-proxies-subtab-loading-shell"
       />
 
+      <div
+        v-if="isProxiesSubWarm('nodes') || !capabilities.canManageProfiles"
+        v-show="!isProxiesSubSwitching && (renderedProxiesSubTab === 'nodes' || !capabilities.canManageProfiles)"
+      >
+        <DesktopPageLoadingShell
+          v-if="loading && snapshot.groups.length === 0"
+          compact
+          :loading-label="isZh ? '正在加载代理节点…' : 'Loading proxy nodes…'"
+          test-id="mcw-proxies-loading-shell"
+        />
+        <ProxyVirtualGrid
+          v-else
+          :groups="snapshot.groups"
+          :nodes="snapshot.nodes"
+          :probing-group="probingGroup"
+          :probing-all="probingAll"
+          :allow-probe="capabilities.canProbe"
+          @select-node="onSelectNode"
+          @probe-group="onProbeGroup"
+          @probe-all="onProbeAllGroups"
+        />
+      </div>
+
       <!-- Sub-panel: Subscriptions & Profiles + YAML Override Editor -->
-      <div v-else class="d-flex flex-column ga-3" data-testid="mcw-panel-profiles">
+      <div
+        v-if="capabilities.canManageProfiles && !isProxiesSubSwitching && renderedProxiesSubTab === 'profiles'"
+        class="d-flex flex-column ga-3"
+        data-testid="mcw-panel-profiles"
+      >
         <v-card variant="outlined" rounded="lg" class="pa-4">
           <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
             <div>
@@ -683,7 +723,12 @@
     <!-- ═══════════════════════════════════════════════════════════════════════
          TAB 3: ROUTING — SINGLE FLAT SEGMENTED BAR (RULES | RULE SETS | APP ROUTING)
     ═══════════════════════════════════════════════════════════════════════ -->
-    <div v-else-if="tab === 'routing'" class="d-flex flex-column ga-3" data-testid="mcw-panel-routing">
+    <div
+      v-if="(capabilities.canViewRules || capabilities.canAppRules) && isTabWarm('routing')"
+      v-show="!isTabSwitching && renderedTab === 'routing'"
+      class="d-flex flex-column ga-3"
+      data-testid="mcw-panel-routing"
+    >
       <div v-if="capabilities.canViewRules || capabilities.canAppRules" class="mcw-subbar">
         <v-btn-toggle
           v-model="routingSubTab"
@@ -710,9 +755,16 @@
         </v-btn-toggle>
       </div>
 
+      <DesktopPageLoadingShell
+        v-if="isRoutingSubSwitching"
+        compact
+        :loading-label="switchingRoutingSubLabel"
+        test-id="mcw-routing-subtab-loading-shell"
+      />
+
       <VpnRulesPanel
-        v-if="capabilities.canViewRules && (routingSubTab === 'rules' || routingSubTab === 'providers')"
-        :external-mode="routingSubTab === 'providers' ? 'providers' : 'rules'"
+        v-else-if="capabilities.canViewRules && (renderedRoutingSubTab === 'rules' || renderedRoutingSubTab === 'providers')"
+        :external-mode="renderedRoutingSubTab === 'providers' ? 'providers' : 'rules'"
         :active-rules="snapshot.active_rules ?? []"
         :custom-rules="snapshot.custom_rules ?? []"
         :rule-providers="snapshot.rule_providers ?? []"
@@ -739,7 +791,10 @@
     </div>
 
     <!-- OPTIONAL REMOTE SUPER-ADMIN GAME BOOST TAB (Desktop uses standalone /game-boost sidebar route) -->
-    <div v-else-if="tab === 'game-boost' && showGameBoostTab" data-testid="mcw-panel-game-boost">
+    <div
+      v-if="!isTabSwitching && renderedTab === 'game-boost' && showGameBoostTab"
+      data-testid="mcw-panel-game-boost"
+    >
       <VpnGameBoostTab
         :device-scope-key="gameBoostDeviceScopeKey"
         :is-remote="isRemote"
@@ -753,7 +808,11 @@
     <!-- ═══════════════════════════════════════════════════════════════════════
          TAB 4: ACTIVITY — LIVE CONNECTIONS + LOGS (2-WAY SUB-SWITCH)
     ═══════════════════════════════════════════════════════════════════════ -->
-    <div v-else-if="tab === 'activity' && (capabilities.canViewConnections || capabilities.canViewLogs)" class="d-flex flex-column ga-3" data-testid="mcw-panel-activity">
+    <div
+      v-if="!isTabSwitching && renderedTab === 'activity' && (capabilities.canViewConnections || capabilities.canViewLogs)"
+      class="d-flex flex-column ga-3"
+      data-testid="mcw-panel-activity"
+    >
       <div v-if="capabilities.canViewConnections && capabilities.canViewLogs" class="mcw-subbar">
         <v-btn-toggle
           v-model="activitySubTab"
@@ -774,7 +833,14 @@
         </v-btn-toggle>
       </div>
 
-      <div v-if="capabilities.canViewConnections && activitySubTab === 'connections'" data-testid="mcw-panel-connections">
+      <DesktopPageLoadingShell
+        v-if="isActivitySubSwitching"
+        compact
+        :loading-label="switchingActivitySubLabel"
+        test-id="mcw-activity-subtab-loading-shell"
+      />
+
+      <div v-else-if="capabilities.canViewConnections && renderedActivitySubTab === 'connections'" data-testid="mcw-panel-connections">
         <ConnectionsVirtualTable
           :connections="connections"
           @close-one="closeConn"
@@ -790,7 +856,12 @@
     <!-- ═══════════════════════════════════════════════════════════════════════
          TAB 5: SETTINGS — GROUPED SETTINGS + LAN SHARING + TROUBLESHOOTING
     ═══════════════════════════════════════════════════════════════════════ -->
-    <div v-else class="d-flex flex-column ga-4" data-testid="mcw-panel-settings-root">
+    <div
+      v-if="isTabWarm('settings')"
+      v-show="!isTabSwitching && renderedTab === 'settings'"
+      class="d-flex flex-column ga-4"
+      data-testid="mcw-panel-settings-root"
+    >
       <VpnSettingsPanel
         v-if="capabilities.canEditSettings"
         :snapshot="snapshot"
@@ -876,7 +947,7 @@
 import { computed, onActivated, onDeactivated, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { fetchSwr, getCachedResource, setCachedResource } from '@/composables/useAsyncResource'
-import { scheduleAfterPaint } from '@/composables/useKeepAliveState'
+import { scheduleAfterPaint, useDeferredTab } from '@/composables/useKeepAliveState'
 import {
   DEFAULT_GAME_BOOST_PRESETS,
   getPlatformAdapter,
@@ -900,6 +971,7 @@ import { vpnLatencyTier } from '@/utils/latencyTone'
 import { useAuthStore } from '@/stores/auth'
 import { usePlatformStore } from '@/stores/platform'
 import SfIcon from '@/components/common/SfIcon.vue'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import ProxyVirtualGrid from './ProxyVirtualGrid.vue'
 import TrafficSparkCanvas from './TrafficSparkCanvas.vue'
 import ConnectionsVirtualTable from './ConnectionsVirtualTable.vue'
@@ -978,6 +1050,70 @@ const tab = ref<'overview' | 'proxies' | 'routing' | 'game-boost' | 'activity' |
 const proxiesSubTab = ref<'nodes' | 'profiles'>('nodes')
 const routingSubTab = ref<'rules' | 'providers' | 'app-rules'>('rules')
 const activitySubTab = ref<'connections' | 'logs'>('connections')
+
+const {
+  renderedTab,
+  isSwitching: isTabSwitching,
+  isWarm: isTabWarm,
+  resetWarm: resetWarmTabs,
+} = useDeferredTab(tab)
+const {
+  renderedTab: renderedProxiesSubTab,
+  isSwitching: isProxiesSubSwitching,
+  isWarm: isProxiesSubWarm,
+  resetWarm: resetWarmProxiesSubTabs,
+} = useDeferredTab(proxiesSubTab)
+const {
+  renderedTab: renderedRoutingSubTab,
+  isSwitching: isRoutingSubSwitching,
+  resetWarm: resetWarmRoutingSubTabs,
+} = useDeferredTab(routingSubTab, { trackWarm: false })
+const {
+  renderedTab: renderedActivitySubTab,
+  isSwitching: isActivitySubSwitching,
+  resetWarm: resetWarmActivitySubTabs,
+} = useDeferredTab(activitySubTab, { trackWarm: false })
+
+const switchingTabLabel = computed(() => {
+  switch (tab.value) {
+    case 'overview':
+      return isZh.value ? '正在打开概览…' : 'Opening Overview…'
+    case 'proxies':
+      return isZh.value ? '正在加载代理节点…' : 'Loading Proxies…'
+    case 'routing':
+      return isZh.value ? '正在加载分流规则…' : 'Loading Routing…'
+    case 'game-boost':
+      return isZh.value ? '正在加载游戏加速…' : 'Loading Game Boost…'
+    case 'activity':
+      return isZh.value ? '正在加载活动监控…' : 'Loading Activity…'
+    case 'settings':
+      return isZh.value ? '正在加载设置…' : 'Loading Settings…'
+    default:
+      return isZh.value ? '正在加载…' : 'Loading…'
+  }
+})
+
+const switchingProxiesSubLabel = computed(() =>
+  proxiesSubTab.value === 'profiles'
+    ? (isZh.value ? '正在加载订阅与配置…' : 'Loading Subscriptions & Profiles…')
+    : (isZh.value ? '正在加载代理节点…' : 'Loading proxy nodes…'),
+)
+
+const switchingRoutingSubLabel = computed(() => {
+  if (routingSubTab.value === 'providers') {
+    return isZh.value ? '正在加载规则集…' : 'Loading Rule Sets…'
+  }
+  if (routingSubTab.value === 'app-rules') {
+    return isZh.value ? '正在加载应用分流…' : 'Loading App Routing…'
+  }
+  return isZh.value ? '正在加载分流规则…' : 'Loading Rules…'
+})
+
+const switchingActivitySubLabel = computed(() =>
+  activitySubTab.value === 'logs'
+    ? (isZh.value ? '正在加载运行日志…' : 'Loading Logs…')
+    : (isZh.value ? '正在加载活跃连接…' : 'Loading Connections…'),
+)
 const busyAction = ref<'starting' | 'stopping' | 'switching' | null>(null)
 const initialResolved = ref(false)
 const loading = ref(false)
@@ -1510,6 +1646,10 @@ function resetScopeForKey(nextScopeKey: string, modeChanged: boolean) {
     logs.value = []
     tab.value = 'overview'
   }
+  resetWarmTabs(tab.value)
+  resetWarmProxiesSubTabs(proxiesSubTab.value)
+  resetWarmRoutingSubTabs(routingSubTab.value)
+  resetWarmActivitySubTabs(activitySubTab.value)
 }
 
 function readExplicitCommandRevision(
@@ -2764,44 +2904,50 @@ onUnmounted(() => {
   gap: 10px;
 }
 .mcw-title-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-on-surface), 0.045);
+  background: var(--mh-surface-subtle);
   border: 1px solid var(--mh-hairline);
-  color: rgba(var(--v-theme-on-surface), 0.78);
+  box-shadow: var(--mh-tile-shadow);
+  color: rgba(var(--v-theme-on-surface), 0.8);
   flex-shrink: 0;
 }
 .mcw-page-title {
   font-size: 1.2rem;
-  font-weight: 700;
-  letter-spacing: -0.015em;
+  font-weight: 600;
+  letter-spacing: -0.018em;
 }
 .mcw-status-pill {
   font-size: 0.74rem;
   font-weight: 600;
   padding: 3px 10px;
   border-radius: 999px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-tonal-neutral-bg);
+  border: 1px solid var(--mh-hairline-subtle);
 }
 .mcw-status-pill--on {
-  background: rgba(var(--v-theme-success), 0.14);
-  color: rgb(var(--v-theme-success));
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
+  border-color: rgba(var(--v-theme-success), 0.22);
 }
 .mcw-status-pill--warn {
-  background: rgba(var(--v-theme-warning), 0.15);
-  color: rgb(var(--v-theme-warning));
+  background: var(--mh-tonal-warning-bg);
+  color: var(--mh-warning-ink);
+  border-color: rgba(var(--v-theme-warning), 0.24);
 }
 .mcw-state-note {
   display: flex;
   align-items: flex-start;
+  gap: 4px;
   line-height: 1.45;
-  padding: 7px 11px;
-  border-radius: 9px;
-  background: rgba(var(--v-theme-on-surface), 0.04);
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
 }
 .mcw-subbar {
   display: flex;
@@ -2811,14 +2957,15 @@ onUnmounted(() => {
   gap: 10px;
 }
 .mcw-tabs-wrap {
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.18));
+  border-bottom: 1px solid var(--mh-hairline);
 }
 .mcw-tab-badge {
   margin-left: 6px;
   font-size: 11px;
+  font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-tonal-neutral-bg);
 }
 .mcw-grid-2 {
   display: grid;
@@ -2834,12 +2981,13 @@ onUnmounted(() => {
   min-width: 0;
   padding: 16px 18px;
   border-radius: 14px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
-  transition: border-color 180ms ease-out;
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
+  transition: border-color 180ms ease-out, box-shadow 180ms ease-out;
 }
 .mcw-bento-card--active {
-  border-color: rgba(var(--v-theme-success), 0.36);
+  border-color: rgba(var(--v-theme-success), 0.34);
 }
 .mcw-card-head {
   display: flex;
@@ -2852,11 +3000,13 @@ onUnmounted(() => {
 .mcw-card-title {
   font-size: 0.92rem;
   font-weight: 600;
+  letter-spacing: -0.008em;
   margin: 0;
 }
 .mcw-hero-node {
   font-size: 1.05rem;
   font-weight: 600;
+  letter-spacing: -0.012em;
   max-width: 100%;
 }
 .mcw-rtt-pill {
@@ -2866,20 +3016,20 @@ onUnmounted(() => {
   border-radius: 999px;
 }
 .mcw-rtt--good {
-  color: rgb(var(--v-theme-success));
-  background: rgba(var(--v-theme-success), 0.14);
+  color: var(--mh-success-ink);
+  background: var(--mh-tonal-success-bg);
 }
 .mcw-rtt--mid {
-  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
-  background: rgba(var(--v-theme-info), 0.13);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
 }
 .mcw-rtt--warn {
-  color: rgb(var(--v-theme-warning));
-  background: rgba(var(--v-theme-warning), 0.14);
+  color: var(--mh-warning-ink);
+  background: var(--mh-tonal-warning-bg);
 }
 .mcw-rtt--bad {
-  color: rgb(var(--v-theme-error));
-  background: rgba(var(--v-theme-error), 0.14);
+  color: var(--mh-error-ink);
+  background: var(--mh-tonal-error-bg);
 }
 .mcw-quick-grid {
   display: grid;
@@ -2897,14 +3047,14 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 10px;
   padding-top: 10px;
-  border-top: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  border-top: 1px solid var(--mh-hairline);
 }
 .mcw-runtime-rows {
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding-top: 10px;
-  border-top: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  border-top: 1px solid var(--mh-hairline);
 }
 .mcw-runtime-row {
   display: flex;
@@ -2915,20 +3065,22 @@ onUnmounted(() => {
 }
 .mcw-runtime-key {
   font-size: 0.78rem;
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 .mcw-proxy-code {
   font-size: 0.76rem;
   padding: 2px 8px;
   border-radius: 6px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
 }
 .mcw-subtle-tag {
   font-size: 0.74rem;
-  padding: 2px 8px;
+  font-weight: 600;
+  padding: 2px 9px;
   border-radius: 999px;
-  background: rgba(var(--v-theme-primary), 0.12);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 .mcw-kpi-grid {
   display: grid;
@@ -2948,13 +3100,14 @@ onUnmounted(() => {
 .mcw-kpi-tile {
   padding: 10px 12px;
   border-radius: 10px;
-  background: rgba(var(--v-theme-on-surface), 0.032);
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.16));
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-tile-shadow);
   min-width: 0;
 }
 .mcw-kpi-label {
   font-size: 0.72rem;
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   margin-bottom: 3px;
 }
 .mcw-kpi-val {
@@ -2978,7 +3131,7 @@ onUnmounted(() => {
 .mcw-site-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
 }
 @media (max-width: 820px) {
   .mcw-site-grid {
@@ -2994,28 +3147,48 @@ onUnmounted(() => {
   min-height: 76px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.18));
-  background: rgba(var(--v-theme-on-surface), 0.03);
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
   cursor: pointer;
   text-align: left;
   color: inherit;
-  transition: border-color 150ms ease, background 150ms ease;
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
 }
 .mcw-site-tile:hover {
-  border-color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.06);
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tile-hover);
+  box-shadow: var(--mh-card-shadow-hover);
 }
 .mcw-site-rtt {
-  font-size: 0.76rem;
+  font-size: 0.75rem;
   font-weight: 600;
   padding: 1px 7px;
   border-radius: 999px;
+  background: var(--mh-tonal-neutral-bg);
+}
+.mcw-site-rtt.mcw-rtt--good {
+  color: var(--mh-success-ink);
+  background: var(--mh-tonal-success-bg);
+}
+.mcw-site-rtt.mcw-rtt--mid {
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
+}
+.mcw-site-rtt.mcw-rtt--warn {
+  color: var(--mh-warning-ink);
+  background: var(--mh-tonal-warning-bg);
+}
+.mcw-site-rtt.mcw-rtt--bad {
+  color: var(--mh-error-ink);
+  background: var(--mh-tonal-error-bg);
 }
 .mcw-exit-geo-box {
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.18));
-  background: rgba(var(--v-theme-on-surface), 0.03);
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-surface-subtle);
+  box-shadow: var(--mh-tile-shadow);
 }
 .mcw-exit-geo-rows {
   display: flex;
@@ -3037,8 +3210,13 @@ onUnmounted(() => {
   gap: 8px;
   padding: 10px 14px;
   border-radius: 12px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.2));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
+}
+.mcw-diag-details {
+  padding-top: 10px;
+  border-top: 1px solid var(--mh-hairline);
 }
 .mcw-diag-details summary {
   cursor: pointer;

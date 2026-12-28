@@ -53,7 +53,7 @@
       <v-divider />
 
       <!-- Desktop Local Device & Account Card (replaces Web Organization Switcher) -->
-      <v-list v-if="!railActive && isDesktopLocalNav" density="compact">
+      <v-list v-if="!railActive && isDesktopLocalNav" density="compact" class="nav-device-header-list">
         <DesktopNavItem
           to="/onboarding"
           :title="desktopCtx.deviceName.value"
@@ -64,7 +64,7 @@
       </v-list>
 
       <!-- Organization switcher: plain title when only 1 org; dropdown switcher when > 1 orgs exist. -->
-      <v-list v-else-if="!railActive" density="compact">
+      <v-list v-else-if="!railActive" density="compact" class="nav-org-switcher-list">
         <v-menu
           v-if="tenantStore.tenants.length > 1"
           @update:model-value="(open: boolean) => open && orgBadges.fetchSummary()"
@@ -327,7 +327,7 @@
     <!-- FR-125 — the remote viewer on a phone held sideways takes the whole
          page; its own pull-tab brings its toolbar back, and leaving the mode
          (or the page) brings this bar back. -->
-    <v-app-bar v-if="!embedChromeHidden" density="compact" flat :model-value="!immersiveViewer">
+    <v-app-bar v-if="!embedChromeHidden" density="compact" flat class="app-topbar" :model-value="!immersiveViewer">
       <template #prepend>
         <v-badge
           v-if="mobile"
@@ -1085,27 +1085,103 @@ onUnmounted(() => {
   width: 5px;
   cursor: col-resize;
   z-index: 10;
+  transition: background-color 140ms ease-out;
 }
 .nav-resize-handle:hover {
-  background: rgba(var(--v-theme-primary), 0.25);
+  background: rgba(var(--v-theme-primary), 0.28);
+}
+
+.nav-device-header-list,
+.nav-org-switcher-list {
+  padding: 8px 10px !important;
+}
+
+.nav-org-switcher-list :deep(.v-list-item) {
+  min-height: 36px !important;
+  border-radius: 9px !important;
+  background: var(--mh-tile-bg);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-tile-shadow);
+  transition:
+    background-color 140ms ease-out,
+    border-color 140ms ease-out,
+    box-shadow 140ms ease-out;
+}
+
+.nav-org-switcher-list :deep(.v-list-item:hover) {
+  background: var(--mh-tile-hover);
+  border-color: var(--mh-border-strong);
 }
 
 .nav-section-header {
   font-size: 11px !important;
-  font-weight: 700 !important;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  min-height: 24px !important;
-  height: 24px !important;
-  padding-top: 4px !important;
-  padding-bottom: 2px !important;
-  color: rgba(var(--v-theme-on-surface), 0.54) !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.012em;
+  text-transform: none !important;
+  line-height: 1.25 !important;
+  min-height: 22px !important;
+  height: auto !important;
+  padding: 8px 10px 3px !important;
+  color: rgba(var(--v-theme-on-surface), 0.5) !important;
+}
+
+.nav-main-list > .nav-section-header:first-child,
+.nav-secondary-list > .nav-section-header:first-child {
+  padding-top: 3px !important;
 }
 
 .nav-main-list,
 .nav-secondary-list {
   padding-top: 4px !important;
-  padding-bottom: 4px !important;
+  padding-bottom: 6px !important;
+}
+
+.nav-main-list :deep(.v-divider),
+.nav-secondary-list :deep(.v-divider) {
+  border-color: var(--mh-hairline-subtle) !important;
+  margin-inline: 8px;
+}
+
+.app-topbar :deep(.v-toolbar__prepend) {
+  padding-inline-start: 4px;
+}
+
+.app-topbar :deep(.v-toolbar__append) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline-end: 8px;
+}
+
+.app-topbar :deep(.v-btn--icon),
+.app-topbar :deep(.v-app-bar-nav-icon) {
+  width: 30px !important;
+  height: 30px !important;
+  border-radius: var(--mh-radius-sm) !important;
+  border: 1px solid transparent;
+  color: rgba(var(--v-theme-on-surface), 0.78);
+  transition:
+    background-color 140ms ease-out,
+    border-color 140ms ease-out,
+    color 140ms ease-out;
+}
+
+.app-topbar :deep(.v-btn--icon > .v-btn__overlay),
+.app-topbar :deep(.v-app-bar-nav-icon > .v-btn__overlay) {
+  opacity: 0 !important;
+}
+
+.app-topbar :deep(.v-btn--icon:hover),
+.app-topbar :deep(.v-app-bar-nav-icon:hover) {
+  background: var(--mh-tonal-neutral-bg) !important;
+  border-color: var(--mh-hairline-subtle);
+  color: rgb(var(--v-theme-on-surface));
+}
+
+.app-topbar :deep(.v-btn--icon[aria-expanded='true']) {
+  background: var(--mh-tonal-primary-bg) !important;
+  border-color: rgba(var(--v-theme-primary), 0.24);
+  color: var(--mh-primary-ink);
 }
 
 .app-layout-root :deep(.v-application__wrap) {
@@ -1150,5 +1226,14 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-resize-handle,
+  .nav-org-switcher-list :deep(.v-list-item),
+  .app-topbar :deep(.v-btn--icon),
+  .app-topbar :deep(.v-app-bar-nav-icon) {
+    transition: none;
+  }
 }
 </style>

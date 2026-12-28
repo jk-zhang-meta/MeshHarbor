@@ -576,8 +576,9 @@ onBeforeUnmount(clearEvalTimer)
 <style scoped>
 .vrp-shell {
   border-radius: 14px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   overflow: hidden;
 }
 .vrp-header {
@@ -587,12 +588,16 @@ onBeforeUnmount(clearEvalTimer)
   flex-wrap: wrap;
   gap: 10px;
   padding: 12px 16px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.16));
+  border-bottom: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
 }
 .vrp-count {
   margin-left: 6px;
   font-size: 11px;
-  opacity: 0.72;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--mh-tonal-neutral-bg);
 }
 .vrp-toolbar {
   display: grid;
@@ -606,17 +611,18 @@ onBeforeUnmount(clearEvalTimer)
   flex-wrap: wrap;
   gap: 8px;
   margin: 0 16px 12px;
-  padding: 8px 12px;
+  padding: 9px 12px;
   border-radius: 10px;
-  background: rgba(var(--v-theme-primary), 0.08);
+  background: var(--mh-tonal-primary-bg);
   border: 1px solid rgba(var(--v-theme-primary), 0.24);
 }
 .vrp-add-drawer {
   margin: 0 16px 12px;
-  padding: 12px;
+  padding: 12px 14px;
   border-radius: 10px;
-  background: rgba(var(--v-theme-surface-variant), 0.28);
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.2));
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-border-strong);
+  box-shadow: var(--mh-tile-shadow);
 }
 .vrp-add-grid {
   display: grid;
@@ -634,48 +640,49 @@ onBeforeUnmount(clearEvalTimer)
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 6px;
-  background: rgba(var(--v-theme-on-surface), 0.07);
+  background: var(--mh-tonal-neutral-bg);
+  border: 1px solid var(--mh-hairline-subtle);
 }
 .vrp-flag {
-  font-size: 10px;
+  font-size: 10.5px;
   padding: 1px 6px;
-  border-radius: 4px;
-  background: rgba(var(--v-theme-on-surface), 0.08);
-  opacity: 0.75;
+  border-radius: 5px;
+  background: var(--mh-tonal-neutral-bg);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 .vrp-custom-tag {
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: rgba(var(--v-theme-primary), 0.14);
-  color: rgb(var(--v-theme-primary));
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 .vrp-target-pill {
   display: inline-block;
   font-size: 11px;
   font-weight: 600;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
 }
 .vrp-target-pill--direct {
-  background: rgba(16, 185, 129, 0.14);
-  color: #10b981;
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
 }
 .vrp-target-pill--reject {
-  background: rgba(239, 68, 68, 0.14);
-  color: #ef4444;
+  background: var(--mh-tonal-error-bg);
+  color: var(--mh-error-ink);
 }
 .vrp-target-pill--proxy {
-  background: rgba(var(--v-theme-primary), 0.14);
-  color: rgb(var(--v-theme-primary));
+  background: var(--mh-tonal-primary-bg);
+  color: var(--mh-primary-ink);
 }
 .vrp-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 10px 16px;
-  border-top: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  border-top: 1px solid var(--mh-hairline);
 }
 .vrp-providers-toolbar {
   display: flex;
@@ -684,22 +691,26 @@ onBeforeUnmount(clearEvalTimer)
   flex-wrap: wrap;
   gap: 10px;
   padding: 12px 16px;
+  border-bottom: 1px solid var(--mh-hairline);
 }
 .vrp-providers-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
   gap: 10px;
-  padding: 0 16px 16px;
+  padding: 14px 16px 16px;
+  background: var(--mh-canvas);
 }
 .vrp-provider-card {
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.2));
-  background: rgba(var(--v-theme-on-surface), 0.024);
-  transition: border-color 140ms ease, background 140ms ease;
+  border: 1px solid var(--mh-border-strong);
+  background: var(--mh-tile-bg);
+  box-shadow: var(--mh-tile-shadow);
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 .vrp-provider-card:hover {
-  border-color: rgba(var(--v-theme-primary), 0.35);
-  background: rgba(var(--v-theme-primary), 0.03);
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tile-hover);
+  box-shadow: var(--mh-card-shadow-hover);
 }
 </style>

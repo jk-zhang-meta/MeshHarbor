@@ -30,10 +30,10 @@
     <component :is="SuperAdminScopeBar" v-if="showSuperAdminScopeBar" />
 
     <v-tabs
-      :model-value="activeTab"
+      :model-value="tabSource"
       color="primary"
       density="comfortable"
-      class="mb-4"
+      class="network-tabs mb-4"
       data-testid="network-tabs"
     >
       <v-tab
@@ -70,16 +70,25 @@
       </v-tab>
     </v-tabs>
 
+    <v-card v-if="isTabSwitching" variant="outlined" class="network-surface-card">
+      <DesktopPageLoadingShell
+        compact
+        :loading-label="tabLoadingLabel"
+        test-id="network-tab-loading"
+      />
+    </v-card>
+
     <!-- Tab 1: Topology & Zones -->
-    <template v-if="activeTab === 'network-servers'">
+    <template v-else-if="renderedTab === 'network-servers'">
       <div v-if="isAdmin" class="mb-4">
         <v-btn-toggle
-          :model-value="topologySub"
+          :model-value="topologySubSource"
           mandatory
           density="compact"
           variant="outlined"
           color="primary"
           divided
+          class="mh-segmented"
           data-testid="network-topology-subtabs"
           @update:model-value="setTopologySub"
         >
@@ -100,12 +109,19 @@
         </v-btn-toggle>
       </div>
 
+      <v-card v-if="isTopologySubSwitching" variant="outlined" class="network-surface-card">
+        <DesktopPageLoadingShell
+          compact
+          :loading-label="topologySubLoadingLabel"
+          test-id="network-topology-sub-loading"
+        />
+      </v-card>
       <ServerTopologySection
-        v-if="topologySub === 'topology' || !isAdmin"
+        v-else-if="renderedTopologySub === 'topology' || !isAdmin"
         :tenant-id="tenantId"
         @open-zones="setTopologySub('zones')"
       />
-      <div v-else-if="topologySub === 'zones'" class="network-subtab-flush">
+      <div v-else-if="renderedTopologySub === 'zones'" class="network-subtab-flush">
         <NetworkZonesSection :tenant-id="tenantId" />
       </div>
       <div v-else class="network-subtab-flush">
@@ -114,7 +130,7 @@
     </template>
 
     <!-- Tab 2: Routing & DNS -->
-    <v-row v-else-if="activeTab === 'network-routing'">
+    <v-row v-else-if="renderedTab === 'network-routing'">
       <v-col cols="12" lg="7">
         <OverlaySubnetRoutesSection :tenant-id="tenantId" />
       </v-col>
@@ -124,18 +140,19 @@
     </v-row>
 
     <!-- Tab 3: Access Rules -->
-    <AclSection v-else-if="activeTab === 'network-acl'" :tenant-id="tenantId" />
+    <AclSection v-else-if="renderedTab === 'network-acl'" :tenant-id="tenantId" />
 
     <!-- Tab 4: Advanced -->
-    <template v-else-if="activeTab === 'network-advanced'">
+    <template v-else-if="renderedTab === 'network-advanced'">
       <div class="mb-4">
         <v-btn-toggle
-          :model-value="advancedSub"
+          :model-value="advancedSubSource"
           mandatory
           density="compact"
           variant="outlined"
           color="primary"
           divided
+          class="mh-segmented"
           data-testid="network-advanced-subtabs"
           @update:model-value="setAdvancedSub"
         >
@@ -158,9 +175,15 @@
         </v-btn-toggle>
       </div>
 
-      <v-card>
+      <v-card variant="outlined" class="network-surface-card">
         <v-card-text>
-          <ManagedForwardSection v-if="advancedSub === 'forwards'" :tenant-id="tenantId" />
+          <DesktopPageLoadingShell
+            v-if="isAdvancedSubSwitching"
+            compact
+            :loading-label="advancedSubLoadingLabel"
+            test-id="network-advanced-sub-loading"
+          />
+          <ManagedForwardSection v-else-if="renderedAdvancedSub === 'forwards'" :tenant-id="tenantId" />
           <NetInventorySection v-else :tenant-id="tenantId" />
         </v-card-text>
       </v-card>
@@ -173,8 +196,10 @@ import { computed, defineAsyncComponent, onActivated, onMounted, ref, watch } fr
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { isSuperAdminBuildEnabled } from '@/platform'
+import { useDeferredTab } from '@/composables/useKeepAliveState'
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import ServerTopologySection from '@/components/admin/ServerTopologySection.vue'
 import NetworkZonesSection from '@/components/admin/NetworkZonesSection.vue'
 import PeerRelaysSection from '@/components/admin/PeerRelaysSection.vue'
@@ -189,7 +214,7 @@ type AdvancedSub = 'forwards' | 'inventory'
 
 defineOptions({ name: 'NetworkPanel' })
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
@@ -197,6 +222,25 @@ const tenantStore = useTenantStore()
 
 const tenantId = computed(() => String(route.params.tenantId || tenantStore.current?.id || ''))
 const activeTab = computed(() => String(route.name || 'network-servers'))
+const tabSource = ref<string>(activeTab.value)
+watch(
+  activeTab,
+  (next) => {
+    tabSource.value = next
+  },
+  { flush: 'sync' },
+)
+const { renderedTab, isSwitching: isTabSwitching } = useDeferredTab(tabSource, {
+  trackWarm: false,
+})
+const formatLoadingLabel = (label: string) =>
+  String(locale.value).startsWith('zh') ? `正在加载${label}…` : `Loading ${label}…`
+const tabLoadingLabel = computed(() => {
+  if (tabSource.value === 'network-routing') return formatLoadingLabel(t('mh.network.tabs.routingDns'))
+  if (tabSource.value === 'network-acl') return formatLoadingLabel(t('mh.network.tabs.accessRules'))
+  if (tabSource.value === 'network-advanced') return formatLoadingLabel(t('mh.network.tabs.advanced'))
+  return formatLoadingLabel(t('mh.network.tabs.topologyZones'))
+})
 // Platform-infra sub-tabs (`Network Zones`, `Peer Relays`) are strictly Super-Admin only.
 const isAdmin = computed(() => authStore.isSuperAdminWorkspace)
 const showSuperAdminScopeBar = computed(
@@ -265,13 +309,52 @@ const topologySub = computed<TopologySub>(() => {
   return 'topology'
 })
 
+const topologySubSource = ref<TopologySub>(topologySub.value)
+watch(
+  topologySub,
+  (next) => {
+    topologySubSource.value = next
+  },
+  { flush: 'sync' },
+)
+const { renderedTab: renderedTopologySub, isSwitching: isTopologySubSwitching } = useDeferredTab(
+  topologySubSource,
+  { trackWarm: false },
+)
+const topologySubLoadingLabel = computed(() => {
+  if (topologySubSource.value === 'zones') return formatLoadingLabel(t('mh.network.sub.zones'))
+  if (topologySubSource.value === 'relays') return formatLoadingLabel(t('mh.network.sub.peerRelays'))
+  return formatLoadingLabel(t('mh.network.sub.topology'))
+})
+
 const advancedSub = computed<AdvancedSub>(() =>
   route.query.sub === 'inventory' ? 'inventory' : 'forwards',
+)
+
+const advancedSubSource = ref<AdvancedSub>(advancedSub.value)
+watch(
+  advancedSub,
+  (next) => {
+    advancedSubSource.value = next
+  },
+  { flush: 'sync' },
+)
+const { renderedTab: renderedAdvancedSub, isSwitching: isAdvancedSubSwitching } = useDeferredTab(
+  advancedSubSource,
+  { trackWarm: false },
+)
+const advancedSubLoadingLabel = computed(() =>
+  formatLoadingLabel(
+    advancedSubSource.value === 'inventory'
+      ? t('mh.network.sub.inventory')
+      : t('mh.network.sub.forwards'),
+  ),
 )
 
 function setTopologySub(next: unknown) {
   const sub: TopologySub =
     isAdmin.value && (next === 'zones' || next === 'relays') ? next : 'topology'
+  topologySubSource.value = sub
   const query = { ...route.query }
   if (sub === 'topology') delete query.sub
   else query.sub = sub
@@ -280,6 +363,7 @@ function setTopologySub(next: unknown) {
 
 function setAdvancedSub(next: unknown) {
   const sub: AdvancedSub = next === 'inventory' ? 'inventory' : 'forwards'
+  advancedSubSource.value = sub
   const query = { ...route.query }
   if (sub === 'forwards') delete query.sub
   else query.sub = sub
@@ -288,6 +372,18 @@ function setAdvancedSub(next: unknown) {
 </script>
 
 <style scoped>
+.network-tabs {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.network-surface-card {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
+
 .network-subtab-flush :deep(> .v-card.mt-4) {
   margin-top: 0 !important;
 }

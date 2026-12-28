@@ -12,33 +12,51 @@
       {{ approval.access?.enabled === false ? $t('mh.approval.notEnabled') : $t('mh.approval.ownerOnly') }}
     </v-alert>
     <template v-else>
-      <v-tabs :model-value="approval.tab" :disabled="approval.reviewing" @update:model-value="changeTab">
+      <v-tabs
+        :model-value="tabSource"
+        color="primary"
+        density="comfortable"
+        class="approval-tabs mb-3"
+        :disabled="approval.reviewing"
+        @update:model-value="changeTab"
+      >
         <v-tab value="pending">{{ $t('mh.approval.tab.pending') }}</v-tab>
         <v-tab value="approved">{{ $t('mh.approval.tab.approved') }}</v-tab>
         <v-tab value="rejected">{{ $t('mh.approval.tab.rejected') }}</v-tab>
         <v-tab value="suspended">{{ $t('mh.approval.tab.suspended') }}</v-tab>
       </v-tabs>
-      <div class="text-caption my-2">{{ $t('mh.approval.summary', { total: approval.total, perPage: approval.perPage }, approval.total) }}<span v-if="approval.tab === 'pending'">{{ $t('mh.approval.includesLegacy') }}</span></div>
-      <v-progress-linear v-if="approval.loading" indeterminate :aria-label="$t('mh.approval.loading')" />
-      <v-table>
-        <thead><tr><th>{{ $t('mh.approval.col.account') }}</th><th>{{ $t('mh.approval.col.email') }}</th><th>{{ $t('mh.approval.col.status') }}</th><th>{{ $t('mh.approval.col.emailVerified') }}</th><th>{{ $t('mh.approval.col.revision') }}</th><th>{{ $t('mh.approval.col.review') }}</th></tr></thead>
-        <tbody>
-          <tr v-for="account in approval.items" :key="account.user_id" :data-testid="`approval-row-${account.user_id}`">
-            <td>{{ account.username }}</td><td>{{ account.email }}</td>
-            <td>{{ stateLabel(account.state) }}</td>
-            <td>{{ account.email_verified ? $t('common.yes') : $t('common.no') }}</td><td>{{ account.revision }}</td>
-            <td class="py-2">
-              <div class="d-flex flex-wrap ga-1">
-                <v-btn v-if="account.state !== 'approved'" size="small" color="success" variant="tonal" :disabled="approval.loading || approval.reviewing" data-testid="approve-account" @click="askReview(account, 'approved')">{{ $t('mh.approval.approve') }}</v-btn>
-                <v-btn v-if="account.state !== 'rejected'" size="small" color="error" variant="tonal" :disabled="approval.loading || approval.reviewing" data-testid="reject-account" @click="askReview(account, 'rejected')">{{ $t('mh.approval.reject') }}</v-btn>
-                <v-btn v-if="account.state === 'approved'" size="small" color="warning" variant="tonal" :disabled="approval.loading || approval.reviewing" data-testid="suspend-account" @click="askReview(account, 'suspended')">{{ $t('mh.approval.suspend') }}</v-btn>
-              </div>
-            </td>
-          </tr>
-          <tr v-if="!approval.loading && !approval.items.length"><td colspan="6" class="text-center py-5">{{ $t('mh.approval.empty') }}</td></tr>
-        </tbody>
-      </v-table>
-      <v-pagination :model-value="approval.page" :length="approval.pageCount" :disabled="approval.loading || approval.reviewing" :total-visible="5" class="mt-3" @update:model-value="approval.setPage" />
+      <v-card v-if="isTabSwitching" variant="outlined" class="approval-surface-card">
+        <DesktopPageLoadingShell
+          compact
+          :loading-label="tabLoadingLabel"
+          test-id="approval-tab-loading"
+        />
+      </v-card>
+      <template v-else>
+        <div class="text-caption my-2">{{ $t('mh.approval.summary', { total: approval.total, perPage: approval.perPage }, approval.total) }}<span v-if="renderedTab === 'pending'">{{ $t('mh.approval.includesLegacy') }}</span></div>
+        <div class="approval-surface-card">
+          <v-progress-linear v-if="approval.loading" indeterminate :aria-label="$t('mh.approval.loading')" />
+          <v-table>
+            <thead><tr><th>{{ $t('mh.approval.col.account') }}</th><th>{{ $t('mh.approval.col.email') }}</th><th>{{ $t('mh.approval.col.status') }}</th><th>{{ $t('mh.approval.col.emailVerified') }}</th><th>{{ $t('mh.approval.col.revision') }}</th><th>{{ $t('mh.approval.col.review') }}</th></tr></thead>
+            <tbody>
+              <tr v-for="account in approval.items" :key="account.user_id" :data-testid="`approval-row-${account.user_id}`">
+                <td>{{ account.username }}</td><td>{{ account.email }}</td>
+                <td>{{ stateLabel(account.state) }}</td>
+                <td>{{ account.email_verified ? $t('common.yes') : $t('common.no') }}</td><td>{{ account.revision }}</td>
+                <td class="py-2">
+                  <div class="d-flex flex-wrap ga-1">
+                    <v-btn v-if="account.state !== 'approved'" size="small" color="success" variant="tonal" :disabled="approval.loading || approval.reviewing" data-testid="approve-account" @click="askReview(account, 'approved')">{{ $t('mh.approval.approve') }}</v-btn>
+                    <v-btn v-if="account.state !== 'rejected'" size="small" color="error" variant="tonal" :disabled="approval.loading || approval.reviewing" data-testid="reject-account" @click="askReview(account, 'rejected')">{{ $t('mh.approval.reject') }}</v-btn>
+                    <v-btn v-if="account.state === 'approved'" size="small" color="warning" variant="tonal" :disabled="approval.loading || approval.reviewing" data-testid="suspend-account" @click="askReview(account, 'suspended')">{{ $t('mh.approval.suspend') }}</v-btn>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="!approval.loading && !approval.items.length"><td colspan="6" class="text-center py-5">{{ $t('mh.approval.empty') }}</td></tr>
+            </tbody>
+          </v-table>
+        </div>
+        <v-pagination :model-value="approval.page" :length="approval.pageCount" :disabled="approval.loading || approval.reviewing" :total-visible="5" class="mt-3" @update:model-value="approval.setPage" />
+      </template>
     </template>
     <v-dialog v-model="confirmOpen" max-width="520" :persistent="approval.reviewing">
       <v-card v-if="pending">
@@ -55,15 +73,32 @@
   </v-container>
 </template>
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useDeferredTab } from '@/composables/useKeepAliveState'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useAccountApprovalStore, type ApprovalAccount, type ApprovalDecision, type ApprovalTab } from '@/stores/accountApproval'
 const auth = useAuthStore()
 const approval = useAccountApprovalStore()
 const confirmOpen = ref(false)
 const pending = ref<{ account: ApprovalAccount; state: ApprovalDecision } | null>(null)
-const { t, te } = useI18n()
+const { t, te, locale } = useI18n()
+const tabSource = ref<ApprovalTab>(approval.tab)
+watch(
+  () => approval.tab,
+  (next) => {
+    tabSource.value = next
+  },
+  { flush: 'sync' },
+)
+const { renderedTab, isSwitching: isTabSwitching } = useDeferredTab(tabSource, {
+  trackWarm: false,
+})
+const tabLoadingLabel = computed(() => {
+  const label = t(`mh.approval.tab.${tabSource.value}`)
+  return String(locale.value).startsWith('zh') ? `正在加载${label}…` : `Loading ${label}…`
+})
 const decisionLabel = (state: ApprovalDecision) => ({ approved: t('mh.approval.approve'), rejected: t('mh.approval.reject'), suspended: t('mh.approval.suspend') })[state]
 const stateLabel = (state: string) => (te(`mh.approval.state.${state}`) ? t(`mh.approval.state.${state}`) : state)
 async function refresh() {
@@ -75,7 +110,9 @@ function changeTab(value: unknown) {
   if (['pending', 'approved', 'rejected', 'suspended'].includes(String(value))) {
     confirmOpen.value = false
     pending.value = null
-    void approval.selectTab(value as ApprovalTab)
+    const next = value as ApprovalTab
+    tabSource.value = next
+    void approval.selectTab(next)
   }
 }
 function askReview(account: ApprovalAccount, state: ApprovalDecision) {
@@ -90,3 +127,17 @@ async function confirmReview() {
 watch(() => approval.isOwner, (allowed) => { if (!allowed) { confirmOpen.value = false; pending.value = null } })
 watch(() => auth.user?.id ?? null, () => { void refresh() }, { immediate: true })
 </script>
+
+<style scoped>
+.approval-tabs {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.approval-surface-card {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
+</style>

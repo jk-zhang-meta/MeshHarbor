@@ -462,15 +462,43 @@ export async function refreshDesktopDevices(opts?: { force?: boolean }): Promise
         }
       }
       if (list.length === 0 && deviceView.value?.peers?.length) {
+        const prevById = new Map(devices.value.map((d) => [d.id, d]))
+        const prevByNode = new Map(
+          devices.value
+            .filter((d) => Boolean(d.overlay_node_id))
+            .map((d) => [d.overlay_node_id!, d]),
+        )
+        const prevByIp = new Map(
+          devices.value
+            .filter((d) => Boolean(d.overlay_ip))
+            .map((d) => [d.overlay_ip!, d]),
+        )
         list = deviceView.value.peers
           .filter((p) => p.node_id || p.name)
-          .map((p, idx) => ({
-            id: p.node_id || `peer-${idx}`,
-            name: p.name || p.overlay_ip || `Peer ${idx + 1}`,
-            is_online: Boolean(p.online),
-            presence: p.online ? 'online' : 'offline',
-            overlay_ip: p.overlay_ip ?? null,
-          }))
+          .map((p, idx) => {
+            const cached =
+              (p.agent_id ? prevById.get(p.agent_id) : undefined) ??
+              (p.node_id ? prevByNode.get(p.node_id) ?? prevById.get(p.node_id) : undefined) ??
+              (p.overlay_ip ? prevByIp.get(p.overlay_ip) : undefined)
+            const online = Boolean(p.online)
+            if (cached) {
+              return {
+                ...cached,
+                is_online: online,
+                presence: online ? 'online' : 'offline',
+                overlay_ip: p.overlay_ip ?? cached.overlay_ip ?? null,
+                overlay_node_id: p.node_id ?? cached.overlay_node_id ?? null,
+              }
+            }
+            return {
+              id: p.agent_id || p.node_id || `peer-${idx}`,
+              name: p.name || p.overlay_ip || `Peer ${idx + 1}`,
+              is_online: online,
+              presence: online ? 'online' : 'offline',
+              overlay_ip: p.overlay_ip ?? null,
+              overlay_node_id: p.node_id ?? null,
+            }
+          })
       }
       if (contextEpoch.value !== startEpoch || reqSeq !== devicesSeq) return []
       devices.value = list

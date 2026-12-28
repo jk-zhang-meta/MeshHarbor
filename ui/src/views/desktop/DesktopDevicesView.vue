@@ -59,15 +59,25 @@
       {{ error }}
     </v-alert>
 
-    <!-- Optional Globe Map View -->
+    <!-- Optional Globe Map View (Frame-1 loading shell; WebGL globe mounts post-paint) -->
     <DesktopMeshGlobeCard
-      v-if="viewMode === 'map'"
+      v-if="viewMode === 'map' && renderedViewMode === 'map'"
       :height="0"
       :title="tr('设备全球分布', 'Device Map')"
       :subtitle="tr('点击任意设备节点打开详情抽屉', 'Click any device marker to open the inspector')"
       class="mb-4 ddv-map-card"
       @select-device="openInspector"
     />
+    <div
+      v-else-if="viewMode === 'map'"
+      class="mb-4 ddv-map-card ddv-map-loading-shell"
+    >
+      <DesktopPageLoadingShell
+        compact
+        :loading-label="tr('正在加载全球设备地图…', 'Loading device map…')"
+        test-id="desktop-devices-map-loading"
+      />
+    </div>
 
     <!-- Search & Filters -->
     <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
@@ -113,7 +123,7 @@
         >
           <div class="ddv-identity min-width-0">
             <span class="ddv-os-tile" :class="{ 'is-online': dev.is_online }">
-              <v-icon size="17" :color="dev.is_online ? undefined : 'medium-emphasis'">
+              <v-icon size="18" :color="dev.is_online ? undefined : 'medium-emphasis'">
                 {{ osIcon(dev.os) }}
               </v-icon>
             </span>
@@ -241,7 +251,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useDelayedBusy } from '@/composables/useAsyncResource'
-import { scheduleAfterPaint, useViewActive } from '@/composables/useKeepAliveState'
+import { scheduleAfterPaint, useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import {
   invokeDesktop,
   refreshDesktopDevices,
@@ -285,6 +295,9 @@ const showInitialLoading = useDelayedBusy(() => loadingDevices.value && devices.
 const showRefreshBar = useDelayedBusy(() => loadingDevices.value && devices.value.length > 0, 250)
 
 const viewMode = ref<'list' | 'map'>('list')
+const { renderedTab: renderedViewMode, resetWarm: resetViewModeWarm } = useDeferredTab(viewMode, {
+  trackWarm: false,
+})
 const search = ref('')
 const presenceFilter = ref<'all' | 'online' | 'offline'>('all')
 const notice = ref('')
@@ -303,11 +316,19 @@ let sweepInFlight = false
 let peerPollTimer: ReturnType<typeof setInterval> | null = null
 let pingSweepTimer: ReturnType<typeof setInterval> | null = null
 let cancelActivateRefresh: (() => void) | null = null
+let cancelMapResume: (() => void) | null = null
 
 function cancelPendingActivateRefresh() {
   if (cancelActivateRefresh) {
     cancelActivateRefresh()
     cancelActivateRefresh = null
+  }
+}
+
+function cancelPendingMapResume() {
+  if (cancelMapResume) {
+    cancelMapResume()
+    cancelMapResume = null
   }
 }
 
@@ -506,12 +527,28 @@ const filteredDevices = computed(() => {
 })
 
 function osIcon(os?: string): string {
-  const low = (os || '').toLowerCase()
-  if (low.includes('win')) return 'mdi-microsoft-windows'
+  const low = (os || '').trim().toLowerCase()
+  if (!low) return 'mdi-laptop'
   if (low.includes('mac') || low.includes('darwin')) return 'mdi-apple'
+  if (low.includes('win')) return 'mdi-microsoft-windows'
   if (low.includes('android')) return 'mdi-android'
-  if (low.includes('ios')) return 'mdi-cellphone'
-  return 'mdi-linux'
+  if (/(?:^|[^a-z])ios(?:[^a-z]|$)/.test(low)) return 'mdi-cellphone'
+  if (
+    low.includes('linux') ||
+    low.includes('ubuntu') ||
+    low.includes('debian') ||
+    low.includes('centos') ||
+    low.includes('fedora') ||
+    low.includes('kali') ||
+    low.includes('alpine') ||
+    low.includes('openwrt') ||
+    low.includes('freebsd') ||
+    low.includes('unix') ||
+    /(?:^|[^a-z])arch(?:linux|[^a-z]|$)/.test(low)
+  ) {
+    return 'mdi-linux'
+  }
+  return 'mdi-laptop'
 }
 
 function locationText(dev: DesktopDeviceItem): string {
@@ -599,6 +636,15 @@ function stopTimers() {
 onActivate(() => {
   deactivated = false
   startTimers()
+  if (viewMode.value === 'map' && renderedViewMode.value !== 'map') {
+    cancelPendingMapResume()
+    cancelMapResume = scheduleAfterPaint(() => {
+      cancelMapResume = null
+      if (!unmounted && !deactivated && isActive.value && viewMode.value === 'map') {
+        resetViewModeWarm()
+      }
+    })
+  }
   if (dirty || Date.now() - lastRefreshAt > STALE_REFRESH_MS) {
     dirty = false
     cancelPendingActivateRefresh()
@@ -614,6 +660,7 @@ onActivate(() => {
 onDeactivate(() => {
   deactivated = true
   cancelPendingActivateRefresh()
+  cancelPendingMapResume()
   stopTimers()
 })
 
@@ -633,6 +680,7 @@ onBeforeUnmount(() => {
   unmounted = true
   deactivated = true
   cancelPendingActivateRefresh()
+  cancelPendingMapResume()
   stopTimers()
 })
 </script>
@@ -644,8 +692,22 @@ onBeforeUnmount(() => {
 .ddv-map-card {
   height: clamp(480px, calc(100vh - 270px), 860px);
 }
+.ddv-map-loading-shell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 16px;
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
+}
 .ddv-list-card {
   overflow: hidden;
+  border-radius: 14px !important;
+  background: var(--mh-surface) !important;
+  border: 1px solid var(--mh-hairline) !important;
+  box-shadow: var(--mh-card-shadow) !important;
 }
 .ddv-refresh-bar {
   opacity: 0.55;
@@ -659,15 +721,19 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 12px;
   padding: 12px 16px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.15));
+  border-bottom: 1px solid var(--mh-hairline-subtle);
   cursor: pointer;
-  transition: background 140ms ease;
+  transition: background-color 140ms ease;
 }
 .ddv-row:last-child {
   border-bottom: none;
 }
 .ddv-row:hover {
-  background: rgba(var(--v-theme-primary), 0.04);
+  background: var(--mh-surface-hover);
+}
+.ddv-row:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: -2px;
 }
 .ddv-identity {
   display: flex;
@@ -676,20 +742,22 @@ onBeforeUnmount(() => {
   flex: 1 1 280px;
 }
 .ddv-os-tile {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   border: 1px solid var(--mh-hairline);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-on-surface), 0.04);
+  background: var(--mh-surface-subtle);
   color: rgba(var(--v-theme-on-surface), 0.56);
   flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 .ddv-os-tile.is-online {
-  background: rgba(var(--v-theme-on-surface), 0.055);
-  color: rgba(var(--v-theme-on-surface), 0.86);
+  background: var(--mh-tonal-primary-bg);
+  border-color: rgba(var(--v-theme-primary), 0.2);
+  color: var(--mh-primary-ink);
 }
 .ddv-right {
   display: flex;
@@ -700,45 +768,61 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.24));
-  background: rgba(var(--v-theme-on-surface), 0.04);
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-tonal-neutral-bg);
   font-size: 0.72rem;
   font-weight: 600;
   line-height: 1.25;
   cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
 }
 .ddv-ping-pill:hover {
-  border-color: rgba(var(--v-theme-primary), 0.55);
-  background: rgba(var(--v-theme-primary), 0.08);
+  border-color: var(--mh-border-hover);
+  background: var(--mh-tonal-primary-hover);
 }
 .ddv-ping-pill.is-probing {
-  opacity: 0.8;
+  opacity: 0.78;
 }
 .ddv-ping-pill.is-good {
-  color: rgb(var(--v-theme-success));
-  background: rgba(var(--v-theme-success), 0.12);
-  border-color: rgba(var(--v-theme-success), 0.28);
+  color: var(--mh-success-ink);
+  background: var(--mh-tonal-success-bg);
+  border-color: rgba(var(--v-theme-success), 0.24);
+}
+.ddv-ping-pill.is-good:hover {
+  background: var(--mh-tonal-success-hover);
+  border-color: rgba(var(--v-theme-success), 0.42);
 }
 .ddv-ping-pill.is-mid {
-  color: var(--mh-primary-ink, rgb(var(--v-theme-info)));
-  background: rgba(var(--v-theme-info), 0.12);
-  border-color: rgba(var(--v-theme-info), 0.28);
+  color: var(--mh-primary-ink);
+  background: var(--mh-tonal-primary-bg);
+  border-color: rgba(var(--v-theme-primary), 0.24);
+}
+.ddv-ping-pill.is-mid:hover {
+  background: var(--mh-tonal-primary-hover);
+  border-color: rgba(var(--v-theme-primary), 0.42);
 }
 .ddv-ping-pill.is-warn {
-  color: rgb(var(--v-theme-warning));
-  background: rgba(var(--v-theme-warning), 0.12);
-  border-color: rgba(var(--v-theme-warning), 0.28);
+  color: var(--mh-warning-ink);
+  background: var(--mh-tonal-warning-bg);
+  border-color: rgba(var(--v-theme-warning), 0.26);
+}
+.ddv-ping-pill.is-warn:hover {
+  background: var(--mh-tonal-warning-hover);
+  border-color: rgba(var(--v-theme-warning), 0.44);
 }
 .ddv-ping-pill.is-error {
-  color: rgb(var(--v-theme-error));
-  background: rgba(var(--v-theme-error), 0.12);
-  border-color: rgba(var(--v-theme-error), 0.28);
+  color: var(--mh-error-ink);
+  background: var(--mh-tonal-error-bg);
+  border-color: rgba(var(--v-theme-error), 0.24);
+}
+.ddv-ping-pill.is-error:hover {
+  background: var(--mh-tonal-error-hover);
+  border-color: rgba(var(--v-theme-error), 0.42);
 }
 .ddv-ping-pill.is-muted {
-  color: rgba(var(--v-theme-on-surface), 0.58);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 .ddv-ping-path {
   font-family: var(--mh-font-sans, system-ui, sans-serif);

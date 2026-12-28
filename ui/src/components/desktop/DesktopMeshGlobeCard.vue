@@ -10,7 +10,10 @@
         <div class="min-width-0">
           <div class="d-flex align-center flex-wrap ga-2">
             <h2 class="dm-globe-title">{{ titleText }}</h2>
-            <span class="mh-presence dm-globe-pill mh-tabular" :class="onlineCount > 0 ? 'mh-presence--online' : 'mh-presence--offline'">
+            <span
+              class="mh-presence dm-globe-pill mh-tabular"
+              :class="onlineCount > 0 ? 'mh-presence--online dm-globe-pill--on' : 'mh-presence--offline'"
+            >
               <span class="mh-presence__dot" />
               {{ summaryBadge }}
             </span>
@@ -127,7 +130,7 @@
         :show-control-plane="showControlPlane"
         :show-detail-panel="true"
         :show-open-device-action="true"
-        :force-fallback="viewMode === 'ring'"
+        :force-fallback="renderedViewMode === 'ring'"
         :height="height"
         :fill-container="height <= 0"
         :sync-url="false"
@@ -193,18 +196,35 @@
           </div>
         </template>
       </mesh-globe>
+
+      <div
+        v-if="switchingViewMode && (globeNodes.length > 0 || loading)"
+        class="dm-globe-switching-overlay"
+      >
+        <DesktopPageLoadingShell
+          compact
+          :loading-label="
+            viewMode === 'globe'
+              ? (isZh ? '正在切换至 3D 地球…' : 'Loading 3D globe…')
+              : (isZh ? '正在切换至 2D 拓扑…' : 'Loading 2D topology…')
+          "
+          test-id="desktop-globe-view-switching"
+        />
+      </div>
     </div>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useTheme } from 'vuetify'
 import SfIcon from '@/components/common/SfIcon.vue'
 import MeshGlobe from '@/components/globe/MeshGlobe.vue'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import type { GlobeArc, GlobeCenter, GlobeNode } from '@/components/globe/types'
 import { getGlobeTokens } from '@/components/globe-v2/tokens'
+import { scheduleAfterPaint, useDeferredTab } from '@/composables/useKeepAliveState'
 import { edgeSides } from '@/utils/mesh'
 import {
   useDesktopContext,
@@ -244,6 +264,11 @@ const {
 
 const globeRef = ref<{ toggleFullPage?: () => void } | null>(null)
 const viewMode = ref<'globe' | 'ring'>('globe')
+const {
+  renderedTab: renderedViewMode,
+  isSwitching: switchingViewMode,
+  resetWarm: resetViewModeWarm,
+} = useDeferredTab(viewMode, { trackWarm: false })
 const showOffline = ref(true)
 const showControlPlane = ref(true)
 const enabledCarriers = ref<string[]>(['direct', 'tunnel', 'relay', 'derp', 'blocked'])
@@ -540,7 +565,39 @@ async function refreshAll(): Promise<void> {
   await Promise.all([refreshDesktopDevices(), refreshDesktopMesh()])
 }
 
+let cancelViewResume: (() => void) | null = null
+let active = true
+
+function cancelPendingViewResume(): void {
+  if (cancelViewResume) {
+    cancelViewResume()
+    cancelViewResume = null
+  }
+}
+
+onActivated(() => {
+  active = true
+  if (switchingViewMode.value) {
+    cancelPendingViewResume()
+    cancelViewResume = scheduleAfterPaint(() => {
+      cancelViewResume = null
+      if (active && switchingViewMode.value) resetViewModeWarm()
+    })
+  }
+})
+
+onDeactivated(() => {
+  active = false
+  cancelPendingViewResume()
+})
+
+onBeforeUnmount(() => {
+  active = false
+  cancelPendingViewResume()
+})
+
 onMounted(() => {
+  active = true
   void refreshDesktopMesh()
 })
 </script>
@@ -552,10 +609,10 @@ onMounted(() => {
   height: 100%;
   min-height: 0;
   border-radius: 16px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.2));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
   overflow: hidden;
-  box-shadow: 0 2px 14px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--mh-card-shadow);
 }
 .dm-globe-head {
   display: flex;
@@ -566,54 +623,73 @@ onMounted(() => {
   padding: 14px 18px 10px;
 }
 .dm-globe-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--v-theme-on-surface), 0.045);
-  border: 1px solid var(--mh-hairline);
-  color: rgba(var(--v-theme-on-surface), 0.78);
+  background: var(--mh-tonal-primary-bg);
+  border: 1px solid rgba(var(--v-theme-primary), 0.18);
+  color: var(--mh-primary-ink);
   flex-shrink: 0;
 }
 .dm-globe-title {
-  font-size: 0.98rem;
+  font-size: 0.96rem;
   font-weight: 600;
+  letter-spacing: -0.012em;
   line-height: 1.25;
   margin: 0;
 }
 .dm-globe-subtitle {
-  font-size: 0.78rem;
-  color: rgba(var(--v-theme-on-surface), 0.65);
+  font-size: 0.76rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   margin-top: 2px;
 }
 .dm-globe-pill {
   font-size: 0.72rem;
+  font-weight: 600;
   padding: 2px 9px;
   border-radius: 999px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-tonal-neutral-bg);
+  border: 1px solid var(--mh-hairline);
+}
+.dm-globe-pill--on {
+  background: var(--mh-tonal-success-bg);
+  color: var(--mh-success-ink);
+  border-color: rgba(var(--v-theme-success), 0.22);
 }
 .dm-globe-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px 14px;
-  padding: 6px 18px 10px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.16));
+  gap: 8px 16px;
+  padding: 8px 18px 10px;
+  border-bottom: 1px solid var(--mh-hairline);
 }
 .dm-carrier-chip {
   cursor: pointer;
+  font-weight: 500;
 }
 .dm-carrier-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   display: inline-block;
+  flex-shrink: 0;
+}
+.dm-globe-switch {
+  flex: 0 0 auto;
+}
+.dm-globe-switch :deep(.v-selection-control) {
+  gap: 7px;
 }
 .dm-globe-switch :deep(.v-label) {
   font-size: 0.76rem;
+  font-weight: 500;
+  color: rgba(var(--v-theme-on-surface), 0.78);
+  white-space: nowrap;
 }
 .dm-globe-stage {
   position: relative;
@@ -622,7 +698,16 @@ onMounted(() => {
   width: 100%;
   display: flex;
   flex-direction: column;
-  background: rgba(var(--v-theme-surface-variant), 0.18);
+  background: var(--mh-canvas);
+}
+.dm-globe-switching-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--mh-canvas);
 }
 .dm-globe-stage :deep(.mh-globe-root) {
   flex: 1 1 auto;

@@ -61,29 +61,53 @@ fn main() {
     write_if_missing(Path::new("icons/icon.ico"), PLACEHOLDER_ICO);
     write_if_missing(Path::new("icons/icon.png"), PLACEHOLDER_PNG);
     write_if_missing(Path::new("icons/tray.png"), PLACEHOLDER_PNG);
-    let dist_index = Path::new("../../ui/dist-desktop/index.html");
+    let dist_dir = Path::new("../../desktop-ui/dist");
+    let dist_index = dist_dir.join("index.html");
     let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
     let allow_placeholder = std::env::var("MESHHARBOR_ALLOW_PLACEHOLDER_DIST").as_deref() == Ok("1");
     if is_release && !allow_placeholder {
-        let html = fs::read_to_string(dist_index).unwrap_or_else(|e| {
+        let html = fs::read_to_string(&dist_index).unwrap_or_else(|e| {
             panic!(
                 "Release build of meshharbor-desktop requires built frontend at {}: {e}. \
-                 Run `bun run build:desktop` inside ui/ first.",
+                 Run `bun run build` inside desktop-ui/ first.",
                 dist_index.display()
             )
         });
         if !html.contains("<script") || !html.contains("assets/") {
             panic!(
                 "Refusing to bundle placeholder/empty {} in release build! \
-                 Run `bun run build:desktop` inside ui/ before `cargo build --release -p meshharbor-desktop`.",
+                 Run `bun run build` inside desktop-ui/ before `cargo build --release -p meshharbor-desktop`.",
                 dist_index.display()
             );
         }
+        if html.contains("<style") {
+            panic!(
+                "Refusing to bundle {} containing an inline <style> tag (violates Tauri 2 CSP invariant)!",
+                dist_index.display()
+            );
+        }
+        for required in [
+            "prepaint.css",
+            "panel-consent.html",
+            "panel-consent.js",
+            "panel-viewing.html",
+            "panel-viewing.js",
+            "i18n.js",
+            "styles.css",
+        ] {
+            let p = dist_dir.join(required);
+            if !p.exists() {
+                panic!(
+                    "Release build of meshharbor-desktop missing required asset {}: run `bun run build` inside desktop-ui/ first.",
+                    p.display()
+                );
+            }
+        }
     } else {
-        // Ensure `../../ui/dist-desktop` exists for standalone debug `cargo check` / `cargo test`.
+        // Ensure `../../desktop-ui/dist` exists for standalone debug `cargo check` / `cargo test`.
         write_if_missing(
-            dist_index,
-            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>MeshHarbor</title></head><body><div id=\"app\"></div></body></html>",
+            &dist_index,
+            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>MeshHarbor</title></head><body><div id=\"root\"></div></body></html>",
         );
     }
     // FR-85 — the tray's two icons are embedded by `tauri::include_image!`
@@ -93,6 +117,8 @@ fn main() {
     // to the list.)
     println!("cargo:rerun-if-changed=icons/tray.png");
     println!("cargo:rerun-if-changed=icons/tray-recording.png");
-    println!("cargo:rerun-if-changed=../../ui/dist-desktop/index.html");
+    println!("cargo:rerun-if-changed=../../desktop-ui/dist/index.html");
+    println!("cargo:rerun-if-changed=../../desktop-ui/dist/panel-consent.html");
+    println!("cargo:rerun-if-changed=../../desktop-ui/dist/panel-viewing.html");
     tauri_build::build()
 }

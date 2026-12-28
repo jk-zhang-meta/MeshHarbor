@@ -155,7 +155,7 @@
         </button>
       </div>
 
-      <v-tabs v-model="tab" color="primary" density="compact" class="mb-3">
+      <v-tabs v-model="tab" color="primary" density="compact" class="nvitop-tabs mb-3">
         <v-tab value="fleet" prepend-icon="mdi-expansion-card">{{ t('mh.gpu.tabs.fleet') }}</v-tab>
         <v-tab value="users" prepend-icon="mdi-account-group-outline">{{ t('mh.gpu.tabs.users') }}</v-tab>
         <v-tab value="alerts" prepend-icon="mdi-bell-ring-outline">{{ t('mh.gpu.tabs.alerts') }}</v-tab>
@@ -165,8 +165,16 @@
         {{ gpuStore.error }}
       </v-alert>
 
+      <div v-if="isTabSwitching" class="nvitop-tab-loading">
+        <DesktopPageLoadingShell
+          compact
+          :loading-label="tabLoadingLabel"
+          test-id="gpu-tab-loading"
+        />
+      </div>
+
       <!-- Fleet Tab -->
-      <template v-if="tab === 'fleet'">
+      <template v-else-if="renderedTab === 'fleet'">
         <div class="d-flex flex-wrap align-center ga-2 mb-3">
           <v-text-field
             v-model="search"
@@ -639,10 +647,10 @@
       </template>
 
       <!-- Users Tab -->
-      <GpuUsersTab v-else-if="tab === 'users'" :tenant-id="tenantId" />
+      <GpuUsersTab v-else-if="renderedTab === 'users'" :tenant-id="tenantId" />
 
       <!-- Alerts & Bots Tab -->
-      <GpuAlertSettings v-else-if="tab === 'alerts'" :tenant-id="tenantId" />
+      <GpuAlertSettings v-else-if="renderedTab === 'alerts'" :tenant-id="tenantId" />
     </template>
 
     <GpuHostDrawer
@@ -666,8 +674,9 @@ import { isSuperAdminBuildEnabled } from '@/platform'
 import { useAgentStore } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
 import { useVisibleClock } from '@/composables/useVisibleClock'
-import { useViewActive } from '@/composables/useKeepAliveState'
+import { useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import { useDelayedBusy } from '@/composables/useAsyncResource'
+import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import {
   GPU_CADENCE_OPTIONS,
   useGpuStore,
@@ -710,7 +719,7 @@ type FilterKind =
 
 defineOptions({ name: 'GpuServersView' })
 
-const { t, te } = useI18n()
+const { t, te, locale } = useI18n()
 const route = useRoute()
 const gpuStore = useGpuStore()
 const { isActive, onActivate, onDeactivate } = useViewActive()
@@ -718,6 +727,18 @@ const showColdProgress = useDelayedBusy(() => gpuStore.loading && !gpuStore.host
 
 const tenantId = computed(() => route.params.tenantId as string)
 const tab = ref<'fleet' | 'users' | 'alerts'>('fleet')
+const { renderedTab, isSwitching: isTabSwitching } = useDeferredTab(tab, {
+  trackWarm: false,
+})
+const tabLoadingLabel = computed(() => {
+  const label =
+    tab.value === 'users'
+      ? t('mh.gpu.tabs.users')
+      : tab.value === 'alerts'
+        ? t('mh.gpu.tabs.alerts')
+        : t('mh.gpu.tabs.fleet')
+  return String(locale.value).startsWith('zh') ? `正在加载${label}…` : `Loading ${label}…`
+})
 const search = ref<string | null>('')
 const stateFilter = ref<FilterKind>('all')
 const sortKey = ref<'host' | 'free' | 'util' | 'mem'>('host')
@@ -1399,20 +1420,32 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .gpu-servers-view {
-  --nv-surface: rgb(var(--v-theme-surface));
-  --nv-border: rgba(var(--v-border-color), var(--v-border-opacity));
+  --nv-surface: var(--mh-surface);
+  --nv-border: var(--mh-hairline);
   --nv-track: rgba(var(--v-theme-on-surface), 0.085);
   --nv-track-inset: inset 0 1px 2px rgba(0, 0, 0, 0.14);
-  --nv-row-hover: rgba(var(--v-theme-on-surface), 0.03);
-  --nv-muted: rgba(var(--v-theme-on-surface), 0.62);
-  --nv-cool: #16a34a;
-  --nv-cool-soft: rgba(22, 163, 74, 0.14);
-  --nv-warm: #d97706;
-  --nv-warm-soft: rgba(217, 119, 6, 0.16);
-  --nv-hot: #dc2626;
-  --nv-hot-soft: rgba(220, 38, 38, 0.16);
-  --nv-held: #ea580c;
-  --nv-fault: #dc2626;
+  --nv-row-hover: var(--mh-tile-hover);
+  --nv-muted: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  --nv-cool: var(--mh-success-ink);
+  --nv-cool-soft: var(--mh-tonal-success-bg);
+  --nv-warm: var(--mh-warning-ink);
+  --nv-warm-soft: var(--mh-tonal-warning-bg);
+  --nv-hot: var(--mh-error-ink);
+  --nv-hot-soft: var(--mh-tonal-error-bg);
+  --nv-held: var(--mh-warning-ink);
+  --nv-fault: var(--mh-error-ink);
+}
+
+.nvitop-tabs {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.nvitop-tab-loading {
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  border: 1px solid var(--mh-hairline);
+  box-shadow: var(--mh-card-shadow);
+  overflow: hidden;
 }
 
 .text-mono {
@@ -1493,9 +1526,10 @@ onBeforeUnmount(() => {
 .nvitop-cadence {
   display: inline-flex;
   align-items: center;
-  border: 1px solid var(--nv-border);
-  border-radius: 7px;
-  background: var(--nv-surface);
+  border: 1px solid var(--mh-border-strong);
+  border-radius: var(--mh-radius-sm, 8px);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-btn-shadow);
   overflow: hidden;
 }
 
@@ -1529,9 +1563,10 @@ onBeforeUnmount(() => {
 .nvitop-kpi-ribbon {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  border: 1px solid var(--nv-border);
-  border-radius: 10px;
-  background: var(--nv-surface);
+  border: 1px solid var(--mh-hairline);
+  border-radius: var(--mh-radius, 12px);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   overflow: hidden;
 }
 
@@ -1542,7 +1577,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 8px;
   border: none;
-  border-right: 1px solid var(--nv-border);
+  border-right: 1px solid var(--mh-hairline);
   background: transparent;
   color: inherit;
   text-align: left;
@@ -1555,7 +1590,7 @@ onBeforeUnmount(() => {
 }
 
 .nvitop-kpi.is-active {
-  background: rgba(var(--v-theme-primary), 0.08);
+  background: var(--mh-tonal-primary-bg);
 }
 
 .nvitop-kpi:last-child {
@@ -1615,10 +1650,11 @@ onBeforeUnmount(() => {
 
 /* Recent Live Changes Strip */
 .nvitop-changes {
-  border: 1px solid var(--nv-border);
-  border-radius: 9px;
-  background: var(--nv-surface);
-  padding: 7px 12px;
+  border: 1px solid var(--mh-hairline);
+  border-radius: var(--mh-radius, 12px);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
+  padding: 8px 14px;
 }
 
 .nvitop-changes-head {
@@ -1649,7 +1685,7 @@ onBeforeUnmount(() => {
   gap: 4px;
   padding: 2px 7px;
   border-radius: 5px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-tonal-neutral-bg);
 }
 
 .nvitop-change-chip.change-success {
@@ -1679,11 +1715,14 @@ onBeforeUnmount(() => {
 }
 
 .nvitop-host {
-  border: 1px solid var(--nv-border);
-  border-radius: 10px;
-  background: var(--nv-surface);
+  border: 1px solid var(--mh-hairline);
+  border-radius: var(--mh-radius-lg, 14px);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   overflow: hidden;
-  transition: border-color 140ms ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .nvitop-host-offline {
@@ -1691,7 +1730,7 @@ onBeforeUnmount(() => {
 }
 
 .nvitop-host-faulted {
-  border-color: rgba(220, 38, 38, 0.45);
+  border-color: rgba(var(--v-theme-error), 0.45);
 }
 
 .nvitop-host-head {
@@ -1700,9 +1739,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  padding: 9px 14px;
-  border-bottom: 1px solid var(--nv-border);
-  background: rgba(var(--v-theme-on-surface), 0.025);
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--mh-hairline);
+  background: var(--mh-surface-subtle);
 }
 
 .nvitop-host-id {
@@ -1762,7 +1801,8 @@ onBeforeUnmount(() => {
 
 .nvitop-pill-vendor,
 .nvitop-pill-offline {
-  background: rgba(var(--v-theme-on-surface), 0.07);
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline-subtle);
   color: var(--nv-muted);
 }
 
@@ -1802,12 +1842,14 @@ onBeforeUnmount(() => {
   font-weight: 700;
   padding: 2px 8px;
   border-radius: 6px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline-subtle);
   color: var(--nv-muted);
 }
 
 .nvitop-free-counter.has-free {
   background: var(--nv-cool-soft);
+  border-color: rgba(var(--v-theme-success), 0.24);
   color: var(--nv-cool);
 }
 
@@ -1843,8 +1885,9 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 10px 18px;
-  padding: 6px 14px;
-  border-bottom: 1px solid var(--nv-border);
+  padding: 7px 16px;
+  background: var(--mh-surface-subtle);
+  border-bottom: 1px solid var(--mh-hairline);
   font-size: 0.74rem;
   color: var(--nv-muted);
 }
@@ -1900,8 +1943,8 @@ onBeforeUnmount(() => {
 }
 
 .nvitop-card {
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--nv-border);
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--mh-hairline-subtle);
   border-left: 3px solid transparent;
   transition: background-color 180ms ease;
 }
@@ -1958,7 +2001,8 @@ onBeforeUnmount(() => {
   font-weight: 700;
   padding: 2px 6px;
   border-radius: 5px;
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-surface-subtle);
+  border: 1px solid var(--mh-hairline);
   flex-shrink: 0;
 }
 
@@ -1990,7 +2034,7 @@ onBeforeUnmount(() => {
   font-size: 0.64rem;
   padding: 0 4px;
   border-radius: 3px;
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-tonal-neutral-bg);
 }
 
 .nvitop-state-badge {
@@ -2015,12 +2059,12 @@ onBeforeUnmount(() => {
 
 .badge-held_idle,
 .badge-unattributed {
-  background: rgba(234, 88, 12, 0.16);
+  background: var(--mh-tonal-warning-bg);
   color: var(--nv-held);
 }
 
 .badge-unknown {
-  background: rgba(var(--v-theme-on-surface), 0.08);
+  background: var(--mh-tonal-neutral-bg);
   color: var(--nv-muted);
 }
 
@@ -2053,7 +2097,7 @@ onBeforeUnmount(() => {
 }
 
 .nvitop-fault-chip.fault-info {
-  background: rgba(var(--v-theme-on-surface), 0.07);
+  background: var(--mh-tonal-neutral-bg);
   color: var(--nv-muted);
   font-weight: 500;
 }
@@ -2284,7 +2328,7 @@ onBeforeUnmount(() => {
   font-size: 0.66rem;
   padding: 0 5px;
   border-radius: 4px;
-  background: rgba(var(--v-theme-on-surface), 0.07);
+  background: var(--mh-tonal-neutral-bg);
   color: var(--nv-muted);
 }
 

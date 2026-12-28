@@ -1,0 +1,232 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Copyright (C) 2026 G ROX EOOD */
+@import "tailwindcss";
+
+/*
+ * MeshHarbor 9.0 — Apple Native Experience (macOS Sequoia / iOS 18 HIG)
+ * Zero-runtime-CSS design system: 100% compile-time Tailwind v4 + static CSS tokens.
+ *
+ * 3-Tier Spatial Elevation:
+ *   Tier 1: Sidebar      #ECECEF (Light) / #18181B (Dark)
+ *   Tier 2: WindowCanvas #F5F5F7 (Light) / #141416 (Dark)
+ *   Tier 3: Card Surface #FFFFFF (Light) / #1E1E22 (Dark)
+ *           ElevatedTile #FFFFFF (Light) / #242429 (Dark) with crisp --mh-border-strong + micro-shadow
+ */
+
+:root {
+  --mh-font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display',
+    'PingFang SC', 'Hiragino Sans GB', 'Segoe UI Variable', 'Microsoft YaHei UI',
+    system-ui, sans-serif;
+  --mh-font-mono: 'SF Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+
+  /* Spatial grounds & surfaces */
+  --mh-canvas: #f5f5f7;
+  --mh-sidebar: #ececef;
+  --mh-topbar: rgba(255, 255, 255, 0.86);
+  --mh-surface: #ffffff;
+  --mh-surface-subtle: #f2f2f7;
+  --mh-surface-hover: #ebebef;
+  --mh-tile: #ffffff;
+  --mh-tile-hover: #fafafe;
+
+  /* Ink hierarchy (WCAG AA 4.5:1+ guaranteed) */
+  --mh-ink: #1d1d1f;
+  --mh-ink-secondary: #515154;
+  --mh-ink-muted: #6e6e73;
+  --mh-ink-inverse: #ffffff;
+
+  /* Borders & separators */
+  --mh-hairline: rgba(29, 29, 31, 0.09);
+  --mh-hairline-subtle: rgba(29, 29, 31, 0.06);
+  --mh-border-strong: rgba(29, 29, 31, 0.16);
+  --mh-border-hover: rgba(0, 122, 255, 0.52);
+
+  /* Semantic Apple HIG accents */
+  --mh-primary: #007aff;
+  --mh-primary-hover: #0066d6;
+  --mh-primary-ink: #0058cc;
+  --mh-success: #248a3d;
+  --mh-success-ink: #1b7330;
+  --mh-warning: #b26800;
+  --mh-warning-ink: #8f5200;
+  --mh-error: #d70015;
+  --mh-error-ink: #bf0013;
+
+  /* Soft tonal fills */
+  --mh-tonal-neutral: rgba(29, 29, 31, 0.06);
+  --mh-tonal-neutral-hover: rgba(29, 29, 31, 0.1);
+  --mh-tonal-primary: rgba(0, 122, 255, 0.11);
+  --mh-tonal-primary-hover: rgba(0, 122, 255, 0.17);
+  --mh-tonal-success: rgba(36, 138, 61, 0.12);
+  --mh-tonal-warning: rgba(178, 104, 0, 0.13);
+  --mh-tonal-error: rgba(215, 0, 21, 0.11);
+
+  /* Segmented control */
+  --mh-seg-track: rgba(118, 118, 128, 0.12);
+  --mh-seg-thumb: #ffffff;
+  --mh-seg-thumb-ink: #1d1d1f;
+  --mh-seg-thumb-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.11), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
+
+  /* Switch */
+  --mh-switch-off: rgba(120, 120, 128, 0.28);
+
+  /* Tactile Sequoia shadows */
+  --mh-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 0 0 0.5px rgba(29, 29, 31, 0.04);
+  --mh-card-shadow-hover: 0 4px 12px -2px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --mh-tile-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
+  --mh-btn-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.07), inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
+  --mh-overlay-shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.18), 0 2px 10px rgba(0, 0, 0, 0.07);
+}
+
+html[data-mh-theme='dark'] {
+  --mh-canvas: #141416;
+  --mh-sidebar: #18181b;
+  --mh-topbar: rgba(28, 28, 30, 0.86);
+  --mh-surface: #1e1e22;
+  --mh-surface-subtle: #26262b;
+  --mh-surface-hover: #2d2d34;
+  --mh-tile: #242429;
+  --mh-tile-hover: #2c2c33;
+
+  --mh-ink: #f5f5f7;
+  --mh-ink-secondary: #c7c7cc;
+  --mh-ink-muted: #98989f;
+  --mh-ink-inverse: #141416;
+
+  --mh-hairline: rgba(255, 255, 255, 0.1);
+  --mh-hairline-subtle: rgba(255, 255, 255, 0.065);
+  --mh-border-strong: rgba(255, 255, 255, 0.16);
+  --mh-border-hover: rgba(10, 132, 255, 0.65);
+
+  --mh-primary: #0071e3;
+  --mh-primary-hover: #0077ed;
+  --mh-primary-ink: #64b5ff;
+  --mh-success: #30d158;
+  --mh-success-ink: #34d660;
+  --mh-warning: #ff9f0a;
+  --mh-warning-ink: #ffb340;
+  --mh-error: #ff453a;
+  --mh-error-ink: #ff6961;
+
+  --mh-tonal-neutral: rgba(255, 255, 255, 0.08);
+  --mh-tonal-neutral-hover: rgba(255, 255, 255, 0.13);
+  --mh-tonal-primary: rgba(10, 132, 255, 0.19);
+  --mh-tonal-primary-hover: rgba(10, 132, 255, 0.27);
+  --mh-tonal-success: rgba(48, 209, 88, 0.16);
+  --mh-tonal-warning: rgba(255, 159, 10, 0.16);
+  --mh-tonal-error: rgba(255, 69, 58, 0.17);
+
+  --mh-seg-track: rgba(118, 118, 128, 0.26);
+  --mh-seg-thumb: #3a3a40;
+  --mh-seg-thumb-ink: #f5f5f7;
+  --mh-seg-thumb-shadow: 0 1px 3px rgba(0, 0, 0, 0.44), inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+
+  --mh-switch-off: rgba(120, 120, 128, 0.42);
+
+  --mh-card-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.06), 0 1px 3px rgba(0, 0, 0, 0.36);
+  --mh-card-shadow-hover: inset 0 0.5px 0 rgba(255, 255, 255, 0.09), 0 6px 16px -4px rgba(0, 0, 0, 0.52);
+  --mh-tile-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --mh-btn-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.26);
+  --mh-overlay-shadow: 0 18px 44px -8px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.1);
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    border-color: var(--mh-hairline);
+  }
+
+  html,
+  body,
+  #root {
+    font-family: var(--mh-font-sans);
+    background-color: var(--mh-canvas);
+    color: var(--mh-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: 'kern';
+    text-rendering: optimizeLegibility;
+  }
+
+  button,
+  [role='button'],
+  [role='tab'] {
+    cursor: pointer;
+    user-select: none;
+  }
+
+  button:disabled {
+    cursor: default;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--mh-primary);
+    outline-offset: 2px;
+  }
+}
+
+.mh-mono {
+  font-family: var(--mh-font-mono);
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+
+.mh-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native macOS-style thin scrollbars */
+.mh-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(120, 120, 128, 0.3) transparent;
+}
+.mh-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+.mh-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.mh-scroll::-webkit-scrollbar-thumb {
+  background: rgba(120, 120, 128, 0.28);
+  border-radius: 999px;
+  border: 1.5px solid transparent;
+  background-clip: padding-box;
+}
+.mh-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 120, 128, 0.48);
+  background-clip: padding-box;
+}
+
+@keyframes mh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.mh-spin {
+  animation: mh-spin 0.72s linear infinite;
+}
+
+@keyframes mh-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.mh-fade-in {
+  animation: mh-fade-in 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

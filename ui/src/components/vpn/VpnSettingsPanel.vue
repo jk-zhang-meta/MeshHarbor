@@ -466,17 +466,17 @@ function saveSettings() {
   gap: 12px;
 }
 .vsp-group-label {
-  font-size: 0.76rem;
+  font-size: 0.78rem;
   font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: rgba(var(--v-theme-on-surface), 0.6);
-  margin: 0 0 6px 4px;
+  letter-spacing: -0.005em;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  margin: 0 0 6px 6px;
 }
 .vsp-group {
   border-radius: 14px;
-  border: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.22));
-  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mh-hairline);
+  background: var(--mh-surface);
+  box-shadow: var(--mh-card-shadow);
   overflow: hidden;
 }
 .vsp-row {
@@ -484,8 +484,8 @@ function saveSettings() {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--mh-hairline, rgba(148, 163, 184, 0.14));
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--mh-hairline-subtle);
 }
 .vsp-row:last-child {
   border-bottom: none;
@@ -500,12 +500,14 @@ function saveSettings() {
   flex: 1;
 }
 .vsp-title {
-  font-size: 0.88rem;
+  font-size: 0.875rem;
   font-weight: 500;
+  color: rgb(var(--v-theme-on-surface));
 }
 .vsp-desc {
-  font-size: 0.76rem;
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  font-size: 0.765rem;
+  line-height: 1.4;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   margin-top: 2px;
 }
 .vsp-control-sm {
