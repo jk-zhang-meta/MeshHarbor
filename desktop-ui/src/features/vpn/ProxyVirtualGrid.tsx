@@ -249,7 +249,8 @@ function GroupVirtualSection({
 
   const virtualRows = virtualizer.getVirtualItems()
   const totalHeight = virtualizer.getTotalSize()
-  const viewportHeight = Math.min(maxCanvasHeight, Math.max(120, totalHeight + 24))
+  const contentHeight = rowCount > 0 ? Math.max(0, totalHeight - ROW_GAP) : 0
+  const viewportHeight = Math.min(maxCanvasHeight, Math.max(102, contentHeight + 26))
 
   return (
     <Card
@@ -351,7 +352,7 @@ function GroupVirtualSection({
             >
               <div
                 style={{
-                  height: totalHeight,
+                  height: contentHeight,
                   position: 'relative',
                   width: '100%',
                 }}
@@ -542,6 +543,17 @@ export function ProxyVirtualGrid({
   }, [])
 
   const effectiveGroupCols = computeGroupColumns(outerGridWidth, groupColumnMode)
+  const activeGroupCols = Math.max(1, Math.min(effectiveGroupCols, Math.max(1, groups.length)))
+  const groupColumns = useMemo(() => {
+    const cols: Array<Array<{ group: LocalVpnProxyGroup; index: number }>> = Array.from(
+      { length: activeGroupCols },
+      () => [],
+    )
+    groups.forEach((group, index) => {
+      cols[index % activeGroupCols]!.push({ group, index })
+    })
+    return cols
+  }, [groups, activeGroupCols])
   const maxCanvasHeight = useMemo(
     () => Math.max(460, windowHeight - 310),
     [windowHeight],
@@ -761,38 +773,48 @@ export function ProxyVirtualGrid({
         </div>
       </Card>
 
-      {/* Expandable Group Accordions arranged in responsive multi-column grid (default 2 cols, 1 col narrow) */}
+      {/* Expandable Group Accordions stacked in independent vertical columns (masonry):
+          unequal expanded/collapsed heights pack tightly within each column with zero row-alignment whitespace */}
       <div
         ref={setGroupsGridEl}
         data-testid="vpn-proxy-groups-grid"
-        data-group-cols={effectiveGroupCols}
+        data-group-cols={activeGroupCols}
+        data-layout="masonry-columns"
         style={{
-          gridTemplateColumns: `repeat(${effectiveGroupCols}, minmax(0, 1fr))`,
+          gridTemplateColumns: `repeat(${activeGroupCols}, minmax(0, 1fr))`,
         }}
         className="grid items-start gap-3.5"
       >
-        {groups.map((group, idx) => (
-          <GroupVirtualSection
-            key={group.name}
-            group={group}
-            groupIndex={idx}
-            nodes={snapshot.nodes}
-            groupNamesSet={groupNamesSet}
-            expanded={Boolean(expandedGroups[group.name])}
-            onToggleExpand={() => toggleGroup(group.name)}
-            searchQuery={deferredSearch}
-            sortMode={sortMode}
-            columnMode={columnMode}
-            maxCanvasHeight={maxCanvasHeight}
-            hideUnavailable={hideUnavailable}
-            optimisticMember={optimisticMap[group.name]}
-            probing={probingGroups.has(group.name)}
-            onSelectMember={(member) => void handleSelect(group, member)}
-            onProbe={() => void onProbeGroup(group.name)}
-            sectionRef={(el) => {
-              sectionRefs.current[group.name] = el
-            }}
-          />
+        {groupColumns.map((colItems, colIdx) => (
+          <div
+            key={colIdx}
+            data-testid={`vpn-proxy-group-col-${colIdx}`}
+            className="flex min-w-0 flex-col gap-3.5"
+          >
+            {colItems.map(({ group, index }) => (
+              <GroupVirtualSection
+                key={group.name}
+                group={group}
+                groupIndex={index}
+                nodes={snapshot.nodes}
+                groupNamesSet={groupNamesSet}
+                expanded={Boolean(expandedGroups[group.name])}
+                onToggleExpand={() => toggleGroup(group.name)}
+                searchQuery={deferredSearch}
+                sortMode={sortMode}
+                columnMode={columnMode}
+                maxCanvasHeight={maxCanvasHeight}
+                hideUnavailable={hideUnavailable}
+                optimisticMember={optimisticMap[group.name]}
+                probing={probingGroups.has(group.name)}
+                onSelectMember={(member) => void handleSelect(group, member)}
+                onProbe={() => void onProbeGroup(group.name)}
+                sectionRef={(el) => {
+                  sectionRefs.current[group.name] = el
+                }}
+              />
+            ))}
+          </div>
         ))}
       </div>
     </div>
