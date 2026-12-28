@@ -45,16 +45,18 @@ use tokio::task::JoinSet;
 use meshharbor_vpn_core::game_fec::{GameFecDecoder, GameFecEncoder, GameFecMode};
 #[cfg(feature = "vpn-client")]
 use meshharbor_vpn_core::game_session::{
-    AdaptiveFecController, AdaptiveWindowSample, GAME_DEFAULT_SAFE_MAX_PAYLOAD,
-    GAME_FEAT_BACKUP_ATTACH, GAME_FEAT_DUAL_PATH, GAME_FEAT_KEEPALIVE, GAME_FEAT_RS_FEC,
-    GAME_FEAT_STAGGERED_BURST, GAME_FEAT_XOR_FEC, GameAcceptV1, GameAccelEntrySelection,
-    GameAccelExitSelection, GameControlMsg, GameEntryMode, GameExitMode, GameFecPolicy,
-    GameRouteCandidate, GameRouteSelector, GameTrafficClass, GameUdpFrameBody, GameUdpProbePacket,
-    MHGP_PROBE_HEADER_LEN, MHGP_PROBE_MAGIC, MHGS_CONTROL_MAGIC, MHGS_VERSION, OpenGameV1,
-    RedundancyBudgetGuard, StunFilteringBehavior, StunMappingBehavior, StunNatReport,
+    AdaptiveFecController, AdaptiveWindowSample, DecodedGameUdpFrame, GAME_DEFAULT_SAFE_MAX_PAYLOAD,
+    GAME_FEAT_BACKUP_ATTACH, GAME_FEAT_DUAL_PATH, GAME_FEAT_FRAGMENT, GAME_FEAT_KEEPALIVE,
+    GAME_FEAT_RS_FEC, GAME_FEAT_STAGGERED_BURST, GAME_FEAT_XOR_FEC,
+    GAME_OVERLAY_MAX_UDP_WIRE_BYTES, GameAcceptV1, GameAccelEntrySelection, GameAccelExitSelection,
+    GameControlMsg, GameEntryMode, GameExitMode, GameFecPolicy, GameRouteCandidate,
+    GameRouteSelector, GameTrafficClass, GameUdpFrameBody, GameUdpFragmentReassembler,
+    GameUdpProbePacket, MHGP_PROBE_HEADER_LEN, MHGP_PROBE_MAGIC, MHGS_CONTROL_MAGIC, MHGS_VERSION,
+    OpenGameV1, RedundancyBudgetGuard, StunFilteringBehavior, StunMappingBehavior, StunNatReport,
     TrafficClassifyInput, UdpEchoProbeReport, classify_game_traffic, compute_game_route_score,
-    decode_game_udp_frame, encode_game_udp_inline, encode_game_udp_keepalive_into,
-    is_bulk_cdn_host, probe_stun_nat_behavior, probe_udp_echo_rtt, set_udp_dscp_ef,
+    decode_game_udp_frame, encode_game_udp_fragments, encode_game_udp_inline,
+    encode_game_udp_keepalive_into, is_bulk_cdn_host, probe_stun_nat_behavior, probe_udp_echo_rtt,
+    set_udp_dscp_ef,
 };
 
 const DEFAULT_PROBE_COUNT: u32 = 10;
@@ -82,7 +84,8 @@ const GAME_REQUESTED_FEATURES_ALL: u16 = GAME_FEAT_XOR_FEC
     | GAME_FEAT_RS_FEC
     | GAME_FEAT_DUAL_PATH
     | GAME_FEAT_STAGGERED_BURST
-    | GAME_FEAT_KEEPALIVE;
+    | GAME_FEAT_KEEPALIVE
+    | GAME_FEAT_FRAGMENT;
 /// Explicit unknown-telemetry penalty used ONLY for internal route ranking when a node
 /// descriptor lacks live jitter/loss probes (`None`), preventing unmeasured nodes from
 /// pretending to have synthetic `0.0` jitter/loss (`P1-07`). Never emitted in telemetry.
@@ -510,6 +513,29 @@ impl UpstreamUdpSender {
             #[cfg(feature = "overlay-netstack")]
             Self::Netstack(ns) => ns.send_to(data, dst).await,
         }
+    }
+
+    #[cfg(feature = "vpn-client")]
+    async fn send_mhgs1_wire(
+        &self,
+        wire: &[u8],
+        dst: SocketAddr,
+        allow_fragment: bool,
+        frag_seq: &AtomicU64,
+    ) -> std::io::Result<()> {
+        if allow_fragment
+            && let Some(frags) = encode_game_udp_fragments(
+                wire,
+                GAME_OVERLAY_MAX_UDP_WIRE_BYTES,
+                frag_seq.fetch_add(1, Ordering::Relaxed) as u16,
+            )
+        {
+            for frag in frags {
+                self.send_to(&frag, dst).await?;
+            }
+            return Ok(());
+        }
+        self.send_to(wire, dst).await
     }
 
     fn try_send_close(&self, data: Vec<u8>, dst: SocketAddr) {
@@ -1068,6 +1094,7 @@ struct GameAccelCore {
     match_active_until_ms: AtomicU64,
     next_assoc_id: AtomicU64,
     next_mapping_id: AtomicU64,
+    next_frag_id: AtomicU64,
     active_sessions: AtomicUsize,
     associations: StdRwLock<HashMap<u64, Socks5UdpAssociation>>,
     /// Per-mapping `MHGS1` relay sessions & Bulk-CDN direct bypass flows.
@@ -1095,6 +1122,7 @@ impl GameAccelCore {
             match_active_until_ms: AtomicU64::new(0),
             next_assoc_id: AtomicU64::new(1),
             next_mapping_id: AtomicU64::new(1),
+            next_frag_id: AtomicU64::new(1),
             active_sessions: AtomicUsize::new(0),
             associations: StdRwLock::new(HashMap::new()),
             flows: StdRwLock::new(HashMap::new()),
@@ -2503,7 +2531,40 @@ impl GameAccelRuntime {
                                     continue;
                                 }
                                 if let Some(sock) = item.upstream_sock {
-                                    if sock.send_to(&item.data, item.target).await.is_ok() {
+                                    let allow_frag = item.data.len()
+                                        > GAME_OVERLAY_MAX_UDP_WIRE_BYTES
+                                        && item.data.len() >= 8
+                                        && {
+                                            let sid = u64::from_be_bytes(
+                                                item.data[0..8].try_into().unwrap(),
+                                            );
+                                            udp_core
+                                                .flows
+                                                .read()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .values()
+                                                .any(|f| {
+                                                    f.shared.session_id.load(Ordering::Acquire)
+                                                        == sid
+                                                        && (f
+                                                            .shared
+                                                            .accepted_features
+                                                            .load(Ordering::Acquire)
+                                                            as u16
+                                                            & GAME_FEAT_FRAGMENT)
+                                                            != 0
+                                                })
+                                        };
+                                    if sock
+                                        .send_mhgs1_wire(
+                                            &item.data,
+                                            item.target,
+                                            allow_frag,
+                                            &udp_core.next_frag_id,
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
                                         udp_core.counters.staggered_sent.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
@@ -3380,6 +3441,8 @@ async fn run_per_flow_upstream_reader(
     #[cfg(feature = "vpn-client")]
     let mut ka_seq: u32 = 0;
     #[cfg(feature = "vpn-client")]
+    let mut downlink_reassembler = GameUdpFragmentReassembler::new();
+    #[cfg(feature = "vpn-client")]
     let mut ka_tick = tokio::time::interval(GAME_SESSION_KEEPALIVE_INTERVAL);
     #[cfg(feature = "vpn-client")]
     {
@@ -3463,8 +3526,18 @@ async fn run_per_flow_upstream_reader(
                                 core.should_use_netstack_for_target(relay_addr),
                             )
                         {
+                            let allow_frag = (flow.accepted_features.load(Ordering::Acquire) as u16
+                                & GAME_FEAT_FRAGMENT)
+                                != 0;
                             for w in flushed_wires {
-                                let _ = sock.send_to(&w, relay_addr).await;
+                                let _ = sock
+                                    .send_mhgs1_wire(
+                                        &w,
+                                        relay_addr,
+                                        allow_frag,
+                                        &core.next_frag_id,
+                                    )
+                                    .await;
                             }
                         }
                     }
@@ -3515,13 +3588,40 @@ async fn run_per_flow_upstream_reader(
                         continue;
                     }
 
-                    // 2. MHGS1 data-plane envelope (`[session_id:8B][dst_id:2B]...`):
-                    //    strictly verify session_id and decode MHG1; DROP malformed/unrecognized bytes!
+    // 2. MHGS1 data-plane envelope (`[session_id:8B][dst_id:2B]...`):
+                    //    strictly verify session_id and decode MHG1 (reassembling subtype-6
+                    //    L7 fragments transparently); DROP malformed/unrecognized bytes!
                     let expected_sid = flow.session_id.load(Ordering::Acquire);
                     if expected_sid == 0 {
                         continue;
                     }
-                    let Ok(decoded) = decode_game_udp_frame(up_pkt) else {
+                    let reassembled_owned: Option<Vec<u8>> = match decode_game_udp_frame(up_pkt) {
+                        Ok(DecodedGameUdpFrame {
+                            session_id: frag_sid,
+                            body:
+                                GameUdpFrameBody::Fragment {
+                                    frag_id,
+                                    frag_idx,
+                                    frag_total,
+                                    chunk,
+                                },
+                        }) if frag_sid == expected_sid => {
+                            match downlink_reassembler.ingest(
+                                frag_id,
+                                frag_idx,
+                                frag_total,
+                                chunk,
+                                std::time::Instant::now(),
+                            ) {
+                                Some(full) => Some(full),
+                                None => continue,
+                            }
+                        }
+                        Ok(_) => None,
+                        Err(_) => continue,
+                    };
+                    let frame_bytes: &[u8] = reassembled_owned.as_deref().unwrap_or(up_pkt);
+                    let Ok(decoded) = decode_game_udp_frame(frame_bytes) else {
                         continue;
                     };
                     if decoded.session_id != expected_sid {
@@ -3543,8 +3643,9 @@ async fn run_per_flow_upstream_reader(
                         GameUdpFrameBody::Keepalive { .. }
                         | GameUdpFrameBody::ProbeReq(_)
                         | GameUdpFrameBody::ProbeResp(_)
-                        | GameUdpFrameBody::Registered { .. } => {
-                            // Control/keepalive/probe/unregistered frames never leak to game client.
+                        | GameUdpFrameBody::Registered { .. }
+                        | GameUdpFrameBody::Fragment { .. } => {
+                            // Control/keepalive/probe/unregistered/nested-fragment frames never leak to game client.
                         }
                     }
                 }
@@ -4177,9 +4278,14 @@ async fn process_socks5_udp_datagram(
             } => {
                 udp_core.mark_match_activity(now_ms);
                 flow.record_expected_peer(send_dst);
+                let allow_frag = (flow.accepted_features.load(Ordering::Acquire) as u16
+                    & GAME_FEAT_FRAGMENT)
+                    != 0;
                 for mhg1 in primary_frames {
                     if let Ok(wire) = encode_game_udp_inline(session_id, original_dst, &mhg1)
-                        && let Err(e) = pri_sock.send_to(&wire, send_dst).await
+                        && let Err(e) = pri_sock
+                            .send_mhgs1_wire(&wire, send_dst, allow_frag, &udp_core.next_frag_id)
+                            .await
                     {
                         tracing::debug!(
                             dst = %send_dst,
@@ -4216,7 +4322,14 @@ async fn process_socks5_udp_datagram(
                     {
                         for mhg1 in backup_frames {
                             if let Ok(wire) = encode_game_udp_inline(session_id, original_dst, &mhg1)
-                                && let Err(e) = bak_sock.send_to(&wire, b_dst).await
+                                && let Err(e) = bak_sock
+                                    .send_mhgs1_wire(
+                                        &wire,
+                                        b_dst,
+                                        allow_frag,
+                                        &udp_core.next_frag_id,
+                                    )
+                                    .await
                             {
                                 tracing::debug!(
                                     dst = %b_dst,
@@ -7462,5 +7575,177 @@ mod tests {
         responder.abort();
         pump_c2s.abort();
         pump_s2c.abort();
+    }
+
+    #[cfg(all(feature = "vpn-client", feature = "vpn-ingress", feature = "overlay-netstack"))]
+    #[tokio::test]
+    async fn valve_sdr_1300b_bidirectional_udp_succeeds_over_mtu_1280_netstack_via_l7_fragmentation() {
+        use meshharbor_vpn_core::flow_proto::{NodeAuthTable, UserVpnGrant};
+        use meshharbor_vpn_core::ingress::game_relay::{GameRelayConfig, GameRelayServer};
+        use meshharbor_vpn_core::ingress::{IngressNodeRole, IngressRouter};
+        use meshharbor_vpn_core::types::NoopSocketBinder;
+        use std::collections::HashSet;
+        use tunnel_core::overlay::netstack::Netstack;
+        use tunnel_core::overlay::tun::TunIo;
+
+        // 1. Real back-to-back smoltcp stacks at OVERLAY_MTU=1280 (hard-drops ANY single UDP > 1252B!).
+        let client_ip = Ipv4Addr::new(100, 65, 20, 1);
+        let relay_ip = Ipv4Addr::new(100, 65, 20, 2);
+        let client_ns = Netstack::start(client_ip, 10, 1280);
+        let relay_ns = Netstack::start(relay_ip, 10, 1280);
+
+        let c_tun_tx = client_ns.tun.clone();
+        let r_tun_rx = relay_ns.tun.clone();
+        let pump_c2r = tokio::spawn(async move {
+            while let Ok(pkt) = c_tun_tx.read_packet().await {
+                if r_tun_rx.write_packet(&pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let r_tun_tx = relay_ns.tun.clone();
+        let c_tun_rx = client_ns.tun.clone();
+        let pump_r2c = tokio::spawn(async move {
+            while let Ok(pkt) = r_tun_tx.read_packet().await {
+                if c_tun_rx.write_packet(&pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // 2. Real GameRelayServer bridged 1:1 to `relay_ns` at overlay 100.65.20.2 (mtu=1280!).
+        let auth_ctx = test_auth_ctx();
+        let auth_table = NodeAuthTable::new();
+        let mut allowed_exits = HashSet::new();
+        allowed_exits.insert("jp-tokyo-01".to_string());
+        auth_table.upsert_with_raw_token(
+            &auth_ctx.user_token,
+            UserVpnGrant {
+                user_id: "dota2-user".into(),
+                credential_rev: auth_ctx.credential_revision,
+                allowed_exit_ids: allowed_exits,
+                allow_direct_exit: true,
+                expires_at_ms: (now_unix_ms() + 120_000) as i64,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+        );
+        let exit_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "jp-tokyo-01".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        let relay = GameRelayServer::start_with_config(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&auth_table),
+            exit_router,
+            GameRelayConfig::default(),
+        )
+        .await
+        .expect("start GameRelayServer");
+        let relay_os_addr = relay.local_addr();
+
+        let mut ns_relay_sock = relay_ns.handle.udp_bind().await.expect("relay_ns udp_bind");
+        let overlay_relay_addr = SocketAddr::new(IpAddr::V4(relay_ip), ns_relay_sock.local_port());
+        let ns_relay_tx = ns_relay_sock.sender();
+        let os_bridge = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let last_client_ep: Arc<StdMutex<Option<SocketAddr>>> = Arc::new(StdMutex::new(None));
+
+        let b_in = Arc::clone(&os_bridge);
+        let lce_in = Arc::clone(&last_client_ep);
+        let bridge_in = tokio::spawn(async move {
+            while let Ok((pkt, from)) = ns_relay_sock.recv_from().await {
+                *lce_in.lock().unwrap() = Some(from);
+                let _ = b_in.send_to(&pkt, relay_os_addr).await;
+            }
+        });
+        let b_out = Arc::clone(&os_bridge);
+        let lce_out = Arc::clone(&last_client_ep);
+        let bridge_out = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, _)) = b_out.recv_from(&mut buf).await {
+                assert!(
+                    n <= 1252,
+                    "relay emitted {n}B UDP frame exceeding mtu=1280 netstack limit (1252B)!"
+                );
+                let dst_opt = *lce_out.lock().unwrap();
+                if let Some(dst) = dst_opt {
+                    let _ = ns_relay_tx.send_to(&buf[..n], dst).await;
+                }
+            }
+        });
+
+        // 3. Real UDP echo server simulating Valve Dota 2 SDR server returning a full 1300B reply!
+        let echo_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let echo_addr = echo_sock.local_addr().unwrap();
+        let es = Arc::clone(&echo_sock);
+        let echo_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, src)) = es.recv_from(&mut buf).await {
+                let mut reply = buf[..n].to_vec();
+                reply[0] ^= 0xFF;
+                let _ = es.send_to(&reply, src).await;
+            }
+        });
+
+        // 4. Configure GameAccelRuntime in Windows netstack mode pointing at overlay_relay_addr.
+        let rt = GameAccelRuntime::new_isolated();
+        let (_tx, rx) = tokio::sync::watch::channel(Some(client_ns.handle.clone()));
+        rt.set_overlay_netstack("test-org".to_string(), true, rx);
+        rt.set_auth_context(Some(auth_ctx));
+        let (mut entries, mut exits) = sample_nodes();
+        exits[0].udp_endpoint = Some(overlay_relay_addr.to_string());
+        entries[0].udp_endpoint = None;
+        entries[1].udp_endpoint = None;
+        rt.reconcile(
+            GameAccelRuntimeConfig {
+                enabled: true,
+                standalone_without_vpn: true,
+                entry_mode: "manual".into(),
+                primary_entry_id: Some("po0-gz".into()),
+                exit_region: "jp".into(),
+                exit_node_id: Some("jp-tokyo-01".into()),
+                fec_policy: "off".into(),
+                ..Default::default()
+            },
+            false,
+            &entries,
+            &exits,
+        )
+        .await
+        .expect("reconcile");
+        let adapter_info = rt.adapter_info().await.expect("adapter_info");
+
+        // 5. Open real SOCKS5 UDP ASSOCIATE and send a 1300-byte Dota 2 SDR datagram (1334B on wire)!
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_port = client_udp.local_addr().unwrap().port();
+        let (_ctrl_tcp, relay_udp) = socks5_udp_associate_client(&adapter_info, client_port).await;
+        let mut sdr_payload = vec![0x5Au8; 1300];
+        sdr_payload[0] = 0x11;
+        sdr_payload[1299] = 0xEE;
+        let s5_pkt = build_socks5_udp_datagram(echo_addr, &sdr_payload);
+        client_udp.send_to(&s5_pkt, relay_udp).await.unwrap();
+
+        let mut rx_buf = vec![0u8; 2048];
+        let (rn, _) = tokio::time::timeout(Duration::from_secs(3), client_udp.recv_from(&mut rx_buf))
+            .await
+            .expect("1300B Valve SDR roundtrip timed out over mtu=1280 netstack!")
+            .expect("client recv");
+        let (src_addr, body) = parse_socks5_udp_datagram(&rx_buf[..rn]).expect("parse s5 reply");
+        assert_eq!(src_addr, echo_addr);
+        assert_eq!(body.len(), 1300);
+        assert_eq!(body[0], 0x11 ^ 0xFF);
+        assert_eq!(body[1299], 0xEE);
+
+        rt.stop().await;
+        echo_task.abort();
+        bridge_in.abort();
+        bridge_out.abort();
+        pump_c2r.abort();
+        pump_r2c.abort();
     }
 }

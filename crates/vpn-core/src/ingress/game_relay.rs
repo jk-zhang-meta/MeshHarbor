@@ -36,17 +36,18 @@ use crate::game_fec::{
     GameFecDecoder, GameFecEncoder, GameFecMode, MAX_DECODER_BUFFERED_BYTES, MAX_GAME_FEC_PAYLOAD,
 };
 use crate::game_session::{
-    AdaptiveFecController, DownlinkTelemetryV1, GAME_DEFAULT_SAFE_MAX_PAYLOAD,
-    GAME_FEAT_BACKUP_ATTACH, GAME_FEAT_DUAL_PATH, GAME_FEAT_EIF_INBOUND, GAME_FEAT_KEEPALIVE,
-    GAME_FEAT_RS_FEC, GAME_FEAT_STAGGERED_BURST, GAME_FEAT_XOR_FEC,
-    GAME_MAX_FRAGMENTATION_SAFE_PAYLOAD, GAME_STATUS_BUSY, GAME_STATUS_DEVICE_LIMIT_EXCEEDED, GAME_STATUS_EXIT_DENIED,
-    GAME_STATUS_FLOW_LIMIT_EXCEEDED, GAME_STATUS_INTERNAL_ERROR, GAME_STATUS_INVALID_REQUEST,
-    GAME_STATUS_OK, GAME_STATUS_QUOTA_EXCEEDED, GAME_STATUS_RESOURCE_EXHAUSTED,
-    GAME_STATUS_SUSPENDED, GAME_STATUS_UNAUTHORIZED, GameAcceptV1, GameControlMsg, GameFecPolicy,
-    GameUdpFrameBody, GameUdpProbePacket, MHGP_PROBE_MAGIC, MHGS_CONTROL_MAGIC, OpenGameV1,
-    RegisterDestV1, decode_game_udp_frame, encode_game_udp_inline_into,
-    encode_game_udp_into, encode_game_udp_keepalive_into, encode_game_udp_probe_into,
-    set_udp_dscp_ef,
+    AdaptiveFecController, DecodedGameUdpFrame, DownlinkTelemetryV1, GAME_DEFAULT_SAFE_MAX_PAYLOAD,
+    GAME_FEAT_BACKUP_ATTACH, GAME_FEAT_DUAL_PATH, GAME_FEAT_EIF_INBOUND, GAME_FEAT_FRAGMENT,
+    GAME_FEAT_KEEPALIVE, GAME_FEAT_RS_FEC, GAME_FEAT_STAGGERED_BURST, GAME_FEAT_XOR_FEC,
+    GAME_MAX_FRAGMENTATION_SAFE_PAYLOAD, GAME_OVERLAY_MAX_UDP_WIRE_BYTES, GAME_STATUS_BUSY,
+    GAME_STATUS_DEVICE_LIMIT_EXCEEDED, GAME_STATUS_EXIT_DENIED, GAME_STATUS_FLOW_LIMIT_EXCEEDED,
+    GAME_STATUS_INTERNAL_ERROR, GAME_STATUS_INVALID_REQUEST, GAME_STATUS_OK,
+    GAME_STATUS_QUOTA_EXCEEDED, GAME_STATUS_RESOURCE_EXHAUSTED, GAME_STATUS_SUSPENDED,
+    GAME_STATUS_UNAUTHORIZED, GameAcceptV1, GameControlMsg, GameFecPolicy, GameUdpFrameBody,
+    GameUdpFragmentReassembler, GameUdpProbePacket, MHGP_PROBE_MAGIC, MHGS_CONTROL_MAGIC,
+    OpenGameV1, RegisterDestV1, decode_game_udp_frame, encode_game_udp_fragments,
+    encode_game_udp_inline_into, encode_game_udp_into, encode_game_udp_keepalive_into,
+    encode_game_udp_probe_into, set_udp_dscp_ef,
 };
 use crate::ingress::{IngressRouter, IngressServerHandle};
 use crate::quota::{ActiveFlowPermit, FlowRejectReason};
@@ -321,6 +322,7 @@ struct SessionEntry {
     user_id: String,
     mapping_key: MappingPoolKey,
     tx: mpsc::Sender<SessionCommand>,
+    allow_fragment: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -343,6 +345,7 @@ struct SharedRelayState {
     /// so different clients and different Exits can NEVER collide or hijack each other!
     by_transit_peer_session: RwLock<HashMap<(SocketAddr, u64), TransitSessionEntry>>,
     next_transit_gen: AtomicU64,
+    next_frag_id: AtomicU64,
     live_owners: AtomicUsize,
     owners_zero_notify: Notify,
     fec_budget: GlobalFecBudget,
@@ -357,11 +360,25 @@ impl SharedRelayState {
             by_mapping_key: RwLock::new(HashMap::new()),
             by_transit_peer_session: RwLock::new(HashMap::new()),
             next_transit_gen: AtomicU64::new(1),
+            next_frag_id: AtomicU64::new(1),
             live_owners: AtomicUsize::new(0),
             owners_zero_notify: Notify::new(),
             fec_budget: GlobalFecBudget::new(max_global_fec_bytes),
             total_uplink_packets: AtomicU64::new(0),
             total_downlink_packets: AtomicU64::new(0),
+        }
+    }
+
+    fn session_allows_fragment(&self, session_id: u64) -> bool {
+        self.by_session_id
+            .read()
+            .get(&session_id)
+            .is_some_and(|e| e.allow_fragment.load(Ordering::Acquire))
+    }
+
+    fn set_session_allow_fragment(&self, session_id: u64, allow: bool) {
+        if let Some(e) = self.by_session_id.read().get(&session_id) {
+            e.allow_fragment.store(allow, Ordering::Release);
         }
     }
 
@@ -936,7 +953,8 @@ fn supported_features_for_cfg(cfg: &GameRelayConfig) -> u16 {
         | GAME_FEAT_RS_FEC
         | GAME_FEAT_DUAL_PATH
         | GAME_FEAT_STAGGERED_BURST
-        | GAME_FEAT_KEEPALIVE;
+        | GAME_FEAT_KEEPALIVE
+        | GAME_FEAT_FRAGMENT;
     if cfg.allow_eif_opt_in {
         supported_features |= GAME_FEAT_EIF_INBOUND;
     }
@@ -1487,6 +1505,9 @@ async fn handle_open_game(
         user_id: user.user_id.clone(),
         mapping_key: mapping_key.clone(),
         tx,
+        allow_fragment: Arc::new(std::sync::atomic::AtomicBool::new(
+            (accepted_features & GAME_FEAT_FRAGMENT) != 0,
+        )),
     }) {
         Ok(id) => id,
         Err(e) => return GameAcceptV1::err(GAME_STATUS_INTERNAL_ERROR, e.to_string()),
@@ -1908,6 +1929,7 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
     // Strictly per-endpoint FEC codecs (P1 #3): prevents ANY cross-endpoint recovery corruption!
     let mut uplink_decoders: HashMap<SocketAddr, EndpointUplinkDecoder> = HashMap::new();
     let mut uplink_tick: u64 = 0;
+    let mut uplink_reassembler = GameUdpFragmentReassembler::new();
 
     let mut downlink_adaptive = AdaptiveFecController::with_capabilities(args.accepted_features);
     let mut negotiated_downlink_policy = args
@@ -2360,6 +2382,10 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                             requested_features & supported_features_for_cfg(&args.cfg);
                         args.accepted_features = new_accepted;
                         args.allow_eif = (new_accepted & GAME_FEAT_EIF_INBOUND) != 0;
+                        args.state.set_session_allow_fragment(
+                            args.session_id,
+                            (new_accepted & GAME_FEAT_FRAGMENT) != 0,
+                        );
                         if (new_accepted & GAME_FEAT_DUAL_PATH) == 0 {
                             backup_transit_peer = None;
                         }
@@ -2503,14 +2529,51 @@ async fn run_game_session_owner(mut args: SessionTaskArgs) {
                         }
 
                         // 2. Decode outer frame BEFORE updating `active_transit_peer` or liveness!
-                        let Ok(decoded) = decode_game_udp_frame(&bytes) else {
+                        //    If this datagram is an L7 fragment (`GAME_UDP_SUBTYPE_FRAGMENT`),
+                        //    reassemble transparently and decode the inner complete MHGS1 frame.
+                        let reassembled_owned: Option<Vec<u8>> = match decode_game_udp_frame(&bytes)
+                        {
+                            Ok(DecodedGameUdpFrame {
+                                session_id: frag_sid,
+                                body:
+                                    GameUdpFrameBody::Fragment {
+                                        frag_id,
+                                        frag_idx,
+                                        frag_total,
+                                        chunk,
+                                    },
+                            }) if frag_sid == args.session_id => {
+                                match uplink_reassembler.ingest(
+                                    frag_id,
+                                    frag_idx,
+                                    frag_total,
+                                    chunk,
+                                    Instant::now(),
+                                ) {
+                                    Some(full) => Some(full),
+                                    None => continue,
+                                }
+                            }
+                            Ok(_) => None,
+                            Err(_) => continue,
+                        };
+                        let frame_bytes: &[u8] =
+                            reassembled_owned.as_deref().unwrap_or(&bytes);
+                        let Ok(decoded) = decode_game_udp_frame(frame_bytes) else {
                             continue;
                         };
+                        if decoded.session_id != args.session_id {
+                            continue;
+                        }
                         let can_switch_peer = peer != active_transit_peer
                             && Some(peer) != backup_transit_peer
                             && migrated_away_peer != Some(peer);
 
                         match decoded.body {
+                            GameUdpFrameBody::Fragment { .. } => {
+                                // Never allow nested fragmentation.
+                                continue;
+                            }
                             GameUdpFrameBody::ProbeReq(probe) => {
                                 last_client_rx_at = Instant::now();
                                 let resp = probe.to_response();
@@ -3385,6 +3448,42 @@ async fn send_wire_before_deadline(
 ) -> bool {
     if Instant::now() >= grace_deadline {
         return false;
+    }
+    if wire.len() > GAME_OVERLAY_MAX_UDP_WIRE_BYTES
+        && let Some(state) = count_downlink
+        && wire.len() >= 8
+    {
+        let sid = u64::from_be_bytes(wire[0..8].try_into().unwrap());
+        if state.session_allows_fragment(sid)
+            && let Some(frags) = encode_game_udp_fragments(
+                wire,
+                GAME_OVERLAY_MAX_UDP_WIRE_BYTES,
+                state.next_frag_id.fetch_add(1, Ordering::Relaxed) as u16,
+            )
+        {
+            let grace_sleep =
+                tokio::time::sleep_until(tokio::time::Instant::from_std(grace_deadline));
+            tokio::pin!(grace_sleep);
+            let mut all_ok = true;
+            for frag in frags {
+                if Instant::now() >= grace_deadline {
+                    return false;
+                }
+                let ok = tokio::select! {
+                    biased;
+                    _ = &mut grace_sleep => return false,
+                    res = relay_sock.send_to(&frag, transit_peer) => res.is_ok(),
+                };
+                if !ok {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                state.total_downlink_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            return Instant::now() < grace_deadline;
+        }
     }
     let grace_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(grace_deadline));
     tokio::pin!(grace_sleep);

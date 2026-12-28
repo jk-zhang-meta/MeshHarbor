@@ -69,12 +69,32 @@ pub const MHGP_PROBE_HEADER_LEN: usize = 26;
 /// Maximum optional padding carried inside a [`GameUdpProbePacket`].
 pub const MHGP_MAX_PADDING_LEN: usize = 1350;
 
+/// Maximum UDP payload size safe to transmit over MeshHarbor's `1280 B` overlay MTU
+/// (both IPv4 `1280 - 20 - 8 = 1252` and IPv6 `1280 - 40 - 8 = 1232`) with ZERO IP
+/// fragmentation and ZERO userspace `smoltcp` netstack drops.
+///
+/// Any encoded `MHGS1` frame larger than this threshold (e.g. Valve Dota 2 / CS2 1300 B
+/// SDR probes -> 1334 B wire frame) is transparently split into `2..=4` `MHGS1` subtype-6
+/// fragments when `GAME_FEAT_FRAGMENT` is negotiated, while all normal `<= 1232 B` game
+/// tick packets transmit in a single zero-overhead datagram.
+pub const GAME_OVERLAY_MAX_UDP_WIRE_BYTES: usize = 1232;
+/// Fixed header size of one `GAME_UDP_SUBTYPE_FRAGMENT` packet:
+/// `[session_id: 8B][dst_id=0: 2B][sub_type=6: 1B][frag_id: 2B][frag_idx: 1B][frag_total: 1B]`.
+pub const GAME_UDP_FRAGMENT_HEADER_LEN: usize = 15;
+/// Maximum chunks permitted per fragmented `MHGS1` frame (caps reassembly memory & DoS surface).
+pub const GAME_UDP_MAX_FRAGMENTS: u8 = 4;
+/// Maximum reassembled `MHGS1` frame length accepted by [`GameUdpFragmentReassembler`].
+pub const GAME_UDP_MAX_REASSEMBLED_WIRE_BYTES: usize = 2048;
+
 /// Data-plane `dst_id == 0` sub-frame types.
 pub const GAME_UDP_SUBTYPE_INLINE_IPV4: u8 = 1;
 pub const GAME_UDP_SUBTYPE_INLINE_IPV6: u8 = 2;
 pub const GAME_UDP_SUBTYPE_PROBE_REQ: u8 = 3;
 pub const GAME_UDP_SUBTYPE_PROBE_RESP: u8 = 4;
 pub const GAME_UDP_SUBTYPE_KEEPALIVE: u8 = 5;
+/// Transparent L7 fragment carrying a slice of an oversized `MHGS1` frame so 1300-1472 B
+/// game UDP datagrams (e.g. Valve SDR) cross `1280 B` WireGuard/netstack overlays loss-free.
+pub const GAME_UDP_SUBTYPE_FRAGMENT: u8 = 6;
 
 /// Capability flags negotiated during `OpenGameV1` / `GameAcceptV1`.
 pub const GAME_FEAT_XOR_FEC: u16 = 1 << 0;
@@ -86,6 +106,9 @@ pub const GAME_FEAT_RS_FEC: u16 = 1 << 5;
 /// Request flag indicating an authenticated `OpenGameV1` is establishing a secondary
 /// dual-path backup transit leg on an existing session WITHOUT migrating the primary peer.
 pub const GAME_FEAT_BACKUP_ATTACH: u16 = 1 << 6;
+/// Transparent L7 fragmentation (`GAME_UDP_SUBTYPE_FRAGMENT`) for oversized game datagrams
+/// exceeding the `1280 B` overlay MTU (`GAME_OVERLAY_MAX_UDP_WIRE_BYTES = 1232`).
+pub const GAME_FEAT_FRAGMENT: u16 = 1 << 7;
 
 /// Expedited Forwarding (EF) DSCP value (`46`, RFC 3246).
 pub const DSCP_EF: u8 = 46;
@@ -1308,6 +1331,13 @@ pub enum GameUdpFrameBody<'a> {
     ProbeResp(GameUdpProbePacket),
     /// `dst_id == 0`, `sub_type == 5`: lightweight NAT / transit keepalive.
     Keepalive { seq: u32, timestamp_us: u64 },
+    /// `dst_id == 0`, `sub_type == 6`: transparent L7 fragment of an oversized `MHGS1` frame.
+    Fragment {
+        frag_id: u16,
+        frag_idx: u8,
+        frag_total: u8,
+        chunk: &'a [u8],
+    },
 }
 
 /// Decoded native UDP data-plane datagram.
@@ -1514,7 +1544,176 @@ pub fn decode_game_udp_frame(buf: &[u8]) -> Result<DecodedGameUdpFrame<'_>> {
                 },
             })
         }
+        GAME_UDP_SUBTYPE_FRAGMENT => {
+            if rest.len() < 5 {
+                bail!("truncated Fragment game UDP frame: {}", rest.len());
+            }
+            let frag_id = u16::from_be_bytes([rest[0], rest[1]]);
+            let frag_idx = rest[2];
+            let frag_total = rest[3];
+            let chunk = &rest[4..];
+            if !(2..=GAME_UDP_MAX_FRAGMENTS).contains(&frag_total) || frag_idx >= frag_total {
+                bail!("invalid Fragment bounds idx={frag_idx} total={frag_total}");
+            }
+            Ok(DecodedGameUdpFrame {
+                session_id,
+                body: GameUdpFrameBody::Fragment {
+                    frag_id,
+                    frag_idx,
+                    frag_total,
+                    chunk,
+                },
+            })
+        }
         other => bail!("unsupported game UDP dst_id=0 sub_type {other}"),
+    }
+}
+
+/// Split an already-encoded `MHGS1` wire frame into `2..=GAME_UDP_MAX_FRAGMENTS` subtype-6
+/// fragments when `wire_frame.len() > max_wire_bytes`.
+///
+/// Returns `None` on the common fast path (`wire_frame.len() <= max_wire_bytes`) with ZERO
+/// allocation, or if the frame cannot be cleanly fragmented (missing 8-byte `session_id` or
+/// exceeding [`GAME_UDP_MAX_REASSEMBLED_WIRE_BYTES`]).
+pub fn encode_game_udp_fragments(
+    wire_frame: &[u8],
+    max_wire_bytes: usize,
+    frag_id: u16,
+) -> Option<Vec<Vec<u8>>> {
+    if wire_frame.len() <= max_wire_bytes
+        || wire_frame.len() < 8
+        || wire_frame.len() > GAME_UDP_MAX_REASSEMBLED_WIRE_BYTES
+        || max_wire_bytes <= GAME_UDP_FRAGMENT_HEADER_LEN
+    {
+        return None;
+    }
+    let session_id = u64::from_be_bytes(wire_frame[0..8].try_into().ok()?);
+    if session_id == 0 {
+        return None;
+    }
+    let max_chunk = max_wire_bytes - GAME_UDP_FRAGMENT_HEADER_LEN;
+    let total = wire_frame.len().div_ceil(max_chunk);
+    if total < 2 || total > GAME_UDP_MAX_FRAGMENTS as usize {
+        return None;
+    }
+    // Balance chunk lengths evenly so both packets are comfortably below overlay MTU.
+    let balanced_chunk = wire_frame.len().div_ceil(total);
+    let mut out = Vec::with_capacity(total);
+    for (idx, chunk) in wire_frame.chunks(balanced_chunk).enumerate() {
+        let mut pkt = Vec::with_capacity(GAME_UDP_FRAGMENT_HEADER_LEN + chunk.len());
+        pkt.extend_from_slice(&session_id.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.push(GAME_UDP_SUBTYPE_FRAGMENT);
+        pkt.extend_from_slice(&frag_id.to_be_bytes());
+        pkt.push(idx as u8);
+        pkt.push(total as u8);
+        pkt.extend_from_slice(chunk);
+        out.push(pkt);
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone)]
+struct FragmentReassemblySlot {
+    frag_id: u16,
+    frag_total: u8,
+    received_mask: u8,
+    total_bytes: usize,
+    created_at: Instant,
+    chunks: [Option<Vec<u8>>; GAME_UDP_MAX_FRAGMENTS as usize],
+}
+
+/// Bounded per-session L7 reassembler for [`GameUdpFrameBody::Fragment`] packets.
+///
+/// Enforces strict memory bounds (`MAX_INFLIGHT = 32`, `GAME_UDP_MAX_FRAGMENTS = 4`,
+/// `GAME_UDP_MAX_REASSEMBLED_WIRE_BYTES = 2048`, `TTL = 500 ms`) so malformed or spoofed
+/// fragments can never exhaust memory.
+#[derive(Debug, Default)]
+pub struct GameUdpFragmentReassembler {
+    slots: VecDeque<FragmentReassemblySlot>,
+}
+
+impl GameUdpFragmentReassembler {
+    const MAX_INFLIGHT: usize = 32;
+    const SLOT_TTL: Duration = Duration::from_millis(500);
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one verified `Fragment` belonging to this session. Returns `Some(full_wire_frame)`
+    /// as soon as all `frag_total` chunks have arrived (idempotent on duplicate chunks).
+    pub fn ingest(
+        &mut self,
+        frag_id: u16,
+        frag_idx: u8,
+        frag_total: u8,
+        chunk: &[u8],
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        if !(2..=GAME_UDP_MAX_FRAGMENTS).contains(&frag_total)
+            || frag_idx >= frag_total
+            || chunk.is_empty()
+            || chunk.len() > GAME_UDP_MAX_REASSEMBLED_WIRE_BYTES
+        {
+            return None;
+        }
+        // Evict expired slots.
+        while let Some(front) = self.slots.front() {
+            if now.saturating_duration_since(front.created_at) >= Self::SLOT_TTL {
+                self.slots.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let pos = if let Some(idx) = self.slots.iter().position(|s| s.frag_id == frag_id) {
+            if self.slots[idx].frag_total != frag_total {
+                // Conflicting metadata for same frag_id -> drop stale slot cleanly.
+                self.slots.remove(idx);
+                return None;
+            }
+            idx
+        } else {
+            while self.slots.len() >= Self::MAX_INFLIGHT {
+                self.slots.pop_front();
+            }
+            self.slots.push_back(FragmentReassemblySlot {
+                frag_id,
+                frag_total,
+                received_mask: 0,
+                total_bytes: 0,
+                created_at: now,
+                chunks: std::array::from_fn(|_| None),
+            });
+            self.slots.len() - 1
+        };
+
+        let slot = &mut self.slots[pos];
+        let bit = 1u8 << frag_idx;
+        if (slot.received_mask & bit) == 0 {
+            let new_total = slot.total_bytes.saturating_add(chunk.len());
+            if new_total > GAME_UDP_MAX_REASSEMBLED_WIRE_BYTES {
+                self.slots.remove(pos);
+                return None;
+            }
+            slot.chunks[frag_idx as usize] = Some(chunk.to_vec());
+            slot.received_mask |= bit;
+            slot.total_bytes = new_total;
+        }
+
+        let complete_mask = (1u8 << frag_total) - 1;
+        if slot.received_mask == complete_mask {
+            let done = self.slots.remove(pos)?;
+            let mut full = Vec::with_capacity(done.total_bytes);
+            for i in 0..(done.frag_total as usize) {
+                if let Some(ref c) = done.chunks[i] {
+                    full.extend_from_slice(c);
+                }
+            }
+            return Some(full);
+        }
+        None
     }
 }
 
@@ -4361,6 +4560,74 @@ mod tests {
                 + GAME_RS_PARITY_EXTRA_OVERHEAD
                 + max_eth
                 <= eth_budget
+        );
+    }
+
+    #[test]
+    fn mhgs1_l7_fragmentation_handles_1300b_valve_sdr_within_1280_overlay_mtu() {
+        let mut enc = GameFecEncoder::new(GameFecMode::Off).unwrap();
+        let sid = 0x0102_0304_0506_0708u64;
+        let dst: SocketAddr = "103.10.124.45:27015".parse().unwrap();
+
+        // 1. Small 200B game tick packet -> <= 1232 B fast path returns None (zero overhead).
+        let small_mhg1 = enc.encode_packet(&vec![0x33u8; 200]).unwrap();
+        let small_wire = encode_game_udp_inline(sid, dst, &small_mhg1[0]).unwrap();
+        assert!(small_wire.len() <= GAME_OVERLAY_MAX_UDP_WIRE_BYTES);
+        assert!(
+            encode_game_udp_fragments(&small_wire, GAME_OVERLAY_MAX_UDP_WIRE_BYTES, 1).is_none()
+        );
+
+        // 2. Real Dota 2 / CS2 1300B Valve SDR packet -> 1334 B wire frame splits into 2 <= 1232 B fragments.
+        let sdr_payload: Vec<u8> = (0..1300).map(|i| (i & 0xFF) as u8).collect();
+        let big_mhg1 = enc.encode_packet(&sdr_payload).unwrap();
+        let big_wire = encode_game_udp_inline(sid, dst, &big_mhg1[0]).unwrap();
+        assert_eq!(big_wire.len(), 1334);
+        let frags =
+            encode_game_udp_fragments(&big_wire, GAME_OVERLAY_MAX_UDP_WIRE_BYTES, 42).unwrap();
+        assert_eq!(frags.len(), 2);
+        for f in &frags {
+            assert!(f.len() <= GAME_OVERLAY_MAX_UDP_WIRE_BYTES);
+        }
+
+        // 3. Reassemble out-of-order + duplicate chunk cleanly.
+        let mut reasm = GameUdpFragmentReassembler::new();
+        let now = Instant::now();
+        let f1 = decode_game_udp_frame(&frags[1]).unwrap();
+        assert_eq!(f1.session_id, sid);
+        let GameUdpFrameBody::Fragment {
+            frag_id: id1,
+            frag_idx: idx1,
+            frag_total: tot1,
+            chunk: c1,
+        } = f1.body
+        else {
+            panic!("expected Fragment");
+        };
+        assert!(reasm.ingest(id1, idx1, tot1, c1, now).is_none());
+        // Duplicate chunk 1 is idempotent.
+        assert!(reasm.ingest(id1, idx1, tot1, c1, now).is_none());
+
+        let f0 = decode_game_udp_frame(&frags[0]).unwrap();
+        let GameUdpFrameBody::Fragment {
+            frag_id: id0,
+            frag_idx: idx0,
+            frag_total: tot0,
+            chunk: c0,
+        } = f0.body
+        else {
+            panic!("expected Fragment");
+        };
+        let full = reasm
+            .ingest(id0, idx0, tot0, c0, now)
+            .expect("complete reassembly");
+        assert_eq!(full, big_wire);
+
+        // 4. Stale incomplete fragment expires cleanly after 500ms TTL.
+        assert!(reasm.ingest(99, 0, 2, b"part0", now).is_none());
+        assert!(
+            reasm
+                .ingest(99, 1, 2, b"part1", now + Duration::from_millis(600))
+                .is_none()
         );
     }
 }
