@@ -1974,6 +1974,12 @@ mod runtime {
                 .and_then(|(p, _)| p.parent().map(|dir| dir.join("vpn-templates")));
             let vpn_data_dir = resolve_vpn_data_dir(config_persist.as_ref());
             let game_accel = game_udp::GameAccelRuntime::for_data_dir(&vpn_data_dir);
+            #[cfg(feature = "overlay-netstack")]
+            game_accel.set_overlay_netstack(
+                cfg.org_runtime_key(),
+                cfg.netstack_socks_port.is_some(),
+                netstack_rx.clone(),
+            );
             let tenant_key = if !cfg.tenant_id.trim().is_empty() {
                 cfg.tenant_id.trim().to_string()
             } else {

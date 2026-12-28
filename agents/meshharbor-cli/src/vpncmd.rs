@@ -275,24 +275,56 @@ pub enum VpnGameBoostAction {
 }
 
 /// Wire contract: HarborFabric UDP FEC anti-loss strategy inside [`VpnGameBoostConfig`]
-/// (matches `meshharbor_vpn_core::game_fec::GameFecMode` byte-for-byte).
+/// (matches `meshharbor_node_core::vpn_policy::GameBoostFecMode` byte-for-byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum VpnGameBoostFecMode {
     #[default]
     Off,
+    Adaptive,
+    #[serde(alias = "dual_path_race")]
     DualDuplicate,
     XorParity {
+        #[serde(default = "default_cli_fec_group_size")]
         group_size: u8,
     },
+    RsParity {
+        #[serde(default = "default_cli_rs_k")]
+        k: u8,
+        #[serde(default = "default_cli_rs_r")]
+        r: u8,
+    },
+    StaggeredBurst {
+        #[serde(default = "default_cli_stagger_ms")]
+        stagger_ms: u16,
+    },
+}
+
+const fn default_cli_fec_group_size() -> u8 {
+    4
+}
+
+const fn default_cli_rs_k() -> u8 {
+    4
+}
+
+const fn default_cli_rs_r() -> u8 {
+    2
+}
+
+const fn default_cli_stagger_ms() -> u16 {
+    4
 }
 
 impl VpnGameBoostFecMode {
     pub fn display_label(self) -> String {
         match self {
             Self::Off => "off".to_string(),
+            Self::Adaptive => "adaptive".to_string(),
             Self::DualDuplicate => "dual_duplicate (2x)".to_string(),
             Self::XorParity { group_size } => format!("xor_parity (k={group_size})"),
+            Self::RsParity { k, r } => format!("rs_parity (k={k}, r={r})"),
+            Self::StaggeredBurst { stagger_ms } => format!("staggered_burst ({stagger_ms}ms)"),
         }
     }
 }
@@ -1419,15 +1451,19 @@ pub async fn run_vpn(action: VpnAction) -> Result<()> {
     }
 }
 
-/// Validate and normalize a Game Boost preset ID.
+/// Validate and normalize a Game Boost preset ID (all 22 built-in presets + `custom`).
 pub fn normalize_game_boost_preset(raw: &str) -> Result<String> {
-    let low = raw.trim().to_ascii_lowercase();
+    let low = raw.trim().to_ascii_lowercase().replace('-', "_");
     match low.as_str() {
-        "cs2" | "valorant" | "apex" | "lol" | "steam" | "overwatch" | "discord" | "epic"
+        "cs2" | "valorant" | "apex" | "pubg" | "delta_force" | "cod" | "overwatch" | "tarkov"
+        | "r6s" | "lol" | "dota2" | "naraka" | "marvel_rivals" | "mhwilds" | "helldivers2"
+        | "poe2" | "gta_online" | "minecraft" | "steam" | "epic" | "battlenet" | "discord"
         | "custom" => Ok(low),
         other => bail!(
-            "invalid game-boost preset {other:?}: expected cs2, valorant, apex, lol, steam, \
-             overwatch, discord, epic, or custom"
+            "invalid game-boost preset {other:?}: expected one of the built-in presets \
+             (cs2, valorant, apex, pubg, delta_force, cod, overwatch, tarkov, r6s, lol, dota2, \
+             naraka, marvel_rivals, mhwilds, helldivers2, poe2, gta_online, minecraft, steam, \
+             epic, battlenet, discord) or custom"
         ),
     }
 }
@@ -1443,25 +1479,34 @@ pub fn normalize_game_boost_region(raw: &str) -> Result<String> {
     }
 }
 
-/// Validate and parse a HarborFabric Game Boost UDP FEC mode (`off | dual | xor4`,
-/// also accepting `dual_duplicate` and `xor2..=xor8`).
+/// Validate and parse a HarborFabric Game Boost UDP FEC mode (`off | adaptive | dual | xor4 | rs | stagger`,
+/// also accepting `dual_duplicate`, `dual_path_race`, `rs_parity`, `staggered_burst`, and `xor2..=xor8`).
 pub fn parse_game_boost_fec(raw: &str) -> Result<VpnGameBoostFecMode> {
     let low = raw.trim().to_ascii_lowercase().replace('-', "_");
     match low.as_str() {
         "off" | "none" => Ok(VpnGameBoostFecMode::Off),
-        "dual" | "dual_duplicate" => Ok(VpnGameBoostFecMode::DualDuplicate),
+        "adaptive" | "auto" => Ok(VpnGameBoostFecMode::Adaptive),
+        "dual" | "dual_duplicate" | "dual_path_race" => Ok(VpnGameBoostFecMode::DualDuplicate),
+        "rs" | "rs_parity" => Ok(VpnGameBoostFecMode::RsParity { k: 4, r: 2 }),
+        "stagger" | "staggered" | "staggered_burst" => {
+            Ok(VpnGameBoostFecMode::StaggeredBurst { stagger_ms: 4 })
+        }
         "xor4" | "xor_parity" => Ok(VpnGameBoostFecMode::XorParity { group_size: 4 }),
         s if s.starts_with("xor") => {
             let suffix = s.trim_start_matches("xor");
             let k = suffix.parse::<u8>().map_err(|_| {
-                anyhow::anyhow!("invalid --fec mode {raw:?}: expected off, dual, or xor4")
+                anyhow::anyhow!(
+                    "invalid --fec mode {raw:?}: expected off, adaptive, dual, xor4, rs, or stagger"
+                )
             })?;
             if !(2..=8).contains(&k) {
                 bail!("invalid XOR FEC group size {k}: expected 2..=8 (e.g. xor4)");
             }
             Ok(VpnGameBoostFecMode::XorParity { group_size: k })
         }
-        other => bail!("invalid --fec mode {other:?}: expected off, dual, or xor4"),
+        other => bail!(
+            "invalid --fec mode {other:?}: expected off, adaptive, dual, xor4, rs, or stagger"
+        ),
     }
 }
 
@@ -3684,10 +3729,36 @@ mod tests {
         ));
 
         for p in [
-            "cs2", "valorant", "apex", "lol", "steam", "overwatch", "discord", "epic", "custom",
+            "cs2",
+            "valorant",
+            "apex",
+            "pubg",
+            "delta_force",
+            "cod",
+            "overwatch",
+            "tarkov",
+            "r6s",
+            "lol",
+            "dota2",
+            "naraka",
+            "marvel_rivals",
+            "mhwilds",
+            "helldivers2",
+            "poe2",
+            "gta_online",
+            "minecraft",
+            "steam",
+            "epic",
+            "battlenet",
+            "discord",
+            "custom",
         ] {
             assert_eq!(normalize_game_boost_preset(p).unwrap(), p);
         }
+        assert_eq!(
+            normalize_game_boost_preset("delta-force").unwrap(),
+            "delta_force"
+        );
         assert!(normalize_game_boost_preset("tetris").is_err());
 
         for r in ["auto", "hk", "jp", "sg", "us_west", "eu"] {
@@ -3698,29 +3769,81 @@ mod tests {
 
         assert_eq!(parse_game_boost_fec("off").unwrap(), VpnGameBoostFecMode::Off);
         assert_eq!(
+            parse_game_boost_fec("adaptive").unwrap(),
+            VpnGameBoostFecMode::Adaptive
+        );
+        assert_eq!(
+            parse_game_boost_fec("auto").unwrap(),
+            VpnGameBoostFecMode::Adaptive
+        );
+        assert_eq!(
             parse_game_boost_fec("dual").unwrap(),
+            VpnGameBoostFecMode::DualDuplicate
+        );
+        assert_eq!(
+            parse_game_boost_fec("dual_path_race").unwrap(),
             VpnGameBoostFecMode::DualDuplicate
         );
         assert_eq!(
             parse_game_boost_fec("xor4").unwrap(),
             VpnGameBoostFecMode::XorParity { group_size: 4 }
         );
+        assert_eq!(
+            parse_game_boost_fec("rs").unwrap(),
+            VpnGameBoostFecMode::RsParity { k: 4, r: 2 }
+        );
+        assert_eq!(
+            parse_game_boost_fec("stagger").unwrap(),
+            VpnGameBoostFecMode::StaggeredBurst { stagger_ms: 4 }
+        );
         assert!(parse_game_boost_fec("xor1").is_err());
         assert!(parse_game_boost_fec("xor9").is_err());
         assert!(parse_game_boost_fec("bogus").is_err());
 
-        // Verify exact Wave-2 FEC Serde wire representation.
+        // Verify exact HarborFabric FEC Serde wire representation (roundtrip + alias).
         assert_eq!(
             serde_json::to_value(VpnGameBoostFecMode::Off).unwrap(),
             serde_json::json!({ "mode": "off" })
+        );
+        assert_eq!(
+            serde_json::to_value(VpnGameBoostFecMode::Adaptive).unwrap(),
+            serde_json::json!({ "mode": "adaptive" })
+        );
+        assert_eq!(
+            serde_json::from_str::<VpnGameBoostFecMode>(r#"{"mode":"adaptive"}"#).unwrap(),
+            VpnGameBoostFecMode::Adaptive
         );
         assert_eq!(
             serde_json::to_value(VpnGameBoostFecMode::DualDuplicate).unwrap(),
             serde_json::json!({ "mode": "dual_duplicate" })
         );
         assert_eq!(
+            serde_json::from_str::<VpnGameBoostFecMode>(r#"{"mode":"dual_path_race"}"#).unwrap(),
+            VpnGameBoostFecMode::DualDuplicate
+        );
+        assert_eq!(
             serde_json::to_value(VpnGameBoostFecMode::XorParity { group_size: 4 }).unwrap(),
             serde_json::json!({ "mode": "xor_parity", "group_size": 4 })
+        );
+        assert_eq!(
+            serde_json::to_value(VpnGameBoostFecMode::RsParity { k: 4, r: 2 }).unwrap(),
+            serde_json::json!({ "mode": "rs_parity", "k": 4, "r": 2 })
+        );
+        assert_eq!(
+            serde_json::from_str::<VpnGameBoostFecMode>(r#"{"mode":"rs_parity","k":4,"r":2}"#)
+                .unwrap(),
+            VpnGameBoostFecMode::RsParity { k: 4, r: 2 }
+        );
+        assert_eq!(
+            serde_json::to_value(VpnGameBoostFecMode::StaggeredBurst { stagger_ms: 4 }).unwrap(),
+            serde_json::json!({ "mode": "staggered_burst", "stagger_ms": 4 })
+        );
+        assert_eq!(
+            serde_json::from_str::<VpnGameBoostFecMode>(
+                r#"{"mode":"staggered_burst","stagger_ms":4}"#
+            )
+            .unwrap(),
+            VpnGameBoostFecMode::StaggeredBurst { stagger_ms: 4 }
         );
 
         // App-rule normalization & validation.

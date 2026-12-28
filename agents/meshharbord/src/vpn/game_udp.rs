@@ -49,12 +49,12 @@ use meshharbor_vpn_core::game_session::{
     GAME_FEAT_BACKUP_ATTACH, GAME_FEAT_DUAL_PATH, GAME_FEAT_KEEPALIVE, GAME_FEAT_RS_FEC,
     GAME_FEAT_STAGGERED_BURST, GAME_FEAT_XOR_FEC, GameAcceptV1, GameAccelEntrySelection,
     GameAccelExitSelection, GameControlMsg, GameEntryMode, GameExitMode, GameFecPolicy,
-    GameRouteCandidate, GameRouteSelector, GameTrafficClass, GameUdpFrameBody, MHGP_PROBE_MAGIC,
-    MHGS_CONTROL_MAGIC, MHGS_VERSION, OpenGameV1, RedundancyBudgetGuard, StunFilteringBehavior,
-    StunMappingBehavior, StunNatReport, TrafficClassifyInput, UdpEchoProbeReport,
-    classify_game_traffic, compute_game_route_score, decode_game_udp_frame, encode_game_udp_inline,
-    encode_game_udp_keepalive_into, is_bulk_cdn_host, probe_stun_nat_behavior, probe_udp_echo_rtt,
-    set_udp_dscp_ef,
+    GameRouteCandidate, GameRouteSelector, GameTrafficClass, GameUdpFrameBody, GameUdpProbePacket,
+    MHGP_PROBE_HEADER_LEN, MHGP_PROBE_MAGIC, MHGS_CONTROL_MAGIC, MHGS_VERSION, OpenGameV1,
+    RedundancyBudgetGuard, StunFilteringBehavior, StunMappingBehavior, StunNatReport,
+    TrafficClassifyInput, UdpEchoProbeReport, classify_game_traffic, compute_game_route_score,
+    decode_game_udp_frame, encode_game_udp_inline, encode_game_udp_keepalive_into,
+    is_bulk_cdn_host, probe_stun_nat_behavior, probe_udp_echo_rtt, set_udp_dscp_ef,
 };
 
 const DEFAULT_PROBE_COUNT: u32 = 10;
@@ -455,12 +455,140 @@ impl PerDestinationFecTable {
     }
 }
 
+/// Return `true` iff `ip` is in MeshHarbor's encrypted WireGuard/QUIC overlay address space
+/// (`100.64.0.0/10` IPv4 CGNAT or `fd72:6f6f:6d6c::/48` derived IPv6 — excluding loopback).
+fn is_overlay_only_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (64..=127).contains(&o[1])
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd72 && s[1] == 0x6f6f && s[2] == 0x6d6c
+        }
+    }
+}
+
+/// Per-org userspace overlay netstack hook used on OS-free overlay hosts (e.g. Windows
+/// `netstack` mode where `100.64.0.0/10` has no Windows OS route table entry).
+#[cfg(feature = "overlay-netstack")]
+#[derive(Clone)]
+struct OverlayNetstackUdpConfig {
+    org_key: String,
+    explicit_netstack: bool,
+    handle_rx: tokio::sync::watch::Receiver<Option<tunnel_core::overlay::netstack::NetstackHandle>>,
+}
+
+#[cfg(feature = "overlay-netstack")]
+impl OverlayNetstackUdpConfig {
+    fn should_use_netstack(&self) -> bool {
+        self.explicit_netstack
+            || !crate::overlay_supervision::process_can_create_os_tun()
+            || crate::overlay_supervision::is_org_in_netstack_mode(&self.org_key)
+            || self.handle_rx.borrow().is_some()
+    }
+
+    fn current_handle(&self) -> Option<tunnel_core::overlay::netstack::NetstackHandle> {
+        self.handle_rx.borrow().clone()
+    }
+}
+
+/// Upstream UDP send half supporting both OS kernel sockets (Linux/macOS TUN, loopback tests,
+/// public Bulk CDN bypass) and in-process userspace netstack sockets (`NetstackHandle::udp_bind`).
+#[derive(Clone)]
+enum UpstreamUdpSender {
+    Os(Arc<UdpSocket>),
+    #[cfg(feature = "overlay-netstack")]
+    Netstack(tunnel_core::overlay::netstack::NsUdpSender),
+}
+
+impl UpstreamUdpSender {
+    async fn send_to(&self, data: &[u8], dst: SocketAddr) -> std::io::Result<()> {
+        match self {
+            Self::Os(sock) => sock.send_to(data, dst).await.map(|_| ()),
+            #[cfg(feature = "overlay-netstack")]
+            Self::Netstack(ns) => ns.send_to(data, dst).await,
+        }
+    }
+
+    fn try_send_close(&self, data: Vec<u8>, dst: SocketAddr) {
+        match self {
+            Self::Os(sock) => {
+                let _ = sock.try_send_to(&data, dst);
+            }
+            #[cfg(feature = "overlay-netstack")]
+            Self::Netstack(ns) => {
+                let ns = ns.clone();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = ns.send_to(&data, dst).await;
+                    });
+                }
+            }
+        }
+    }
+
+    fn matches_family(&self, want_ipv6: bool) -> bool {
+        match self {
+            Self::Os(sock) => sock
+                .local_addr()
+                .is_ok_and(|a| a.is_ipv6() == want_ipv6),
+            #[cfg(feature = "overlay-netstack")]
+            Self::Netstack(_) => true,
+        }
+    }
+
+    fn supports_target(&self, target: SocketAddr, prefer_netstack: bool) -> bool {
+        match self {
+            Self::Os(sock) => {
+                !prefer_netstack
+                    && sock
+                        .local_addr()
+                        .is_ok_and(|a| a.is_ipv6() == target.is_ipv6())
+            }
+            #[cfg(feature = "overlay-netstack")]
+            Self::Netstack(_) => prefer_netstack && is_overlay_only_ip(target.ip()),
+        }
+    }
+
+    #[cfg(test)]
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        match self {
+            Self::Os(sock) => sock.local_addr(),
+            #[cfg(feature = "overlay-netstack")]
+            Self::Netstack(_) => Err(std::io::Error::other("userspace netstack udp socket")),
+        }
+    }
+}
+
+enum UpstreamUdpReceiver {
+    Os(Arc<UdpSocket>),
+    #[cfg(feature = "overlay-netstack")]
+    Netstack(tunnel_core::overlay::netstack::NsUdpSocket),
+}
+
+impl UpstreamUdpReceiver {
+    async fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Os(sock) => sock.recv_from(buf).await,
+            #[cfg(feature = "overlay-netstack")]
+            Self::Netstack(ns) => {
+                let (data, src) = ns.recv_from().await?;
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok((n, src))
+            }
+        }
+    }
+}
+
 struct FlowShared {
     key: FlowKey,
     mapping_id: u64,
-    upstream_sock: Arc<UdpSocket>,
+    upstream_sock: UpstreamUdpSender,
     /// Optional companion upstream UDP socket for backup path / mixed IPv4-IPv6 dual-path (`P0-01`).
-    backup_upstream_sock: StdMutex<Option<Arc<UdpSocket>>>,
+    backup_upstream_sock: StdMutex<Option<UpstreamUdpSender>>,
     last_used_ms: AtomicU64,
     expected_peers: StdMutex<Vec<SocketAddr>>,
     /// Active authenticated `MHGS1` session ID (`0` until `GameAcceptV1` commits).
@@ -486,19 +614,31 @@ impl FlowShared {
         self.last_used_ms.store(now_ms, Ordering::Relaxed);
     }
 
-    fn socket_for_family(&self, want_ipv6: bool) -> Option<Arc<UdpSocket>> {
-        if self
-            .upstream_sock
-            .local_addr()
-            .is_ok_and(|a| a.is_ipv6() == want_ipv6)
-        {
-            return Some(Arc::clone(&self.upstream_sock));
+    fn socket_for_family(&self, want_ipv6: bool) -> Option<UpstreamUdpSender> {
+        if self.upstream_sock.matches_family(want_ipv6) {
+            return Some(self.upstream_sock.clone());
         }
         self.backup_upstream_sock
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .filter(|s| s.local_addr().is_ok_and(|a| a.is_ipv6() == want_ipv6))
+            .filter(|s| s.matches_family(want_ipv6))
+            .cloned()
+    }
+
+    fn socket_for_target(
+        &self,
+        target: SocketAddr,
+        prefer_netstack: bool,
+    ) -> Option<UpstreamUdpSender> {
+        if self.upstream_sock.supports_target(target, prefer_netstack) {
+            return Some(self.upstream_sock.clone());
+        }
+        self.backup_upstream_sock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|s| s.supports_target(target, prefer_netstack))
             .cloned()
     }
 
@@ -534,7 +674,7 @@ impl FlowShared {
                 .encode()
             {
                 if let Some(sock) = self.socket_for_family(relay_addr.is_ipv6()) {
-                    let _ = sock.try_send_to(&wire, relay_addr);
+                    sock.try_send_close(wire, relay_addr);
                 }
             }
         }
@@ -581,7 +721,7 @@ struct QueuedStaggeredPacket {
     due_at_ms: u64,
     expires_at_ms: u64,
     target: SocketAddr,
-    upstream_sock: Option<Arc<UdpSocket>>,
+    upstream_sock: Option<UpstreamUdpSender>,
     data: Vec<u8>,
 }
 
@@ -610,7 +750,7 @@ impl AssocStaggeredQueue {
         stagger_ms: u16,
         assoc_id: Option<u64>,
         target: SocketAddr,
-        upstream_sock: Option<Arc<UdpSocket>>,
+        upstream_sock: Option<UpstreamUdpSender>,
         data: Vec<u8>,
     ) -> bool {
         while self
@@ -919,6 +1059,8 @@ fn registry_key(vpn_data_dir: &Path) -> PathBuf {
 struct GameAccelCore {
     config: StdRwLock<GameAccelRuntimeConfig>,
     auth_ctx: StdRwLock<Option<GameSessionAuthContext>>,
+    #[cfg(feature = "overlay-netstack")]
+    overlay_netstack: StdRwLock<Option<OverlayNetstackUdpConfig>>,
     route: StdRwLock<ActiveRouteSnapshot>,
     probe_cache: StdRwLock<CachedProbeMeasurements>,
     counters: AtomicCounters,
@@ -940,6 +1082,8 @@ impl GameAccelCore {
         Self {
             config: StdRwLock::new(GameAccelRuntimeConfig::default()),
             auth_ctx: StdRwLock::new(None),
+            #[cfg(feature = "overlay-netstack")]
+            overlay_netstack: StdRwLock::new(None),
             route: StdRwLock::new(ActiveRouteSnapshot {
                 engine_mode: "stopped".to_string(),
                 standalone_without_vpn: true,
@@ -957,6 +1101,67 @@ impl GameAccelCore {
             stagger_notify: Arc::new(Notify::new()),
             #[cfg(feature = "vpn-client")]
             dataplane: StdMutex::new(DataPlaneState::new()),
+        }
+    }
+
+    #[cfg(feature = "overlay-netstack")]
+    fn set_overlay_netstack(
+        &self,
+        org_key: String,
+        explicit_netstack: bool,
+        handle_rx: tokio::sync::watch::Receiver<Option<tunnel_core::overlay::netstack::NetstackHandle>>,
+    ) {
+        *self
+            .overlay_netstack
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(OverlayNetstackUdpConfig {
+            org_key,
+            explicit_netstack,
+            handle_rx,
+        });
+    }
+
+    fn should_use_netstack_for_target(&self, target: SocketAddr) -> bool {
+        #[cfg(feature = "overlay-netstack")]
+        {
+            is_overlay_only_ip(target.ip())
+                && self
+                    .overlay_netstack
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(OverlayNetstackUdpConfig::should_use_netstack)
+        }
+        #[cfg(not(feature = "overlay-netstack"))]
+        {
+            let _ = target;
+            false
+        }
+    }
+
+    #[cfg(feature = "overlay-netstack")]
+    fn active_netstack_handle(&self) -> Option<tunnel_core::overlay::netstack::NetstackHandle> {
+        self.overlay_netstack
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(OverlayNetstackUdpConfig::current_handle)
+    }
+
+    fn evict_flow_if_same(&self, flow: &Arc<FlowShared>) {
+        let removed = {
+            let mut flows = self.flows.write().unwrap_or_else(|e| e.into_inner());
+            let should_remove = flows
+                .get(&flow.key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.shared, flow));
+            if should_remove {
+                flows.remove(&flow.key)
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = removed {
+            entry.abort_all();
         }
     }
 
@@ -1168,9 +1373,9 @@ impl GameAccelCore {
     fn attach_companion_socket_if_associated(
         &self,
         flow: &Arc<FlowShared>,
-        comp_sock: Arc<UdpSocket>,
+        comp_sock: UpstreamUdpSender,
         comp_abort: tokio::task::AbortHandle,
-    ) -> Option<Arc<UdpSocket>> {
+    ) -> Option<UpstreamUdpSender> {
         let key = &flow.key;
         let aid = key.assoc_id();
         let rejected_abort = {
@@ -1185,7 +1390,7 @@ impl GameAccelCore {
                     *flow
                         .backup_upstream_sock
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&comp_sock));
+                        .unwrap_or_else(|e| e.into_inner()) = Some(comp_sock.clone());
                     entry.push_reader_abort(comp_abort);
                     None
                 } else {
@@ -1208,7 +1413,7 @@ impl GameAccelCore {
         stagger_ms: u16,
         assoc_id: Option<u64>,
         target: SocketAddr,
-        upstream_sock: Option<Arc<UdpSocket>>,
+        upstream_sock: Option<UpstreamUdpSender>,
         data: Vec<u8>,
     ) -> bool {
         let ok = if let Some(aid) = assoc_id {
@@ -1425,7 +1630,8 @@ impl GameAccelCore {
                             })
                             .filter(|t| t.port() != 0);
                         let queued = if let Some(target) = resolved_target {
-                            let up_sock = flow.and_then(|f| f.socket_for_family(target.is_ipv6()));
+                            let prefer_ns = self.should_use_netstack_for_target(target);
+                            let up_sock = flow.and_then(|f| f.socket_for_target(target, prefer_ns));
                             // Wrap staggered duplicate in MHGS1 inline envelope when on an active session!
                             let wire_p1 = if let Some(f) = flow
                                 && let Some(orig_dst) = dst_addr
@@ -1852,6 +2058,20 @@ impl GameAccelRuntime {
     /// tokens are never reused.
     pub fn set_auth_context(&self, ctx: Option<GameSessionAuthContext>) {
         self.core.set_auth_context(ctx);
+    }
+
+    /// Wire the per-org userspace overlay netstack handle receiver so Windows/OS-free overlay
+    /// hosts route `MHGP` probes and `MHGS1`/`MHG1` game relay datagrams directly over the
+    /// encrypted in-process WireGuard overlay instead of raw OS UDP sockets.
+    #[cfg(feature = "overlay-netstack")]
+    pub fn set_overlay_netstack(
+        &self,
+        org_key: String,
+        explicit_netstack: bool,
+        handle_rx: tokio::sync::watch::Receiver<Option<tunnel_core::overlay::netstack::NetstackHandle>>,
+    ) {
+        self.core
+            .set_overlay_netstack(org_key, explicit_netstack, handle_rx);
     }
 
     /// Explicitly mark live match UDP activity so `pin_during_match` pins the current exit for
@@ -2656,7 +2876,25 @@ impl GameAccelRuntime {
 
         #[cfg(feature = "vpn-client")]
         if let Some(target_addr) = resolved_udp {
-            match probe_udp_echo_rtt(target_addr, count, timeout).await {
+            let probe_res = if self.core.should_use_netstack_for_target(target_addr) {
+                #[cfg(feature = "overlay-netstack")]
+                {
+                    if let Some(ns) = self.core.active_netstack_handle() {
+                        probe_udp_echo_rtt_via_netstack(&ns, target_addr, count, timeout).await
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "overlay userspace netstack is not active yet for {target_addr}"
+                        ))
+                    }
+                }
+                #[cfg(not(feature = "overlay-netstack"))]
+                {
+                    probe_udp_echo_rtt(target_addr, count, timeout).await
+                }
+            } else {
+                probe_udp_echo_rtt(target_addr, count, timeout).await
+            };
+            match probe_res {
                 Ok(report) => {
                     udp_probe_sent = report.sent;
                     if report.received > 0 && report.rtt_avg_ms.is_finite() {
@@ -2905,8 +3143,141 @@ impl GameAccelRuntime {
     }
 }
 
-/// Obtain an upstream socket matching `target`'s IP address family, lazily binding and
-/// registering a companion reader socket for mixed IPv4/IPv6 paths (`P0-01`).
+#[cfg(all(feature = "vpn-client", feature = "overlay-netstack"))]
+async fn probe_udp_echo_rtt_via_netstack(
+    netstack: &tunnel_core::overlay::netstack::NetstackHandle,
+    target: SocketAddr,
+    count: u32,
+    per_probe_timeout: Duration,
+) -> Result<UdpEchoProbeReport> {
+    let mut sock = netstack
+        .udp_bind()
+        .await
+        .context("bind userspace netstack UDP socket for MHGP probe")?;
+    let sent = count.clamp(1, 64);
+    let mut probe_id_bytes = [0u8; 4];
+    rand::rng().fill_bytes(&mut probe_id_bytes);
+    let probe_id = u32::from_be_bytes(probe_id_bytes);
+
+    let epoch = std::time::Instant::now();
+    let mut rtts_ms: Vec<f64> = Vec::with_capacity(sent as usize);
+    let mut jitter_ms = 0.0f64;
+    let mut prev_rtt: Option<f64> = None;
+    let mut tx_buf = Vec::with_capacity(MHGP_PROBE_HEADER_LEN);
+
+    for seq in 0..sent {
+        let send_us = epoch.elapsed().as_micros() as u64;
+        let pkt = GameUdpProbePacket::request(probe_id, 0, seq, send_us, 0);
+        tx_buf.clear();
+        pkt.encode_append(&mut tx_buf)?;
+        sock.send_to(&tx_buf, target).await?;
+
+        let deadline = tokio::time::Instant::now() + per_probe_timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, sock.recv_from()).await {
+                Ok(Ok((data, _src))) => {
+                    if let Ok(resp) = GameUdpProbePacket::decode(&data)
+                        && resp.is_response
+                        && resp.probe_id == probe_id
+                        && resp.seq == seq
+                    {
+                        let now_us = epoch.elapsed().as_micros() as u64;
+                        let rtt_ms = (now_us.saturating_sub(resp.send_timestamp_us) as f64) / 1000.0;
+                        if let Some(prev) = prev_rtt {
+                            let delta = (rtt_ms - prev).abs();
+                            jitter_ms += (delta - jitter_ms) / 16.0;
+                        }
+                        prev_rtt = Some(rtt_ms);
+                        rtts_ms.push(rtt_ms);
+                        break;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+
+    let received = rtts_ms.len() as u32;
+    let loss_pct = ((sent - received) as f64) * 100.0 / (sent as f64);
+    if rtts_ms.is_empty() {
+        return Ok(UdpEchoProbeReport {
+            sent,
+            received: 0,
+            rtt_min_ms: f64::INFINITY,
+            rtt_avg_ms: f64::INFINITY,
+            rtt_p95_ms: f64::INFINITY,
+            jitter_ms: 0.0,
+            loss_pct: 100.0,
+            score: compute_game_route_score(10_000.0, 0.0, 100.0),
+            sufficient_samples: sent >= 10,
+        });
+    }
+
+    rtts_ms.sort_by(f64::total_cmp);
+    let rtt_min_ms = rtts_ms[0];
+    let rtt_avg_ms = rtts_ms.iter().sum::<f64>() / (rtts_ms.len() as f64);
+    let p95_idx = (((rtts_ms.len() as f64) * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(rtts_ms.len() - 1);
+    let rtt_p95_ms = rtts_ms[p95_idx];
+    let score = compute_game_route_score(rtt_avg_ms, jitter_ms, loss_pct);
+
+    Ok(UdpEchoProbeReport {
+        sent,
+        received,
+        rtt_min_ms,
+        rtt_avg_ms,
+        rtt_p95_ms,
+        jitter_ms,
+        loss_pct,
+        score,
+        sufficient_samples: sent >= 10,
+    })
+}
+
+async fn bind_upstream_udp_for_target(
+    target: SocketAddr,
+    udp_core: &Arc<GameAccelCore>,
+) -> Result<(UpstreamUdpSender, UpstreamUdpReceiver)> {
+    if udp_core.should_use_netstack_for_target(target) {
+        #[cfg(feature = "overlay-netstack")]
+        {
+            let Some(ns) = udp_core.active_netstack_handle() else {
+                bail!("overlay userspace netstack is not active yet for {target}");
+            };
+            let sock = ns
+                .udp_bind()
+                .await
+                .with_context(|| format!("bind userspace netstack UDP socket for {target}"))?;
+            let sender = UpstreamUdpSender::Netstack(sock.sender());
+            return Ok((sender, UpstreamUdpReceiver::Netstack(sock)));
+        }
+    }
+
+    let bind_addr = if target.is_ipv6() {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    };
+    let sock = Arc::new(
+        UdpSocket::bind(bind_addr)
+            .await
+            .with_context(|| format!("bind OS game UDP socket on {bind_addr}"))?,
+    );
+    #[cfg(feature = "vpn-client")]
+    let _ = set_udp_dscp_ef(&sock);
+    Ok((
+        UpstreamUdpSender::Os(Arc::clone(&sock)),
+        UpstreamUdpReceiver::Os(sock),
+    ))
+}
+
+/// Obtain an upstream socket matching `target`'s IP address family & overlay transport, lazily
+/// binding and registering a companion reader socket for mixed IPv4/IPv6 paths (`P0-01`).
 async fn resolve_flow_socket_for_target(
     flow: &Arc<FlowShared>,
     target: SocketAddr,
@@ -2914,12 +3285,12 @@ async fn resolve_flow_socket_for_target(
     udp_sock_loop: &Arc<UdpSocket>,
     udp_notify: &Arc<Notify>,
     flow_readers: &mut JoinSet<()>,
-) -> Option<Arc<UdpSocket>> {
-    let want_v6 = target.is_ipv6();
-    if let Some(existing) = flow.socket_for_family(want_v6) {
+) -> Option<UpstreamUdpSender> {
+    let prefer_ns = udp_core.should_use_netstack_for_target(target);
+    if let Some(existing) = flow.socket_for_target(target, prefer_ns) {
         return Some(existing);
     }
-    bind_and_attach_companion_socket(flow, want_v6, udp_core, udp_sock_loop, udp_notify, flow_readers).await
+    bind_and_attach_companion_socket(flow, target, udp_core, udp_sock_loop, udp_notify, flow_readers).await
 }
 
 /// Obtain a dedicated backup upstream socket (distinct from primary `upstream_sock`) for
@@ -2931,56 +3302,48 @@ async fn resolve_backup_socket_for_target(
     udp_sock_loop: &Arc<UdpSocket>,
     udp_notify: &Arc<Notify>,
     flow_readers: &mut JoinSet<()>,
-) -> Option<Arc<UdpSocket>> {
-    let want_v6 = target.is_ipv6();
+) -> Option<UpstreamUdpSender> {
+    let prefer_ns = udp_core.should_use_netstack_for_target(target);
     if let Some(existing) = flow
         .backup_upstream_sock
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .filter(|s| s.local_addr().is_ok_and(|a| a.is_ipv6() == want_v6))
+        .filter(|s| s.supports_target(target, prefer_ns))
         .cloned()
     {
         return Some(existing);
     }
-    bind_and_attach_companion_socket(flow, want_v6, udp_core, udp_sock_loop, udp_notify, flow_readers).await
+    bind_and_attach_companion_socket(flow, target, udp_core, udp_sock_loop, udp_notify, flow_readers).await
 }
 
 async fn bind_and_attach_companion_socket(
     flow: &Arc<FlowShared>,
-    want_v6: bool,
+    target: SocketAddr,
     udp_core: &Arc<GameAccelCore>,
     udp_sock_loop: &Arc<UdpSocket>,
     udp_notify: &Arc<Notify>,
     flow_readers: &mut JoinSet<()>,
-) -> Option<Arc<UdpSocket>> {
-    let bind_addr = if want_v6 {
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-    } else {
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-    };
-    let comp_sock = match UdpSocket::bind(bind_addr).await {
-        Ok(s) => Arc::new(s),
+) -> Option<UpstreamUdpSender> {
+    let (comp_sock, comp_rx) = match bind_upstream_udp_for_target(target, udp_core).await {
+        Ok(pair) => pair,
         Err(e) => {
             tracing::warn!(
-                want_v6,
+                target = %target,
                 error = %e,
                 "failed to bind companion game UDP socket; degrading cleanly"
             );
             return None;
         }
     };
-    #[cfg(feature = "vpn-client")]
-    let _ = set_udp_dscp_ef(&comp_sock);
     let reader_shared = Arc::clone(flow);
-    let reader_sock = Arc::clone(&comp_sock);
     let reader_core = Arc::clone(udp_core);
     let reader_client_sock = Arc::clone(udp_sock_loop);
     let reader_stop = Arc::clone(udp_notify);
     let comp_abort = flow_readers.spawn(async move {
         run_per_flow_upstream_reader(
             reader_shared,
-            reader_sock,
+            comp_rx,
             reader_core,
             reader_client_sock,
             reader_stop,
@@ -3000,7 +3363,7 @@ async fn bind_and_attach_companion_socket(
 ///   FEC groups!
 async fn run_per_flow_upstream_reader(
     flow: Arc<FlowShared>,
-    upstream_sock: Arc<UdpSocket>,
+    mut upstream_sock: UpstreamUdpReceiver,
     core: Arc<GameAccelCore>,
     client_udp_sock: Arc<UdpSocket>,
     stop_notify: Arc<Notify>,
@@ -3058,7 +3421,8 @@ async fn run_per_flow_upstream_reader(
                         let ts_us = now_unix_ms().saturating_mul(1000);
                         if encode_game_udp_keepalive_into(sid, ka_seq, ts_us, &mut ka_buf).is_ok() {
                             ka_seq = ka_seq.wrapping_add(1);
-                            if let Some(sock) = flow.socket_for_family(relay_addr.is_ipv6()) {
+                            let prefer_ns = core.should_use_netstack_for_target(relay_addr);
+                            if let Some(sock) = flow.socket_for_target(relay_addr, prefer_ns) {
                                 let _ = sock.send_to(&ka_buf, relay_addr).await;
                             }
                         }
@@ -3094,7 +3458,10 @@ async fn run_per_flow_upstream_reader(
                             }
                         }
                         if !flushed_wires.is_empty()
-                            && let Some(sock) = flow.socket_for_family(relay_addr.is_ipv6())
+                            && let Some(sock) = flow.socket_for_target(
+                                relay_addr,
+                                core.should_use_netstack_for_target(relay_addr),
+                            )
                         {
                             for w in flushed_wires {
                                 let _ = sock.send_to(&w, relay_addr).await;
@@ -3204,6 +3571,9 @@ async fn run_per_flow_upstream_reader(
             }
         }
     }
+    if is_primary_reader {
+        core.evict_flow_if_same(&flow);
+    }
 }
 
 #[cfg(feature = "vpn-client")]
@@ -3298,7 +3668,7 @@ fn is_encrypted_overlay_or_loopback_ip(ip: IpAddr) -> bool {
 async fn ensure_mhgs1_session_open(
     flow: &Arc<FlowShared>,
     relay_addr: SocketAddr,
-    pri_sock: &Arc<UdpSocket>,
+    pri_sock: &UpstreamUdpSender,
     requested_exit: &str,
     addr_family_v6: bool,
     auth: &GameSessionAuthContext,
@@ -3422,7 +3792,7 @@ async fn ensure_backup_peer_registered(
     session_id: u64,
     active_relay: SocketAddr,
     backup_relay: SocketAddr,
-    bak_sock: &Arc<UdpSocket>,
+    bak_sock: &UpstreamUdpSender,
     requested_exit: &str,
     addr_family_v6: bool,
     auth: &GameSessionAuthContext,
@@ -3582,19 +3952,14 @@ async fn process_socks5_udp_datagram(
         let bypass_flow = match udp_core.lookup_flow(&bypass_key, now_ms) {
             Some(existing) => existing,
             None => {
-                let bind_addr = if original_dst.is_ipv6() {
-                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-                } else {
-                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-                };
-                let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+                let Ok((up_tx, up_rx)) = bind_upstream_udp_for_target(original_dst, udp_core).await
+                else {
                     return;
                 };
-                let sock = Arc::new(sock);
                 let shared = Arc::new(FlowShared {
                     key: bypass_key,
                     mapping_id: 0,
-                    upstream_sock: Arc::clone(&sock),
+                    upstream_sock: up_tx,
                     backup_upstream_sock: StdMutex::new(None),
                     last_used_ms: AtomicU64::new(now_ms),
                     expected_peers: StdMutex::new(vec![original_dst]),
@@ -3610,14 +3975,13 @@ async fn process_socks5_udp_datagram(
                     per_dst_fec: StdMutex::new(PerDestinationFecTable::new()),
                 });
                 let reader_shared = Arc::clone(&shared);
-                let reader_sock = Arc::clone(&sock);
                 let reader_core = Arc::clone(udp_core);
                 let reader_client_sock = Arc::clone(client_reply_sock);
                 let reader_stop = Arc::clone(udp_notify);
                 let reader_abort = flow_readers.spawn(async move {
                     run_per_flow_upstream_reader(
                         reader_shared,
-                        reader_sock,
+                        up_rx,
                         reader_core,
                         reader_client_sock,
                         reader_stop,
@@ -3686,21 +4050,22 @@ async fn process_socks5_udp_datagram(
         let flow = match udp_core.lookup_flow(&session_key, now_ms) {
             Some(existing) => existing,
             None => {
-                let bind_addr = if send_dst.is_ipv6() {
-                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-                } else {
-                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+                let (up_tx, up_rx) = match bind_upstream_udp_for_target(send_dst, udp_core).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(
+                            dst = %send_dst,
+                            error = %e,
+                            "failed to bind upstream game UDP socket for relay session"
+                        );
+                        return;
+                    }
                 };
-                let Ok(sock) = UdpSocket::bind(bind_addr).await else {
-                    return;
-                };
-                let sock = Arc::new(sock);
-                let _ = set_udp_dscp_ef(&sock);
                 let mapping_id = udp_core.next_mapping_id.fetch_add(1, Ordering::Relaxed);
                 let shared = Arc::new(FlowShared {
                     key: session_key,
                     mapping_id,
-                    upstream_sock: Arc::clone(&sock),
+                    upstream_sock: up_tx,
                     backup_upstream_sock: StdMutex::new(None),
                     last_used_ms: AtomicU64::new(now_ms),
                     expected_peers: StdMutex::new(Vec::new()),
@@ -3715,14 +4080,13 @@ async fn process_socks5_udp_datagram(
                 });
 
                 let reader_shared = Arc::clone(&shared);
-                let reader_sock = Arc::clone(&sock);
                 let reader_core = Arc::clone(udp_core);
                 let reader_client_sock = Arc::clone(client_reply_sock);
                 let reader_stop = Arc::clone(udp_notify);
                 let reader_abort = flow_readers.spawn(async move {
                     run_per_flow_upstream_reader(
                         reader_shared,
-                        reader_sock,
+                        up_rx,
                         reader_core,
                         reader_client_sock,
                         reader_stop,
@@ -4405,8 +4769,8 @@ mod tests {
         FlowShared {
             key,
             mapping_id: 1,
-            upstream_sock,
-            backup_upstream_sock: StdMutex::new(backup_upstream_sock),
+            upstream_sock: UpstreamUdpSender::Os(upstream_sock),
+            backup_upstream_sock: StdMutex::new(backup_upstream_sock.map(UpstreamUdpSender::Os)),
             last_used_ms: AtomicU64::new(now_unix_ms()),
             expected_peers: StdMutex::new(Vec::new()),
             session_id: AtomicU64::new(0),
@@ -6309,7 +6673,7 @@ mod tests {
             40,
             Some(aid),
             sink_addr,
-            Some(orphan_sock),
+            Some(UpstreamUdpSender::Os(orphan_sock)),
             b"late-stagger".to_vec(),
         );
         assert!(
@@ -6941,5 +7305,162 @@ mod tests {
         echo1_task.abort();
         echo2_task.abort();
         asym_task.abort();
+    }
+
+    #[test]
+    fn overlay_only_ip_distinguishes_overlay_from_loopback_and_public() {
+        assert!(is_overlay_only_ip("100.65.72.12".parse().unwrap()));
+        assert!(is_overlay_only_ip("100.127.255.254".parse().unwrap()));
+        assert!(is_overlay_only_ip("fd72:6f6f:6d6c::12".parse().unwrap()));
+        assert!(!is_overlay_only_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_overlay_only_ip("::1".parse().unwrap()));
+        assert!(!is_overlay_only_ip("81.71.126.162".parse().unwrap()));
+        assert!(!is_overlay_only_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[cfg(all(feature = "vpn-client", feature = "overlay-netstack"))]
+    #[tokio::test]
+    async fn explicit_netstack_mode_fails_closed_for_overlay_probe_when_handle_absent() {
+        let rt = GameAccelRuntime::new_isolated();
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        rt.set_overlay_netstack("test-org".to_string(), true, rx);
+
+        let overlay_target: SocketAddr = "100.65.72.12:43650".parse().unwrap();
+        assert!(rt.core.should_use_netstack_for_target(overlay_target));
+        assert!(!rt.core.should_use_netstack_for_target("127.0.0.1:43650".parse().unwrap()));
+        assert!(!rt.core.should_use_netstack_for_target("1.1.1.1:53".parse().unwrap()));
+
+        let outcome = rt
+            .run_real_probe(
+                GameProbeRequest {
+                    udp_target: Some(overlay_target.to_string()),
+                    probe_count: Some(2),
+                    timeout_ms: Some(100),
+                    skip_default_stun: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(!outcome.udp_echo_measured);
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .any(|n| n.contains("overlay userspace netstack is not active yet")),
+            "expected explicit fail-closed netstack note, got {:?}",
+            outcome.notes
+        );
+    }
+
+    #[cfg(all(feature = "vpn-client", feature = "overlay-netstack"))]
+    #[tokio::test]
+    async fn netstack_overlay_udp_probe_and_flow_socket_roundtrip_end_to_end() {
+        use tunnel_core::overlay::netstack::Netstack;
+        use tunnel_core::overlay::tun::TunIo;
+
+        let client_ip = Ipv4Addr::new(100, 65, 10, 1);
+        let server_ip = Ipv4Addr::new(100, 65, 10, 2);
+        let client_ns = Netstack::start(client_ip, 10, 1280);
+        let server_ns = Netstack::start(server_ip, 10, 1280);
+
+        // Wire the two userspace smoltcp stacks directly back-to-back like a WireGuard link.
+        let c_tun_tx = client_ns.tun.clone();
+        let s_tun_rx = server_ns.tun.clone();
+        let pump_c2s = tokio::spawn(async move {
+            while let Ok(pkt) = c_tun_tx.read_packet().await {
+                if s_tun_rx.write_packet(&pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let s_tun_tx = server_ns.tun.clone();
+        let c_tun_rx = client_ns.tun.clone();
+        let pump_s2c = tokio::spawn(async move {
+            while let Ok(pkt) = s_tun_tx.read_packet().await {
+                if c_tun_rx.write_packet(&pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Start a real MHGP echo responder on `server_ns` (simulating po0-gz:43650 over overlay).
+        let mut srv_udp = server_ns.handle.udp_bind().await.expect("server udp_bind");
+        let srv_addr = SocketAddr::new(IpAddr::V4(server_ip), srv_udp.local_port());
+        let responder = tokio::spawn(async move {
+            while let Ok((pkt, from)) = srv_udp.recv_from().await {
+                if let Ok(req) = GameUdpProbePacket::decode(&pkt)
+                    && !req.is_response
+                {
+                    let mut resp = Vec::with_capacity(MHGP_PROBE_HEADER_LEN);
+                    if req.to_response().encode_append(&mut resp).is_ok() {
+                        let _ = srv_udp.send_to(&resp, from).await;
+                    }
+                }
+            }
+        });
+
+        // Attach the live client netstack handle to GameAccelRuntime (identical to Windows netstack mode).
+        let rt = GameAccelRuntime::new_isolated();
+        let (_tx, rx) = tokio::sync::watch::channel(Some(client_ns.handle.clone()));
+        rt.set_overlay_netstack("test-org".to_string(), true, rx);
+        let (entries, exits) = sample_nodes();
+        rt.reconcile(
+            GameAccelRuntimeConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            false,
+            &entries,
+            &exits,
+        )
+        .await
+        .expect("reconcile enabled");
+
+        // 1. Real `run_real_probe` against the overlay IP MUST succeed over netstack with 0% loss.
+        let outcome = rt
+            .run_real_probe(
+                GameProbeRequest {
+                    udp_target: Some(srv_addr.to_string()),
+                    probe_count: Some(4),
+                    timeout_ms: Some(1500),
+                    skip_default_stun: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(
+            outcome.udp_echo_measured,
+            "expected udp_echo_measured=true over userspace netstack, got {:?}",
+            outcome
+        );
+        assert!(outcome.telemetry.rtt_ms.is_some());
+        assert_eq!(outcome.telemetry.loss_pct, 0.0);
+
+        // 2. Real flow socket `bind_upstream_udp_for_target` MUST also route via netstack.
+        let (up_tx, mut up_rx) = bind_upstream_udp_for_target(srv_addr, &rt.core)
+            .await
+            .expect("bind_upstream_udp_for_target via netstack");
+        assert!(matches!(up_tx, UpstreamUdpSender::Netstack(_)));
+        let req = GameUdpProbePacket::request(0x55AA_1234, 0, 7, 999, 0);
+        let mut wire = Vec::new();
+        req.encode_append(&mut wire).unwrap();
+        up_tx.send_to(&wire, srv_addr).await.expect("netstack send_to");
+
+        let mut rx_buf = [0u8; 256];
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(2), up_rx.recv_from(&mut rx_buf))
+            .await
+            .expect("netstack recv timeout")
+            .expect("netstack recv error");
+        assert_eq!(peer, srv_addr);
+        let decoded = GameUdpProbePacket::decode(&rx_buf[..n]).expect("decode MHGP response");
+        assert!(decoded.is_response);
+        assert_eq!(decoded.probe_id, 0x55AA_1234);
+        assert_eq!(decoded.seq, 7);
+
+        responder.abort();
+        pump_c2s.abort();
+        pump_s2c.abort();
     }
 }
