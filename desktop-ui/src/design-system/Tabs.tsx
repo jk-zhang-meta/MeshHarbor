@@ -66,12 +66,6 @@ export function TabBar<T extends string>({
         className,
       )}
     >
-      {pending && (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 h-[2px] animate-pulse [background:var(--mh-primary)] opacity-85"
-        />
-      )}
       {items.map((item, idx) => {
         const active = item.value === value
         return (

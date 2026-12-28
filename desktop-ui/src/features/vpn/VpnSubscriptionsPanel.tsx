@@ -308,7 +308,7 @@ export function VpnSubscriptionsPanel({ snapshot }: VpnSubscriptionsPanelProps) 
           />
         </Card>
       ) : (
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2" data-testid="vpn-subscriptions-list">
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 2xl:grid-cols-3" data-testid="vpn-subscriptions-list">
           {items.map((sub) => {
             const isActive = sub.id === activeSubId
             const isOfficial = Boolean(sub.is_official || sub.id === 'auto')
@@ -666,10 +666,10 @@ export function VpnSubscriptionsPanel({ snapshot }: VpnSubscriptionsPanelProps) 
                 '# Add YAML override snippets here, e.g.:\n# rules:\n#   - DOMAIN-SUFFIX,example.com,DIRECT',
               )}
               data-testid="vpn-override-yaml-textarea"
-              className="min-h-[380px] resize-y"
+              className="h-[calc(100vh-280px)] min-h-[380px] resize-y"
             />
           ) : (
-            <pre className="max-h-[460px] overflow-auto rounded-[10px] border [border-color:var(--mh-hairline)] [background:var(--mh-surface)] p-3 text-[12px] leading-relaxed mh-mono [color:var(--mh-ink-secondary)] mh-scroll">
+            <pre className="h-[calc(100vh-280px)] min-h-[380px] overflow-auto rounded-[10px] border [border-color:var(--mh-hairline)] [background:var(--mh-surface)] p-3 text-[12px] leading-relaxed mh-mono [color:var(--mh-ink-secondary)] mh-scroll">
               {profileDocQuery.data?.raw_yaml || tr('# 当前订阅暂无原始配置文件内容', '# No raw profile content available')}
             </pre>
           )}

@@ -137,7 +137,16 @@ function ImperativeGlobeCanvas({
       return
     }
 
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            ctrlRef.current?.resize()
+          })
+        : null
+    ro?.observe(el)
+
     return () => {
+      ro?.disconnect()
       ctrl?.destroy()
       ctrlRef.current = null
     }
@@ -169,7 +178,7 @@ function ImperativeGlobeCanvas({
     <div
       className={cn(
         'relative w-full overflow-hidden rounded-b-[13px]',
-        expanded ? 'h-[66vh] min-h-[440px]' : 'h-[350px]',
+        expanded ? 'h-[68vh] min-h-[460px]' : 'flex-1 min-h-[380px]',
       )}
       style={{ backgroundColor: tokens.space }}
     >
@@ -374,7 +383,7 @@ function RingTopologySvg({
     <div
       className={cn(
         'relative flex w-full items-center justify-center overflow-hidden rounded-b-[13px]',
-        expanded ? 'h-[66vh] min-h-[440px]' : 'h-[350px]',
+        expanded ? 'h-[68vh] min-h-[460px]' : 'flex-1 min-h-[380px]',
       )}
       style={{ backgroundColor: tokens.space }}
     >
@@ -655,7 +664,7 @@ export function GlobeStage({
   )
 
   const onlineCount = useMemo(
-    () => nodes.filter((n) => n.presence === 'online').length,
+    () => nodes.filter((n) => n.presence !== 'offline').length,
     [nodes],
   )
 
@@ -737,7 +746,7 @@ export function GlobeStage({
       return (
         <LoadingShell
           label={zh ? '正在加载拓扑数据…' : 'Loading topology…'}
-          className={isExpanded ? 'min-h-[440px]' : 'min-h-[350px]'}
+          className={isExpanded ? 'min-h-[460px]' : 'flex-1 min-h-[380px]'}
         />
       )
     }
@@ -752,7 +761,7 @@ export function GlobeStage({
               ? '接入设备后，将在此实时展示全球互联拓扑与链路状态。'
               : 'Connected mesh devices and links will appear here in real time.'
           }
-          className={isExpanded ? 'min-h-[440px]' : 'min-h-[350px]'}
+          className={isExpanded ? 'min-h-[460px]' : 'flex-1 min-h-[380px]'}
         />
       )
     }
@@ -794,7 +803,7 @@ export function GlobeStage({
 
   return (
     <>
-      <Card padding="none" className={cn('overflow-hidden', className)} data-testid={testId}>
+      <Card padding="none" className={cn('flex flex-col overflow-hidden', className)} data-testid={testId}>
         <header className="flex flex-wrap items-center justify-between gap-3 border-b [border-color:var(--mh-hairline)] px-4 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] [background:var(--mh-tonal-primary)] [color:var(--mh-primary-ink)]">
@@ -864,7 +873,7 @@ export function GlobeStage({
           renderViewport(false)
         ) : (
           <div
-            className="flex h-[350px] items-center justify-center text-[12.5px] [color:var(--mh-ink-muted)]"
+            className="flex flex-1 min-h-[380px] items-center justify-center text-[12.5px] [color:var(--mh-ink-muted)]"
             style={{ backgroundColor: tokens.space }}
           >
             {zh ? '已在大屏窗口中展开' : 'Expanded in modal view'}

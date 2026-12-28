@@ -371,7 +371,7 @@ export function AccountPage() {
     pendingLogin?.url || account?.pending_verification_url || null
 
   return (
-    <div data-testid="account-page" className="mx-auto max-w-[860px] space-y-5">
+    <div data-testid="account-page" className="w-full space-y-5">
       <PageHeader
         icon={<UserCircle2 className="h-[18px] w-[18px]" aria-hidden="true" />}
         title={tr('账号与临时邀请', 'Account & Invitations')}

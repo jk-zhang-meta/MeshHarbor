@@ -60,7 +60,9 @@ export interface VpnOverviewTabProps {
   onSelectMember: (group: string, member: string) => Promise<void>
   onProbeGroup: (group: string) => Promise<void>
   probingGroups: ReadonlySet<string>
-  onNavigateTab: (tab: 'proxies' | 'routing' | 'activity' | 'settings') => void
+  onNavigateTab: (
+    tab: 'proxies' | 'subscriptions' | 'rules' | 'connections' | 'logs' | 'settings',
+  ) => void
 }
 
 interface ProbeSiteSpec {
@@ -572,7 +574,7 @@ export function VpnOverviewTab({
         <DualAreaSparkline
           rxBytesPerSec={rxHistory}
           txBytesPerSec={txHistory}
-          height={96}
+          height={112}
           ariaLabel={tr('代理实时上传下载速率曲线', 'Proxy real-time upload and download throughput')}
         />
 

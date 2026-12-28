@@ -484,7 +484,7 @@ export function DevicesPage() {
   }, [params.select, setRouteParams])
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-h-full flex-1 flex-col gap-4">
       <PageHeader
         className="mb-0"
         icon={<Laptop className="h-[18px] w-[18px]" aria-hidden="true" />}
@@ -594,7 +594,7 @@ export function DevicesPage() {
             selectedNodeId={inspectedDeviceId}
             onRefresh={() => void handleRefresh()}
             onSelectDevice={(id) => setInspectedDeviceId(id)}
-            className="[&>div:last-child]:h-[500px]"
+            className="h-[max(520px,calc(100vh-235px))]"
             testId="devices-globe-stage"
           />
         ) : devicesQuery.isPending && devices.length === 0 ? (
@@ -640,7 +640,7 @@ export function DevicesPage() {
         ) : (
           <Card padding="none" className="overflow-hidden" data-testid="devices-list-card">
             {/* Desktop Column Header */}
-            <div className="hidden items-center gap-3 border-b [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)] px-4 py-2 text-[11.5px] font-semibold [color:var(--mh-ink-muted)] md:grid md:grid-cols-[minmax(0,1fr)_82px_124px_108px_132px] xl:grid-cols-[minmax(0,1fr)_88px_134px_118px_62px_144px]">
+            <div className="hidden items-center gap-3 border-b [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)] px-4 py-2 text-[11.5px] font-semibold [color:var(--mh-ink-muted)] md:grid md:grid-cols-[minmax(0,1fr)_88px_134px_116px_136px] xl:grid-cols-[minmax(0,1.4fr)_104px_156px_138px_82px_162px]">
               <span>{tr('设备', 'Device')}</span>
               <span>{tr('状态', 'Status')}</span>
               <span>{tr('组网 IP', 'Mesh IP')}</span>
@@ -678,8 +678,8 @@ export function DevicesPage() {
                     onClick={() => setInspectedDeviceId(dev.id)}
                     className={cn(
                       'grid cursor-pointer grid-cols-1 items-center gap-2.5 px-4 py-3 transition-colors duration-100',
-                      'md:grid-cols-[minmax(0,1fr)_82px_124px_108px_132px] md:gap-3',
-                      'xl:grid-cols-[minmax(0,1fr)_88px_134px_118px_62px_144px]',
+                      'md:grid-cols-[minmax(0,1fr)_88px_134px_116px_136px] md:gap-3',
+                      'xl:grid-cols-[minmax(0,1.4fr)_104px_156px_138px_82px_162px]',
                       inspectedDeviceId === dev.id
                         ? '[background:var(--mh-tonal-primary)]'
                         : 'hover:[background:var(--mh-surface-hover)]',

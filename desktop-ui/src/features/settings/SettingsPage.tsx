@@ -202,7 +202,7 @@ export function SettingsPage() {
   }, [configEntriesQuery.data, advancedFilter])
 
   return (
-    <div data-testid="settings-page" className="mx-auto max-w-[820px] space-y-5">
+    <div data-testid="settings-page" className="w-full space-y-5">
       <PageHeader
         icon={<Settings className="h-[18px] w-[18px]" aria-hidden="true" />}
         title={tr('系统设置', 'Settings')}

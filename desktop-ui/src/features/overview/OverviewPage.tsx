@@ -26,6 +26,7 @@ import {
 } from 'lucide-react'
 import {
   desktopApi,
+  detectRuntimeOs,
   isTauriRuntime,
   queryKeys,
   useAccountEpoch,
@@ -309,7 +310,7 @@ export function OverviewPage() {
         if (rttA !== rttB) return rttA - rttB
         return (a.display_name || a.name).localeCompare(b.display_name || b.name)
       })
-      .slice(0, 8)
+      .slice(0, 48)
   }, [devices, peerLookup, livePings])
 
   const inspectedDevice = useMemo(
@@ -534,11 +535,11 @@ export function OverviewPage() {
   }, [updateInfo, tr])
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-h-full flex-1 flex-col gap-4" data-testid="overview-page">
       {/* Top Hero Header */}
       <PageHeader
         className="mb-0"
-        icon={<OsIcon os={selfDevice?.os} size={19} />}
+        icon={<OsIcon os={selfDevice?.os || detectRuntimeOs()} size={19} />}
         title={localDeviceName}
         badge={
           <div className="flex flex-wrap items-center gap-1.5">
@@ -865,8 +866,8 @@ export function OverviewPage() {
         </Card>
       </div>
 
-      {/* Main Split Stage: Globe + Frequent Online Devices */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.45fr)_minmax(340px,1fr)]">
+      {/* Main Split Stage: Globe + Frequent Online Devices (stretches to fill full screen height) */}
+      <div className="grid flex-1 grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.55fr)_minmax(380px,1fr)]">
         <GlobeStage
           nodes={topology.nodes}
           arcs={topology.arcs}
@@ -881,6 +882,7 @@ export function OverviewPage() {
           selectedNodeId={inspectedDeviceId}
           onRefresh={() => void handleRefreshAll()}
           onSelectDevice={(id) => setInspectedDeviceId(id)}
+          className="h-[460px] xl:h-[max(460px,calc(100vh-348px))]"
           testId="overview-globe-stage"
         />
 
@@ -888,7 +890,7 @@ export function OverviewPage() {
         <Card
           padding="none"
           data-testid="overview-devices-card"
-          className="flex min-w-0 flex-col overflow-hidden"
+          className="flex min-w-0 flex-col overflow-hidden xl:h-[max(460px,calc(100vh-348px))]"
         >
           <header className="flex items-center justify-between gap-2 border-b [border-color:var(--mh-hairline)] px-4 py-3">
             <div className="flex min-w-0 items-center gap-2">
@@ -962,7 +964,7 @@ export function OverviewPage() {
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2.5">
                       <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] [background:var(--mh-tonal-neutral)] [color:var(--mh-ink-secondary)]">
-                        <OsIcon os={dev.os} size={16} />
+                        <OsIcon os={isSelf ? (dev.os || detectRuntimeOs()) : dev.os} size={16} />
                         <span
                           aria-hidden="true"
                           className={cn(

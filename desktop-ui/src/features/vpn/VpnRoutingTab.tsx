@@ -8,7 +8,7 @@
  *   2. `providers`: Rule-set cards with counts, updated time, and per-item / refresh-all actions.
  *   3. `apps`: Process-based App Routing rules (`getAppRules` / `saveAppRules`).
  */
-import { useCallback, useDeferredValue, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
@@ -219,13 +219,13 @@ export function VpnRoutingTab({ snapshot, applying, onApply }: VpnRoutingTabProp
     return activeRules.filter((r) => r.toLowerCase().includes(q))
   }, [activeRules, deferredRuleSearch])
 
-  const rulesScrollRef = useRef<HTMLDivElement>(null)
+  const [rulesScrollEl, setRulesScrollEl] = useState<HTMLDivElement | null>(null)
   const rulesVirtualizer = useVirtualizer({
     count: subTab === 'rules' ? filteredActiveRules.length : 0,
-    getScrollElement: () => rulesScrollRef.current,
+    getScrollElement: () => rulesScrollEl,
     estimateSize: () => 40,
     overscan: 8,
-    initialRect: { width: 920, height: 320 },
+    initialRect: { width: 920, height: 480 },
   })
 
   const handleRefreshProvider = useCallback(
@@ -540,8 +540,8 @@ export function VpnRoutingTab({ snapshot, applying, onApply }: VpnRoutingTabProp
               />
             ) : (
               <div
-                ref={rulesScrollRef}
-                className="h-[300px] overflow-y-auto overflow-x-hidden rounded-[10px] border [border-color:var(--mh-hairline)] [background:var(--mh-canvas)] mh-scroll"
+                ref={setRulesScrollEl}
+                className="h-[max(380px,calc(100vh-440px))] overflow-y-auto overflow-x-hidden rounded-[10px] border [border-color:var(--mh-hairline)] [background:var(--mh-canvas)] mh-scroll"
               >
                 <div
                   style={{
@@ -622,7 +622,7 @@ export function VpnRoutingTab({ snapshot, applying, onApply }: VpnRoutingTabProp
               />
             </Card>
           ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
               {providers.map((p) => (
                 <Card key={p.name} padding="md" className="flex flex-col justify-between gap-3">
                   <div className="space-y-1.5">

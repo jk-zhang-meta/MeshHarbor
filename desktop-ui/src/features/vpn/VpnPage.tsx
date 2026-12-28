@@ -3,9 +3,11 @@
 /**
  * Complete VPN Proxy Workspace (`VpnPage`) for MeshHarbor 9.0.0 Desktop UI.
  *
+ * - Top-level Clash Verge-aligned tabs:
+ *   Overview | Proxies | Subscriptions | Rules | Connections | Logs | Settings
+ *   (with backwards-compatible URL aliases `routing -> rules` and `activity -> connections`).
  * - Zero-freeze instant tab switching: synchronous `selectedTab` highlight on Frame 0
- *   paired with React 19 `useTransition` (`committedTab` + `pending` bar) synced with
- *   `?tab=overview|proxies|routing|activity|settings`.
+ *   paired with React 19 `useTransition` (`committedTab`).
  * - Clean human-friendly terminology throughout (zero internal engine jargon).
  * - Persistent 48-sample live throughput ring buffer across tab changes.
  */
@@ -24,6 +26,7 @@ import {
   RotateCcw,
   Rss,
   Route,
+  ScrollText,
   Settings,
   Shield,
   SlidersHorizontal,
@@ -45,7 +48,6 @@ import {
   LoadingShell,
   PageHeader,
   PresencePill,
-  SegmentedControl,
   TabBar,
   useToast,
   type PresenceStatus,
@@ -57,24 +59,36 @@ import { VpnOverviewTab } from './VpnOverviewTab'
 import { ProxyVirtualGrid } from './ProxyVirtualGrid'
 import { VpnSubscriptionsPanel } from './VpnSubscriptionsPanel'
 import { VpnRoutingTab } from './VpnRoutingTab'
-import { VpnActivityTab } from './VpnActivityTab'
+import { VpnConnectionsTab, VpnLogsTab } from './VpnActivityTab'
 import { VpnSettingsTab } from './VpnSettingsTab'
 
-export type VpnTabId = 'overview' | 'proxies' | 'routing' | 'activity' | 'settings'
-type ProxiesSubTab = 'nodes' | 'subscriptions'
+export type VpnTabId =
+  | 'overview'
+  | 'proxies'
+  | 'subscriptions'
+  | 'rules'
+  | 'connections'
+  | 'logs'
+  | 'settings'
 
 const VALID_TABS: ReadonlySet<string> = new Set<VpnTabId>([
   'overview',
   'proxies',
-  'routing',
-  'activity',
+  'subscriptions',
+  'rules',
+  'connections',
+  'logs',
   'settings',
 ])
 
 const MAX_SPARKLINE_SAMPLES = 48
 
 function normalizeVpnTab(raw: string | undefined): VpnTabId {
-  if (raw && VALID_TABS.has(raw)) return raw as VpnTabId
+  if (!raw) return 'overview'
+  if (raw === 'routing') return 'rules'
+  if (raw === 'activity') return 'connections'
+  if (raw === 'profiles') return 'subscriptions'
+  if (VALID_TABS.has(raw)) return raw as VpnTabId
   return 'overview'
 }
 
@@ -92,11 +106,10 @@ export function VpnPage() {
   const [committedTab, setCommittedTab] = useState<VpnTabId>(initialTab)
   const [isTabPending, startTabTransition] = useTransition()
 
-  // Sub-switcher inside `proxies` tab
-  const [proxiesSubTab, setProxiesSubTab] = useState<ProxiesSubTab>('nodes')
   const [maintenanceOpen, setMaintenanceOpen] = useState(false)
   const [maintenanceBusy, setMaintenanceBusy] = useState<string | null>(null)
   const [probingGroups, setProbingGroups] = useState<Set<string>>(() => new Set())
+  const [probingAll, setProbingAll] = useState(false)
 
   // Rolling 48-sample upload/download throughput history for Overview sparkline
   const [rxHistory, setRxHistory] = useState<number[]>([])
@@ -132,7 +145,7 @@ export function VpnPage() {
     queryKey: queryKeys.vpn.snapshot(epoch),
     queryFn: () => desktopApi.vpn.getSnapshot(),
     refetchInterval: visible
-      ? committedTab === 'overview' || committedTab === 'activity'
+      ? committedTab === 'overview' || committedTab === 'connections' || committedTab === 'logs'
         ? 2_000
         : 5_000
       : false,
@@ -305,6 +318,17 @@ export function VpnPage() {
     [epoch, queryClient, toast, tr],
   )
 
+  const handleProbeAllGroups = useCallback(async () => {
+    const groups = snapshot?.groups ?? []
+    if (groups.length === 0 || probingAll) return
+    setProbingAll(true)
+    try {
+      await Promise.allSettled(groups.map((g) => handleProbeGroup(g.name)))
+    } finally {
+      setProbingAll(false)
+    }
+  }, [handleProbeGroup, probingAll, snapshot?.groups])
+
   const handleRefreshAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.vpn.all(epoch) })
   }, [epoch, queryClient])
@@ -390,6 +414,7 @@ export function VpnPage() {
   const nodeCount = snapshot
     ? Math.max(snapshot.subscription_node_count ?? 0, Object.keys(snapshot.nodes ?? {}).length)
     : 0
+  const subscriptionCount = snapshot?.subscriptions?.length ?? 0
   const flowCount = (snapshot?.active_flows_tcp ?? 0) + (snapshot?.active_flows_udp ?? 0)
 
   const tabItems = useMemo<ReadonlyArray<TabBarItem<VpnTabId>>>(
@@ -402,7 +427,7 @@ export function VpnPage() {
       },
       {
         value: 'proxies',
-        label: tr('节点与订阅', 'Nodes & Subscriptions'),
+        label: tr('代理节点', 'Proxies'),
         icon: <Radio className="h-3.5 w-3.5" aria-hidden="true" />,
         badge:
           nodeCount > 0 ? (
@@ -413,14 +438,26 @@ export function VpnPage() {
         testId: 'vpn-tab-proxies',
       },
       {
-        value: 'routing',
-        label: tr('分流与规则', 'Routing & Rules'),
-        icon: <Route className="h-3.5 w-3.5" aria-hidden="true" />,
-        testId: 'vpn-tab-routing',
+        value: 'subscriptions',
+        label: tr('订阅配置', 'Subscriptions'),
+        icon: <Rss className="h-3.5 w-3.5" aria-hidden="true" />,
+        badge:
+          subscriptionCount > 0 ? (
+            <Badge tone="neutral" size="xs" mono>
+              {subscriptionCount}
+            </Badge>
+          ) : undefined,
+        testId: 'vpn-tab-subscriptions',
       },
       {
-        value: 'activity',
-        label: tr('连接与日志', 'Activity & Logs'),
+        value: 'rules',
+        label: tr('分流规则', 'Rules'),
+        icon: <Route className="h-3.5 w-3.5" aria-hidden="true" />,
+        testId: 'vpn-tab-rules',
+      },
+      {
+        value: 'connections',
+        label: tr('实时连接', 'Connections'),
         icon: <Activity className="h-3.5 w-3.5" aria-hidden="true" />,
         badge:
           isRunning && flowCount > 0 ? (
@@ -428,7 +465,13 @@ export function VpnPage() {
               {flowCount}
             </Badge>
           ) : undefined,
-        testId: 'vpn-tab-activity',
+        testId: 'vpn-tab-connections',
+      },
+      {
+        value: 'logs',
+        label: tr('运行日志', 'Logs'),
+        icon: <ScrollText className="h-3.5 w-3.5" aria-hidden="true" />,
+        testId: 'vpn-tab-logs',
       },
       {
         value: 'settings',
@@ -437,11 +480,11 @@ export function VpnPage() {
         testId: 'vpn-tab-settings',
       },
     ],
-    [flowCount, isRunning, nodeCount, tr],
+    [flowCount, isRunning, nodeCount, subscriptionCount, tr],
   )
 
   return (
-    <div className="space-y-4" data-testid="vpn-page">
+    <div className="flex min-h-full flex-1 flex-col gap-4" data-testid="vpn-page">
       {/* Page Header */}
       <PageHeader
         icon={<Shield className="h-5 w-5" aria-hidden="true" />}
@@ -608,7 +651,7 @@ export function VpnPage() {
       {!snapshot ? (
         <LoadingShell label={tr('正在连接代理核心…', 'Connecting to Proxy Core…')} />
       ) : (
-        <div className="pt-1">
+        <div className="flex min-h-0 flex-1 flex-col pt-0.5">
           {committedTab === 'overview' && (
             <VpnOverviewTab
               snapshot={snapshot}
@@ -625,58 +668,41 @@ export function VpnPage() {
           )}
 
           {committedTab === 'proxies' && (
-            <div className="space-y-4" data-testid="vpn-proxies-tab">
-              <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <SegmentedControl
-                  value={proxiesSubTab}
-                  onChange={setProxiesSubTab}
-                  ariaLabel={tr('节点与订阅视图切换', 'Nodes and subscriptions view')}
-                  testId="vpn-proxies-subtab"
-                  options={[
-                    {
-                      value: 'nodes',
-                      label: tr('代理节点', 'Proxy Nodes'),
-                      icon: <Radio className="h-3.5 w-3.5" aria-hidden="true" />,
-                      testId: 'vpn-subtab-nodes',
-                    },
-                    {
-                      value: 'subscriptions',
-                      label: tr('订阅与配置', 'Subscriptions'),
-                      icon: <Rss className="h-3.5 w-3.5" aria-hidden="true" />,
-                      badge:
-                        snapshot.subscriptions.length > 0 ? (
-                          <Badge tone="neutral" size="xs" mono>
-                            {snapshot.subscriptions.length}
-                          </Badge>
-                        ) : undefined,
-                      testId: 'vpn-subtab-subscriptions',
-                    },
-                  ]}
-                />
-                {snapshot.active_profile_name && (
+            <div className="space-y-3.5" data-testid="vpn-proxies-tab">
+              {snapshot.active_profile_name && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[12px] [color:var(--mh-ink-muted)]">
                     <span>{tr('当前订阅：', 'Active profile:')}</span>
                     <Badge tone="neutral" size="sm">
                       {snapshot.active_profile_name}
                     </Badge>
                   </div>
-                )}
-              </div>
-
-              {proxiesSubTab === 'nodes' ? (
-                <ProxyVirtualGrid
-                  snapshot={snapshot}
-                  onSelectMember={handleSelectMember}
-                  onProbeGroup={handleProbeGroup}
-                  probingGroups={probingGroups}
-                />
-              ) : (
-                <VpnSubscriptionsPanel snapshot={snapshot} />
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon={<Rss className="h-3.5 w-3.5" aria-hidden="true" />}
+                    onClick={() => handleTabChange('subscriptions')}
+                  >
+                    {tr('管理订阅', 'Manage Subscriptions')}
+                  </Button>
+                </div>
               )}
+
+              <ProxyVirtualGrid
+                snapshot={snapshot}
+                onSelectMember={handleSelectMember}
+                onProbeGroup={handleProbeGroup}
+                onProbeAllGroups={handleProbeAllGroups}
+                probingGroups={probingGroups}
+                probingAll={probingAll}
+                onOpenSubscriptions={() => handleTabChange('subscriptions')}
+              />
             </div>
           )}
 
-          {committedTab === 'routing' && (
+          {committedTab === 'subscriptions' && <VpnSubscriptionsPanel snapshot={snapshot} />}
+
+          {committedTab === 'rules' && (
             <VpnRoutingTab
               snapshot={snapshot}
               applying={applyMutation.isPending}
@@ -684,7 +710,9 @@ export function VpnPage() {
             />
           )}
 
-          {committedTab === 'activity' && <VpnActivityTab snapshot={snapshot} />}
+          {committedTab === 'connections' && <VpnConnectionsTab snapshot={snapshot} />}
+
+          {committedTab === 'logs' && <VpnLogsTab snapshot={snapshot} />}
 
           {committedTab === 'settings' && (
             <VpnSettingsTab

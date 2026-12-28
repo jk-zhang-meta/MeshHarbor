@@ -173,9 +173,9 @@ export function AppShell() {
 
         <main
           data-testid={`screen-${committedRoute}`}
-          className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--mh-canvas)] mh-scroll"
+          className="flex min-w-0 flex-1 flex-col overflow-y-auto overflow-x-hidden bg-[var(--mh-canvas)] mh-scroll"
         >
-          <div className="mx-auto w-full max-w-[1760px] px-4 py-4 sm:px-5 sm:py-5 lg:px-6">
+          <div className="flex min-h-full w-full flex-1 flex-col px-4 py-4 sm:px-5 sm:py-5 lg:px-6">
             <ErrorBoundary
               resetKeys={[committedRoute, epoch]}
               title={tr('该页面渲染遇到异常', 'This screen encountered an error')}
@@ -188,7 +188,7 @@ export function AppShell() {
                   />
                 }
               >
-                <div key={`${committedRoute}:${epoch}`} className="min-w-0">
+                <div key={`${committedRoute}:${epoch}`} className="flex min-h-full min-w-0 flex-1 flex-col">
                   {renderActiveScreen(committedRoute)}
                 </div>
               </Suspense>

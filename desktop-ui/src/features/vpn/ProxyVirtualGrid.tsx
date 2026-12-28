@@ -37,23 +37,49 @@ import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/cn'
 
 export type ProxySortMode = 'default' | 'latency' | 'name'
+export type ProxyColumnMode = '1' | '2' | '3' | '4' | 'auto'
+
+const PROXY_COLS_STORAGE_KEY = 'mh.vpn.proxyColumns'
+const DEFAULT_PROXY_COLUMN_MODE: ProxyColumnMode = '2'
+
+function readSavedColumnMode(): ProxyColumnMode {
+  if (typeof window === 'undefined') return DEFAULT_PROXY_COLUMN_MODE
+  try {
+    const raw = window.localStorage.getItem(PROXY_COLS_STORAGE_KEY)
+    if (raw === '1' || raw === '2' || raw === '3' || raw === '4' || raw === 'auto') {
+      return raw
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return DEFAULT_PROXY_COLUMN_MODE
+}
 
 export interface ProxyVirtualGridProps {
   snapshot: LocalVpnSnapshot
   onSelectMember: (group: string, member: string) => Promise<void>
   onProbeGroup: (group: string) => Promise<void>
+  onProbeAllGroups?: () => Promise<void>
   probingGroups: ReadonlySet<string>
+  probingAll?: boolean
+  onOpenSubscriptions?: () => void
 }
 
 const TILE_HEIGHT = 76
 const ROW_GAP = 10
 const ROW_ESTIMATE = TILE_HEIGHT + ROW_GAP
 
-function computeColumns(width: number): number {
-  if (width >= 1060) return 4
-  if (width >= 720) return 3
-  if (width >= 440) return 2
-  return 1
+function computeColumns(width: number, mode: ProxyColumnMode): number {
+  const maxSafe = width < 460 ? 1 : width < 680 ? 2 : width < 960 ? 3 : width < 1380 ? 4 : 5
+  if (mode === 'auto') {
+    if (width >= 1400) return 5
+    if (width >= 1060) return 4
+    if (width >= 720) return 3
+    if (width >= 460) return 2
+    return 1
+  }
+  const requested = Number.parseInt(mode, 10)
+  return Math.max(1, Math.min(requested, maxSafe))
 }
 
 function isUdpCapableProtocol(proto?: string | null): boolean {
@@ -106,6 +132,8 @@ interface GroupVirtualSectionProps {
   onToggleExpand: () => void
   searchQuery: string
   sortMode: ProxySortMode
+  columnMode: ProxyColumnMode
+  maxCanvasHeight: number
   hideUnavailable: boolean
   optimisticMember?: string
   probing: boolean
@@ -123,6 +151,8 @@ function GroupVirtualSection({
   onToggleExpand,
   searchQuery,
   sortMode,
+  columnMode,
+  maxCanvasHeight,
   hideUnavailable,
   optimisticMember,
   probing,
@@ -183,7 +213,7 @@ function GroupVirtualSection({
     })
   }, [group.all, nodes, searchQuery, hideUnavailable, sortMode, activeMember])
 
-  const columns = computeColumns(containerWidth)
+  const columns = computeColumns(containerWidth, columnMode)
   const rowCount = Math.ceil(filteredMembers.length / columns)
 
   const virtualizer = useVirtualizer({
@@ -191,12 +221,12 @@ function GroupVirtualSection({
     getScrollElement: () => scrollEl,
     estimateSize: () => ROW_ESTIMATE,
     overscan: 4,
-    initialRect: { width: 960, height: 420 },
+    initialRect: { width: 960, height: maxCanvasHeight },
   })
 
   const virtualRows = virtualizer.getVirtualItems()
   const totalHeight = virtualizer.getTotalSize()
-  const viewportHeight = Math.min(460, Math.max(120, totalHeight + 16))
+  const viewportHeight = Math.min(maxCanvasHeight, Math.max(120, totalHeight + 24))
 
   return (
     <Card
@@ -416,7 +446,10 @@ export function ProxyVirtualGrid({
   snapshot,
   onSelectMember,
   onProbeGroup,
+  onProbeAllGroups,
   probingGroups,
+  probingAll = false,
+  onOpenSubscriptions,
 }: ProxyVirtualGridProps) {
   const { tr } = useI18n()
   const toast = useToast()
@@ -427,12 +460,37 @@ export function ProxyVirtualGrid({
   const [searchInput, setSearchInput] = useState('')
   const deferredSearch = useDeferredValue(searchInput)
   const [sortMode, setSortMode] = useState<ProxySortMode>('default')
+  const [columnMode, setColumnMode] = useState<ProxyColumnMode>(readSavedColumnMode)
   const [hideUnavailable, setHideUnavailable] = useState(false)
   const [optimisticMap, setOptimisticMap] = useState<Record<string, string>>({})
+  const [windowHeight, setWindowHeight] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerHeight : 900,
+  )
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(() => {
     const first = groups[0]?.name
     return first ? { [first]: true } : {}
   })
+
+  const handleColumnModeChange = useCallback((next: ProxyColumnMode) => {
+    setColumnMode(next)
+    try {
+      window.localStorage.setItem(PROXY_COLS_STORAGE_KEY, next)
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => setWindowHeight(window.innerHeight)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  const maxCanvasHeight = useMemo(
+    () => Math.max(460, Math.min(840, windowHeight - 310)),
+    [windowHeight],
+  )
 
   const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({})
 
@@ -503,9 +561,16 @@ export function ProxyVirtualGrid({
           icon={<Layers className="h-5 w-5" aria-hidden="true" />}
           title={tr('尚未加载代理节点分组', 'No Proxy Groups Loaded')}
           description={tr(
-            '请切换到“订阅与配置”同步或添加订阅，完成后即可在此选择与测速节点。',
-            'Switch to Subscriptions to sync or import a profile, then select and test nodes here.',
+            '请先前往“订阅配置”同步或导入订阅，完成后即可在此选择与测速节点。',
+            'Open Subscriptions to sync or import a profile, then select and test nodes here.',
           )}
+          action={
+            onOpenSubscriptions ? (
+              <Button variant="primary" size="sm" onClick={onOpenSubscriptions}>
+                {tr('前往订阅配置', 'Open Subscriptions')}
+              </Button>
+            ) : undefined
+          }
         />
       </Card>
     )
@@ -560,6 +625,25 @@ export function ProxyVirtualGrid({
               { value: 'name', label: tr('名称', 'Name'), testId: 'vpn-sort-name' },
             ]}
           />
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11.5px] font-medium [color:var(--mh-ink-muted)]">
+              {tr('列数', 'Cols')}
+            </span>
+            <SegmentedControl
+              size="sm"
+              value={columnMode}
+              onChange={handleColumnModeChange}
+              ariaLabel={tr('代理节点卡片列数', 'Proxy tile columns')}
+              testId="vpn-proxy-columns"
+              options={[
+                { value: '1', label: '1', testId: 'vpn-cols-1' },
+                { value: '2', label: '2', testId: 'vpn-cols-2' },
+                { value: '3', label: '3', testId: 'vpn-cols-3' },
+                { value: '4', label: '4', testId: 'vpn-cols-4' },
+                { value: 'auto', label: tr('自动', 'Auto'), testId: 'vpn-cols-auto' },
+              ]}
+            />
+          </div>
           <Checkbox
             checked={hideUnavailable}
             onCheckedChange={setHideUnavailable}
@@ -569,6 +653,18 @@ export function ProxyVirtualGrid({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {onProbeAllGroups && (
+            <Button
+              variant="secondary"
+              size="xs"
+              loading={probingAll}
+              data-testid="vpn-probe-all-groups-btn"
+              icon={<Zap className="h-3 w-3" aria-hidden="true" />}
+              onClick={() => void onProbeAllGroups()}
+            >
+              {tr('全部测速', 'Test All')}
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="xs"
@@ -603,6 +699,8 @@ export function ProxyVirtualGrid({
             onToggleExpand={() => toggleGroup(group.name)}
             searchQuery={deferredSearch}
             sortMode={sortMode}
+            columnMode={columnMode}
+            maxCanvasHeight={maxCanvasHeight}
             hideUnavailable={hideUnavailable}
             optimisticMember={optimisticMap[group.name]}
             probing={probingGroups.has(group.name)}
