@@ -114,6 +114,27 @@ impl LocalStreamProducerHandle {
     }
 }
 
+/// Server-authenticated overlay peer authorization record populated exclusively from
+/// authoritative server-delivered netmap/ACL updates (`Board A N4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedRemotePeer {
+    pub tenant_id: meshharbor_id::ObjectId,
+    pub peer_agent_id: meshharbor_id::ObjectId,
+    /// Server-bound authoritative principal identity for this authenticated peer.
+    pub bound_principal: String,
+    /// Whether overlay ACL / netmap policy authorizes inbound SSH/session RPCs from this peer.
+    pub ssh_allowed: bool,
+}
+
+/// Canonical server-bound principal identity derived solely from an authenticated
+/// overlay peer `(tenant_id, peer_agent_id)` pair (`Board A N4`).
+pub fn canonical_remote_peer_principal(
+    tenant_id: meshharbor_id::ObjectId,
+    peer_agent_id: meshharbor_id::ObjectId,
+) -> String {
+    format!("peer:{}:{}", tenant_id.to_hex(), peer_agent_id.to_hex())
+}
+
 struct SubscriberSlot {
     tx: mpsc::Sender<LocalStreamBackendEvent>,
     overflowed: Arc<AtomicBool>,
@@ -157,8 +178,11 @@ pub struct LocalSessionStreamHub {
     active_principal_id: Mutex<String>,
     /// Whether this node permits inbound remote SSH/session management (`Board A N4`).
     remote_ssh_enabled: AtomicBool,
-    /// Optional explicit allowlist of authorized remote principals (`Board A N4`).
-    authorized_remote_principals: Mutex<Option<std::collections::HashSet<String>>>,
+    /// Authoritative map of server-verified overlay peers keyed by `(tenant_id, peer_agent_id)`,
+    /// populated exclusively from live server-delivered netmap/ACL updates (`Board A N4`).
+    /// Strictly FAIL CLOSED when empty: unlisted peers are ALWAYS rejected (`403 Forbidden`).
+    authorized_remote_peers:
+        Mutex<HashMap<(meshharbor_id::ObjectId, meshharbor_id::ObjectId), AuthorizedRemotePeer>>,
 }
 
 impl std::fmt::Debug for LocalSessionStreamHub {
@@ -190,7 +214,7 @@ impl LocalSessionStreamHub {
             local_tenant_id: Mutex::new(None),
             active_principal_id: Mutex::new(String::new()),
             remote_ssh_enabled: AtomicBool::new(true),
-            authorized_remote_principals: Mutex::new(None),
+            authorized_remote_peers: Mutex::new(HashMap::new()),
         })
     }
 
@@ -233,29 +257,131 @@ impl LocalSessionStreamHub {
         self.remote_ssh_enabled.load(Ordering::Acquire)
     }
 
-    pub fn set_authorized_remote_principals(
+    /// Atomically replace the authorized remote peer set for `tenant_id` from a live
+    /// server-delivered overlay netmap/ACL snapshot (`Board A N4`).
+    pub fn replace_authorized_remote_peers_for_tenant(
         &self,
-        principals: Option<std::collections::HashSet<String>>,
+        tenant_id: meshharbor_id::ObjectId,
+        peers: Vec<AuthorizedRemotePeer>,
     ) {
-        *self
-            .authorized_remote_principals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = principals;
-    }
-
-    pub fn is_remote_principal_authorized(&self, principal_id: &str) -> bool {
-        let p = principal_id.trim();
-        if p.is_empty() {
-            return false;
-        }
-        let guard = self
-            .authorized_remote_principals
+        let mut guard = self
+            .authorized_remote_peers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
-            Some(allowlist) => allowlist.contains(p),
-            None => true,
+        guard.retain(|(tid, _), _| *tid != tenant_id);
+        for peer in peers {
+            if peer.tenant_id == tenant_id {
+                guard.insert((peer.tenant_id, peer.peer_agent_id), peer);
+            }
         }
+    }
+
+    /// Upsert a single server-authenticated remote peer authorization record (`Board A N4`).
+    pub fn upsert_authorized_remote_peer(&self, peer: AuthorizedRemotePeer) {
+        self.authorized_remote_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((peer.tenant_id, peer.peer_agent_id), peer);
+    }
+
+    /// Revoke all authorized remote peers for `tenant_id` (e.g. on receive-only containment,
+    /// non-retryable join refusal, or overlay runtime teardown — `Board A N4`).
+    pub fn clear_authorized_remote_peers_for_tenant(&self, tenant_id: meshharbor_id::ObjectId) {
+        self.authorized_remote_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(tid, _), _| *tid != tenant_id);
+    }
+
+    /// Derive the outbound peer-bound principal identity this daemon should present when
+    /// calling remote overlay peers over QUIC (`Board A N4`).
+    pub fn outbound_remote_principal_id(&self) -> String {
+        if let (Some(tid_str), Some(aid_str)) = (self.local_tenant_id(), self.local_agent_id())
+            && let (Ok(tid), Ok(aid)) = (
+                meshharbor_id::ObjectId::parse_str(&tid_str),
+                meshharbor_id::ObjectId::parse_str(&aid_str),
+            )
+        {
+            return canonical_remote_peer_principal(tid, aid);
+        }
+        self.active_principal_id()
+    }
+
+    /// Strictly verify and resolve an inbound remote QUIC caller against the server-delivered
+    /// `authorized_remote_peers` table (`Board A N4`).
+    ///
+    /// Guarantees:
+    /// - Defaults to **FAIL CLOSED**: empty/unlisted `(peer_tenant_id, peer_agent_id)` is ALWAYS rejected.
+    /// - Rejects peers with `ssh_allowed == false` (e.g. `reply_only_peer`, empty ACL rules).
+    /// - Rejects empty OR mismatched `claimed_principal_id` (zero impersonation via RPC payload!).
+    /// - Returns the server-authenticated `bound_principal` derived strictly from the peer record.
+    pub fn authorize_remote_peer(
+        &self,
+        peer_tenant_id: meshharbor_id::ObjectId,
+        peer_agent_id: meshharbor_id::ObjectId,
+        claimed_principal_id: &str,
+    ) -> Result<String, (&'static str, String)> {
+        if !self.remote_ssh_enabled() {
+            return Err((
+                "remote_ssh_disabled",
+                "remote SSH/session management is disabled on this target device".to_string(),
+            ));
+        }
+        if let Some(local_tid) = self.local_tenant_id()
+            && !local_tid.eq_ignore_ascii_case(&peer_tenant_id.to_hex())
+        {
+            return Err((
+                "remote_tenant_mismatch",
+                "remote peer tenant does not match target hub tenant".to_string(),
+            ));
+        }
+        let guard = self
+            .authorized_remote_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(&(peer_tenant_id, peer_agent_id)) else {
+            return Err((
+                "remote_peer_unauthorized",
+                format!(
+                    "authenticated overlay peer {}:{} is not authorized for remote session access",
+                    peer_tenant_id.to_hex(),
+                    peer_agent_id.to_hex()
+                ),
+            ));
+        };
+        if !entry.ssh_allowed {
+            return Err((
+                "remote_peer_ssh_forbidden",
+                format!(
+                    "overlay peer {} is denied inbound SSH/session access by server ACL policy",
+                    peer_agent_id.to_hex()
+                ),
+            ));
+        }
+        let bound_principal = {
+            let trimmed = entry.bound_principal.trim();
+            if trimmed.is_empty() {
+                canonical_remote_peer_principal(peer_tenant_id, peer_agent_id)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let claimed = claimed_principal_id.trim();
+        if claimed.is_empty() {
+            return Err((
+                "remote_principal_required",
+                "remote session RPC requires an explicit non-empty caller_principal_id".to_string(),
+            ));
+        }
+        if claimed != bound_principal {
+            return Err((
+                "remote_principal_mismatch",
+                format!(
+                    "claimed caller_principal_id {claimed:?} does not match authenticated peer identity {bound_principal:?}"
+                ),
+            ));
+        }
+        Ok(bound_principal)
     }
 
     /// Cache an authoritative writer lease for a remote peer principal (`Board A F13`).
@@ -994,6 +1120,33 @@ where
 }
 
 #[cfg(feature = "ssh-server")]
+pub(crate) async fn send_ipc_quiesce_cancel<W>(
+    wr: &mut W,
+    writer_gen: u64,
+    binding_gen: u64,
+    binding_id: Option<Uuid>,
+    handoff_id: Option<Uuid>,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let body = serde_json::to_vec(&crate::ssh_pty_host::SessionQuiesceCancelIpcRequest {
+        writer_gen,
+        binding_gen,
+        binding_id,
+        handoff_id,
+    })
+    .map_err(|e| e.to_string())?;
+    meshharbor_node_core::pty_resume::frame::write_raw_frame(
+        wr,
+        crate::ssh_pty_host::IPC_SESSION_QUIESCE_CANCEL,
+        &body,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "ssh-server")]
 pub(crate) async fn send_ipc_notify_policy<W>(
     wr: &mut W,
     min_duration_secs: u32,
@@ -1677,6 +1830,7 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
         let mut input_retry_deadline: Option<tokio::time::Instant> = None;
         let mut exit_drain_deadline: Option<tokio::time::Instant> = None;
         let mut host_exited = false;
+        let mut host_incomplete_drain = false;
         let mut ipc_eof = false;
 
         // Deliver authoritative initial SnapshotBarrier if output already exists.
@@ -1780,7 +1934,12 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
                         owns_writer_lease = true;
                     }
                 }
-                SessionHostEventPush::Exited { .. } => {
+                SessionHostEventPush::Exited {
+                    incomplete_drain, ..
+                } => {
+                    if incomplete_drain {
+                        host_incomplete_drain = true;
+                    }
                     host_exited = true;
                     exit_drain_deadline = Some(tokio::time::Instant::now() + FINAL_EXIT_DRAIN_GRACE);
                 }
@@ -1813,18 +1972,38 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
         }
 
         loop {
-            // If host exited and all pending output/resyncs have completely drained, close cleanly (`Board A F9`).
+            // If host exited and all pending output/resyncs have completely drained, close (`Board A F9`).
+            // When `host_incomplete_drain == true`, emit explicit Error BEFORE closing!
             if host_exited
                 && !resync_pending
                 && flow.pending_output_bytes() == 0
                 && !flow.is_output_paused()
             {
+                let close_reason: &[u8] = if host_incomplete_drain {
+                    let err_payload = serde_json::to_vec(&SessionStreamError::InvalidPayload {
+                        detail: "incomplete_final_output_delivery: host_drain_incomplete".into(),
+                    })
+                    .unwrap_or_default();
+                    let err_frame = SessionStreamFrame::new(
+                        SessionStreamFrameKind::Error,
+                        flow.account_epoch(),
+                        flow.stream_id(),
+                        flow.output_generation(),
+                        err_payload,
+                    );
+                    if let Ok(wire) = err_frame.encode() {
+                        let _ = ws.send(Message::Binary(wire.into())).await;
+                    }
+                    b"incomplete_final_output_delivery"
+                } else {
+                    b"session_exited"
+                };
                 let close_frame = SessionStreamFrame::new(
                     SessionStreamFrameKind::Close,
                     flow.account_epoch(),
                     flow.stream_id(),
                     flow.output_generation(),
-                    b"session_exited".to_vec(),
+                    close_reason.to_vec(),
                 );
                 if let Ok(wire) = close_frame.encode() {
                     let _ = ws.send(Message::Binary(wire.into())).await;
@@ -2426,7 +2605,12 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
                                         );
                                     }
                                 }
-                                SessionHostEventPush::Exited { .. } => {
+                                SessionHostEventPush::Exited {
+                                    incomplete_drain, ..
+                                } => {
+                                    if incomplete_drain {
+                                        host_incomplete_drain = true;
+                                    }
                                     if !resync_pending {
                                         let _ = flush_pending_output(&mut ws, &mut flow).await;
                                     }
@@ -2494,7 +2678,8 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
             hub.release_prepared_handoff_binding_for_stream(hello_frame.stream_id, false);
         }
 
-        // 6. Clean disconnect notification to `SessionArbiter` if this stream owns a lease.
+        // 6. Clean disconnect notification to `SessionArbiter` if this stream owns a lease,
+        //    or cancel any pending `QuiescencePending` promotion owned by this stream (`Board A F13`)!
         if owns_writer_lease && let Some(lease) = writer_lease.take() {
             let _ = send_ipc_control(
                 &mut ipc_wr,
@@ -2506,6 +2691,17 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
                     binding_id: lease.binding_id,
                 },
                 false,
+            )
+            .await;
+        } else if quiescence_pending
+            && let Some((wg, bg)) = pending_quiescence_target.take()
+        {
+            let _ = send_ipc_quiesce_cancel(
+                &mut ipc_wr,
+                wg,
+                bg,
+                pending_promotion_binding_id,
+                pending_promotion_handoff_id,
             )
             .await;
         }
@@ -3127,6 +3323,7 @@ pub async fn run_remote_bridge_stream(
     let mut input_retry_deadline: Option<tokio::time::Instant> = None;
     let mut exit_drain_deadline: Option<tokio::time::Instant> = None;
     let mut host_exited = false;
+    let mut host_incomplete_drain = false;
     let mut ipc_eof = false;
 
     // Enforce `NodeResourceBroker::try_reserve_snapshot_guard` strictly on every browser
@@ -3277,7 +3474,12 @@ pub async fn run_remote_bridge_stream(
                         owns_writer_lease = true;
                     }
                 }
-                SessionHostEventPush::Exited { .. } => {
+                SessionHostEventPush::Exited {
+                    incomplete_drain, ..
+                } => {
+                    if incomplete_drain {
+                        host_incomplete_drain = true;
+                    }
                     host_exited = true;
                     exit_drain_deadline =
                         Some(tokio::time::Instant::now() + FINAL_EXIT_DRAIN_GRACE);
@@ -3297,7 +3499,23 @@ pub async fn run_remote_bridge_stream(
                 && flow.pending_output_bytes() == 0
                 && !flow.is_output_paused()
             {
-                close_reason = "session_exited";
+                if host_incomplete_drain {
+                    let err_payload = serde_json::to_vec(&SessionStreamError::InvalidPayload {
+                        detail: "incomplete_final_output_delivery: host_drain_incomplete".into(),
+                    })
+                    .unwrap_or_default();
+                    let ef = SessionStreamFrame::new(
+                        SessionStreamFrameKind::Error,
+                        flow.account_epoch(),
+                        stream_id,
+                        flow.output_generation(),
+                        err_payload,
+                    );
+                    let _ = send_encrypted_frame(&outbound_tx, &mut e2ee, flow.account_epoch(), &ef);
+                    close_reason = "incomplete_final_output_delivery";
+                } else {
+                    close_reason = "session_exited";
+                }
                 break;
             }
 
@@ -3907,7 +4125,12 @@ pub async fn run_remote_bridge_stream(
                                         owns_writer_lease = true;
                                     }
                                 }
-                                SessionHostEventPush::Exited { .. } => {
+                                SessionHostEventPush::Exited {
+                                    incomplete_drain, ..
+                                } => {
+                                    if incomplete_drain {
+                                        host_incomplete_drain = true;
+                                    }
                                     if !resync_pending {
                                         while let Some(out_frame) = flow.pop_outbound_output() {
                                             let _ = send_encrypted_frame(
@@ -3991,6 +4214,17 @@ pub async fn run_remote_bridge_stream(
                 binding_id: lease.binding_id,
             },
             false,
+        )
+        .await;
+    } else if quiescence_pending
+        && let Some((wg, bg)) = pending_quiescence_target.take()
+    {
+        let _ = send_ipc_quiesce_cancel(
+            &mut ipc_wr,
+            wg,
+            bg,
+            pending_promotion_binding_id,
+            None,
         )
         .await;
     }
@@ -4195,5 +4429,296 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn remote_peer_authorization_is_fail_closed_and_binds_principal_strictly_to_peer() {
+        let hub = LocalSessionStreamHub::new(1);
+        let tenant = meshharbor_id::ObjectId::new();
+        let peer_a = meshharbor_id::ObjectId::new();
+        let peer_b = meshharbor_id::ObjectId::new();
+        hub.set_local_tenant_id(Some(tenant.to_hex()));
+        hub.set_remote_ssh_enabled(true);
+
+        let peer_a_principal = canonical_remote_peer_principal(tenant, peer_a);
+        // 1. Default empty table MUST FAIL CLOSED!
+        assert_eq!(
+            hub.authorize_remote_peer(tenant, peer_a, &peer_a_principal)
+                .unwrap_err()
+                .0,
+            "remote_peer_unauthorized"
+        );
+
+        // 2. Populate peer_a (ssh_allowed = true) and peer_b (ssh_allowed = false).
+        hub.replace_authorized_remote_peers_for_tenant(
+            tenant,
+            vec![
+                AuthorizedRemotePeer {
+                    tenant_id: tenant,
+                    peer_agent_id: peer_a,
+                    bound_principal: peer_a_principal.clone(),
+                    ssh_allowed: true,
+                },
+                AuthorizedRemotePeer {
+                    tenant_id: tenant,
+                    peer_agent_id: peer_b,
+                    bound_principal: canonical_remote_peer_principal(tenant, peer_b),
+                    ssh_allowed: false,
+                },
+            ],
+        );
+
+        // 3. Peer A spoofing another principal in the RPC payload MUST be rejected!
+        assert_eq!(
+            hub.authorize_remote_peer(tenant, peer_a, "user-admin")
+                .unwrap_err()
+                .0,
+            "remote_principal_mismatch"
+        );
+
+        // 4. Peer B with ssh_allowed = false MUST be rejected!
+        let peer_b_principal = canonical_remote_peer_principal(tenant, peer_b);
+        assert_eq!(
+            hub.authorize_remote_peer(tenant, peer_b, &peer_b_principal)
+                .unwrap_err()
+                .0,
+            "remote_peer_ssh_forbidden"
+        );
+
+        // 5. Peer A presenting its server-bound identity succeeds cleanly!
+        assert_eq!(
+            hub.authorize_remote_peer(tenant, peer_a, &peer_a_principal)
+                .unwrap(),
+            peer_a_principal
+        );
+
+        // 6. Clearing tenant authorization revokes peer A immediately!
+        hub.clear_authorized_remote_peers_for_tenant(tenant);
+        assert_eq!(
+            hub.authorize_remote_peer(tenant, peer_a, &peer_a_principal)
+                .unwrap_err()
+                .0,
+            "remote_peer_unauthorized"
+        );
+    }
+
+    #[cfg(all(unix, feature = "ssh-server"))]
+    #[tokio::test]
+    async fn incomplete_drain_exit_emits_explicit_incomplete_delivery_error_before_close() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use tunnel_core::localapi::session_stream::{
+            SessionStreamError, SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello,
+            SessionStreamRole,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("mock-host-f9.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let sid_uuid = Uuid::new_v4();
+        let sid = meshharbor_node_core::pty_resume::SessionId(*sid_uuid.as_bytes());
+        let inc = Uuid::new_v4();
+
+        // Register a mock live host in ssh_persist pointing at our local Unix listener.
+        let desc = meshharbor_node_core::pty_resume::SessionDescriptor {
+            sid,
+            org_id: "org-f9".into(),
+            agent_id: meshharbor_id::ObjectId::new().to_hex(),
+            principal: "user-f9".into(),
+            grant_id: None,
+            client_key_fp: "fp".into(),
+            host_key_fp: "hfp".into(),
+            run_as: meshharbor_node_core::pty_resume::RunAsDescriptor::Daemon,
+            mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
+            cmd_digest: None,
+            created_ms: 1,
+            deadline_ms: u64::MAX,
+            detach_ttl_ms: 60_000,
+            orphan_ttl_ms: 60_000,
+            two_factor_at_ms: None,
+            offline_iat_ms: None,
+            offline_exp_ms: None,
+            via_service: false,
+            key_list_auth: false,
+            policy_digest: "p".into(),
+            epoch: 1,
+        };
+        let broker = crate::ssh_persist::resource_broker();
+        broker
+            .admit_session(sid_uuid, 64 * 1024, 64 * 1024)
+            .unwrap();
+        crate::ssh_persist::insert_test_session_entry_for_stream(
+            sid,
+            inc,
+            sock_path.to_string_lossy().into_owned(),
+            desc.clone(),
+        );
+
+        // Mock host IPC server: sends Hello, accepts Subscribe + Watch, emits OutputChunk + Exited { incomplete_drain: true }!
+        let host_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let hello = meshharbor_node_core::pty_resume::ipc::IpcFrame::HostHello(
+                meshharbor_node_core::pty_resume::ipc::HostHelloFrame {
+                    ipc_min: 1,
+                    ipc_max: 2,
+                    build: "test".into(),
+                    descriptor_json: serde_json::to_vec(&desc).unwrap(),
+                    seal: [0u8; 32],
+                    state: meshharbor_node_core::pty_resume::ipc::HostState::Running,
+                    s2c_head: 0,
+                    c2s_next: 0,
+                    attached: false,
+                    child_pid: None,
+                    exit_status: None,
+                    persist: meshharbor_node_core::pty_resume::PersistStatus::survives(),
+                    scope_unit: None,
+                    job_name: None,
+                    host_incarnation: Some(inc),
+                    host_pid: Some(std::process::id()),
+                },
+            );
+            hello.write_to(&mut sock).await.unwrap();
+            // Read Subscribe + Watch control request.
+            let _ = meshharbor_node_core::pty_resume::frame::read_raw_frame(&mut sock)
+                .await
+                .unwrap();
+            let _ = meshharbor_node_core::pty_resume::frame::read_raw_frame(&mut sock)
+                .await
+                .unwrap();
+            let resp = crate::ssh_pty_host::SessionControlIpcResponse {
+                outcome: meshharbor_node_core::session::ControlOutcome::ObserverAttached {
+                    output_generation: 1,
+                    head_offset: 0,
+                },
+                snapshot: None,
+                host_incarnation: inc,
+                confirmed_input_offset: 0,
+                active_binding_id: None,
+            };
+            meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                &mut sock,
+                crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP,
+                &serde_json::to_vec(&resp).unwrap(),
+            )
+            .await
+            .unwrap();
+            let out_ev = crate::ssh_pty_host::SessionHostEventPush::OutputChunk {
+                start_offset: 0,
+                bytes: b"final-partial-output".to_vec(),
+                output_generation: 1,
+            };
+            meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                &mut sock,
+                crate::ssh_pty_host::IPC_SESSION_EVENT_PUSH,
+                &serde_json::to_vec(&out_ev).unwrap(),
+            )
+            .await
+            .unwrap();
+            let exit_ev = crate::ssh_pty_host::SessionHostEventPush::Exited {
+                session_id: sid_uuid,
+                host_incarnation: inc,
+                exit_code: Some(137),
+                exited_at_unix_ms: 999,
+                incomplete_drain: true,
+            };
+            meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                &mut sock,
+                crate::ssh_pty_host::IPC_SESSION_EVENT_PUSH,
+                &serde_json::to_vec(&exit_ev).unwrap(),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let mut client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            a,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            b,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+
+        let hub = LocalSessionStreamHub::new(1);
+        hub.set_active_principal_id("user-f9");
+        let hub_srv = Arc::clone(&hub);
+        let srv_task = tokio::spawn(async move {
+            serve_local_session_stream(server_ws, hub_srv).await;
+        });
+
+        let stream_id = Uuid::new_v4();
+        let hello = SessionStreamHello {
+            agent_id: String::new(),
+            session_id: sid_uuid,
+            host_incarnation: inc,
+            role: SessionStreamRole::Observer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            1,
+            stream_id,
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        );
+        client_ws
+            .send(Message::Binary(hello_frame.encode().unwrap().into()))
+            .await
+            .unwrap();
+
+        let mut saw_output = false;
+        let mut saw_incomplete_error = false;
+        let mut saw_close_reason = None;
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_secs(2), client_ws.next()).await
+        {
+            if let Message::Binary(raw) = msg {
+                let frame = SessionStreamFrame::decode(&raw).unwrap();
+                match frame.kind {
+                    SessionStreamFrameKind::Output => {
+                        let (_, data) = frame.decode_output().unwrap();
+                        if data == b"final-partial-output" {
+                            saw_output = true;
+                        }
+                    }
+                    SessionStreamFrameKind::Error => {
+                        let err: SessionStreamError =
+                            serde_json::from_slice(&frame.payload).unwrap();
+                        if let SessionStreamError::InvalidPayload { detail } = err
+                            && detail == "incomplete_final_output_delivery: host_drain_incomplete"
+                        {
+                            saw_incomplete_error = true;
+                        }
+                    }
+                    SessionStreamFrameKind::Close => {
+                        saw_close_reason = Some(String::from_utf8_lossy(&frame.payload).into_owned());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_output, "buffered output must still drain before exit");
+        assert!(
+            saw_incomplete_error,
+            "Exited {{ incomplete_drain: true }} MUST emit explicit Error(incomplete_final_output_delivery: host_drain_incomplete)"
+        );
+        assert_eq!(
+            saw_close_reason.as_deref(),
+            Some("incomplete_final_output_delivery"),
+            "Close reason must reflect incomplete delivery, never clean session_exited"
+        );
+
+        crate::ssh_persist::remove_test_session_entry_for_stream(&sid);
+        broker.release_session(sid_uuid);
+        let _ = srv_task.await;
+        let _ = host_task.await;
     }
 }

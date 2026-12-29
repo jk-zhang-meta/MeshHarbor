@@ -132,20 +132,17 @@ impl LocalServicesHub {
             .set_active_principal_id(new_principal_id);
         self.session_stream.set_account_epoch(next_epoch);
         #[cfg(feature = "ssh-server")]
-        if !disposed_pending.is_empty()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            for item in disposed_pending {
-                let reason_str = format!("account_epoch_changed:{reason}");
-                rt.spawn(async move {
-                    let _ = crate::ssh_persist::cancel_session_handoff(
-                        item.session_key,
-                        item.handoff_id,
-                        reason_str,
-                    )
-                    .await;
-                });
+        if !disposed_pending.is_empty() {
+            let reason_str = format!("account_epoch_changed:{reason}");
+            for item in &disposed_pending {
+                self.handoff.enqueue_pending_cancellation(
+                    item.handoff_id,
+                    item.session_key,
+                    reason_str.clone(),
+                    now_ms,
+                );
             }
+            self.ensure_handoff_cancellation_retry_worker();
         }
         #[cfg(not(feature = "ssh-server"))]
         let _ = disposed_pending;
@@ -158,9 +155,56 @@ impl LocalServicesHub {
         next_epoch
     }
 
-    /// Start background desktop clipboard monitor (Apple Universal Clipboard auto-sync).
+    /// Ensure the single bounded background retry task draining
+    /// `HandoffManager::pending_handoff_cancellations` is running (`Board A F7`).
+    #[cfg(feature = "ssh-server")]
+    pub fn ensure_handoff_cancellation_retry_worker(&self) {
+        if let Ok(rt) = tokio::runtime::Handle::try_current()
+            && self.handoff.claim_cancellation_worker_slot()
+        {
+            let handoff = Arc::clone(&self.handoff);
+            let notify = handoff.cancel_notifier();
+            rt.spawn(async move {
+                let mut backoff_ms: u64 = 250;
+                loop {
+                    if handoff.pending_cancellation_count() == 0 {
+                        backoff_ms = 250;
+                        notify.notified().await;
+                        continue;
+                    }
+                    let (_confirmed, remaining) = handoff
+                        .drain_pending_cancellations_with(|item| async move {
+                            crate::ssh_persist::cancel_session_handoff_or_confirm_exited(
+                                item.session_key,
+                                item.handoff_id,
+                                item.reason,
+                            )
+                            .await
+                        })
+                        .await;
+                    if remaining == 0 {
+                        backoff_ms = 250;
+                        continue;
+                    }
+                    let wait = std::time::Duration::from_millis(backoff_ms);
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = notify.notified() => {
+                            backoff_ms = 250;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Start background desktop clipboard monitor (Apple Universal Clipboard auto-sync)
+    /// and durable handoff cancellation retry worker (`Board A F7`).
     pub fn start_background_tasks(self: &Arc<Self>) {
         self.clipboard.spawn_desktop_monitor();
+        #[cfg(feature = "ssh-server")]
+        self.ensure_handoff_cancellation_retry_worker();
     }
 
     /// Spawn a dedicated loopback-only (`127.0.0.1`) HTTP/1.1 listener authenticated by an
@@ -441,23 +485,15 @@ struct LocalSessionControlRequest {
 ///
 /// Guarantees:
 /// - Rejects cross-tenant peers (`peer_tenant_id != local_tenant_id`).
-/// - Rejects empty/missing `caller_principal_id` (NEVER inherits destination's local active account!).
-/// - Enforces destination's `remote_ssh_enabled` and optional remote principal allowlist.
+/// - Defaults to **FAIL CLOSED**: unlisted `(peer_tenant_id, peer_agent_id)` is ALWAYS `403`.
+/// - Derives authoritative remote `principal_id` strictly from the server-authenticated
+///   overlay peer record, rejecting any spoofed or empty `caller_principal_id`.
 /// - Resolves `account_epoch` strictly from THIS target daemon's own local epoch (never comparing
 ///   the controlling daemon's independent machine-local epoch counter!).
 fn verify_remote_session_caller(
     hub: &LocalServicesHub,
     remote_ctx: &crate::ssh_persist::session_transport::RemoteQuicCallerContext,
 ) -> std::result::Result<LocalCallerAuth, (StatusCode, serde_json::Value)> {
-    if !hub.session_stream.remote_ssh_enabled() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            serde_json::json!({
-                "error": "remote SSH/session management is disabled on this target device",
-                "code": "remote_ssh_disabled",
-            }),
-        ));
-    }
     if remote_ctx.peer_tenant_id != remote_ctx.local_tenant_id {
         return Err((
             StatusCode::FORBIDDEN,
@@ -467,43 +503,23 @@ fn verify_remote_session_caller(
             }),
         ));
     }
-    if let Some(local_tid) = hub.session_stream.local_tenant_id()
-        && !local_tid.eq_ignore_ascii_case(&remote_ctx.peer_tenant_id.to_hex())
-    {
-        return Err((
+    match hub.session_stream.authorize_remote_peer(
+        remote_ctx.peer_tenant_id,
+        remote_ctx.peer_agent_id,
+        &remote_ctx.caller_principal_id,
+    ) {
+        Ok(bound_principal) => Ok(LocalCallerAuth {
+            principal_id: bound_principal,
+            account_epoch: hub.session_stream.account_epoch(),
+        }),
+        Err((code, detail)) => Err((
             StatusCode::FORBIDDEN,
             serde_json::json!({
-                "error": "remote peer tenant does not match target hub tenant",
-                "code": "remote_tenant_mismatch",
+                "error": detail,
+                "code": code,
             }),
-        ));
+        )),
     }
-    let caller_principal = remote_ctx.caller_principal_id.trim();
-    if caller_principal.is_empty() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            serde_json::json!({
-                "error": "remote session RPC requires an explicit non-empty caller_principal_id",
-                "code": "remote_principal_required",
-            }),
-        ));
-    }
-    if !hub
-        .session_stream
-        .is_remote_principal_authorized(caller_principal)
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            serde_json::json!({
-                "error": format!("remote principal {caller_principal} is not authorized on target device"),
-                "code": "remote_principal_forbidden",
-            }),
-        ));
-    }
-    Ok(LocalCallerAuth {
-        principal_id: caller_principal.to_string(),
-        account_epoch: hub.session_stream.account_epoch(),
-    })
 }
 
 fn verify_local_session_caller(
@@ -1480,16 +1496,29 @@ pub async fn dispatch_local_api(
                                         blocked_since_ms,
                                     } => {
                                         if stream_hub.account_epoch() != captured_epoch {
-                                            // Actively cancel/revoke the pending host grant so the
-                                            // host NEVER later promotes the disposed account (`Board A F7`)!
-                                            handoff_mgr
-                                                .mark_handoff_disposed(hid, handoff_now_unix_ms());
-                                            let _ = crate::ssh_persist::cancel_session_handoff(
-                                                skey,
+                                            // Enqueue durable host cancellation obligation so
+                                            // transient IPC errors NEVER drop revocation (`Board A F7`)!
+                                            let now_c = handoff_now_unix_ms();
+                                            handoff_mgr.mark_handoff_disposed(hid, now_c);
+                                            handoff_mgr.enqueue_pending_cancellation(
                                                 hid,
-                                                "account_epoch_changed".to_string(),
-                                            )
-                                            .await;
+                                                skey,
+                                                "account_epoch_changed",
+                                                now_c,
+                                            );
+                                            if let Some(primary) = primary_hub() {
+                                                primary.ensure_handoff_cancellation_retry_worker();
+                                            }
+                                            if let Ok(true) =
+                                                crate::ssh_persist::cancel_session_handoff_or_confirm_exited(
+                                                    skey,
+                                                    hid,
+                                                    "account_epoch_changed".to_string(),
+                                                )
+                                                .await
+                                            {
+                                                handoff_mgr.mark_cancellation_confirmed(hid);
+                                            }
                                             return Err(
                                                 "account_epoch_changed: account epoch changed while handoff entered quiescence"
                                                     .to_string(),
@@ -1847,10 +1876,11 @@ async fn handle_local_session_open_inner(
         && hub.session_stream.is_remote_target_agent(requested_aid)
     {
         let raw_json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        let outbound_principal = hub.session_stream.outbound_remote_principal_id();
         return crate::ssh_persist::session_transport::remote_session_open(
             requested_aid.trim(),
             raw_json,
-            caller.principal_id,
+            outbound_principal,
         )
         .await;
     }
@@ -2218,10 +2248,11 @@ async fn handle_local_session_control_inner(
     // forward verified `caller.principal_id` explicitly over authenticated overlay QUIC!
     if allow_remote_route && hub.session_stream.is_remote_target_agent(&req.agent_id) {
         let raw_json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        let outbound_principal = hub.session_stream.outbound_remote_principal_id();
         return crate::ssh_persist::session_transport::remote_session_control(
             req.agent_id.trim(),
             raw_json,
-            caller.principal_id,
+            outbound_principal,
         )
         .await;
     }
@@ -2230,8 +2261,8 @@ async fn handle_local_session_control_inner(
     // session-owner principal authorization explicitly (`Board A N4`)!
     if remote_ctx.is_some()
         && let Some(entry) = crate::ssh_persist::lookup_session_entry_by_uuid(req.session_id)
-        && !entry.descriptor.principal.is_empty()
-        && entry.descriptor.principal != caller.principal_id
+        && (entry.descriptor.principal.is_empty()
+            || entry.descriptor.principal != caller.principal_id)
     {
         return (
             StatusCode::FORBIDDEN,
@@ -4868,6 +4899,9 @@ mod tests {
 
     #[test]
     fn remote_quic_caller_authz_enforces_tenant_principal_ssh_enabled_and_independent_epochs() {
+        use crate::ssh_persist::local_stream::{
+            AuthorizedRemotePeer, canonical_remote_peer_principal,
+        };
         use crate::ssh_persist::session_transport::RemoteQuicCallerContext;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4875,20 +4909,42 @@ mod tests {
         let tenant = meshharbor_id::ObjectId::new();
         let other_tenant = meshharbor_id::ObjectId::new();
         let peer_agent = meshharbor_id::ObjectId::new();
+        let unlisted_peer = meshharbor_id::ObjectId::new();
+        let bound_principal = canonical_remote_peer_principal(tenant, peer_agent);
 
         hub.session_stream.set_local_tenant_id(Some(tenant.to_hex()));
         hub.session_stream.set_remote_ssh_enabled(true);
         hub.sync_initial_account("local-target-owner");
-        // Advance target daemon's local epoch to 5 (completely independent of source daemon's epoch!).
+        // Advance target daemon's local epoch (completely independent of source daemon's epoch!).
         let target_epoch = hub.on_account_transition("local-target-owner", "target_independent_bump");
         assert!(target_epoch >= 2);
+
+        // 0. Unpopulated / unlisted overlay peer MUST FAIL CLOSED with 403 (`Board A N4`)!
+        let unlisted_ctx = RemoteQuicCallerContext {
+            local_tenant_id: tenant,
+            peer_tenant_id: tenant,
+            peer_agent_id: unlisted_peer,
+            caller_principal_id: canonical_remote_peer_principal(tenant, unlisted_peer),
+        };
+        let (st, body) = verify_remote_session_caller(&hub, &unlisted_ctx).unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "remote_peer_unauthorized");
+
+        // Populate server-authenticated peer record for `peer_agent`.
+        hub.session_stream
+            .upsert_authorized_remote_peer(AuthorizedRemotePeer {
+                tenant_id: tenant,
+                peer_agent_id: peer_agent,
+                bound_principal: bound_principal.clone(),
+                ssh_allowed: true,
+            });
 
         // 1. Cross-tenant peer MUST be rejected with 403 remote_tenant_mismatch (`Board A N4`)!
         let cross_tenant = RemoteQuicCallerContext {
             local_tenant_id: tenant,
             peer_tenant_id: other_tenant,
             peer_agent_id: peer_agent,
-            caller_principal_id: "remote-alice".into(),
+            caller_principal_id: bound_principal.clone(),
         };
         let (st, body) = verify_remote_session_caller(&hub, &cross_tenant).unwrap_err();
         assert_eq!(st, StatusCode::FORBIDDEN);
@@ -4905,22 +4961,33 @@ mod tests {
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(body["code"], "remote_principal_required");
 
-        // 3. Disabled remote SSH MUST be rejected with 403 remote_ssh_disabled!
+        // 3. Spoofing another principal in the RPC payload MUST be rejected with 403!
+        let spoofed_ctx = RemoteQuicCallerContext {
+            local_tenant_id: tenant,
+            peer_tenant_id: tenant,
+            peer_agent_id: peer_agent,
+            caller_principal_id: "spoofed-admin".into(),
+        };
+        let (st, body) = verify_remote_session_caller(&hub, &spoofed_ctx).unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "remote_principal_mismatch");
+
+        // 4. Disabled remote SSH MUST be rejected with 403 remote_ssh_disabled!
         hub.session_stream.set_remote_ssh_enabled(false);
         let valid_ctx = RemoteQuicCallerContext {
             local_tenant_id: tenant,
             peer_tenant_id: tenant,
             peer_agent_id: peer_agent,
-            caller_principal_id: "remote-alice".into(),
+            caller_principal_id: bound_principal.clone(),
         };
         let (st, body) = verify_remote_session_caller(&hub, &valid_ctx).unwrap_err();
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(body["code"], "remote_ssh_disabled");
 
-        // 4. Same-tenant authenticated remote principal succeeds using TARGET's independent epoch!
+        // 5. Authorized overlay peer matching its server-bound identity succeeds using TARGET's independent epoch!
         hub.session_stream.set_remote_ssh_enabled(true);
         let resolved = verify_remote_session_caller(&hub, &valid_ctx).unwrap();
-        assert_eq!(resolved.principal_id, "remote-alice");
+        assert_eq!(resolved.principal_id, bound_principal);
         assert_eq!(resolved.account_epoch, target_epoch);
     }
 

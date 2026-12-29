@@ -19,12 +19,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use meshharbor_node_core::session::{
     HANDOFF_STATUS_RETENTION_TTL_MS, HandoffState, HandoffTransaction, SessionKey, WriterLease,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 /// Hard cap on simultaneously tracked/retained local handoff records.
@@ -96,6 +98,17 @@ pub struct DisposedPendingHandoff {
     pub recipient_binding_id: Option<Uuid>,
 }
 
+/// Durable cancellation obligation retained until `ssh-pty-host` positively confirms
+/// cancellation/revocation OR the session is positively confirmed exited (`Board A F7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHandoffCancellation {
+    pub handoff_id: Uuid,
+    pub session_key: SessionKey,
+    pub reason: String,
+    pub queued_at_unix_ms: u64,
+    pub attempts: u32,
+}
+
 /// Typed domain errors for [`HandoffManager`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HandoffError {
@@ -127,12 +140,17 @@ struct HandoffStore {
     /// Recently disposed handoff IDs aborted by an account transition (`Board A F7`) so late
     /// `QuiescencePromoted` events on the keepalive monitor trigger immediate host rollback.
     disposed_handoffs: HashMap<Uuid, u64>,
+    /// Retained cancellation obligations retried until the target host positively confirms
+    /// cancellation/revocation OR the target session is confirmed exited (`Board A F7`).
+    pending_handoff_cancellations: HashMap<Uuid, PendingHandoffCancellation>,
 }
 
 /// Local-daemon owner of transactional native-terminal handoffs.
 #[derive(Debug)]
 pub struct HandoffManager {
     inner: Mutex<HandoffStore>,
+    cancel_notify: Arc<Notify>,
+    cancel_worker_started: AtomicBool,
 }
 
 impl HandoffManager {
@@ -146,8 +164,20 @@ impl HandoffManager {
                 pending_host_commits: HashMap::new(),
                 committed_leases: HashMap::new(),
                 disposed_handoffs: HashMap::new(),
+                pending_handoff_cancellations: HashMap::new(),
             }),
+            cancel_notify: Arc::new(Notify::new()),
+            cancel_worker_started: AtomicBool::new(false),
         }
+    }
+
+    pub fn cancel_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.cancel_notify)
+    }
+
+    /// Claim the single background cancellation retry worker slot for this manager (`Board A F7`).
+    pub fn claim_cancellation_worker_slot(&self) -> bool {
+        !self.cancel_worker_started.swap(true, Ordering::AcqRel)
     }
 
     /// Current authenticated local `(principal_id, account_epoch)`.
@@ -222,6 +252,16 @@ impl HandoffManager {
                         *id,
                         now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
                     );
+                    guard
+                        .pending_handoff_cancellations
+                        .entry(*id)
+                        .or_insert_with(|| PendingHandoffCancellation {
+                            handoff_id: *id,
+                            session_key: entry.session_key,
+                            reason: "account_epoch_changed".to_string(),
+                            queued_at_unix_ms: now_ms,
+                            attempts: 0,
+                        });
                     disposed.push(entry);
                 }
             }
@@ -256,7 +296,117 @@ impl HandoffManager {
             }
             Self::gc_expired_retention(&mut guard, now_ms);
         }
+        let notify = !disposed.is_empty();
+        drop(guard);
+        if notify {
+            self.cancel_notify.notify_one();
+        }
         disposed
+    }
+
+    /// Enqueue a durable host-cancellation obligation that MUST be retried until the
+    /// target host confirms cancellation/revocation or the session exits (`Board A F7`).
+    pub fn enqueue_pending_cancellation(
+        &self,
+        handoff_id: Uuid,
+        session_key: SessionKey,
+        reason: impl Into<String>,
+        now_ms: u64,
+    ) {
+        let reason_str = reason.into();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.disposed_handoffs.insert(
+                handoff_id,
+                now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
+            );
+            guard
+                .pending_handoff_cancellations
+                .entry(handoff_id)
+                .and_modify(|existing| {
+                    existing.reason = reason_str.clone();
+                    existing.session_key = session_key;
+                })
+                .or_insert_with(|| PendingHandoffCancellation {
+                    handoff_id,
+                    session_key,
+                    reason: reason_str,
+                    queued_at_unix_ms: now_ms,
+                    attempts: 0,
+                });
+        }
+        self.cancel_notify.notify_one();
+    }
+
+    /// Snapshot all currently unconfirmed host handoff cancellation obligations.
+    pub fn pending_cancellations(&self) -> Vec<PendingHandoffCancellation> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_handoff_cancellations.values().cloned().collect()
+    }
+
+    pub fn pending_cancellation_count(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_handoff_cancellations.len()
+    }
+
+    /// Remove a pending cancellation obligation ONLY after positive host confirmation
+    /// or confirmed session termination (`Board A F7`).
+    pub fn mark_cancellation_confirmed(&self, handoff_id: Uuid) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pending_handoff_cancellations
+            .remove(&handoff_id)
+            .is_some()
+    }
+
+    /// Clear pending cancellation obligations belonging to a session that has been
+    /// positively confirmed exited/reaped.
+    pub fn confirm_cancellations_for_exited_session(
+        &self,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+    ) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.pending_handoff_cancellations.len();
+        guard.pending_handoff_cancellations.retain(|_, item| {
+            !(item.session_key.session_id == session_id
+                && item.session_key.host_incarnation == host_incarnation)
+        });
+        before.saturating_sub(guard.pending_handoff_cancellations.len())
+    }
+
+    /// Run one bounded retry sweep over all retained [`PendingHandoffCancellation`] items.
+    ///
+    /// `try_cancel` returns `Ok(true)` ONLY when the target host positively confirmed
+    /// cancellation/revocation OR the session is positively confirmed exited. Any `Ok(false)`
+    /// or `Err(_)` retains the obligation for future retries (NEVER discarded!).
+    /// Returns `(confirmed_count, still_pending_count)`.
+    pub async fn drain_pending_cancellations_with<F, Fut>(&self, mut try_cancel: F) -> (usize, usize)
+    where
+        F: FnMut(PendingHandoffCancellation) -> Fut,
+        Fut: Future<Output = Result<bool, String>>,
+    {
+        let items = self.pending_cancellations();
+        let mut confirmed = 0usize;
+        for item in items {
+            {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.pending_handoff_cancellations.get_mut(&item.handoff_id) {
+                    entry.attempts = entry.attempts.saturating_add(1);
+                }
+            }
+            match try_cancel(item.clone()).await {
+                Ok(true) => {
+                    if self.mark_cancellation_confirmed(item.handoff_id) {
+                        confirmed += 1;
+                    }
+                }
+                Ok(false) | Err(_) => {
+                    // Retain obligation for subsequent retry sweeps!
+                }
+            }
+        }
+        (confirmed, self.pending_cancellation_count())
     }
 
     /// True if `handoff_id` was explicitly invalidated by an account transition (`Board A F7`).
@@ -1203,5 +1353,74 @@ mod tests {
         assert!(mgr.committed_lease(tx.handoff_id).is_none());
         assert!(!mgr.needs_host_reconciliation(tx2.handoff_id));
         assert!(mgr.is_handoff_disposed_by_account_transition(tx2.handoff_id, t0 + 51_000));
+        assert_eq!(
+            mgr.pending_cancellation_count(),
+            1,
+            "account transition must retain durable cancellation obligation until host confirms"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_ipc_outage_retains_cancellation_obligation_and_retries_until_confirmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mgr = HandoffManager::new("user-alice", 1);
+        let auth = LocalCallerAuth {
+            principal_id: "user-alice".into(),
+            account_epoch: 1,
+        };
+        let t0 = 20_000_000u64;
+        let key = sample_key();
+
+        let tx = mgr.create_handoff(&auth, key, 1, t0).unwrap();
+        let prep = mgr.claim_recipient(tx.handoff_id, &auth, 900, t0 + 100).unwrap();
+        let bid = match prep.state {
+            HandoffState::Prepared {
+                recipient_binding_id,
+                ..
+            } => recipient_binding_id,
+            _ => unreachable!(),
+        };
+        let _ = mgr
+            .commit_handoff_async(tx.handoff_id, &auth, bid, t0 + 200, |_, _, _, _| async {
+                Ok(HostCommitHandoffOutcome::PendingQuiescence {
+                    writer_gen: 2,
+                    binding_gen: 1,
+                    blocked_since_ms: t0 + 200,
+                })
+            })
+            .await
+            .unwrap();
+
+        // Account switch disposes the pending handoff and records cancellation obligation!
+        let disposed = mgr.set_active_account("user-bob", 2, t0 + 300);
+        assert_eq!(disposed.len(), 1);
+        assert_eq!(mgr.pending_cancellation_count(), 1);
+
+        // First two host IPC sweeps fail transiently -> obligation MUST stay queued!
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let run_sweep = || {
+            let att = Arc::clone(&attempts);
+            mgr.drain_pending_cancellations_with(move |_item| {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if n < 3 {
+                        Err("transient host IPC outage".to_string())
+                    } else {
+                        Ok(true)
+                    }
+                }
+            })
+        };
+
+        assert_eq!(run_sweep().await, (0, 1));
+        assert_eq!(mgr.pending_cancellation_count(), 1);
+        assert_eq!(run_sweep().await, (0, 1));
+        assert_eq!(mgr.pending_cancellation_count(), 1);
+
+        // Third sweep succeeds once host IPC recovers -> obligation cleared!
+        assert_eq!(run_sweep().await, (1, 0));
+        assert_eq!(mgr.pending_cancellation_count(), 0);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
 }

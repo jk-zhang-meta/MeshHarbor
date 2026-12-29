@@ -58,9 +58,20 @@ struct HandoffEnvelopeResponse {
     ok: Option<bool>,
     #[serde(default)]
     quiescence_pending: bool,
+    #[serde(default)]
+    pub pending_reconciliation: bool,
     transaction: HandoffTransaction,
     #[serde(default)]
     lease: Option<RecipientWriterLease>,
+}
+
+fn handoff_requires_reconciliation(resp: &HandoffEnvelopeResponse) -> bool {
+    resp.quiescence_pending
+        || resp.pending_reconciliation
+        || matches!(
+            resp.transaction.state,
+            HandoffState::Prepared { .. } | HandoffState::Pending
+        )
 }
 
 /// Bounded reconciliation parameters when `POST /api/local/session/handoff/{id}/commit`
@@ -82,7 +93,130 @@ impl Default for HandoffWaitConfig {
     }
 }
 
-const MAX_PREFETCHED_HANDOFF_FRAMES: usize = 512;
+const MAX_PREFETCHED_OUTPUT_FRAMES: usize = 512;
+const MAX_PREFETCHED_CONTROL_FRAMES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefetchPushEffect {
+    None,
+    RecipientLeaseGranted,
+    StreamClosed,
+}
+
+/// Segregated prefetch buffer for frames received on the recipient stream while
+/// waiting for commit settlement so high-volume `Output` traffic can NEVER drop
+/// or evict `LeaseGrant`, `Control`, `SnapshotBarrier`, `Error`, `Ready`, or `Close`.
+#[derive(Debug, Default)]
+struct PrefetchedHandoffBuffer {
+    pending_lease_grant: Option<(u64, RecipientWriterLease, SessionStreamFrame)>,
+    pending_close: Option<(u64, SessionStreamFrame)>,
+    control_frames: VecDeque<(u64, SessionStreamFrame)>,
+    output_frames: VecDeque<(u64, SessionStreamFrame)>,
+    next_seq: u64,
+    prefetched_output_overflowed: bool,
+    dropped_output_frames: u64,
+    dropped_output_bytes: u64,
+}
+
+impl PrefetchedHandoffBuffer {
+    fn push_control_frame(&mut self, seq: u64, frame: SessionStreamFrame) {
+        if self.control_frames.len() >= MAX_PREFETCHED_CONTROL_FRAMES {
+            if let Some(pos) = self.control_frames.iter().position(|(_, f)| {
+                !matches!(
+                    f.kind,
+                    SessionStreamFrameKind::Error | SessionStreamFrameKind::SnapshotBarrier
+                )
+            }) {
+                self.control_frames.remove(pos);
+            } else {
+                self.control_frames.pop_front();
+            }
+        }
+        self.control_frames.push_back((seq, frame));
+    }
+
+    fn push_frame(
+        &mut self,
+        frame: SessionStreamFrame,
+        recipient_binding_id: Uuid,
+    ) -> PrefetchPushEffect {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+
+        match frame.kind {
+            SessionStreamFrameKind::Output => {
+                if self.output_frames.len() >= MAX_PREFETCHED_OUTPUT_FRAMES
+                    && let Some((_, evicted)) = self.output_frames.pop_front()
+                {
+                    self.prefetched_output_overflowed = true;
+                    self.dropped_output_frames = self.dropped_output_frames.saturating_add(1);
+                    if let Ok((_off, bytes)) = evicted.decode_output() {
+                        self.dropped_output_bytes =
+                            self.dropped_output_bytes.saturating_add(bytes.len() as u64);
+                    }
+                }
+                self.output_frames.push_back((seq, frame));
+                PrefetchPushEffect::None
+            }
+            SessionStreamFrameKind::Control => {
+                if let Ok(SessionStreamControl::LeaseGrant {
+                    writer_gen,
+                    binding_gen,
+                    binding_id,
+                    confirmed_input_offset,
+                }) = serde_json::from_slice::<SessionStreamControl>(&frame.payload)
+                    && binding_id == recipient_binding_id
+                {
+                    let candidate = RecipientWriterLease {
+                        writer_gen,
+                        binding_gen,
+                        binding_id,
+                        confirmed_input_offset,
+                    };
+                    let is_newer = self.pending_lease_grant.as_ref().is_none_or(|(_, cur, _)| {
+                        writer_gen > cur.writer_gen
+                            || (writer_gen == cur.writer_gen && binding_gen >= cur.binding_gen)
+                    });
+                    if is_newer {
+                        self.pending_lease_grant = Some((seq, candidate, frame));
+                    }
+                    return PrefetchPushEffect::RecipientLeaseGranted;
+                }
+                self.push_control_frame(seq, frame);
+                PrefetchPushEffect::None
+            }
+            SessionStreamFrameKind::Close => {
+                if self.pending_close.is_none() {
+                    self.pending_close = Some((seq, frame));
+                }
+                PrefetchPushEffect::StreamClosed
+            }
+            _ => {
+                self.push_control_frame(seq, frame);
+                PrefetchPushEffect::None
+            }
+        }
+    }
+
+    fn drain_ordered(&mut self) -> Vec<SessionStreamFrame> {
+        let mut combined = Vec::with_capacity(
+            self.output_frames.len()
+                + self.control_frames.len()
+                + usize::from(self.pending_lease_grant.is_some())
+                + usize::from(self.pending_close.is_some()),
+        );
+        combined.extend(self.output_frames.drain(..));
+        combined.extend(self.control_frames.drain(..));
+        if let Some((seq, _lease, frame)) = self.pending_lease_grant.take() {
+            combined.push((seq, frame));
+        }
+        if let Some((seq, frame)) = self.pending_close.take() {
+            combined.push((seq, frame));
+        }
+        combined.sort_by_key(|(seq, _)| *seq);
+        combined.into_iter().map(|(_, frame)| frame).collect()
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct ClaimRequestBody {
@@ -117,7 +251,15 @@ pub struct BoundRecipientStream {
     account_epoch: u64,
     stream_id: Uuid,
     output_generation: u64,
-    prefetched_frames: VecDeque<SessionStreamFrame>,
+    prefetched: PrefetchedHandoffBuffer,
+}
+
+impl BoundRecipientStream {
+    /// True if high-volume `Output` frames exceeded the bounded output prefetch
+    /// capacity while waiting for handoff commit settlement.
+    pub fn prefetched_output_overflowed(&self) -> bool {
+        self.prefetched.prefetched_output_overflowed
+    }
 }
 
 /// Execute the complete transactional handoff handshake against a discovered
@@ -255,7 +397,9 @@ async fn execute_handoff_transaction_with_stream_and_config(
 
     let (committed_tx, commit_lease, recovered_via_status_query) = match commit_res {
         Ok(resp) => match &resp.transaction.state {
-            HandoffState::Committed { .. } if !resp.quiescence_pending => {
+            HandoffState::Committed { .. }
+                if !resp.quiescence_pending && !resp.pending_reconciliation =>
+            {
                 (resp.transaction, resp.lease, false)
             }
             HandoffState::Expired => {
@@ -264,7 +408,7 @@ async fn execute_handoff_transaction_with_stream_and_config(
             HandoffState::Aborted { reason } => {
                 bail!("handoff {handoff_id} aborted ({reason})")
             }
-            HandoffState::Prepared { .. } | HandoffState::Pending | HandoffState::Committed { .. } => {
+            _ if handoff_requires_reconciliation(&resp) => {
                 let (settled_tx, settled_lease) = wait_for_pending_handoff_resolution(
                     client,
                     &status_path,
@@ -272,48 +416,33 @@ async fn execute_handoff_transaction_with_stream_and_config(
                     recipient_binding_id,
                     bound_stream.as_mut(),
                     wait_cfg,
+                    false,
+                    None,
                 )
                 .await?;
                 (settled_tx, settled_lease, false)
             }
+            other => {
+                bail!("unexpected handoff commit state for {handoff_id}: {other:?}")
+            }
         },
         Err(commit_err) => {
-            let status: HandoffEnvelopeResponse = client
-                .get_json(&status_path)
-                .await
-                .map_err(|q_err| {
-                    anyhow!(
-                        "handoff commit failed ({commit_err}) and QueryHandoffStatus recovery failed ({q_err})"
-                    )
-                })?;
-            match &status.transaction.state {
-                HandoffState::Committed { .. } if !status.quiescence_pending => {
-                    (status.transaction, status.lease, true)
-                }
-                HandoffState::Expired => {
-                    bail!("handoff {handoff_id} expired before commit settled")
-                }
-                HandoffState::Aborted { reason } => {
-                    bail!("handoff {handoff_id} aborted ({reason})")
-                }
-                _ if status.quiescence_pending => {
-                    let (settled_tx, settled_lease) = wait_for_pending_handoff_resolution(
-                        client,
-                        &status_path,
-                        handoff_id,
-                        recipient_binding_id,
-                        bound_stream.as_mut(),
-                        wait_cfg,
-                    )
-                    .await?;
-                    (settled_tx, settled_lease, true)
-                }
-                other => {
-                    bail!(
-                        "handoff {handoff_id} commit failed ({commit_err}); current state is {other:?}"
-                    )
-                }
-            }
+            // Ambiguous/failed commit submission: keep the bound recipient stream alive
+            // and poll `GET /handoff/{id}` immediately with bounded backoff up to the
+            // reconciliation deadline (`35s` cap), tolerating transient status errors
+            // and honoring `pending_reconciliation` / `quiescence_pending` / `Prepared`.
+            let (settled_tx, settled_lease) = wait_for_pending_handoff_resolution(
+                client,
+                &status_path,
+                handoff_id,
+                recipient_binding_id,
+                bound_stream.as_mut(),
+                wait_cfg,
+                true,
+                Some(commit_err),
+            )
+            .await?;
+            (settled_tx, settled_lease, true)
         }
     };
 
@@ -342,10 +471,49 @@ async fn execute_handoff_transaction_with_stream_and_config(
     Ok((completion, bound_stream))
 }
 
-/// Keep the bound recipient stream alive during a quiescence-pending commit,
-/// polling `GET /api/local/session/handoff/{id}` with bounded backoff while
-/// simultaneously listening for `SessionStreamControl::LeaseGrant` and preserving
-/// every inbound binary frame in arrival order.
+async fn next_bound_ws_msg(
+    bound_stream: &mut Option<&mut BoundRecipientStream>,
+) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+    if let Some(bound) = bound_stream.as_deref_mut() {
+        bound.ws.next().await
+    } else {
+        std::future::pending::<Option<Result<Message, tokio_tungstenite::tungstenite::Error>>>()
+            .await
+    }
+}
+
+async fn handle_pending_ws_msg(
+    maybe_msg: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    bound_stream: &mut Option<&mut BoundRecipientStream>,
+    recipient_binding_id: Uuid,
+) -> PrefetchPushEffect {
+    match maybe_msg {
+        Some(Ok(Message::Ping(p))) => {
+            if let Some(bound) = bound_stream.as_deref_mut() {
+                let _ = bound.ws.send(Message::Pong(p)).await;
+            }
+            PrefetchPushEffect::None
+        }
+        Some(Ok(Message::Binary(raw))) => {
+            if let Some(bound) = bound_stream.as_deref_mut()
+                && let Ok(frame) = SessionStreamFrame::decode(&raw)
+                && frame.account_epoch == bound.account_epoch
+                && frame.stream_id == bound.stream_id
+            {
+                return bound.prefetched.push_frame(frame, recipient_binding_id);
+            }
+            PrefetchPushEffect::None
+        }
+        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => PrefetchPushEffect::StreamClosed,
+        Some(Ok(_)) => PrefetchPushEffect::None,
+    }
+}
+
+/// Keep the bound recipient stream alive during a quiescence-pending or
+/// reconciliation-pending commit, polling `GET /api/local/session/handoff/{id}`
+/// with bounded backoff while simultaneously pumping the recipient WebSocket for
+/// `SessionStreamControl::LeaseGrant`, `Ping`, and segregated output/control frames.
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_pending_handoff_resolution(
     client: &LocalHttpClient,
     status_path: &str,
@@ -353,106 +521,151 @@ async fn wait_for_pending_handoff_resolution(
     recipient_binding_id: Uuid,
     mut bound_stream: Option<&mut BoundRecipientStream>,
     wait_cfg: HandoffWaitConfig,
+    immediate_first_poll: bool,
+    initial_commit_err: Option<anyhow::Error>,
 ) -> Result<(HandoffTransaction, Option<RecipientWriterLease>)> {
     let deadline = tokio::time::Instant::now() + wait_cfg.max_wait;
-    let mut poll_delay = wait_cfg.initial_poll_interval.max(Duration::from_millis(5));
+    let base_poll_delay = wait_cfg.initial_poll_interval.max(Duration::from_millis(5));
+    let mut poll_delay = base_poll_delay;
     let max_delay = wait_cfg.max_poll_interval.max(poll_delay);
-    let mut next_poll_at = tokio::time::Instant::now() + poll_delay;
+    let mut next_poll_at = if immediate_first_poll {
+        tokio::time::Instant::now()
+    } else {
+        tokio::time::Instant::now() + poll_delay
+    };
     let mut stream_eof = bound_stream.is_none();
     let mut last_poll_err: Option<anyhow::Error> = None;
 
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            if let Some(err) = last_poll_err {
-                bail!(
-                    "handoff {handoff_id} timed out waiting for quiescence commit resolution (last status poll error: {err})"
-                );
+            match (&initial_commit_err, &last_poll_err) {
+                (Some(commit_err), Some(poll_err)) => bail!(
+                    "handoff {handoff_id} timed out after {}ms waiting for commit reconciliation (commit error: {commit_err}; last status poll error: {poll_err})",
+                    wait_cfg.max_wait.as_millis()
+                ),
+                (Some(commit_err), None) => bail!(
+                    "handoff {handoff_id} timed out after {}ms waiting for commit reconciliation (commit error: {commit_err})",
+                    wait_cfg.max_wait.as_millis()
+                ),
+                (None, Some(poll_err)) => bail!(
+                    "handoff {handoff_id} timed out waiting for quiescence commit resolution (last status poll error: {poll_err})"
+                ),
+                (None, None) => bail!(
+                    "handoff {handoff_id} timed out waiting for quiescence commit resolution after {}ms",
+                    wait_cfg.max_wait.as_millis()
+                ),
             }
-            bail!(
-                "handoff {handoff_id} timed out waiting for quiescence commit resolution after {}ms",
-                wait_cfg.max_wait.as_millis()
-            );
         }
 
-        let wake_at = next_poll_at.min(deadline);
-        let should_poll = tokio::select! {
-            _ = tokio::time::sleep_until(wake_at) => true,
-            maybe_msg = async {
-                if let Some(bound) = bound_stream.as_deref_mut() {
-                    bound.ws.next().await
-                } else {
-                    std::future::pending::<Option<Result<Message, tokio_tungstenite::tungstenite::Error>>>().await
+        if next_poll_at > now {
+            let wake_at = next_poll_at.min(deadline);
+            let should_poll = tokio::select! {
+                _ = tokio::time::sleep_until(wake_at) => {
+                    tokio::time::Instant::now() < deadline
                 }
-            }, if !stream_eof => {
-                let mut trigger_immediate_poll = false;
-                match maybe_msg {
-                    Some(Ok(Message::Ping(p))) => {
-                        if let Some(bound) = bound_stream.as_deref_mut() {
-                            let _ = bound.ws.send(Message::Pong(p)).await;
+                maybe_msg = next_bound_ws_msg(&mut bound_stream), if !stream_eof => {
+                    match handle_pending_ws_msg(
+                        maybe_msg,
+                        &mut bound_stream,
+                        recipient_binding_id,
+                    ).await {
+                        PrefetchPushEffect::RecipientLeaseGranted => {
+                            // Recipient stream just received its authoritative LeaseGrant:
+                            // reconcile status immediately without waiting for backoff!
+                            poll_delay = base_poll_delay;
+                            true
                         }
+                        PrefetchPushEffect::StreamClosed => {
+                            stream_eof = true;
+                            true
+                        }
+                        PrefetchPushEffect::None => false,
                     }
-                    Some(Ok(Message::Binary(raw))) => {
-                        if let Some(bound) = bound_stream.as_deref_mut()
-                            && let Ok(frame) = SessionStreamFrame::decode(&raw)
-                            && frame.account_epoch == bound.account_epoch
-                            && frame.stream_id == bound.stream_id
-                        {
-                            if frame.kind == SessionStreamFrameKind::Control
-                                && let Ok(SessionStreamControl::LeaseGrant { binding_id, .. }) =
-                                    serde_json::from_slice::<SessionStreamControl>(&frame.payload)
-                                && binding_id == recipient_binding_id
-                            {
-                                // Recipient stream just received its authoritative LeaseGrant:
-                                // reconcile status immediately without waiting for backoff!
-                                trigger_immediate_poll = true;
+                }
+            };
+            if !should_poll {
+                continue;
+            }
+        }
+
+        // Pump the recipient WebSocket even while `GET /handoff/{id}` is in flight,
+        // and bound the poll by the overall reconciliation deadline.
+        let mut saw_grant_during_poll = false;
+        let poll_outcome = {
+            let get_fut = client.get_json::<HandoffEnvelopeResponse>(status_path);
+            tokio::pin!(get_fut);
+            loop {
+                tokio::select! {
+                    res = &mut get_fut => break Some(res),
+                    _ = tokio::time::sleep_until(deadline) => break None,
+                    maybe_msg = next_bound_ws_msg(&mut bound_stream), if !stream_eof => {
+                        match handle_pending_ws_msg(
+                            maybe_msg,
+                            &mut bound_stream,
+                            recipient_binding_id,
+                        ).await {
+                            PrefetchPushEffect::RecipientLeaseGranted => {
+                                saw_grant_during_poll = true;
                             }
-                            if frame.kind == SessionStreamFrameKind::Close {
+                            PrefetchPushEffect::StreamClosed => {
                                 stream_eof = true;
-                                trigger_immediate_poll = true;
                             }
-                            if bound.prefetched_frames.len() < MAX_PREFETCHED_HANDOFF_FRAMES {
-                                bound.prefetched_frames.push_back(frame);
-                            }
+                            PrefetchPushEffect::None => {}
                         }
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                        stream_eof = true;
-                        trigger_immediate_poll = true;
-                    }
-                    Some(Ok(_)) => {}
                 }
-                trigger_immediate_poll
             }
         };
 
-        if !should_poll {
+        let Some(status_result) = poll_outcome else {
             continue;
-        }
+        };
 
-        match client.get_json::<HandoffEnvelopeResponse>(status_path).await {
+        match status_result {
             Ok(status) => {
                 last_poll_err = None;
                 match &status.transaction.state {
-                    HandoffState::Committed { .. } => {
+                    HandoffState::Committed { .. }
+                        if !status.quiescence_pending && !status.pending_reconciliation =>
+                    {
                         return Ok((status.transaction, status.lease));
                     }
                     HandoffState::Expired => {
-                        bail!("handoff {handoff_id} expired while awaiting quiescence commit")
+                        bail!("handoff {handoff_id} expired while awaiting commit resolution")
                     }
                     HandoffState::Aborted { reason } => {
-                        bail!("handoff {handoff_id} aborted while awaiting quiescence commit ({reason})")
+                        bail!(
+                            "handoff {handoff_id} aborted while awaiting commit resolution ({reason})"
+                        )
                     }
-                    HandoffState::Prepared { .. } | HandoffState::Pending => {
-                        poll_delay = (poll_delay * 2).min(max_delay);
-                        next_poll_at = tokio::time::Instant::now() + poll_delay;
+                    _ if handoff_requires_reconciliation(&status) => {
+                        if saw_grant_during_poll {
+                            poll_delay = base_poll_delay;
+                            next_poll_at = tokio::time::Instant::now();
+                        } else {
+                            next_poll_at = tokio::time::Instant::now() + poll_delay;
+                            poll_delay = (poll_delay * 2).min(max_delay);
+                        }
+                    }
+                    other => {
+                        bail!(
+                            "handoff {handoff_id} entered unexpected state during reconciliation: {other:?}"
+                        )
                     }
                 }
             }
             Err(err) => {
+                // Tolerate transient status-query network/HTTP errors with bounded backoff
+                // until authoritative resolution or the reconciliation deadline expires.
                 last_poll_err = Some(err);
-                poll_delay = (poll_delay * 2).min(max_delay);
-                next_poll_at = tokio::time::Instant::now() + poll_delay;
+                if saw_grant_during_poll {
+                    poll_delay = base_poll_delay;
+                    next_poll_at = tokio::time::Instant::now();
+                } else {
+                    next_poll_at = tokio::time::Instant::now() + poll_delay;
+                    poll_delay = (poll_delay * 2).min(max_delay);
+                }
             }
         }
     }
@@ -550,7 +763,7 @@ async fn bind_authenticated_local_session_stream(
         account_epoch: tx.account_epoch,
         stream_id,
         output_generation: frame.output_generation.max(1),
-        prefetched_frames: VecDeque::new(),
+        prefetched: PrefetchedHandoffBuffer::default(),
     })
 }
 
@@ -576,13 +789,16 @@ impl Drop for RawTerminalRestoreGuard {
 }
 
 /// Observable state snapshot returned when the recipient terminal pump exits
-/// (used by tests to assert lease binding & input offset initialization).
+/// (used by tests to assert lease binding, input offset initialization, and
+/// explicit prefetch-overflow handling).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HandoffPumpOutcome {
     active_lease: Option<RecipientWriterLease>,
     next_input_offset: u64,
     confirmed_input_offset: u64,
     sent_input_bytes: u64,
+    prefetched_output_overflowed: bool,
+    dropped_prefetched_output_frames: u64,
 }
 
 async fn send_resize_for_lease<S>(
@@ -658,7 +874,7 @@ async fn run_live_handoff_terminal_pump(
         bound.account_epoch,
         bound.stream_id,
         bound.output_generation,
-        bound.prefetched_frames,
+        bound.prefetched,
         completion,
         stdin_rx,
         || crossterm::terminal::size().ok(),
@@ -819,7 +1035,7 @@ async fn drive_handoff_stream_pump<T, SizeF, OutF, ErrF>(
     account_epoch: u64,
     stream_id: Uuid,
     initial_output_generation: u64,
-    mut prefetched_frames: VecDeque<SessionStreamFrame>,
+    mut prefetched: PrefetchedHandoffBuffer,
     completion: &HandoffCompletion,
     mut stdin_rx: mpsc::Receiver<Vec<u8>>,
     mut read_size: SizeF,
@@ -844,11 +1060,38 @@ where
     let mut sent_input_bytes: u64 = 0;
     let mut notify_enabled = true;
     let mut last_size = read_size();
+    let prefetched_output_overflowed = prefetched.prefetched_output_overflowed;
+    let dropped_prefetched_output_frames = prefetched.dropped_output_frames;
+    let dropped_prefetched_output_bytes = prefetched.dropped_output_bytes;
+
+    // Explicit bounded recovery when >512 Output frames arrived before interactive pump
+    // startup: replenish flow-control credit for evicted bytes and emit a visible
+    // truncation/resync notice rather than silently losing output while keeping
+    // LeaseGrant and all control frames intact.
+    if prefetched_output_overflowed {
+        let mut remaining_credit = dropped_prefetched_output_bytes;
+        while remaining_credit > 0 {
+            let chunk = remaining_credit.min(u32::MAX as u64) as u32;
+            let ack = SessionStreamFrame::credit_replenish(
+                account_epoch,
+                stream_id,
+                output_generation,
+                chunk,
+            );
+            if let Ok(wire) = ack.encode() {
+                let _ = ws_sink.send(Message::Binary(wire.into())).await;
+            }
+            remaining_credit -= chunk as u64;
+        }
+        on_error(&format!(
+            "prefetched output buffer overflowed during handoff ({dropped_prefetched_output_frames} frame(s), {dropped_prefetched_output_bytes} bytes truncated before interactive attach; resyncing terminal)"
+        ));
+    }
 
     // Drain any frames already received on the recipient stream while awaiting
-    // pending-quiescence commit settlement (in exact wire arrival order).
+    // pending commit settlement (in exact wire arrival order).
     let mut stream_closed_early = false;
-    while let Some(frame) = prefetched_frames.pop_front() {
+    for frame in prefetched.drain_ordered() {
         let keep_open = process_inbound_handoff_frame(
             frame,
             &mut ws_sink,
@@ -991,6 +1234,8 @@ where
         next_input_offset,
         confirmed_input_offset,
         sent_input_bytes,
+        prefetched_output_overflowed,
+        dropped_prefetched_output_frames,
     })
 }
 
@@ -1526,7 +1771,7 @@ mod tests {
             account_epoch,
             stream_id,
             1,
-            VecDeque::new(),
+            PrefetchedHandoffBuffer::default(),
             &completion,
             stdin_rx,
             || Some((120, 40)),
@@ -1671,7 +1916,7 @@ mod tests {
             account_epoch,
             stream_id,
             1,
-            VecDeque::new(),
+            PrefetchedHandoffBuffer::default(),
             &completion,
             stdin_rx,
             || Some((100, 30)),
@@ -1980,7 +2225,7 @@ mod tests {
             bound.account_epoch,
             bound.stream_id,
             bound.output_generation,
-            bound.prefetched_frames,
+            bound.prefetched,
             &completion,
             stdin_rx,
             || Some((80, 24)),
@@ -2204,5 +2449,841 @@ mod tests {
             );
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn handoff_pending_commit_preserves_lease_grant_after_600_output_frames_and_surfaces_overflow()
+    {
+        let tx_id = Uuid::new_v4();
+        let skey = SessionKey {
+            agent_id: ObjectId::new(),
+            session_id: Uuid::new_v4(),
+            host_incarnation: Uuid::new_v4(),
+        };
+        let bound_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (burst_tx, burst_rx) = tokio::sync::watch::channel(false);
+        let (burst_done_tx, mut burst_done_rx) = tokio::sync::watch::channel(false);
+        let saw_input_after_grant = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_input_srv = std::sync::Arc::clone(&saw_input_after_grant);
+        let saw_resize_after_grant =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_resize_srv = std::sync::Arc::clone(&saw_resize_after_grant);
+        let total_replenished_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let replenished_srv = std::sync::Arc::clone(&total_replenished_bytes);
+
+        let expected_total_output_bytes: u64 = (0..600u32)
+            .map(|idx| format!("f{idx:03}\n").len() as u64)
+            .sum();
+
+        let srv = tokio::spawn(async move {
+            let mut status_polls = 0u32;
+            let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
+            for _ in 0..10 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/api/local/session/stream" {
+                    let key = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap();
+                    let accept = derive_accept_key(key.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        stream,
+                        tokio_tungstenite::tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
+                    let mut rx_burst = burst_rx.clone();
+                    let done_tx = burst_done_tx.clone();
+                    let saw_in = std::sync::Arc::clone(&saw_input_srv);
+                    let saw_rsz = std::sync::Arc::clone(&saw_resize_srv);
+                    let rep_bytes = std::sync::Arc::clone(&replenished_srv);
+                    ws_task = Some(tokio::spawn(async move {
+                        let Some(Ok(Message::Binary(raw))) = ws.next().await else {
+                            return;
+                        };
+                        let hello_frame = SessionStreamFrame::decode(&raw).unwrap();
+                        let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                            initial_offset: 0,
+                            granted_credit_bytes: DEFAULT_INITIAL_CREDIT_BYTES,
+                        })
+                        .unwrap();
+                        let ready = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Ready,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            ready_payload,
+                        )
+                        .encode()
+                        .unwrap();
+                        ws.send(Message::Binary(ready.into())).await.unwrap();
+
+                        // Pump 600 small Output frames (>512 prefetch cap!) followed by LeaseGrant!
+                        let _ = rx_burst.changed().await;
+                        let mut offset = 0u64;
+                        for idx in 0..600u32 {
+                            let chunk = format!("f{idx:03}\n");
+                            let out = SessionStreamFrame::output(
+                                hello_frame.account_epoch,
+                                hello_frame.stream_id,
+                                1,
+                                offset,
+                                chunk.as_bytes(),
+                            );
+                            offset += chunk.len() as u64;
+                            ws.send(Message::Binary(out.encode().unwrap().into()))
+                                .await
+                                .unwrap();
+                        }
+
+                        let grant = SessionStreamControl::LeaseGrant {
+                            writer_gen: 6,
+                            binding_gen: 2,
+                            binding_id: bound_id,
+                            confirmed_input_offset: 1024,
+                        };
+                        let grant_frame = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Control,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            serde_json::to_vec(&grant).unwrap(),
+                        );
+                        ws.send(Message::Binary(grant_frame.encode().unwrap().into()))
+                            .await
+                            .unwrap();
+                        let _ = done_tx.send(true);
+
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                        while tokio::time::Instant::now() < deadline {
+                            if let Ok(Some(Ok(Message::Binary(raw)))) =
+                                tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+                            {
+                                let f = SessionStreamFrame::decode(&raw).unwrap();
+                                match f.kind {
+                                    SessionStreamFrameKind::CreditReplenish => {
+                                        if let Ok(delta) = f.decode_credit_replenish() {
+                                            rep_bytes.fetch_add(
+                                                delta as u64,
+                                                std::sync::atomic::Ordering::AcqRel,
+                                            );
+                                        }
+                                    }
+                                    SessionStreamFrameKind::Control => {
+                                        if let Ok(SessionStreamControl::Resize {
+                                            writer_gen: 6,
+                                            binding_gen: 2,
+                                            binding_id,
+                                            ..
+                                        }) = serde_json::from_slice::<SessionStreamControl>(
+                                            &f.payload,
+                                        ) && binding_id == bound_id
+                                        {
+                                            saw_rsz.store(true, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                    SessionStreamFrameKind::Input => {
+                                        if f.payload == b"hello\n" {
+                                            saw_in.store(true, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if saw_in.load(std::sync::atomic::Ordering::Acquire)
+                                    && saw_rsz.load(std::sync::atomic::Ordering::Acquire)
+                                    && rep_bytes.load(std::sync::atomic::Ordering::Acquire)
+                                        >= expected_total_output_bytes
+                                {
+                                    break;
+                                }
+                            }
+                        }
+
+                        let close = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Close,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            b"done".to_vec(),
+                        );
+                        let _ = ws.send(Message::Binary(close.encode().unwrap().into())).await;
+                    }));
+                    continue;
+                }
+
+                let (status, body) = if method == "POST" && path.ends_with("/claim") {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 5,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 5150,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({ "ok": true, "transaction": tx }).to_string(),
+                    )
+                } else if method == "POST" && path.ends_with("/commit") {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 5,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 5150,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "ok": true,
+                            "quiescence_pending": true,
+                            "transaction": tx
+                        })
+                        .to_string(),
+                    )
+                } else if method == "GET" && path.contains(&tx_id.to_string()) {
+                    status_polls += 1;
+                    if status_polls == 1 {
+                        let _ = burst_tx.send(true);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            burst_done_rx.changed(),
+                        )
+                        .await;
+                        let tx = HandoffTransaction {
+                            handoff_id: tx_id,
+                            account_epoch: 7,
+                            principal_id: "alice".into(),
+                            session_key: skey,
+                            expected_writer_gen: 5,
+                            state: HandoffState::Prepared {
+                                recipient_binding_id: bound_id,
+                                recipient_pid: 5150,
+                            },
+                            created_at_unix_ms: 1000,
+                            prepare_expires_at_unix_ms: 31_000,
+                            status_retention_until_unix_ms: 301_000,
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "quiescence_pending": true,
+                                "transaction": tx
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        let tx = HandoffTransaction {
+                            handoff_id: tx_id,
+                            account_epoch: 7,
+                            principal_id: "alice".into(),
+                            session_key: skey,
+                            expected_writer_gen: 5,
+                            state: HandoffState::Committed { new_writer_gen: 6 },
+                            created_at_unix_ms: 1000,
+                            prepare_expires_at_unix_ms: 31_000,
+                            status_retention_until_unix_ms: 301_000,
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "quiescence_pending": false,
+                                "pending_reconciliation": false,
+                                "transaction": tx,
+                                "lease": {
+                                    "writer_gen": 6,
+                                    "binding_gen": 2,
+                                    "binding_id": bound_id,
+                                    "confirmed_input_offset": 1024
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                if status_polls >= 2 {
+                    break;
+                }
+            }
+            if let Some(t) = ws_task {
+                let _ = t.await;
+            }
+        });
+
+        let client = LocalHttpClient::with_base_url(
+            format!("http://127.0.0.1:{port}"),
+            Some("tok".into()),
+        )
+        .unwrap();
+        let (completion, maybe_bound) = execute_handoff_transaction_with_stream_and_config(
+            &client,
+            tx_id,
+            5150,
+            true,
+            HandoffWaitConfig {
+                initial_poll_interval: Duration::from_millis(20),
+                max_poll_interval: Duration::from_millis(80),
+                max_wait: Duration::from_secs(4),
+            },
+        )
+        .await
+        .expect("pending commit with 600 output frames + LeaseGrant must succeed");
+
+        assert_eq!(completion.new_writer_gen, 6);
+        let bound = maybe_bound.expect("bound recipient stream must stay alive");
+        assert!(
+            bound.prefetched_output_overflowed(),
+            "prefetched_output_overflowed MUST be recorded after 600 output frames"
+        );
+
+        let (stdin_tx, stdin_rx) = mpsc::channel(4);
+        stdin_tx.send(b"hello\n".to_vec()).await.unwrap();
+        let mut stdout = Vec::new();
+        let mut notices = Vec::new();
+        let outcome = drive_handoff_stream_pump(
+            bound.ws,
+            bound.account_epoch,
+            bound.stream_id,
+            bound.output_generation,
+            bound.prefetched,
+            &completion,
+            stdin_rx,
+            || Some((120, 40)),
+            |b| stdout.extend_from_slice(b),
+            |e| notices.push(e.to_string()),
+        )
+        .await
+        .unwrap();
+
+        srv.await.unwrap();
+        assert_eq!(
+            outcome.active_lease,
+            Some(RecipientWriterLease {
+                writer_gen: 6,
+                binding_gen: 2,
+                binding_id: bound_id,
+                confirmed_input_offset: 1024,
+            }),
+            "LeaseGrant MUST NEVER be dropped after 600 prefetched output frames"
+        );
+        assert!(outcome.prefetched_output_overflowed);
+        assert_eq!(outcome.dropped_prefetched_output_frames, 88);
+        assert!(
+            notices.iter().any(|n| n.contains("overflow") && n.contains("88")),
+            "explicit truncation/resync notice must be emitted, got: {notices:?}"
+        );
+        assert!(
+            saw_resize_after_grant.load(std::sync::atomic::Ordering::Acquire),
+            "Resize must be sent after preserved LeaseGrant"
+        );
+        assert!(
+            saw_input_after_grant.load(std::sync::atomic::Ordering::Acquire),
+            "keyboard input must unlock cleanly after preserved LeaseGrant"
+        );
+        assert_eq!(outcome.sent_input_bytes, 6);
+        assert_eq!(outcome.next_input_offset, 1030);
+        assert_eq!(
+            total_replenished_bytes.load(std::sync::atomic::Ordering::Acquire),
+            expected_total_output_bytes,
+            "flow-control credit must be replenished for both dropped and retained output bytes"
+        );
+        let stdout_text = String::from_utf8_lossy(&stdout);
+        assert!(stdout_text.contains("f599\n"), "tail output frames must be preserved");
+    }
+
+    #[tokio::test]
+    async fn handoff_ambiguous_commit_reconciles_pending_reconciliation_and_transient_status_errors()
+    {
+        let tx_id = Uuid::new_v4();
+        let skey = SessionKey {
+            agent_id: ObjectId::new(),
+            session_id: Uuid::new_v4(),
+            host_incarnation: Uuid::new_v4(),
+        };
+        let bound_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (grant_tx, grant_rx) = tokio::sync::watch::channel(false);
+        let saw_pong = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_pong_srv = std::sync::Arc::clone(&saw_pong);
+        let saw_input = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_input_srv = std::sync::Arc::clone(&saw_input);
+
+        let srv = tokio::spawn(async move {
+            let mut status_polls = 0u32;
+            let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
+            for _ in 0..12 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/api/local/session/stream" {
+                    let key = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap();
+                    let accept = derive_accept_key(key.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        stream,
+                        tokio_tungstenite::tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
+                    let mut rx_grant = grant_rx.clone();
+                    let pong_flag = std::sync::Arc::clone(&saw_pong_srv);
+                    let in_flag = std::sync::Arc::clone(&saw_input_srv);
+                    ws_task = Some(tokio::spawn(async move {
+                        let Some(Ok(Message::Binary(raw))) = ws.next().await else {
+                            return;
+                        };
+                        let hello_frame = SessionStreamFrame::decode(&raw).unwrap();
+                        let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                            initial_offset: 0,
+                            granted_credit_bytes: DEFAULT_INITIAL_CREDIT_BYTES,
+                        })
+                        .unwrap();
+                        let ready = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Ready,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            ready_payload,
+                        )
+                        .encode()
+                        .unwrap();
+                        ws.send(Message::Binary(ready.into())).await.unwrap();
+
+                        // Send Ping during pending reconciliation and push LeaseGrant once triggered.
+                        let _ = rx_grant.changed().await;
+                        ws.send(Message::Ping(b"keepalive".to_vec().into()))
+                            .await
+                            .unwrap();
+                        let grant = SessionStreamControl::LeaseGrant {
+                            writer_gen: 5,
+                            binding_gen: 4,
+                            binding_id: bound_id,
+                            confirmed_input_offset: 256,
+                        };
+                        let grant_frame = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Control,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            serde_json::to_vec(&grant).unwrap(),
+                        );
+                        ws.send(Message::Binary(grant_frame.encode().unwrap().into()))
+                            .await
+                            .unwrap();
+
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                        while tokio::time::Instant::now() < deadline {
+                            match tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+                            {
+                                Ok(Some(Ok(Message::Pong(p)))) if p.as_ref() == b"keepalive" => {
+                                    pong_flag.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                Ok(Some(Ok(Message::Binary(raw)))) => {
+                                    let f = SessionStreamFrame::decode(&raw).unwrap();
+                                    if f.kind == SessionStreamFrameKind::Input
+                                        && f.payload == b"pwd\n"
+                                    {
+                                        in_flag.store(true, std::sync::atomic::Ordering::Release);
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        let close = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Close,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            b"done".to_vec(),
+                        );
+                        let _ = ws.send(Message::Binary(close.encode().unwrap().into())).await;
+                    }));
+                    continue;
+                }
+
+                let (status, body) = if method == "POST" && path.ends_with("/claim") {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 4,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 7777,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({ "ok": true, "transaction": tx }).to_string(),
+                    )
+                } else if method == "POST" && path.ends_with("/commit") {
+                    // Simulate daemon returning uncertain commit error while keeping
+                    // host reconciliation pending.
+                    (
+                        "409 Conflict",
+                        serde_json::json!({
+                            "ok": false,
+                            "error": "handoff_commit_uncertain: host ipc timed out"
+                        })
+                        .to_string(),
+                    )
+                } else if method == "GET" && path.contains(&tx_id.to_string()) {
+                    status_polls += 1;
+                    match status_polls {
+                        1 => {
+                            // Poll 1: Prepared with pending_reconciliation=true, quiescence_pending=false!
+                            let tx = HandoffTransaction {
+                                handoff_id: tx_id,
+                                account_epoch: 7,
+                                principal_id: "alice".into(),
+                                session_key: skey,
+                                expected_writer_gen: 4,
+                                state: HandoffState::Prepared {
+                                    recipient_binding_id: bound_id,
+                                    recipient_pid: 7777,
+                                },
+                                created_at_unix_ms: 1000,
+                                prepare_expires_at_unix_ms: 31_000,
+                                status_retention_until_unix_ms: 301_000,
+                            };
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "quiescence_pending": false,
+                                    "pending_reconciliation": true,
+                                    "transaction": tx
+                                })
+                                .to_string(),
+                            )
+                        }
+                        2 => {
+                            // Poll 2: transient HTTP 503 failure!
+                            (
+                                "503 Service Unavailable",
+                                r#"{"error":"daemon temporarily busy"}"#.to_string(),
+                            )
+                        }
+                        3 => {
+                            // Poll 3: transient transport drop while WS delivers Ping + LeaseGrant!
+                            let _ = grant_tx.send(true);
+                            drop(stream);
+                            continue;
+                        }
+                        _ => {
+                            let tx = HandoffTransaction {
+                                handoff_id: tx_id,
+                                account_epoch: 7,
+                                principal_id: "alice".into(),
+                                session_key: skey,
+                                expected_writer_gen: 4,
+                                state: HandoffState::Committed { new_writer_gen: 5 },
+                                created_at_unix_ms: 1000,
+                                prepare_expires_at_unix_ms: 31_000,
+                                status_retention_until_unix_ms: 301_000,
+                            };
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "quiescence_pending": false,
+                                    "pending_reconciliation": false,
+                                    "transaction": tx,
+                                    "lease": {
+                                        "writer_gen": 5,
+                                        "binding_gen": 4,
+                                        "binding_id": bound_id,
+                                        "confirmed_input_offset": 256
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                if status_polls >= 4 {
+                    break;
+                }
+            }
+            if let Some(t) = ws_task {
+                let _ = t.await;
+            }
+        });
+
+        let client = LocalHttpClient::with_base_url(
+            format!("http://127.0.0.1:{port}"),
+            Some("tok".into()),
+        )
+        .unwrap();
+        let (completion, maybe_bound) = execute_handoff_transaction_with_stream_and_config(
+            &client,
+            tx_id,
+            7777,
+            true,
+            HandoffWaitConfig {
+                initial_poll_interval: Duration::from_millis(15),
+                max_poll_interval: Duration::from_millis(60),
+                max_wait: Duration::from_secs(4),
+            },
+        )
+        .await
+        .expect(
+            "ambiguous commit with pending_reconciliation=true and transient 503/drop must recover cleanly",
+        );
+
+        assert!(completion.recovered_via_status_query);
+        assert_eq!(completion.new_writer_gen, 5);
+        assert_eq!(completion.recipient_binding_id, bound_id);
+        let bound = maybe_bound.expect("recipient stream must remain bound through reconciliation");
+
+        let (stdin_tx, stdin_rx) = mpsc::channel(4);
+        stdin_tx.send(b"pwd\n".to_vec()).await.unwrap();
+        let outcome = drive_handoff_stream_pump(
+            bound.ws,
+            bound.account_epoch,
+            bound.stream_id,
+            bound.output_generation,
+            bound.prefetched,
+            &completion,
+            stdin_rx,
+            || Some((80, 24)),
+            |_| {},
+            |e| panic!("unexpected stream error: {e}"),
+        )
+        .await
+        .unwrap();
+
+        srv.await.unwrap();
+        assert!(
+            saw_pong.load(std::sync::atomic::Ordering::Acquire),
+            "recipient WS must continue answering Ping during reconciliation backoff"
+        );
+        assert!(
+            saw_input.load(std::sync::atomic::Ordering::Acquire),
+            "queued keyboard input must flow once LeaseGrant arrives during reconciliation"
+        );
+        assert_eq!(outcome.sent_input_bytes, 4);
+        assert_eq!(outcome.next_input_offset, 260);
+    }
+
+    #[tokio::test]
+    async fn handoff_ambiguous_commit_survives_initial_status_poll_failure() {
+        let tx_id = Uuid::new_v4();
+        let skey = SessionKey {
+            agent_id: ObjectId::new(),
+            session_id: Uuid::new_v4(),
+            host_incarnation: Uuid::new_v4(),
+        };
+        let bound_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            let mut status_polls = 0u32;
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.contains("/claim") {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 3,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 8080,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({ "ok": true, "transaction": tx }).to_string(),
+                    )
+                } else if first.contains("/commit") {
+                    // Drop commit response abruptly.
+                    drop(stream);
+                    continue;
+                } else {
+                    status_polls += 1;
+                    match status_polls {
+                        1 => (
+                            "503 Service Unavailable",
+                            r#"{"error":"initial status poll transient failure"}"#.to_string(),
+                        ),
+                        2 => {
+                            let tx = HandoffTransaction {
+                                handoff_id: tx_id,
+                                account_epoch: 7,
+                                principal_id: "alice".into(),
+                                session_key: skey,
+                                expected_writer_gen: 3,
+                                state: HandoffState::Prepared {
+                                    recipient_binding_id: bound_id,
+                                    recipient_pid: 8080,
+                                },
+                                created_at_unix_ms: 1000,
+                                prepare_expires_at_unix_ms: 31_000,
+                                status_retention_until_unix_ms: 301_000,
+                            };
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "quiescence_pending": false,
+                                    "pending_reconciliation": true,
+                                    "transaction": tx
+                                })
+                                .to_string(),
+                            )
+                        }
+                        _ => {
+                            let tx = HandoffTransaction {
+                                handoff_id: tx_id,
+                                account_epoch: 7,
+                                principal_id: "alice".into(),
+                                session_key: skey,
+                                expected_writer_gen: 3,
+                                state: HandoffState::Committed { new_writer_gen: 4 },
+                                created_at_unix_ms: 1000,
+                                prepare_expires_at_unix_ms: 31_000,
+                                status_retention_until_unix_ms: 301_000,
+                            };
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "quiescence_pending": false,
+                                    "pending_reconciliation": false,
+                                    "transaction": tx
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                if status_polls >= 3 {
+                    break;
+                }
+            }
+        });
+
+        let client =
+            LocalHttpClient::with_base_url(format!("http://127.0.0.1:{port}"), None).unwrap();
+        let (completion, _) = execute_handoff_transaction_with_stream_and_config(
+            &client,
+            tx_id,
+            8080,
+            false,
+            HandoffWaitConfig {
+                initial_poll_interval: Duration::from_millis(15),
+                max_poll_interval: Duration::from_millis(50),
+                max_wait: Duration::from_secs(3),
+            },
+        )
+        .await
+        .expect("must survive initial transient status failure after ambiguous commit");
+        assert!(completion.recovered_via_status_query);
+        assert_eq!(completion.new_writer_gen, 4);
+        srv.await.unwrap();
     }
 }

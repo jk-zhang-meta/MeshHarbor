@@ -5034,6 +5034,12 @@ async fn connect_once(
                                     &org_key,
                                 );
                                 crate::overlay::drop_runtime_slot(&org_key);
+                                if let Ok(tid_oid) = meshharbor_id::ObjectId::parse_str(&cfg.tenant_id)
+                                    && let Some(hub) = crate::local_http_api::primary_hub()
+                                {
+                                    hub.session_stream
+                                        .clear_authorized_remote_peers_for_tenant(tid_oid);
+                                }
                             }
                             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                             if let ServerMsg::OverlayNetmap { network, .. } = &parsed {
@@ -5053,6 +5059,13 @@ async fn connect_once(
                                         );
                                         crate::kwg_fastlane::engage_receive_only_containment();
                                         crate::bulk_v3_broker::engage_receive_only_containment();
+                                        if let Ok(tid_oid) =
+                                            meshharbor_id::ObjectId::parse_str(&cfg.tenant_id)
+                                            && let Some(hub) = crate::local_http_api::primary_hub()
+                                        {
+                                            hub.session_stream
+                                                .clear_authorized_remote_peers_for_tenant(tid_oid);
+                                        }
                                     }
                                 } else if overlay_evt_tx.is_none()
                                     && crate::overlay_cache::accept_containment_revision(

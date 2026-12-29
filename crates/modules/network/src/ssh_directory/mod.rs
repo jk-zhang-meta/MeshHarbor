@@ -1155,6 +1155,96 @@ pub(crate) fn resolve_requested_notify_disabled(
     }
 }
 
+async fn finalize_control_session_persistence(
+    ssh_directory: &SshDirectoryDao,
+    tid: ObjectId,
+    sid: Uuid,
+    sess: &SshSessionRow,
+    action: &str,
+    notify_min_secs: Option<u32>,
+    notify_on_nonzero: Option<bool>,
+    effective_notify_disabled: Option<bool>,
+    reply: meshharbor_mod_fleet::hub::SshSessionControlReply,
+) -> Result<serde_json::Value, ApiError> {
+    let mut persisted_notify_min_secs = sess.notify_min_secs;
+    let mut persisted_notify_on_nonzero = sess.notify_on_nonzero;
+    let mut persisted_notify_disabled = sess.notify_disabled;
+
+    if reply.ok {
+        if reply.writer_gen.is_some() || reply.binding_gen.is_some() {
+            if let Err(e) = ssh_directory
+                .update_session_writer_lease(tid, sid, reply.writer_gen, reply.binding_gen)
+                .await
+            {
+                tracing::warn!(
+                    tenant_id = %tid,
+                    session_id = %sid,
+                    %e,
+                    "ssh_directory: failed to cache updated session writer lease"
+                );
+            }
+        }
+        if action == "notify_policy" {
+            // Board C P2 #1: PostgreSQL is authoritative for alert dispatch and
+            // outbox retry delivery; NEVER acknowledge `ok: true` when durable
+            // persistence fails or matches no session row.
+            match ssh_directory
+                .update_session_notify_policy(
+                    tid,
+                    sid,
+                    notify_min_secs,
+                    notify_on_nonzero,
+                    effective_notify_disabled,
+                )
+                .await
+            {
+                Ok(Some(updated)) => {
+                    persisted_notify_min_secs = updated.notify_min_secs;
+                    persisted_notify_on_nonzero = updated.notify_on_nonzero;
+                    persisted_notify_disabled = updated.notify_disabled;
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        tenant_id = %tid,
+                        session_id = %sid,
+                        "ssh_directory: notify_policy persistence matched no session row"
+                    );
+                    return Err(ApiError::Internal(
+                        "persistence_failed: notification policy update matched no session row"
+                            .into(),
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tenant_id = %tid,
+                        session_id = %sid,
+                        %e,
+                        "ssh_directory: failed to persist notification policy"
+                    );
+                    return Err(ApiError::Internal(format!(
+                        "persistence_failed: failed to persist notification policy: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(serde_json::json!({
+        "ok": reply.ok,
+        "status": reply.status,
+        "role": reply.role,
+        "writer_gen": reply.writer_gen,
+        "binding_gen": reply.binding_gen,
+        "binding_id": reply.binding_id,
+        "confirmed_input_offset": reply.confirmed_input_offset,
+        "notify_min_secs": persisted_notify_min_secs,
+        "notify_on_nonzero": persisted_notify_on_nonzero,
+        "notify_disabled": persisted_notify_disabled,
+        "message": reply.message,
+        "conflict": reply.conflict,
+    }))
+}
+
 /// Authoritative server-side control transition
 /// (`handoff` / `steal` / `watch` / `attach` / `detach` / `kill` / `query_status` / `notify_policy`)
 /// forwarded directly to the target agent's live `ssh-pty-host` `SessionArbiter` (Board C P1 #24 & P2 #1).
@@ -1206,6 +1296,7 @@ pub async fn control_session(
         ));
     }
 
+    let device_label = body.device_label.or_else(|| Some("web-browser".to_string()));
     let reply = state
         .fleet
         .rc_hub
@@ -1217,7 +1308,7 @@ pub async fn control_session(
             auth.user_id.to_hex(),
             action.clone(),
             body.expected_writer_gen,
-            body.device_label.or_else(|| Some("web-browser".to_string())),
+            device_label.clone(),
             body.notify_min_secs,
             body.notify_on_nonzero,
             effective_notify_disabled,
@@ -1226,49 +1317,47 @@ pub async fn control_session(
         .await
         .map_err(|e| ApiError::ServiceUnavailable(format!("Session control failed: {e}")))?;
 
-    let mut persisted_notify_min_secs = sess.notify_min_secs;
-    let mut persisted_notify_on_nonzero = sess.notify_on_nonzero;
-    let mut persisted_notify_disabled = sess.notify_disabled;
-
-    if reply.ok {
-        if reply.writer_gen.is_some() || reply.binding_gen.is_some() {
-            let _ = state
-                .ssh_directory
-                .update_session_writer_lease(tid, sid, reply.writer_gen, reply.binding_gen)
-                .await;
-        }
-        if action == "notify_policy"
-            && let Ok(Some(updated)) = state
-                .ssh_directory
-                .update_session_notify_policy(
-                    tid,
-                    sid,
-                    body.notify_min_secs,
-                    body.notify_on_nonzero,
-                    effective_notify_disabled,
-                )
-                .await
-        {
-            persisted_notify_min_secs = updated.notify_min_secs;
-            persisted_notify_on_nonzero = updated.notify_on_nonzero;
-            persisted_notify_disabled = updated.notify_disabled;
+    let host_accepted = reply.ok;
+    match finalize_control_session_persistence(
+        &state.ssh_directory,
+        tid,
+        sid,
+        &sess,
+        &action,
+        body.notify_min_secs,
+        body.notify_on_nonzero,
+        effective_notify_disabled,
+        reply,
+    )
+    .await
+    {
+        Ok(payload) => Ok(Json(payload)),
+        Err(err) => {
+            if host_accepted && action == "notify_policy" {
+                // Best-effort reconciliation on the host back to PG's authoritative policy
+                // before propagating the persistence failure to the caller.
+                let _ = state
+                    .fleet
+                    .rc_hub
+                    .ssh_session_control_on_agent(
+                        sess.agent_id,
+                        tid,
+                        sid.to_string(),
+                        sess.host_incarnation.to_string(),
+                        auth.user_id.to_hex(),
+                        action,
+                        body.expected_writer_gen,
+                        device_label,
+                        sess.notify_min_secs,
+                        sess.notify_on_nonzero,
+                        Some(sess.notify_disabled),
+                        std::time::Duration::from_secs(2),
+                    )
+                    .await;
+            }
+            Err(err)
         }
     }
-
-    Ok(Json(serde_json::json!({
-        "ok": reply.ok,
-        "status": reply.status,
-        "role": reply.role,
-        "writer_gen": reply.writer_gen,
-        "binding_gen": reply.binding_gen,
-        "binding_id": reply.binding_id,
-        "confirmed_input_offset": reply.confirmed_input_offset,
-        "notify_min_secs": persisted_notify_min_secs,
-        "notify_on_nonzero": persisted_notify_on_nonzero,
-        "notify_disabled": persisted_notify_disabled,
-        "message": reply.message,
-        "conflict": reply.conflict,
-    })))
 }
 
 /// Zero-disk bounded E2EE replay event retrieval endpoint (`Board B #7`).
@@ -1911,6 +2000,269 @@ mod tests {
             events_after_reenable.len(),
             1,
             "re-enabling with custom 30s threshold MUST emit alert for 45s command"
+        );
+    }
+
+    /// Board C P2 #1: When the target host accepts `notify_policy` (`reply.ok == true`)
+    /// but authoritative PostgreSQL persistence fails (`Err`) or matches no session row
+    /// (`Ok(None)`), `control_session` persistence MUST propagate an error (NEVER
+    /// returning `ok: true`) while PostgreSQL keeps its previous policy intact.
+    #[tokio::test]
+    async fn pg_notify_policy_persistence_failure_never_reports_ok_true() {
+        use meshharbor_db::{Database, sqlx};
+        use meshharbor_id::now_ms_truncated;
+        use meshharbor_mod_fleet::hub::SshSessionControlReply;
+        use meshharbor_node_core::session::{
+            AttachmentState, DirectoryEnvelope, DirectoryPayload, DirectorySessionRecord,
+            PersistenceCapabilities, RecordingState, SessionKey, SurvivalAxis,
+        };
+
+        let Ok(url) = std::env::var("MESHHARBOR_PHASE2_PG_URL")
+            .or_else(|_| std::env::var("MESHHARBOR__DATABASE__URL"))
+        else {
+            eprintln!("MESHHARBOR_PHASE2_PG_URL unset — skipping notify_policy persistence-failure PG17 test");
+            return;
+        };
+
+        struct SchemaGuard {
+            url: String,
+            schema: String,
+            db: Database,
+        }
+        impl Drop for SchemaGuard {
+            fn drop(&mut self) {
+                let url = self.url.clone();
+                let schema = self.schema.clone();
+                let _ = std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt.block_on(async {
+                        if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+                            .max_connections(1)
+                            .connect(&url)
+                            .await
+                        {
+                            let _ = sqlx::query(&format!(
+                                "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+                            ))
+                            .execute(&pool)
+                            .await;
+                            pool.close().await;
+                        }
+                    });
+                })
+                .join();
+            }
+        }
+
+        let schema = format!("mh_notify_persist_err_{}", ObjectId::new().to_hex());
+        let db = Database::connect_with_schema(&url, &schema, 6)
+            .await
+            .expect("connect PG17");
+        db.run_migrations().await.expect("run migrations");
+        let guard = SchemaGuard { url, schema, db };
+        let dao = SshDirectoryDao::new(&guard.db);
+        let sched = ResyncScheduler::new();
+
+        let tid = ObjectId::new();
+        let owner_uid = ObjectId::new();
+        let aid = ObjectId::new();
+        let sid = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+        let now_dt = now_ms_truncated();
+
+        sqlx::query(
+            "INSERT INTO users (id, email, email_identity, username, display_name, password_hash, created_at, updated_at) \
+             VALUES ($1, 'p@test.local', 'p@test.local', 'p', 'p', 'h', $2, $2)",
+        )
+        .bind(owner_uid)
+        .bind(now_dt)
+        .execute(guard.db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tenants (id, name, slug, owner_id, billing, created_at, updated_at) \
+             VALUES ($1, 't', 't', $2, '{}'::jsonb, $3, $3)",
+        )
+        .bind(tid)
+        .bind(owner_uid)
+        .bind(now_dt)
+        .execute(guard.db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agents (id, tenant_id, owner_user_id, machine_id, name, os, agent_version, agent_token_hash, status, last_seen_at, capabilities, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'm-err', 'err-box', 'linux', '9.1.0', 'tok', 'online', $4, '{}'::jsonb, $4, $4)",
+        )
+        .bind(aid)
+        .bind(tid)
+        .bind(owner_uid)
+        .bind(now_dt)
+        .execute(guard.db.pool())
+        .await
+        .unwrap();
+
+        let base_ms = 1_750_000_000_000u64;
+        let snap_env = DirectoryEnvelope {
+            agent_id: aid,
+            publisher_epoch: 1,
+            publisher_seq: 1,
+            event_id: Uuid::new_v4(),
+            payload: DirectoryPayload::InventorySnapshot {
+                snapshot_seq: 1,
+                adoption_complete: true,
+                live_sessions: vec![DirectorySessionRecord {
+                    session: SessionKey {
+                        agent_id: aid,
+                        session_id: sid,
+                        host_incarnation: inc,
+                    },
+                    principal_id: owner_uid.to_hex(),
+                    name: Some("ops".into()),
+                    tags: vec![],
+                    cwd: Some("/srv".into()),
+                    fg_process: Some("bash".into()),
+                    writer_device: Some("laptop".into()),
+                    process_state: ProcessState::Running,
+                    attachment_state: AttachmentState::Attached,
+                    recording_state: RecordingState::Active,
+                    persistence_caps: PersistenceCapabilities::new(
+                        SurvivalAxis::Verified,
+                        SurvivalAxis::Verified,
+                        SurvivalAxis::Verified,
+                    ),
+                    created_at_unix_ms: base_ms,
+                    last_activity_unix_ms: base_ms,
+                    exit_code: None,
+                }],
+                tombstones: vec![],
+            },
+        };
+        ingest_directory_envelope_and_dispatch(
+            &dao,
+            None,
+            &sched,
+            tid,
+            &snap_env,
+            &NotifyPolicy::Default,
+            Some("err-box"),
+            base_ms,
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+        let sess = dao.get_session(tid, sid).await.unwrap();
+        let host_ok_reply = || SshSessionControlReply {
+            ok: true,
+            status: "applied".into(),
+            role: None,
+            writer_gen: None,
+            binding_gen: None,
+            binding_id: None,
+            confirmed_input_offset: None,
+            message: None,
+            conflict: None,
+        };
+
+        // 1. `Ok(None)` case (session row missing during update): MUST fail with `persistence_failed`!
+        let missing_res = finalize_control_session_persistence(
+            &dao,
+            tid,
+            Uuid::new_v4(),
+            &sess,
+            "notify_policy",
+            Some(60),
+            Some(false),
+            Some(true),
+            host_ok_reply(),
+        )
+        .await;
+        match missing_res {
+            Err(ApiError::Internal(msg)) => {
+                assert!(
+                    msg.contains("persistence_failed"),
+                    "expected persistence_failed error, got: {msg}"
+                );
+            }
+            other => panic!("missing session row MUST NOT report ok:true, got: {other:?}"),
+        }
+
+        // 2. `Err(e)` case (injected PG write failure via BEFORE UPDATE trigger):
+        //    MUST propagate `persistence_failed` and keep PG at its previous policy!
+        sqlx::query(
+            "CREATE OR REPLACE FUNCTION fail_notify_policy_update() RETURNS trigger AS $$ \
+             BEGIN RAISE EXCEPTION 'simulated_pg_write_failure'; END; $$ LANGUAGE plpgsql",
+        )
+        .execute(guard.db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER trg_fail_notify_policy_update \
+             BEFORE UPDATE ON ssh_sessions \
+             FOR EACH ROW EXECUTE FUNCTION fail_notify_policy_update()",
+        )
+        .execute(guard.db.pool())
+        .await
+        .unwrap();
+
+        let db_err_res = finalize_control_session_persistence(
+            &dao,
+            tid,
+            sid,
+            &sess,
+            "notify_policy",
+            Some(60),
+            Some(false),
+            Some(true),
+            host_ok_reply(),
+        )
+        .await;
+        match db_err_res {
+            Err(ApiError::Internal(msg)) => {
+                assert!(
+                    msg.contains("persistence_failed"),
+                    "expected persistence_failed error, got: {msg}"
+                );
+            }
+            other => panic!("PG persistence failure MUST NOT report ok:true, got: {other:?}"),
+        }
+        assert_eq!(
+            dao.resolve_session_notify_policy(tid, sid).await.unwrap(),
+            Some(NotifyPolicy::Default),
+            "PG policy must remain unchanged after failed persistence"
+        );
+
+        // 3. Remove injected fault -> succeeds cleanly and persists `NotifyPolicy::Never`!
+        sqlx::query("DROP TRIGGER trg_fail_notify_policy_update ON ssh_sessions")
+            .execute(guard.db.pool())
+            .await
+            .unwrap();
+        let ok_payload = finalize_control_session_persistence(
+            &dao,
+            tid,
+            sid,
+            &sess,
+            "notify_policy",
+            Some(60),
+            Some(false),
+            Some(true),
+            host_ok_reply(),
+        )
+        .await
+        .expect("persistence succeeds once DB recovers");
+        assert_eq!(ok_payload.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            ok_payload.get("notify_disabled").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            dao.resolve_session_notify_policy(tid, sid).await.unwrap(),
+            Some(NotifyPolicy::Never)
         );
     }
 }

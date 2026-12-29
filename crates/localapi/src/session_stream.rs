@@ -548,19 +548,35 @@ pub struct HostStreamFlowController {
 
 impl HostStreamFlowController {
     pub fn new(account_epoch: u64, stream_id: Uuid, initial_credit_bytes: u32) -> Self {
+        Self::new_resumed(account_epoch, stream_id, initial_credit_bytes, 1, 1)
+    }
+
+    /// Construct a flow controller resuming a migrated stream while strictly preserving
+    /// monotonically increasing `output_generation` and `next_barrier_seq` fencing.
+    pub fn new_resumed(
+        account_epoch: u64,
+        stream_id: Uuid,
+        initial_credit_bytes: u32,
+        output_generation: u64,
+        next_barrier_seq: u64,
+    ) -> Self {
         let initial = (initial_credit_bytes as usize).min(MAX_SESSION_STREAM_CREDIT_WINDOW);
         Self {
             account_epoch,
             stream_id,
-            output_generation: 1,
+            output_generation: output_generation.max(1),
             remaining_credit_bytes: initial,
             max_credit_window: MAX_SESSION_STREAM_CREDIT_WINDOW,
             pending_barrier_seq: None,
-            next_barrier_seq: 1,
+            next_barrier_seq: next_barrier_seq.max(1),
             pending_output: VecDeque::new(),
             pending_output_bytes: 0,
             max_pending_output_bytes: MAX_HOST_PENDING_OUTPUT_BYTES,
         }
+    }
+
+    pub fn next_barrier_seq(&self) -> u64 {
+        self.next_barrier_seq
     }
 
     pub fn account_epoch(&self) -> u64 {

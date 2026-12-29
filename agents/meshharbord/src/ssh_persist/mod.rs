@@ -449,6 +449,59 @@ pub fn lookup_session_entry_by_uuid(session_id: uuid::Uuid) -> Option<SessionEnt
         .cloned()
 }
 
+#[cfg(all(test, feature = "ssh-server"))]
+pub(crate) fn insert_test_session_entry_for_stream(
+    sid: SessionId,
+    host_incarnation: uuid::Uuid,
+    endpoint: String,
+    descriptor: SessionDescriptor,
+) {
+    let persist = PersistStatus::survives();
+    let meta = catalog_ops::build_session_metadata(
+        &descriptor,
+        &persist,
+        false,
+        DEFAULT_RING_BYTES as u32,
+        &SpawnV2Options::default(),
+        None,
+    );
+    let entry = SessionEntry {
+        sid,
+        host_incarnation,
+        endpoint,
+        descriptor_json: serde_json::to_vec(&descriptor).unwrap_or_default(),
+        descriptor,
+        seal: [0u8; 32],
+        persistence_caps: fallback_persistence_caps(&persist),
+        persist,
+        host_supports_resize_px: true,
+        host_supports_v2: true,
+        scope_unit: None,
+        job_name: None,
+        child_pid: None,
+        attached: false,
+        attach_gen: 0,
+        last_detached_ms: 0,
+        revoking: false,
+        failed_revoke: false,
+        meta,
+    };
+    reg()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sessions
+        .insert(sid, entry);
+}
+
+#[cfg(all(test, feature = "ssh-server"))]
+pub(crate) fn remove_test_session_entry_for_stream(sid: &SessionId) {
+    reg()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sessions
+        .remove(sid);
+}
+
 /// Connect directly over local OS-ACL IPC to a live `ssh-pty-host` verifying
 /// its exact `host_incarnation` (`P1 #2`, `P1 #3`, `P1 #11`).
 #[cfg(feature = "ssh-server")]
@@ -587,6 +640,74 @@ pub async fn cancel_session_handoff(
             }
             Ok(Err(e)) => return Err(format!("read ssh-pty-host handoff cancel reply: {e}")),
             Err(_) => return Err("timed out waiting for ssh-pty-host handoff cancel reply".into()),
+        }
+    }
+}
+
+/// Attempt host handoff cancellation, returning `Ok(true)` ONLY when the target host
+/// positively confirmed cancellation OR the target session/incarnation is positively
+/// confirmed no longer live. Transient IPC errors against a live host return `Err(...)`
+/// so the durable cancellation queue retains and retries them (`Board A F7`).
+#[cfg(feature = "ssh-server")]
+pub async fn cancel_session_handoff_or_confirm_exited(
+    session_key: meshharbor_node_core::session::SessionKey,
+    handoff_id: uuid::Uuid,
+    reason: String,
+) -> Result<bool, String> {
+    match lookup_session_entry_by_uuid(session_key.session_id) {
+        None => return Ok(true),
+        Some(entry) if entry.host_incarnation != session_key.host_incarnation => return Ok(true),
+        Some(_) => {}
+    }
+    cancel_session_handoff(session_key, handoff_id, reason).await?;
+    Ok(true)
+}
+
+/// Push a recording byte quota update over local IPC and wait for the host's explicit
+/// `IPC_SESSION_RECORDING_QUOTA_ACK` BEFORE releasing unused reserved quota in
+/// [`NodeResourceBroker`] (`Board A F4`).
+///
+/// If the host fails to ACK or IPC fails, the broker's active quota reservation is
+/// strictly RETAINED until a subsequent ACK succeeds or host exit is confirmed!
+#[cfg(feature = "ssh-server")]
+pub async fn revoke_session_recording_quota_confirmed(
+    session_id: uuid::Uuid,
+    host_incarnation: uuid::Uuid,
+    budget_bytes: u64,
+) -> Result<crate::ssh_pty_host::SessionRecordingQuotaIpcAck, String> {
+    let (_entry, mut stream) = connect_live_session_ipc(session_id, host_incarnation).await?;
+    let body = serde_json::to_vec(&crate::ssh_pty_host::SessionRecordingQuotaIpcRequest {
+        budget_bytes,
+    })
+    .map_err(|e| format!("encode recording quota ipc request: {e}"))?;
+    write_raw_frame(
+        &mut stream,
+        crate::ssh_pty_host::IPC_SESSION_RECORDING_QUOTA,
+        &body,
+    )
+    .await
+    .map_err(|e| format!("write recording quota ipc request: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for ssh-pty-host recording quota ACK".into());
+        }
+        match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
+            Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_RECORDING_QUOTA_ACK, ack_body)))) => {
+                let ack: crate::ssh_pty_host::SessionRecordingQuotaIpcAck =
+                    serde_json::from_slice(&ack_body)
+                        .map_err(|e| format!("decode recording quota ack: {e}"))?;
+                resource_broker()
+                    .revoke_session_recording_quota(session_id, ack.applied_budget_bytes);
+                return Ok(ack);
+            }
+            Ok(Ok(Some(_))) => continue,
+            Ok(Ok(None)) => {
+                return Err("ssh-pty-host closed IPC before recording quota ACK".into());
+            }
+            Ok(Err(e)) => return Err(format!("read ssh-pty-host recording quota ACK: {e}")),
+            Err(_) => return Err("timed out waiting for ssh-pty-host recording quota ACK".into()),
         }
     }
 }
@@ -3559,6 +3680,10 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                     let _ = std::fs::remove_file(&endpoint);
                                 }
                                 if let Some((grant_key, inc)) = evicted_inner {
+                                    if let Some(hub) = crate::local_http_api::primary_hub() {
+                                        hub.handoff
+                                            .confirm_cancellations_for_exited_session(session_uuid, inc);
+                                    }
                                     if let Some(pub_h) = directory_publisher() {
                                         pub_h
                                             .emit_session_exited(
@@ -3602,6 +3727,7 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             iv.tick().await;
             let mut pong_deadline: Option<tokio::time::Instant> = None;
+            let mut pending_quota_revocation: Option<uuid::Uuid> = None;
             loop {
                 let pong_wait = async {
                     match pong_deadline {
@@ -3616,6 +3742,21 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                             Ok(Some((IPC_V2_META_PUSH, body))) => {
                                 if let Ok(hs) = serde_json::from_slice::<HostStateRespV2>(&body) {
                                     let _ = catalog_ops::sync_host_state_into_registry(&sid, &hs);
+                                }
+                            }
+                            Ok(Some((crate::ssh_pty_host::IPC_SESSION_RECORDING_QUOTA_ACK, ack_body))) => {
+                                // Release unused reserved recording quota STRICTLY AFTER explicit
+                                // host acknowledgement (`Board A F4`), keeping observed disk bytes!
+                                if let Ok(ack) = serde_json::from_slice::<
+                                    crate::ssh_pty_host::SessionRecordingQuotaIpcAck,
+                                >(&ack_body) {
+                                    let target_sid = pending_quota_revocation
+                                        .take()
+                                        .unwrap_or_else(|| uuid::Uuid::from_bytes(sid.0));
+                                    resource_broker().revoke_session_recording_quota(
+                                        target_sid,
+                                        ack.applied_budget_bytes,
+                                    );
                                 }
                             }
                             Ok(Some((crate::ssh_pty_host::IPC_SESSION_EVENT_PUSH, body))) => {
@@ -3667,7 +3808,7 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                                 warn!(
                                                     %err,
                                                     %session_id,
-                                                    "ssh-persist: recording disk budget exceeded; pausing host recorder"
+                                                    "ssh-persist: recording disk budget exceeded; requesting host quota revocation and awaiting explicit ACK"
                                                 );
                                                 if let Ok(qbody) = serde_json::to_vec(
                                                     &crate::ssh_pty_host::SessionRecordingQuotaIpcRequest {
@@ -3682,13 +3823,9 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                                     .await
                                                     .is_ok()
                                                     {
-                                                        // Release reserved quota ONLY after explicit
-                                                        // quota revocation IPC (`Board A F4`), keeping
-                                                        // measured on-disk bytes intact.
-                                                        resource_broker()
-                                                            .revoke_session_recording_quota(
-                                                                session_id, 0,
-                                                            );
+                                                        // Retain broker reservation until host sends
+                                                        // explicit `IPC_SESSION_RECORDING_QUOTA_ACK` (`Board A F4`)!
+                                                        pending_quota_revocation = Some(session_id);
                                                     }
                                                 }
                                             }
@@ -3711,7 +3848,8 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                                     )
                                                 {
                                                     // Disposed account's handoff promoted late:
-                                                    // immediately cancel/revoke on host (`Board A F7`)!
+                                                    // enqueue durable cancellation obligation and
+                                                    // actively retry until host confirms (`Board A F7`)!
                                                     let skey = meshharbor_node_core::session::SessionKey {
                                                         agent_id: meshharbor_id::ObjectId::new(),
                                                         session_id: uuid::Uuid::from_bytes(sid.0),
@@ -3721,13 +3859,26 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                                         .map(|e| e.host_incarnation)
                                                         .unwrap_or_else(uuid::Uuid::nil),
                                                     };
+                                                    hub.handoff.enqueue_pending_cancellation(
+                                                        hid,
+                                                        skey,
+                                                        "account_epoch_changed",
+                                                        now_ms,
+                                                    );
+                                                    let hub_c = hub.clone();
                                                     tokio::spawn(async move {
-                                                        let _ = cancel_session_handoff(
-                                                            skey,
-                                                            hid,
-                                                            "account_epoch_changed".to_string(),
-                                                        )
-                                                        .await;
+                                                        if let Ok(true) =
+                                                            cancel_session_handoff_or_confirm_exited(
+                                                                skey,
+                                                                hid,
+                                                                "account_epoch_changed".to_string(),
+                                                            )
+                                                            .await
+                                                        {
+                                                            hub_c
+                                                                .handoff
+                                                                .mark_cancellation_confirmed(hid);
+                                                        }
                                                     });
                                                 } else {
                                                     hub.handoff.record_committed_lease(
@@ -3751,6 +3902,7 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                             exited_at_unix_ms,
                                             ..
                                         } => {
+                                            pending_quota_revocation = None;
                                             let rec_bytes =
                                                 resource_broker::directory_tree_disk_bytes(
                                                     &recordings_dir_for(&state_dir())
@@ -3759,6 +3911,12 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                             resource_broker().release_session_retaining_recording(
                                                 session_id, rec_bytes,
                                             );
+                                            if let Some(hub) = crate::local_http_api::primary_hub() {
+                                                hub.handoff.confirm_cancellations_for_exited_session(
+                                                    session_id,
+                                                    host_incarnation,
+                                                );
+                                            }
                                             if let Some(pub_h) = directory_publisher() {
                                                 pub_h
                                                     .emit_session_exited(
@@ -7091,5 +7249,54 @@ mod tests {
 
         let _ = terminate_entry(&entry, TerminateReason::Shutdown).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unacknowledged_recording_quota_revocation_retains_broker_reservation_until_acked() {
+        let _guard = SSH_PERSIST_TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let desc = make_test_descriptor("org-f4-ack", "SHA256:f4-ack", 600_000);
+        let (entry, _secret, _stream, host_task) =
+            start_real_pty_host_session(desc.clone(), Some("sleep 20".into())).await;
+        let session_uuid = uuid::Uuid::from_bytes(entry.sid.0);
+
+        // Reserve active recording quota for this session in the shared broker.
+        let broker = resource_broker();
+        let _ = broker.admit_session(session_uuid, 64 * 1024, 64 * 1024);
+        let granted = broker
+            .allocate_recording_budget_for_session(session_uuid, 4_096)
+            .unwrap();
+        assert!(granted > 0);
+        let reserved_before = broker.usage_snapshot().reserved_recording_quota_bytes;
+        assert!(reserved_before >= granted);
+
+        // 1. Failed / unacknowledged IPC (wrong incarnation -> host never ACKs!) MUST retain reservation!
+        let wrong_inc = uuid::Uuid::new_v4();
+        let failed = revoke_session_recording_quota_confirmed(session_uuid, wrong_inc, 0).await;
+        assert!(failed.is_err());
+        assert_eq!(
+            broker.usage_snapshot().reserved_recording_quota_bytes,
+            reserved_before,
+            "unacknowledged/failed quota revocation MUST retain broker reservation"
+        );
+
+        // 2. Confirmed IPC against live host returns explicit ACK and releases reserved quota!
+        let ack =
+            revoke_session_recording_quota_confirmed(session_uuid, entry.host_incarnation, 0)
+                .await
+                .expect("live host must ACK recording quota revocation");
+        assert_eq!(ack.applied_budget_bytes, 0);
+        assert!(
+            broker.usage_snapshot().reserved_recording_quota_bytes
+                <= reserved_before.saturating_sub(granted),
+            "explicit host ACK must release unused reserved recording quota"
+        );
+
+        let _ = terminate_entry(&entry, TerminateReason::Shutdown).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+        broker.release_session(session_uuid);
     }
 }

@@ -36,7 +36,7 @@ use meshharbor_services::dao::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -75,18 +75,85 @@ pub struct PendingTerminalSettlement {
     pub retry_count: u32,
 }
 
+struct StoredPendingSettlement {
+    entry: PendingTerminalSettlement,
+    /// Dedicated capacity permit acquired BEFORE dispatch and held across
+    /// execution and transient PG outages; dropped ONLY when PG durably
+    /// acknowledges settlement (or returns a permanent non-retryable error).
+    _capacity_permit: Option<OwnedSemaphorePermit>,
+}
+
 /// Bounded in-memory pending-settlement retry store backed by `DashMap` keyed
-/// on `attempt_id`, drained by the background recovery worker every 5s so
-/// received exit statuses and containment evidence are NEVER silently dropped
-/// after short inline retry exhaustion (Board B #4).
-#[derive(Default)]
+/// on `attempt_id` and gated by a global `settlement_capacity` [`Semaphore`]
+/// (`MAX_PENDING_TERMINAL_SETTLEMENTS` permits by default).
+///
+/// Dispatch admission acquires 1 [`OwnedSemaphorePermit`] BEFORE executing an
+/// attempt and transfers that permit into this store if inline PG persistence
+/// retries exhaust. Because every dispatched attempt already owns its dedicated
+/// recovery slot, this store can NEVER saturate or drop a known terminal
+/// outcome while providing natural global backpressure across outages (Board B #4).
 pub struct PendingTerminalSettlementStore {
-    entries: DashMap<Uuid, PendingTerminalSettlement>,
+    entries: DashMap<Uuid, StoredPendingSettlement>,
+    settlement_capacity: Arc<Semaphore>,
+    capacity: usize,
+}
+
+impl Default for PendingTerminalSettlementStore {
+    fn default() -> Self {
+        Self::with_capacity(MAX_PENDING_TERMINAL_SETTLEMENTS)
+    }
 }
 
 impl PendingTerminalSettlementStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            entries: DashMap::new(),
+            settlement_capacity: Arc::new(Semaphore::new(cap)),
+            capacity: cap,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn available_permits(&self) -> usize {
+        self.settlement_capacity.available_permits()
+    }
+
+    /// Acquire one global recoverable-settlement permit before dispatching an
+    /// attempt, applying natural backpressure whenever `capacity` active or
+    /// unsettled outcomes already occupy all permits.
+    pub async fn acquire_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.settlement_capacity)
+            .acquire_owned()
+            .await
+            .ok()
+    }
+
+    /// Non-blocking attempt to reserve one recoverable-settlement permit.
+    pub fn try_acquire_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.settlement_capacity)
+            .try_acquire_owned()
+            .ok()
+    }
+
+    /// Non-blocking attempt to reserve up to `max` recoverable-settlement
+    /// permits before claiming a batch from PostgreSQL's transactional outbox.
+    pub fn try_acquire_up_to(&self, max: usize) -> Vec<OwnedSemaphorePermit> {
+        let mut permits = Vec::with_capacity(max.min(self.capacity));
+        for _ in 0..max {
+            match self.try_acquire_permit() {
+                Some(p) => permits.push(p),
+                None => break,
+            }
+        }
+        permits
     }
 
     pub fn len(&self) -> usize {
@@ -101,10 +168,16 @@ impl PendingTerminalSettlementStore {
         self.entries.contains_key(&attempt_id)
     }
 
-    /// Enqueue a scrubbed terminal outcome for durable background retry.
-    /// Replaces an existing entry for the same `attempt_id` unless an
-    /// authoritative outcome would be downgraded to `Unknown`.
-    pub fn enqueue(&self, mut entry: PendingTerminalSettlement, secrets_to_scrub: &[String]) -> bool {
+    /// Transfer a pre-acquired dispatch-admission permit together with its
+    /// scrubbed terminal outcome into the recovery store. Because the caller
+    /// already owns a dedicated slot from `settlement_capacity`, this operation
+    /// NEVER saturates or drops a known outcome (Board B #4).
+    pub fn enqueue_with_permit(
+        &self,
+        mut entry: PendingTerminalSettlement,
+        secrets_to_scrub: &[String],
+        permit: OwnedSemaphorePermit,
+    ) {
         if !secrets_to_scrub.is_empty() {
             entry.outcome.stdout = scrub_secrets(&entry.outcome.stdout, secrets_to_scrub);
             entry.outcome.stderr = scrub_secrets(&entry.outcome.stderr, secrets_to_scrub);
@@ -119,60 +192,118 @@ impl PendingTerminalSettlementStore {
         if let Some(existing) = self.entries.get(&entry.attempt_id) {
             let existing_auth = is_authoritative_terminal_outcome(
                 existing
+                    .entry
                     .outcome
                     .process_outcome
                     .unwrap_or(ExecProcessOutcome::Unknown),
-                existing.outcome.exit_code,
+                existing.entry.outcome.exit_code,
+            );
+            if existing_auth && !incoming_auth {
+                drop(permit);
+                return;
+            }
+        }
+        self.entries.insert(
+            entry.attempt_id,
+            StoredPendingSettlement {
+                entry,
+                _capacity_permit: Some(permit),
+            },
+        );
+    }
+
+    /// Enqueue a scrubbed terminal outcome for durable background retry when no
+    /// pre-acquired permit was supplied (acquiring one from `settlement_capacity`
+    /// unless updating an already-queued `attempt_id`).
+    pub fn enqueue(&self, mut entry: PendingTerminalSettlement, secrets_to_scrub: &[String]) -> bool {
+        if !secrets_to_scrub.is_empty() {
+            entry.outcome.stdout = scrub_secrets(&entry.outcome.stdout, secrets_to_scrub);
+            entry.outcome.stderr = scrub_secrets(&entry.outcome.stderr, secrets_to_scrub);
+        }
+        let incoming_auth = is_authoritative_terminal_outcome(
+            entry
+                .outcome
+                .process_outcome
+                .unwrap_or(ExecProcessOutcome::Unknown),
+            entry.outcome.exit_code,
+        );
+        if let Some(mut existing) = self.entries.get_mut(&entry.attempt_id) {
+            let existing_auth = is_authoritative_terminal_outcome(
+                existing
+                    .entry
+                    .outcome
+                    .process_outcome
+                    .unwrap_or(ExecProcessOutcome::Unknown),
+                existing.entry.outcome.exit_code,
             );
             if existing_auth && !incoming_auth {
                 return true;
             }
+            existing.entry = entry;
+            return true;
         }
-        if !self.entries.contains_key(&entry.attempt_id)
-            && self.entries.len() >= MAX_PENDING_TERMINAL_SETTLEMENTS
+        if let Some(permit) = self.try_acquire_permit() {
+            self.entries.insert(
+                entry.attempt_id,
+                StoredPendingSettlement {
+                    entry,
+                    _capacity_permit: Some(permit),
+                },
+            );
+            return true;
+        }
+        // Fallback for un-gated callers: prefer evicting an older non-authoritative
+        // `Unknown` entry and reusing its permit rather than dropping a known exit status.
+        let victim = self
+            .entries
+            .iter()
+            .filter(|e| {
+                !is_authoritative_terminal_outcome(
+                    e.value()
+                        .entry
+                        .outcome
+                        .process_outcome
+                        .unwrap_or(ExecProcessOutcome::Unknown),
+                    e.value().entry.outcome.exit_code,
+                )
+            })
+            .min_by_key(|e| e.value().entry.captured_at)
+            .map(|e| *e.key());
+        if let Some(v) = victim
+            && let Some((_, removed)) = self.entries.remove(&v)
         {
-            // Prefer evicting an older non-authoritative `Unknown` entry rather than
-            // dropping a known exit status when bounded capacity is reached.
-            let victim = self
-                .entries
-                .iter()
-                .filter(|e| {
-                    !is_authoritative_terminal_outcome(
-                        e.value()
-                            .outcome
-                            .process_outcome
-                            .unwrap_or(ExecProcessOutcome::Unknown),
-                        e.value().outcome.exit_code,
-                    )
-                })
-                .min_by_key(|e| e.value().captured_at)
-                .map(|e| *e.key());
-            if let Some(v) = victim {
-                self.entries.remove(&v);
-            } else {
-                TERMINAL_PERSIST_UNRECOVERABLE_FAILURES.fetch_add(1, Ordering::Relaxed);
-                error!(
-                    attempt_id = %entry.attempt_id,
-                    cap = MAX_PENDING_TERMINAL_SETTLEMENTS,
-                    "fleet-exec: pending terminal settlement store reached hard cap"
-                );
-                return false;
-            }
+            self.entries.insert(
+                entry.attempt_id,
+                StoredPendingSettlement {
+                    entry,
+                    _capacity_permit: removed._capacity_permit,
+                },
+            );
+            return true;
         }
-        self.entries.insert(entry.attempt_id, entry);
-        true
+        TERMINAL_PERSIST_UNRECOVERABLE_FAILURES.fetch_add(1, Ordering::Relaxed);
+        error!(
+            attempt_id = %entry.attempt_id,
+            cap = self.capacity,
+            "fleet-exec: pending terminal settlement store reached hard cap"
+        );
+        false
     }
 
     /// Retry persisting every queued terminal outcome until PG acknowledges it.
-    /// Returns the number of entries durably acknowledged and drained.
+    /// Removes acknowledged entries (dropping their held [`OwnedSemaphorePermit`]
+    /// to release global backpressure capacity) and returns the drained count.
     pub async fn drain_and_retry(
         &self,
         dao: &ExecJobsDao,
         audit_dao: Option<&ExecAuditDao>,
         broker: Option<&ExecJobBroker>,
     ) -> usize {
-        let snapshot: Vec<PendingTerminalSettlement> =
-            self.entries.iter().map(|e| e.value().clone()).collect();
+        let snapshot: Vec<PendingTerminalSettlement> = self
+            .entries
+            .iter()
+            .map(|e| e.value().entry.clone())
+            .collect();
         if snapshot.is_empty() {
             return 0;
         }
@@ -200,7 +331,7 @@ impl PendingTerminalSettlementStore {
                 }
                 Err(err) if is_retryable_exec_error(&err) => {
                     if let Some(mut cur) = self.entries.get_mut(&entry.attempt_id) {
-                        cur.retry_count = cur.retry_count.saturating_add(1);
+                        cur.entry.retry_count = cur.entry.retry_count.saturating_add(1);
                     }
                     warn!(
                         attempt_id = %entry.attempt_id,
@@ -319,6 +450,32 @@ pub async fn settle_attempt_outcome_with_retry(
     outcome: &ExecOutcome,
     secret_values_to_scrub: &[String],
 ) -> Result<Option<meshharbor_services::dao::exec_jobs::CompleteAttemptResult>, ExecJobsError> {
+    settle_attempt_outcome_with_retry_permit(
+        dao,
+        audit_dao,
+        broker,
+        tenant_id,
+        attempt_id,
+        caller_user_id,
+        outcome,
+        secret_values_to_scrub,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_attempt_outcome_with_retry_permit(
+    dao: &ExecJobsDao,
+    audit_dao: Option<&ExecAuditDao>,
+    broker: Option<&ExecJobBroker>,
+    tenant_id: ObjectId,
+    attempt_id: Uuid,
+    caller_user_id: Option<ObjectId>,
+    outcome: &ExecOutcome,
+    secret_values_to_scrub: &[String],
+    settlement_permit: Option<OwnedSemaphorePermit>,
+) -> Result<Option<meshharbor_services::dao::exec_jobs::CompleteAttemptResult>, ExecJobsError> {
     let captured_at = Utc::now();
     let mut last_err: Option<ExecJobsError> = None;
     for attempt_idx in 0..TERMINAL_PERSIST_MAX_ATTEMPTS {
@@ -335,7 +492,10 @@ pub async fn settle_attempt_outcome_with_retry(
         )
         .await
         {
-            Ok(res) => return Ok(res),
+            Ok(res) => {
+                drop(settlement_permit);
+                return Ok(res);
+            }
             Err(err) => {
                 let retryable = is_retryable_exec_error(&err);
                 if retryable && attempt_idx + 1 < TERMINAL_PERSIST_MAX_ATTEMPTS {
@@ -362,6 +522,7 @@ pub async fn settle_attempt_outcome_with_retry(
                     %err,
                     "fleet-exec: non-retryable failure persisting terminal attempt outcome"
                 );
+                drop(settlement_permit);
                 return Err(err);
             }
         }
@@ -370,19 +531,22 @@ pub async fn settle_attempt_outcome_with_retry(
     if is_retryable_exec_error(&err)
         && let Some(b) = broker
     {
-        let queued = b.enqueue_pending_settlement(
-            PendingTerminalSettlement {
-                tenant_id,
-                job_id: Uuid::nil(),
-                run_id: Uuid::nil(),
-                attempt_id,
-                caller_user_id,
-                outcome: outcome.clone(),
-                captured_at,
-                retry_count: TERMINAL_PERSIST_MAX_ATTEMPTS,
-            },
-            secret_values_to_scrub,
-        );
+        let pending = PendingTerminalSettlement {
+            tenant_id,
+            job_id: Uuid::nil(),
+            run_id: Uuid::nil(),
+            attempt_id,
+            caller_user_id,
+            outcome: outcome.clone(),
+            captured_at,
+            retry_count: TERMINAL_PERSIST_MAX_ATTEMPTS,
+        };
+        let queued = if let Some(permit) = settlement_permit {
+            b.enqueue_pending_settlement_with_permit(pending, secret_values_to_scrub, permit);
+            true
+        } else {
+            b.enqueue_pending_settlement(pending, secret_values_to_scrub)
+        };
         if queued {
             warn!(
                 %attempt_id,
@@ -453,8 +617,41 @@ impl ExecJobBroker {
         Self::default()
     }
 
+    pub fn with_settlement_capacity(capacity: usize) -> Self {
+        Self {
+            channels: DashMap::new(),
+            pending_settlements: PendingTerminalSettlementStore::with_capacity(capacity),
+        }
+    }
+
     pub fn pending_settlements(&self) -> &PendingTerminalSettlementStore {
         &self.pending_settlements
+    }
+
+    pub fn available_settlement_permits(&self) -> usize {
+        self.pending_settlements.available_permits()
+    }
+
+    pub async fn acquire_settlement_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.pending_settlements.acquire_permit().await
+    }
+
+    pub fn try_acquire_settlement_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.pending_settlements.try_acquire_permit()
+    }
+
+    pub fn try_acquire_settlement_permits(&self, max: usize) -> Vec<OwnedSemaphorePermit> {
+        self.pending_settlements.try_acquire_up_to(max)
+    }
+
+    pub fn enqueue_pending_settlement_with_permit(
+        &self,
+        entry: PendingTerminalSettlement,
+        secrets_to_scrub: &[String],
+        permit: OwnedSemaphorePermit,
+    ) {
+        self.pending_settlements
+            .enqueue_with_permit(entry, secrets_to_scrub, permit);
     }
 
     pub fn enqueue_pending_settlement(
@@ -926,7 +1123,7 @@ pub async fn execute_attempts_with_transport<T: ExecAttemptTransport + 'static>(
                 attempt.attempt_id,
                 attempt.lease_owner.clone(),
             );
-            (attempt, os, hb)
+            (attempt, os, hb, None)
         })
         .collect();
     execute_attempts_with_transport_and_heartbeats(
@@ -954,7 +1151,12 @@ async fn execute_attempts_with_transport_and_heartbeats<T: ExecAttemptTransport 
     transport: Arc<T>,
     tenant_id: ObjectId,
     job_id: Uuid,
-    attempts: Vec<(ExecJobAttemptRow, OsKind, AttemptLeaseHeartbeat)>,
+    attempts: Vec<(
+        ExecJobAttemptRow,
+        OsKind,
+        AttemptLeaseHeartbeat,
+        Option<OwnedSemaphorePermit>,
+    )>,
     parallelism: usize,
     fail_fast: bool,
     caller_user_id: Option<ObjectId>,
@@ -963,7 +1165,7 @@ async fn execute_attempts_with_transport_and_heartbeats<T: ExecAttemptTransport 
     let failed_flag = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::with_capacity(attempts.len());
 
-    for (attempt, target_os, lease_heartbeat) in attempts {
+    for (attempt, target_os, lease_heartbeat, pre_acquired_permit) in attempts {
         let dao = dao.clone();
         let audit_dao = audit_dao.clone();
         let cipher = cipher.clone();
@@ -974,8 +1176,22 @@ async fn execute_attempts_with_transport_and_heartbeats<T: ExecAttemptTransport 
 
         handles.push(tokio::spawn(async move {
             // Keep `lease_heartbeat` owned by this attempt task from claim
-            // through semaphore wait, preparation, dispatch, and settlement!
+            // through capacity wait, semaphore wait, preparation, dispatch, and settlement!
             let _lease_guard = &lease_heartbeat;
+
+            // Board B #4: Bind dispatch admission directly to recoverable global
+            // settlement capacity BEFORE executing the attempt so `PendingTerminalSettlementStore`
+            // can NEVER saturate or drop a known terminal outcome!
+            let mut settlement_permit = pre_acquired_permit;
+            if settlement_permit.is_none()
+                && let Some(ref b) = broker
+            {
+                let Some(p) = b.acquire_settlement_permit().await else {
+                    return;
+                };
+                settlement_permit = Some(p);
+            }
+
             let Ok(_permit) = sem.acquire_owned().await else {
                 return;
             };
@@ -1150,31 +1366,33 @@ async fn execute_attempts_with_transport_and_heartbeats<T: ExecAttemptTransport 
                             if !persisted
                                 && let Some(ref b) = broker
                             {
-                                b.enqueue_pending_settlement(
-                                    PendingTerminalSettlement {
-                                        tenant_id,
-                                        job_id,
-                                        run_id: run.run_id,
-                                        attempt_id: attempt.attempt_id,
-                                        caller_user_id,
-                                        outcome: ExecOutcome {
-                                            error: Some("secret_expired".into()),
-                                            process_outcome: Some(
-                                                ExecProcessOutcome::SecretExpired,
-                                            ),
-                                            containment_status: Some(
-                                                ExecContainmentStatus::ConfirmedClean,
-                                            ),
-                                            output_drain_status: Some(
-                                                ExecOutputDrainStatus::Complete,
-                                            ),
-                                            ..Default::default()
-                                        },
-                                        captured_at: Utc::now(),
-                                        retry_count: 4,
+                                let pending = PendingTerminalSettlement {
+                                    tenant_id,
+                                    job_id,
+                                    run_id: run.run_id,
+                                    attempt_id: attempt.attempt_id,
+                                    caller_user_id,
+                                    outcome: ExecOutcome {
+                                        error: Some("secret_expired".into()),
+                                        process_outcome: Some(
+                                            ExecProcessOutcome::SecretExpired,
+                                        ),
+                                        containment_status: Some(
+                                            ExecContainmentStatus::ConfirmedClean,
+                                        ),
+                                        output_drain_status: Some(
+                                            ExecOutputDrainStatus::Complete,
+                                        ),
+                                        ..Default::default()
                                     },
-                                    &[],
-                                );
+                                    captured_at: Utc::now(),
+                                    retry_count: 4,
+                                };
+                                if let Some(permit) = settlement_permit.take() {
+                                    b.enqueue_pending_settlement_with_permit(pending, &[], permit);
+                                } else {
+                                    b.enqueue_pending_settlement(pending, &[]);
+                                }
                             }
                             failed_flag.store(true, Ordering::Release);
                             return;
@@ -1259,7 +1477,7 @@ async fn execute_attempts_with_transport_and_heartbeats<T: ExecAttemptTransport 
                         },
                     };
 
-                    match settle_attempt_outcome_with_retry(
+                    match settle_attempt_outcome_with_retry_permit(
                         &dao,
                         audit_dao.as_ref(),
                         broker.as_deref(),
@@ -1268,6 +1486,7 @@ async fn execute_attempts_with_transport_and_heartbeats<T: ExecAttemptTransport 
                         caller_user_id,
                         &outcome,
                         &payload.secret_values,
+                        settlement_permit.take(),
                     )
                     .await
                     {
@@ -1663,11 +1882,24 @@ where
 /// Each spawned job slice notifies `exec_outbox_notify` on completion so subsequent
 /// batches advance immediately while preserving job-wide `parallelism` & `fail_fast`.
 pub async fn run_production_outbox_cycle(state: &FleetState) -> usize {
+    // Board B #4: Reserve global recoverable settlement permits BEFORE claiming
+    // attempts from PostgreSQL's transactional outbox so detached dispatch
+    // batches NEVER exceed `MAX_PENDING_TERMINAL_SETTLEMENTS` and automatically
+    // apply backpressure during persistence outages.
+    let mut reserved_permits = state.exec_job_broker.try_acquire_settlement_permits(64);
+    if reserved_permits.is_empty() {
+        warn!(
+            pending_settlements = state.exec_job_broker.pending_settlements().len(),
+            "fleet-exec outbox: global settlement capacity saturated; pausing new dispatch claims until PG recovery drains pending outcomes"
+        );
+        return 0;
+    }
+    let claim_limit = reserved_permits.len() as i64;
     let now = Utc::now();
     let lease_owner = format!("outbox-{}", Uuid::new_v4());
     let claimed = match state
         .exec_jobs
-        .claim_pending_outbox_attempts_with_lease(64, &lease_owner, LEASE_EXTEND_MS, now)
+        .claim_pending_outbox_attempts_with_lease(claim_limit, &lease_owner, LEASE_EXTEND_MS, now)
         .await
     {
         Ok(rows) => rows,
@@ -1685,9 +1917,13 @@ pub async fn run_production_outbox_cycle(state: &FleetState) -> usize {
     // never silently loses lease ownership while keeping ownership fencing active.
     let mut grouped: BTreeMap<
         (ObjectId, Uuid),
-        (ExecJobRow, Vec<(ExecJobAttemptRow, AttemptLeaseHeartbeat)>),
+        (
+            ExecJobRow,
+            Vec<(ExecJobAttemptRow, AttemptLeaseHeartbeat, Option<OwnedSemaphorePermit>)>,
+        ),
     > = BTreeMap::new();
     for (job, _run, attempt) in claimed {
+        let permit = reserved_permits.pop();
         let hb = AttemptLeaseHeartbeat::start(
             (*state.exec_jobs).clone(),
             job.tenant_id,
@@ -1698,8 +1934,10 @@ pub async fn run_production_outbox_cycle(state: &FleetState) -> usize {
             .entry((job.tenant_id, job.job_id))
             .or_insert_with(|| (job, Vec::new()))
             .1
-            .push((attempt, hb));
+            .push((attempt, hb, permit));
     }
+    // Release any unused pre-acquired permits immediately.
+    drop(reserved_permits);
 
     for ((tid, job_id), (job, attempts)) in grouped {
         let st = state.clone();
@@ -1713,7 +1951,7 @@ pub async fn run_production_outbox_cycle(state: &FleetState) -> usize {
 
             let mut agents_by_id = BTreeMap::new();
             let mut attempts_with_os = Vec::new();
-            for (att, hb) in attempts {
+            for (att, hb, permit) in attempts {
                 if hb.is_lost() {
                     warn!(
                         attempt_id = %att.attempt_id,
@@ -1725,7 +1963,7 @@ pub async fn run_production_outbox_cycle(state: &FleetState) -> usize {
                     Ok(agent) => {
                         let os = agent.os;
                         agents_by_id.insert(att.agent_id, agent);
-                        attempts_with_os.push((att, os, hb));
+                        attempts_with_os.push((att, os, hb, permit));
                     }
                     Err(_) => {
                         if !hb.is_lost() {
@@ -2361,5 +2599,277 @@ mod tests {
         let stdout_text = String::from_utf8_lossy(&chunks[0].data);
         assert!(stdout_text.contains("[redacted]"));
         assert!(!stdout_text.contains("SUPER_SECRET_42"));
+    }
+
+    /// Board B #4 (unit test): A broker configured with small test settlement
+    /// capacity (2 permits) backpressures a 3rd dispatch admission while 2
+    /// unsettled terminal outcomes sit in `PendingTerminalSettlementStore`,
+    /// never drops any outcome, and immediately admits the 3rd dispatch once
+    /// a settled entry releases its permit!
+    #[tokio::test]
+    async fn settlement_capacity_backpressures_third_dispatch_and_never_drops_outcomes() {
+        let broker = Arc::new(ExecJobBroker::with_settlement_capacity(2));
+        assert_eq!(broker.available_settlement_permits(), 2);
+
+        let tid = ObjectId::new();
+        let jid = Uuid::new_v4();
+        let r1 = Uuid::new_v4();
+        let r2 = Uuid::new_v4();
+        let a1 = Uuid::new_v4();
+        let a2 = Uuid::new_v4();
+
+        // Dispatch #1 and #2 acquire permits and transfer them into `PendingTerminalSettlementStore`
+        // upon PG retry exhaustion.
+        let p1 = broker.try_acquire_settlement_permit().expect("permit 1");
+        let p2 = broker.try_acquire_settlement_permit().expect("permit 2");
+        assert_eq!(broker.available_settlement_permits(), 0);
+        assert!(broker.try_acquire_settlement_permit().is_none());
+
+        broker.enqueue_pending_settlement_with_permit(
+            PendingTerminalSettlement {
+                tenant_id: tid,
+                job_id: jid,
+                run_id: r1,
+                attempt_id: a1,
+                caller_user_id: None,
+                outcome: ExecOutcome {
+                    exit_code: Some(0),
+                    process_outcome: Some(ExecProcessOutcome::Exited),
+                    ..Default::default()
+                },
+                captured_at: Utc::now(),
+                retry_count: TERMINAL_PERSIST_MAX_ATTEMPTS,
+            },
+            &[],
+            p1,
+        );
+        broker.enqueue_pending_settlement_with_permit(
+            PendingTerminalSettlement {
+                tenant_id: tid,
+                job_id: jid,
+                run_id: r2,
+                attempt_id: a2,
+                caller_user_id: None,
+                outcome: ExecOutcome {
+                    exit_code: Some(1),
+                    process_outcome: Some(ExecProcessOutcome::Exited),
+                    ..Default::default()
+                },
+                captured_at: Utc::now(),
+                retry_count: TERMINAL_PERSIST_MAX_ATTEMPTS,
+            },
+            &[],
+            p2,
+        );
+
+        assert_eq!(broker.pending_settlements().len(), 2);
+        assert!(broker.pending_settlements().contains(a1));
+        assert!(broker.pending_settlements().contains(a2));
+        assert_eq!(broker.available_settlement_permits(), 0);
+
+        // 3rd dispatch admission MUST block (backpressured!) while 2 unsettled outcomes hold both permits.
+        let third_admitted = Arc::new(AtomicBool::new(false));
+        let broker_waiter = Arc::clone(&broker);
+        let third_flag = Arc::clone(&third_admitted);
+        let waiter = tokio::spawn(async move {
+            let p3 = broker_waiter
+                .acquire_settlement_permit()
+                .await
+                .expect("permit 3 after recovery");
+            third_flag.store(true, Ordering::SeqCst);
+            p3
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !third_admitted.load(Ordering::SeqCst),
+            "3rd dispatch MUST remain backpressured while 2 unsettled outcomes occupy all permits"
+        );
+
+        // Once PG acknowledges attempt #1 and removes it from `PendingTerminalSettlementStore`,
+        // its held permit drops and the 3rd dispatch immediately wakes up and retains its own slot!
+        broker.pending_settlements().entries.remove(&a1);
+        let p3 = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("3rd dispatch unblocked")
+            .expect("waiter joined");
+        assert!(third_admitted.load(Ordering::SeqCst));
+        assert_eq!(broker.available_settlement_permits(), 0);
+
+        let a3 = Uuid::new_v4();
+        broker.enqueue_pending_settlement_with_permit(
+            PendingTerminalSettlement {
+                tenant_id: tid,
+                job_id: jid,
+                run_id: Uuid::new_v4(),
+                attempt_id: a3,
+                caller_user_id: None,
+                outcome: ExecOutcome {
+                    exit_code: Some(0),
+                    process_outcome: Some(ExecProcessOutcome::Exited),
+                    ..Default::default()
+                },
+                captured_at: Utc::now(),
+                retry_count: TERMINAL_PERSIST_MAX_ATTEMPTS,
+            },
+            &[],
+            p3,
+        );
+        assert_eq!(broker.pending_settlements().len(), 2);
+        assert!(broker.pending_settlements().contains(a2));
+        assert!(broker.pending_settlements().contains(a3));
+    }
+
+    /// Board B #4 (real PG17 end-to-end): With a 2-permit broker, 2 unsettled
+    /// terminal outcomes occupying `PendingTerminalSettlementStore` backpressure
+    /// `execute_attempts_with_transport` from dispatching a 3rd attempt until
+    /// `flush_pending_settlements` durably settles them in PG — dropping ZERO outcomes!
+    #[tokio::test]
+    async fn pg_global_settlement_capacity_backpressures_third_dispatch_and_never_drops_outcomes() {
+        let Some(env) = IsolatedOrchestratorPg::connect().await else {
+            eprintln!("MESHHARBOR_PHASE4_PG_URL unset — skipping PG settlement capacity test");
+            return;
+        };
+        let dao = ExecJobsDao::new(&env.db);
+        let cipher = ExecSecretCipher::derive_from_server_secret("orch-b4-cap-kek");
+        let broker = Arc::new(ExecJobBroker::with_settlement_capacity(2));
+        let tenant = ObjectId::new();
+        let user = ObjectId::new();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis() as u64;
+
+        let frozen_spec = serde_json::to_value(FrozenExecSpec {
+            execution_mode: ExecExecutionMode::ShellTyped,
+            program: String::new(),
+            args: Vec::new(),
+            shell: "bash".into(),
+            script: "echo cap".into(),
+            public_env: BTreeMap::new(),
+            secret_env_bindings: BTreeMap::new(),
+            cwd: None,
+        })
+        .unwrap();
+
+        let CreateJobOutcome::Created(detail) = dao
+            .create_job_with_outbox(
+                &CreateJobInput {
+                    tenant_id: tenant,
+                    created_by_user_id: user,
+                    request_id: Uuid::new_v4(),
+                    request_digest: [84u8; 32],
+                    issued_at_unix_ms: now_ms,
+                    expires_at_unix_ms: now_ms + 3_600_000,
+                    target_selector: "three-nodes".into(),
+                    snippet_id: None,
+                    snippet_version: None,
+                    execution_mode: ExecExecutionMode::ShellTyped,
+                    command_display: "echo cap".into(),
+                    frozen_spec_json: frozen_spec,
+                    public_params_json: serde_json::json!({}),
+                    shell: "bash".into(),
+                    timeout_secs: 60,
+                    parallelism: 3,
+                    fail_fast: false,
+                    runs: (0..3)
+                        .map(|i| CreateJobRunSeed {
+                            agent_id: ObjectId::new(),
+                            agent_name: format!("cap-node-{i}"),
+                            dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                            initial_status: ExecRunStatus::Queued,
+                        })
+                        .collect(),
+                    secret_params: BTreeMap::new(),
+                    secret_ttl_ms: None,
+                    now,
+                },
+                &cipher,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        let job_id = detail.job.job_id;
+        let att0 = detail.attempts[0].clone();
+        let att1 = detail.attempts[1].clone();
+        let att2 = detail.attempts[2].clone();
+
+        // Simulate attempts 0 & 1 completing during a PG outage and holding both permits
+        // inside `PendingTerminalSettlementStore`.
+        let p0 = broker.try_acquire_settlement_permit().expect("permit 0");
+        let p1 = broker.try_acquire_settlement_permit().expect("permit 1");
+        for (att, permit, code) in [(att0, p0, 0), (att1, p1, 1)] {
+            dao.prepare_attempt_for_dispatch(tenant, att.attempt_id, &cipher, true, now)
+                .await
+                .unwrap();
+            broker.enqueue_pending_settlement_with_permit(
+                PendingTerminalSettlement {
+                    tenant_id: tenant,
+                    job_id,
+                    run_id: att.run_id,
+                    attempt_id: att.attempt_id,
+                    caller_user_id: Some(user),
+                    outcome: ExecOutcome {
+                        exit_code: Some(code),
+                        stdout: format!("out-{code}\n"),
+                        process_outcome: Some(ExecProcessOutcome::Exited),
+                        containment_status: Some(ExecContainmentStatus::ConfirmedClean),
+                        output_drain_status: Some(ExecOutputDrainStatus::Complete),
+                        ..Default::default()
+                    },
+                    captured_at: now + ChronoDuration::seconds(1),
+                    retry_count: TERMINAL_PERSIST_MAX_ATTEMPTS,
+                },
+                &[],
+                permit,
+            );
+        }
+        assert_eq!(broker.pending_settlements().len(), 2);
+        assert_eq!(broker.available_settlement_permits(), 0);
+
+        // Launch dispatch for attempt #2 -> MUST block BEFORE contacting transport while
+        // the 2 unsettled outcomes occupy all global settlement permits!
+        let transport = Arc::new(CountingTransport {
+            dispatched: AtomicU64::new(0),
+        });
+        let exec_task = tokio::spawn(execute_attempts_with_transport(
+            dao.clone(),
+            None,
+            cipher,
+            Some(Arc::clone(&broker)),
+            Arc::clone(&transport),
+            tenant,
+            job_id,
+            vec![(att2, OsKind::Linux)],
+            1,
+            false,
+            Some(user),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            transport.dispatched.load(Ordering::SeqCst),
+            0,
+            "3rd dispatch MUST be backpressured before contacting agent while settlement capacity is full"
+        );
+
+        // Flush pending settlements to PG -> drains 2 outcomes, frees permits, unblocks 3rd dispatch!
+        let flushed = broker.flush_pending_settlements(&dao, None).await;
+        assert_eq!(flushed, 2);
+        assert!(broker.pending_settlements().is_empty());
+
+        tokio::time::timeout(Duration::from_secs(5), exec_task)
+            .await
+            .expect("3rd dispatch finishes after capacity release")
+            .expect("exec task joined");
+
+        assert_eq!(transport.dispatched.load(Ordering::SeqCst), 1);
+        assert_eq!(broker.available_settlement_permits(), 2);
+
+        let final_detail = dao.get_job_detail(tenant, job_id).await.unwrap();
+        assert_eq!(final_detail.counts.succeeded, 2);
+        assert_eq!(final_detail.counts.failed, 1);
+        assert_eq!(final_detail.counts.unknown, 0);
+        assert!(final_detail.job.finished_at.is_some());
     }
 }

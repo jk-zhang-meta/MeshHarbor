@@ -14,8 +14,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use meshharbor_id::ObjectId;
 use meshharbor_node_core::session::{
@@ -30,6 +32,8 @@ const MAX_RETAINED_TOMBSTONES: usize = 256;
 const MAX_PENDING_OUTBOUND_ENVELOPES: usize = 256;
 const MAX_PENDING_COMMAND_BLOCKS: usize = 256;
 const EPOCH_FILE_NAME: &str = "directory-publisher-epoch.json";
+const COMMAND_BLOCK_SPOOL_FILE_NAME: &str = "pending_command_blocks.jsonl";
+const DEFAULT_COMMAND_BLOCK_SPOOL_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedPublisherEpoch {
@@ -398,10 +402,207 @@ enum PublisherCommand {
     },
 }
 
+/// Bounded in-memory + durable JSONL overflow FIFO queue for non-reconstructible
+/// [`CommandBlockRecord`] events (`Board A P2-D`).
+///
+/// Invariants:
+/// - `in_memory` holds the oldest up to `MAX_PENDING_COMMAND_BLOCKS` (`256`) records.
+/// - Any overflow while `in_memory` is full (or while disk spool is non-empty) appends
+///   to `<state_dir>/pending_command_blocks.jsonl` capped at `max_spool_bytes` (`4 MiB`),
+///   preserving strict FIFO ordering across arbitrary bursts, outages, and reconnects.
+/// - Only when even the durable spool hits its hard byte cap (or disk I/O fails) is a
+///   record dropped, incrementing `dropped_command_blocks` explicitly and logging a warning.
+struct CommandBlockOverflowQueue {
+    in_memory: VecDeque<CommandBlockRecord>,
+    spool_path: Option<PathBuf>,
+    max_spool_bytes: u64,
+    spilled_bytes: u64,
+    spilled_count: usize,
+    dropped_counter: Arc<AtomicU64>,
+    spilled_counter: Arc<AtomicUsize>,
+}
+
+impl CommandBlockOverflowQueue {
+    fn new(
+        state_dir: Option<&Path>,
+        max_spool_bytes: u64,
+        dropped_counter: Arc<AtomicU64>,
+        spilled_counter: Arc<AtomicUsize>,
+    ) -> Self {
+        let spool_path = state_dir.map(|d| d.join(COMMAND_BLOCK_SPOOL_FILE_NAME));
+        let mut queue = Self {
+            in_memory: VecDeque::new(),
+            spool_path,
+            max_spool_bytes,
+            spilled_bytes: 0,
+            spilled_count: 0,
+            dropped_counter,
+            spilled_counter,
+        };
+        queue.load_existing_spool_metadata();
+        queue
+    }
+
+    fn load_existing_spool_metadata(&mut self) {
+        let Some(ref path) = self.spool_path else {
+            return;
+        };
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let reader = BufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if serde_json::from_str::<CommandBlockRecord>(trimmed).is_ok() {
+                count += 1;
+                bytes = bytes.saturating_add(line.len() as u64 + 1);
+            }
+        }
+        self.spilled_count = count;
+        self.spilled_bytes = bytes;
+        self.spilled_counter.store(count, Ordering::Release);
+        if count == 0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.in_memory.is_empty() && self.spilled_count == 0
+    }
+
+    fn push(&mut self, block: CommandBlockRecord) {
+        // Strict FIFO: only push directly to `in_memory` when disk spool is empty AND room remains.
+        if self.spilled_count == 0 && self.in_memory.len() < MAX_PENDING_COMMAND_BLOCKS {
+            self.in_memory.push_back(block);
+            return;
+        }
+        if !self.append_to_spool(&block) {
+            let dropped = self.dropped_counter.fetch_add(1, Ordering::AcqRel) + 1;
+            tracing::warn!(
+                dropped_command_blocks = dropped,
+                spilled_bytes = self.spilled_bytes,
+                max_spool_bytes = self.max_spool_bytes,
+                command_block_id = %block.command_block_id,
+                "directory-publisher: command block durable overflow spool reached hard cap; recording explicit gap"
+            );
+        }
+    }
+
+    fn append_to_spool(&mut self, block: &CommandBlockRecord) -> bool {
+        let Some(ref path) = self.spool_path else {
+            return false;
+        };
+        let Ok(mut encoded) = serde_json::to_vec(block) else {
+            return false;
+        };
+        encoded.push(b'\n');
+        let next_bytes = self.spilled_bytes.saturating_add(encoded.len() as u64);
+        if next_bytes > self.max_spool_bytes {
+            return false;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+            return false;
+        };
+        if file.write_all(&encoded).is_err() || file.flush().is_err() {
+            return false;
+        }
+        self.spilled_bytes = next_bytes;
+        self.spilled_count = self.spilled_count.saturating_add(1);
+        self.spilled_counter
+            .store(self.spilled_count, Ordering::Release);
+        true
+    }
+
+    fn pop_front(&mut self) -> Option<CommandBlockRecord> {
+        if let Some(rec) = self.in_memory.pop_front() {
+            return Some(rec);
+        }
+        if self.spilled_count > 0 {
+            self.refill_from_spool();
+            return self.in_memory.pop_front();
+        }
+        None
+    }
+
+    fn refill_from_spool(&mut self) {
+        let Some(ref path) = self.spool_path else {
+            self.spilled_count = 0;
+            self.spilled_bytes = 0;
+            self.spilled_counter.store(0, Ordering::Release);
+            return;
+        };
+        let Ok(file) = std::fs::File::open(path) else {
+            self.spilled_count = 0;
+            self.spilled_bytes = 0;
+            self.spilled_counter.store(0, Ordering::Release);
+            return;
+        };
+        let reader = BufReader::new(file);
+        let mut remaining_lines: Vec<String> = Vec::new();
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if self.in_memory.len() < MAX_PENDING_COMMAND_BLOCKS {
+                if let Ok(rec) = serde_json::from_str::<CommandBlockRecord>(trimmed) {
+                    self.in_memory.push_back(rec);
+                }
+            } else {
+                remaining_lines.push(line);
+            }
+        }
+        if remaining_lines.is_empty() {
+            let _ = std::fs::remove_file(path);
+            self.spilled_count = 0;
+            self.spilled_bytes = 0;
+            self.spilled_counter.store(0, Ordering::Release);
+        } else {
+            let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+            let mut new_bytes = 0u64;
+            let write_ok = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .and_then(|mut f| {
+                    for line in &remaining_lines {
+                        f.write_all(line.as_bytes())?;
+                        f.write_all(b"\n")?;
+                        new_bytes = new_bytes.saturating_add(line.len() as u64 + 1);
+                    }
+                    f.sync_all()
+                })
+                .is_ok();
+            if write_ok && std::fs::rename(&tmp, path).is_ok() {
+                self.spilled_count = remaining_lines.len();
+                self.spilled_bytes = new_bytes;
+                self.spilled_counter
+                    .store(self.spilled_count, Ordering::Release);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    fn clear_in_memory_only(&mut self) {
+        self.in_memory.clear();
+    }
+}
+
 /// Async handle to the single serialized [`DirectoryPublisherActor`].
 #[derive(Clone)]
 pub struct DirectoryPublisherHandle {
     tx: mpsc::Sender<PublisherCommand>,
+    dropped_command_blocks: Arc<AtomicU64>,
+    spilled_command_blocks: Arc<AtomicUsize>,
 }
 
 impl DirectoryPublisherHandle {
@@ -414,14 +615,41 @@ impl DirectoryPublisherHandle {
         state_dir: Option<PathBuf>,
         outbound_tx: mpsc::Sender<DirectoryEnvelope>,
     ) -> Result<Self, String> {
+        Self::spawn_with_spool_cap(
+            agent_id,
+            state_dir,
+            outbound_tx,
+            DEFAULT_COMMAND_BLOCK_SPOOL_MAX_BYTES,
+        )
+    }
+
+    /// Spawn a Directory Publisher Actor with an explicit durable command-block overflow
+    /// spool byte cap (`Board A P2-D`).
+    pub fn spawn_with_spool_cap(
+        agent_id: ObjectId,
+        state_dir: Option<PathBuf>,
+        outbound_tx: mpsc::Sender<DirectoryEnvelope>,
+        max_spool_bytes: u64,
+    ) -> Result<Self, String> {
+        let spool_dir = state_dir.clone();
         let mut core = DirectoryPublisherCore::new(agent_id, state_dir)?;
         let (tx, mut rx) = mpsc::channel::<PublisherCommand>(512);
+        let dropped_command_blocks = Arc::new(AtomicU64::new(0));
+        let spilled_command_blocks = Arc::new(AtomicUsize::new(0));
+        let dropped_for_task = Arc::clone(&dropped_command_blocks);
+        let spilled_for_task = Arc::clone(&spilled_command_blocks);
 
         tokio::spawn(async move {
             let mut pending_outbound: VecDeque<DirectoryEnvelope> = VecDeque::new();
-            // Separate bounded ring for non-reconstructible `CommandBlock` events (`Board A P2-D`):
-            // session/viewer delta overflow or reconnect snapshots NEVER drop pending command blocks!
-            let mut pending_command_blocks: VecDeque<CommandBlockRecord> = VecDeque::new();
+            // Dedicated 256-entry in-memory ring backed by a bounded durable JSONL overflow
+            // spool (`pending_command_blocks.jsonl`, `Board A P2-D`): session/viewer delta
+            // overflow or reconnect snapshots NEVER silently drop pending command blocks!
+            let mut pending_command_blocks = CommandBlockOverflowQueue::new(
+                spool_dir.as_deref(),
+                max_spool_bytes,
+                dropped_for_task,
+                spilled_for_task,
+            );
             let mut overflow_needs_snapshot = false;
 
             let enqueue_delta = |pending: &mut VecDeque<DirectoryEnvelope>,
@@ -448,14 +676,6 @@ impl DirectoryPublisherHandle {
                     pending.clear();
                     *overflow = false;
                     pending.push_back(env);
-                };
-
-            let enqueue_command_block =
-                |ring: &mut VecDeque<CommandBlockRecord>, block: CommandBlockRecord| {
-                    while ring.len() >= MAX_PENDING_COMMAND_BLOCKS {
-                        ring.pop_front();
-                    }
-                    ring.push_back(block);
                 };
 
             loop {
@@ -497,6 +717,16 @@ impl DirectoryPublisherHandle {
                             PublisherCommand::Reconnect { reply } => match core.on_reconnect() {
                                 Ok(maybe_env) => {
                                     let epoch = core.publisher_epoch();
+                                    let dropped = pending_command_blocks
+                                        .dropped_counter
+                                        .load(Ordering::Acquire);
+                                    if dropped > 0 {
+                                        tracing::warn!(
+                                            publisher_epoch = epoch,
+                                            dropped_command_blocks = dropped,
+                                            "directory-publisher: reconnecting with explicit command block overflow gap"
+                                        );
+                                    }
                                     // Drop superseded pre-reconnect session-state deltas and queue
                                     // the fresh epoch snapshot, while PRESERVING pending command blocks!
                                     pending_outbound.clear();
@@ -538,7 +768,7 @@ impl DirectoryPublisherHandle {
                                 }
                             }
                             PublisherCommand::CommandBlock(block) => {
-                                enqueue_command_block(&mut pending_command_blocks, block);
+                                pending_command_blocks.push(block);
                             }
                             PublisherCommand::ViewerDelta {
                                 session_id,
@@ -585,9 +815,9 @@ impl DirectoryPublisherHandle {
                             }
                             Err(_) => {
                                 // Outbound receiver permanently closed; keep processing commands
-                                // without hanging callers while dropping unsent envelopes.
+                                // without hanging callers while preserving any durable spool.
                                 pending_outbound.clear();
-                                pending_command_blocks.clear();
+                                pending_command_blocks.clear_in_memory_only();
                                 overflow_needs_snapshot = false;
                             }
                         }
@@ -596,7 +826,22 @@ impl DirectoryPublisherHandle {
             }
         });
 
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            dropped_command_blocks,
+            spilled_command_blocks,
+        })
+    }
+
+    /// Number of command blocks explicitly dropped ONLY after the durable overflow spool
+    /// reached its hard byte cap (`Board A P2-D`). Zero under normal & spilled operation.
+    pub fn dropped_command_blocks(&self) -> u64 {
+        self.dropped_command_blocks.load(Ordering::Acquire)
+    }
+
+    /// Number of command blocks currently buffered in the durable JSONL overflow spool.
+    pub fn spooled_command_blocks(&self) -> usize {
+        self.spilled_command_blocks.load(Ordering::Acquire)
     }
 
     pub async fn complete_adoption(
@@ -954,6 +1199,133 @@ mod tests {
         assert_eq!(
             delivered_blocks, expected_block_ids,
             "all pending CommandBlock records must survive delta overflow and reconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_block_overflow_spills_durably_beyond_256_replays_fifo_and_reports_hard_cap_gaps()
+    {
+        use meshharbor_node_core::session::{CommandProvenance, ProvenanceConfidence};
+
+        let tmp = TempDir::new().unwrap();
+        let agent_id = ObjectId::new();
+        // Tiny outbound channel kept unread during outage so >256 blocks spill to disk spool!
+        let (out_tx, mut out_rx) = mpsc::channel(2);
+        let handle =
+            DirectoryPublisherHandle::spawn(agent_id, Some(tmp.path().to_path_buf()), out_tx)
+                .expect("spawn publisher");
+
+        let _ = handle
+            .complete_adoption(Vec::new(), Vec::new())
+            .await
+            .expect("complete adoption");
+
+        // Saturate the 2-slot channel with 2 dummy session deltas so every CommandBlock
+        // queues behind the outage without immediately draining into `out_rx`!
+        handle
+            .emit_session_opened(sample_session(agent_id, "blocker-1"))
+            .await;
+        handle
+            .emit_session_opened(sample_session(agent_id, "blocker-2"))
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let sid = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+        let total_blocks = 310usize;
+        let mut expected_ids = Vec::with_capacity(total_blocks);
+        for idx in 0..total_blocks {
+            let block_id = Uuid::new_v4();
+            expected_ids.push(block_id);
+            handle
+                .emit_command_block(CommandBlockRecord {
+                    command_block_id: block_id,
+                    session_id: sid,
+                    host_incarnation: inc,
+                    provenance: CommandProvenance::ShellReported,
+                    confidence: ProvenanceConfidence::High,
+                    command_text: Some(format!("cmd-{idx}")),
+                    cwd: Some("/work".into()),
+                    started_at_unix_ms: 10_000 + idx as u64,
+                    finished_at_unix_ms: Some(10_050 + idx as u64),
+                    exit_code: Some(0),
+                })
+                .await;
+        }
+        // Trigger reconnect so actor processes all 310 CommandBlock commands before replying.
+        let epoch2 = handle.on_reconnect().await.expect("reconnect ok");
+        assert_eq!(epoch2, 2);
+        assert!(
+            handle.spooled_command_blocks() >= total_blocks - MAX_PENDING_COMMAND_BLOCKS,
+            "records beyond 256 must spill to pending_command_blocks.jsonl; spooled={}",
+            handle.spooled_command_blocks()
+        );
+        assert!(
+            tmp.path().join(COMMAND_BLOCK_SPOOL_FILE_NAME).is_file(),
+            "durable JSONL overflow spool file must exist during outage"
+        );
+        assert_eq!(
+            handle.dropped_command_blocks(),
+            0,
+            "zero records should drop within 4 MiB durable spool cap"
+        );
+
+        // Drain all reconnected envelopes and verify ALL 310 command blocks arrive in exact FIFO order!
+        let mut delivered_ids = Vec::with_capacity(total_blocks);
+        while let Ok(Some(env)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), out_rx.recv()).await
+        {
+            if env.publisher_epoch == 2
+                && let DirectoryPayload::CommandBlock(blk) = env.payload
+            {
+                delivered_ids.push(blk.command_block_id);
+                if delivered_ids.len() == total_blocks {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            delivered_ids, expected_ids,
+            "all 310 command blocks (>256) must survive outage via durable spool in exact FIFO order"
+        );
+        assert_eq!(handle.spooled_command_blocks(), 0);
+        assert!(!tmp.path().join(COMMAND_BLOCK_SPOOL_FILE_NAME).exists());
+
+        // Part B: Verify hard-cap exhaustion explicitly increments `dropped_command_blocks`!
+        let tmp_cap = TempDir::new().unwrap();
+        let (cap_tx, _cap_rx) = mpsc::channel(1);
+        // Tiny 512-byte durable spool cap so overflow hits the hard cap deterministically.
+        let cap_handle = DirectoryPublisherHandle::spawn_with_spool_cap(
+            agent_id,
+            Some(tmp_cap.path().to_path_buf()),
+            cap_tx,
+            512,
+        )
+        .expect("spawn capped publisher");
+        let _ = cap_handle
+            .complete_adoption(Vec::new(), Vec::new())
+            .await
+            .unwrap();
+        for idx in 0..(MAX_PENDING_COMMAND_BLOCKS + 10) {
+            cap_handle
+                .emit_command_block(CommandBlockRecord {
+                    command_block_id: Uuid::new_v4(),
+                    session_id: sid,
+                    host_incarnation: inc,
+                    provenance: CommandProvenance::ShellReported,
+                    confidence: ProvenanceConfidence::High,
+                    command_text: Some(format!("capped-cmd-{idx}")),
+                    cwd: Some("/work".into()),
+                    started_at_unix_ms: 20_000 + idx as u64,
+                    finished_at_unix_ms: Some(20_050 + idx as u64),
+                    exit_code: Some(0),
+                })
+                .await;
+        }
+        let _ = cap_handle.on_reconnect().await.unwrap();
+        assert!(
+            cap_handle.dropped_command_blocks() > 0,
+            "exceeding durable spool hard cap must explicitly record dropped_command_blocks gap"
         );
     }
 }

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const MAX_RETAINED_HANDOFF_OUTCOMES: usize = 256;
+const MAX_CANCELLED_HANDOFF_TOMBSTONES: usize = 512;
 
 /// Authoritative host-side outcome recorded per `handoff_id` so the daemon can
 /// reconcile `QuiescencePending` delayed promotion or lost host replies cleanly (`Board A F2`).
@@ -215,6 +216,10 @@ pub struct SessionArbiter {
     pending_handoff: Option<PendingHandoff>,
     handoff_outcomes: HashMap<Uuid, HostHandoffOutcome>,
     handoff_outcome_order: VecDeque<Uuid>,
+    /// Bounded tombstone ring (`512` entries) recording every cancelled `handoff_id` so a
+    /// delayed or raced commit submission for a cancelled handoff is ALWAYS rejected (`Board A F7`).
+    cancelled_handoff_tombstones: HashSet<Uuid>,
+    cancelled_handoff_tombstone_order: VecDeque<Uuid>,
     quiesce_state: QuiesceState,
     in_flight_os_write: Option<InFlightOsWrite>,
     /// Exact OS-verified `written_offset` keyed by `input_stream_id` (`I5`).
@@ -257,6 +262,8 @@ impl SessionArbiter {
             pending_handoff: None,
             handoff_outcomes: HashMap::new(),
             handoff_outcome_order: VecDeque::new(),
+            cancelled_handoff_tombstones: HashSet::new(),
+            cancelled_handoff_tombstone_order: VecDeque::new(),
             quiesce_state: QuiesceState::Idle,
             in_flight_os_write: None,
             stream_written_offsets: HashMap::new(),
@@ -814,6 +821,17 @@ impl SessionArbiter {
             );
             return (out, Vec::new());
         }
+        // Reject delayed/raced commit submission for an already-cancelled `handoff_id` (`Board A F7`)!
+        if self.cancelled_handoff_tombstones.contains(&handoff_id) {
+            let reason = "handoff_cancelled_tombstone".to_string();
+            self.record_handoff_outcome(
+                handoff_id,
+                HostHandoffOutcome::Rejected {
+                    reason: reason.clone(),
+                },
+            );
+            return (ControlOutcome::Conflict { detail: reason }, Vec::new());
+        }
         // Idempotent replay of an already-tracked `handoff_id` (e.g. lost host reply!).
         if let Some(existing) = self.handoff_outcomes.get(&handoff_id).cloned() {
             return match existing {
@@ -922,6 +940,9 @@ impl SessionArbiter {
     /// Actively cancel a pending handoff or revoke a lease promoted for `handoff_id`
     /// (called on account transition / epoch disposal so a host NEVER promotes or retains
     /// a disposed account's handoff grant — `Board A F7`).
+    ///
+    /// ALWAYS records `handoff_id` in the bounded `cancelled_handoff_tombstones` set so
+    /// even a delayed/raced commit arriving later is deterministically rejected!
     pub fn cancel_handoff_transaction(
         &mut self,
         handoff_id: Uuid,
@@ -929,6 +950,7 @@ impl SessionArbiter {
         now_ms: u64,
     ) -> (bool, Vec<ArbiterEffect>) {
         let _ = self.expire_timeouts(now_ms);
+        self.record_cancelled_handoff_tombstone(handoff_id);
         let mut effects = Vec::new();
         let mut affected = false;
 
@@ -973,7 +995,100 @@ impl SessionArbiter {
             affected = true;
         }
 
+        self.record_handoff_outcome(
+            handoff_id,
+            HostHandoffOutcome::Rejected {
+                reason: reason.to_string(),
+            },
+        );
+
         (affected, effects)
+    }
+
+    pub fn is_handoff_cancelled(&self, handoff_id: Uuid) -> bool {
+        self.cancelled_handoff_tombstones.contains(&handoff_id)
+    }
+
+    fn record_cancelled_handoff_tombstone(&mut self, handoff_id: Uuid) {
+        if self.cancelled_handoff_tombstones.insert(handoff_id) {
+            while self.cancelled_handoff_tombstone_order.len() >= MAX_CANCELLED_HANDOFF_TOMBSTONES {
+                if let Some(oldest) = self.cancelled_handoff_tombstone_order.pop_front() {
+                    self.cancelled_handoff_tombstones.remove(&oldest);
+                }
+            }
+            self.cancelled_handoff_tombstone_order.push_back(handoff_id);
+        }
+    }
+
+    /// Cancel an abandoned [`QuiesceState::Pending`] promotion when its owning stream or
+    /// IPC connection closes before promotion completes — OR, if it already promoted in
+    /// the microsecond race, immediately disconnect/vacate that exact binding so closing
+    /// during delayed promotion NEVER leaves an orphan writer seat (`Board A F13`)!
+    pub fn cancel_pending_quiescence_grant(
+        &mut self,
+        writer_gen: u64,
+        binding_gen: u64,
+        binding_id: Option<Uuid>,
+        handoff_id: Option<Uuid>,
+        now_ms: u64,
+    ) -> bool {
+        if let QuiesceState::Pending(ref p) = self.quiesce_state {
+            let matches_gen = p.writer_gen == writer_gen && p.binding_gen == binding_gen;
+            let matches_bid = binding_id.is_none_or(|bid| p.binding_id == bid);
+            let matches_hid = handoff_id.is_none_or(|hid| p.handoff_id == Some(hid));
+            if matches_gen && matches_bid && matches_hid {
+                let pending = match std::mem::replace(&mut self.quiesce_state, QuiesceState::Idle) {
+                    QuiesceState::Pending(grant) => grant,
+                    QuiesceState::Idle => unreachable!(),
+                };
+                if let Some(hid) = pending.handoff_id {
+                    self.record_handoff_outcome(
+                        hid,
+                        HostHandoffOutcome::Rejected {
+                            reason: "quiescence_grant_abandoned".into(),
+                        },
+                    );
+                }
+                if pending.is_reconnect_promotion
+                    && let Some(ref mut active) = self.active_writer
+                    && active.active_binding.is_none()
+                    && active.disconnected_grace_until_ms.is_none()
+                {
+                    active.disconnected_grace_until_ms =
+                        Some(now_ms.saturating_add(self.writer_idle_grace_ms));
+                }
+                return true;
+            }
+        }
+
+        // Microsecond race: the grant already promoted right before cancellation arrived.
+        // Disconnect that exact matching binding (NEVER touching any newer writer/binding!).
+        let matched_active = if let Some(ref mut active) = self.active_writer
+            && active.writer_gen == writer_gen
+            && active.active_binding.as_ref().is_some_and(|b| {
+                b.binding_gen == binding_gen && binding_id.is_none_or(|bid| b.binding_id == bid)
+            }) {
+            active.active_binding = None;
+            active.disconnected_grace_until_ms =
+                Some(now_ms.saturating_add(self.writer_idle_grace_ms));
+            active.last_activity_ms = now_ms;
+            true
+        } else {
+            false
+        };
+        if matched_active {
+            if let Some(hid) = handoff_id {
+                self.record_handoff_outcome(
+                    hid,
+                    HostHandoffOutcome::Rejected {
+                        reason: "quiescence_grant_abandoned".into(),
+                    },
+                );
+            }
+            return true;
+        }
+
+        false
     }
 
     fn record_handoff_outcome(&mut self, handoff_id: Uuid, outcome: HostHandoffOutcome) {
@@ -2610,6 +2725,133 @@ mod tests {
         assert!(
             report.promoted.is_none(),
             "cancelled handoff must NEVER promote after OS write completes"
+        );
+        assert!(arb.active_writer().is_none());
+    }
+
+    #[test]
+    fn cancelled_handoff_tombstone_rejects_delayed_commit_submission() {
+        let key = test_key();
+        let mut arb = SessionArbiter::new(key, 80, 24);
+        let t0 = 2_000_000u64;
+
+        let (out, _) = arb.handle_control(
+            &ctrl_req(
+                key,
+                Uuid::new_v4(),
+                t0,
+                t0 + 60_000,
+                SessionControlIntent::Attach { quiesce_wait_ms: 0 },
+            ),
+            caller("alice", "desktop"),
+            t0,
+        );
+        let lease = match out {
+            ControlOutcome::Granted { lease } => lease,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+
+        // Account transition cancels `hid` BEFORE the raced/delayed commit reaches the host!
+        let hid = Uuid::new_v4();
+        let rbid = Uuid::new_v4();
+        let _ = arb.cancel_handoff_transaction(hid, "account_epoch_changed", t0 + 10);
+        assert!(arb.is_handoff_cancelled(hid));
+
+        // Delayed commit submission for cancelled `hid` MUST be rejected by tombstone!
+        let (commit_out, effects) = arb.commit_handoff_transaction(
+            hid,
+            lease.writer_gen,
+            rbid,
+            caller("alice", "native"),
+            t0 + 20,
+        );
+        assert!(
+            matches!(commit_out, ControlOutcome::Conflict { .. }),
+            "delayed commit for tombstoned handoff_id must be rejected; got {commit_out:?}"
+        );
+        assert!(effects.is_empty());
+        // Incumbent lease remains undisturbed!
+        assert_eq!(
+            arb.active_writer().map(|w| w.writer_gen),
+            Some(lease.writer_gen)
+        );
+    }
+
+    #[test]
+    fn cancel_pending_quiescence_grant_prevents_orphan_writer_seat_after_write_completes() {
+        let key = test_key();
+        let mut arb = SessionArbiter::new(key, 80, 24);
+        let t0 = 3_000_000u64;
+
+        // Incumbent writer attaches, starts an in-flight OS write, then detaches so a new
+        // Attach parks in QuiescencePending behind the in-flight OS write.
+        let (out, _) = arb.handle_control(
+            &ctrl_req(
+                key,
+                Uuid::new_v4(),
+                t0,
+                t0 + 60_000,
+                SessionControlIntent::Attach { quiesce_wait_ms: 0 },
+            ),
+            caller("alice", "old"),
+            t0,
+        );
+        let old_lease = match out {
+            ControlOutcome::Granted { lease } => lease,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        assert!(matches!(
+            arb.accept_input(&input_frame(key, &old_lease, 0, b"slow"), t0 + 5),
+            InputAcceptOutcome::WriteFresh { .. }
+        ));
+        let (det_out, _) = arb.handle_control(
+            &ctrl_req(
+                key,
+                Uuid::new_v4(),
+                t0 + 10,
+                t0 + 60_000,
+                SessionControlIntent::Detach {
+                    writer_gen: old_lease.writer_gen,
+                    binding_gen: old_lease.binding_gen,
+                    binding_id: old_lease.binding_id,
+                },
+            ),
+            caller("alice", "old"),
+            t0 + 10,
+        );
+        assert_eq!(det_out, ControlOutcome::Ok);
+
+        // Stream B attaches while OS write is still in flight -> parks in QuiescencePending!
+        let (att_b, _) = arb.handle_control(
+            &ctrl_req(
+                key,
+                Uuid::new_v4(),
+                t0 + 15,
+                t0 + 60_000,
+                SessionControlIntent::Attach { quiesce_wait_ms: 0 },
+            ),
+            caller("alice", "stream-b"),
+            t0 + 15,
+        );
+        let (wg, bg) = match att_b {
+            ControlOutcome::QuiescencePending {
+                writer_gen,
+                binding_gen,
+                ..
+            } => (writer_gen, binding_gen),
+            other => panic!("expected QuiescencePending, got {other:?}"),
+        };
+        assert!(arb.is_quiescence_pending());
+
+        // Stream B closes BEFORE OS write completes -> cancel pending quiescence grant (`Board A F13`)!
+        assert!(arb.cancel_pending_quiescence_grant(wg, bg, None, None, t0 + 20));
+        assert!(!arb.is_quiescence_pending());
+
+        // OS write completes -> MUST NOT leave an orphan writer seat!
+        let report = arb.on_os_write_progress(4, true, t0 + 25);
+        assert!(
+            report.promoted.is_none(),
+            "abandoned QuiescencePending attach must NEVER promote an orphan writer"
         );
         assert!(arb.active_writer().is_none());
     }

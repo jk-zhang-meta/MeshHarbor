@@ -1491,11 +1491,20 @@ impl ExecJobsDao {
             return Ok(AttemptDispatchGate::Superseded);
         }
 
+        // Board B #3: Evaluate live post-lock PostgreSQL `clock_timestamp()`
+        // AFTER acquiring `FOR UPDATE` row locks on `exec_jobs`, `exec_job_runs`,
+        // and `exec_job_attempts` so a stale caller-captured `now` can NEVER
+        // admit an expired lease after waiting on DB locks!
+        let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
         if let Some(expected_owner) = expected_lease_owner {
             let lease_valid = attempt.finished_at.is_none()
                 && run.status == ExecRunStatus::Dispatching
                 && attempt.lease_owner.as_deref() == Some(expected_owner)
-                && attempt.lease_expires_at.is_some_and(|exp| exp > now);
+                && attempt.lease_expires_at.is_some_and(|exp| exp > db_now);
             if !lease_valid {
                 tx.commit().await.map_err(map_pg_err)?;
                 return Ok(AttemptDispatchGate::LeaseLost);
@@ -1515,7 +1524,7 @@ impl ExecJobsDao {
             )
             .bind(tenant_id)
             .bind(attempt_id)
-            .bind(now)
+            .bind(db_now)
             .fetch_one(&mut *tx)
             .await
             .map_err(map_pg_err)?;
@@ -1528,13 +1537,13 @@ impl ExecJobsDao {
             )
             .bind(run.run_id)
             .bind(attempt_id)
-            .bind(now)
+            .bind(db_now)
             .fetch_one(&mut *tx)
             .await
             .map_err(map_pg_err)?;
 
             Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
-            Self::refresh_job_finished_tx(&mut tx, tenant_id, attempt.job_id, now).await?;
+            Self::refresh_job_finished_tx(&mut tx, tenant_id, attempt.job_id, db_now).await?;
             tx.commit().await.map_err(map_pg_err)?;
 
             return Ok(AttemptDispatchGate::CancelledBeforeStart {
@@ -1557,6 +1566,12 @@ impl ExecJobsDao {
             .await
             .map_err(map_pg_err)?;
 
+            let secret_db_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+            let secret_eval_now = secret_db_now.max(now);
+
             let secret_available = match &secret_row {
                 Some(row) => {
                     let expires_at: DateTime<Utc> =
@@ -1566,8 +1581,8 @@ impl ExecJobsDao {
                     let ciphertext: Vec<u8> = row.try_get("ciphertext").map_err(map_pg_err)?;
                     !consumed_or_zeroized
                         && !ciphertext.is_empty()
-                        && expires_at > now
-                        && attempt.redelivery_expires_at > now
+                        && expires_at > secret_eval_now
+                        && attempt.redelivery_expires_at > secret_eval_now
                 }
                 None => false,
             };
@@ -1584,7 +1599,7 @@ impl ExecJobsDao {
                 )
                 .bind(tenant_id)
                 .bind(attempt_id)
-                .bind(now)
+                .bind(secret_eval_now)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_pg_err)?;
@@ -1597,13 +1612,14 @@ impl ExecJobsDao {
                 )
                 .bind(run.run_id)
                 .bind(attempt_id)
-                .bind(now)
+                .bind(secret_eval_now)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_pg_err)?;
 
                 Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
-                Self::refresh_job_finished_tx(&mut tx, tenant_id, attempt.job_id, now).await?;
+                Self::refresh_job_finished_tx(&mut tx, tenant_id, attempt.job_id, secret_eval_now)
+                    .await?;
                 tx.commit().await.map_err(map_pg_err)?;
 
                 return Ok(AttemptDispatchGate::SecretExpired {
@@ -1636,7 +1652,7 @@ impl ExecJobsDao {
             )
             .bind(tenant_id)
             .bind(attempt_id)
-            .bind(now)
+            .bind(db_now)
             .fetch_one(&mut *tx)
             .await
             .map_err(map_pg_err)?
@@ -1653,7 +1669,7 @@ impl ExecJobsDao {
         .bind(run.run_id)
         .bind(attempt_id)
         .bind(next_status.as_str())
-        .bind(now)
+        .bind(db_now)
         .fetch_one(&mut *tx)
         .await
         .map_err(map_pg_err)?;
@@ -1669,8 +1685,9 @@ impl ExecJobsDao {
     }
 
     /// Conditionally mark a run `running` (`WHERE active_attempt_id = $attempt_id`)
-    /// fenced by lease ownership & unexpired TTL (Board B #3) following canonical
-    /// lock order: `exec_jobs` -> `exec_job_runs` -> `exec_job_attempts`.
+    /// fenced by lease ownership & live post-lock PostgreSQL `clock_timestamp()`
+    /// expiry (Board B #3) following canonical lock order:
+    /// `exec_jobs` -> `exec_job_runs` -> `exec_job_attempts`.
     ///
     /// Returns `Ok(true)` ONLY when the caller exclusively owns the valid unexpired
     /// lease (or when `expected_lease_owner` is `None` and the attempt is unleased)
@@ -1681,7 +1698,7 @@ impl ExecJobsDao {
         run_id: Uuid,
         attempt_id: Uuid,
         expected_lease_owner: Option<&str>,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<bool, ExecJobsError> {
         let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
         let job_id: Option<Uuid> = sqlx::query_scalar(
@@ -1724,20 +1741,37 @@ impl ExecJobsDao {
             return Ok(false);
         }
 
-        // Fence on attempt ownership, unexpired lease, unfinished, and non-tombstoned state.
+        // Lock `exec_job_attempts` explicitly before evaluating `clock_timestamp()`
+        // so live wall-clock expiry is strictly checked AFTER all lock waits.
+        let locked_att = sqlx::query_scalar::<_, Uuid>(
+            "SELECT attempt_id FROM exec_job_attempts \
+             WHERE tenant_id = $1 AND attempt_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        if locked_att.is_none() {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(false);
+        }
+
+        // Fence on attempt ownership, live PG `clock_timestamp()` lease expiry,
+        // unfinished, and non-tombstoned state.
         let att_res = if let Some(owner) = expected_lease_owner {
             sqlx::query(
                 "UPDATE exec_job_attempts \
-                 SET started_at = COALESCE(started_at, $3) \
+                 SET started_at = COALESCE(started_at, clock_timestamp()) \
                  WHERE tenant_id = $1 AND attempt_id = $2 \
                    AND finished_at IS NULL \
                    AND NOT cancel_tombstone \
-                   AND lease_owner = $4 \
-                   AND lease_expires_at > $3",
+                   AND lease_owner = $3 \
+                   AND lease_expires_at > clock_timestamp()",
             )
             .bind(tenant_id)
             .bind(attempt_id)
-            .bind(now)
             .bind(owner)
             .execute(&mut *tx)
             .await
@@ -1745,7 +1779,7 @@ impl ExecJobsDao {
         } else {
             sqlx::query(
                 "UPDATE exec_job_attempts \
-                 SET started_at = COALESCE(started_at, $3) \
+                 SET started_at = COALESCE(started_at, clock_timestamp()) \
                  WHERE tenant_id = $1 AND attempt_id = $2 \
                    AND finished_at IS NULL \
                    AND NOT cancel_tombstone \
@@ -1753,7 +1787,6 @@ impl ExecJobsDao {
             )
             .bind(tenant_id)
             .bind(attempt_id)
-            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(map_pg_err)?
@@ -1766,14 +1799,13 @@ impl ExecJobsDao {
 
         let res = sqlx::query(
             "UPDATE exec_job_runs \
-             SET status = 'running', updated_at = $4 \
+             SET status = 'running', updated_at = clock_timestamp() \
              WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $3 \
                AND status IN ('queued', 'dispatching')",
         )
         .bind(tenant_id)
         .bind(run_id)
         .bind(attempt_id)
-        .bind(now)
         .execute(&mut *tx)
         .await
         .map_err(map_pg_err)?;
@@ -1783,14 +1815,15 @@ impl ExecJobsDao {
     }
 
     /// Conditionally mark a run `unreachable` (offline target kept explicitly visible),
-    /// fenced by lease ownership & unexpired TTL when `expected_lease_owner` is `Some`.
+    /// fenced by lease ownership & live post-lock PostgreSQL `clock_timestamp()` TTL
+    /// when `expected_lease_owner` is `Some`.
     pub async fn mark_run_unreachable(
         &self,
         tenant_id: ObjectId,
         run_id: Uuid,
         attempt_id: Uuid,
         expected_lease_owner: Option<&str>,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<bool, ExecJobsError> {
         let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
         let job_id: Option<Uuid> = sqlx::query_scalar(
@@ -1828,6 +1861,21 @@ impl ExecJobsDao {
             None => matches!(run_status.as_str(), "queued" | "dispatching"),
         };
         if active_aid != attempt_id || !valid_status {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(false);
+        }
+
+        let locked_att = sqlx::query_scalar::<_, Uuid>(
+            "SELECT attempt_id FROM exec_job_attempts \
+             WHERE tenant_id = $1 AND attempt_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        if locked_att.is_none() {
             tx.commit().await.map_err(map_pg_err)?;
             return Ok(false);
         }
@@ -1840,12 +1888,11 @@ impl ExecJobsDao {
                    AND finished_at IS NULL \
                    AND NOT cancel_tombstone \
                    AND lease_owner = $3 \
-                   AND lease_expires_at > $4",
+                   AND lease_expires_at > clock_timestamp()",
             )
             .bind(tenant_id)
             .bind(attempt_id)
             .bind(owner)
-            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(map_pg_err)?
@@ -1855,8 +1902,7 @@ impl ExecJobsDao {
                  WHERE tenant_id = $1 AND attempt_id = $2 \
                    AND finished_at IS NULL \
                    AND NOT cancel_tombstone \
-                   AND lease_owner IS NULL \
-                 FOR UPDATE",
+                   AND lease_owner IS NULL",
             )
             .bind(tenant_id)
             .bind(attempt_id)
@@ -1869,6 +1915,11 @@ impl ExecJobsDao {
             return Ok(false);
         }
 
+        let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
         let updated: Option<Uuid> = sqlx::query_scalar(
             "UPDATE exec_job_runs \
              SET status = 'unreachable', updated_at = $4 \
@@ -1878,27 +1929,28 @@ impl ExecJobsDao {
         .bind(tenant_id)
         .bind(run_id)
         .bind(attempt_id)
-        .bind(now)
+        .bind(db_now)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_pg_err)?;
 
         if updated.is_some() {
-            Self::refresh_job_finished_tx(&mut tx, tenant_id, jid, now).await?;
+            Self::refresh_job_finished_tx(&mut tx, tenant_id, jid, db_now).await?;
         }
         tx.commit().await.map_err(map_pg_err)?;
         Ok(updated.is_some())
     }
 
     /// Conditionally mark a run `skipped` (e.g., `fail_fast` triggered before dispatch),
-    /// fenced by lease ownership & unexpired TTL when `expected_lease_owner` is `Some`.
+    /// fenced by lease ownership & live post-lock PostgreSQL `clock_timestamp()` TTL
+    /// when `expected_lease_owner` is `Some`.
     pub async fn mark_run_skipped(
         &self,
         tenant_id: ObjectId,
         run_id: Uuid,
         attempt_id: Uuid,
         expected_lease_owner: Option<&str>,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<bool, ExecJobsError> {
         let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
         let job_id: Option<Uuid> = sqlx::query_scalar(
@@ -1940,6 +1992,21 @@ impl ExecJobsDao {
             return Ok(false);
         }
 
+        let locked_att = sqlx::query_scalar::<_, Uuid>(
+            "SELECT attempt_id FROM exec_job_attempts \
+             WHERE tenant_id = $1 AND attempt_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        if locked_att.is_none() {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(false);
+        }
+
         let att_res = if let Some(owner) = expected_lease_owner {
             sqlx::query(
                 "UPDATE exec_job_attempts \
@@ -1948,16 +2015,15 @@ impl ExecJobsDao {
                      output_drain_status = 'complete', \
                      lease_owner = NULL, \
                      lease_expires_at = NULL, \
-                     finished_at = COALESCE(finished_at, $4) \
+                     finished_at = COALESCE(finished_at, clock_timestamp()) \
                  WHERE tenant_id = $1 AND attempt_id = $2 \
                    AND finished_at IS NULL \
                    AND lease_owner = $3 \
-                   AND lease_expires_at > $4",
+                   AND lease_expires_at > clock_timestamp()",
             )
             .bind(tenant_id)
             .bind(attempt_id)
             .bind(owner)
-            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(map_pg_err)?
@@ -1967,14 +2033,13 @@ impl ExecJobsDao {
                  SET process_outcome = 'cancelled_before_start', \
                      containment_status = 'confirmed_clean', \
                      output_drain_status = 'complete', \
-                     finished_at = COALESCE(finished_at, $3) \
+                     finished_at = COALESCE(finished_at, clock_timestamp()) \
                  WHERE tenant_id = $1 AND attempt_id = $2 \
                    AND finished_at IS NULL \
                    AND lease_owner IS NULL",
             )
             .bind(tenant_id)
             .bind(attempt_id)
-            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(map_pg_err)?
@@ -1983,6 +2048,11 @@ impl ExecJobsDao {
             tx.commit().await.map_err(map_pg_err)?;
             return Ok(false);
         }
+
+        let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
 
         let updated: Option<Uuid> = sqlx::query_scalar(
             "UPDATE exec_job_runs \
@@ -1993,14 +2063,14 @@ impl ExecJobsDao {
         .bind(tenant_id)
         .bind(run_id)
         .bind(attempt_id)
-        .bind(now)
+        .bind(db_now)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_pg_err)?;
 
         if updated.is_some() {
             Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
-            Self::refresh_job_finished_tx(&mut tx, tenant_id, jid, now).await?;
+            Self::refresh_job_finished_tx(&mut tx, tenant_id, jid, db_now).await?;
         }
         tx.commit().await.map_err(map_pg_err)?;
         Ok(updated.is_some())
@@ -2720,10 +2790,10 @@ impl ExecJobsDao {
         limit: i64,
         lease_owner: &str,
         lease_ttl_ms: i64,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<Vec<(ExecJobRow, ExecJobRunRow, ExecJobAttemptRow)>, ExecJobsError> {
         let max_limit = usize::try_from(limit.clamp(1, 200)).unwrap_or(64);
-        let lease_expires_at = now + Duration::milliseconds(lease_ttl_ms.max(5_000));
+        let effective_ttl_ms = lease_ttl_ms.max(5_000) as f64;
 
         let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
 
@@ -2780,6 +2850,14 @@ impl ExecJobsDao {
             .await
             .map_err(map_pg_err)?;
 
+            // Board B #3: Evaluate live post-lock PostgreSQL `clock_timestamp()`
+            // AFTER locking `exec_jobs` and `exec_job_runs` so active lease checks
+            // and new lease expiry timestamps share one authoritative DB clock.
+            let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+
             let mut currently_active = 0usize;
             let mut has_failed = false;
             let mut queued_candidates: Vec<(DateTime<Utc>, Uuid, Uuid)> = Vec::new();
@@ -2805,7 +2883,7 @@ impl ExecJobsDao {
                         if finished_at.is_none()
                             && (started_at.is_some()
                                 || existing_lease_exp.is_none()
-                                || existing_lease_exp > Some(now))
+                                || existing_lease_exp > Some(db_now))
                         {
                             currently_active += 1;
                         }
@@ -2850,7 +2928,7 @@ impl ExecJobsDao {
                     )
                     .bind(job.tenant_id)
                     .bind(*run_id)
-                    .bind(now)
+                    .bind(db_now)
                     .bind(*attempt_id)
                     .execute(&mut *tx)
                     .await
@@ -2868,14 +2946,14 @@ impl ExecJobsDao {
                     )
                     .bind(job.tenant_id)
                     .bind(*attempt_id)
-                    .bind(now)
+                    .bind(db_now)
                     .execute(&mut *tx)
                     .await
                     .map_err(map_pg_err)?;
 
                     Self::zeroize_secret_tx(&mut tx, job.tenant_id, *attempt_id).await?;
                 }
-                let _ = Self::refresh_job_finished_tx(&mut tx, job.tenant_id, job.job_id, now)
+                let _ = Self::refresh_job_finished_tx(&mut tx, job.tenant_id, job.job_id, db_now)
                     .await?;
                 continue;
             }
@@ -2914,13 +2992,12 @@ impl ExecJobsDao {
             for (_, attempt_id, run_id) in chosen {
                 let updated_run_pg = sqlx::query(
                     "UPDATE exec_job_runs \
-                     SET status = 'dispatching', updated_at = $3 \
-                     WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $4 AND status = 'queued' \
+                     SET status = 'dispatching', updated_at = clock_timestamp() \
+                     WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $3 AND status = 'queued' \
                      RETURNING *",
                 )
                 .bind(job.tenant_id)
                 .bind(*run_id)
-                .bind(now)
                 .bind(*attempt_id)
                 .fetch_optional(&mut *tx)
                 .await
@@ -2932,14 +3009,15 @@ impl ExecJobsDao {
 
                 let attempt_pg = sqlx::query(
                     "UPDATE exec_job_attempts \
-                     SET lease_owner = $3, lease_expires_at = $4 \
+                     SET lease_owner = $3, \
+                         lease_expires_at = clock_timestamp() + ($4 * interval '1 millisecond') \
                      WHERE tenant_id = $1 AND attempt_id = $2 \
                      RETURNING *",
                 )
                 .bind(job.tenant_id)
                 .bind(*attempt_id)
                 .bind(lease_owner)
-                .bind(lease_expires_at)
+                .bind(effective_ttl_ms)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_pg_err)?;
@@ -2955,14 +3033,15 @@ impl ExecJobsDao {
     /// Renew an active worker's ownership lease on an unfinished attempt so
     /// reconciliation never reclaims or double-claims a live running task.
     /// Strictly follows canonical lock order:
-    /// `exec_jobs` -> `exec_job_runs` -> `exec_job_attempts`.
+    /// `exec_jobs` -> `exec_job_runs` -> `exec_job_attempts`, and evaluates
+    /// live post-lock PostgreSQL `clock_timestamp()` (Board B #3).
     pub async fn renew_attempt_lease(
         &self,
         tenant_id: ObjectId,
         attempt_id: Uuid,
         lease_owner: &str,
         extend_ms: i64,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<bool, ExecJobsError> {
         let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
 
@@ -2994,24 +3073,38 @@ impl ExecJobsDao {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_pg_err)?;
+        let locked_att = sqlx::query_scalar::<_, Uuid>(
+            "SELECT attempt_id FROM exec_job_attempts \
+             WHERE tenant_id = $1 AND attempt_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        if locked_att.is_none() {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(false);
+        }
 
-        let next_expiry = now + Duration::milliseconds(extend_ms.max(5_000));
-        // Unstarted claims (`started_at IS NULL`) whose lease already expired can
-        // NEVER be resurrected (Board B #3), because `claim_pending_outbox_attempts_with_lease`
+        let effective_extend_ms = extend_ms.max(5_000) as f64;
+        // Unstarted claims (`started_at IS NULL`) whose lease already expired
+        // against live post-lock PostgreSQL `clock_timestamp()` can NEVER be
+        // resurrected (Board B #3), because `claim_pending_outbox_attempts_with_lease`
         // may already have admitted another target into the released parallelism slot.
         let att_res = sqlx::query(
             "UPDATE exec_job_attempts \
-             SET lease_expires_at = $4 \
+             SET lease_expires_at = clock_timestamp() + ($4 * interval '1 millisecond') \
              WHERE tenant_id = $1 AND attempt_id = $2 \
                AND finished_at IS NULL \
                AND lease_owner = $3 \
-               AND (started_at IS NOT NULL OR lease_expires_at > $5)",
+               AND (started_at IS NOT NULL OR lease_expires_at > clock_timestamp())",
         )
         .bind(tenant_id)
         .bind(attempt_id)
         .bind(lease_owner)
-        .bind(next_expiry)
-        .bind(now)
+        .bind(effective_extend_ms)
         .execute(&mut *tx)
         .await
         .map_err(map_pg_err)?;
@@ -3019,14 +3112,13 @@ impl ExecJobsDao {
         if att_res.rows_affected() > 0 {
             sqlx::query(
                 "UPDATE exec_job_runs \
-                 SET updated_at = $4 \
+                 SET updated_at = clock_timestamp() \
                  WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $3 \
                    AND status IN ('dispatching', 'running', 'cancel_requested')",
             )
             .bind(tenant_id)
             .bind(run_id)
             .bind(attempt_id)
-            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(map_pg_err)?;
@@ -3985,14 +4077,14 @@ mod tests {
             .unwrap();
         assert!(second.is_empty(), "must never exceed parallelism=1 across workers");
 
-        // 3. Renew lease at t+45s (extending to t+105s) -> reconciliation at t+75s MUST NOT reclaim!
+        // 3. Renew lease extending to `clock_timestamp() + 120s` -> reconciliation at t+75s MUST NOT reclaim!
         let renewed = dao
-            .renew_attempt_lease(tenant, att1, "worker-a", 60_000, now + Duration::seconds(45))
+            .renew_attempt_lease(tenant, att1, "worker-a", 120_000, now + Duration::seconds(45))
             .await
             .unwrap();
         assert!(renewed, "live lease owner renewal must succeed");
         let wrong_owner = dao
-            .renew_attempt_lease(tenant, att1, "worker-intruder", 60_000, now + Duration::seconds(50))
+            .renew_attempt_lease(tenant, att1, "worker-intruder", 120_000, now + Duration::seconds(50))
             .await
             .unwrap();
         assert!(!wrong_owner, "mismatched lease owner must not renew");
@@ -4262,9 +4354,19 @@ mod tests {
         assert_eq!(batch_a.len(), 1);
         let (_, run_a, att_a) = &batch_a[0];
 
-        // 2. Simulate >60s preparation stall (`t + 65s`): Worker B claims target 2
-        //    into the released parallelism=1 slot!
+        // 2. Simulate >60s preparation stall by expiring `att_a`'s lease in PG against
+        //    live `clock_timestamp()`: Worker B claims target 2 into the released slot!
         let after_expiry = now + Duration::seconds(65);
+        sqlx::query(
+            "UPDATE exec_job_attempts \
+             SET lease_expires_at = clock_timestamp() - interval '5 seconds' \
+             WHERE attempt_id = $1",
+        )
+        .bind(att_a.attempt_id)
+        .execute(env.db.pool())
+        .await
+        .unwrap();
+
         let batch_b = dao
             .claim_pending_outbox_attempts_with_lease(8, "worker-b", 60_000, after_expiry)
             .await
@@ -4272,11 +4374,12 @@ mod tests {
         assert_eq!(batch_b.len(), 1);
         assert_ne!(batch_b[0].2.attempt_id, att_a.attempt_id);
 
-        // 3. Stale Worker A MUST NOT be able to resurrect its expired unstarted lease,
-        //    MUST receive `LeaseLost` from `prepare_attempt_for_dispatch_with_lease`,
-        //    and MUST receive `Ok(false)` from `mark_run_running`!
+        // 3. Stale Worker A (even passing its pre-expiry `now`!) MUST NOT be able to
+        //    resurrect its expired unstarted lease, MUST receive `LeaseLost` from
+        //    `prepare_attempt_for_dispatch_with_lease`, and MUST receive `Ok(false)`
+        //    from `mark_run_running`!
         assert!(
-            !dao.renew_attempt_lease(tenant, att_a.attempt_id, "worker-a", 60_000, after_expiry)
+            !dao.renew_attempt_lease(tenant, att_a.attempt_id, "worker-a", 60_000, now)
                 .await
                 .unwrap(),
             "expired unstarted claim MUST NOT resurrect its lease"
@@ -4288,7 +4391,7 @@ mod tests {
                 &cipher,
                 Some("worker-a"),
                 false,
-                after_expiry,
+                now,
             )
             .await
             .unwrap();
@@ -4297,15 +4400,9 @@ mod tests {
             "expired worker preparation MUST fail closed with LeaseLost"
         );
         assert!(
-            !dao.mark_run_running(
-                tenant,
-                run_a.run_id,
-                att_a.attempt_id,
-                Some("worker-a"),
-                after_expiry,
-            )
-            .await
-            .unwrap(),
+            !dao.mark_run_running(tenant, run_a.run_id, att_a.attempt_id, Some("worker-a"), now)
+                .await
+                .unwrap(),
             "expired worker MUST NOT transition run to running"
         );
 
@@ -4543,5 +4640,176 @@ mod tests {
         let final_detail = dao.get_job_detail(tenant, job_id).await.unwrap();
         assert_eq!(final_detail.counts.succeeded, 2);
         assert_eq!(final_detail.counts.unknown, 0);
+    }
+
+    /// Board B #3: A worker entering `mark_run_running`, `renew_attempt_lease`,
+    /// or `prepare_attempt_for_dispatch_with_lease` BEFORE lease expiry with a
+    /// pre-lock Rust timestamp that blocks on a `FOR UPDATE` row lock until
+    /// AFTER `lease_expires_at` passes MUST be rejected cleanly via live
+    /// post-lock PostgreSQL `clock_timestamp()` (NOT `NOW()` or caller `$now`)!
+    #[tokio::test]
+    async fn pg_lock_wait_past_lease_expiry_rejects_admission_and_renewal_via_clock_timestamp() {
+        let Some(env) = IsolatedExecDaoPg::connect().await else {
+            eprintln!("MESHHARBOR_PHASE4_PG_URL unset — skipping PG clock_timestamp lock-wait test");
+            return;
+        };
+        let dao = ExecJobsDao::new(&env.db);
+        let cipher = ExecSecretCipher::derive_from_server_secret("board-b3-clock-kek");
+        let tenant = ObjectId::new();
+        let user = ObjectId::new();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis() as u64;
+
+        let CreateJobOutcome::Created(detail) = dao
+            .create_job_with_outbox(
+                &CreateJobInput {
+                    tenant_id: tenant,
+                    created_by_user_id: user,
+                    request_id: Uuid::new_v4(),
+                    request_digest: [75u8; 32],
+                    issued_at_unix_ms: now_ms,
+                    expires_at_unix_ms: now_ms + 3_600_000,
+                    target_selector: "lock-wait-race".into(),
+                    snippet_id: None,
+                    snippet_version: None,
+                    execution_mode: ExecExecutionMode::ShellTyped,
+                    command_display: "echo lockwait".into(),
+                    frozen_spec_json: serde_json::json!({}),
+                    public_params_json: serde_json::json!({}),
+                    shell: "bash".into(),
+                    timeout_secs: 60,
+                    parallelism: 1,
+                    fail_fast: false,
+                    runs: vec![
+                        CreateJobRunSeed {
+                            agent_id: ObjectId::new(),
+                            agent_name: "lock-a".into(),
+                            dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                            initial_status: ExecRunStatus::Queued,
+                        },
+                        CreateJobRunSeed {
+                            agent_id: ObjectId::new(),
+                            agent_name: "lock-b".into(),
+                            dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                            initial_status: ExecRunStatus::Queued,
+                        },
+                    ],
+                    secret_params: BTreeMap::new(),
+                    secret_ttl_ms: None,
+                    now,
+                },
+                &cipher,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        let job_id = detail.job.job_id;
+
+        // 1. Worker A claims target 1, and we shorten its lease to 300ms from live PG clock.
+        let batch_a = dao
+            .claim_pending_outbox_attempts_with_lease(4, "worker-a", 60_000, now)
+            .await
+            .unwrap();
+        assert_eq!(batch_a.len(), 1);
+        let run_a_id = batch_a[0].1.run_id;
+        let att_a_id = batch_a[0].2.attempt_id;
+
+        sqlx::query(
+            "UPDATE exec_job_attempts \
+             SET lease_expires_at = clock_timestamp() + interval '300 milliseconds' \
+             WHERE attempt_id = $1",
+        )
+        .bind(att_a_id)
+        .execute(env.db.pool())
+        .await
+        .unwrap();
+
+        // Capture a pre-lock timestamp strictly BEFORE `lease_expires_at`.
+        let pre_lock_now = Utc::now() - Duration::seconds(2);
+
+        // 2. Hold `exec_jobs FOR UPDATE` in a separate transaction so Worker A's
+        //    admission, renewal, and dispatch-preparation transactions ALL begin
+        //    and block BEFORE `lease_expires_at`, then unblock AFTER expiry!
+        let mut blocker_tx = env.db.pool().begin().await.unwrap();
+        let locked_job: Uuid = sqlx::query_scalar(
+            "SELECT job_id FROM exec_jobs WHERE tenant_id = $1 AND job_id = $2 FOR UPDATE",
+        )
+        .bind(tenant)
+        .bind(job_id)
+        .fetch_one(&mut *blocker_tx)
+        .await
+        .unwrap();
+        assert_eq!(locked_job, job_id);
+
+        let dao_run = dao.clone();
+        let h_running = tokio::spawn(async move {
+            dao_run
+                .mark_run_running(tenant, run_a_id, att_a_id, Some("worker-a"), pre_lock_now)
+                .await
+        });
+        let dao_renew = dao.clone();
+        let h_renew = tokio::spawn(async move {
+            dao_renew
+                .renew_attempt_lease(tenant, att_a_id, "worker-a", 60_000, pre_lock_now)
+                .await
+        });
+        let dao_prep = dao.clone();
+        let cipher_prep = cipher.clone();
+        let h_prep = tokio::spawn(async move {
+            dao_prep
+                .prepare_attempt_for_dispatch_with_lease(
+                    tenant,
+                    att_a_id,
+                    &cipher_prep,
+                    Some("worker-a"),
+                    false,
+                    pre_lock_now,
+                )
+                .await
+        });
+
+        // Hold the lock across the 300ms expiry deadline in real PG wall-clock time!
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        blocker_tx.commit().await.unwrap();
+
+        let running_admitted = h_running.await.unwrap().unwrap();
+        let renew_ok = h_renew.await.unwrap().unwrap();
+        let prep_gate = h_prep.await.unwrap().unwrap();
+
+        assert!(
+            !running_admitted,
+            "mark_run_running MUST reject claim expired during lock wait via PG clock_timestamp()"
+        );
+        assert!(
+            !renew_ok,
+            "renew_attempt_lease MUST reject unstarted claim expired during lock wait via PG clock_timestamp()"
+        );
+        assert!(
+            matches!(prep_gate, AttemptDispatchGate::LeaseLost),
+            "prepare_attempt_for_dispatch_with_lease MUST return LeaseLost after lock wait expiry, got {prep_gate:?}"
+        );
+        assert!(
+            !dao.mark_run_unreachable(tenant, run_a_id, att_a_id, Some("worker-a"), pre_lock_now)
+                .await
+                .unwrap(),
+            "mark_run_unreachable MUST reject expired lease even with stale caller timestamp"
+        );
+        assert!(
+            !dao.mark_run_skipped(tenant, run_a_id, att_a_id, Some("worker-a"), pre_lock_now)
+                .await
+                .unwrap(),
+            "mark_run_skipped MUST reject expired lease even with stale caller timestamp"
+        );
+
+        // Worker B calling `claim_pending_outbox_attempts_with_lease` (even with stale
+        // `pre_lock_now`) evaluates live PG `clock_timestamp()` and cleanly claims target 2!
+        let batch_b = dao
+            .claim_pending_outbox_attempts_with_lease(4, "worker-b", 60_000, pre_lock_now)
+            .await
+            .unwrap();
+        assert_eq!(batch_b.len(), 1);
+        assert_ne!(batch_b[0].2.attempt_id, att_a_id);
     }
 }

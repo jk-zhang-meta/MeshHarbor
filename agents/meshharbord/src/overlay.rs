@@ -978,6 +978,57 @@ struct RuntimeSlot {
     session_transport: Option<crate::ssh_persist::session_transport::SessionTransportRuntime>,
 }
 
+/// Build the server-authenticated remote SSH/session peer authorization table from an
+/// authoritative server-delivered netmap snapshot (`Board A N4`).
+///
+/// Enforces:
+/// - Receive-only containment (`self_receive_only == true`) yields ZERO authorized peers.
+/// - Only peers with a server-assigned `agent_id` are included.
+/// - `ssh_allowed` requires `peer.reachable && !peer.reply_only_peer` AND either no
+///   compiled ACL restrictions (`ingress_rules: None`) or at least one unexpired rule
+///   permitting UDP port `SESSION_QUIC_UDP_PORT` (`19094`).
+#[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+pub(crate) fn build_authorized_remote_peers(
+    tenant_id: meshharbor_id::ObjectId,
+    self_receive_only: bool,
+    peers: &[meshharbor_remote_control::signaling::NetmapPeer],
+    now_ms: u64,
+) -> Vec<crate::ssh_persist::local_stream::AuthorizedRemotePeer> {
+    use crate::ssh_persist::local_stream::{
+        AuthorizedRemotePeer, canonical_remote_peer_principal,
+    };
+    use meshharbor_remote_control::models::ProtocolKind;
+    use tunnel_core::overlay::service_udp_demux::SESSION_QUIC_UDP_PORT;
+
+    if self_receive_only {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(peers.len());
+    for p in peers {
+        let Some(peer_agent_id) = p.agent_id else {
+            continue;
+        };
+        let acl_permits_session_quic = match &p.ingress_rules {
+            None => true,
+            Some(rules) => rules.iter().any(|rule| {
+                let not_expired = rule.expires_at_ms.is_none_or(|exp| now_ms < exp);
+                not_expired
+                    && rule.proto.permits(ProtocolKind::Udp)
+                    && rule.port_range.low <= SESSION_QUIC_UDP_PORT
+                    && SESSION_QUIC_UDP_PORT <= rule.port_range.high
+            }),
+        };
+        let ssh_allowed = p.reachable && !p.reply_only_peer && acl_permits_session_quic;
+        out.push(AuthorizedRemotePeer {
+            tenant_id,
+            peer_agent_id,
+            bound_principal: canonical_remote_peer_principal(tenant_id, peer_agent_id),
+            ssh_allowed,
+        });
+    }
+    out
+}
+
 /// FR-139 — drop a tenant's persistent runtime slot (e.g. on `Goodbye` or
 /// terminal `OverlayJoinRefused`) so the offline overlay tears down once the
 /// current connection drops its handle.
@@ -988,6 +1039,12 @@ pub fn drop_runtime_slot(tenant_id: &str) {
         .remove(tenant_id);
     crate::p2pctl::clear_tenant_directory(tenant_id);
     crate::kwg_fastlane::clear_netmap_if_org(tenant_id);
+    if let Ok(tid_oid) = meshharbor_id::ObjectId::parse_str(tenant_id)
+        && let Some(hub) = crate::local_http_api::primary_hub()
+    {
+        hub.session_stream
+            .clear_authorized_remote_peers_for_tenant(tid_oid);
+    }
     // FR-141: persistent SSH hosts survive netstack teardown, so every org
     // slot teardown must terminate that org's detached hosts explicitly.
     let org = tenant_id.to_string();
@@ -1427,6 +1484,23 @@ pub async fn maybe_start(
                 &snap.peers,
                 effective_socks_port,
             );
+            if snap.authoritative
+                && let Ok(tenant_oid) = meshharbor_id::ObjectId::parse_str(&dir_tenant)
+                && let Some(hub) = crate::local_http_api::primary_hub()
+            {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let authorized = build_authorized_remote_peers(
+                    tenant_oid,
+                    snap.network.self_receive_only,
+                    &snap.peers,
+                    now_ms,
+                );
+                hub.session_stream
+                    .replace_authorized_remote_peers_for_tenant(tenant_oid, authorized);
+            }
             if let Some(ref sink) = disk_sink {
                 sink(snap);
             }
@@ -4642,5 +4716,85 @@ mod org_relay_discovery_dispatch_tests {
         assert_eq!(delivered2.len(), 1);
         assert_eq!(delivered2[0].0, 12);
         assert_eq!(delivered2[0].1[0].name, "v12");
+    }
+
+    #[test]
+    fn build_authorized_remote_peers_enforces_acl_reply_only_and_containment() {
+        use meshharbor_remote_control::models::{OverlayRule, PortRange, ProtocolKind};
+        use meshharbor_remote_control::signaling::NetmapPeer;
+
+        let tenant = meshharbor_id::ObjectId::new();
+        let allowed_agent = meshharbor_id::ObjectId::new();
+        let reply_only_agent = meshharbor_id::ObjectId::new();
+        let acl_denied_agent = meshharbor_id::ObjectId::new();
+        let tcp_only_agent = meshharbor_id::ObjectId::new();
+        let udp_session_agent = meshharbor_id::ObjectId::new();
+
+        let make_peer = |agent_id: meshharbor_id::ObjectId,
+                         reply_only_peer: bool,
+                         ingress_rules: Option<Vec<OverlayRule>>| -> NetmapPeer {
+            let mut p: NetmapPeer = serde_json::from_value(serde_json::json!({
+                "node_id": meshharbor_id::ObjectId::new().to_hex(),
+                "overlay_ip": "100.64.0.9",
+                "name": "peer",
+                "wg_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "reachable": true,
+            }))
+            .unwrap();
+            p.agent_id = Some(agent_id);
+            p.reply_only_peer = reply_only_peer;
+            p.ingress_rules = ingress_rules;
+            p
+        };
+
+        let peers = vec![
+            make_peer(allowed_agent, false, None),
+            make_peer(reply_only_agent, true, None),
+            make_peer(acl_denied_agent, false, Some(Vec::new())),
+            make_peer(
+                tcp_only_agent,
+                false,
+                Some(vec![OverlayRule {
+                    expires_at_ms: None,
+                    cidr: "100.64.0.1/32".into(),
+                    port_range: PortRange { low: 1, high: 65535 },
+                    proto: ProtocolKind::Tcp,
+                }]),
+            ),
+            make_peer(
+                udp_session_agent,
+                false,
+                Some(vec![OverlayRule {
+                    expires_at_ms: Some(20_000),
+                    cidr: "100.64.0.1/32".into(),
+                    port_range: PortRange {
+                        low: 19090,
+                        high: 19100,
+                    },
+                    proto: ProtocolKind::Udp,
+                }]),
+            ),
+        ];
+
+        let table = build_authorized_remote_peers(tenant, false, &peers, 10_000);
+        let find = |aid| table.iter().find(|e| e.peer_agent_id == aid).unwrap();
+        assert!(find(allowed_agent).ssh_allowed);
+        assert!(!find(reply_only_agent).ssh_allowed);
+        assert!(!find(acl_denied_agent).ssh_allowed);
+        assert!(!find(tcp_only_agent).ssh_allowed);
+        assert!(find(udp_session_agent).ssh_allowed);
+
+        // Expired rule after expires_at_ms MUST deny SSH!
+        let table_expired = build_authorized_remote_peers(tenant, false, &peers, 25_000);
+        assert!(
+            !table_expired
+                .iter()
+                .find(|e| e.peer_agent_id == udp_session_agent)
+                .unwrap()
+                .ssh_allowed
+        );
+
+        // Receive-only containment MUST authorize ZERO remote peers!
+        assert!(build_authorized_remote_peers(tenant, true, &peers, 10_000).is_empty());
     }
 }

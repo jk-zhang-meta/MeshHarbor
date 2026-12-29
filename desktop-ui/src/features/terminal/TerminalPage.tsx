@@ -73,6 +73,32 @@ interface HydratedExecJobEntry {
   listSeq: number
 }
 
+function isExecRunActive(status: string): boolean {
+  const normalized = status.trim().toLowerCase()
+  return (
+    normalized === 'queued' ||
+    normalized === 'pending' ||
+    normalized === 'running' ||
+    normalized === 'dispatching' ||
+    normalized === 'dispatched' ||
+    normalized === 'cancel_requested'
+  )
+}
+
+function isExecJobActive(job: ExecJobView | undefined): boolean {
+  if (!job) return false
+  if (job.runs.length === 0) return !job.finished_at_ms
+  return job.runs.some((r) => isExecRunActive(r.status))
+}
+
+function execJobAttemptSignature(job: ExecJobView | undefined): string {
+  if (!job) return ''
+  return job.runs
+    .map((r) => `${r.agent_id}:${r.attempt_id.trim()}`)
+    .sort()
+    .join('|')
+}
+
 /**
  * Merge a primary (more authoritative) job view with a secondary (cached/prior)
  * view while strictly preserving execution-attempt boundaries: chunks from an
@@ -169,6 +195,9 @@ export function TerminalPage() {
   epochRef.current = epoch
   const execListSeqRef = useRef(0)
   const rawJobsRef = useRef<ExecJobView[]>([])
+  const selectedExecJobIdRef = useRef<string | null>(null)
+  const hydratedJobsByIdRef = useRef<Record<string, HydratedExecJobEntry>>({})
+  hydratedJobsByIdRef.current = hydratedJobsById
   const hydratedJobFetchSeqRef = useRef<Record<string, number>>({})
   const deepLinkHandledRef = useRef<string>('')
   const autoOpenedSessionRef = useRef<number>(-1)
@@ -176,7 +205,9 @@ export function TerminalPage() {
   // Clear per-account hydrated historical exec job cache immediately on epoch change!
   useEffect(() => {
     setHydratedJobsById({})
+    hydratedJobsByIdRef.current = {}
     hydratedJobFetchSeqRef.current = {}
+    selectedExecJobIdRef.current = null
     execListSeqRef.current = 0
   }, [epoch])
 
@@ -208,21 +239,101 @@ export function TerminalPage() {
   const execJobsQuery = useQuery({
     queryKey: queryKeys.terminal.execJobs(epoch),
     queryFn: async () => {
+      const startEpoch = epochRef.current
       const list = await desktopApi.terminal.listExecJobs(tenantId)
+      if (epochRef.current !== startEpoch) {
+        return list
+      }
       execListSeqRef.current += 1
+      const listSeq = execListSeqRef.current
+
+      if (list.length === 0 || !desktopApi.terminal.getExecJobOutput) {
+        return list
+      }
+
+      const targetsToRefresh = new Set<string>()
       // Board C P1 #10: hydrate real SSE OutputChunk logs for the latest job in Tauri mode.
-      if (isTauriRuntime() && list.length > 0 && desktopApi.terminal.getExecJobOutput) {
-        const latest = list[0]!
-        try {
-          const sseEvents = await desktopApi.terminal.getExecJobOutput(latest.job_id, tenantId)
-          if (sseEvents.length > 0) {
-            return [mergeExecSseEventsIntoJob(latest, sseEvents), ...list.slice(1)]
+      if (isTauriRuntime()) {
+        targetsToRefresh.add(list[0]!.job_id)
+      }
+
+      // Board C P2 #2: also refresh output during polling for the currently selected job
+      // whenever it is non-terminal, just transitioned out of an active state (so final
+      // output is never missed), or its active attempt IDs changed.
+      const selectedId = selectedExecJobIdRef.current
+      if (selectedId) {
+        const selectedInList = list.find((j) => j.job_id === selectedId)
+        if (selectedInList) {
+          const prevSelected =
+            hydratedJobsByIdRef.current[selectedId]?.job ??
+            rawJobsRef.current.find((j) => j.job_id === selectedId)
+          const activeNow = isExecJobActive(selectedInList)
+          const activePreviously = isExecJobActive(prevSelected)
+          const attemptChanged =
+            Boolean(prevSelected) &&
+            execJobAttemptSignature(selectedInList) !== execJobAttemptSignature(prevSelected)
+          if (activeNow || activePreviously || attemptChanged) {
+            targetsToRefresh.add(selectedId)
           }
-        } catch {
-          /* preserve job metadata when stream is unavailable */
         }
       }
-      return list
+
+      if (targetsToRefresh.size === 0) {
+        return list
+      }
+
+      const refreshedById = new Map<string, ExecJobView>()
+      await Promise.all(
+        Array.from(targetsToRefresh).map(async (jobId) => {
+          const listedJob = list.find((j) => j.job_id === jobId)
+          if (!listedJob) return
+          const prevJob =
+            hydratedJobsByIdRef.current[jobId]?.job ??
+            rawJobsRef.current.find((j) => j.job_id === jobId)
+          try {
+            let authoritativeBase = listedJob
+            if (listedJob.runs.length === 0 && desktopApi.terminal.getExecJobDetail) {
+              const detail = await desktopApi.terminal.getExecJobDetail(jobId, tenantId)
+              if (epochRef.current !== startEpoch) return
+              if (detail) {
+                authoritativeBase = detail
+              }
+            }
+            const sseEvents = await desktopApi.terminal.getExecJobOutput!(jobId, tenantId)
+            if (epochRef.current !== startEpoch) return
+            // Strictly isolate chunks by attempt_id when carrying over prior chunks and merging SSE events.
+            const carried = mergeHydratedJob(authoritativeBase, prevJob)
+            const merged =
+              sseEvents.length > 0 ? mergeExecSseEventsIntoJob(carried, sseEvents) : carried
+            refreshedById.set(jobId, merged)
+          } catch {
+            /* preserve job metadata when stream is unavailable */
+          }
+        }),
+      )
+
+      if (epochRef.current !== startEpoch || refreshedById.size === 0) {
+        return list
+      }
+
+      if (selectedId && refreshedById.has(selectedId)) {
+        const updatedSelected = refreshedById.get(selectedId)!
+        setHydratedJobsById((prev) => {
+          const existing = prev[selectedId]
+          if (existing && existing.listSeq > listSeq) {
+            return prev
+          }
+          return {
+            ...prev,
+            [selectedId]: {
+              job: existing ? mergeHydratedJob(updatedSelected, existing.job) : updatedSelected,
+              listSeq,
+            },
+          }
+        })
+      }
+
+      return list.map((j) => refreshedById.get(j.job_id) ?? j)
     },
     refetchInterval: visible && activeTab === 'exec' ? 6_000 : false,
   })
@@ -258,6 +369,7 @@ export function TerminalPage() {
   const handleSelectExecJob = useCallback(
     async (jobId: string) => {
       if (!jobId) return
+      selectedExecJobIdRef.current = jobId
       const startEpoch = epochRef.current
       const startTenant = tenantId
       const seq = (hydratedJobFetchSeqRef.current[jobId] ?? 0) + 1
@@ -542,6 +654,7 @@ export function TerminalPage() {
 
   const handleRunExecJob = async (input: CreateExecJobInput) => {
     let created = await desktopApi.terminal.createExecJob(input, tenantId)
+    selectedExecJobIdRef.current = created.job_id
     if (isTauriRuntime() && desktopApi.terminal.getExecJobOutput) {
       try {
         const sseEvents = await desktopApi.terminal.getExecJobOutput(created.job_id, tenantId)

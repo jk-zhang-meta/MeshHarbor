@@ -1192,4 +1192,201 @@ describe('Board C Desktop Remediation Regressions', () => {
       ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = origTauri
     }
   })
+
+  it('Board C P2 #2: periodic polling refreshes output for a selected older running job (list[1]) through completion while preserving attempt_id isolation', async () => {
+    const newerJob = adaptExecJobDetail({
+      job: {
+        job_id: 'job-newer-top',
+        execution_mode: 'shell_typed',
+        command_display: 'echo newer-top',
+        created_at: '2026-12-29T17:10:00Z',
+        finished_at: '2026-12-29T17:10:01Z',
+      },
+      runs: [
+        {
+          run_id: 'run-newer',
+          agent_id: 'agent-top',
+          agent_name: 'gpu-top',
+          active_attempt_id: 'att-newer-1',
+          status: 'succeeded',
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-newer-1',
+          run_id: 'run-newer',
+          agent_id: 'agent-top',
+          attempt_no: 1,
+          exit_code: 0,
+          started_at: '2026-12-29T17:10:00Z',
+          finished_at: '2026-12-29T17:10:01Z',
+        },
+      ],
+    })
+
+    const makeOlderRunningJob = (finished: boolean) =>
+      adaptExecJobDetail({
+        job: {
+          job_id: 'job-older-running',
+          execution_mode: 'shell_typed',
+          command_display: 'train-batch.sh',
+          created_at: '2026-12-29T17:00:00Z',
+          finished_at: finished ? '2026-12-29T17:00:12Z' : null,
+        },
+        runs: [
+          {
+            run_id: 'run-older',
+            agent_id: 'agent-older',
+            agent_name: 'gpu-older',
+            active_attempt_id: 'att-older-active',
+            status: finished ? 'succeeded' : 'running',
+          },
+        ],
+        attempts: [
+          {
+            attempt_id: 'att-older-active',
+            run_id: 'run-older',
+            agent_id: 'agent-older',
+            attempt_no: 1,
+            exit_code: finished ? 0 : null,
+            started_at: '2026-12-29T17:00:00Z',
+            finished_at: finished ? '2026-12-29T17:00:12Z' : null,
+          },
+        ],
+      })
+
+    let pollStage = 0
+    vi.spyOn(mockDesktopApi.terminal, 'listExecJobs').mockImplementation(async () => [
+      newerJob,
+      makeOlderRunningJob(pollStage >= 2),
+    ])
+    vi.spyOn(mockDesktopApi.terminal, 'getExecJobDetail').mockImplementation(async (jid: string) =>
+      jid === 'job-older-running' ? makeOlderRunningJob(pollStage >= 2) : newerJob,
+    )
+    const getOutputSpy = vi
+      .spyOn(mockDesktopApi.terminal, 'getExecJobOutput')
+      .mockImplementation(async (jid: string) => {
+        if (jid === 'job-newer-top') {
+          return [
+            {
+              event: 'output_chunk',
+              job_id: 'job-newer-top',
+              attempt_id: 'att-newer-1',
+              agent_id: 'agent-top',
+              stream: 'stdout',
+              stream_offset: 0,
+              text: 'newer-top-done\n',
+              ts_ms: 1735492201000,
+            },
+          ]
+        }
+        if (pollStage === 0) {
+          return [
+            {
+              event: 'output_chunk',
+              job_id: 'job-older-running',
+              attempt_id: 'att-older-active',
+              agent_id: 'agent-older',
+              stream: 'stdout',
+              stream_offset: 0,
+              text: 'older-chunk-1: initializing\n',
+              ts_ms: 1735491601000,
+            },
+          ]
+        }
+        if (pollStage === 1) {
+          return [
+            {
+              event: 'output_chunk',
+              job_id: 'job-older-running',
+              attempt_id: 'att-stale-other',
+              agent_id: 'agent-older',
+              stream: 'stdout',
+              stream_offset: 1,
+              text: 'stale-attempt-must-not-leak\n',
+              ts_ms: 1735491605000,
+            },
+            {
+              event: 'output_chunk',
+              job_id: 'job-older-running',
+              attempt_id: 'att-older-active',
+              agent_id: 'agent-older',
+              stream: 'stdout',
+              stream_offset: 1,
+              text: 'older-chunk-2: epoch progress\n',
+              ts_ms: 1735491606000,
+            },
+          ]
+        }
+        return [
+          {
+            event: 'output_chunk',
+            job_id: 'job-older-running',
+            attempt_id: 'att-older-active',
+            agent_id: 'agent-older',
+            stream: 'stdout',
+            stream_offset: 2,
+            text: 'older-chunk-3: final summary\n',
+            ts_ms: 1735491612000,
+          },
+        ]
+      })
+
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      window.location.hash = '#/terminal?tab=exec'
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={qc}>
+          <I18nProvider>
+            <ToastProvider>
+              <RouterProvider>
+                <TerminalPage />
+              </RouterProvider>
+            </ToastProvider>
+          </I18nProvider>
+        </QueryClientProvider>,
+      )
+
+      // Initially renders newer list[0] job.
+      await waitFor(() =>
+        expect(screen.getByTestId('exec-output-viewer').textContent).toContain('newer-top-done'),
+      )
+
+      // Select older running job (list[1] below newer list[0]).
+      fireEvent.click(screen.getByTestId('exec-history-item-job-older-running'))
+      await waitFor(() =>
+        expect(screen.getByTestId('exec-output-viewer').textContent).toContain(
+          'older-chunk-1: initializing',
+        ),
+      )
+
+      // Advance periodic polling (6s) WITHOUT manual reselection -> fetches chunk 2 & isolates attempt_id!
+      pollStage = 1
+      await vi.advanceTimersByTimeAsync(6_100)
+      await waitFor(() => {
+        const text = screen.getByTestId('exec-output-viewer').textContent ?? ''
+        expect(text).toContain('older-chunk-1: initializing')
+        expect(text).toContain('older-chunk-2: epoch progress')
+        expect(text).not.toContain('stale-attempt-must-not-leak')
+      })
+
+      // Advance periodic polling (6s) again as job finishes -> fetches final chunk 3!
+      pollStage = 2
+      await vi.advanceTimersByTimeAsync(6_100)
+      await waitFor(() => {
+        const text = screen.getByTestId('exec-output-viewer').textContent ?? ''
+        expect(text).toContain('older-chunk-1: initializing')
+        expect(text).toContain('older-chunk-2: epoch progress')
+        expect(text).toContain('older-chunk-3: final summary')
+      })
+
+      const olderOutputCalls = getOutputSpy.mock.calls.filter(
+        (call) => call[0] === 'job-older-running',
+      )
+      expect(olderOutputCalls.length).toBeGreaterThanOrEqual(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

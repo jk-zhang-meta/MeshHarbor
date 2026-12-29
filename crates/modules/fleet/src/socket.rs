@@ -538,7 +538,7 @@ async fn handle_agent_socket_with_agent(
     let conn_established_ms = meshharbor_id::now_ms_truncated().timestamp_millis();
 
     let (socket_tx, mut socket_rx) = socket.split();
-    let socket_tx = Arc::new(Mutex::new(socket_tx));
+    let socket_tx = Arc::new(Mutex::new(GuardedSocketSink::new(socket_tx)));
 
     // Wait for the agent's hello message — it announces OS + capabilities.
     let hello = match read_next_rc(&mut socket_rx).await {
@@ -2154,7 +2154,7 @@ async fn handle_agent_socket_with_agent(
                         },
                         Ok(Message::Ping(data)) => {
                             let mut guard = socket_tx.lock().await;
-                            let _ = guard.send(Message::Pong(data)).await;
+                            let _ = guard.send_frame(Message::Pong(data)).await;
                         }
                         Ok(Message::Close(_)) | Err(_) => break,
                         _ => {}
@@ -2181,7 +2181,7 @@ async fn handle_agent_socket_with_agent(
                 pump.abort();
                 for (_, lc) in &lifecycles { lc.revoked(&actx); }
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                    socket_tx.lock().await.send(Message::Close(None)).await
+                    socket_tx.lock().await.send_frame(Message::Close(None)).await
                 }).await;
             } else {
                 // Already removed (e.g. by `removal::kick(..., goodbye=true)`):
@@ -2234,6 +2234,13 @@ async fn handle_agent_socket_with_agent(
         .local_agent_conns
         .remove_if(&agent_id, |_, v| v == &conn_id);
     pump.abort();
+    let _ = pump.await;
+    // Board B #1: Dispose the shared `GuardedSocketSink` and receive half
+    // immediately after pump termination so underlying socket buffers are freed
+    // before downstream DB/Redis teardown (and any mid-flight cancelled/errored
+    // reservations stay held until this exact buffer disposal).
+    drop(socket_tx);
+    drop(socket_rx);
     // FR-69 P5c — the holders learn whether this removal was ours: `network`
     // runs the overlay leave only then (rc.307 B — a displaced connection's
     // late teardown must not mark the overlay row Offline AFTER the replacing
@@ -2780,12 +2787,134 @@ pub async fn pump_server_messages(
     }
 }
 
-async fn send_agent_outbound_envelope<S, E>(
+/// Wrapper coupling an outbound WebSocket sink with the RAII byte-budget
+/// reservations for every frame accepted into or flushing through the sink's
+/// buffers (Board B #1).
+///
+/// Field declaration order is intentional: Rust drops `sink` BEFORE
+/// `in_flight_reservations`, ensuring socket buffers are disposed before any
+/// retained transport accounting is released.
+pub struct GuardedSocketSink<S> {
+    sink: S,
+    in_flight_reservations: Vec<crate::hub::TerminalRelayReservation>,
+}
+
+impl<S> GuardedSocketSink<S> {
+    pub fn new(sink: S) -> Self {
+        Self {
+            sink,
+            in_flight_reservations: Vec::new(),
+        }
+    }
+
+    pub fn in_flight_reservation_count(&self) -> usize {
+        self.in_flight_reservations.len()
+    }
+
+    /// Send one WebSocket frame while attaching any accompanying
+    /// [`crate::hub::TerminalRelayReservation`] to [`GuardedSocketSink`] BEFORE
+    /// writing to the underlying sink.
+    ///
+    /// Retained reservations are cleared ONLY after both `send` and `flush`
+    /// return `Ok(())`. If the send future is cancelled/aborted mid-write OR
+    /// returns `Err(_)`, reservations remain owned by [`GuardedSocketSink`]
+    /// until either a subsequent flush completes cleanly or the sink (and its
+    /// internal buffers) is dropped.
+    pub async fn send_with_reservation<E>(
+        &mut self,
+        item: Message,
+        reservation: Option<crate::hub::TerminalRelayReservation>,
+    ) -> Result<(), E>
+    where
+        S: futures::Sink<Message, Error = E> + Unpin,
+    {
+        if let Some(res) = reservation {
+            self.in_flight_reservations.push(res);
+        }
+        self.sink.send(item).await?;
+        self.sink.flush().await?;
+        self.in_flight_reservations.clear();
+        Ok(())
+    }
+
+    /// Send a control/protocol frame (`Pong`, `Close`, etc.) without dropping
+    /// any previously buffered reservations unless the sink flushes cleanly.
+    pub async fn send_frame<E>(&mut self, item: Message) -> Result<(), E>
+    where
+        S: futures::Sink<Message, Error = E> + Unpin,
+    {
+        self.send_with_reservation(item, None).await
+    }
+
+    /// Flush buffered frames on the underlying sink and release retained
+    /// reservations ONLY when flush succeeds.
+    pub async fn flush<E>(&mut self) -> Result<(), E>
+    where
+        S: futures::Sink<Message, Error = E> + Unpin,
+    {
+        self.sink.flush().await?;
+        self.in_flight_reservations.clear();
+        Ok(())
+    }
+}
+
+/// Outbound agent WebSocket sink abstraction implemented by
+/// [`GuardedSocketSink`] (production) and raw `futures::Sink<Message>` test
+/// sinks.
+pub trait AgentOutboundSink: Unpin + Send {
+    type Error: Send;
+
+    fn send_envelope_frame(
+        &mut self,
+        item: Message,
+        reservation: Option<crate::hub::TerminalRelayReservation>,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
+}
+
+impl<S> AgentOutboundSink for GuardedSocketSink<S>
+where
+    S: futures::Sink<Message> + Unpin + Send,
+    S::Error: Send,
+{
+    type Error = S::Error;
+
+    fn send_envelope_frame(
+        &mut self,
+        item: Message,
+        reservation: Option<crate::hub::TerminalRelayReservation>,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+        self.send_with_reservation(item, reservation)
+    }
+}
+
+impl<S> AgentOutboundSink for S
+where
+    S: futures::Sink<Message> + Unpin + Send,
+    S::Error: Send,
+{
+    type Error = S::Error;
+
+    async fn send_envelope_frame(
+        &mut self,
+        item: Message,
+        reservation: Option<crate::hub::TerminalRelayReservation>,
+    ) -> Result<(), Self::Error> {
+        let res = self.send(item).await;
+        let res = match res {
+            Ok(()) => self.flush().await,
+            Err(e) => Err(e),
+        };
+        drop(reservation);
+        res
+    }
+}
+
+async fn send_agent_outbound_envelope<S>(
     envelope: crate::hub::AgentOutboundEnvelope,
     socket_tx: &Arc<Mutex<S>>,
 ) -> bool
 where
-    S: futures::Sink<Message, Error = E> + Unpin,
+    S: AgentOutboundSink,
 {
     let crate::hub::AgentOutboundEnvelope { msg, reservation } = envelope;
     let json = match serde_json::to_string(&msg) {
@@ -2797,26 +2926,28 @@ where
         }
     };
     let mut guard = socket_tx.lock().await;
-    let send_ok = guard.send(Message::text(json)).await.is_ok();
-    drop(guard);
-    // Board B #1: Release the RAII byte-budget reservation ONLY AFTER JSON
-    // serialization, socket write-lock acquisition, AND `ws.send(...).await`
-    // have completed (or automatically when this future is dropped/aborted).
-    drop(reservation);
-    send_ok
+    // Board B #1: Transfer `reservation` into `GuardedSocketSink` BEFORE
+    // `send`/`flush` so aborting this future or hitting a sink error retains
+    // byte-budget accounting until actual flush or socket-buffer disposal.
+    guard
+        .send_envelope_frame(Message::text(json), reservation)
+        .await
+        .is_ok()
 }
 
 /// Forwards both control [`ServerMsg`] values (prioritized so heartbeats,
 /// RPCs, and `Goodbye` are never starved) AND bounded terminal relay
 /// [`crate::hub::AgentOutboundEnvelope`] items to an agent WebSocket sink,
-/// holding each frame's [`crate::hub::TerminalRelayReservation`] across JSON
-/// serialization, write-lock acquisition, and awaited `ws.send(...)` (Board B #1).
-pub async fn pump_agent_server_messages<S, E>(
+/// holding each frame's [`crate::hub::TerminalRelayReservation`] inside
+/// [`GuardedSocketSink`] across JSON serialization, write-lock acquisition,
+/// awaited `ws.send(...)`, cancellation, and error paths until actual flush or
+/// socket-buffer disposal (Board B #1).
+pub async fn pump_agent_server_messages<S>(
     mut control_rx: mpsc::Receiver<ServerMsg>,
     terminal_lane: Option<Arc<crate::hub::TerminalRelayOutboundLane>>,
     socket_tx: Arc<Mutex<S>>,
 ) where
-    S: futures::Sink<Message, Error = E> + Unpin,
+    S: AgentOutboundSink,
 {
     let Some(lane) = terminal_lane else {
         while let Some(msg) = control_rx.recv().await {
@@ -5084,12 +5215,12 @@ mod relay_endpoint_unification_tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
 
-        let sink = Arc::new(Mutex::new(GatedSink {
+        let sink = Arc::new(Mutex::new(GuardedSocketSink::new(GatedSink {
             started_tx: Some(started_tx),
             release_rx,
             sent_texts: Arc::clone(&sent_texts),
             flushing: false,
-        }));
+        })));
 
         let pump = tokio::spawn(pump_agent_server_messages(
             ctrl_rx,
@@ -5146,9 +5277,195 @@ mod relay_endpoint_unification_tests {
 
         pump.abort();
         let _ = pump.await;
+        drop(sink);
+    }
 
-        // Also verify aborting/dropping a stalled pump while `ws.send()` is blocked
-        // immediately releases the in-flight reservation!
+    /// Board B #1: Aborting a stalled `send` future mid-flight (or encountering a
+    /// sink flush error) while the shared `GuardedSocketSink` remains alive across
+    /// teardown MUST retain the `TerminalRelayReservation` and lane accounting
+    /// until EITHER a subsequent flush completes OR `GuardedSocketSink` itself
+    /// (and the underlying socket buffers) is dropped — with the underlying sink
+    /// dropped strictly BEFORE the reservation is released!
+    #[tokio::test]
+    async fn stalled_socket_cancellation_and_error_retain_reservation_until_flush_or_sink_drop() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+        use meshharbor_remote_control::models::OsKind;
+
+        struct TeardownOrderSink {
+            started_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            release_rx: Option<tokio::sync::oneshot::Receiver<Result<(), ()>>>,
+            flushing: bool,
+            sink_dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for TeardownOrderSink {
+            fn drop(&mut self) {
+                self.sink_dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl futures::Sink<Message> for TeardownOrderSink {
+            type Error = ();
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+                self.flushing = true;
+                if let Some(tx) = self.started_tx.take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                if !self.flushing {
+                    return Poll::Ready(Ok(()));
+                }
+                let Some(rx) = self.release_rx.as_mut() else {
+                    return Poll::Pending;
+                };
+                match Pin::new(rx).poll(cx) {
+                    Poll::Ready(Ok(Ok(()))) => {
+                        self.flushing = false;
+                        self.release_rx = None;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Ready(Ok(Err(()))) | Poll::Ready(Err(_)) => {
+                        self.release_rx = None;
+                        Poll::Ready(Err(()))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct OrderedReservation {
+            held_bytes: Arc<AtomicUsize>,
+            released_flag: Arc<AtomicBool>,
+            sink_dropped: Option<Arc<AtomicBool>>,
+            saw_sink_dropped_first: Arc<AtomicBool>,
+            bytes: usize,
+        }
+
+        impl Drop for OrderedReservation {
+            fn drop(&mut self) {
+                if let Some(ref sd) = self.sink_dropped {
+                    self.saw_sink_dropped_first
+                        .store(sd.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
+                self.held_bytes.fetch_sub(self.bytes, Ordering::SeqCst);
+                self.released_flag.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (audit, _audit_rx) = meshharbor_remote_control::audit::AuditSink::channel_for_tests();
+        let hub = crate::hub::Hub::new(audit, None);
+        let tenant = ObjectId::new();
+        let owner = ObjectId::new();
+
+        // Case 1: Mid-flight `pump.abort()` while `socket_tx` stays alive across teardown,
+        // followed by a timed-out `Close` attempt, then finally dropping `GuardedSocketSink`.
+        let agent1 = ObjectId::new();
+        let (tx1, _cancel1, ctrl_rx1) =
+            hub.register_agent(agent1, tenant, owner, OsKind::Linux, 4, false, true);
+        let lane1 = hub
+            .agent_terminal_relay_lane(agent1, Some(&tx1))
+            .expect("terminal lane 1");
+        let (started_tx1, started_rx1) = tokio::sync::oneshot::channel();
+        let (_hold_forever_tx1, release_rx1) = tokio::sync::oneshot::channel();
+        let sink1_dropped = Arc::new(AtomicBool::new(false));
+        let socket_tx1 = Arc::new(Mutex::new(GuardedSocketSink::new(TeardownOrderSink {
+            started_tx: Some(started_tx1),
+            release_rx: Some(release_rx1),
+            flushing: false,
+            sink_dropped: Arc::clone(&sink1_dropped),
+        })));
+        let pump1 = tokio::spawn(pump_agent_server_messages(
+            ctrl_rx1,
+            Some(Arc::clone(&lane1)),
+            Arc::clone(&socket_tx1),
+        ));
+
+        let held_bytes = Arc::new(AtomicUsize::new(0));
+        let released1 = Arc::new(AtomicBool::new(false));
+        let saw_sink_dropped_first = Arc::new(AtomicBool::new(false));
+        held_bytes.fetch_add(32_768, Ordering::SeqCst);
+        let res1: crate::hub::TerminalRelayReservation = Arc::new(OrderedReservation {
+            held_bytes: Arc::clone(&held_bytes),
+            released_flag: Arc::clone(&released1),
+            sink_dropped: Some(Arc::clone(&sink1_dropped)),
+            saw_sink_dropped_first: Arc::clone(&saw_sink_dropped_first),
+            bytes: 32_768,
+        });
+        hub.send_terminal_relay_to_agent_in_tenant(
+            agent1,
+            tenant,
+            ServerMsg::SshSessionStreamFrame {
+                stream_id: "cancel-retains-until-drop".into(),
+                payload_b64: "CCCC".into(),
+            },
+            32_768,
+            res1,
+        )
+        .expect("enqueued 1");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx1)
+            .await
+            .expect("sink1 started")
+            .expect("signal1 received");
+
+        // Abort pump mid-flush while teardown still holds `socket_tx1`!
+        pump1.abort();
+        let _ = pump1.await;
+
+        assert!(
+            !released1.load(Ordering::SeqCst),
+            "aborting send future MUST NOT release reservation while GuardedSocketSink stays alive"
+        );
+        assert_eq!(held_bytes.load(Ordering::SeqCst), 32_768);
+        assert_eq!(lane1.in_flight_bytes(), 32_768);
+        assert_eq!(hub.agent_terminal_relay_accounted_bytes(agent1), 32_768);
+        assert_eq!(socket_tx1.lock().await.in_flight_reservation_count(), 1);
+
+        // Even a timed-out `Message::Close(None)` during teardown MUST NOT release it!
+        let close_timed_out = tokio::time::timeout(std::time::Duration::from_millis(25), async {
+            socket_tx1.lock().await.send_frame(Message::Close(None)).await
+        })
+        .await;
+        assert!(close_timed_out.is_err());
+        assert!(!released1.load(Ordering::SeqCst));
+        assert_eq!(lane1.in_flight_bytes(), 32_768);
+
+        // Dropping `GuardedSocketSink` disposes the underlying sink FIRST, then releases accounting!
+        drop(socket_tx1);
+        assert!(sink1_dropped.load(Ordering::SeqCst));
+        assert!(released1.load(Ordering::SeqCst));
+        assert!(
+            saw_sink_dropped_first.load(Ordering::SeqCst),
+            "underlying socket sink buffers MUST be disposed strictly before reservation release"
+        );
+        assert_eq!(held_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(lane1.in_flight_bytes(), 0);
+
+        // Case 2: Mid-flight cancellation followed by a subsequent successful `flush()`
+        // releases the retained reservation immediately upon actual flush!
         let agent2 = ObjectId::new();
         let (tx2, _cancel2, ctrl_rx2) =
             hub.register_agent(agent2, tenant, owner, OsKind::Linux, 4, false, true);
@@ -5156,49 +5473,114 @@ mod relay_endpoint_unification_tests {
             .agent_terminal_relay_lane(agent2, Some(&tx2))
             .expect("terminal lane 2");
         let (started_tx2, started_rx2) = tokio::sync::oneshot::channel();
-        let (_hold_forever_tx2, release_rx2) = tokio::sync::oneshot::channel();
-        let sink2 = Arc::new(Mutex::new(GatedSink {
+        let (release_tx2, release_rx2) = tokio::sync::oneshot::channel();
+        let socket_tx2 = Arc::new(Mutex::new(GuardedSocketSink::new(TeardownOrderSink {
             started_tx: Some(started_tx2),
-            release_rx: release_rx2,
-            sent_texts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            release_rx: Some(release_rx2),
             flushing: false,
-        }));
+            sink_dropped: Arc::new(AtomicBool::new(false)),
+        })));
         let pump2 = tokio::spawn(pump_agent_server_messages(
             ctrl_rx2,
             Some(Arc::clone(&lane2)),
-            sink2,
+            Arc::clone(&socket_tx2),
         ));
-        let released_second = Arc::new(AtomicBool::new(false));
-        held_bytes.fetch_add(32_768, Ordering::SeqCst);
-        let res2: crate::hub::TerminalRelayReservation = Arc::new(CountedReservation {
+        let released2 = Arc::new(AtomicBool::new(false));
+        held_bytes.fetch_add(16_384, Ordering::SeqCst);
+        let res2: crate::hub::TerminalRelayReservation = Arc::new(OrderedReservation {
             held_bytes: Arc::clone(&held_bytes),
-            released_flag: Arc::clone(&released_second),
-            bytes: 32_768,
+            released_flag: Arc::clone(&released2),
+            sink_dropped: None,
+            saw_sink_dropped_first: Arc::new(AtomicBool::new(false)),
+            bytes: 16_384,
         });
         hub.send_terminal_relay_to_agent_in_tenant(
             agent2,
             tenant,
             ServerMsg::SshSessionStreamFrame {
-                stream_id: "aborted-ws-send".into(),
-                payload_b64: "BBBB".into(),
+                stream_id: "cancel-then-flush".into(),
+                payload_b64: "DDDD".into(),
             },
-            32_768,
+            16_384,
             res2,
         )
         .expect("enqueued 2");
+
         tokio::time::timeout(std::time::Duration::from_secs(2), started_rx2)
             .await
             .expect("sink2 started")
             .expect("signal2 received");
-        assert!(!released_second.load(Ordering::SeqCst));
-        assert_eq!(lane2.in_flight_bytes(), 32_768);
         pump2.abort();
         let _ = pump2.await;
-        assert!(
-            released_second.load(Ordering::SeqCst),
-            "aborting stalled pump MUST drop in-flight reservation"
-        );
+        assert!(!released2.load(Ordering::SeqCst));
+        assert_eq!(lane2.in_flight_bytes(), 16_384);
+
+        let _ = release_tx2.send(Ok(()));
+        socket_tx2.lock().await.flush().await.expect("flush succeeds");
+        assert!(released2.load(Ordering::SeqCst));
         assert_eq!(held_bytes.load(Ordering::SeqCst), 0);
         assert_eq!(lane2.in_flight_bytes(), 0);
+        assert_eq!(socket_tx2.lock().await.in_flight_reservation_count(), 0);
+
+        // Case 3: Sink flush returning `Err(())` MUST retain reservation until sink drop!
+        let agent3 = ObjectId::new();
+        let (tx3, _cancel3, ctrl_rx3) =
+            hub.register_agent(agent3, tenant, owner, OsKind::Linux, 4, false, true);
+        let lane3 = hub
+            .agent_terminal_relay_lane(agent3, Some(&tx3))
+            .expect("terminal lane 3");
+        let (started_tx3, started_rx3) = tokio::sync::oneshot::channel();
+        let (release_tx3, release_rx3) = tokio::sync::oneshot::channel();
+        let sink3_dropped = Arc::new(AtomicBool::new(false));
+        let socket_tx3 = Arc::new(Mutex::new(GuardedSocketSink::new(TeardownOrderSink {
+            started_tx: Some(started_tx3),
+            release_rx: Some(release_rx3),
+            flushing: false,
+            sink_dropped: Arc::clone(&sink3_dropped),
+        })));
+        let pump3 = tokio::spawn(pump_agent_server_messages(
+            ctrl_rx3,
+            Some(Arc::clone(&lane3)),
+            Arc::clone(&socket_tx3),
+        ));
+        let released3 = Arc::new(AtomicBool::new(false));
+        held_bytes.fetch_add(8_192, Ordering::SeqCst);
+        let res3: crate::hub::TerminalRelayReservation = Arc::new(OrderedReservation {
+            held_bytes: Arc::clone(&held_bytes),
+            released_flag: Arc::clone(&released3),
+            sink_dropped: Some(Arc::clone(&sink3_dropped)),
+            saw_sink_dropped_first: Arc::new(AtomicBool::new(false)),
+            bytes: 8_192,
+        });
+        hub.send_terminal_relay_to_agent_in_tenant(
+            agent3,
+            tenant,
+            ServerMsg::SshSessionStreamFrame {
+                stream_id: "flush-error-retains".into(),
+                payload_b64: "EEEE".into(),
+            },
+            8_192,
+            res3,
+        )
+        .expect("enqueued 3");
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx3)
+            .await
+            .expect("sink3 started")
+            .expect("signal3 received");
+
+        // Trigger flush error -> pump exits on error, yet `socket_tx3` STILL holds reservation!
+        let _ = release_tx3.send(Err(()));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pump3)
+            .await
+            .expect("pump3 exited");
+        assert!(
+            !released3.load(Ordering::SeqCst),
+            "sink error path MUST retain reservation until GuardedSocketSink is dropped"
+        );
+        assert_eq!(lane3.in_flight_bytes(), 8_192);
+        drop(socket_tx3);
+        assert!(released3.load(Ordering::SeqCst));
+        assert_eq!(held_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(lane3.in_flight_bytes(), 0);
     }
 }

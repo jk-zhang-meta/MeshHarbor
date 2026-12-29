@@ -839,21 +839,28 @@ impl NodeResourceBroker {
 
     /// Record measured recording disk usage reported by a live host (`Board A F4`).
     ///
-    /// Updates ONLY `measured_recording_disk_bytes` — NEVER overwrites or lowers
-    /// `reserved_recording_quota_bytes` while the host still holds its active quota!
-    /// Enforces node-wide `local_recording_blob_budget_bytes` (strictly `0` on `isvoro-hk`!).
+    /// ALWAYS records the observed `measured_recording_disk_bytes` FIRST (even when over
+    /// budget!) so subsequent quota revocation NEVER retains a stale lower disk count.
+    /// NEVER overwrites or lowers `reserved_recording_quota_bytes` while the host still
+    /// holds its active quota. Enforces node-wide `local_recording_blob_budget_bytes`
+    /// (strictly `0` on `isvoro-hk`!).
     pub fn set_session_recording_disk_bytes(
         &self,
         session_id: Uuid,
         disk_bytes: u64,
     ) -> Result<ResourceUsageSnapshot, ResourceAdmissionError> {
+        let mut guard = self.state.lock().unwrap();
         if self.envelope.local_recording_blob_budget_bytes == 0 {
+            if let Some(mutable) = guard.sessions.get_mut(&session_id) {
+                mutable.measured_recording_disk_bytes = disk_bytes;
+                mutable.recording_disk_bytes = mutable.effective_recording_bytes();
+                self.persist_locked(&guard);
+            }
             if disk_bytes == 0 {
-                return Ok(self.usage_snapshot());
+                return Ok(guard.snapshot(&self.envelope));
             }
             return Err(ResourceAdmissionError::ZeroLocalBlobBudget);
         }
-        let mut guard = self.state.lock().unwrap();
         let snap = guard.snapshot(&self.envelope);
         let Some(entry) = guard.sessions.get(&session_id) else {
             return Err(ResourceAdmissionError::SessionNotRegistered(session_id));
@@ -864,16 +871,17 @@ impl NodeResourceBroker {
             .recording_disk_bytes
             .saturating_sub(prev_effective)
             .saturating_add(next_effective);
+        // Always persist observed disk usage BEFORE checking over-budget error (`Board A F4`).
+        let mutable = guard.sessions.get_mut(&session_id).unwrap();
+        mutable.measured_recording_disk_bytes = disk_bytes;
+        mutable.recording_disk_bytes = mutable.effective_recording_bytes();
+        self.persist_locked(&guard);
         if projected > self.envelope.local_recording_blob_budget_bytes {
             return Err(ResourceAdmissionError::RecordingDiskBudgetExceeded {
                 projected,
                 budget: self.envelope.local_recording_blob_budget_bytes,
             });
         }
-        let mutable = guard.sessions.get_mut(&session_id).unwrap();
-        mutable.measured_recording_disk_bytes = disk_bytes;
-        mutable.recording_disk_bytes = mutable.effective_recording_bytes();
-        self.persist_locked(&guard);
         Ok(guard.snapshot(&self.envelope))
     }
 
@@ -1297,5 +1305,46 @@ mod tests {
         // Now s2 can expand into the newly freed 7,800 bytes (up to 9,800 total for s2).
         let s2_expanded = broker.allocate_recording_budget_for_session(s2, 9_800).unwrap();
         assert_eq!(s2_expanded, 9_800);
+    }
+
+    #[test]
+    fn over_budget_measurement_updates_measured_disk_bytes_before_returning_error() {
+        let mut env = NodeSessionResourceEnvelope::compact_vps();
+        env.local_recording_blob_budget_bytes = 10_000;
+        let broker = NodeResourceBroker::open(env, None).unwrap();
+
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        broker.admit_session(s1, 64 * 1024, 64 * 1024).unwrap();
+        broker.admit_session(s2, 64 * 1024, 64 * 1024).unwrap();
+
+        assert_eq!(broker.allocate_recording_budget_for_session(s1, 6_000).unwrap(), 6_000);
+        assert_eq!(broker.allocate_recording_budget_for_session(s2, 4_000).unwrap(), 4_000);
+
+        // Initial within-budget measurement on s1.
+        broker.set_session_recording_disk_bytes(s1, 3_000).unwrap();
+
+        // Host s1 reports an over-budget spike to 7,500 bytes (projected 7,500 + 4,000 = 11,500 > 10,000).
+        let err = broker
+            .set_session_recording_disk_bytes(s1, 7_500)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ResourceAdmissionError::RecordingDiskBudgetExceeded {
+                projected: 11_500,
+                budget: 10_000,
+            }
+        );
+
+        // Observed 7,500 bytes MUST already be stored (NEVER retaining stale 3,000 bytes!).
+        let snap = broker.usage_snapshot();
+        assert_eq!(snap.measured_recording_disk_bytes, 7_500);
+        assert_eq!(snap.recording_disk_bytes, 11_500);
+
+        // Revoking s1's active quota to 0 MUST still account for the full observed 7,500 bytes!
+        let after_revoke = broker.revoke_session_recording_quota(s1, 0);
+        assert_eq!(after_revoke.reserved_recording_quota_bytes, 4_000);
+        assert_eq!(after_revoke.measured_recording_disk_bytes, 7_500);
+        assert_eq!(after_revoke.recording_disk_bytes, 11_500);
     }
 }

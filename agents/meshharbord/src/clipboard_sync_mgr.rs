@@ -190,8 +190,10 @@ struct SyncInner {
     relay_ready_waiters: HashMap<String, Arc<tokio::sync::Notify>>,
     /// Single fetch owner enforcement per `(account_generation, item_id)` so overlapping
     /// `relay_ready` notifications or concurrent applies NEVER spawn a competing writer
-    /// to the same `.part` path (`Board B #7`).
-    in_flight_downloads: HashMap<(u64, String), Arc<tokio::sync::Notify>>,
+    /// to the same `.part` path (`Board B #7`). Uses retained `watch::Sender<bool>` state
+    /// (`false` -> `true` on completion) so waiters cloning a receiver under this lock
+    /// NEVER miss completion notifications regardless of scheduling order (`Board B #5`)!
+    in_flight_downloads: HashMap<(u64, String), Arc<watch::Sender<bool>>>,
 }
 
 pub struct ClipboardSyncManager {
@@ -212,6 +214,10 @@ pub struct ClipboardSyncManager {
     /// final rename so `clear_on_logout` cancels, joins, and deletes all temp files
     /// synchronously before returning (`Board B #2`).
     active_staging_copies: Mutex<HashMap<u64, ActiveStagingCopy>>,
+    /// Staging file paths whose removal failed or whose staging copy timed out during
+    /// logout — ownership is NEVER discarded; retried on maintenance ticks and before
+    /// subsequent login/operations (`Board B #2`).
+    pending_staging_cleanup: Mutex<Vec<PathBuf>>,
     next_staging_copy_id: AtomicU64,
     /// Cancellable desktop monitor lifecycle.
     monitor_cancel_tx: watch::Sender<bool>,
@@ -227,6 +233,13 @@ pub struct ClipboardSyncManager {
     /// Optional test override for the native 3-OS concealed clipboard probe.
     #[cfg(test)]
     native_concealed_probe: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Optional test override injecting transient staging file deletion errors (`Board B #2`).
+    #[cfg(test)]
+    staging_remove_hook:
+        Mutex<Option<Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>>>,
+    /// Optional test override shrinking the logout staging join timeout (`Board B #2`).
+    #[cfg(test)]
+    logout_staging_join_timeout: Mutex<Option<Duration>>,
 }
 
 impl ClipboardSyncManager {
@@ -268,6 +281,7 @@ impl ClipboardSyncManager {
             os_clipboard_lock: tokio::sync::Mutex::new(()),
             logout_commit_lock: tokio::sync::Mutex::new(()),
             active_staging_copies: Mutex::new(HashMap::new()),
+            pending_staging_cleanup: Mutex::new(Vec::new()),
             next_staging_copy_id: AtomicU64::new(1),
             monitor_cancel_tx,
             monitor_task: tokio::sync::Mutex::new(None),
@@ -278,7 +292,103 @@ impl ClipboardSyncManager {
             relay_pulls_completed: AtomicU64::new(0),
             #[cfg(test)]
             native_concealed_probe: Mutex::new(None),
+            #[cfg(test)]
+            staging_remove_hook: Mutex::new(None),
+            #[cfg(test)]
+            logout_staging_join_timeout: Mutex::new(None),
         })
+    }
+
+    fn try_unlink_staging_path(&self, path: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .staging_remove_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return hook(path);
+        }
+        std::fs::remove_file(path)
+    }
+
+    fn enqueue_pending_staging_cleanup(&self, path: PathBuf) {
+        let mut pending = self
+            .pending_staging_cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !pending.contains(&path) {
+            pending.push(path);
+        }
+    }
+
+    /// Attempt to delete one staging file; on any error other than `NotFound`, retain
+    /// cleanup ownership in `pending_staging_cleanup` for future retries (`Board B #2`).
+    fn remove_staging_file_or_retain(&self, path: PathBuf) -> bool {
+        match self.try_unlink_staging_path(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %e,
+                    "clipboard-sync: staging file removal failed; retaining cleanup ownership for retry"
+                );
+                self.enqueue_pending_staging_cleanup(path);
+                false
+            }
+        }
+    }
+
+    /// Retry removing every staging path retained in `pending_staging_cleanup`, returning
+    /// the number of paths still requiring cleanup (`Board B #2`).
+    pub fn drain_pending_staging_cleanup(&self) -> usize {
+        let paths: Vec<PathBuf> = {
+            let mut pending = self
+                .pending_staging_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return 0;
+            }
+            std::mem::take(&mut *pending)
+        };
+        let mut still_pending = Vec::new();
+        for p in paths {
+            match self.try_unlink_staging_path(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(
+                        path = %p.display(),
+                        %e,
+                        "clipboard-sync: retry removal of staging file failed; retaining for next tick"
+                    );
+                    still_pending.push(p);
+                }
+            }
+        }
+        let remaining = still_pending.len();
+        if !still_pending.is_empty() {
+            let mut pending = self
+                .pending_staging_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for p in still_pending {
+                if !pending.contains(&p) {
+                    pending.push(p);
+                }
+            }
+            return pending.len();
+        }
+        remaining
+    }
+
+    pub fn pending_staging_cleanup_count(&self) -> usize {
+        self.pending_staging_cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn current_generation(&self) -> u64 {
@@ -437,15 +547,47 @@ impl ClipboardSyncManager {
 
     /// Stop and join the background desktop monitor BEFORE clearing in-memory history,
     /// outbound P2P sources, loop-guard state, and temp clipboard cache on logout.
-    /// Bumps `account_generation` and cancels all in-flight transfers immediately (`P1 #15`).
+    ///
+    /// Atomically bumps `account_generation`, closes staging registration, and collects
+    /// all in-flight staging workers INSIDE `logout_commit_lock`, retaining persistent
+    /// cleanup ownership in `pending_staging_cleanup` for any timed-out worker or failed
+    /// file removal (`P1 #15`, `Board B #2`).
     pub async fn clear_on_logout(&self) {
-        let next_gen = self
-            .account_generation
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        self.logged_out.store(true, Ordering::SeqCst);
-        self.monitor_cancel_tx.send_replace(true);
-        self.transfer_cancel_tx.send_replace(next_gen);
+        // Phase 1 (ATOMIC FENCE inside `logout_commit_lock`):
+        // Bump generation + mark logged out + close staging registration + collect & cancel
+        // every in-flight staging worker atomically so zero new staging files can be created!
+        let mut active_copies: Vec<(
+            tokio_util::sync::CancellationToken,
+            watch::Receiver<bool>,
+            Arc<Mutex<Vec<PathBuf>>>,
+        )> = {
+            let _commit_guard = self.logout_commit_lock.lock().await;
+            let next_gen = self
+                .account_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            self.logged_out.store(true, Ordering::SeqCst);
+            self.monitor_cancel_tx.send_replace(true);
+            self.transfer_cancel_tx.send_replace(next_gen);
+
+            let g = self
+                .active_staging_copies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let list: Vec<_> = g
+                .values()
+                .map(|c| {
+                    c.cancel.cancel();
+                    (
+                        c.cancel.clone(),
+                        c.done_rx.clone(),
+                        Arc::clone(&c.tmp_paths),
+                    )
+                })
+                .collect();
+            list
+        };
+
         let handle = {
             let mut task_guard = self.monitor_task.lock().await;
             task_guard.take()
@@ -455,52 +597,62 @@ impl ClipboardSyncManager {
                 tracing::warn!("clipboard-sync: monitor task did not exit within 3s during logout");
             }
         }
-        // Cancel every in-flight Downloads staging copy immediately AND synchronously join
-        // them before returning so zero staging temp files or workers survive logout (`Board B #2`)!
-        let mut active_copies: Vec<(
-            tokio_util::sync::CancellationToken,
-            watch::Receiver<bool>,
-            Arc<Mutex<Vec<PathBuf>>>,
-        )> = {
-            let g = self
-                .active_staging_copies
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            g.values()
-                .map(|c| {
-                    (
-                        c.cancel.clone(),
-                        c.done_rx.clone(),
-                        Arc::clone(&c.tmp_paths),
-                    )
-                })
-                .collect()
+
+        let join_timeout = {
+            #[cfg(test)]
+            {
+                self.logout_staging_join_timeout
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or(Duration::from_secs(5))
+            }
+            #[cfg(not(test))]
+            {
+                Duration::from_secs(5)
+            }
         };
-        for (tok, _, _) in &active_copies {
-            tok.cancel();
-        }
+
         for (_, done_rx, tmp_paths) in &mut active_copies {
-            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let joined = tokio::time::timeout(join_timeout, async {
                 while !*done_rx.borrow_and_update() {
                     if done_rx.changed().await.is_err() {
                         break;
                     }
                 }
             })
-            .await;
-            let leftover: Vec<PathBuf> = tmp_paths
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain(..)
-                .collect();
-            for p in leftover {
-                let _ = std::fs::remove_file(p);
+            .await
+            .is_ok();
+            if joined {
+                let leftover: Vec<PathBuf> = tmp_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain(..)
+                    .collect();
+                for p in leftover {
+                    let _ = self.remove_staging_file_or_retain(p);
+                }
+            } else {
+                // Worker still blocked in filesystem syscall past timeout:
+                // RETAIN every staging path in `pending_staging_cleanup` WITHOUT draining
+                // `tmp_paths`, so BOTH the worker's own RAII `StagingFileCleanupGuard` on
+                // unwind AND periodic cleanup retries delete it cleanly (`Board B #2`)!
+                tracing::warn!(
+                    timeout_ms = join_timeout.as_millis() as u64,
+                    "clipboard-sync: staging worker exceeded logout join timeout; retaining persistent cleanup ownership"
+                );
+                let snapshot: Vec<PathBuf> = tmp_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                for p in snapshot {
+                    self.enqueue_pending_staging_cleanup(p);
+                }
             }
         }
 
         let _commit_guard = self.logout_commit_lock.lock().await;
-        // Defensive sweep under `logout_commit_lock`: no new copy can register once
-        // `account_generation` bumped + `logged_out = true`, so cancel & unlink any residual paths.
+        // Defensive sweep under `logout_commit_lock`: retain any path whose worker is still
+        // running or whose unlink fails — NEVER discard cleanup ownership!
         {
             let copies = self
                 .active_staging_copies
@@ -508,19 +660,23 @@ impl ClipboardSyncManager {
                 .unwrap_or_else(|e| e.into_inner());
             for c in copies.values() {
                 c.cancel.cancel();
-                let leftover: Vec<PathBuf> = c
+                let snapshot: Vec<PathBuf> = c
                     .tmp_paths
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .drain(..)
-                    .collect();
-                for p in leftover {
-                    let _ = std::fs::remove_file(p);
+                    .clone();
+                for p in snapshot {
+                    self.enqueue_pending_staging_cleanup(p);
                 }
             }
         }
+        let _ = self.drain_pending_staging_cleanup();
+
         let _os_guard = self.os_clipboard_lock.lock().await;
-        let (waiters, dl_waiters): (Vec<Arc<tokio::sync::Notify>>, Vec<Arc<tokio::sync::Notify>>) = {
+        let (waiters, dl_waiters): (
+            Vec<Arc<tokio::sync::Notify>>,
+            Vec<Arc<watch::Sender<bool>>>,
+        ) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.ring.clear_on_logout();
             g.outbound_sources.clear();
@@ -528,14 +684,14 @@ impl ClipboardSyncManager {
             g.last_seen_sha = None;
             g.last_seen_files_fp = None;
             let rw = g.relay_ready_waiters.drain().map(|(_, n)| n).collect();
-            let dw = g.in_flight_downloads.drain().map(|(_, n)| n).collect();
+            let dw = g.in_flight_downloads.drain().map(|(_, tx)| tx).collect();
             (rw, dw)
         };
         for n in waiters {
             n.notify_waiters();
         }
-        for n in dl_waiters {
-            n.notify_waiters();
+        for tx in dl_waiters {
+            let _ = tx.send(true);
         }
         let _ = std::fs::remove_dir_all(&self.cache_dir);
     }
@@ -1777,25 +1933,25 @@ impl ClipboardSyncManager {
             ));
         }
 
-        // Enforce strictly ONE fetch owner per `(expected_gen, item_id)` (`Board B #7`):
-        // concurrent callers (e.g. overlapping `relay_ready` or on-demand `apply`) wait for
-        // the active owner and reuse its validated files instead of truncating the same `.part`!
+        // Enforce strictly ONE fetch owner per `(expected_gen, item_id)` (`Board B #7`, `#5`):
+        // concurrent callers clone a retained-state `watch::Receiver<bool>` WHILE holding the
+        // `in_flight_downloads` lock so owner completion BEFORE waiter awaits `wait_for` NEVER hangs!
         struct FetchOwnerGuard<'a> {
             mgr: &'a ClipboardSyncManager,
             key: (u64, String),
-            notify: Arc<tokio::sync::Notify>,
+            done_tx: Arc<watch::Sender<bool>>,
         }
         impl Drop for FetchOwnerGuard<'_> {
             fn drop(&mut self) {
                 {
                     let mut g = self.mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(cur) = g.in_flight_downloads.get(&self.key)
-                        && Arc::ptr_eq(cur, &self.notify)
+                        && Arc::ptr_eq(cur, &self.done_tx)
                     {
                         g.in_flight_downloads.remove(&self.key);
                     }
                 }
-                self.notify.notify_waiters();
+                let _ = self.done_tx.send(true);
             }
         }
 
@@ -1809,23 +1965,25 @@ impl ClipboardSyncManager {
             }
             let existing = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(n) = g.in_flight_downloads.get(&owner_key) {
-                    Err(Arc::clone(n))
+                if let Some(tx) = g.in_flight_downloads.get(&owner_key) {
+                    Err(tx.subscribe())
                 } else {
-                    let n = Arc::new(tokio::sync::Notify::new());
-                    g.in_flight_downloads.insert(owner_key.clone(), Arc::clone(&n));
-                    Ok(n)
+                    let (tx, _rx) = watch::channel(false);
+                    let tx = Arc::new(tx);
+                    g.in_flight_downloads
+                        .insert(owner_key.clone(), Arc::clone(&tx));
+                    Ok(tx)
                 }
             };
             match existing {
-                Ok(notify) => {
+                Ok(done_tx) => {
                     break FetchOwnerGuard {
                         mgr: self,
                         key: owner_key,
-                        notify,
+                        done_tx,
                     };
                 }
-                Err(existing_notify) => {
+                Err(mut existing_done_rx) => {
                     tokio::select! {
                         biased;
                         _ = wait_for_generation_change(&mut owner_cancel_rx, expected_gen) => {
@@ -1833,7 +1991,7 @@ impl ClipboardSyncManager {
                                 "clipboard transfer cancelled by logout".into(),
                             ));
                         }
-                        _ = existing_notify.notified() => {}
+                        _ = existing_done_rx.wait_for(|done| *done) => {}
                     }
                     // After the previous owner finishes, check if the item is already materialized & ready!
                     let already_materialized: Option<(Vec<PathBuf>, &'static str)> = {
@@ -2038,6 +2196,7 @@ impl ClipboardSyncManager {
         &self,
         req: ClipboardApplyRequest,
     ) -> Result<ClipboardApplyOutcome, ClipboardMgrError> {
+        let _ = self.drain_pending_staging_cleanup();
         let start_gen = self.current_generation();
         if !self.is_generation_current(start_gen) {
             return Err(ClipboardMgrError::Validation(
@@ -2259,6 +2418,7 @@ impl ClipboardSyncManager {
     pub fn spawn_desktop_monitor(self: &Arc<Self>) {
         #[cfg(all(feature = "clipboard", not(feature = "router")))]
         {
+            let _ = self.drain_pending_staging_cleanup();
             if self.logged_out.swap(false, Ordering::SeqCst) {
                 let next_gen = self
                     .account_generation
@@ -2303,6 +2463,9 @@ impl ClipboardSyncManager {
                                 break;
                             }
                             tick_count = tick_count.wrapping_add(1);
+                            if mgr.pending_staging_cleanup_count() > 0 {
+                                let _ = mgr.drain_pending_staging_cleanup();
+                            }
                             if tick_count % 300 == 0 {
                                 sweep_expired_cache_dirs(&mgr.cache_dir, CLIPBOARD_CACHE_TTL_MS);
                             }
@@ -3081,6 +3244,8 @@ impl ClipboardSyncManager {
     ) -> Result<Vec<String>, ClipboardMgrError> {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+        let _ = self.drain_pending_staging_cleanup();
+
         let copy_id = self.next_staging_copy_id.fetch_add(1, Ordering::AcqRel);
         let cancel = tokio_util::sync::CancellationToken::new();
         let tracked_tmp_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3108,13 +3273,17 @@ impl ClipboardSyncManager {
                 );
         }
 
-        struct StagingCopyGuard<'a> {
+        // RAII cleanup guard attached directly to this staging copy worker (`Board B #2`):
+        // even if a blocked FS syscall returns AFTER logout's join timeout, unwinding/dropping
+        // this guard immediately unlinks all uncommitted staging files (or retains failed
+        // removals in `pending_staging_cleanup` — NEVER discarding cleanup ownership!).
+        struct StagingFileCleanupGuard<'a> {
             mgr: &'a ClipboardSyncManager,
             copy_id: u64,
             tmp_paths: Arc<Mutex<Vec<PathBuf>>>,
             done_tx: watch::Sender<bool>,
         }
-        impl Drop for StagingCopyGuard<'_> {
+        impl Drop for StagingFileCleanupGuard<'_> {
             fn drop(&mut self) {
                 let leftovers: Vec<PathBuf> = self
                     .tmp_paths
@@ -3123,7 +3292,7 @@ impl ClipboardSyncManager {
                     .drain(..)
                     .collect();
                 for p in leftovers {
-                    let _ = std::fs::remove_file(p);
+                    let _ = self.mgr.remove_staging_file_or_retain(p);
                 }
                 self.mgr
                     .active_staging_copies
@@ -3133,7 +3302,7 @@ impl ClipboardSyncManager {
                 let _ = self.done_tx.send(true);
             }
         }
-        let _staging_guard = StagingCopyGuard {
+        let _staging_guard = StagingFileCleanupGuard {
             mgr: self,
             copy_id,
             tmp_paths: Arc::clone(&tracked_tmp_paths),
@@ -3153,11 +3322,6 @@ impl ClipboardSyncManager {
         let mut buf = vec![0u8; 64 * 1024];
 
         for (idx, src_str) in local_paths.iter().enumerate() {
-            if cancel.is_cancelled() || !self.is_generation_current(expected_gen) {
-                return Err(ClipboardMgrError::Validation(
-                    "clipboard apply cancelled by logout".into(),
-                ));
-            }
             let src = Path::new(src_str);
             if !src.is_file() {
                 continue;
@@ -3169,11 +3333,20 @@ impl ClipboardSyncManager {
             let base_name = sanitize_cache_filename(raw_name, idx);
             let tmp_path = dl_dir.join(format!(".meshharbor-dl-stage-{}.tmp", new_uuid_v4()));
 
-            // Track temp path BEFORE opening/creating on disk so logout always knows its exact path!
-            tracked_tmp_paths
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(tmp_path.clone());
+            // Verify generation & register `tmp_path` atomically inside `logout_commit_lock`
+            // BEFORE creating any staging file on disk (`Board B #2`)!
+            {
+                let _fence_guard = self.logout_commit_lock.lock().await;
+                if cancel.is_cancelled() || !self.is_generation_current(expected_gen) {
+                    return Err(ClipboardMgrError::Validation(
+                        "clipboard apply cancelled by logout".into(),
+                    ));
+                }
+                tracked_tmp_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(tmp_path.clone());
+            }
 
             let mut reader = tokio::fs::File::open(src).await.map_err(|e| {
                 ClipboardMgrError::Persistence(format!("open clipboard file for Downloads: {e}"))
@@ -4728,5 +4901,125 @@ mod tests {
             "overlapping relay_ready notifications must NEVER launch competing downloads"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn logout_retains_staging_cleanup_ownership_across_remove_failure_and_worker_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            tmp.path().to_path_buf(),
+            "dev-b2".into(),
+            "Mac".into(),
+            String::new(),
+            String::new(),
+        );
+        let dl_dir = tmp.path().join("downloads-b2");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        // Part A: Simulated transient remove_file failure during logout MUST retain path in
+        // `pending_staging_cleanup` and delete it on subsequent retry (`Board B #2`)!
+        let fail_remove = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_remove);
+        *mgr.staging_remove_hook.lock().unwrap() = Some(Arc::new(move |p: &Path| {
+            if fail_flag.load(Ordering::Acquire) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated transient lock",
+                ))
+            } else {
+                std::fs::remove_file(p)
+            }
+        }));
+        *mgr.logout_staging_join_timeout.lock().unwrap() = Some(Duration::from_millis(30));
+
+        let staged_file = dl_dir.join(".meshharbor-dl-stage-stuck.tmp");
+        std::fs::write(&staged_file, b"sensitive-old-account-bytes").unwrap();
+        let tracked_paths = Arc::new(Mutex::new(vec![staged_file.clone()]));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (done_tx, done_rx) = watch::channel(false);
+        let copy_id = mgr.next_staging_copy_id.fetch_add(1, Ordering::AcqRel);
+        mgr.active_staging_copies.lock().unwrap().insert(
+            copy_id,
+            ActiveStagingCopy {
+                cancel: cancel.clone(),
+                tmp_paths: Arc::clone(&tracked_paths),
+                done_rx,
+            },
+        );
+
+        // Logout times out joining the blocked worker AND remove_file fails transiently ->
+        // cleanup ownership MUST remain in `pending_staging_cleanup`!
+        mgr.clear_on_logout().await;
+        assert!(cancel.is_cancelled());
+        assert_eq!(
+            mgr.pending_staging_cleanup_count(),
+            1,
+            "logout MUST retain cleanup ownership when worker times out or unlink fails"
+        );
+        assert!(staged_file.is_file());
+
+        // Now transient lock clears & worker finally finishes/drops its guard -> file deleted cleanly!
+        fail_remove.store(false, Ordering::Release);
+        let remaining_after_retry = mgr.drain_pending_staging_cleanup();
+        assert_eq!(remaining_after_retry, 0);
+        assert_eq!(mgr.pending_staging_cleanup_count(), 0);
+        assert!(
+            !staged_file.exists(),
+            "retained staging file must be deleted on cleanup retry"
+        );
+        let _ = done_tx.send(true);
+        mgr.active_staging_copies.lock().unwrap().remove(&copy_id);
+    }
+
+    #[tokio::test]
+    async fn download_waiter_wakes_immediately_when_owner_completes_before_wait_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            tmp.path().to_path_buf(),
+            "dev-b5".into(),
+            "Linux".into(),
+            String::new(),
+            String::new(),
+        );
+        let cur_gen = mgr.current_generation();
+        let item_id = new_uuid_v4();
+        let owner_key = (cur_gen, item_id.clone());
+
+        // 1. Owner inserts `watch::Sender<bool>(false)` into `in_flight_downloads`.
+        let (owner_tx, _owner_rx) = watch::channel(false);
+        let owner_tx = Arc::new(owner_tx);
+        {
+            let mut g = mgr.inner.lock().unwrap();
+            g.in_flight_downloads
+                .insert(owner_key.clone(), Arc::clone(&owner_tx));
+        }
+
+        // 2. Overlapping waiter clones `watch::Receiver<bool>` WHILE holding the lock,
+        //    then releases the lock BEFORE awaiting `wait_for`.
+        let mut waiter_rx = {
+            let g = mgr.inner.lock().unwrap();
+            g.in_flight_downloads
+                .get(&owner_key)
+                .expect("owner registered")
+                .subscribe()
+        };
+
+        // 3. Race window: Owner completes, removes itself, sends `true`, and drops `owner_tx`
+        //    STRICTLY BEFORE the waiter begins awaiting `wait_for(|done| *done)` (`Board B #5`)!
+        {
+            let mut g = mgr.inner.lock().unwrap();
+            g.in_flight_downloads.remove(&owner_key);
+        }
+        let _ = owner_tx.send(true);
+        drop(owner_tx);
+
+        // 4. Waiter now calls `wait_for(|done| *done)` -> MUST wake immediately with ZERO hang!
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            waiter_rx.wait_for(|done| *done),
+        )
+        .await
+        .expect("retained watch completion state must wake waiter immediately without hanging")
+        .expect("watch receiver observes true");
     }
 }

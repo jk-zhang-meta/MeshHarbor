@@ -115,6 +115,10 @@ pub(crate) const IPC_SESSION_NOTIFY_POLICY: u8 = 0x9E;
 pub(crate) const IPC_SESSION_RECORDING_QUOTA: u8 = 0x9F;
 #[cfg(feature = "ssh-server")]
 pub(crate) const IPC_SESSION_HANDOFF_CANCEL: u8 = 0xA0;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_RECORDING_QUOTA_ACK: u8 = 0xA1;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_QUIESCE_CANCEL: u8 = 0xA2;
 
 /// Bounded post-exit PTY drain budget (`2,000 ms`) and strictly larger host teardown
 /// ceiling headroom (`2,500 ms`) so teardown never drops `ev_rx` prematurely (`Board A F10`).
@@ -282,6 +286,27 @@ pub struct SessionNotifyPolicyIpcRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecordingQuotaIpcRequest {
     pub budget_bytes: u64,
+}
+
+/// Explicit host acknowledgement confirming the recorder applied an updated/zero quota (`Board A F4`).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecordingQuotaIpcAck {
+    pub applied_budget_bytes: u64,
+    pub active_recording_state: meshharbor_node_core::session::RecordingState,
+}
+
+/// Explicit cancellation request sent when a stream closes while awaiting `QuiescencePending`
+/// promotion so closing during delayed promotion never leaves an orphan writer (`Board A F13`).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionQuiesceCancelIpcRequest {
+    pub writer_gen: u64,
+    pub binding_gen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<uuid::Uuid>,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -894,7 +919,20 @@ struct PendingSessionControlQuiesce {
     wait_deadline: Option<tokio::time::Instant>,
     writer_gen: u64,
     binding_gen: u64,
+    binding_id: Option<uuid::Uuid>,
     blocked_since_ms: u64,
+}
+
+/// Tracks the subscribed stream IPC `conn_id` currently waiting on a parked
+/// `QuiesceState::Pending` promotion so abrupt stream/IPC teardown cancels the
+/// pending grant instead of promoting an orphan writer (`Board A F13`).
+#[cfg(feature = "ssh-server")]
+struct PendingQuiescenceOwner {
+    conn_id: u64,
+    writer_gen: u64,
+    binding_gen: u64,
+    binding_id: Option<uuid::Uuid>,
+    handoff_id: Option<uuid::Uuid>,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -971,6 +1009,10 @@ struct HostCore {
     /// Session-control IPC call waiting up to `quiesce_wait_ms` for OS write settlement;
     /// if wait elapses, replies `QuiescencePending` while LEAVING arbiter in `QuiesceState::Pending`!
     pending_session_control_quiesce: Option<PendingSessionControlQuiesce>,
+    /// Subscribed stream IPC connection owning a parked `QuiescencePending` promotion (`Board A F13`).
+    pending_quiescence_owner: Option<PendingQuiescenceOwner>,
+    /// Explicit counter of subscriber `OutputOverflow` / `Exited` delivery timeouts during shutdown (`Board A F9`).
+    shutdown_event_flush_failures: u64,
     /// Active writer lease minted by [`arbiter::SessionArbiter`] for the attached legacy SSH conn.
     legacy_writer_lease: Option<(u64, meshharbor_node_core::session::WriterLease, u64)>,
     /// Monotonic resize sequence counter used for legacy `WireFrame::Resize` bridging.
@@ -1148,6 +1190,8 @@ impl HostCore {
             flood_coalescer: OutputFloodCoalescer::default_30hz(),
             pending_legacy_quiesce_attach: None,
             pending_session_control_quiesce: None,
+            pending_quiescence_owner: None,
+            shutdown_event_flush_failures: 0,
             legacy_writer_lease: None,
             legacy_resize_seq: 0,
             received_offset: 0,
@@ -2342,6 +2386,7 @@ impl HostCore {
         confirmed_input_offset: u64,
         now_ms: u64,
     ) {
+        self.pending_quiescence_owner = None;
         self.push_session_event(SessionHostEventPush::QuiescencePromoted {
             lease: lease.clone(),
             is_handoff_commit,
@@ -2521,6 +2566,13 @@ impl HostCore {
             } => *quiesce_wait_ms,
             _ => 0,
         };
+        let requested_binding_id = match &req.request.intent {
+            meshharbor_node_core::session::SessionControlIntent::CommitReconnect {
+                prepared_binding_id,
+                ..
+            } => Some(*prepared_binding_id),
+            _ => None,
+        };
         let is_watch = matches!(
             req.request.intent,
             meshharbor_node_core::session::SessionControlIntent::Watch
@@ -2546,6 +2598,22 @@ impl HostCore {
         if let meshharbor_node_core::session::ControlOutcome::QuiescencePending {
             writer_gen,
             binding_gen,
+            ..
+        } = outcome
+            && self.session_event_subs.contains_key(&conn_id)
+        {
+            self.pending_quiescence_owner = Some(PendingQuiescenceOwner {
+                conn_id,
+                writer_gen,
+                binding_gen,
+                binding_id: requested_binding_id,
+                handoff_id: None,
+            });
+        }
+
+        if let meshharbor_node_core::session::ControlOutcome::QuiescencePending {
+            writer_gen,
+            binding_gen,
             blocked_since_ms,
         } = outcome
             && quiesce_wait_ms > 0
@@ -2562,6 +2630,7 @@ impl HostCore {
                 ),
                 writer_gen,
                 binding_gen,
+                binding_id: requested_binding_id,
                 blocked_since_ms,
             });
             return;
@@ -2698,11 +2767,142 @@ impl HostCore {
         }
     }
 
-    fn handle_session_recording_quota_ipc(&mut self, req: SessionRecordingQuotaIpcRequest) {
+    fn handle_session_recording_quota_ipc(
+        &mut self,
+        conn_id: u64,
+        req: SessionRecordingQuotaIpcRequest,
+    ) {
         self.local_recording_blob_budget_bytes = req.budget_bytes;
         if let Some(ref mut rec) = self.recorder {
             rec.update_node_blob_budget(req.budget_bytes);
             self.recording_state = rec.manifest().recording_state;
+        }
+        let ack = SessionRecordingQuotaIpcAck {
+            applied_budget_bytes: self.local_recording_blob_budget_bytes,
+            active_recording_state: self.recording_state,
+        };
+        if let Ok(body) = serde_json::to_vec(&ack) {
+            self.send_raw_to_conn(conn_id, IPC_SESSION_RECORDING_QUOTA_ACK, body);
+        }
+    }
+
+    fn handle_session_quiesce_cancel_ipc(
+        &mut self,
+        conn_id: u64,
+        req: SessionQuiesceCancelIpcRequest,
+    ) {
+        let now_ms = now_unix_ms();
+        let _ = self.arbiter.cancel_pending_quiescence_grant(
+            req.writer_gen,
+            req.binding_gen,
+            req.binding_id,
+            req.handoff_id,
+            now_ms,
+        );
+        if self
+            .pending_quiescence_owner
+            .as_ref()
+            .is_some_and(|o| o.writer_gen == req.writer_gen && o.binding_gen == req.binding_gen)
+        {
+            self.pending_quiescence_owner = None;
+        }
+        if self
+            .pending_session_control_quiesce
+            .as_ref()
+            .is_some_and(|p| p.writer_gen == req.writer_gen && p.binding_gen == req.binding_gen)
+        {
+            self.pending_session_control_quiesce = None;
+        }
+        let resp = SessionControlIpcResponse {
+            outcome: meshharbor_node_core::session::ControlOutcome::Ok,
+            snapshot: None,
+            host_incarnation: self.host_incarnation,
+            confirmed_input_offset: self.arbiter.active_written_offset(),
+            active_binding_id: self.current_active_binding_id(),
+        };
+        if let Ok(body) = encode_session_ipc_json(&resp) {
+            self.send_raw_to_conn(conn_id, IPC_SESSION_CONTROL_RESP, body);
+        }
+        self.emit_viewer_delta_event();
+    }
+
+    /// Tear down a disconnected IPC connection, actively cancelling any pending
+    /// `QuiescencePending` promotion owned by `conn_id` so disconnect during delayed
+    /// promotion NEVER leaves an orphan writer seat (`Board A F13`)!
+    fn handle_conn_dropped(&mut self, conn_id: u64) {
+        let was_subscribed_stream = self.session_event_subs.contains_key(&conn_id);
+        self.conn_auth.remove(&conn_id);
+        self.watchers.remove(&conn_id);
+        self.session_event_subs.remove(&conn_id);
+        if let Some(obs_id) = self.session_observers.remove(&conn_id) {
+            self.arbiter.remove_observer(obs_id);
+        }
+        self.conns.remove(&conn_id);
+        if self
+            .pending_legacy_quiesce_attach
+            .as_ref()
+            .is_some_and(|p| p.conn_id == conn_id)
+        {
+            self.pending_legacy_quiesce_attach = None;
+        }
+        if let Some(pending) = self
+            .pending_session_control_quiesce
+            .take_if(|p| p.conn_id == conn_id)
+        {
+            let _ = self.arbiter.cancel_pending_quiescence_grant(
+                pending.writer_gen,
+                pending.binding_gen,
+                pending.binding_id,
+                None,
+                now_unix_ms(),
+            );
+            if self
+                .pending_quiescence_owner
+                .as_ref()
+                .is_some_and(|o| o.conn_id == conn_id)
+            {
+                self.pending_quiescence_owner = None;
+            }
+        } else if was_subscribed_stream
+            && let Some(owner) = self
+                .pending_quiescence_owner
+                .take_if(|o| o.conn_id == conn_id)
+        {
+            let _ = self.arbiter.cancel_pending_quiescence_grant(
+                owner.writer_gen,
+                owner.binding_gen,
+                owner.binding_id,
+                owner.handoff_id,
+                now_unix_ms(),
+            );
+        }
+        if self
+            .active_attach
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == conn_id)
+        {
+            if let Some((_, cand, _)) = self.active_attach.take() {
+                self.fence.release_owner(cand);
+            }
+            if let Some((_, lease, _)) = self.legacy_writer_lease.take() {
+                let _ = self.arbiter_dispatch_internal(
+                    meshharbor_node_core::session::SessionControlIntent::Disconnect {
+                        writer_gen: lease.writer_gen,
+                        binding_gen: lease.binding_gen,
+                        binding_id: lease.binding_id,
+                    },
+                    arbiter::CallerIdentity {
+                        principal_id: self.descriptor.principal.clone(),
+                        device_label: None,
+                    },
+                    now_unix_ms(),
+                );
+            }
+            self.enter_detached_state();
+            self.emit_viewer_delta_event();
+        }
+        if self.conns.is_empty() {
+            self.enter_orphan_state();
         }
     }
 
@@ -4076,55 +4276,7 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                         core.pending_stdin.clear();
                     }
                     InternalEvent::ConnDropped(conn_id) => {
-                        core.conn_auth.remove(&conn_id);
-                        core.watchers.remove(&conn_id);
-                        core.session_event_subs.remove(&conn_id);
-                        if let Some(obs_id) = core.session_observers.remove(&conn_id) {
-                            core.arbiter.remove_observer(obs_id);
-                        }
-                        core.conns.remove(&conn_id);
-                        if core
-                            .pending_legacy_quiesce_attach
-                            .as_ref()
-                            .is_some_and(|p| p.conn_id == conn_id)
-                        {
-                            core.pending_legacy_quiesce_attach = None;
-                        }
-                        if core
-                            .pending_session_control_quiesce
-                            .as_ref()
-                            .is_some_and(|p| p.conn_id == conn_id)
-                        {
-                            core.pending_session_control_quiesce = None;
-                        }
-                        if core
-                            .active_attach
-                            .as_ref()
-                            .is_some_and(|(id, _, _)| *id == conn_id)
-                        {
-                            if let Some((_, cand, _)) = core.active_attach.take() {
-                                core.fence.release_owner(cand);
-                            }
-                            if let Some((_, lease, _)) = core.legacy_writer_lease.take() {
-                                let _ = core.arbiter_dispatch_internal(
-                                    meshharbor_node_core::session::SessionControlIntent::Disconnect {
-                                        writer_gen: lease.writer_gen,
-                                        binding_gen: lease.binding_gen,
-                                        binding_id: lease.binding_id,
-                                    },
-                                    arbiter::CallerIdentity {
-                                        principal_id: core.descriptor.principal.clone(),
-                                        device_label: None,
-                                    },
-                                    now_unix_ms(),
-                                );
-                            }
-                            core.enter_detached_state();
-                            core.emit_viewer_delta_event();
-                        }
-                        if core.conns.is_empty() {
-                            core.enter_orphan_state();
-                        }
+                        core.handle_conn_dropped(conn_id);
                     }
                     InternalEvent::ClientFrame { conn_id, frame } => {
                         match frame {
@@ -4240,7 +4392,14 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                                 if let Ok(req) =
                                     serde_json::from_slice::<SessionRecordingQuotaIpcRequest>(&body)
                                 {
-                                    core.handle_session_recording_quota_ipc(req);
+                                    core.handle_session_recording_quota_ipc(conn_id, req);
+                                }
+                            }
+                            IPC_SESSION_QUIESCE_CANCEL => {
+                                if let Ok(req) =
+                                    serde_json::from_slice::<SessionQuiesceCancelIpcRequest>(&body)
+                                {
+                                    core.handle_session_quiesce_cancel_ipc(conn_id, req);
                                 }
                             }
                             IPC_SESSION_SUBSCRIBE_EVENTS => {
@@ -4308,18 +4467,9 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
         }
     }
 
-    // Best-effort bounded flush of any sticky `Exited` notices on previously saturated subscribers (`Board A F9`).
-    for (&cid, st) in &mut core.session_event_subs {
-        if let Some(exit_body) = st.pending_exit_body.take()
-            && let Some(ch) = core.conns.get(&cid)
-        {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(100),
-                ch.tx.send(OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, exit_body)),
-            )
-            .await;
-        }
-    }
+    // Bounded shutdown flush preserving STRICT `OutputOverflow`-before-`Exited` ordering
+    // and explicitly logging/recording any subscriber timeout failures (`Board A F9`).
+    let _ = flush_shutdown_session_events(&mut core, Duration::from_millis(200)).await;
 
     if let Some(ref mut rec) = core.recorder {
         if core.incomplete_drain {
@@ -4456,6 +4606,90 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(feature = "ssh-server")]
+async fn flush_shutdown_session_events(core: &mut HostCore, per_frame_timeout: Duration) -> usize {
+    let out_gen = core.profile_vt.output_generation();
+    let head_offset = core.ring.head_offset();
+    let overflow_body = serde_json::to_vec(&SessionHostEventPush::OutputOverflow {
+        output_generation: out_gen,
+        head_offset,
+    })
+    .ok();
+    let mut failures = 0usize;
+    for (&cid, st) in &mut core.session_event_subs {
+        let Some(ch) = core.conns.get(&cid) else {
+            continue;
+        };
+        if st.output_overflowed {
+            if let Some(ref ob) = overflow_body {
+                match tokio::time::timeout(
+                    per_frame_timeout,
+                    ch.tx.send(OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, ob.clone())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        st.output_overflowed = false;
+                    }
+                    Ok(Err(_)) => {
+                        failures += 1;
+                        core.shutdown_event_flush_failures =
+                            core.shutdown_event_flush_failures.saturating_add(1);
+                        tracing::warn!(
+                            conn_id = cid,
+                            "ssh-pty-host: subscriber channel closed before shutdown OutputOverflow flush"
+                        );
+                        continue;
+                    }
+                    Err(_) => {
+                        failures += 1;
+                        core.shutdown_event_flush_failures =
+                            core.shutdown_event_flush_failures.saturating_add(1);
+                        tracing::warn!(
+                            conn_id = cid,
+                            timeout_ms = per_frame_timeout.as_millis() as u64,
+                            "ssh-pty-host: timed out flushing OutputOverflow before Exited during shutdown"
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+        if !st.output_overflowed
+            && let Some(exit_body) = st.pending_exit_body.take()
+        {
+            match tokio::time::timeout(
+                per_frame_timeout,
+                ch.tx.send(OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, exit_body)),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    failures += 1;
+                    core.shutdown_event_flush_failures =
+                        core.shutdown_event_flush_failures.saturating_add(1);
+                    tracing::warn!(
+                        conn_id = cid,
+                        "ssh-pty-host: subscriber channel closed before shutdown Exited flush"
+                    );
+                }
+                Err(_) => {
+                    failures += 1;
+                    core.shutdown_event_flush_failures =
+                        core.shutdown_event_flush_failures.saturating_add(1);
+                    tracing::warn!(
+                        conn_id = cid,
+                        timeout_ms = per_frame_timeout.as_millis() as u64,
+                        "ssh-pty-host: timed out flushing sticky Exited event during shutdown"
+                    );
+                }
+            }
+        }
+    }
+    failures
 }
 
 #[cfg(all(test, feature = "ssh-server"))]
@@ -6399,5 +6633,256 @@ mod tests {
             }
             _ => panic!("expected explicit OutputOverflow push"),
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_flush_delivers_output_overflow_strictly_before_exited_and_records_timeouts() {
+        let desc = sample_desc();
+        let meta = sample_meta(&desc);
+        let mut core = HostCore::new(meta).unwrap();
+        // Capacity-2 channel: 1 slot pre-filled, drained asynchronously so shutdown flush
+        // MUST emit OutputOverflow strictly BEFORE Exited!
+        let (sub_tx, mut sub_rx) = mpsc::channel::<OutboundIpc>(1);
+        core.conns.insert(
+            9,
+            ConnHandle {
+                tx: sub_tx,
+                reader_cancel: tokio_util::sync::CancellationToken::new(),
+                v2_capable: true,
+            },
+        );
+        core.handle_session_subscribe_events(
+            9,
+            SessionSubscribeEventsRequest {
+                include_output: true,
+                include_snapshot: false,
+                include_directory_events: true,
+            },
+        );
+        let now = now_unix_ms();
+        core.ingest_pty_output(b"fill-slot".to_vec(), now);
+        core.ingest_pty_output(b"overflow-chunk".to_vec(), now + 1);
+        assert!(core.session_event_subs.get(&9).unwrap().output_overflowed);
+
+        let sid = uuid::Uuid::from_bytes(desc.sid.0);
+        core.push_session_event(SessionHostEventPush::Exited {
+            session_id: sid,
+            host_incarnation: core.host_incarnation,
+            exit_code: Some(0),
+            exited_at_unix_ms: now + 2,
+            incomplete_drain: true,
+        });
+        assert!(core.session_event_subs.get(&9).unwrap().pending_exit_body.is_some());
+
+        // Consumer drains items sequentially on a background task while shutdown flush runs!
+        let consumer = tokio::spawn(async move {
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                if let Some(OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, body)) = sub_rx.recv().await {
+                    if let Ok(ev) = decode_session_ipc_json::<SessionHostEventPush>(&body) {
+                        events.push(ev);
+                    }
+                }
+            }
+            events
+        });
+
+        let failures = flush_shutdown_session_events(&mut core, Duration::from_millis(250)).await;
+        assert_eq!(failures, 0);
+        assert_eq!(core.shutdown_event_flush_failures, 0);
+
+        let events = consumer.await.unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(events[0], SessionHostEventPush::OutputChunk { .. }));
+        assert!(
+            matches!(events[1], SessionHostEventPush::OutputOverflow { .. }),
+            "shutdown flush MUST deliver OutputOverflow strictly BEFORE Exited; got {:?}",
+            events
+        );
+        assert!(
+            matches!(
+                events[2],
+                SessionHostEventPush::Exited {
+                    incomplete_drain: true,
+                    ..
+                }
+            ),
+            "Exited must follow OutputOverflow preserving incomplete_drain; got {:?}",
+            events
+        );
+
+        // Part B: Permanently blocked subscriber MUST record explicit timeout failure!
+        let (stuck_tx, _stuck_rx) = mpsc::channel::<OutboundIpc>(1);
+        stuck_tx
+            .try_send(OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, b"{}".to_vec()))
+            .unwrap();
+        core.conns.insert(
+            10,
+            ConnHandle {
+                tx: stuck_tx,
+                reader_cancel: tokio_util::sync::CancellationToken::new(),
+                v2_capable: true,
+            },
+        );
+        core.handle_session_subscribe_events(
+            10,
+            SessionSubscribeEventsRequest {
+                include_output: true,
+                include_snapshot: false,
+                include_directory_events: true,
+            },
+        );
+        core.session_event_subs.get_mut(&10).unwrap().output_overflowed = true;
+        core.session_event_subs.get_mut(&10).unwrap().pending_exit_body = Some(b"{}".to_vec());
+        let stuck_failures =
+            flush_shutdown_session_events(&mut core, Duration::from_millis(20)).await;
+        assert_eq!(stuck_failures, 1);
+        assert_eq!(core.shutdown_event_flush_failures, 1);
+    }
+
+    #[test]
+    fn recording_quota_ipc_emits_explicit_ack_and_conn_drop_cancels_pending_quiescence() {
+        let desc = sample_desc();
+        let meta = sample_meta(&desc);
+        let mut core = HostCore::new(meta).unwrap();
+        let (tx1, mut rx1) = mpsc::channel::<OutboundIpc>(16);
+        let (tx2, _rx2) = mpsc::channel::<OutboundIpc>(16);
+        core.conns.insert(
+            1,
+            ConnHandle {
+                tx: tx1,
+                reader_cancel: tokio_util::sync::CancellationToken::new(),
+                v2_capable: true,
+            },
+        );
+        core.conns.insert(
+            2,
+            ConnHandle {
+                tx: tx2,
+                reader_cancel: tokio_util::sync::CancellationToken::new(),
+                v2_capable: true,
+            },
+        );
+        core.handle_session_subscribe_events(
+            2,
+            SessionSubscribeEventsRequest {
+                include_output: true,
+                include_snapshot: false,
+                include_directory_events: false,
+            },
+        );
+
+        // 1. Recording quota IPC MUST emit explicit `IPC_SESSION_RECORDING_QUOTA_ACK` (`Board A F4`)!
+        core.handle_session_recording_quota_ipc(
+            1,
+            SessionRecordingQuotaIpcRequest { budget_bytes: 0 },
+        );
+        match rx1.try_recv().expect("expected quota ACK frame") {
+            OutboundIpc::Raw(tag, body) => {
+                assert_eq!(tag, IPC_SESSION_RECORDING_QUOTA_ACK);
+                let ack: SessionRecordingQuotaIpcAck = serde_json::from_slice(&body).unwrap();
+                assert_eq!(ack.applied_budget_bytes, 0);
+            }
+            _ => panic!("expected Raw IPC_SESSION_RECORDING_QUOTA_ACK"),
+        }
+
+        // 2. Conn 2 attaches while an OS write is in flight -> enters QuiescencePending,
+        //    then disconnects abruptly (`handle_conn_dropped(2)`) -> MUST cancel arbiter grant (`Board A F13`)!
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinOp>(4);
+        core.stdin_tx = Some(stdin_tx);
+        let now = now_unix_ms();
+        let skey = core.arbiter.session_key();
+        let att1 = core.arbiter_dispatch_internal(
+            meshharbor_node_core::session::SessionControlIntent::Attach { quiesce_wait_ms: 0 },
+            arbiter::CallerIdentity {
+                principal_id: desc.principal.clone(),
+                device_label: Some("c1".into()),
+            },
+            now,
+        );
+        let lease1 = match att1 {
+            meshharbor_node_core::session::ControlOutcome::Granted { lease } => lease,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        core.handle_session_input_ipc(
+            1,
+            meshharbor_node_core::session::InputFrame {
+                session: skey,
+                writer_gen: lease1.writer_gen,
+                binding_gen: lease1.binding_gen,
+                binding_id: lease1.binding_id,
+                input_stream_id: lease1.input_stream_id,
+                offset: 0,
+                bytes: bytes::Bytes::from_static(b"slow-write"),
+            },
+        );
+        assert!(core.arbiter.has_in_flight_os_write());
+        let _ = core.arbiter_dispatch_internal(
+            meshharbor_node_core::session::SessionControlIntent::Detach {
+                writer_gen: lease1.writer_gen,
+                binding_gen: lease1.binding_gen,
+                binding_id: lease1.binding_id,
+            },
+            arbiter::CallerIdentity {
+                principal_id: desc.principal.clone(),
+                device_label: Some("c1".into()),
+            },
+            now + 1,
+        );
+        let req2 = meshharbor_node_core::session::SessionControlRequest {
+            protocol_revision: meshharbor_node_core::session::SESSION_PROTOCOL_REVISION,
+            request_id: uuid::Uuid::new_v4(),
+            issued_at_unix_ms: now + 2,
+            expires_at_unix_ms: now + 60_000,
+            request_digest: [0u8; 32],
+            session: skey,
+            intent: meshharbor_node_core::session::SessionControlIntent::Attach {
+                quiesce_wait_ms: 500,
+            },
+        }
+        .with_computed_digest();
+        core.handle_session_control_ipc(
+            2,
+            SessionControlIpcRequest {
+                request: req2,
+                principal_id: desc.principal.clone(),
+                device_label: Some("c2".into()),
+                include_snapshot: false,
+            },
+        );
+        assert!(core.arbiter.is_quiescence_pending());
+        assert!(core.pending_session_control_quiesce.is_some());
+
+        // Conn 2 drops while waiting in QuiescencePending -> cancels arbiter pending promotion!
+        core.handle_conn_dropped(2);
+        assert!(
+            !core.arbiter.is_quiescence_pending(),
+            "dropping IPC conn owning QuiescencePending must cancel arbiter pending grant"
+        );
+
+        // Complete the in-flight OS write -> ZERO orphan writer seat promoted!
+        if let Ok(StdinOp::Data {
+            conn_id,
+            is_session_input,
+            input_stream_id,
+            bytes,
+            started_at,
+            ..
+        }) = stdin_rx.try_recv()
+        {
+            core.apply_os_write_progress(
+                conn_id,
+                is_session_input,
+                input_stream_id,
+                bytes.len(),
+                true,
+                false,
+                started_at,
+            );
+        }
+        assert!(
+            core.arbiter.active_writer().is_none(),
+            "completing OS write after conn drop must NOT leave an orphan writer seat"
+        );
     }
 }
