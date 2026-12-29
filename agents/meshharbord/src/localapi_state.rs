@@ -1746,7 +1746,13 @@ impl DaemonState {
         // credential revocation (`P1 #8`).
         if let Some(hub) = crate::local_http_api::primary_hub() {
             hub.on_account_transition("", "retire_primary_runtime");
-            hub.clipboard.clear_on_logout().await;
+            let remaining_staging = hub.clipboard.clear_on_logout().await;
+            if remaining_staging > 0 {
+                tracing::warn!(
+                    remaining_staging,
+                    "clipboard-sync: logout cleanup left pending staging paths under background reaper"
+                );
+            }
         }
         if let Some(orgs) = self.orgs.as_ref()
             && let Ok(rows) = orgs.lock()

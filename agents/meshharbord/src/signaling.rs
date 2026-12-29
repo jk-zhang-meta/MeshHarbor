@@ -3276,6 +3276,10 @@ async fn connect_once(
     // (failing closed) when this control WS disconnects!
     let _bulk_v3_ws_guard = (!ctx.unenrolled)
         .then(|| crate::bulk_v3_broker::register_signaling_sink(&cfg.tenant_id, outbound_tx.clone()));
+    // Account-level remote QUIC session grant requests (`Board A N4`): bind this control WS
+    // outbound channel so `ssh_origin::request_remote_session_grant` can issue `ClientMsg::SshRequest`.
+    let _ssh_origin_ws_guard = (!ctx.unenrolled)
+        .then(|| crate::ssh_origin::register_signaling_sink(&cfg.tenant_id, outbound_tx.clone()));
     // Serialized SSH Directory Publisher forwarding (`P1 #4`): drain authenticated
     // `DirectoryEnvelope`s onto `outbound_tx` while this primary WS is connected,
     // aborting cleanly on disconnect so the next reconnect resumes without dropping frames.
@@ -7693,7 +7697,13 @@ async fn handle_server_msg(
             if ctx.is_primary {
                 if let Some(hub) = crate::local_http_api::primary_hub() {
                     hub.on_account_transition("", &format!("server_goodbye:{reason:?}"));
-                    hub.clipboard.clear_on_logout().await;
+                    let remaining_staging = hub.clipboard.clear_on_logout().await;
+                    if remaining_staging > 0 {
+                        warn!(
+                            remaining_staging,
+                            "clipboard-sync: logout cleanup left pending staging paths under background reaper"
+                        );
+                    }
                 }
                 tracing::error!(
                     ?reason,
@@ -9061,6 +9071,13 @@ async fn handle_server_msg(
                 (true, bulk_v3_grant)
             };
             use crate::ssh::{SshGrantAdmitInput, SshGrantAdmitOutcome};
+            let public_key_for_remote = public_key.clone();
+            let principal_for_remote = principal_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(caller.trim())
+                .to_string();
             match crate::ssh::admit_grant(
                 agent_cfg,
                 SshGrantAdmitInput {
@@ -9084,6 +9101,21 @@ async fn handle_server_msg(
                 },
             ) {
                 SshGrantAdmitOutcome::Recorded => {
+                    if let Ok(tenant_oid) = meshharbor_id::ObjectId::parse_str(&agent_cfg.tenant_id)
+                        && let Some(hub) = crate::local_http_api::primary_hub()
+                    {
+                        hub.session_stream.register_remote_session_grant(
+                            crate::ssh_persist::local_stream::RemoteSessionGrant {
+                                grant_id: grant_id.clone(),
+                                tenant_id: tenant_oid,
+                                principal_id: principal_for_remote,
+                                public_key: public_key_for_remote,
+                                expires_at_ms,
+                                resume_allowed,
+                                one_command,
+                            },
+                        );
+                    }
                     let _ = outbound_tx
                         .send(ClientMsg::SshGrantAck {
                             grant_id,
@@ -9268,6 +9300,27 @@ async fn handle_server_msg(
             reason,
         } => {
             let org_id = agent_cfg.org_runtime_key();
+            if let Ok(tenant_oid) = meshharbor_id::ObjectId::parse_str(&agent_cfg.tenant_id)
+                && let Some(hub) = crate::local_http_api::primary_hub()
+            {
+                match scope.as_str() {
+                    "principal" => {
+                        if let Some(p) = principal.as_deref() {
+                            hub.session_stream
+                                .revoke_remote_session_grants_for_principal(tenant_oid, p);
+                        }
+                    }
+                    "grant" | "session" => {
+                        if let Some(gid) = sid.as_deref() {
+                            hub.session_stream.revoke_remote_session_grant(gid);
+                        }
+                    }
+                    _ => {
+                        hub.session_stream
+                            .clear_remote_session_grants_for_tenant(tenant_oid);
+                    }
+                }
+            }
             let killed_persist = match scope.as_str() {
                 "session" => {
                     if let Some(sid_hex) = sid.as_deref() {

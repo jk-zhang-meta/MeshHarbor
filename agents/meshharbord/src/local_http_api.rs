@@ -429,6 +429,12 @@ struct LocalSessionOpenRequest {
     principal_id: Option<String>,
     #[serde(default)]
     account_epoch: Option<u64>,
+    #[serde(default)]
+    grant_id: Option<String>,
+    #[serde(default)]
+    grant_sig_b64: Option<String>,
+    #[serde(default)]
+    grant_nonce: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -479,37 +485,42 @@ struct LocalSessionControlRequest {
     notify_on_nonzero: Option<bool>,
     #[serde(default)]
     notify_disabled: Option<bool>,
+    #[serde(default)]
+    grant_id: Option<String>,
+    #[serde(default)]
+    grant_sig_b64: Option<String>,
+    #[serde(default)]
+    grant_nonce: Option<String>,
 }
 
-/// Authorize an inbound remote QUIC peer + caller principal explicitly (`Board A N4`, `Board C #1`).
+/// Authorize an inbound remote QUIC peer + server-delivered account-level `SshGrant`
+/// explicitly (`Board A N4`, `Board C #1`).
 ///
 /// Guarantees:
-/// - Rejects cross-tenant peers (`peer_tenant_id != local_tenant_id`).
-/// - Defaults to **FAIL CLOSED**: unlisted `(peer_tenant_id, peer_agent_id)` is ALWAYS `403`.
-/// - Derives authoritative remote `principal_id` strictly from the server-authenticated
-///   overlay peer record, rejecting any spoofed or empty `caller_principal_id`.
-/// - Resolves `account_epoch` strictly from THIS target daemon's own local epoch (never comparing
-///   the controlling daemon's independent machine-local epoch counter!).
+/// - Rejects disabled remote SSH, cross-tenant peers, unlisted/ACL-denied overlay peers.
+/// - Requires a valid, unexpired server-delivered `RemoteSessionGrant` (`resume_allowed == true`,
+///   `one_command == false`, matching `tenant_id`, non-empty `grant.principal_id`).
+/// - Verifies the Ed25519 signature against `grant.public_key` over the canonical transcript
+///   and deduplicates `(grant_id, grant_nonce)` against replays.
+/// - Binds `LocalCallerAuth.principal_id` STRICTLY to the server-verified `grant.principal_id`
+///   (NEVER derived from `peer_agent_id` and NEVER trusting an unverified payload principal!).
+/// - Resolves `account_epoch` strictly from THIS target daemon's own local epoch.
 fn verify_remote_session_caller(
     hub: &LocalServicesHub,
     remote_ctx: &crate::ssh_persist::session_transport::RemoteQuicCallerContext,
 ) -> std::result::Result<LocalCallerAuth, (StatusCode, serde_json::Value)> {
-    if remote_ctx.peer_tenant_id != remote_ctx.local_tenant_id {
-        return Err((
-            StatusCode::FORBIDDEN,
-            serde_json::json!({
-                "error": "remote peer tenant does not match target daemon tenant",
-                "code": "remote_tenant_mismatch",
-            }),
-        ));
-    }
-    match hub.session_stream.authorize_remote_peer(
+    match hub.session_stream.verify_and_authorize_remote_session_grant(
+        remote_ctx.local_tenant_id,
         remote_ctx.peer_tenant_id,
         remote_ctx.peer_agent_id,
-        &remote_ctx.caller_principal_id,
+        &remote_ctx.action,
+        &remote_ctx.grant_id,
+        &remote_ctx.grant_sig_b64,
+        &remote_ctx.grant_nonce,
+        handoff_now_unix_ms(),
     ) {
-        Ok(bound_principal) => Ok(LocalCallerAuth {
-            principal_id: bound_principal,
+        Ok(verified_principal) => Ok(LocalCallerAuth {
+            principal_id: verified_principal,
             account_epoch: hub.session_stream.account_epoch(),
         }),
         Err((code, detail)) => Err((
@@ -1870,17 +1881,51 @@ async fn handle_local_session_open_inner(
 
     // Remote target routing (`Board A F6`, `N4`, `Board C #1`): originating-account fencing
     // was enforced above against THIS daemon's local epoch; strip local `account_epoch` and
-    // forward verified `caller.principal_id` explicitly over authenticated overlay QUIC!
+    // attach a cryptographically signed proof of a server-verified `SshGrant` over QUIC!
     if allow_remote_route
         && let Some(ref requested_aid) = req.agent_id
         && hub.session_stream.is_remote_target_agent(requested_aid)
     {
         let raw_json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
-        let outbound_principal = hub.session_stream.outbound_remote_principal_id();
+        if !crate::ssh_persist::session_transport::has_active_primary_dialer() {
+            return crate::ssh_persist::session_transport::remote_session_open(
+                requested_aid.trim(),
+                raw_json,
+                crate::ssh_persist::local_stream::RemoteSessionGrantProof::default(),
+            )
+            .await;
+        }
+        let explicit_proof = match (req.grant_id, req.grant_sig_b64, req.grant_nonce) {
+            (Some(grant_id), Some(grant_sig_b64), Some(grant_nonce)) => {
+                Some(crate::ssh_persist::local_stream::RemoteSessionGrantProof {
+                    grant_id,
+                    grant_sig_b64,
+                    grant_nonce,
+                })
+            }
+            _ => None,
+        };
+        let proof = match hub
+            .session_stream
+            .acquire_and_sign_remote_grant_proof(requested_aid.trim(), "open", explicit_proof)
+            .await
+        {
+            Ok(p) => p,
+            Err(detail) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({
+                        "ok": false,
+                        "code": "remote_grant_authorization_failed",
+                        "error": detail,
+                    }),
+                );
+            }
+        };
         return crate::ssh_persist::session_transport::remote_session_open(
             requested_aid.trim(),
             raw_json,
-            outbound_principal,
+            proof,
         )
         .await;
     }
@@ -2245,14 +2290,48 @@ async fn handle_local_session_control_inner(
 
     // Remote target routing (`Board A F6`, `N4`, `Board C #1`): originating-account fencing
     // was enforced above against THIS daemon's local epoch; strip local `account_epoch` and
-    // forward verified `caller.principal_id` explicitly over authenticated overlay QUIC!
+    // attach a cryptographically signed proof of a server-verified `SshGrant` over QUIC!
     if allow_remote_route && hub.session_stream.is_remote_target_agent(&req.agent_id) {
         let raw_json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
-        let outbound_principal = hub.session_stream.outbound_remote_principal_id();
+        if !crate::ssh_persist::session_transport::has_active_primary_dialer() {
+            return crate::ssh_persist::session_transport::remote_session_control(
+                req.agent_id.trim(),
+                raw_json,
+                crate::ssh_persist::local_stream::RemoteSessionGrantProof::default(),
+            )
+            .await;
+        }
+        let explicit_proof = match (req.grant_id, req.grant_sig_b64, req.grant_nonce) {
+            (Some(grant_id), Some(grant_sig_b64), Some(grant_nonce)) => {
+                Some(crate::ssh_persist::local_stream::RemoteSessionGrantProof {
+                    grant_id,
+                    grant_sig_b64,
+                    grant_nonce,
+                })
+            }
+            _ => None,
+        };
+        let proof = match hub
+            .session_stream
+            .acquire_and_sign_remote_grant_proof(req.agent_id.trim(), "control", explicit_proof)
+            .await
+        {
+            Ok(p) => p,
+            Err(detail) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({
+                        "ok": false,
+                        "code": "remote_grant_authorization_failed",
+                        "error": detail,
+                    }),
+                );
+            }
+        };
         return crate::ssh_persist::session_transport::remote_session_control(
             req.agent_id.trim(),
             raw_json,
-            outbound_principal,
+            proof,
         )
         .await;
     }
@@ -3220,13 +3299,18 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn test_hub_for_crate(dir: &Path) -> Arc<LocalServicesHub> {
+    tests::test_hub(dir)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tunnel::client_mgr::TunnelClientHub;
     use tokio::sync::watch;
     use tunnel_core::localapi::OverlayView;
 
-    fn test_hub(dir: &Path) -> Arc<LocalServicesHub> {
+    pub(crate) fn test_hub(dir: &Path) -> Arc<LocalServicesHub> {
         let vpn_dir = dir.join("vpn");
         std::fs::create_dir_all(&vpn_dir).unwrap();
         let vpn_service = DeviceVpnService::new(
@@ -4898,11 +4982,13 @@ mod tests {
     }
 
     #[test]
-    fn remote_quic_caller_authz_enforces_tenant_principal_ssh_enabled_and_independent_epochs() {
+    fn remote_quic_caller_authz_enforces_server_ssh_grants_signatures_nonces_and_account_isolation()
+    {
         use crate::ssh_persist::local_stream::{
-            AuthorizedRemotePeer, canonical_remote_peer_principal,
+            AuthorizedRemotePeer, RemoteSessionGrant, sign_remote_session_grant_proof,
         };
         use crate::ssh_persist::session_transport::RemoteQuicCallerContext;
+        use ring::signature::KeyPair as _;
 
         let dir = tempfile::tempdir().unwrap();
         let hub = test_hub(dir.path());
@@ -4910,85 +4996,417 @@ mod tests {
         let other_tenant = meshharbor_id::ObjectId::new();
         let peer_agent = meshharbor_id::ObjectId::new();
         let unlisted_peer = meshharbor_id::ObjectId::new();
-        let bound_principal = canonical_remote_peer_principal(tenant, peer_agent);
+
+        let rng = ring::rand::SystemRandom::new();
+        let gen_kp = || {
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pub_str =
+                crate::ssh_origin::encode_openssh_ed25519_public_key(kp.public_key().as_ref())
+                    .unwrap();
+            (pkcs8.as_ref().to_vec(), pub_str)
+        };
+        let (alice_sk, alice_pk) = gen_kp();
+        let (bob_sk, bob_pk) = gen_kp();
+        let (wrong_sk, _) = gen_kp();
+        let future_exp = handoff_now_unix_ms() + 120_000;
+        let past_exp = handoff_now_unix_ms().saturating_sub(5_000);
 
         hub.session_stream.set_local_tenant_id(Some(tenant.to_hex()));
         hub.session_stream.set_remote_ssh_enabled(true);
         hub.sync_initial_account("local-target-owner");
         // Advance target daemon's local epoch (completely independent of source daemon's epoch!).
-        let target_epoch = hub.on_account_transition("local-target-owner", "target_independent_bump");
+        let target_epoch =
+            hub.on_account_transition("local-target-owner", "target_independent_bump");
         assert!(target_epoch >= 2);
 
-        // 0. Unpopulated / unlisted overlay peer MUST FAIL CLOSED with 403 (`Board A N4`)!
-        let unlisted_ctx = RemoteQuicCallerContext {
-            local_tenant_id: tenant,
-            peer_tenant_id: tenant,
-            peer_agent_id: unlisted_peer,
-            caller_principal_id: canonical_remote_peer_principal(tenant, unlisted_peer),
+        let mk_ctx = |peer_tid, peer_aid, action: &str, gid: &str, sig: &str, nonce: &str| {
+            RemoteQuicCallerContext {
+                local_tenant_id: tenant,
+                peer_tenant_id: peer_tid,
+                peer_agent_id: peer_aid,
+                action: action.to_string(),
+                grant_id: gid.to_string(),
+                grant_sig_b64: sig.to_string(),
+                grant_nonce: nonce.to_string(),
+            }
         };
-        let (st, body) = verify_remote_session_caller(&hub, &unlisted_ctx).unwrap_err();
+
+        // 0. Unlisted overlay peer MUST FAIL CLOSED with 403 (`Board A N4`)!
+        let p_unlisted =
+            sign_remote_session_grant_proof(&alice_sk, "g-alice", unlisted_peer, tenant, "open", "n0")
+                .unwrap();
+        let (st, body) = verify_remote_session_caller(
+            &hub,
+            &mk_ctx(
+                tenant,
+                unlisted_peer,
+                "open",
+                &p_unlisted.grant_id,
+                &p_unlisted.grant_sig_b64,
+                &p_unlisted.grant_nonce,
+            ),
+        )
+        .unwrap_err();
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(body["code"], "remote_peer_unauthorized");
 
-        // Populate server-authenticated peer record for `peer_agent`.
+        // Populate server-authenticated overlay peer network ACL for `peer_agent`.
         hub.session_stream
             .upsert_authorized_remote_peer(AuthorizedRemotePeer {
                 tenant_id: tenant,
                 peer_agent_id: peer_agent,
-                bound_principal: bound_principal.clone(),
                 ssh_allowed: true,
             });
 
-        // 1. Cross-tenant peer MUST be rejected with 403 remote_tenant_mismatch (`Board A N4`)!
-        let cross_tenant = RemoteQuicCallerContext {
-            local_tenant_id: tenant,
-            peer_tenant_id: other_tenant,
-            peer_agent_id: peer_agent,
-            caller_principal_id: bound_principal.clone(),
-        };
-        let (st, body) = verify_remote_session_caller(&hub, &cross_tenant).unwrap_err();
+        // 1. Network-reachable peer WITHOUT a server-delivered SshGrant MUST BE REJECTED (403)!
+        let p_no_grant =
+            sign_remote_session_grant_proof(&alice_sk, "g-absent", peer_agent, tenant, "open", "n1")
+                .unwrap();
+        let (st, body) = verify_remote_session_caller(
+            &hub,
+            &mk_ctx(
+                tenant,
+                peer_agent,
+                "open",
+                &p_no_grant.grant_id,
+                &p_no_grant.grant_sig_b64,
+                &p_no_grant.grant_nonce,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "remote_grant_not_found");
+
+        // Register server-delivered account grants on target daemon for Alice, Bob, and negative cases.
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-alice".into(),
+                tenant_id: tenant,
+                principal_id: "user-alice".into(),
+                public_key: alice_pk.clone(),
+                expires_at_ms: future_exp,
+                resume_allowed: true,
+                one_command: false,
+            });
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-bob".into(),
+                tenant_id: tenant,
+                principal_id: "user-bob".into(),
+                public_key: bob_pk,
+                expires_at_ms: future_exp,
+                resume_allowed: true,
+                one_command: false,
+            });
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-expired".into(),
+                tenant_id: tenant,
+                principal_id: "user-alice".into(),
+                public_key: alice_pk.clone(),
+                expires_at_ms: past_exp,
+                resume_allowed: true,
+                one_command: false,
+            });
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-no-resume".into(),
+                tenant_id: tenant,
+                principal_id: "user-alice".into(),
+                public_key: alice_pk.clone(),
+                expires_at_ms: future_exp,
+                resume_allowed: false,
+                one_command: false,
+            });
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-one-cmd".into(),
+                tenant_id: tenant,
+                principal_id: "user-alice".into(),
+                public_key: alice_pk.clone(),
+                expires_at_ms: future_exp,
+                resume_allowed: true,
+                one_command: true,
+            });
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-other-tenant".into(),
+                tenant_id: other_tenant,
+                principal_id: "user-alice".into(),
+                public_key: alice_pk,
+                expires_at_ms: future_exp,
+                resume_allowed: true,
+                one_command: false,
+            });
+
+        // 2. Cross-tenant peer MUST be rejected with 403 remote_tenant_mismatch!
+        let p_cross =
+            sign_remote_session_grant_proof(&alice_sk, "g-alice", peer_agent, other_tenant, "open", "n2")
+                .unwrap();
+        let (st, body) = verify_remote_session_caller(
+            &hub,
+            &mk_ctx(
+                other_tenant,
+                peer_agent,
+                "open",
+                &p_cross.grant_id,
+                &p_cross.grant_sig_b64,
+                &p_cross.grant_nonce,
+            ),
+        )
+        .unwrap_err();
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(body["code"], "remote_tenant_mismatch");
 
-        // 2. Empty caller_principal_id MUST NEVER inherit destination's local active account!
-        let empty_principal = RemoteQuicCallerContext {
-            local_tenant_id: tenant,
-            peer_tenant_id: tenant,
-            peer_agent_id: peer_agent,
-            caller_principal_id: "   ".into(),
-        };
-        let (st, body) = verify_remote_session_caller(&hub, &empty_principal).unwrap_err();
-        assert_eq!(st, StatusCode::FORBIDDEN);
-        assert_eq!(body["code"], "remote_principal_required");
+        // 3. Expired, wrong-tenant, resume_allowed=false, one_command=true, bad-sig MUST all return 403!
+        for (gid, sk, nonce, expected_code) in [
+            ("g-expired", &alice_sk, "n-exp", "remote_grant_expired"),
+            ("g-other-tenant", &alice_sk, "n-ot", "remote_grant_tenant_mismatch"),
+            ("g-no-resume", &alice_sk, "n-nr", "remote_grant_resume_forbidden"),
+            ("g-one-cmd", &alice_sk, "n-oc", "remote_grant_one_command_forbidden"),
+            ("g-alice", &wrong_sk, "n-bad", "remote_grant_signature_invalid"),
+        ] {
+            let p = sign_remote_session_grant_proof(sk, gid, peer_agent, tenant, "open", nonce)
+                .unwrap();
+            let (st, body) = verify_remote_session_caller(
+                &hub,
+                &mk_ctx(tenant, peer_agent, "open", &p.grant_id, &p.grant_sig_b64, &p.grant_nonce),
+            )
+            .unwrap_err();
+            assert_eq!(st, StatusCode::FORBIDDEN, "grant {gid}");
+            assert_eq!(body["code"], expected_code, "grant {gid}");
+        }
 
-        // 3. Spoofing another principal in the RPC payload MUST be rejected with 403!
-        let spoofed_ctx = RemoteQuicCallerContext {
-            local_tenant_id: tenant,
-            peer_tenant_id: tenant,
-            peer_agent_id: peer_agent,
-            caller_principal_id: "spoofed-admin".into(),
-        };
-        let (st, body) = verify_remote_session_caller(&hub, &spoofed_ctx).unwrap_err();
-        assert_eq!(st, StatusCode::FORBIDDEN);
-        assert_eq!(body["code"], "remote_principal_mismatch");
-
-        // 4. Disabled remote SSH MUST be rejected with 403 remote_ssh_disabled!
+        // 4. Disabled remote SSH MUST return 403 remote_ssh_disabled even with valid grant!
+        let p_alice_open =
+            sign_remote_session_grant_proof(&alice_sk, "g-alice", peer_agent, tenant, "open", "na1")
+                .unwrap();
         hub.session_stream.set_remote_ssh_enabled(false);
-        let valid_ctx = RemoteQuicCallerContext {
-            local_tenant_id: tenant,
-            peer_tenant_id: tenant,
-            peer_agent_id: peer_agent,
-            caller_principal_id: bound_principal.clone(),
-        };
-        let (st, body) = verify_remote_session_caller(&hub, &valid_ctx).unwrap_err();
+        let (st, body) = verify_remote_session_caller(
+            &hub,
+            &mk_ctx(
+                tenant,
+                peer_agent,
+                "open",
+                &p_alice_open.grant_id,
+                &p_alice_open.grant_sig_b64,
+                &p_alice_open.grant_nonce,
+            ),
+        )
+        .unwrap_err();
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(body["code"], "remote_ssh_disabled");
 
-        // 5. Authorized overlay peer matching its server-bound identity succeeds using TARGET's independent epoch!
+        // 5. Two DIFFERENT signed-in accounts (`user-alice` and `user-bob`) on the SAME controlling
+        //    device (`peer_agent`) resolve to completely distinct server-verified `principal_id`s
+        //    and independent Control Plane authorization decisions!
         hub.session_stream.set_remote_ssh_enabled(true);
-        let resolved = verify_remote_session_caller(&hub, &valid_ctx).unwrap();
-        assert_eq!(resolved.principal_id, bound_principal);
-        assert_eq!(resolved.account_epoch, target_epoch);
+        let resolved_alice = verify_remote_session_caller(
+            &hub,
+            &mk_ctx(
+                tenant,
+                peer_agent,
+                "open",
+                &p_alice_open.grant_id,
+                &p_alice_open.grant_sig_b64,
+                &p_alice_open.grant_nonce,
+            ),
+        )
+        .unwrap();
+        assert_eq!(resolved_alice.principal_id, "user-alice");
+        assert_eq!(resolved_alice.account_epoch, target_epoch);
+
+        // Replaying Alice's exact `(grant_id, nonce)` MUST be rejected with 403!
+        let (st, body) = verify_remote_session_caller(
+            &hub,
+            &mk_ctx(
+                tenant,
+                peer_agent,
+                "open",
+                &p_alice_open.grant_id,
+                &p_alice_open.grant_sig_b64,
+                &p_alice_open.grant_nonce,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "remote_grant_nonce_replayed");
+
+        // Bob on the EXACT SAME controlling device (`peer_agent`) resolves to `user-bob`!
+        let p_bob_ctrl =
+            sign_remote_session_grant_proof(&bob_sk, "g-bob", peer_agent, tenant, "control", "nb1")
+                .unwrap();
+        let resolved_bob = verify_remote_session_caller(
+            &hub,
+            &mk_ctx(
+                tenant,
+                peer_agent,
+                "control",
+                &p_bob_ctrl.grant_id,
+                &p_bob_ctrl.grant_sig_b64,
+                &p_bob_ctrl.grant_nonce,
+            ),
+        )
+        .unwrap();
+        assert_eq!(resolved_bob.principal_id, "user-bob");
+        assert_ne!(resolved_bob.principal_id, resolved_alice.principal_id);
+        assert_eq!(resolved_bob.account_epoch, target_epoch);
+    }
+
+    #[cfg(all(unix, feature = "ssh-server"))]
+    #[tokio::test]
+    async fn two_accounts_on_same_controlling_device_cannot_control_each_others_remote_sessions() {
+        use crate::ssh_persist::local_stream::{
+            AuthorizedRemotePeer, RemoteSessionGrant, sign_remote_session_grant_proof,
+        };
+        use crate::ssh_persist::session_transport::RemoteQuicCallerContext;
+        use ring::signature::KeyPair as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        let tenant = meshharbor_id::ObjectId::new();
+        let peer_agent = meshharbor_id::ObjectId::new();
+        let target_agent = meshharbor_id::ObjectId::new();
+        hub.session_stream.set_local_tenant_id(Some(tenant.to_hex()));
+        hub.session_stream
+            .set_local_agent_id(Some(target_agent.to_hex()));
+        hub.session_stream.set_remote_ssh_enabled(true);
+        hub.session_stream
+            .upsert_authorized_remote_peer(AuthorizedRemotePeer {
+                tenant_id: tenant,
+                peer_agent_id: peer_agent,
+                ssh_allowed: true,
+            });
+
+        let rng = ring::rand::SystemRandom::new();
+        let gen_kp = || {
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pub_str =
+                crate::ssh_origin::encode_openssh_ed25519_public_key(kp.public_key().as_ref())
+                    .unwrap();
+            (pkcs8.as_ref().to_vec(), pub_str)
+        };
+        let (alice_sk, alice_pk) = gen_kp();
+        let (bob_sk, bob_pk) = gen_kp();
+        let exp = handoff_now_unix_ms() + 120_000;
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-alice-iso".into(),
+                tenant_id: tenant,
+                principal_id: "acct-alice".into(),
+                public_key: alice_pk,
+                expires_at_ms: exp,
+                resume_allowed: true,
+                one_command: false,
+            });
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-bob-iso".into(),
+                tenant_id: tenant,
+                principal_id: "acct-bob".into(),
+                public_key: bob_pk,
+                expires_at_ms: exp,
+                resume_allowed: true,
+                one_command: false,
+            });
+
+        // Register a live session owned by `acct-alice`.
+        let sid_uuid = Uuid::new_v4();
+        let sid = meshharbor_node_core::pty_resume::SessionId(*sid_uuid.as_bytes());
+        let inc = Uuid::new_v4();
+        let desc = meshharbor_node_core::pty_resume::SessionDescriptor {
+            sid,
+            org_id: tenant.to_hex(),
+            agent_id: target_agent.to_hex(),
+            principal: "acct-alice".into(),
+            grant_id: Some("g-alice-iso".into()),
+            client_key_fp: "fp".into(),
+            host_key_fp: "hfp".into(),
+            run_as: meshharbor_node_core::pty_resume::RunAsDescriptor::Daemon,
+            mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
+            cmd_digest: None,
+            created_ms: 1,
+            deadline_ms: u64::MAX,
+            detach_ttl_ms: 60_000,
+            orphan_ttl_ms: 60_000,
+            two_factor_at_ms: None,
+            offline_iat_ms: None,
+            offline_exp_ms: None,
+            via_service: false,
+            key_list_auth: false,
+            policy_digest: "p".into(),
+            epoch: 1,
+        };
+        crate::ssh_persist::insert_test_session_entry_for_stream(
+            sid,
+            inc,
+            dir.path().join("unused.sock").to_string_lossy().into_owned(),
+            desc,
+        );
+
+        let ctrl_body = serde_json::to_vec(&serde_json::json!({
+            "agent_id": target_agent.to_hex(),
+            "session_id": sid_uuid,
+            "host_incarnation": inc,
+            "action": "query_status",
+        }))
+        .unwrap();
+
+        // Bob (on the SAME controlling device `peer_agent`) attempts to control Alice's session -> 403!
+        let bob_proof = sign_remote_session_grant_proof(
+            &bob_sk,
+            "g-bob-iso",
+            peer_agent,
+            tenant,
+            "control",
+            "nonce-bob-iso",
+        )
+        .unwrap();
+        let bob_ctx = RemoteQuicCallerContext {
+            local_tenant_id: tenant,
+            peer_tenant_id: tenant,
+            peer_agent_id: peer_agent,
+            action: "control".into(),
+            grant_id: bob_proof.grant_id,
+            grant_sig_b64: bob_proof.grant_sig_b64,
+            grant_nonce: bob_proof.grant_nonce,
+        };
+        let (st, resp) =
+            handle_local_session_control_inner(&hub, &ctrl_body, false, Some(&bob_ctx)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+        assert_eq!(resp["code"], "remote_session_forbidden");
+
+        // Alice (on the same controlling device) passes principal ownership check (fails only on
+        // unused mock socket connect, NEVER with 403 remote_session_forbidden!).
+        let alice_proof = sign_remote_session_grant_proof(
+            &alice_sk,
+            "g-alice-iso",
+            peer_agent,
+            tenant,
+            "control",
+            "nonce-alice-iso",
+        )
+        .unwrap();
+        let alice_ctx = RemoteQuicCallerContext {
+            local_tenant_id: tenant,
+            peer_tenant_id: tenant,
+            peer_agent_id: peer_agent,
+            action: "control".into(),
+            grant_id: alice_proof.grant_id,
+            grant_sig_b64: alice_proof.grant_sig_b64,
+            grant_nonce: alice_proof.grant_nonce,
+        };
+        let (st_a, resp_a) =
+            handle_local_session_control_inner(&hub, &ctrl_body, false, Some(&alice_ctx)).await;
+        assert_ne!(
+            st_a,
+            StatusCode::FORBIDDEN,
+            "Alice must be authorized for her own session; got {resp_a}"
+        );
+
+        crate::ssh_persist::remove_test_session_entry_for_stream(&sid);
     }
 
     #[cfg(all(unix, feature = "ssh-server"))]

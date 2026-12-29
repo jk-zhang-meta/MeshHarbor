@@ -994,9 +994,7 @@ pub(crate) fn build_authorized_remote_peers(
     peers: &[meshharbor_remote_control::signaling::NetmapPeer],
     now_ms: u64,
 ) -> Vec<crate::ssh_persist::local_stream::AuthorizedRemotePeer> {
-    use crate::ssh_persist::local_stream::{
-        AuthorizedRemotePeer, canonical_remote_peer_principal,
-    };
+    use crate::ssh_persist::local_stream::AuthorizedRemotePeer;
     use meshharbor_remote_control::models::ProtocolKind;
     use tunnel_core::overlay::service_udp_demux::SESSION_QUIC_UDP_PORT;
 
@@ -1022,7 +1020,6 @@ pub(crate) fn build_authorized_remote_peers(
         out.push(AuthorizedRemotePeer {
             tenant_id,
             peer_agent_id,
-            bound_principal: canonical_remote_peer_principal(tenant_id, peer_agent_id),
             ssh_allowed,
         });
     }
@@ -1044,6 +1041,8 @@ pub fn drop_runtime_slot(tenant_id: &str) {
     {
         hub.session_stream
             .clear_authorized_remote_peers_for_tenant(tid_oid);
+        hub.session_stream
+            .clear_remote_session_grants_for_tenant(tid_oid);
     }
     // FR-141: persistent SSH hosts survive netstack teardown, so every org
     // slot teardown must terminate that org's detached hosts explicitly.

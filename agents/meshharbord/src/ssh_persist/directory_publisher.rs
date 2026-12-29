@@ -418,8 +418,10 @@ struct CommandBlockOverflowQueue {
     max_spool_bytes: u64,
     spilled_bytes: u64,
     spilled_count: usize,
+    spool_read_failed: bool,
     dropped_counter: Arc<AtomicU64>,
     spilled_counter: Arc<AtomicUsize>,
+    spool_read_errors: Arc<AtomicU64>,
 }
 
 impl CommandBlockOverflowQueue {
@@ -428,6 +430,7 @@ impl CommandBlockOverflowQueue {
         max_spool_bytes: u64,
         dropped_counter: Arc<AtomicU64>,
         spilled_counter: Arc<AtomicUsize>,
+        spool_read_errors: Arc<AtomicU64>,
     ) -> Self {
         let spool_path = state_dir.map(|d| d.join(COMMAND_BLOCK_SPOOL_FILE_NAME));
         let mut queue = Self {
@@ -436,8 +439,10 @@ impl CommandBlockOverflowQueue {
             max_spool_bytes,
             spilled_bytes: 0,
             spilled_count: 0,
+            spool_read_failed: false,
             dropped_counter,
             spilled_counter,
+            spool_read_errors,
         };
         queue.load_existing_spool_metadata();
         queue
@@ -447,20 +452,52 @@ impl CommandBlockOverflowQueue {
         let Some(ref path) = self.spool_path else {
             return;
         };
-        let Ok(file) = std::fs::File::open(path) else {
-            return;
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.spool_read_errors.fetch_add(1, Ordering::AcqRel);
+                self.spool_read_failed = true;
+                self.spilled_count = 1;
+                self.spilled_counter.store(1, Ordering::Release);
+                tracing::error!(
+                    path = %path.display(),
+                    error = %e,
+                    "directory-publisher: failed opening existing command block spool; preserving file intact"
+                );
+                return;
+            }
         };
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let mut count = 0usize;
         let mut bytes = 0u64;
         let reader = BufReader::new(file);
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if serde_json::from_str::<CommandBlockRecord>(trimmed).is_ok() {
-                count += 1;
-                bytes = bytes.saturating_add(line.len() as u64 + 1);
+        for line_res in reader.lines() {
+            match line_res {
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    count = count.saturating_add(1);
+                    bytes = bytes.saturating_add(line.len() as u64 + 1);
+                }
+                Err(io_err) => {
+                    // NEVER silently discard unread spool lines on read error (`Board A P2-D`)!
+                    self.spool_read_errors.fetch_add(1, Ordering::AcqRel);
+                    self.spool_read_failed = true;
+                    let preserved_count = count.max(usize::from(file_len > 0));
+                    self.spilled_count = preserved_count;
+                    self.spilled_bytes = file_len.max(bytes);
+                    self.spilled_counter
+                        .store(preserved_count, Ordering::Release);
+                    tracing::error!(
+                        path = %path.display(),
+                        error = %io_err,
+                        "directory-publisher: read error while scanning command block spool; preserving original spool file intact"
+                    );
+                    return;
+                }
             }
         }
         self.spilled_count = count;
@@ -471,8 +508,12 @@ impl CommandBlockOverflowQueue {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.in_memory.is_empty() && self.spilled_count == 0
+    fn has_drainable_records(&self) -> bool {
+        !self.in_memory.is_empty() || (self.spilled_count > 0 && !self.spool_read_failed)
+    }
+
+    fn clear_spool_read_failure_for_retry(&mut self) {
+        self.spool_read_failed = false;
     }
 
     fn push(&mut self, block: CommandBlockRecord) {
@@ -525,50 +566,114 @@ impl CommandBlockOverflowQueue {
         if let Some(rec) = self.in_memory.pop_front() {
             return Some(rec);
         }
-        if self.spilled_count > 0 {
-            self.refill_from_spool();
+        if self.spilled_count > 0 && !self.spool_read_failed {
+            if self.refill_from_spool().is_err() {
+                self.spool_read_failed = true;
+                return None;
+            }
             return self.in_memory.pop_front();
         }
         None
     }
 
-    fn refill_from_spool(&mut self) {
+    /// Refill `in_memory` from the durable JSONL spool while strictly preserving the
+    /// original unread spool file intact on ANY I/O read or atomic-rewrite error (`Board A P2-D`).
+    ///
+    /// Corrupt single JSON lines are explicitly accounted for in `dropped_command_blocks`
+    /// while remaining valid lines continue to drain in FIFO order.
+    fn refill_from_spool(&mut self) -> Result<(), String> {
         let Some(ref path) = self.spool_path else {
             self.spilled_count = 0;
             self.spilled_bytes = 0;
             self.spilled_counter.store(0, Ordering::Release);
-            return;
+            return Ok(());
         };
-        let Ok(file) = std::fs::File::open(path) else {
-            self.spilled_count = 0;
-            self.spilled_bytes = 0;
-            self.spilled_counter.store(0, Ordering::Release);
-            return;
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.spilled_count = 0;
+                self.spilled_bytes = 0;
+                self.spilled_counter.store(0, Ordering::Release);
+                return Ok(());
+            }
+            Err(e) => {
+                self.spool_read_errors.fetch_add(1, Ordering::AcqRel);
+                tracing::error!(
+                    path = %path.display(),
+                    error = %e,
+                    "directory-publisher: failed opening command block spool for refill; preserving original file intact"
+                );
+                return Err(format!("open spool failed: {e}"));
+            }
         };
         let reader = BufReader::new(file);
+        let mut loaded_batch: Vec<CommandBlockRecord> = Vec::new();
         let mut remaining_lines: Vec<String> = Vec::new();
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if self.in_memory.len() < MAX_PENDING_COMMAND_BLOCKS {
-                if let Ok(rec) = serde_json::from_str::<CommandBlockRecord>(trimmed) {
-                    self.in_memory.push_back(rec);
+        let mut corrupt_json_lines: u64 = 0;
+        let capacity = MAX_PENDING_COMMAND_BLOCKS.saturating_sub(self.in_memory.len());
+
+        for line_res in reader.lines() {
+            match line_res {
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if loaded_batch.len() < capacity {
+                        match serde_json::from_str::<CommandBlockRecord>(trimmed) {
+                            Ok(rec) => loaded_batch.push(rec),
+                            Err(parse_err) => {
+                                corrupt_json_lines = corrupt_json_lines.saturating_add(1);
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    error = %parse_err,
+                                    "directory-publisher: corrupt JSON line in command block spool; recording explicit drop gap"
+                                );
+                            }
+                        }
+                    } else {
+                        remaining_lines.push(line);
+                    }
                 }
-            } else {
-                remaining_lines.push(line);
+                Err(io_err) => {
+                    // I/O or UTF-8 read failure: keep the original spool file 100% intact
+                    // (ZERO silent deletion/truncation) and report explicit failure (`Board A P2-D`)!
+                    self.spool_read_errors.fetch_add(1, Ordering::AcqRel);
+                    tracing::error!(
+                        path = %path.display(),
+                        error = %io_err,
+                        "directory-publisher: I/O error reading command block spool; preserving original unread spool file intact"
+                    );
+                    return Err(format!("read spool failed: {io_err}"));
+                }
             }
         }
+
         if remaining_lines.is_empty() {
-            let _ = std::fs::remove_file(path);
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                self.spool_read_errors.fetch_add(1, Ordering::AcqRel);
+                tracing::error!(
+                    path = %path.display(),
+                    error = %e,
+                    "directory-publisher: failed removing drained command block spool; preserving state"
+                );
+                return Err(format!("remove spool failed: {e}"));
+            }
+            if corrupt_json_lines > 0 {
+                self.dropped_counter
+                    .fetch_add(corrupt_json_lines, Ordering::AcqRel);
+            }
+            self.in_memory.extend(loaded_batch);
             self.spilled_count = 0;
             self.spilled_bytes = 0;
             self.spilled_counter.store(0, Ordering::Release);
+            Ok(())
         } else {
             let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
             let mut new_bytes = 0u64;
-            let write_ok = OpenOptions::new()
+            let write_res = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp)
@@ -579,21 +684,32 @@ impl CommandBlockOverflowQueue {
                         new_bytes = new_bytes.saturating_add(line.len() as u64 + 1);
                     }
                     f.sync_all()
-                })
-                .is_ok();
-            if write_ok && std::fs::rename(&tmp, path).is_ok() {
-                self.spilled_count = remaining_lines.len();
-                self.spilled_bytes = new_bytes;
-                self.spilled_counter
-                    .store(self.spilled_count, Ordering::Release);
-            } else {
-                let _ = std::fs::remove_file(&tmp);
+                });
+            match write_res.and_then(|()| std::fs::rename(&tmp, path)) {
+                Ok(()) => {
+                    if corrupt_json_lines > 0 {
+                        self.dropped_counter
+                            .fetch_add(corrupt_json_lines, Ordering::AcqRel);
+                    }
+                    self.in_memory.extend(loaded_batch);
+                    self.spilled_count = remaining_lines.len();
+                    self.spilled_bytes = new_bytes;
+                    self.spilled_counter
+                        .store(self.spilled_count, Ordering::Release);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    self.spool_read_errors.fetch_add(1, Ordering::AcqRel);
+                    tracing::error!(
+                        path = %path.display(),
+                        error = %e,
+                        "directory-publisher: failed rewriting remaining command block spool; preserving original file intact"
+                    );
+                    Err(format!("rewrite spool failed: {e}"))
+                }
             }
         }
-    }
-
-    fn clear_in_memory_only(&mut self) {
-        self.in_memory.clear();
     }
 }
 
@@ -603,6 +719,9 @@ pub struct DirectoryPublisherHandle {
     tx: mpsc::Sender<PublisherCommand>,
     dropped_command_blocks: Arc<AtomicU64>,
     spilled_command_blocks: Arc<AtomicUsize>,
+    spool_read_errors: Arc<AtomicU64>,
+    #[cfg(test)]
+    actor_loop_iterations: Arc<AtomicU64>,
 }
 
 impl DirectoryPublisherHandle {
@@ -636,8 +755,14 @@ impl DirectoryPublisherHandle {
         let (tx, mut rx) = mpsc::channel::<PublisherCommand>(512);
         let dropped_command_blocks = Arc::new(AtomicU64::new(0));
         let spilled_command_blocks = Arc::new(AtomicUsize::new(0));
+        let spool_read_errors = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let actor_loop_iterations = Arc::new(AtomicU64::new(0));
         let dropped_for_task = Arc::clone(&dropped_command_blocks);
         let spilled_for_task = Arc::clone(&spilled_command_blocks);
+        let read_err_for_task = Arc::clone(&spool_read_errors);
+        #[cfg(test)]
+        let loop_iters_for_task = Arc::clone(&actor_loop_iterations);
 
         tokio::spawn(async move {
             let mut pending_outbound: VecDeque<DirectoryEnvelope> = VecDeque::new();
@@ -649,8 +774,10 @@ impl DirectoryPublisherHandle {
                 max_spool_bytes,
                 dropped_for_task,
                 spilled_for_task,
+                read_err_for_task,
             );
             let mut overflow_needs_snapshot = false;
+            let mut outbound_closed = false;
 
             let enqueue_delta = |pending: &mut VecDeque<DirectoryEnvelope>,
                                  overflow: &mut bool,
@@ -679,9 +806,16 @@ impl DirectoryPublisherHandle {
                 };
 
             loop {
+                #[cfg(test)]
+                loop_iters_for_task.fetch_add(1, Ordering::Relaxed);
+
                 // If overflow coalescing was triggered and pending queue is drained,
                 // materialize a fresh consistent snapshot from `core` ready to send.
-                if overflow_needs_snapshot && pending_outbound.is_empty() && core.adoption_complete() {
+                if !outbound_closed
+                    && overflow_needs_snapshot
+                    && pending_outbound.is_empty()
+                    && core.adoption_complete()
+                {
                     let snap = core.build_snapshot_envelope();
                     pending_outbound.push_back(snap);
                     overflow_needs_snapshot = false;
@@ -689,10 +823,11 @@ impl DirectoryPublisherHandle {
 
                 let can_send_cmd_block = !overflow_needs_snapshot
                     && pending_outbound.is_empty()
-                    && !pending_command_blocks.is_empty()
+                    && pending_command_blocks.has_drainable_records()
                     && core.adoption_complete()
                     && core.snapshot_published_for_epoch;
-                let has_pending = !pending_outbound.is_empty() || can_send_cmd_block;
+                let has_pending =
+                    !outbound_closed && (!pending_outbound.is_empty() || can_send_cmd_block);
                 tokio::select! {
                     biased;
                     maybe_cmd = rx.recv() => {
@@ -729,6 +864,7 @@ impl DirectoryPublisherHandle {
                                     }
                                     // Drop superseded pre-reconnect session-state deltas and queue
                                     // the fresh epoch snapshot, while PRESERVING pending command blocks!
+                                    pending_command_blocks.clear_spool_read_failure_for_retry();
                                     pending_outbound.clear();
                                     overflow_needs_snapshot = false;
                                     if let Some(env) = maybe_env {
@@ -814,10 +950,11 @@ impl DirectoryPublisherHandle {
                                 }
                             }
                             Err(_) => {
-                                // Outbound receiver permanently closed; keep processing commands
-                                // without hanging callers while preserving any durable spool.
+                                // Outbound receiver permanently closed (`R5-A2`): permanently
+                                // disable the send branch so the actor NEVER busy-spins while
+                                // preserving all queued and spilled command-block history!
+                                outbound_closed = true;
                                 pending_outbound.clear();
-                                pending_command_blocks.clear_in_memory_only();
                                 overflow_needs_snapshot = false;
                             }
                         }
@@ -830,11 +967,14 @@ impl DirectoryPublisherHandle {
             tx,
             dropped_command_blocks,
             spilled_command_blocks,
+            spool_read_errors,
+            #[cfg(test)]
+            actor_loop_iterations,
         })
     }
 
     /// Number of command blocks explicitly dropped ONLY after the durable overflow spool
-    /// reached its hard byte cap (`Board A P2-D`). Zero under normal & spilled operation.
+    /// reached its hard byte cap or encountered corrupt JSON lines (`Board A P2-D`).
     pub fn dropped_command_blocks(&self) -> u64 {
         self.dropped_command_blocks.load(Ordering::Acquire)
     }
@@ -842,6 +982,12 @@ impl DirectoryPublisherHandle {
     /// Number of command blocks currently buffered in the durable JSONL overflow spool.
     pub fn spooled_command_blocks(&self) -> usize {
         self.spilled_command_blocks.load(Ordering::Acquire)
+    }
+
+    /// Explicit count of spool I/O read/rewrite errors where the original unread spool
+    /// file was preserved intact rather than silently deleted (`Board A P2-D`).
+    pub fn spool_read_errors(&self) -> u64 {
+        self.spool_read_errors.load(Ordering::Acquire)
     }
 
     pub async fn complete_adoption(
@@ -1327,5 +1473,165 @@ mod tests {
             cap_handle.dropped_command_blocks() > 0,
             "exceeding durable spool hard cap must explicitly record dropped_command_blocks gap"
         );
+    }
+
+    #[tokio::test]
+    async fn spool_read_error_preserves_original_file_and_corrupt_json_counts_explicit_drop() {
+        use meshharbor_node_core::session::{CommandProvenance, ProvenanceConfidence};
+
+        let sid = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+        let make_block = |id: Uuid, cmd: &str| CommandBlockRecord {
+            command_block_id: id,
+            session_id: sid,
+            host_incarnation: inc,
+            provenance: CommandProvenance::ShellReported,
+            confidence: ProvenanceConfidence::High,
+            command_text: Some(cmd.to_string()),
+            cwd: Some("/work".into()),
+            started_at_unix_ms: 1000,
+            finished_at_unix_ms: Some(1100),
+            exit_code: Some(0),
+        };
+
+        // Part A (`Board A P2-D`): Spool containing invalid UTF-8 bytes triggers an I/O read
+        // error in `BufReader::lines()`. The original spool file MUST be preserved intact on
+        // disk (NEVER silently deleted/truncated) AND `spool_read_errors` MUST be > 0!
+        let tmp_io = TempDir::new().unwrap();
+        let spool_path = tmp_io.path().join(COMMAND_BLOCK_SPOOL_FILE_NAME);
+        let blk1 = make_block(Uuid::new_v4(), "before-error");
+        let blk2 = make_block(Uuid::new_v4(), "after-error");
+        let mut raw_bytes = serde_json::to_vec(&blk1).unwrap();
+        raw_bytes.push(b'\n');
+        raw_bytes.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        raw_bytes.extend_from_slice(&serde_json::to_vec(&blk2).unwrap());
+        raw_bytes.push(b'\n');
+        std::fs::write(&spool_path, &raw_bytes).unwrap();
+
+        let dropped = Arc::new(AtomicU64::new(0));
+        let spilled = Arc::new(AtomicUsize::new(0));
+        let read_errs = Arc::new(AtomicU64::new(0));
+        let mut q = CommandBlockOverflowQueue::new(
+            Some(tmp_io.path()),
+            DEFAULT_COMMAND_BLOCK_SPOOL_MAX_BYTES,
+            Arc::clone(&dropped),
+            Arc::clone(&spilled),
+            Arc::clone(&read_errs),
+        );
+        assert!(
+            read_errs.load(Ordering::Acquire) >= 1,
+            "metadata scan read error must be reported explicitly"
+        );
+        assert_eq!(
+            std::fs::read(&spool_path).unwrap(),
+            raw_bytes,
+            "original unread spool file must remain byte-for-byte intact after read error"
+        );
+        // Even if retry is triggered via refill_from_spool directly, it fails explicitly
+        // without deleting or truncating the unread file!
+        assert!(q.refill_from_spool().is_err());
+        assert_eq!(
+            std::fs::read(&spool_path).unwrap(),
+            raw_bytes,
+            "refill_from_spool error must NEVER delete or truncate unread spool bytes"
+        );
+
+        // Part B (`Board A P2-D`): Single corrupt JSON line (valid UTF-8) increments
+        // `dropped_command_blocks` explicitly while recovering ALL remaining valid lines!
+        let tmp_json = TempDir::new().unwrap();
+        let spool_json = tmp_json.path().join(COMMAND_BLOCK_SPOOL_FILE_NAME);
+        let id_ok1 = Uuid::new_v4();
+        let id_ok2 = Uuid::new_v4();
+        let content = format!(
+            "{}\n{{corrupt-json-line\n{}\n",
+            serde_json::to_string(&make_block(id_ok1, "ok-1")).unwrap(),
+            serde_json::to_string(&make_block(id_ok2, "ok-2")).unwrap(),
+        );
+        std::fs::write(&spool_json, content).unwrap();
+
+        let dropped_j = Arc::new(AtomicU64::new(0));
+        let spilled_j = Arc::new(AtomicUsize::new(0));
+        let read_errs_j = Arc::new(AtomicU64::new(0));
+        let mut qj = CommandBlockOverflowQueue::new(
+            Some(tmp_json.path()),
+            DEFAULT_COMMAND_BLOCK_SPOOL_MAX_BYTES,
+            Arc::clone(&dropped_j),
+            Arc::clone(&spilled_j),
+            Arc::clone(&read_errs_j),
+        );
+        assert_eq!(read_errs_j.load(Ordering::Acquire), 0);
+        let r1 = qj.pop_front().expect("first valid record");
+        let r2 = qj.pop_front().expect("second valid record");
+        assert!(qj.pop_front().is_none());
+        assert_eq!(r1.command_block_id, id_ok1);
+        assert_eq!(r2.command_block_id, id_ok2);
+        assert_eq!(
+            dropped_j.load(Ordering::Acquire),
+            1,
+            "single corrupt JSON line must be explicitly accounted in dropped_command_blocks"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_outbound_channel_with_spilled_records_never_busy_spins() {
+        use meshharbor_node_core::session::{CommandProvenance, ProvenanceConfidence};
+
+        let tmp = TempDir::new().unwrap();
+        let agent_id = ObjectId::new();
+        let (out_tx, out_rx) = mpsc::channel(1);
+        let handle =
+            DirectoryPublisherHandle::spawn(agent_id, Some(tmp.path().to_path_buf()), out_tx)
+                .expect("spawn publisher");
+        let _ = handle
+            .complete_adoption(Vec::new(), Vec::new())
+            .await
+            .unwrap();
+
+        // Fill in-memory ring + spill records to durable spool while `out_rx` is stalled.
+        let sid = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+        for idx in 0..(MAX_PENDING_COMMAND_BLOCKS + 12) {
+            handle
+                .emit_command_block(CommandBlockRecord {
+                    command_block_id: Uuid::new_v4(),
+                    session_id: sid,
+                    host_incarnation: inc,
+                    provenance: CommandProvenance::ShellReported,
+                    confidence: ProvenanceConfidence::High,
+                    command_text: Some(format!("spill-{idx}")),
+                    cwd: Some("/work".into()),
+                    started_at_unix_ms: 30_000 + idx as u64,
+                    finished_at_unix_ms: Some(30_050 + idx as u64),
+                    exit_code: Some(0),
+                })
+                .await;
+        }
+        let _ = handle.on_reconnect().await.unwrap();
+        assert!(handle.spooled_command_blocks() >= 12);
+
+        // Permanently drop `out_rx` (`R5-A2`): actor must disable send branch cleanly,
+        // preserve durable spool on disk, and NEVER busy-spin!
+        drop(out_rx);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let iters_before = handle.actor_loop_iterations.load(Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let iters_after = handle.actor_loop_iterations.load(Ordering::Relaxed);
+        assert!(
+            iters_after.saturating_sub(iters_before) <= 2,
+            "closed outbound channel with spilled records MUST NOT busy-spin (before={iters_before}, after={iters_after})"
+        );
+        assert!(
+            tmp.path().join(COMMAND_BLOCK_SPOOL_FILE_NAME).is_file(),
+            "durable spool file must remain safely preserved after outbound channel closure"
+        );
+        // Actor still responds promptly to commands without hanging.
+        let epoch3 = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            handle.on_reconnect(),
+        )
+        .await
+        .expect("actor stays responsive")
+        .expect("on_reconnect ok");
+        assert_eq!(epoch3, 3);
     }
 }

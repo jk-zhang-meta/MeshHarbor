@@ -1011,6 +1011,12 @@ struct HostCore {
     pending_session_control_quiesce: Option<PendingSessionControlQuiesce>,
     /// Subscribed stream IPC connection owning a parked `QuiescencePending` promotion (`Board A F13`).
     pending_quiescence_owner: Option<PendingQuiescenceOwner>,
+    /// Established session-stream IPC connection -> `(writer_gen, binding_gen, binding_id)`
+    /// ownership table (`Board A F13`). Populated both on immediate writer lease grants to a
+    /// subscribed stream AND atomically when `QuiescencePromoted` clears `pending_quiescence_owner`
+    /// (STRICTLY BEFORE publishing promotion), so `handle_conn_dropped(conn_id)` ALWAYS disconnects
+    /// the exact promoted binding even if IPC disconnect races delivery!
+    established_stream_bindings: std::collections::HashMap<u64, (u64, u64, uuid::Uuid)>,
     /// Explicit counter of subscriber `OutputOverflow` / `Exited` delivery timeouts during shutdown (`Board A F9`).
     shutdown_event_flush_failures: u64,
     /// Active writer lease minted by [`arbiter::SessionArbiter`] for the attached legacy SSH conn.
@@ -1191,6 +1197,7 @@ impl HostCore {
             pending_legacy_quiesce_attach: None,
             pending_session_control_quiesce: None,
             pending_quiescence_owner: None,
+            established_stream_bindings: std::collections::HashMap::new(),
             shutdown_event_flush_failures: 0,
             legacy_writer_lease: None,
             legacy_resize_seq: 0,
@@ -1330,6 +1337,7 @@ impl HostCore {
         self.conn_auth.remove(&conn_id);
         self.watchers.remove(&conn_id);
         self.session_event_subs.remove(&conn_id);
+        self.established_stream_bindings.remove(&conn_id);
         if let Some(obs_id) = self.session_observers.remove(&conn_id) {
             self.arbiter.remove_observer(obs_id);
         }
@@ -2386,7 +2394,24 @@ impl HostCore {
         confirmed_input_offset: u64,
         now_ms: u64,
     ) {
-        self.pending_quiescence_owner = None;
+        let pending_owner = self.pending_quiescence_owner.take();
+        // Transfer pending quiescence ownership ATOMICALLY into `established_stream_bindings`
+        // STRICTLY BEFORE publishing `QuiescencePromoted` (`Board A F13`), so if the promoted
+        // stream's IPC connection drops before reading the promotion frame, `handle_conn_dropped`
+        // disconnects this exact `(writer_gen, binding_gen, binding_id)` and NEVER leaves an
+        // orphan writer binding!
+        let promoted_conn_id = pending_owner.map(|o| o.conn_id).or_else(|| {
+            self.pending_session_control_quiesce
+                .as_ref()
+                .filter(|p| self.session_event_subs.contains_key(&p.conn_id))
+                .map(|p| p.conn_id)
+        });
+        if let Some(owner_cid) = promoted_conn_id {
+            self.established_stream_bindings.insert(
+                owner_cid,
+                (lease.writer_gen, lease.binding_gen, lease.binding_id),
+            );
+        }
         self.push_session_event(SessionHostEventPush::QuiescencePromoted {
             lease: lease.clone(),
             is_handoff_commit,
@@ -2636,6 +2661,25 @@ impl HostCore {
             return;
         }
 
+        if matches!(
+            req.request.intent,
+            meshharbor_node_core::session::SessionControlIntent::Detach { .. }
+                | meshharbor_node_core::session::SessionControlIntent::Disconnect { .. }
+        ) {
+            self.established_stream_bindings.remove(&conn_id);
+        }
+
+        if self.session_event_subs.contains_key(&conn_id)
+            && let meshharbor_node_core::session::ControlOutcome::Granted { ref lease }
+            | meshharbor_node_core::session::ControlOutcome::HandoffCommitted { ref lease } =
+                outcome
+        {
+            self.established_stream_bindings.insert(
+                conn_id,
+                (lease.writer_gen, lease.binding_gen, lease.binding_id),
+            );
+        }
+
         let confirmed_input_offset = match &outcome {
             meshharbor_node_core::session::ControlOutcome::Granted { lease }
             | meshharbor_node_core::session::ControlOutcome::HandoffCommitted { lease } => {
@@ -2875,6 +2919,23 @@ impl HostCore {
                 owner.handoff_id,
                 now_unix_ms(),
             );
+        }
+        if let Some((writer_gen, binding_gen, binding_id)) =
+            self.established_stream_bindings.remove(&conn_id)
+        {
+            let _ = self.arbiter_dispatch_internal(
+                meshharbor_node_core::session::SessionControlIntent::Disconnect {
+                    writer_gen,
+                    binding_gen,
+                    binding_id,
+                },
+                arbiter::CallerIdentity {
+                    principal_id: self.descriptor.principal.clone(),
+                    device_label: None,
+                },
+                now_unix_ms(),
+            );
+            self.emit_viewer_delta_event();
         }
         if self
             .active_attach
@@ -6884,5 +6945,169 @@ mod tests {
             core.arbiter.active_writer().is_none(),
             "completing OS write after conn drop must NOT leave an orphan writer seat"
         );
+    }
+
+    #[tokio::test]
+    async fn quiescence_promotion_followed_by_immediate_conn_drop_disconnects_promoted_binding() {
+        let desc = sample_desc();
+        let meta = sample_meta(&desc);
+        let mut core = HostCore::new(meta).unwrap();
+        let (tx1, _rx1) = mpsc::channel::<OutboundIpc>(16);
+        let (tx2, mut rx2) = mpsc::channel::<OutboundIpc>(16);
+        core.conns.insert(
+            1,
+            ConnHandle {
+                tx: tx1,
+                reader_cancel: tokio_util::sync::CancellationToken::new(),
+                v2_capable: true,
+            },
+        );
+        core.conns.insert(
+            2,
+            ConnHandle {
+                tx: tx2,
+                reader_cancel: tokio_util::sync::CancellationToken::new(),
+                v2_capable: true,
+            },
+        );
+        core.handle_session_subscribe_events(
+            2,
+            SessionSubscribeEventsRequest {
+                include_output: true,
+                include_snapshot: false,
+                include_directory_events: false,
+            },
+        );
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinOp>(4);
+        core.stdin_tx = Some(stdin_tx);
+        let now = now_unix_ms();
+        let skey = core.arbiter.session_key();
+
+        // 1. Conn 1 acquires writer lease, starts an in-flight OS write, and detaches.
+        let att1 = core.arbiter_dispatch_internal(
+            meshharbor_node_core::session::SessionControlIntent::Attach { quiesce_wait_ms: 0 },
+            arbiter::CallerIdentity {
+                principal_id: desc.principal.clone(),
+                device_label: Some("c1".into()),
+            },
+            now,
+        );
+        let lease1 = match att1 {
+            meshharbor_node_core::session::ControlOutcome::Granted { lease } => lease,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        core.handle_session_input_ipc(
+            1,
+            meshharbor_node_core::session::InputFrame {
+                session: skey,
+                writer_gen: lease1.writer_gen,
+                binding_gen: lease1.binding_gen,
+                binding_id: lease1.binding_id,
+                input_stream_id: lease1.input_stream_id,
+                offset: 0,
+                bytes: bytes::Bytes::from_static(b"slow-write"),
+            },
+        );
+        assert!(core.arbiter.has_in_flight_os_write());
+        let _ = core.arbiter_dispatch_internal(
+            meshharbor_node_core::session::SessionControlIntent::Detach {
+                writer_gen: lease1.writer_gen,
+                binding_gen: lease1.binding_gen,
+                binding_id: lease1.binding_id,
+            },
+            arbiter::CallerIdentity {
+                principal_id: desc.principal.clone(),
+                device_label: Some("c1".into()),
+            },
+            now + 1,
+        );
+
+        // 2. Subscribed stream conn 2 attaches with `quiesce_wait_ms: 0` so it immediately receives
+        //    `QuiescencePending` and records `pending_quiescence_owner` (no `pending_session_control_quiesce`).
+        let req2 = meshharbor_node_core::session::SessionControlRequest {
+            protocol_revision: meshharbor_node_core::session::SESSION_PROTOCOL_REVISION,
+            request_id: uuid::Uuid::new_v4(),
+            issued_at_unix_ms: now + 2,
+            expires_at_unix_ms: now + 60_000,
+            request_digest: [0u8; 32],
+            session: skey,
+            intent: meshharbor_node_core::session::SessionControlIntent::Attach {
+                quiesce_wait_ms: 0,
+            },
+        }
+        .with_computed_digest();
+        core.handle_session_control_ipc(
+            2,
+            SessionControlIpcRequest {
+                request: req2,
+                principal_id: desc.principal.clone(),
+                device_label: Some("c2".into()),
+                include_snapshot: false,
+            },
+        );
+        assert!(core.arbiter.is_quiescence_pending());
+        assert!(core.pending_quiescence_owner.is_some());
+        assert!(core.pending_session_control_quiesce.is_none());
+
+        // 3. OS write completes -> `QuiescencePromoted` fires and transfers ownership into
+        //    `established_stream_bindings` BEFORE conn 2 reads the promotion frame!
+        if let Ok(StdinOp::Data {
+            conn_id,
+            is_session_input,
+            input_stream_id,
+            bytes,
+            started_at,
+            ..
+        }) = stdin_rx.try_recv()
+        {
+            core.apply_os_write_progress(
+                conn_id,
+                is_session_input,
+                input_stream_id,
+                bytes.len(),
+                true,
+                false,
+                started_at,
+            );
+        }
+        assert!(core.pending_quiescence_owner.is_none());
+        assert!(
+            core.established_stream_bindings.contains_key(&2),
+            "QuiescencePromoted MUST transfer ownership to established_stream_bindings before publishing"
+        );
+        assert!(
+            core.arbiter
+                .active_writer()
+                .and_then(|w| w.active_binding.as_ref())
+                .is_some(),
+            "promoted writer binding is initially active"
+        );
+
+        // 4. Conn 2 drops immediately BEFORE the adapter ever reads the queued QuiescencePromoted
+        //    frame from rx2 (`Board A F13`)!
+        core.handle_conn_dropped(2);
+        assert!(!core.established_stream_bindings.contains_key(&2));
+        assert!(
+            core.arbiter
+                .active_writer()
+                .and_then(|w| w.active_binding.as_ref())
+                .is_none(),
+            "dropping conn 2 right after QuiescencePromoted MUST cleanly disconnect the promoted binding and NEVER leave it orphaned"
+        );
+        // Drain rx2 only afterwards to confirm promotion had been queued before disconnect.
+        let mut saw_promoted_event = false;
+        while let Ok(msg) = rx2.try_recv() {
+            if let OutboundIpc::Raw(tag, body) = msg
+                && tag == IPC_SESSION_EVENT_PUSH
+                && matches!(
+                    decode_session_ipc_json::<SessionHostEventPush>(&body),
+                    Ok(SessionHostEventPush::QuiescencePromoted { .. })
+                )
+            {
+                saw_promoted_event = true;
+            }
+        }
+        assert!(saw_promoted_event);
     }
 }

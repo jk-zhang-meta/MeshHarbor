@@ -537,11 +537,10 @@ async fn handle_agent_socket_with_agent(
     let mut rev_rx = state.core.control_cache.revocation_tx.subscribe();
     let conn_established_ms = meshharbor_id::now_ms_truncated().timestamp_millis();
 
-    let (socket_tx, mut socket_rx) = socket.split();
-    let socket_tx = Arc::new(Mutex::new(GuardedSocketSink::new(socket_tx)));
+    let mut split_socket = GuardedSplitSocket::new(socket);
 
     // Wait for the agent's hello message — it announces OS + capabilities.
-    let hello = match read_next_rc(&mut socket_rx).await {
+    let hello = match read_next_rc(split_socket.rx_mut()).await {
         Some(ClientMsg::AgentHello {
             machine_name,
             os,
@@ -957,12 +956,11 @@ async fn handle_agent_socket_with_agent(
     let terminal_lane = state
         .rc_hub
         .agent_terminal_relay_lane(agent_id, Some(&registered_tx));
-    let pump_socket_tx = socket_tx.clone();
-    let pump = tokio::spawn(pump_agent_server_messages(
+    let mut pump = AbortPumpOnDrop::new(tokio::spawn(pump_agent_server_messages(
         rx,
         terminal_lane,
-        pump_socket_tx,
-    ));
+        split_socket.tx_clone(),
+    )));
 
     debug!(%agent_id, %machine_name, "agent registered in Hub");
 
@@ -1425,6 +1423,7 @@ async fn handle_agent_socket_with_agent(
     };
     let gpu_offload = Arc::new(std::sync::Mutex::new(GpuOffloadHandle::new()));
     let gpu_offload_loop = Arc::clone(&gpu_offload);
+    let (socket_rx, socket_tx) = split_socket.parts_mut();
     let dispatch_loop = async {
         let mut frame_limiter = AgentWsFrameRateLimiter::new(std::time::Instant::now());
         let mut last_hb_fields: Option<LastPersistedHeartbeatFields> = None;
@@ -2233,14 +2232,13 @@ async fn handle_agent_socket_with_agent(
     state
         .local_agent_conns
         .remove_if(&agent_id, |_, v| v == &conn_id);
-    pump.abort();
-    let _ = pump.await;
-    // Board B #1: Dispose the shared `GuardedSocketSink` and receive half
-    // immediately after pump termination so underlying socket buffers are freed
-    // before downstream DB/Redis teardown (and any mid-flight cancelled/errored
-    // reservations stay held until this exact buffer disposal).
-    drop(socket_tx);
-    drop(socket_rx);
+    pump.abort_and_join().await;
+    // Board B #1: Dispose the receive half strictly before the shared
+    // `GuardedSocketSink` via `GuardedSplitSocket` immediately after pump
+    // termination so underlying WebSocket buffers (shared through `BiLock`)
+    // are freed before any retained transport accounting is released and
+    // before downstream DB/Redis teardown.
+    drop(split_socket);
     // FR-69 P5c — the holders learn whether this removal was ours: `network`
     // runs the overlay leave only then (rc.307 B — a displaced connection's
     // late teardown must not mark the overlay row Offline AFTER the replacing
@@ -2855,6 +2853,89 @@ impl<S> GuardedSocketSink<S> {
         self.sink.flush().await?;
         self.in_flight_reservations.clear();
         Ok(())
+    }
+}
+
+/// Owns both halves of a [`futures::StreamExt::split`] socket while enforcing
+/// strict disposal ordering across normal teardown, early return, future
+/// cancellation, and panic/unwind (Board B #1).
+///
+/// Field declaration order is load-bearing: Rust drops struct fields top to
+/// bottom, so `rx` (`SplitStream`) ALWAYS drops BEFORE `tx`
+/// (`Arc<Mutex<GuardedSocketSink<SplitSink>>>`). Even when a background pump
+/// task holds an `Arc` clone of `tx`, `tx`'s strong count cannot reach zero
+/// until after `rx` has released the receive half's `BiLock` reference; when
+/// the final `Arc` drops, [`GuardedSocketSink`] drops its `SplitSink` (the
+/// final `BiLock` owner, disposing the underlying socket and its buffered
+/// output) strictly before dropping `in_flight_reservations`.
+pub struct GuardedSplitSocket<S, Item = Message> {
+    rx: futures::stream::SplitStream<S>,
+    tx: Arc<Mutex<GuardedSocketSink<futures::stream::SplitSink<S, Item>>>>,
+}
+
+impl<S, Item> GuardedSplitSocket<S, Item>
+where
+    S: futures::Stream + futures::Sink<Item>,
+{
+    pub fn new(socket: S) -> Self {
+        let (raw_tx, rx) = socket.split();
+        Self {
+            rx,
+            tx: Arc::new(Mutex::new(GuardedSocketSink::new(raw_tx))),
+        }
+    }
+
+    pub fn rx_mut(&mut self) -> &mut futures::stream::SplitStream<S> {
+        &mut self.rx
+    }
+
+    pub fn tx(&self) -> &Arc<Mutex<GuardedSocketSink<futures::stream::SplitSink<S, Item>>>> {
+        &self.tx
+    }
+
+    pub fn tx_clone(&self) -> Arc<Mutex<GuardedSocketSink<futures::stream::SplitSink<S, Item>>>> {
+        Arc::clone(&self.tx)
+    }
+
+    pub fn parts_mut(
+        &mut self,
+    ) -> (
+        &mut futures::stream::SplitStream<S>,
+        &Arc<Mutex<GuardedSocketSink<futures::stream::SplitSink<S, Item>>>>,
+    ) {
+        (&mut self.rx, &self.tx)
+    }
+}
+
+/// RAII guard that aborts the background outbound socket pump task if the
+/// owning agent-socket handler future is cancelled or unwinds before reaching
+/// explicit teardown (Board B #1).
+struct AbortPumpOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortPumpOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn abort(&self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+
+    async fn abort_and_join(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl<T> Drop for AbortPumpOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -5582,5 +5663,470 @@ mod relay_endpoint_unification_tests {
         assert!(released3.load(Ordering::SeqCst));
         assert_eq!(held_bytes.load(Ordering::SeqCst), 0);
         assert_eq!(lane3.in_flight_bytes(), 0);
+    }
+
+    /// Board B #1: Real `futures::StreamExt::split` (`SplitSink` + `SplitStream`
+    /// sharing `BiLock`) disposal ordering across normal teardown, delayed pump
+    /// drop, multi-threaded future-drop cancellation, and panic/unwind.
+    ///
+    /// Asserts that `"underlying_socket_dropped"` ALWAYS occurs strictly BEFORE
+    /// `"reservation_dropped"` so partially written Tungstenite output buffers
+    /// are disposed before any runtime thread can reuse released byte budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn split_socket_disposes_underlying_buffers_before_releasing_reservations_across_teardown_cancel_and_unwind()
+    {
+        use meshharbor_remote_control::models::OsKind;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        struct SharedSplitSocket {
+            events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+            started_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            release_rx: Option<tokio::sync::oneshot::Receiver<Result<(), ()>>>,
+            flushing: bool,
+            buffered_bytes: Vec<u8>,
+        }
+
+        impl Drop for SharedSplitSocket {
+            fn drop(&mut self) {
+                self.buffered_bytes.clear();
+                self.events.lock().unwrap().push("underlying_socket_dropped");
+            }
+        }
+
+        impl futures::Stream for SharedSplitSocket {
+            type Item = Result<Message, ()>;
+
+            fn poll_next(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+
+        impl futures::Sink<Message> for SharedSplitSocket {
+            type Error = ();
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+                if let Message::Text(t) = item {
+                    self.buffered_bytes.extend_from_slice(t.as_bytes());
+                }
+                self.flushing = true;
+                if let Some(tx) = self.started_tx.take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                if !self.flushing {
+                    return Poll::Ready(Ok(()));
+                }
+                let Some(rx) = self.release_rx.as_mut() else {
+                    return Poll::Pending;
+                };
+                match Pin::new(rx).poll(cx) {
+                    Poll::Ready(Ok(Ok(()))) => {
+                        self.buffered_bytes.clear();
+                        self.flushing = false;
+                        self.release_rx = None;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Ready(Ok(Err(()))) | Poll::Ready(Err(_)) => {
+                        self.release_rx = None;
+                        Poll::Ready(Err(()))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct EventOrderedReservation {
+            events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+            held_bytes: Arc<AtomicUsize>,
+            bytes: usize,
+            dropped_notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl Drop for EventOrderedReservation {
+            fn drop(&mut self) {
+                self.events.lock().unwrap().push("reservation_dropped");
+                self.held_bytes.fetch_sub(self.bytes, Ordering::SeqCst);
+                self.dropped_notify.notify_one();
+            }
+        }
+
+        // Baseline proof: `futures::StreamExt::split` genuinely shares `SharedSplitSocket`
+        // via `BiLock` — dropping `SplitSink` alone leaves the socket alive until `SplitStream`
+        // is also dropped.
+        {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let raw = SharedSplitSocket {
+                events: Arc::clone(&events),
+                started_tx: None,
+                release_rx: None,
+                flushing: false,
+                buffered_bytes: Vec::new(),
+            };
+            let (raw_tx, raw_rx) = raw.split();
+            drop(raw_tx);
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "SplitStream must keep the BiLock-shared underlying socket alive after SplitSink drops"
+            );
+            drop(raw_rx);
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["underlying_socket_dropped"]
+            );
+        }
+
+        let (audit, _audit_rx) = meshharbor_remote_control::audit::AuditSink::channel_for_tests();
+        let hub = crate::hub::Hub::new(audit, None);
+        let tenant = ObjectId::new();
+        let owner = ObjectId::new();
+
+        // Case 1: Normal teardown after stalled send cancellation (`pump.abort_and_join()`
+        // followed by `drop(split_socket)`).
+        {
+            let agent = ObjectId::new();
+            let (tx, _cancel, ctrl_rx) =
+                hub.register_agent(agent, tenant, owner, OsKind::Linux, 4, false, true);
+            let lane = hub
+                .agent_terminal_relay_lane(agent, Some(&tx))
+                .expect("terminal lane");
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let held_bytes = Arc::new(AtomicUsize::new(0));
+            let dropped_notify = Arc::new(tokio::sync::Notify::new());
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (_hold_tx, release_rx) = tokio::sync::oneshot::channel();
+
+            let mut split_socket = GuardedSplitSocket::new(SharedSplitSocket {
+                events: Arc::clone(&events),
+                started_tx: Some(started_tx),
+                release_rx: Some(release_rx),
+                flushing: false,
+                buffered_bytes: Vec::new(),
+            });
+            let mut pump = AbortPumpOnDrop::new(tokio::spawn(pump_agent_server_messages(
+                ctrl_rx,
+                Some(Arc::clone(&lane)),
+                split_socket.tx_clone(),
+            )));
+
+            held_bytes.fetch_add(32_768, Ordering::SeqCst);
+            let res: crate::hub::TerminalRelayReservation = Arc::new(EventOrderedReservation {
+                events: Arc::clone(&events),
+                held_bytes: Arc::clone(&held_bytes),
+                bytes: 32_768,
+                dropped_notify: Arc::clone(&dropped_notify),
+            });
+            hub.send_terminal_relay_to_agent_in_tenant(
+                agent,
+                tenant,
+                ServerMsg::SshSessionStreamFrame {
+                    stream_id: "split-normal-teardown".into(),
+                    payload_b64: "AAAA".into(),
+                },
+                32_768,
+                res,
+            )
+            .expect("enqueued");
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+                .await
+                .expect("sink started")
+                .expect("signal received");
+
+            // Actively poll the receive half while the send half is stalled on BiLock.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                split_socket.rx_mut().next(),
+            )
+            .await;
+
+            pump.abort_and_join().await;
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "neither underlying socket nor reservation may drop before GuardedSplitSocket drops"
+            );
+            assert_eq!(held_bytes.load(Ordering::SeqCst), 32_768);
+            assert_eq!(lane.in_flight_bytes(), 32_768);
+            assert_eq!(split_socket.tx().lock().await.in_flight_reservation_count(), 1);
+
+            drop(split_socket);
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["underlying_socket_dropped", "reservation_dropped"]
+            );
+            assert_eq!(held_bytes.load(Ordering::SeqCst), 0);
+            assert_eq!(lane.in_flight_bytes(), 0);
+            assert_eq!(hub.agent_terminal_relay_accounted_bytes(agent), 0);
+        }
+
+        // Case 2: Delayed pump `Arc` release — `GuardedSplitSocket` drops while another
+        // task still holds `tx_clone()`. Because `rx` drops inside `GuardedSplitSocket`
+        // before `tx`'s strong count can reach 0, the final `tx_clone` drop STILL drops
+        // the underlying socket strictly before the reservation.
+        {
+            let agent = ObjectId::new();
+            let (tx, _cancel, ctrl_rx) =
+                hub.register_agent(agent, tenant, owner, OsKind::Linux, 4, false, true);
+            let lane = hub
+                .agent_terminal_relay_lane(agent, Some(&tx))
+                .expect("terminal lane");
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let held_bytes = Arc::new(AtomicUsize::new(0));
+            let dropped_notify = Arc::new(tokio::sync::Notify::new());
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (_hold_tx, release_rx) = tokio::sync::oneshot::channel();
+
+            let split_socket = GuardedSplitSocket::new(SharedSplitSocket {
+                events: Arc::clone(&events),
+                started_tx: Some(started_tx),
+                release_rx: Some(release_rx),
+                flushing: false,
+                buffered_bytes: Vec::new(),
+            });
+            let delayed_tx_clone = split_socket.tx_clone();
+            let mut pump = AbortPumpOnDrop::new(tokio::spawn(pump_agent_server_messages(
+                ctrl_rx,
+                Some(Arc::clone(&lane)),
+                split_socket.tx_clone(),
+            )));
+
+            held_bytes.fetch_add(16_384, Ordering::SeqCst);
+            let res: crate::hub::TerminalRelayReservation = Arc::new(EventOrderedReservation {
+                events: Arc::clone(&events),
+                held_bytes: Arc::clone(&held_bytes),
+                bytes: 16_384,
+                dropped_notify: Arc::clone(&dropped_notify),
+            });
+            hub.send_terminal_relay_to_agent_in_tenant(
+                agent,
+                tenant,
+                ServerMsg::SshSessionStreamFrame {
+                    stream_id: "split-delayed-tx-clone".into(),
+                    payload_b64: "BBBB".into(),
+                },
+                16_384,
+                res,
+            )
+            .expect("enqueued");
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+                .await
+                .expect("sink started")
+                .expect("signal received");
+
+            pump.abort_and_join().await;
+            drop(split_socket);
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "underlying socket and reservation stay alive until final tx Arc drops"
+            );
+            assert_eq!(held_bytes.load(Ordering::SeqCst), 16_384);
+
+            drop(delayed_tx_clone);
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["underlying_socket_dropped", "reservation_dropped"]
+            );
+            assert_eq!(held_bytes.load(Ordering::SeqCst), 0);
+            assert_eq!(lane.in_flight_bytes(), 0);
+        }
+
+        // Case 3: Multi-threaded future-drop cancellation (repeated across 16 runs to
+        // cover both task-drop interleavings while `rx.next()` is actively polled and
+        // `pump` is stalled mid-flush).
+        for iter in 0..16 {
+            let agent = ObjectId::new();
+            let (tx, _cancel, ctrl_rx) =
+                hub.register_agent(agent, tenant, owner, OsKind::Linux, 4, false, true);
+            let lane = hub
+                .agent_terminal_relay_lane(agent, Some(&tx))
+                .expect("terminal lane");
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let held_bytes = Arc::new(AtomicUsize::new(0));
+            let dropped_notify = Arc::new(tokio::sync::Notify::new());
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (_hold_tx, release_rx) = tokio::sync::oneshot::channel();
+            let (rx_polling_tx, rx_polling_rx) = tokio::sync::oneshot::channel();
+
+            let events_for_task = Arc::clone(&events);
+            let lane_for_task = Arc::clone(&lane);
+            let handler = tokio::spawn(async move {
+                let mut split_socket = GuardedSplitSocket::new(SharedSplitSocket {
+                    events: events_for_task,
+                    started_tx: Some(started_tx),
+                    release_rx: Some(release_rx),
+                    flushing: false,
+                    buffered_bytes: Vec::new(),
+                });
+                let _pump = AbortPumpOnDrop::new(tokio::spawn(pump_agent_server_messages(
+                    ctrl_rx,
+                    Some(lane_for_task),
+                    split_socket.tx_clone(),
+                )));
+                let (socket_rx, _socket_tx) = split_socket.parts_mut();
+                let _ = rx_polling_tx.send(());
+                let _ = socket_rx.next().await;
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx_polling_rx)
+                .await
+                .expect("handler polling rx")
+                .expect("rx signal");
+
+            held_bytes.fetch_add(8_192, Ordering::SeqCst);
+            let res: crate::hub::TerminalRelayReservation = Arc::new(EventOrderedReservation {
+                events: Arc::clone(&events),
+                held_bytes: Arc::clone(&held_bytes),
+                bytes: 8_192,
+                dropped_notify: Arc::clone(&dropped_notify),
+            });
+            hub.send_terminal_relay_to_agent_in_tenant(
+                agent,
+                tenant,
+                ServerMsg::SshSessionStreamFrame {
+                    stream_id: format!("split-future-cancel-{iter}"),
+                    payload_b64: "CCCC".into(),
+                },
+                8_192,
+                res,
+            )
+            .expect("enqueued");
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+                .await
+                .expect("sink started")
+                .expect("signal received");
+
+            // Cancel the outer handler future without running explicit teardown.
+            handler.abort();
+            let _ = handler.await;
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while held_bytes.load(Ordering::SeqCst) != 0 {
+                    dropped_notify.notified().await;
+                }
+            })
+            .await
+            .expect("reservation dropped after future cancellation");
+
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["underlying_socket_dropped", "reservation_dropped"],
+                "future-drop cancellation iter {iter} must dispose underlying socket before reservation"
+            );
+            assert_eq!(lane.in_flight_bytes(), 0);
+            assert_eq!(hub.agent_terminal_relay_accounted_bytes(agent), 0);
+        }
+
+        // Case 4: Multi-threaded panic/unwind inside the handler future while `socket_rx`
+        // is borrowed and `pump` is stalled mid-flush.
+        {
+            let agent = ObjectId::new();
+            let (tx, _cancel, ctrl_rx) =
+                hub.register_agent(agent, tenant, owner, OsKind::Linux, 4, false, true);
+            let lane = hub
+                .agent_terminal_relay_lane(agent, Some(&tx))
+                .expect("terminal lane");
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let held_bytes = Arc::new(AtomicUsize::new(0));
+            let dropped_notify = Arc::new(tokio::sync::Notify::new());
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (_hold_tx, release_rx) = tokio::sync::oneshot::channel();
+            let (panic_now_tx, panic_now_rx) = tokio::sync::oneshot::channel();
+
+            let events_for_task = Arc::clone(&events);
+            let lane_for_task = Arc::clone(&lane);
+            let handler = tokio::spawn(async move {
+                let mut split_socket = GuardedSplitSocket::new(SharedSplitSocket {
+                    events: events_for_task,
+                    started_tx: Some(started_tx),
+                    release_rx: Some(release_rx),
+                    flushing: false,
+                    buffered_bytes: Vec::new(),
+                });
+                let _pump = AbortPumpOnDrop::new(tokio::spawn(pump_agent_server_messages(
+                    ctrl_rx,
+                    Some(lane_for_task),
+                    split_socket.tx_clone(),
+                )));
+                let (socket_rx, _socket_tx) = split_socket.parts_mut();
+                tokio::select! {
+                    _ = socket_rx.next() => {}
+                    _ = panic_now_rx => {
+                        panic!("simulated handler panic while split socket send is stalled");
+                    }
+                }
+            });
+
+            held_bytes.fetch_add(12_288, Ordering::SeqCst);
+            let res: crate::hub::TerminalRelayReservation = Arc::new(EventOrderedReservation {
+                events: Arc::clone(&events),
+                held_bytes: Arc::clone(&held_bytes),
+                bytes: 12_288,
+                dropped_notify: Arc::clone(&dropped_notify),
+            });
+            hub.send_terminal_relay_to_agent_in_tenant(
+                agent,
+                tenant,
+                ServerMsg::SshSessionStreamFrame {
+                    stream_id: "split-panic-unwind".into(),
+                    payload_b64: "DDDD".into(),
+                },
+                12_288,
+                res,
+            )
+            .expect("enqueued");
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+                .await
+                .expect("sink started")
+                .expect("signal received");
+
+            let _ = panic_now_tx.send(());
+            let join_err = handler
+                .await
+                .expect_err("handler task must terminate via panic");
+            assert!(join_err.is_panic(), "expected panic join error");
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while held_bytes.load(Ordering::SeqCst) != 0 {
+                    dropped_notify.notified().await;
+                }
+            })
+            .await
+            .expect("reservation dropped after panic unwind");
+
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["underlying_socket_dropped", "reservation_dropped"],
+                "panic/unwind must dispose underlying socket strictly before reservation"
+            );
+            assert_eq!(lane.in_flight_bytes(), 0);
+            assert_eq!(hub.agent_terminal_relay_accounted_bytes(agent), 0);
+        }
     }
 }

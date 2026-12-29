@@ -215,9 +215,12 @@ pub struct ClipboardSyncManager {
     /// synchronously before returning (`Board B #2`).
     active_staging_copies: Mutex<HashMap<u64, ActiveStagingCopy>>,
     /// Staging file paths whose removal failed or whose staging copy timed out during
-    /// logout — ownership is NEVER discarded; retried on maintenance ticks and before
-    /// subsequent login/operations (`Board B #2`).
+    /// logout — ownership is NEVER discarded; retried by an independent self-supervised
+    /// background reaper EVEN WHILE LOGGED OUT (`Board B #2`).
     pending_staging_cleanup: Mutex<Vec<PathBuf>>,
+    /// Deduplication flag ensuring at most one independent logged-out staging cleanup
+    /// reaper task is running at any instant (`Board B #2`).
+    cleanup_reaper_active: AtomicBool,
     next_staging_copy_id: AtomicU64,
     /// Cancellable desktop monitor lifecycle.
     monitor_cancel_tx: watch::Sender<bool>,
@@ -240,6 +243,9 @@ pub struct ClipboardSyncManager {
     /// Optional test override shrinking the logout staging join timeout (`Board B #2`).
     #[cfg(test)]
     logout_staging_join_timeout: Mutex<Option<Duration>>,
+    /// Optional test override shrinking the independent cleanup reaper retry interval (`Board B #2`).
+    #[cfg(test)]
+    cleanup_reaper_base_interval: Mutex<Option<Duration>>,
 }
 
 impl ClipboardSyncManager {
@@ -282,6 +288,7 @@ impl ClipboardSyncManager {
             logout_commit_lock: tokio::sync::Mutex::new(()),
             active_staging_copies: Mutex::new(HashMap::new()),
             pending_staging_cleanup: Mutex::new(Vec::new()),
+            cleanup_reaper_active: AtomicBool::new(false),
             next_staging_copy_id: AtomicU64::new(1),
             monitor_cancel_tx,
             monitor_task: tokio::sync::Mutex::new(None),
@@ -296,6 +303,8 @@ impl ClipboardSyncManager {
             staging_remove_hook: Mutex::new(None),
             #[cfg(test)]
             logout_staging_join_timeout: Mutex::new(None),
+            #[cfg(test)]
+            cleanup_reaper_base_interval: Mutex::new(None),
         })
     }
 
@@ -389,6 +398,113 @@ impl ClipboardSyncManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    fn active_staging_copies_count(&self) -> usize {
+        self.active_staging_copies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    fn reaper_base_interval(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self
+            .cleanup_reaper_base_interval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return d;
+        }
+        Duration::from_secs(1)
+    }
+
+    /// Spawn an independent, self-supervised background cleanup reaper task deduplicated via
+    /// `cleanup_reaper_active` (`Board B #2`).
+    ///
+    /// Runs completely independently of the desktop monitor and continues retrying every 1s
+    /// (backing off up to 5s) EVEN WHILE LOGGED OUT until both `pending_staging_cleanup` and
+    /// any timed-out `active_staging_copies` have drained completely to zero!
+    pub fn ensure_staging_cleanup_reaper(self: &Arc<Self>) {
+        if self.pending_staging_cleanup_count() == 0 && self.active_staging_copies_count() == 0 {
+            return;
+        }
+        if self
+            .cleanup_reaper_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.cleanup_reaper_active.store(false, Ordering::Release);
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        rt.spawn(async move {
+            struct ReaperResetGuard {
+                weak: std::sync::Weak<ClipboardSyncManager>,
+            }
+            impl Drop for ReaperResetGuard {
+                fn drop(&mut self) {
+                    if let Some(mgr) = self.weak.upgrade() {
+                        mgr.cleanup_reaper_active.store(false, Ordering::Release);
+                    }
+                }
+            }
+            let _reset_guard = ReaperResetGuard { weak: weak.clone() };
+            let base = weak
+                .upgrade()
+                .map(|m| m.reaper_base_interval())
+                .unwrap_or(Duration::from_secs(1));
+            let max_backoff = base.saturating_mul(5);
+            let mut delay = base;
+            loop {
+                tokio::time::sleep(delay).await;
+                let Some(mgr) = weak.upgrade() else {
+                    break;
+                };
+                if mgr.logged_out.load(Ordering::Acquire) {
+                    let active_paths: Vec<PathBuf> = {
+                        let copies = mgr
+                            .active_staging_copies
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        copies
+                            .values()
+                            .flat_map(|c| {
+                                c.tmp_paths
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                            })
+                            .collect()
+                    };
+                    for p in active_paths {
+                        mgr.enqueue_pending_staging_cleanup(p);
+                    }
+                }
+                let remaining = mgr.drain_pending_staging_cleanup();
+                let active_workers = mgr.active_staging_copies_count();
+                if remaining == 0 && active_workers == 0 {
+                    mgr.cleanup_reaper_active.store(false, Ordering::Release);
+                    if mgr.pending_staging_cleanup_count() > 0
+                        || mgr.active_staging_copies_count() > 0
+                    {
+                        if mgr
+                            .cleanup_reaper_active
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            delay = base;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                delay = (delay.saturating_mul(2)).min(max_backoff);
+            }
+        });
     }
 
     pub fn current_generation(&self) -> u64 {
@@ -552,7 +668,11 @@ impl ClipboardSyncManager {
     /// all in-flight staging workers INSIDE `logout_commit_lock`, retaining persistent
     /// cleanup ownership in `pending_staging_cleanup` for any timed-out worker or failed
     /// file removal (`P1 #15`, `Board B #2`).
-    pub async fn clear_on_logout(&self) {
+    ///
+    /// Returns the exact count of staging paths still pending cleanup (`0` means complete).
+    /// Whenever `> 0` or any staging worker timed out, logs a loud `warn!` and spawns the
+    /// independent logged-out background cleanup reaper (`ensure_staging_cleanup_reaper`).
+    pub async fn clear_on_logout(self: &Arc<Self>) -> usize {
         // Phase 1 (ATOMIC FENCE inside `logout_commit_lock`):
         // Bump generation + mark logged out + close staging registration + collect & cancel
         // every in-flight staging worker atomically so zero new staging files can be created!
@@ -612,6 +732,7 @@ impl ClipboardSyncManager {
             }
         };
 
+        let mut any_worker_timed_out = false;
         for (_, done_rx, tmp_paths) in &mut active_copies {
             let joined = tokio::time::timeout(join_timeout, async {
                 while !*done_rx.borrow_and_update() {
@@ -635,7 +756,8 @@ impl ClipboardSyncManager {
                 // Worker still blocked in filesystem syscall past timeout:
                 // RETAIN every staging path in `pending_staging_cleanup` WITHOUT draining
                 // `tmp_paths`, so BOTH the worker's own RAII `StagingFileCleanupGuard` on
-                // unwind AND periodic cleanup retries delete it cleanly (`Board B #2`)!
+                // unwind AND the independent logged-out background reaper delete it cleanly (`Board B #2`)!
+                any_worker_timed_out = true;
                 tracing::warn!(
                     timeout_ms = join_timeout.as_millis() as u64,
                     "clipboard-sync: staging worker exceeded logout join timeout; retaining persistent cleanup ownership"
@@ -653,7 +775,7 @@ impl ClipboardSyncManager {
         let _commit_guard = self.logout_commit_lock.lock().await;
         // Defensive sweep under `logout_commit_lock`: retain any path whose worker is still
         // running or whose unlink fails — NEVER discard cleanup ownership!
-        {
+        let active_workers_remaining = {
             let copies = self
                 .active_staging_copies
                 .lock()
@@ -669,8 +791,18 @@ impl ClipboardSyncManager {
                     self.enqueue_pending_staging_cleanup(p);
                 }
             }
+            copies.len()
+        };
+        let remaining_pending_cleanup = self.drain_pending_staging_cleanup();
+        if remaining_pending_cleanup > 0 || any_worker_timed_out || active_workers_remaining > 0 {
+            tracing::warn!(
+                remaining_pending_cleanup,
+                any_worker_timed_out,
+                active_workers_remaining,
+                "clipboard-sync: logout staging cleanup incomplete; arming independent logged-out cleanup reaper"
+            );
+            self.ensure_staging_cleanup_reaper();
         }
-        let _ = self.drain_pending_staging_cleanup();
 
         let _os_guard = self.os_clipboard_lock.lock().await;
         let (waiters, dl_waiters): (
@@ -694,6 +826,7 @@ impl ClipboardSyncManager {
             let _ = tx.send(true);
         }
         let _ = std::fs::remove_dir_all(&self.cache_dir);
+        remaining_pending_cleanup
     }
 
     /// Serve an inbound `MHCB1` direct P2P binary pull stream multiplexed from `:19092`.
@@ -2193,7 +2326,7 @@ impl ClipboardSyncManager {
     /// items (> `auto_fetch_max_bytes`), pulls them first via P2P `:19092` (with Relay fallback),
     /// verifies SHA-256, writes them onto the OS clipboard, and optionally copies to Downloads.
     pub async fn apply(
-        &self,
+        self: &Arc<Self>,
         req: ClipboardApplyRequest,
     ) -> Result<ClipboardApplyOutcome, ClipboardMgrError> {
         let _ = self.drain_pending_staging_cleanup();
@@ -3237,7 +3370,7 @@ impl ClipboardSyncManager {
     ///   temp file BEFORE returning, so zero old-account plaintext survives logout in Downloads.
     /// - Every chunk checks cancellation & `account_generation` so even large copies abort immediately.
     async fn save_files_to_downloads_fenced(
-        &self,
+        self: &Arc<Self>,
         local_paths: &[String],
         expected_gen: u64,
         dl_dir_override: Option<PathBuf>,
@@ -3277,13 +3410,13 @@ impl ClipboardSyncManager {
         // even if a blocked FS syscall returns AFTER logout's join timeout, unwinding/dropping
         // this guard immediately unlinks all uncommitted staging files (or retains failed
         // removals in `pending_staging_cleanup` — NEVER discarding cleanup ownership!).
-        struct StagingFileCleanupGuard<'a> {
-            mgr: &'a ClipboardSyncManager,
+        struct StagingFileCleanupGuard {
+            mgr: Arc<ClipboardSyncManager>,
             copy_id: u64,
             tmp_paths: Arc<Mutex<Vec<PathBuf>>>,
             done_tx: watch::Sender<bool>,
         }
-        impl Drop for StagingFileCleanupGuard<'_> {
+        impl Drop for StagingFileCleanupGuard {
             fn drop(&mut self) {
                 let leftovers: Vec<PathBuf> = self
                     .tmp_paths
@@ -3291,19 +3424,25 @@ impl ClipboardSyncManager {
                     .unwrap_or_else(|e| e.into_inner())
                     .drain(..)
                     .collect();
+                let mut any_failed = false;
                 for p in leftovers {
-                    let _ = self.mgr.remove_staging_file_or_retain(p);
+                    if !self.mgr.remove_staging_file_or_retain(p) {
+                        any_failed = true;
+                    }
                 }
                 self.mgr
                     .active_staging_copies
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&self.copy_id);
+                if any_failed || self.mgr.pending_staging_cleanup_count() > 0 {
+                    self.mgr.ensure_staging_cleanup_reaper();
+                }
                 let _ = self.done_tx.send(true);
             }
         }
         let _staging_guard = StagingFileCleanupGuard {
-            mgr: self,
+            mgr: Arc::clone(self),
             copy_id,
             tmp_paths: Arc::clone(&tracked_tmp_paths),
             done_tx,
@@ -4948,9 +5087,11 @@ mod tests {
         );
 
         // Logout times out joining the blocked worker AND remove_file fails transiently ->
-        // cleanup ownership MUST remain in `pending_staging_cleanup`!
-        mgr.clear_on_logout().await;
+        // cleanup ownership MUST remain in `pending_staging_cleanup` AND `clear_on_logout`
+        // MUST honestly report the exact remaining count (`> 0`)!
+        let remaining_at_logout = mgr.clear_on_logout().await;
         assert!(cancel.is_cancelled());
+        assert_eq!(remaining_at_logout, 1);
         assert_eq!(
             mgr.pending_staging_cleanup_count(),
             1,
@@ -4969,6 +5110,76 @@ mod tests {
         );
         let _ = done_tx.send(true);
         mgr.active_staging_copies.lock().unwrap().remove(&copy_id);
+    }
+
+    #[tokio::test]
+    async fn independent_logged_out_reaper_deletes_obstructed_staging_file_without_login_or_monitor()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            tmp.path().to_path_buf(),
+            "dev-b2-reaper".into(),
+            "Mac".into(),
+            String::new(),
+            String::new(),
+        );
+        // Use a fast 40ms base interval in test while exercising the exact real async reaper!
+        *mgr.cleanup_reaper_base_interval.lock().unwrap() = Some(Duration::from_millis(40));
+        *mgr.logout_staging_join_timeout.lock().unwrap() = Some(Duration::from_millis(20));
+
+        let dl_dir = tmp.path().join("downloads-b2-reaper");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let staged_file = dl_dir.join(".meshharbor-dl-stage-logged-out.tmp");
+        std::fs::write(&staged_file, b"secret-plaintext-must-be-reaped-while-logged-out").unwrap();
+
+        let obstructed = Arc::new(AtomicBool::new(true));
+        let obstructed_hook = Arc::clone(&obstructed);
+        *mgr.staging_remove_hook.lock().unwrap() = Some(Arc::new(move |p: &Path| {
+            if obstructed_hook.load(Ordering::Acquire) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "temporary filesystem obstruction",
+                ))
+            } else {
+                std::fs::remove_file(p)
+            }
+        }));
+
+        // Enqueue staging file and call `clear_on_logout()` with desktop monitor STOPPED!
+        mgr.enqueue_pending_staging_cleanup(staged_file.clone());
+        let remaining = mgr.clear_on_logout().await;
+        assert_eq!(
+            remaining, 1,
+            "clear_on_logout must honestly report remaining_pending_cleanup = 1 while obstructed"
+        );
+        assert!(mgr.logged_out.load(Ordering::Acquire));
+        assert!(mgr.monitor_task.lock().await.is_none());
+        assert!(staged_file.is_file());
+
+        // Clear the temporary filesystem obstruction 200ms later while STILL LOGGED OUT,
+        // with ZERO login events, ZERO monitor restarts, and ZERO clipboard operations!
+        let obstructed_clear = Arc::clone(&obstructed);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            obstructed_clear.store(false, Ordering::Release);
+        });
+
+        let reaped = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if mgr.pending_staging_cleanup_count() == 0 && !staged_file.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        assert!(
+            reaped.is_ok(),
+            "independent logged-out background reaper must automatically delete the staging file and empty pending_staging_cleanup after obstruction clears (remaining={})",
+            mgr.pending_staging_cleanup_count()
+        );
+        assert!(mgr.logged_out.load(Ordering::Acquire));
+        assert!(!staged_file.exists());
     }
 
     #[tokio::test]
