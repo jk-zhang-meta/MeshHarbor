@@ -718,6 +718,8 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
                 }
             }
         }
+        // Re-check persisted SSH directory projection backfills on agent reconnect.
+        crate::ssh_directory::on_agent_connected(&self.state, ctx.tenant_id, ctx.agent_id).await;
     }
 
     /// The device's warm-relay choice mirrored onto its overlay node.
@@ -818,6 +820,13 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             crate::overlay::handle_overlay_disconnect(
                 &self.state,
                 NodeIdentity::Agent(ctx.agent_id),
+            )
+            .await;
+            // Mark SSH directory rows connectivity_state = offline (NEVER process_state = lost!).
+            crate::ssh_directory::on_agent_disconnected(
+                &self.state,
+                ctx.tenant_id,
+                ctx.agent_id,
             )
             .await;
         }

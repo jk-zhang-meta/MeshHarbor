@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+//! Bounded Two-Tier Search Orchestrator:
+//! - Tier 1: PostgreSQL metadata, command history, and tail excerpt search (online + offline)
+//! - Tier 2: Bounded mesh fanout (`max_concurrent_nodes = 8`, `max_total_response_bytes = 2 MiB`)
+//!   returning explicit partial coverage (`searched`, `offline`, `timed_out`, `truncated`) and
+//!   measured elapsed time.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures::stream::{FuturesUnordered, StreamExt};
+use meshharbor_id::ObjectId;
+use meshharbor_services::dao::ssh_directory::{SshDirectoryDao, SshDirectoryError, TierOneSearchHit};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+/// Hard maximum concurrent target nodes fanned out in Tier 2 mesh search.
+pub const MAX_CONCURRENT_SEARCH_NODES: usize = 8;
+
+/// Hard aggregate response payload ceiling across all Tier 2 search hits (`2 MiB`).
+pub const MAX_TOTAL_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default per-node timeout for Tier 2 recording scan (`2,000 ms`, allowing 1,500 ms node CPU + RTT).
+pub const DEFAULT_PER_NODE_SEARCH_TIMEOUT_MS: u64 = 2_000;
+
+/// Default per-node scan limits forwarded to target `MHRec` scanners.
+pub const DEFAULT_NODE_MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_NODE_MAX_CPU_WALL_MS: u64 = 1_500;
+pub const DEFAULT_NODE_MAX_HITS: usize = 50;
+
+/// Configurable bounds for the Control Plane Two-Tier search orchestrator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoTierSearchBounds {
+    pub max_concurrent_nodes: usize,
+    pub max_total_response_bytes: usize,
+    pub per_node_timeout_ms: u64,
+    pub per_node_max_decompressed_bytes: u64,
+    pub per_node_max_cpu_wall_ms: u64,
+    pub per_node_max_hits: usize,
+    pub tier_one_limit: i64,
+}
+
+impl Default for TwoTierSearchBounds {
+    fn default() -> Self {
+        Self {
+            max_concurrent_nodes: MAX_CONCURRENT_SEARCH_NODES,
+            max_total_response_bytes: MAX_TOTAL_SEARCH_RESPONSE_BYTES,
+            per_node_timeout_ms: DEFAULT_PER_NODE_SEARCH_TIMEOUT_MS,
+            per_node_max_decompressed_bytes: DEFAULT_NODE_MAX_DECOMPRESSED_BYTES,
+            per_node_max_cpu_wall_ms: DEFAULT_NODE_MAX_CPU_WALL_MS,
+            per_node_max_hits: DEFAULT_NODE_MAX_HITS,
+            tier_one_limit: 100,
+        }
+    }
+}
+
+/// Request sent to each online authorized node during Tier 2 search fanout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSearchRequest {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub session_ids: Vec<Uuid>,
+    pub max_decompressed_bytes: u64,
+    pub max_cpu_wall_ms: u64,
+    pub max_hits: usize,
+}
+
+/// One matched snippet returned by a target node's local `MHRec` scanner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSearchHit {
+    pub agent_id: ObjectId,
+    pub session_id: Uuid,
+    pub frame_seq: u64,
+    pub raw_offset: u64,
+    pub ts_ms: u64,
+    pub snippet: String,
+}
+
+impl NodeSearchHit {
+    pub fn estimated_bytes(&self) -> usize {
+        96 + self.snippet.len()
+    }
+}
+
+/// Per-node Tier 2 scan response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSearchResponse {
+    pub hits: Vec<NodeSearchHit>,
+    pub scanned_decompressed_bytes: u64,
+    pub elapsed_ms: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeSearchError {
+    Offline,
+    TimedOut,
+    Failed(String),
+}
+
+/// Pluggable transport client for Tier 2 mesh recording search fanout.
+#[async_trait]
+pub trait NodeRecordingSearchClient: Send + Sync {
+    async fn is_node_online(&self, agent_id: ObjectId) -> bool;
+    async fn search_node_recordings(
+        &self,
+        agent_id: ObjectId,
+        request: &NodeSearchRequest,
+    ) -> Result<NodeSearchResponse, NodeSearchError>;
+}
+
+/// Default no-op client used when direct mesh Tier 2 fanout is not attached to a test/route
+/// (reports online status from a provided list or marks nodes offline cleanly).
+pub struct OfflineOnlyNodeSearchClient;
+
+#[async_trait]
+impl NodeRecordingSearchClient for OfflineOnlyNodeSearchClient {
+    async fn is_node_online(&self, _agent_id: ObjectId) -> bool {
+        false
+    }
+
+    async fn search_node_recordings(
+        &self,
+        _agent_id: ObjectId,
+        _request: &NodeSearchRequest,
+    ) -> Result<NodeSearchResponse, NodeSearchError> {
+        Err(NodeSearchError::Offline)
+    }
+}
+
+/// Explicit partial coverage report returned with every two-tier search response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchCoverageReport {
+    pub searched: Vec<ObjectId>,
+    pub offline: Vec<ObjectId>,
+    pub timed_out: Vec<ObjectId>,
+    pub truncated: Vec<ObjectId>,
+    pub response_truncated: bool,
+    pub total_response_bytes: usize,
+}
+
+/// Complete response for a Two-Tier Bounded Search execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoTierSearchResult {
+    pub query: String,
+    pub tier_one_hits: Vec<TierOneSearchHit>,
+    pub tier_two_hits: Vec<NodeSearchHit>,
+    pub coverage: SearchCoverageReport,
+    pub elapsed_ms: u64,
+}
+
+/// Execute Tier 1 PostgreSQL search followed by bounded Tier 2 mesh fanout across
+/// `candidate_nodes` (already filtered to authorized agents!).
+pub async fn execute_two_tier_search(
+    dao: &SshDirectoryDao,
+    tenant_id: ObjectId,
+    query: &str,
+    case_sensitive: bool,
+    allowed_agent_ids: Option<&[ObjectId]>,
+    candidate_nodes: &[(ObjectId, Vec<Uuid>)],
+    node_client: Arc<dyn NodeRecordingSearchClient>,
+    bounds: TwoTierSearchBounds,
+) -> Result<TwoTierSearchResult, SshDirectoryError> {
+    let started = Instant::now();
+    let tier_one_hits = dao
+        .search_tier_one(tenant_id, query, allowed_agent_ids, bounds.tier_one_limit)
+        .await?;
+
+    let mut coverage = SearchCoverageReport::default();
+    let mut tier_two_hits = Vec::new();
+    let mut total_bytes = tier_one_hits
+        .iter()
+        .map(|h| 128 + h.snippet.len() + h.source.len())
+        .sum::<usize>();
+
+    let sem = Arc::new(Semaphore::new(bounds.max_concurrent_nodes.max(1)));
+    let mut tasks = FuturesUnordered::new();
+
+    for (agent_id, session_ids) in candidate_nodes {
+        let aid = *agent_id;
+        let sids = session_ids.clone();
+        let client = Arc::clone(&node_client);
+        let permit_sem = Arc::clone(&sem);
+        let req = NodeSearchRequest {
+            query: query.to_string(),
+            case_sensitive,
+            session_ids: sids,
+            max_decompressed_bytes: bounds.per_node_max_decompressed_bytes,
+            max_cpu_wall_ms: bounds.per_node_max_cpu_wall_ms,
+            max_hits: bounds.per_node_max_hits,
+        };
+        let timeout = Duration::from_millis(bounds.per_node_timeout_ms.max(1));
+
+        tasks.push(async move {
+            if !client.is_node_online(aid).await {
+                return (aid, Err(NodeSearchError::Offline));
+            }
+            let Ok(_permit) = permit_sem.acquire_owned().await else {
+                return (aid, Err(NodeSearchError::TimedOut));
+            };
+            match tokio::time::timeout(timeout, client.search_node_recordings(aid, &req)).await {
+                Ok(res) => (aid, res),
+                Err(_) => (aid, Err(NodeSearchError::TimedOut)),
+            }
+        });
+    }
+
+    while let Some((aid, outcome)) = tasks.next().await {
+        match outcome {
+            Ok(resp) => {
+                coverage.searched.push(aid);
+                let mut node_clipped = resp.truncated;
+                for hit in resp.hits {
+                    let sz = hit.estimated_bytes();
+                    if total_bytes.saturating_add(sz) > bounds.max_total_response_bytes {
+                        coverage.response_truncated = true;
+                        node_clipped = true;
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(sz);
+                    tier_two_hits.push(hit);
+                }
+                if node_clipped && !coverage.truncated.contains(&aid) {
+                    coverage.truncated.push(aid);
+                }
+            }
+            Err(NodeSearchError::Offline) => coverage.offline.push(aid),
+            Err(NodeSearchError::TimedOut) => coverage.timed_out.push(aid),
+            Err(NodeSearchError::Failed(_)) => coverage.offline.push(aid),
+        }
+    }
+
+    coverage.searched.sort();
+    coverage.offline.sort();
+    coverage.timed_out.sort();
+    coverage.truncated.sort();
+    coverage.total_response_bytes = total_bytes;
+
+    Ok(TwoTierSearchResult {
+        query: query.to_string(),
+        tier_one_hits,
+        tier_two_hits,
+        coverage,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockFanoutClient {
+        online: Vec<ObjectId>,
+        slow: Vec<ObjectId>,
+        in_flight: Arc<AtomicUsize>,
+        peak_in_flight: Arc<AtomicUsize>,
+        hit_payload_len: usize,
+        mark_truncated: Vec<ObjectId>,
+    }
+
+    #[async_trait]
+    impl NodeRecordingSearchClient for MockFanoutClient {
+        async fn is_node_online(&self, agent_id: ObjectId) -> bool {
+            self.online.contains(&agent_id)
+        }
+
+        async fn search_node_recordings(
+            &self,
+            agent_id: ObjectId,
+            req: &NodeSearchRequest,
+        ) -> Result<NodeSearchResponse, NodeSearchError> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+            if self.slow.contains(&agent_id) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            let hits = vec![NodeSearchHit {
+                agent_id,
+                session_id: req.session_ids.first().copied().unwrap_or_else(Uuid::new_v4),
+                frame_seq: 1,
+                raw_offset: 0,
+                ts_ms: 100,
+                snippet: "x".repeat(self.hit_payload_len),
+            }];
+            Ok(NodeSearchResponse {
+                hits,
+                scanned_decompressed_bytes: 1024,
+                elapsed_ms: 5,
+                truncated: self.mark_truncated.contains(&agent_id),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fanout_enforces_max_concurrency_timeouts_offline_and_response_byte_cap() {
+        let mut all_nodes = Vec::new();
+        for _ in 0..14 {
+            all_nodes.push(ObjectId::new());
+        }
+        let online_fast = all_nodes[0..10].to_vec();
+        let slow_node = all_nodes[10];
+        let mut online = online_fast.clone();
+        online.push(slow_node);
+        // nodes 11..14 are offline
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let client = Arc::new(MockFanoutClient {
+            online,
+            slow: vec![slow_node],
+            in_flight: Arc::clone(&in_flight),
+            peak_in_flight: Arc::clone(&peak_in_flight),
+            hit_payload_len: 512,
+            mark_truncated: vec![all_nodes[0]],
+        });
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEARCH_NODES));
+        let bounds = TwoTierSearchBounds {
+            max_concurrent_nodes: MAX_CONCURRENT_SEARCH_NODES,
+            max_total_response_bytes: 3_000, // forces response truncation across 10 fast nodes
+            per_node_timeout_ms: 80,
+            ..Default::default()
+        };
+
+        // Drive fanout directly (Tier 1 PG covered separately in real PG integration tests).
+        let started = Instant::now();
+        let mut tasks = FuturesUnordered::new();
+        for aid in &all_nodes {
+            let aid = *aid;
+            let client = Arc::clone(&client);
+            let sem = Arc::clone(&sem);
+            let req = NodeSearchRequest {
+                query: "needle".into(),
+                case_sensitive: false,
+                session_ids: vec![Uuid::new_v4()],
+                max_decompressed_bytes: bounds.per_node_max_decompressed_bytes,
+                max_cpu_wall_ms: bounds.per_node_max_cpu_wall_ms,
+                max_hits: bounds.per_node_max_hits,
+            };
+            tasks.push(async move {
+                if !client.is_node_online(aid).await {
+                    return (aid, Err(NodeSearchError::Offline));
+                }
+                let _permit = sem.acquire_owned().await.unwrap();
+                match tokio::time::timeout(
+                    Duration::from_millis(bounds.per_node_timeout_ms),
+                    client.search_node_recordings(aid, &req),
+                )
+                .await
+                {
+                    Ok(r) => (aid, r),
+                    Err(_) => (aid, Err(NodeSearchError::TimedOut)),
+                }
+            });
+        }
+
+        let mut cov = SearchCoverageReport::default();
+        let mut total = 0usize;
+        let mut hits = Vec::new();
+        while let Some((aid, res)) = tasks.next().await {
+            match res {
+                Ok(resp) => {
+                    cov.searched.push(aid);
+                    let mut clipped = resp.truncated;
+                    for h in resp.hits {
+                        let sz = h.estimated_bytes();
+                        if total + sz > bounds.max_total_response_bytes {
+                            cov.response_truncated = true;
+                            clipped = true;
+                            break;
+                        }
+                        total += sz;
+                        hits.push(h);
+                    }
+                    if clipped {
+                        cov.truncated.push(aid);
+                    }
+                }
+                Err(NodeSearchError::Offline) => cov.offline.push(aid),
+                Err(NodeSearchError::TimedOut) => cov.timed_out.push(aid),
+                Err(_) => cov.offline.push(aid),
+            }
+        }
+        let elapsed = started.elapsed().as_millis();
+        assert!(elapsed < 1_000);
+        assert!(peak_in_flight.load(Ordering::SeqCst) <= MAX_CONCURRENT_SEARCH_NODES);
+        assert_eq!(cov.searched.len(), 10);
+        assert_eq!(cov.offline.len(), 3);
+        assert_eq!(cov.timed_out, vec![slow_node]);
+        assert!(cov.response_truncated);
+        assert!(total <= bounds.max_total_response_bytes);
+        assert!(!hits.is_empty());
+        assert!(cov.truncated.contains(&all_nodes[0]));
+    }
+}

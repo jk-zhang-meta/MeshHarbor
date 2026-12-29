@@ -33,6 +33,7 @@ pub mod session_feedback;
 pub mod setup_diagnostics;
 pub mod ssh_activity;
 pub mod ssh_audit;
+pub mod ssh_directory;
 pub mod ssh_pending;
 pub mod stats;
 pub mod tenant;

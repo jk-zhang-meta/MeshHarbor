@@ -6,8 +6,12 @@
 
 #[cfg(feature = "ssh-server")]
 pub mod catalog_ops;
+/// Single serialized Directory Publisher Actor enforcing adoption-before-snapshot cut `S`.
+pub mod directory_publisher;
 /// Crash-safe daemon-owned `OpenSession` WAL & startup adoption reconciler (`I4`).
 pub mod open_wal;
+/// Byte-allocated node-wide resource admission broker & pressure degradation ladder (`I12`).
+pub mod resource_broker;
 #[cfg(feature = "ssh-server")]
 pub mod subsystem;
 /// Truthful 5-axis `PersistenceCapabilities` probing across Linux, macOS, and Windows.

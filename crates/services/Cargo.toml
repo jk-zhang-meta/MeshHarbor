@@ -9,6 +9,7 @@ edition.workspace = true
 meshharbor-config = { path = "../config" }
 meshharbor-db = { path = "../db" }
 meshharbor-id = { workspace = true, features = ["sqlx"] }
+meshharbor-node-core = { path = "../agent-core" }
 meshharbor-remote-control = { path = "../remote_control" }
 sqlx.workspace = true
 serde.workspace = true

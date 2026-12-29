@@ -122,6 +122,8 @@ pub mod lossless_tiles;
 pub mod macos_supervisor;
 pub mod mdns_resolve;
 pub mod mem_trim;
+/// Crash-safe framed `MHRec` terminal recording engine, exporters, archive sink & bounded scanner.
+pub mod mhrec;
 pub mod mgmt_entry;
 pub mod personal_system_exec;
 pub mod power;

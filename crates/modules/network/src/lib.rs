@@ -44,8 +44,8 @@ use meshharbor_services::dao::{
     overlay_node::OverlayNodeDao, overlay_policy::OverlayPolicyDao,
     overlay_service::OverlayServiceDao, peer_relay_audit::PeerRelayAuditDao,
     public_ingress::PublicIngressDao, ssh_activity::SshActivityDao, ssh_audit::SshAuditDao,
-    ssh_pending::SshPendingDao, tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao,
-    tunnel_policy::TunnelPolicyDao, vpn::VpnDao,
+    ssh_directory::SshDirectoryDao, ssh_pending::SshPendingDao, tunnel_audit::TunnelAuditDao,
+    tunnel_client::TunnelClientDao, tunnel_policy::TunnelPolicyDao, vpn::VpnDao,
 };
 use dashmap::DashMap;
 use std::collections::HashSet;
@@ -71,6 +71,7 @@ pub mod public_ingress_bridge;
 pub mod relay_allowance;
 pub mod service_registry;
 pub mod shared_ssh;
+pub mod ssh_directory;
 pub mod ssh_grant_acks;
 pub mod tunnel;
 pub mod turn_usage;
@@ -224,6 +225,10 @@ pub struct NetworkState {
     /// because one is the server's decision and the other is a claim by the
     /// device; see `SshActivityEvent`.
     pub ssh_activity: Arc<SshActivityDao>,
+    /// Reconciled SSH session directory & atomic 5-table PG quota DAO.
+    pub ssh_directory: Arc<SshDirectoryDao>,
+    /// Coalesced per-agent `RequestInventoryResync` backfill scheduler.
+    pub ssh_directory_resync: Arc<ssh_directory::ResyncScheduler>,
     /// FR-40 — overlay-key rotation orders, dispatched or refused.
     pub key_rotation_audit: Arc<KeyRotationAuditDao>,
     /// FR-19 peer-relay decisions: approvals (who made a device a relay) and
@@ -447,6 +452,8 @@ impl Module for NetworkState {
             overlay_ctrl_tx,
             ssh_audit: Arc::new(SshAuditDao::new(db)),
             ssh_activity: Arc::new(SshActivityDao::new(db)),
+            ssh_directory: Arc::new(SshDirectoryDao::new(db)),
+            ssh_directory_resync: Arc::new(ssh_directory::ResyncScheduler::new()),
             key_rotation_audit: Arc::new(KeyRotationAuditDao::new(db)),
             peer_relay_audit: Arc::new(PeerRelayAuditDao::new(db)),
             ssh_rate_limiter: Arc::new(RateLimiter::new()),
@@ -493,6 +500,8 @@ impl Module for NetworkState {
         derp::spawn_derp_reconciler(state.clone());
         // Restore persisted SSH active/revoking leases across server restarts (`P1-5`).
         routes::agent_ssh::spawn_ssh_lease_recovery(state.clone());
+        // Schedule pending SSH directory projection backfills persisted across restarts.
+        ssh_directory::spawn_backfill_recovery(state.clone());
 
         // Unified Smart Mesh VPN — wire cross-pod Redis `vpn_sync` applier into Hub.
         let (vpn_sync_tx, vpn_sync_rx) = mpsc::channel::<serde_json::Value>(256);
@@ -905,6 +914,7 @@ impl Module for NetworkState {
             .nest("/tenant/{tenant_id}/peer-relay-audit", peer_relay_audit)
             .nest("/tenant/{tenant_id}/ssh-audit", ssh_audit)
             .nest("/tenant/{tenant_id}/ssh-activity", ssh_activity)
+            .nest("/tenant/{tenant_id}/ssh-directory", ssh_directory::routes())
             .nest("/tenant/{tenant_id}/ssh-settings", ssh_settings)
             .nest("/tenant/{tenant_id}/vpn", vpn_routes)
             .nest("/tunnel-client", public_tunnel)

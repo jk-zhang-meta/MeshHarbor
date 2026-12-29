@@ -24,6 +24,7 @@ meshharbor-core = { path = "../../core" }
 meshharbor-config = { path = "../../config" }
 meshharbor-db = { path = "../../db" }
 meshharbor-id = { workspace = true, features = ["sqlx"] }
+meshharbor-node-core = { path = "../../agent-core" }
 meshharbor-services = { path = "../../services" }
 meshharbor-remote-control = { path = "../../remote_control" }
 

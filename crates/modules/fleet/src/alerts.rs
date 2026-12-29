@@ -57,6 +57,8 @@ pub enum AlertRuleKind {
     GpuIdle,
     GpuTempHigh,
     GpuVramHigh,
+    SshLongTaskCompleted,
+    SshTaskNonzeroExit,
 }
 
 impl AlertRuleKind {
@@ -68,6 +70,8 @@ impl AlertRuleKind {
             Self::GpuIdle => "gpu_idle",
             Self::GpuTempHigh => "gpu_temp_high",
             Self::GpuVramHigh => "gpu_vram_high",
+            Self::SshLongTaskCompleted => "ssh_long_task_completed",
+            Self::SshTaskNonzeroExit => "ssh_task_nonzero_exit",
         }
     }
 
@@ -79,6 +83,8 @@ impl AlertRuleKind {
             "gpu_idle" => Some(Self::GpuIdle),
             "gpu_temp_high" => Some(Self::GpuTempHigh),
             "gpu_vram_high" => Some(Self::GpuVramHigh),
+            "ssh_long_task_completed" => Some(Self::SshLongTaskCompleted),
+            "ssh_task_nonzero_exit" => Some(Self::SshTaskNonzeroExit),
             _ => None,
         }
     }
@@ -1325,6 +1331,7 @@ pub(crate) fn evaluate_rule_for_candidate(
                 threshold,
             })
         }
+        AlertRuleKind::SshLongTaskCompleted | AlertRuleKind::SshTaskNonzeroExit => None,
     }
 }
 
@@ -2256,6 +2263,243 @@ fn decode_event_row(row: &sqlx::postgres::PgRow) -> Result<Option<AlertEventView
         delivery_error: row.try_get::<Option<String>, _>("delivery_error").ok().flatten(),
         created_at: created_at.to_rfc3339_utc(),
     }))
+}
+
+/// Default long-running SSH command completion threshold (60 seconds).
+pub const DEFAULT_SSH_LONG_TASK_THRESHOLD_MS: u64 = 60_000;
+
+/// Event-driven SSH command completion / non-zero exit alert payload.
+#[derive(Debug, Clone)]
+pub struct SshCompletionAlertInput {
+    pub tenant_id: ObjectId,
+    pub agent_id: ObjectId,
+    pub device_name: Option<String>,
+    pub owner_user_id: ObjectId,
+    pub session_id: uuid::Uuid,
+    pub host_incarnation: uuid::Uuid,
+    /// Stable dedup key (`command_block_id` or `exit_event_id`).
+    pub source_event_id: uuid::Uuid,
+    pub command_text: Option<String>,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub notify_policy: meshharbor_node_core::session::NotifyPolicy,
+    /// True during inventory/reconciliation replay: strictly suppresses alert emission.
+    pub is_reconciliation_replay: bool,
+}
+
+/// Result of evaluating and deduplicating an SSH completion alert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SshAlertDispatchOutcome {
+    Emitted {
+        event_id: String,
+        kind: AlertRuleKind,
+    },
+    SuppressedReplay,
+    BelowThreshold,
+    Deduplicated,
+}
+
+/// Pure policy evaluator deciding whether a completed SSH command or session exit fires an alert.
+pub fn evaluate_ssh_completion_trigger(
+    policy: &meshharbor_node_core::session::NotifyPolicy,
+    duration_ms: u64,
+    exit_code: Option<i32>,
+) -> Option<AlertRuleKind> {
+    use meshharbor_node_core::session::NotifyPolicy;
+    let is_nonzero = exit_code.is_some_and(|c| c != 0);
+    match policy {
+        NotifyPolicy::Never => None,
+        NotifyPolicy::Always => Some(if is_nonzero {
+            AlertRuleKind::SshTaskNonzeroExit
+        } else {
+            AlertRuleKind::SshLongTaskCompleted
+        }),
+        NotifyPolicy::Default => {
+            if is_nonzero {
+                Some(AlertRuleKind::SshTaskNonzeroExit)
+            } else if duration_ms >= DEFAULT_SSH_LONG_TASK_THRESHOLD_MS {
+                Some(AlertRuleKind::SshLongTaskCompleted)
+            } else {
+                None
+            }
+        }
+        NotifyPolicy::Custom {
+            min_duration_secs,
+            on_nonzero_exit,
+        } => {
+            if *on_nonzero_exit && is_nonzero {
+                Some(AlertRuleKind::SshTaskNonzeroExit)
+            } else if duration_ms >= min_duration_secs.saturating_mul(1_000) {
+                Some(AlertRuleKind::SshLongTaskCompleted)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Format a truthful alert summary for a completed SSH task (NEVER fabricating `exit 0` or `OOM`).
+pub fn format_ssh_completion_summary(
+    device_name: Option<&str>,
+    command_text: Option<&str>,
+    duration_ms: u64,
+    exit_code: Option<i32>,
+) -> String {
+    let dev = device_name.unwrap_or("device");
+    let secs = duration_ms / 1_000;
+    let cmd_label = command_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("session task");
+    match exit_code {
+        Some(code) => format!("SSH task on {dev} finished ({cmd_label}, {secs}s, exit {code})."),
+        None => format!("SSH task on {dev} finished ({cmd_label}, {secs}s, exit unknown)."),
+    }
+}
+
+/// Deduplicated long-task (`>= 60s`) & non-zero exit alert emitter keyed strictly on
+/// `(agent_id, host_incarnation, source_event_id)` and suppressing reconciliation replays.
+pub async fn record_ssh_completion_alert(
+    db: &meshharbor_db::Database,
+    notifications: Option<&meshharbor_services::dao::notification::NotificationDao>,
+    input: &SshCompletionAlertInput,
+) -> Result<SshAlertDispatchOutcome, ApiError> {
+    if input.is_reconciliation_replay {
+        return Ok(SshAlertDispatchOutcome::SuppressedReplay);
+    }
+
+    let Some(kind) =
+        evaluate_ssh_completion_trigger(&input.notify_policy, input.duration_ms, input.exit_code)
+    else {
+        return Ok(SshAlertDispatchOutcome::BelowThreshold);
+    };
+
+    ensure_tables(db.pool()).await?;
+
+    let dir_dao = meshharbor_services::dao::ssh_directory::SshDirectoryDao::new(db);
+    let claimed = dir_dao
+        .try_claim_alert_dedup(
+            input.tenant_id,
+            input.agent_id,
+            input.host_incarnation,
+            input.source_event_id,
+            input.session_id,
+        )
+        .await
+        .map_err(|e| ApiError::Internal(format!("ssh alert dedup error: {e}")))?;
+    if !claimed {
+        return Ok(SshAlertDispatchOutcome::Deduplicated);
+    }
+
+    let event_id = ObjectId::new().to_hex();
+    let rule_id = format!("ssh_session:{}", input.session_id);
+    let severity = match kind {
+        AlertRuleKind::SshTaskNonzeroExit => "warning",
+        _ => "info",
+    };
+    let summary = format_ssh_completion_summary(
+        input.device_name.as_deref(),
+        input.command_text.as_deref(),
+        input.duration_ms,
+        input.exit_code,
+    );
+    let threshold_secs = match input.notify_policy {
+        meshharbor_node_core::session::NotifyPolicy::Custom {
+            min_duration_secs, ..
+        } => min_duration_secs as f64,
+        _ => (DEFAULT_SSH_LONG_TASK_THRESHOLD_MS / 1_000) as f64,
+    };
+    let now = now_ms_truncated();
+
+    sqlx::query(
+        "INSERT INTO unified_alert_events
+         (id, rule_id, tenant_id, owner_user_id, agent_id, device_name, kind, severity,
+          summary, value, threshold, resolved, delivery_status, delivery_error, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, 'recorded', NULL, $12)",
+    )
+    .bind(&event_id)
+    .bind(&rule_id)
+    .bind(input.tenant_id.to_hex())
+    .bind(input.owner_user_id.to_hex())
+    .bind(input.agent_id.to_hex())
+    .bind(input.device_name.as_deref())
+    .bind(kind.as_str())
+    .bind(severity)
+    .bind(&summary)
+    .bind((input.duration_ms as f64) / 1_000.0)
+    .bind(threshold_secs)
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .map_err(map_pg_err)?;
+
+    if let Some(notif_dao) = notifications {
+        let title = match kind {
+            AlertRuleKind::SshTaskNonzeroExit => "SSH command exited with error".to_string(),
+            _ => "Long SSH task completed".to_string(),
+        };
+        let source = meshharbor_db::models::NotificationSource {
+            entity_type: "ssh_session".to_string(),
+            entity_id: input.agent_id,
+            actor_id: None,
+        };
+        let _ = notif_dao
+            .create(
+                input.tenant_id,
+                input.owner_user_id,
+                meshharbor_db::models::NotificationType::TaskComplete,
+                title,
+                summary,
+                Some(format!("/terminal/sessions/{}", input.session_id)),
+                source,
+            )
+            .await;
+    }
+
+    Ok(SshAlertDispatchOutcome::Emitted { event_id, kind })
+}
+
+/// List SSH long-task & non-zero exit alerts scoped to `tenant_id` and authorized `agent_ids`.
+pub async fn list_ssh_completion_alerts(
+    db: &meshharbor_db::Database,
+    tenant_id: ObjectId,
+    allowed_agent_ids: Option<&[ObjectId]>,
+    limit: i64,
+) -> Result<Vec<AlertEventView>, ApiError> {
+    ensure_tables(db.pool()).await?;
+    let limit = limit.clamp(1, 200);
+    let allowed_strs: Option<Vec<String>> =
+        allowed_agent_ids.map(|ids| ids.iter().map(ObjectId::to_hex).collect());
+
+    let rows = sqlx::query(
+        "SELECT e.id, e.rule_id, e.tenant_id, e.owner_user_id, u.email AS owner_email,
+                e.agent_id, COALESCE(e.device_name, a.name) AS device_name,
+                e.kind, e.severity, e.summary, e.value, e.threshold, e.resolved,
+                e.delivery_status, e.delivery_error, e.created_at
+         FROM unified_alert_events e
+         LEFT JOIN users u ON u.id = e.owner_user_id
+         LEFT JOIN agents a ON a.id = e.agent_id
+         WHERE e.tenant_id = $1
+           AND e.kind IN ('ssh_long_task_completed', 'ssh_task_nonzero_exit')
+           AND ($2::TEXT[] IS NULL OR e.agent_id = ANY($2))
+         ORDER BY e.created_at DESC
+         LIMIT $3",
+    )
+    .bind(tenant_id.to_hex())
+    .bind(allowed_strs)
+    .bind(limit)
+    .fetch_all(db.pool())
+    .await
+    .map_err(map_pg_err)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(ev) = decode_event_row(&row)? {
+            out.push(ev);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

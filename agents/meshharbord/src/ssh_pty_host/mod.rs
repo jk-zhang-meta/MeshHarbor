@@ -18,6 +18,7 @@
 //!   orphan TTL (fails closed if the daemon disappears or is downgraded).
 
 pub mod arbiter;
+pub mod command_tracker;
 pub mod introspect;
 
 #[cfg(feature = "ssh-server")]
@@ -699,6 +700,11 @@ struct HostCore {
     cached_fg_cmdline: Option<String>,
     cached_title: Option<String>,
     meta_revision: u64,
+    /// Provenance-tagged OSC 133 + OS process-transition command block tracker.
+    command_tracker: command_tracker::CommandBlockTracker,
+    /// Bounded recent completed command blocks (`<= 100`) ready for directory emission.
+    completed_command_blocks:
+        std::collections::VecDeque<meshharbor_node_core::session::CommandBlockRecord>,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -819,6 +825,12 @@ impl HostCore {
             cached_fg_cmdline: None,
             cached_title: None,
             meta_revision: 1,
+            command_tracker: command_tracker::CommandBlockTracker::new(
+                session_uuid,
+                host_incarnation,
+                None,
+            ),
+            completed_command_blocks: std::collections::VecDeque::new(),
         })
     }
 
@@ -969,6 +981,9 @@ impl HostCore {
         }
         let seq = self.ring.push(&data);
         self.vt.process(&data);
+        for blk in self.command_tracker.feed_pty_output(&data, now_ms) {
+            self.record_completed_command_block(blk);
+        }
         if !data.is_empty() {
             self.vt_parse_backlog.push_back(data.clone());
             self.drain_one_vt_slice();
@@ -1064,6 +1079,16 @@ impl HostCore {
         }
     }
 
+    fn record_completed_command_block(
+        &mut self,
+        block: meshharbor_node_core::session::CommandBlockRecord,
+    ) {
+        if self.completed_command_blocks.len() >= 100 {
+            self.completed_command_blocks.pop_front();
+        }
+        self.completed_command_blocks.push_back(block);
+    }
+
     /// Refresh zero-dotfile OS metadata + OSC hints; increments `meta_revision`
     /// and returns `true` whenever any field changed.
     fn refresh_metadata(&mut self) -> bool {
@@ -1071,6 +1096,12 @@ impl HostCore {
             .child_pid
             .map(introspect::introspect_pty_child)
             .unwrap_or_default();
+        if let Some(blk) = self
+            .command_tracker
+            .observe_process_metadata(&os, now_unix_ms())
+        {
+            self.record_completed_command_block(blk);
+        }
         let hints = self.vt.metadata_hints();
         let (cwd, fg_process, fg_cmdline, title) = introspect::merge_metadata_with_osc(&os, &hints);
         let changed = cwd != self.cached_cwd

@@ -213,6 +213,9 @@ russh-sftp = { version = "=2.1.1", optional = true }
 # `read-deflate@meshharbor.net` in `sftp_builtin`). Pure Rust (`miniz_oxide`),
 # already in the workspace `Cargo.lock` via `meshharbor-cli`.
 flate2 = { version = "1", optional = true }
+# Independent-frame zstd compression for crash-safe MHRec terminal recordings
+# (`no_asm` guarantees portable compilation across Linux, macOS, Windows MSVC/GNU).
+zstd = { version = "0.13", default-features = false, features = ["arrays", "no_asm"] }
 
 # FR-52 gate 4 (`external-access` feature) — the OPAQUE aPAKE that lets a
 # device verify a password held ONLY here, against a proof relayed by a server
