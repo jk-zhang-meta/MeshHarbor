@@ -46,13 +46,15 @@ use crate::rc_overlay::RcOverlay;
 const TAILSCALE_ULA: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0);
 const TAILSCALE_ULA_PREFIX: u32 = 48;
 
-/// RFC 2544 benchmarking block (`198.18.0.0/15`), widely used as Clash /
-/// Mihomo / Sing-box FakeIP TUN space — never routable by remote WebRTC peers.
+/// RFC 2544 benchmarking block (`198.18.0.0/15`, daily Clash/Mihomo FakeIP TUN)
+/// and RFC 5737 documentation block (`192.0.2.0/24`, surgical Game-Boost Meta TUN
+/// `192.0.2.1/30` + `198.51.100.0/24` + `203.0.113.0/24`) — never routable by
+/// remote WebRTC peers.
 fn in_fakeip_cidr(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
-            a == 198 && (b == 18 || b == 19)
+            (a == 198 && (b == 18 || b == 19)) || v4.is_documentation()
         }
         IpAddr::V6(_) => false,
     }
@@ -392,6 +394,14 @@ mod tests {
         }
         assert!(is_fakeip_v4(Ipv4Addr::new(198, 18, 0, 1)));
         assert!(is_fakeip_v4(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(is_fakeip_v4(Ipv4Addr::new(192, 0, 2, 1)));
         assert!(!is_fakeip_v4(Ipv4Addr::new(198, 20, 0, 1)));
+        let surgical = fakeip_ips(vec![
+            row("Meta", "192.0.2.1"),
+            row("eth5", "192.0.2.1"),
+            row("eth1", "192.168.31.137"),
+        ]);
+        assert!(surgical.contains(&"192.0.2.1".parse().unwrap()));
+        assert!(!surgical.contains(&"192.168.31.137".parse().unwrap()));
     }
 }

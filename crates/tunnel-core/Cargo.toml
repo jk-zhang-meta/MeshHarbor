@@ -125,11 +125,10 @@ base64 = { workspace = true }
 # rcgen (all ring-only, above), so a direct dependency compiles nothing new.
 ring = "0.17"
 
-# Overlay direct LAN path (rc.131/132): enumerate the node's local interface
-# IPv4s so a multi-homed host advertises ALL its LAN endpoints (not just the
-# default-route one) — a peer then matches whichever is on its subnet.
-# Cross-platform (Posix getifaddrs + Windows GetAdaptersAddresses), no C build.
-if-addrs = { version = "0.15", optional = true }
+# Enumerate local interface IPv4s (overlay direct LAN paths + QUIC host
+# candidate fallback when a local TUN captures 0.0.0.0/0). Cross-platform
+# (Posix getifaddrs + Windows GetAdaptersAddresses), no C build.
+if-addrs = "0.15"
 
 # Overlay L3 surface (`overlay-l3` feature): the OS TUN virtual NIC.
 # Pure-Rust build — loads Wintun (a signed driver DLL) at runtime on
@@ -227,7 +226,7 @@ quinn-udp = { version = "0.5", default-features = false }
 # Local integration tests only; never enabled by production profiles.
 path-trial-test-support = ["overlay"]
 # Userspace WireGuard L3 overlay (Phase 2+). Off by default.
-overlay = ["dep:boringtun", "dep:if-addrs", "dep:blake2", "dep:ml-kem"]
+overlay = ["dep:boringtun", "dep:blake2", "dep:ml-kem"]
 # Phase 3: the OS TUN device (`overlay::tun::SystemTun`) on top of the WG
 # core. `overlay` alone gives the WG device + the bridge logic + the
 # in-memory MockTun loopback test (no real device); `overlay-l3` adds the

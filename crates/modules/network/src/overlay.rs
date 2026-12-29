@@ -10621,12 +10621,22 @@ fn stun_urls_from_turn(state: &NetworkState) -> Vec<String> {
 /// tenant): an end in a strict zone keeps only servers inside its zone's
 /// countries, the same filter the overlay's relay grant applies. An unreadable
 /// zone table keeps nothing (host candidates still connect a direct path).
+///
+/// FR-121 parity with `hub.rs::with_zone_stun`: when BOTH parties belong to
+/// the SAME tenant AND resolve to the SAME logical zone (e.g. both `"cn"`),
+/// prepend the operator-pinned STUN servers for that zone
+/// (`MESHHARBOR__TURN__STUN_URLS`, e.g. `cn=stun:...`) AFTER strict country
+/// filtering so same-zone `mh forward` tunnels behind NAT can still gather
+/// server-reflexive candidates when out-of-zone TURN is withheld. Cross-tenant,
+/// cross-zone, or unresolved sessions never receive pinned STUN.
 pub(crate) async fn zone_filtered_ice(
     state: &NetworkState,
     parties: [(ObjectId, &meshharbor_remote_control::models::NodeRef); 2],
     mut servers: Vec<IceServer>,
 ) -> Vec<IceServer> {
-    for (tenant_id, node_ref) in parties {
+    let same_tenant = parties[0].0 == parties[1].0;
+    let mut party_zones: [Option<String>; 2] = [None, None];
+    for (idx, (tenant_id, node_ref)) in parties.into_iter().enumerate() {
         let snap = crate::network_zones::TenantZoneSnapshot::load(state, tenant_id).await;
         if snap.read_failed {
             return Vec::new();
@@ -10638,6 +10648,53 @@ pub(crate) async fn zone_filtered_ice(
         if policy.strict {
             servers = filter_ice_for_allowed_countries(state, servers, &policy.allowed_countries);
         }
+        party_zones[idx] = policy.zone;
+    }
+    if let Some(zone) = shared_tenant_zone_for_pinned_stun(same_tenant, &party_zones) {
+        let configured = configured_stun_urls(state);
+        servers = prepend_zone_pinned_stun(&configured, zone, servers);
+    }
+    servers
+}
+
+/// Only same-tenant parties resolving to the identical zone label share a zone
+/// namespace for operator-pinned STUN insertion; equal zone IDs across distinct
+/// tenants can carry different country policies and must never be conflated.
+fn shared_tenant_zone_for_pinned_stun(
+    same_tenant: bool,
+    party_zones: &[Option<String>; 2],
+) -> Option<&str> {
+    if !same_tenant {
+        return None;
+    }
+    match party_zones {
+        [Some(z0), Some(z1)] if z0 == z1 => Some(z0.as_str()),
+        _ => None,
+    }
+}
+
+fn prepend_zone_pinned_stun(
+    configured: &[(Option<String>, String)],
+    zone: &str,
+    mut servers: Vec<IceServer>,
+) -> Vec<IceServer> {
+    let have: std::collections::HashSet<String> = servers
+        .iter()
+        .flat_map(|s| s.urls.iter().cloned())
+        .collect();
+    let urls: Vec<String> = configured_stun_for_zone(configured, Some(zone), true)
+        .into_iter()
+        .filter(|u| !have.contains(u))
+        .collect();
+    if !urls.is_empty() {
+        servers.insert(
+            0,
+            IceServer {
+                urls,
+                username: None,
+                credential: None,
+            },
+        );
     }
     servers
 }
@@ -12314,6 +12371,53 @@ mod tests {
             "a node in no zone gets no pinned entry"
         );
         assert!(configured_stun_for_zone(&cfg, None, true).is_empty());
+    }
+
+    #[test]
+    fn same_zone_tunnel_prepends_zone_pinned_stun_and_dedups() {
+        let cfg = parse_configured_stun_urls(
+            "stun:198.51.100.7:3478,cn=stun:106.12.251.193:3478,cn=stun:175.6.157.101:3478,non-cn=stun:38.76.210.186:3478",
+        );
+        // After strict CN filtering strips HK TURN, empty list still gets CN pinned STUN.
+        let cn_only = prepend_zone_pinned_stun(&cfg, "cn", vec![]);
+        assert_eq!(cn_only.len(), 1);
+        assert_eq!(
+            cn_only[0].urls,
+            vec!["stun:106.12.251.193:3478", "stun:175.6.157.101:3478"]
+        );
+        assert!(cn_only[0].username.is_none());
+        // Already-present STUN URL is deduplicated, and non-cn STUN never leaks into cn.
+        let existing = vec![IceServer {
+            urls: vec!["stun:106.12.251.193:3478".into()],
+            username: None,
+            credential: None,
+        }];
+        let deduped = prepend_zone_pinned_stun(&cfg, "cn", existing);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].urls, vec!["stun:175.6.157.101:3478"]);
+        assert_eq!(deduped[1].urls, vec!["stun:106.12.251.193:3478"]);
+        // Unknown zone yields no pinned entries.
+        let unknown = prepend_zone_pinned_stun(&cfg, "eu", vec![]);
+        assert!(unknown.is_empty());
+
+        // Cross-tenant equal zone labels MUST NOT be conflated as the same zone.
+        assert_eq!(
+            shared_tenant_zone_for_pinned_stun(true, &[Some("cn".into()), Some("cn".into())]),
+            Some("cn")
+        );
+        assert_eq!(
+            shared_tenant_zone_for_pinned_stun(false, &[Some("cn".into()), Some("cn".into())]),
+            None,
+            "cross-tenant equal labels must never trigger pinned STUN"
+        );
+        assert_eq!(
+            shared_tenant_zone_for_pinned_stun(true, &[Some("cn".into()), Some("non-cn".into())]),
+            None
+        );
+        assert_eq!(
+            shared_tenant_zone_for_pinned_stun(true, &[Some("cn".into()), None]),
+            None
+        );
     }
 
     fn overlay_stun_urls_for_settings(turn: &meshharbor_config::TurnSettings) -> Vec<String> {

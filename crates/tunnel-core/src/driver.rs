@@ -2134,8 +2134,10 @@ async fn establish_quic(
             }
         };
         // Dial the advertised addrs in priority order (direct host /
-        // srflx candidates).
-        let Some(conn) = connect_first(&peer, &addrs).await else {
+        // srflx candidates) with a short per-addr cap so an unreachable
+        // private VPC IP falls back to WebRTC/STUN in seconds instead of
+        // burning quinn's 30 s idle timeout.
+        let Some(conn) = connect_first(&peer, &addrs, DIRECT_QUIC_CONNECT_TIMEOUT).await else {
             warn!(addrs = ?addrs, "could not connect QUIC to any advertised addr");
             return Ok(Establishment::QuicSetupFailed);
         };
@@ -2207,17 +2209,34 @@ async fn establish_quic(
     })))
 }
 
+/// Per-address connect cap for direct QUIC host candidates (LAN / direct WAN).
+/// Prevents an unreachable cloud VPC IP from stalling fallback for quinn's full
+/// 30 s idle timeout.
+const DIRECT_QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Per-address connect cap for TURN-relayed QUIC candidates.
+const RELAY_QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// Try each advertised addr in order; return the first QUIC connection
-/// that handshakes. Logs + skips unparseable / unreachable addrs.
-async fn connect_first(peer: &QuicPeer, addrs: &[String]) -> Option<QuicConnection> {
+/// that handshakes within `per_addr_timeout`. Logs + skips unparseable /
+/// unreachable addrs.
+async fn connect_first(
+    peer: &QuicPeer,
+    addrs: &[String],
+    per_addr_timeout: Duration,
+) -> Option<QuicConnection> {
     for a in addrs {
         let Ok(sa) = a.parse::<std::net::SocketAddr>() else {
             warn!(addr = %a, "skipping unparseable quic addr");
             continue;
         };
-        match peer.connect(sa).await {
-            Ok(c) => return Some(c),
-            Err(e) => warn!(addr = %sa, %e, "quic connect failed; trying next addr"),
+        match tokio::time::timeout(per_addr_timeout, peer.connect(sa)).await {
+            Ok(Ok(c)) => return Some(c),
+            Ok(Err(e)) => warn!(addr = %sa, %e, "quic connect failed; trying next addr"),
+            Err(_) => warn!(
+                addr = %sa,
+                timeout_secs = per_addr_timeout.as_secs(),
+                "quic connect timed out; trying next addr"
+            ),
         }
     }
     None
@@ -2350,7 +2369,7 @@ async fn setup_quic_over_relay(
     }
     tokio::time::sleep(QUIC_PERMIT_SETTLE).await;
 
-    match connect_first(&peer, agent_addrs).await {
+    match connect_first(&peer, agent_addrs, RELAY_QUIC_CONNECT_TIMEOUT).await {
         Some(conn) => Some((peer, conn)),
         None => {
             warn!(addrs = ?agent_addrs, "QUIC client: could not connect over the relay");
@@ -4420,5 +4439,37 @@ mod tests {
         // have ended the flow.
         drop(_exit_peer);
         drop(_client_peer);
+    }
+
+    #[tokio::test]
+    async fn connect_first_times_out_unreachable_addr_and_connects_to_second_candidate() {
+        // 1. Bind a UDP socket that never answers QUIC Initial packets (simulating
+        //    an unreachable cloud VPC IP like 172.31.8.41).
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        // 2. Stand up a real local QUIC server as the second candidate.
+        let (server, fp) = QuicPeer::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { server.accept().await });
+
+        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let budget = Duration::from_millis(150);
+        let t0 = std::time::Instant::now();
+        let conn = connect_first(
+            &client,
+            &[blackhole_addr.to_string(), server_addr.to_string()],
+            budget,
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        let conn = conn.expect("connect_first must fall through blackhole to live second addr");
+        assert_eq!(conn.remote_address(), server_addr);
+        assert!(
+            elapsed >= budget && elapsed < Duration::from_millis(900),
+            "must enforce ~150 ms per-addr timeout then connect cleanly (elapsed={elapsed:?})"
+        );
+        conn.close(0u32.into(), b"done");
+        let _ = accept_task.await;
     }
 }

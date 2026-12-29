@@ -102,23 +102,129 @@ pub fn host_candidates(port: u16) -> Vec<SocketAddr> {
     out
 }
 
-/// Discover the primary egress-interface IPv4 via the classic
-/// "connect a UDP socket to a public address and read its local_addr"
-/// trick: `connect` on a UDP socket sends NO datagram — it just makes
-/// the OS pick the outbound route and bind the socket to the egress
-/// interface's address, which `local_addr` then reports. Needs no
-/// interface-enumeration crate and no network round-trip. Returns
-/// `None` when there's no usable route (offline / loopback-only), in
-/// which case the caller simply advertises no host candidate and the
-/// client falls back to another transport.
-fn primary_egress_ipv4() -> Option<IpAddr> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    // 8.8.8.8:80 is a route hint only; no packet is sent by `connect`.
-    sock.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
-    match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(IpAddr::V4(v4)),
-        _ => None,
+/// True iff `ip` is a valid QUIC direct host candidate — never loopback,
+/// unspecified, RFC 5737 surgical TUN (`192.0.2.0/24`, `198.51.100.0/24`,
+/// `203.0.113.0/24`), or RFC 2544 Clash/Mihomo Fake-IP (`198.18.0.0/15`).
+/// Legitimate RFC 3927 link-local (`169.254.0.0/16`) addresses remain eligible
+/// for same-link peers.
+fn is_routable_host_candidate_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    let is_fakeip_benchmark = a == 198 && (b == 18 || b == 19);
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_documentation() && !is_fakeip_benchmark
+}
+
+/// True iff `name` looks like a virtual VPN/proxy TUN interface that should not
+/// be chosen by the interface-enumeration fallback when a physical NIC exists.
+fn is_virtual_tun_iface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const TOKENS: &[&str] = &[
+        "meshharbor",
+        "mh-",
+        "tailscale",
+        "mihomo",
+        "clash",
+        "sing-box",
+        "singbox",
+        "flclash",
+        "warp",
+        "openvpn",
+        "wireguard",
+    ];
+    lower == "meta"
+        || lower.starts_with("utun")
+        || lower.starts_with("tun")
+        || lower.starts_with("wg")
+        || (lower.starts_with("zt")
+            && lower.len() >= 6
+            && lower[2..].bytes().all(|b| b.is_ascii_alphanumeric()))
+        || TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+struct FallbackIface<'a> {
+    name: &'a str,
+    ip: IpAddr,
+    oper_status: if_addrs::IfOperStatus,
+    is_p2p: bool,
+}
+
+/// Select the best fallback physical/LAN IPv4 host candidate from OS interface
+/// rows when the default route probe (`8.8.8.8:80`) was captured by a virtual
+/// TUN (`192.0.2.1` surgical Game-Boost or `198.18.0.1` Fake-IP).
+///
+/// Rejects explicitly inactive interfaces (`Down`/`NotPresent`/`LowerLayerDown`/
+/// `Dormant`/`Testing`), point-to-point tunnels (`is_p2p`), and virtual VPN/TUN
+/// names (`Meta`, `utun*`, `tun*`, `wg*`, `zt*`, `MeshHarbor`, etc.).
+/// Strictly prioritizes operationally `Up` non-link-local interfaces over
+/// `Unknown`-status interfaces, and keeps RFC 3927 link-local (`169.254.0.0/16`)
+/// as secondary fallback.
+fn select_fallback_host_candidate_v4(ifaces: &[FallbackIface<'_>]) -> Option<Ipv4Addr> {
+    use if_addrs::IfOperStatus;
+
+    let mut unknown_non_ll: Option<Ipv4Addr> = None;
+    let mut up_ll: Option<Ipv4Addr> = None;
+    let mut unknown_ll: Option<Ipv4Addr> = None;
+
+    for iface in ifaces {
+        let IpAddr::V4(v4) = iface.ip else { continue };
+        if iface.is_p2p
+            || is_virtual_tun_iface_name(iface.name)
+            || !is_routable_host_candidate_v4(v4)
+        {
+            continue;
+        }
+        match (iface.oper_status.clone(), v4.is_link_local()) {
+            (IfOperStatus::Up, false) => return Some(v4),
+            (IfOperStatus::Unknown, false) => {
+                if unknown_non_ll.is_none() {
+                    unknown_non_ll = Some(v4);
+                }
+            }
+            (IfOperStatus::Up, true) => {
+                if up_ll.is_none() {
+                    up_ll = Some(v4);
+                }
+            }
+            (IfOperStatus::Unknown, true) => {
+                if unknown_ll.is_none() {
+                    unknown_ll = Some(v4);
+                }
+            }
+            // Down / NotPresent / LowerLayerDown / Dormant / Testing — skip.
+            _ => {}
+        }
     }
+    unknown_non_ll.or(up_ll).or(unknown_ll)
+}
+
+/// Discover the primary egress-interface IPv4 via the classic
+/// "connect a UDP socket to `8.8.8.8:80` and read its local_addr"
+/// trick (`connect` sends NO datagram — it just asks the OS routing table).
+///
+/// When a local Mihomo/Clash TUN owns `0.0.0.0/0` (`198.18.0.1/30` daily TUN
+/// or `192.0.2.1/30` surgical Game-Boost TUN — even if it bypasses ONLY the
+/// connected LAN subnet like `192.168.31.0/24`), probing `8.8.8.8:80` returns
+/// that unroutable virtual TUN IP; falling back to `if_addrs::get_if_addrs()`
+/// enumerates actual host interfaces directly (preserving operational status
+/// and `is_p2p`) and selects the reachable physical/LAN IPv4.
+fn primary_egress_ipv4() -> Option<IpAddr> {
+    if let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        && sock.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).is_ok()
+        && let Ok(SocketAddr::V4(v4)) = sock.local_addr()
+        && is_routable_host_candidate_v4(*v4.ip())
+    {
+        return Some(IpAddr::V4(*v4.ip()));
+    }
+    let ifaces = if_addrs::get_if_addrs().ok()?;
+    let rows: Vec<FallbackIface<'_>> = ifaces
+        .iter()
+        .map(|i| FallbackIface {
+            name: i.name.as_str(),
+            ip: i.ip(),
+            oper_status: i.oper_status.clone(),
+            is_p2p: i.is_p2p(),
+        })
+        .collect();
+    select_fallback_host_candidate_v4(&rows).map(IpAddr::V4)
 }
 
 /// Gather all dialable candidates for a QUIC endpoint that will adopt
@@ -1216,5 +1322,90 @@ mod tests {
             "{greased} of {total} datagrams cleared the fixed bit; {wg_typed} of them \
              start with a WireGuard type byte (1..=4)"
         );
+    }
+
+    #[test]
+    fn routable_host_candidate_rejects_surgical_tun_and_fakeip_and_keeps_link_local() {
+        for bad in [
+            Ipv4Addr::new(192, 0, 2, 1), // surgical Game-Boost Meta TUN (RFC 5737)
+            Ipv4Addr::new(198, 18, 0, 1), // daily Fake-IP Meta TUN (RFC 2544)
+            Ipv4Addr::new(198, 19, 255, 254),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+        ] {
+            assert!(
+                !is_routable_host_candidate_v4(bad),
+                "{bad} must NOT be advertised as a QUIC host candidate"
+            );
+        }
+        for good in [
+            Ipv4Addr::new(169, 254, 1, 10), // RFC 3927 link-local remains eligible
+            Ipv4Addr::new(192, 168, 31, 137),
+            Ipv4Addr::new(10, 0, 0, 5),
+            Ipv4Addr::new(172, 31, 8, 41),
+            Ipv4Addr::new(81, 71, 126, 162),
+        ] {
+            assert!(
+                is_routable_host_candidate_v4(good),
+                "{good} must remain an eligible QUIC host candidate"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_interface_selection_recovers_connected_lan_when_tun_captures_default_route() {
+        use if_addrs::IfOperStatus;
+
+        let mk = |name: &'static str, ip: Ipv4Addr, oper_status: IfOperStatus, is_p2p: bool| {
+            FallbackIface {
+                name,
+                ip: IpAddr::V4(ip),
+                oper_status,
+                is_p2p,
+            }
+        };
+
+        // Simulates a TUN at 192.0.2.1 capturing default traffic, PLUS a disconnected
+        // static Ethernet, named WireGuard (`wg-office`, `wgcf`), unknown-state NIC,
+        // and active Wi-Fi on 192.168.31.137/24.
+        let ifaces = vec![
+            mk("lo", Ipv4Addr::LOCALHOST, IfOperStatus::Up, false),
+            mk("Meta", Ipv4Addr::new(192, 0, 2, 1), IfOperStatus::Up, true),
+            mk("eth5", Ipv4Addr::new(192, 0, 2, 1), IfOperStatus::Up, false),
+            mk("wg-office", Ipv4Addr::new(10, 66, 0, 2), IfOperStatus::Up, false),
+            mk("wgcf", Ipv4Addr::new(172, 16, 0, 2), IfOperStatus::Up, false),
+            mk("Ethernet", Ipv4Addr::new(10, 0, 0, 5), IfOperStatus::Down, false),
+            mk("eth_dormant", Ipv4Addr::new(10, 0, 0, 6), IfOperStatus::Dormant, false),
+            mk("eth_unknown", Ipv4Addr::new(10, 0, 0, 7), IfOperStatus::Unknown, false),
+            mk("MeshHarbor", Ipv4Addr::new(100, 65, 72, 20), IfOperStatus::Up, true),
+            mk("apipa0", Ipv4Addr::new(169, 254, 12, 34), IfOperStatus::Up, false),
+            mk("Wi-Fi", Ipv4Addr::new(192, 168, 31, 137), IfOperStatus::Up, false),
+        ];
+        assert_eq!(
+            select_fallback_host_candidate_v4(&ifaces),
+            Some(Ipv4Addr::new(192, 168, 31, 137)),
+            "must pick operationally Up physical LAN IPv4 over Down/Unknown/wg*/Meta/link-local"
+        );
+
+        // Active link-local-only host still preserves RFC 3927 candidate.
+        let ll_only = vec![
+            mk("Meta", Ipv4Addr::new(192, 0, 2, 1), IfOperStatus::Up, true),
+            mk("Ethernet", Ipv4Addr::new(10, 0, 0, 5), IfOperStatus::NotPresent, false),
+            mk("en0", Ipv4Addr::new(169, 254, 12, 34), IfOperStatus::Up, false),
+        ];
+        assert_eq!(
+            select_fallback_host_candidate_v4(&ll_only),
+            Some(Ipv4Addr::new(169, 254, 12, 34))
+        );
+
+        // TUN-only / Down-only host yields None (never advertises 192.0.2.1 / wg-office / Down NIC).
+        let tun_only = vec![
+            mk("lo", Ipv4Addr::LOCALHOST, IfOperStatus::Up, false),
+            mk("Meta", Ipv4Addr::new(192, 0, 2, 1), IfOperStatus::Up, true),
+            mk("utun5", Ipv4Addr::new(198, 18, 0, 1), IfOperStatus::Up, true),
+            mk("wg-office", Ipv4Addr::new(10, 66, 0, 2), IfOperStatus::Up, false),
+            mk("Ethernet", Ipv4Addr::new(192, 168, 1, 5), IfOperStatus::Down, false),
+        ];
+        assert_eq!(select_fallback_host_candidate_v4(&tun_only), None);
     }
 }
