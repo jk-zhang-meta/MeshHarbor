@@ -932,6 +932,13 @@ pub async fn revoke(
             },
         );
     }
+    if let Some(network) = state.modules.network.as_ref() {
+        network.ssh_stream_bridge.notify_share_revoked(
+            grant.tenant_id,
+            grant.recipient_user_id,
+            grant.device_id,
+        );
+    }
     meshharbor_mod_fleet::ctrl::publish_rc_ctrl(
         core,
         "share_revoked",

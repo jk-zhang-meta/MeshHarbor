@@ -5079,6 +5079,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -5203,7 +5204,9 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "sqlx",
+ "tempfile",
  "tokio",
+ "tokio-tungstenite 0.28.0",
  "tracing",
  "uuid",
 ]

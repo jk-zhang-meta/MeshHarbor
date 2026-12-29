@@ -69,3 +69,5 @@ meshharbor-remote-control = { path = "../../remote_control", features = ["test-f
 chrono.workspace = true
 # Contract tests validating server-parsed ClashMeta YAML against client RuleEngine.
 meshharbor-vpn-core = { path = "../../vpn-core", default-features = false, features = ["templates"] }
+tempfile = "3"
+tokio-tungstenite = { workspace = true }

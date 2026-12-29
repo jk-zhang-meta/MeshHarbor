@@ -120,7 +120,7 @@ struct Slot<C> {
     policy: HoldPolicy,
     state: Mutex<SlotState<C>>,
     carrier_watch_tx: watch::Sender<Option<Arc<C>>>,
-    resumable_stream_v2: AtomicBool,
+    resumable_upstream: AtomicBool,
 }
 
 struct SlotState<C> {
@@ -167,7 +167,7 @@ impl<C: Carry> FlowListener<C> {
                 held: VecDeque::new(),
             }),
             carrier_watch_tx,
-            resumable_stream_v2: AtomicBool::new(crate::driver::tunnel_stream_v2_enabled()),
+            resumable_upstream: AtomicBool::new(crate::driver::tunnel_stream_v2_enabled()),
         });
         let acceptor = AbortOnDrop::new(tokio::spawn(accept_loop(
             listener,
@@ -190,8 +190,17 @@ impl<C: Carry> FlowListener<C> {
     /// Enable or disable `meshharbor-stream@v2` resumable TCP forwarding on
     /// newly accepted connections.
     pub fn set_resumable_stream_v2(&self, enabled: bool) {
+        self.set_resumable_upstream(enabled);
+    }
+
+    /// Enable or disable resumable upstream forwarding on newly accepted connections.
+    ///
+    /// When `false`, already-accepted connections close explicitly on upstream drop
+    /// without silent byte replay; when `true`, accepted connections receive carrier
+    /// watch updates for explicit offset-acked resumption.
+    pub fn set_resumable_upstream(&self, enabled: bool) {
         self.slot
-            .resumable_stream_v2
+            .resumable_upstream
             .store(enabled, Ordering::Release);
     }
 
@@ -214,7 +223,7 @@ impl<C: Carry> FlowListener<C> {
         };
         let now = Instant::now();
         let mut handed = 0usize;
-        let resumable = self.slot.resumable_stream_v2.load(Ordering::Acquire);
+        let resumable = self.slot.resumable_upstream.load(Ordering::Acquire);
         for h in held {
             if now.duration_since(h.since) > self.slot.policy.max_wait {
                 warn!(
@@ -275,7 +284,7 @@ impl<C: Carry> Slot<C> {
             // this call's returning `Arc` then dropped for good — cutting the
             // connection it had just spawned, the one cut P2 promises never
             // happens.
-            if self.resumable_stream_v2.load(Ordering::Acquire) {
+            if self.resumable_upstream.load(Ordering::Acquire) {
                 carrier.carry_resumable(tcp, peer_addr, self.carrier_watch_tx.subscribe());
             } else {
                 carrier.carry(tcp, peer_addr);

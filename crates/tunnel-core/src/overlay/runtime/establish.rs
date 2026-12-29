@@ -2180,6 +2180,11 @@ impl OverlayRuntime {
         os_route: PeerRoute,
     ) -> Option<Installed> {
         let removed = by_node.remove(&node_id);
+        self.service_udp_demux.teardown_peer(
+            self.effective_tenant_id(),
+            node_id,
+            crate::overlay::service_udp_demux::TeardownReason::PeerDisconnected,
+        );
         if let Some(e) = &removed {
             self.planner(|pl| pl.forget_peer(&e.pubkey));
             let old_subnets: Vec<crate::overlay::router::Cidr> = if os_route == PeerRoute::Drop {

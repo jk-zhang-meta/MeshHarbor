@@ -2827,6 +2827,37 @@ impl QuicV2StreamPriority {
     pub fn apply(self, stream: &quinn::SendStream) {
         let _ = stream.set_priority(self.weight());
     }
+
+    /// True for interactive control-plane classes (`Control`, `Input`) that receive
+    /// reserved queue capacity immune to bulk output saturation.
+    pub const fn is_control_reserved(self) -> bool {
+        matches!(self, Self::Control | Self::Input)
+    }
+
+    /// Dense 0..6 array index ordered highest-to-lowest priority.
+    pub const fn class_index(self) -> usize {
+        match self {
+            Self::Control => 0,
+            Self::Input => 1,
+            Self::LiveOutput => 2,
+            Self::Snapshot => 3,
+            Self::Metadata => 4,
+            Self::History => 5,
+        }
+    }
+
+    /// Inverse of [`Self::class_index`].
+    pub const fn from_class_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Control),
+            1 => Some(Self::Input),
+            2 => Some(Self::LiveOutput),
+            3 => Some(Self::Snapshot),
+            4 => Some(Self::Metadata),
+            5 => Some(Self::History),
+            _ => None,
+        }
+    }
 }
 
 /// Weak-network QUIC v2 carrier tuning for virtual-UDP (`SplitTun`/overlay) and
@@ -2898,6 +2929,41 @@ impl QuicV2CarrierConfig {
         }
         Arc::new(t)
     }
+
+    /// Build a hardened interactive session carrier configuration for a measured
+    /// outer carrier path MTU.
+    ///
+    /// - Strictly honors RFC 9000 `>= 1200 B` minimum UDP payload MTU.
+    /// - Disables 0-RTT early data whenever `allow_early_data` is `false` (mandatory
+    ///   for mutating session operations).
+    /// - Adjusts congestion control & PLPMTUD cleanly when riding an ordered TCP
+    ///   outer underlay (e.g. DERP-WSS).
+    pub fn interactive_session_for_carrier(
+        measured_payload_mtu: u16,
+        ordered_tcp_underlay: bool,
+        allow_early_data: bool,
+    ) -> Self {
+        Self {
+            alpn_protocols: vec![b"meshharbor-session".to_vec()],
+            initial_rtt: Duration::from_millis(if ordered_tcp_underlay { 250 } else { 150 }),
+            max_idle_timeout: Duration::from_secs(120),
+            keep_alive_interval: Duration::from_secs(15),
+            stream_receive_window: 2 * 1024 * 1024,
+            connection_receive_window: 4 * 1024 * 1024,
+            send_window: 4 * 1024 * 1024,
+            initial_mtu: measured_payload_mtu.clamp(1200, 1452),
+            disable_pmtud: true,
+            use_bbr: !ordered_tcp_underlay,
+            enable_0rtt: allow_early_data,
+            virtual_udp_queue_cap: 512,
+        }
+    }
+
+    /// Hardened interactive session configuration for mutating operations with
+    /// TLS 1.3 0-RTT strictly disabled.
+    pub fn for_mutating_session(measured_payload_mtu: u16, ordered_tcp_underlay: bool) -> Self {
+        Self::interactive_session_for_carrier(measured_payload_mtu, ordered_tcp_underlay, false)
+    }
 }
 
 /// Statistics tracked by a [`VirtualUdpSocket`].
@@ -2928,6 +2994,10 @@ impl fmt::Debug for VirtualUdpSocket {
             .finish_non_exhaustive()
     }
 }
+
+/// Public RAII guard aborting a [`VirtualUdpSocket`] demux bridge pump on drop.
+#[cfg(feature = "overlay")]
+pub struct DemuxPumpGuard(#[allow(dead_code)] crate::driver::AbortOnDrop<()>);
 
 impl VirtualUdpSocket {
     /// Wrap explicit datagram channels `(outbound_tx, inbound_rx)` as a
@@ -3003,6 +3073,63 @@ impl VirtualUdpSocket {
 
     pub fn stats(&self) -> Arc<VirtualUdpStats> {
         Arc::clone(&self.stats)
+    }
+
+    /// Bind a [`VirtualUdpSocket`] directly onto an authenticated [`crate::overlay::service_udp_demux::ServiceUdpDemux`]
+    /// peer connection (`DemuxTxHandle` + ingress datagram receiver).
+    ///
+    /// Outbound QUIC datagrams flow exclusively through `tx_handle` (never injecting
+    /// raw destination IPs/ports into `SplitTun`); inbound datagrams are accepted only
+    /// when their immutable `PeerBinding` matches `tx_handle.binding()`.
+    #[cfg(feature = "overlay")]
+    pub fn from_service_demux_handle(
+        local_addr: SocketAddr,
+        peer_pseudo_addr: SocketAddr,
+        tx_handle: crate::overlay::service_udp_demux::DemuxTxHandle,
+        mut ingress_rx: mpsc::Receiver<crate::overlay::service_udp_demux::DemuxIngressDatagram>,
+        queue_cap: usize,
+    ) -> (Self, DemuxPumpGuard) {
+        let cap = queue_cap.max(8);
+        let (out_tx, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(cap);
+        let (in_tx, in_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(cap);
+        let waker = Arc::new(AtomicWaker::new());
+        let expected_binding = tx_handle.binding();
+        let waker_pump = Arc::clone(&waker);
+
+        let pump = tokio::spawn(async move {
+            let mut ingress_open = true;
+            let mut egress_open = true;
+            while ingress_open || egress_open {
+                tokio::select! {
+                    maybe_out = out_rx.recv(), if egress_open => {
+                        waker_pump.wake();
+                        match maybe_out {
+                            Some((_dst, pkt)) => {
+                                if tx_handle.send(bytes::Bytes::from(pkt)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => egress_open = false,
+                        }
+                    }
+                    maybe_in = ingress_rx.recv(), if ingress_open => {
+                        match maybe_in {
+                            Some(dgram) => {
+                                if dgram.binding == expected_binding {
+                                    let _ = in_tx.try_send((peer_pseudo_addr, dgram.payload.to_vec()));
+                                }
+                            }
+                            None => ingress_open = false,
+                        }
+                    }
+                }
+            }
+            tx_handle.close();
+            waker_pump.wake();
+        });
+
+        let sock = Self::from_channels(local_addr, out_tx, in_rx, waker);
+        (sock, DemuxPumpGuard(crate::driver::AbortOnDrop::new(pump)))
     }
 }
 
@@ -3323,9 +3450,38 @@ impl QuicV2EndpointBuilder {
                 Ok((conn, true))
             }
             Err(connecting) => {
-                let conn = connecting.await.context("QUIC v2 1-RTT handshake failed")?;
+                let conn = connecting.await.context("QUIC handshake failed")?;
                 Ok((conn, false))
             }
+        }
+    }
+
+    /// Connect using a strict full TLS 1.3 handshake with 0-RTT explicitly disabled
+    /// (required for mutating session operations).
+    pub async fn connect_strict_handshake(
+        endpoint: &quinn::Endpoint,
+        remote: SocketAddr,
+        server_name: &str,
+    ) -> Result<quinn::Connection> {
+        let connecting = endpoint
+            .connect(remote, server_name)
+            .with_context(|| format!("start strict QUIC connect to {remote}"))?;
+        connecting.await.context("strict QUIC handshake failed")
+    }
+
+    /// Connect honoring operation safety: mutating operations ALWAYS complete a full
+    /// handshake (`used_0rtt == false`); only non-mutating reads may use 0-RTT tickets.
+    pub async fn connect_for_operation_safety(
+        endpoint: &quinn::Endpoint,
+        remote: SocketAddr,
+        server_name: &str,
+        mutating: bool,
+    ) -> Result<(quinn::Connection, bool)> {
+        if mutating {
+            let conn = Self::connect_strict_handshake(endpoint, remote, server_name).await?;
+            Ok((conn, false))
+        } else {
+            Self::connect_0rtt_or_1rtt(endpoint, remote, server_name).await
         }
     }
 }

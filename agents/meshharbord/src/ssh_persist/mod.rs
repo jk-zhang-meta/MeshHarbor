@@ -8,6 +8,10 @@
 pub mod catalog_ops;
 /// Single serialized Directory Publisher Actor enforcing adoption-before-snapshot cut `S`.
 pub mod directory_publisher;
+/// Zero-credential-on-argv transactional Native Terminal handoff manager.
+pub mod handoff;
+/// Dedicated binary streaming LocalAPI hub (`/api/local/session/stream`).
+pub mod local_stream;
 /// Crash-safe daemon-owned `OpenSession` WAL & startup adoption reconciler (`I4`).
 pub mod open_wal;
 /// Byte-allocated node-wide resource admission broker & pressure degradation ladder (`I12`).

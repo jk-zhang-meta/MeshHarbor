@@ -91,6 +91,8 @@ pub mod pq_psk;
 pub mod relay_link;
 pub mod router;
 pub mod runtime;
+/// Shared bidirectional overlay UDP service demultiplexer owned by `overlay::runtime`.
+pub mod service_udp_demux;
 /// FR-110 — the buffers a carrier socket asks for. At the OS default the
 /// kernel dropped bursts before the daemon read them, and TCP inside the tunnel
 /// read every drop as congestion.

@@ -6642,12 +6642,20 @@ async fn run_cmd(
         );
         let safe_browser_mgr = meshharbord::safe_browser::SafeBrowserSessionManager::new();
         meshharbord::safe_browser::set_primary_safe_browser_manager(safe_browser_mgr.clone());
+        let handoff_mgr = std::sync::Arc::new(meshharbord::ssh_persist::handoff::HandoffManager::new(
+            cfg.agent_id.clone(),
+            1,
+        ));
+        let session_stream_hub =
+            meshharbord::ssh_persist::local_stream::LocalSessionStreamHub::new(1);
         let local_hub = std::sync::Arc::new(meshharbord::local_http_api::LocalServicesHub {
             vpn_service: device_vpn_service,
             quick_drop: quick_drop_mgr,
             clipboard: clipboard_mgr,
             forwards: forwards_mgr,
             safe_browser: safe_browser_mgr,
+            handoff: handoff_mgr,
+            session_stream: session_stream_hub,
         });
         meshharbord::vpn::set_primary_vpn_manager(vpn_mgr.clone());
         meshharbord::local_http_api::set_primary_hub(local_hub.clone());

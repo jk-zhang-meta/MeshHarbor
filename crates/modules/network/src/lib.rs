@@ -229,6 +229,8 @@ pub struct NetworkState {
     pub ssh_directory: Arc<SshDirectoryDao>,
     /// Coalesced per-agent `RequestInventoryResync` backfill scheduler.
     pub ssh_directory_resync: Arc<ssh_directory::ResyncScheduler>,
+    /// Bounded zero-disk WebSocket stream bridge (`<= 512 KiB/stream`, `<= 16 MiB` global).
+    pub ssh_stream_bridge: Arc<ssh_directory::ws_bridge::WebSessionStreamBridge>,
     /// FR-40 — overlay-key rotation orders, dispatched or refused.
     pub key_rotation_audit: Arc<KeyRotationAuditDao>,
     /// FR-19 peer-relay decisions: approvals (who made a device a relay) and
@@ -454,6 +456,7 @@ impl Module for NetworkState {
             ssh_activity: Arc::new(SshActivityDao::new(db)),
             ssh_directory: Arc::new(SshDirectoryDao::new(db)),
             ssh_directory_resync: Arc::new(ssh_directory::ResyncScheduler::new()),
+            ssh_stream_bridge: ssh_directory::ws_bridge::WebSessionStreamBridge::production_default(),
             key_rotation_audit: Arc::new(KeyRotationAuditDao::new(db)),
             peer_relay_audit: Arc::new(PeerRelayAuditDao::new(db)),
             ssh_rate_limiter: Arc::new(RateLimiter::new()),

@@ -200,8 +200,11 @@ pub struct ServiceUdpSessionKey {
 /// Shared dynamic Service VIP intercept state accessed by both `SplitTun::write_packet`
 /// (inbound WireGuard traffic) and Pump A (local host outbound self-consumption).
 struct ServiceDispatch {
+    self_ip: Ipv4Addr,
     service_rules: Arc<RwLock<SharedServiceRuleMap>>,
     has_services: AtomicBool,
+    internal_udp_ports: Arc<RwLock<HashSet<u16>>>,
+    has_internal_udp: AtomicBool,
     service_ns: Arc<std::sync::Mutex<Option<Arc<ServiceNetstack>>>>,
     service_tcp_tx: mpsc::Sender<ServiceTcpAccept>,
     udp_mux: Arc<ServiceUdpMux>,
@@ -216,12 +219,58 @@ struct ServiceDispatch {
 
 impl ServiceDispatch {
     fn try_intercept_packet(&self, packet: &[u8]) -> bool {
-        if !self.has_services.load(Ordering::Acquire) {
+        let has_services = self.has_services.load(Ordering::Acquire);
+        let has_internal_udp = self.has_internal_udp.load(Ordering::Acquire);
+        if !has_services && !has_internal_udp {
             return false;
         }
         let Some(parsed) = parse_service_l4(packet) else {
             return false;
         };
+        if has_internal_udp
+            && parsed.proto == ServiceProto::Udp
+            && parsed.dst_v4 == self.self_ip
+            && self
+                .internal_udp_ports
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&parsed.dst_port)
+        {
+            self.intercepted.fetch_add(1, Ordering::Relaxed);
+            self.service_udp_intercepted.fetch_add(1, Ordering::Relaxed);
+            if self.use_external_udp.load(Ordering::Acquire)
+                && let Ok(permit) = self.service_udp_tx.try_reserve()
+            {
+                let mut allowed_source_ips = HashSet::new();
+                allowed_source_ips.insert(parsed.src_v4);
+                permit.send(ServiceUdpPacket {
+                    rule: ServiceInterceptRule {
+                        service_id: super::service_udp_demux::INTERNAL_OVERLAY_UDP_SERVICE_ID
+                            .to_string(),
+                        name: format!("internal-udp-{}", parsed.dst_port),
+                        vip_v4: self.self_ip,
+                        listen_port: parsed.dst_port,
+                        proto: ServiceProto::Udp,
+                        target: ServiceTargetWire::Loopback {
+                            port: parsed.dst_port,
+                            bind_ip: None,
+                        },
+                        allowed_source_ips,
+                        revision: 0,
+                    },
+                    vip_v4: parsed.dst_v4,
+                    listen_port: parsed.dst_port,
+                    src_v4: parsed.src_v4,
+                    src_port: parsed.src_port,
+                    is_v6: parsed.is_v6,
+                    payload: parsed.l4_payload.to_vec(),
+                });
+            }
+            return true;
+        }
+        if !has_services {
+            return false;
+        }
         let key = ServiceInterceptKey {
             vip_v4: parsed.dst_v4,
             proto: parsed.proto,
@@ -621,8 +670,11 @@ impl SplitTun {
             SVC_UDP_IDLE_TIMEOUT,
         );
         let svc = Arc::new(ServiceDispatch {
+            self_ip,
             service_rules: Arc::new(RwLock::new(HashMap::new())),
             has_services: AtomicBool::new(false),
+            internal_udp_ports: Arc::new(RwLock::new(HashSet::new())),
+            has_internal_udp: AtomicBool::new(false),
             service_ns: Arc::new(std::sync::Mutex::new(None)),
             service_tcp_tx,
             udp_mux,
@@ -772,7 +824,29 @@ impl SplitTun {
             svc_ns.sync_ports_and_rules(tcp_ports);
         }
 
-        if has_any {
+        if has_any || self.svc.has_internal_udp.load(Ordering::Acquire) {
+            self.activate_dynamic_tx_pumps();
+        } else if self.ns.is_none() {
+            self.deactivate_dynamic_tx_pump();
+        }
+    }
+
+    /// Synchronize internal overlay UDP service ports intercepted on `self_ip`
+    /// and routed into `overlay/runtime.rs`'s shared [`super::service_udp_demux::ServiceUdpDemux`].
+    pub fn set_internal_udp_ports(&self, ports: HashSet<u16>) {
+        let has_internal = !ports.is_empty();
+        {
+            let mut guard = self
+                .svc
+                .internal_udp_ports
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = ports;
+        }
+        self.svc
+            .has_internal_udp
+            .store(has_internal, Ordering::Release);
+        if has_internal || self.svc.has_services.load(Ordering::Acquire) {
             self.activate_dynamic_tx_pumps();
         } else if self.ns.is_none() {
             self.deactivate_dynamic_tx_pump();
@@ -809,6 +883,13 @@ impl SplitTun {
     /// typically by `overlay_service_proxy`).
     pub async fn take_service_tcp_rx(&self) -> Option<mpsc::Receiver<ServiceTcpAccept>> {
         self.service_tcp_rx.lock().await.take()
+    }
+
+    /// Forward a non-internal Service VIP UDP packet into the built-in UDP NAT
+    /// mux when `overlay/runtime.rs` owns `take_service_udp_rx()` without an
+    /// external `ServiceProxySink`.
+    pub(crate) fn enqueue_builtin_service_udp(&self, pkt: ServiceUdpPacket) {
+        self.svc.udp_mux.enqueue(pkt);
     }
 
     /// Take the receiver for authenticated Service VIP UDP packets to be

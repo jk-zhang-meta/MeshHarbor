@@ -19,6 +19,8 @@
 mod management_endpoint;
 pub mod path_trials;
 pub use path_trials::*;
+/// Dedicated binary streaming LocalAPI protocol (`/api/local/session/stream`).
+pub mod session_stream;
 
 use std::sync::Arc;
 

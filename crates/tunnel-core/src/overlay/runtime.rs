@@ -3514,6 +3514,10 @@ pub struct OverlayRuntime {
     /// carrier heals, promotes, or fails over.
     #[cfg(feature = "overlay-netstack")]
     netstack_handle: Option<super::netstack::NetstackHandle>,
+    /// Authenticated tenant scope for this overlay runtime (used to tag `PeerBinding`).
+    tenant_id: Option<ObjectId>,
+    /// Shared bidirectional overlay UDP service demultiplexer owned by this runtime.
+    service_udp_demux: Arc<super::service_udp_demux::ServiceUdpDemux>,
 }
 
 /// FR-139 — state handed to the agent's local signed netmap-cache writer
@@ -3785,6 +3789,10 @@ impl OverlayRuntime {
             service_proxy_sink: None,
             #[cfg(feature = "overlay-netstack")]
             netstack_handle: None,
+            tenant_id: None,
+            service_udp_demux: super::service_udp_demux::ServiceUdpDemux::new(
+                super::service_udp_demux::DEFAULT_MAX_TRANSPORT_CONNS_NODE,
+            ),
         }
     }
 
@@ -3838,7 +3846,37 @@ impl OverlayRuntime {
             service_proxy_sink: None,
             #[cfg(feature = "overlay-netstack")]
             netstack_handle: None,
+            tenant_id: None,
+            service_udp_demux: super::service_udp_demux::ServiceUdpDemux::new(
+                super::service_udp_demux::DEFAULT_MAX_TRANSPORT_CONNS_NODE,
+            ),
         }
+    }
+
+    /// Attach the authenticated tenant identity for this runtime's peer bindings.
+    pub fn with_tenant_id(mut self, tenant_id: Option<ObjectId>) -> Self {
+        self.tenant_id = tenant_id;
+        self
+    }
+
+    /// Attach a preconfigured shared [`super::service_udp_demux::ServiceUdpDemux`]
+    /// (for example with a workstation admission limit or pre-registered services).
+    pub fn with_service_udp_demux(
+        mut self,
+        demux: Arc<super::service_udp_demux::ServiceUdpDemux>,
+    ) -> Self {
+        self.service_udp_demux = demux;
+        self
+    }
+
+    /// Access the runtime-owned bidirectional [`super::service_udp_demux::ServiceUdpDemux`].
+    pub fn service_udp_demux(&self) -> Arc<super::service_udp_demux::ServiceUdpDemux> {
+        Arc::clone(&self.service_udp_demux)
+    }
+
+    pub(super) fn effective_tenant_id(&self) -> ObjectId {
+        self.tenant_id
+            .unwrap_or_else(|| ObjectId::from_bytes([0; 12]))
     }
 
     /// M2 — attach the gateway service proxy sink consuming `SplitTun` TCP/UDP
@@ -4392,6 +4430,13 @@ impl OverlayRuntime {
         path_trials: &path_trial::Engine,
         path_trial_supported: bool,
     ) {
+        let active_demux_peers: HashMap<ObjectId, Ipv4Addr> = by_node
+            .iter()
+            .map(|(&nid, inst)| (nid, inst.overlay_ip))
+            .collect();
+        self.service_udp_demux
+            .sync_active_peers(self.effective_tenant_id(), &active_demux_peers);
+
         if let Some(tx) = &self.peer_view {
             // Capture both clocks together so `last_seen_ms` (absolute epoch-ms)
             // is derived from the same instant the monotonic ages are measured
@@ -4983,20 +5028,76 @@ impl OverlayRuntime {
         let (service_rules_watch_tx, service_rules_watch_rx) =
             watch::channel(super::split_tun::ServiceInterceptTable::new());
         #[cfg(feature = "overlay-netstack")]
-        let mut service_proxy_task: Option<tokio::task::JoinHandle<()>> = if let Some(sink) =
-            self.service_proxy_sink.as_ref()
-        {
-            match (
-                svc_split.take_service_tcp_rx().await,
-                svc_split.take_service_udp_rx().await,
-            ) {
-                (Some(tcp_rx), Some(udp_rx)) => {
-                    Some(sink(tcp_rx, udp_rx, svc_split.raw_out_tx(), service_rules_watch_rx))
-                }
-                _ => None,
-            }
-        } else {
-            None
+        let (mut service_proxy_task, mut service_udp_demux_task) = {
+            svc_split.set_internal_udp_ports(self.service_udp_demux.registered_ports());
+            let sole_udp_rx = svc_split.take_service_udp_rx().await;
+            let (proxy_task, proxy_udp_tx) = if let Some(sink) = self.service_proxy_sink.as_ref() {
+                let (p_tx, p_rx) =
+                    mpsc::channel::<super::split_tun::ServiceUdpPacket>(512);
+                let task = svc_split
+                    .take_service_tcp_rx()
+                    .await
+                    .map(|tcp_rx| sink(tcp_rx, p_rx, svc_split.raw_out_tx(), service_rules_watch_rx));
+                (task, Some(p_tx))
+            } else {
+                (None, None)
+            };
+            let demux = Arc::clone(&self.service_udp_demux);
+            let split_ref = Arc::clone(&svc_split);
+            let raw_out_tx = svc_split.raw_out_tx();
+            let tenant_id = self.effective_tenant_id();
+            let demux_task = sole_udp_rx.map(|mut udp_rx| {
+                tokio::spawn(async move {
+                    let mut ingress_open = true;
+                    loop {
+                        tokio::select! {
+                            maybe_pkt = udp_rx.recv(), if ingress_open => {
+                                match maybe_pkt {
+                                    Some(pkt) => {
+                                        if pkt.rule.service_id
+                                            == super::service_udp_demux::INTERNAL_OVERLAY_UDP_SERVICE_ID
+                                        {
+                                            let _ = demux.dispatch_ingress_by_ip(
+                                                tenant_id,
+                                                pkt.src_v4,
+                                                pkt.listen_port,
+                                                pkt.src_port,
+                                                pkt.is_v6,
+                                                bytes::Bytes::from(pkt.payload),
+                                            );
+                                        } else if let Some(ptx) = &proxy_udp_tx {
+                                            let _ = ptx.try_send(pkt);
+                                        } else {
+                                            split_ref.enqueue_builtin_service_udp(pkt);
+                                        }
+                                    }
+                                    None => ingress_open = false,
+                                }
+                            }
+                            maybe_out = demux.next_verified_outbound() => {
+                                let Some(out) = maybe_out else {
+                                    break;
+                                };
+                                let ip_pkt = super::split_tun::encode_udp_reply_packet(
+                                    self_v4,
+                                    out.binding.local_service_port,
+                                    out.peer_overlay_ip,
+                                    out.remote_port,
+                                    out.is_v6,
+                                    &out.payload,
+                                );
+                                if raw_out_tx.send(ip_pkt).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = demux.ports_changed_notified() => {
+                                split_ref.set_internal_udp_ports(demux.registered_ports());
+                            }
+                        }
+                    }
+                })
+            });
+            (proxy_task, demux_task)
         };
         info!(%self_v4, mtu = self.mtu, "overlay: TUN up");
 
@@ -9026,6 +9127,11 @@ impl OverlayRuntime {
                                 && by_node.get(&peer_node_id).is_some_and(|e| !e.is_direct)
                                 && let Some(e) = by_node.remove(&peer_node_id)
                             {
+                                self.service_udp_demux.teardown_peer(
+                                    self.effective_tenant_id(),
+                                    peer_node_id,
+                                    super::service_udp_demux::TeardownReason::PeerDisconnected,
+                                );
                                 wg.remove_peer(&e.pubkey).await;
                                 del_peer_route_if_unowned(&tun, &by_node, e.overlay_ip).await;
                                 r.forget(&peer_node_id);
@@ -9122,9 +9228,17 @@ impl OverlayRuntime {
             }
         }
         #[cfg(feature = "overlay-netstack")]
+        if let Some(h) = service_udp_demux_task.take() {
+            h.abort();
+        }
+        #[cfg(feature = "overlay-netstack")]
         if let Some(h) = service_proxy_task.take() {
             h.abort();
         }
+        self.service_udp_demux.teardown_tenant(
+            self.effective_tenant_id(),
+            super::service_udp_demux::TeardownReason::RuntimeShutdown,
+        );
 
         inbound.abort();
         // rc.213 — stop the dedicated outbound TUN reader; aborting drops its

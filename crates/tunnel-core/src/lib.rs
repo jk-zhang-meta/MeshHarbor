@@ -74,6 +74,9 @@ pub mod signaling;
 pub mod signaling_link;
 /// SOCKS5 server + client wire codec — the userspace-mode proxy + mesh chaining.
 pub mod socks5;
+/// Interactive session carrier wiring, reserved-priority queues, work-aware
+/// liveness supervision, and three-stage latency telemetry.
+pub mod session_carrier;
 /// Shared `meshharbor-stream@v2` resumable byte-stream transport engine,
 /// native QUIC v2 virtual-UDP helpers, and interactive carrier selector.
 pub mod stream_v2_transport;

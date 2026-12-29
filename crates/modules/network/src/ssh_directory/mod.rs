@@ -5,6 +5,7 @@
 
 pub mod authz;
 pub mod search;
+pub mod ws_bridge;
 
 use std::sync::Arc;
 
@@ -396,6 +397,10 @@ pub fn routes() -> Router<NetworkState> {
         .route(
             "/sessions/{session_id}/recording/export",
             get(export_recording),
+        )
+        .route(
+            "/sessions/{session_id}/stream",
+            get(ws_bridge::stream_session_ws),
         )
         .route("/search", post(search_sessions))
         .route("/usage", get(get_tenant_usage))

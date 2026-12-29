@@ -59,7 +59,16 @@ use crate::safe_browser::{
     AttachSafeBrowserPidRequest, CreateSafeBrowserSessionRequest, SafeBrowserError,
     SafeBrowserSessionManager,
 };
+use crate::ssh_persist::handoff::{
+    HandoffError, HandoffManager, LocalCallerAuth, now_unix_ms as handoff_now_unix_ms,
+};
+use crate::ssh_persist::local_stream::{LocalSessionStreamHub, serve_local_session_stream};
 use crate::vpn::device_service::{DeviceVpnService, DeviceVpnServiceError};
+use meshharbor_node_core::session::SessionKey;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+use uuid::Uuid;
 
 const MAX_LOCAL_API_BODY_BYTES: usize = 32 * 1024 * 1024; // Accommodates 20 MiB base64 image clipboard push
 #[cfg(feature = "vpn-client")]
@@ -83,6 +92,8 @@ pub struct LocalServicesHub {
     pub clipboard: Arc<ClipboardSyncManager>,
     pub forwards: Arc<LocalForwardsManager>,
     pub safe_browser: Arc<SafeBrowserSessionManager>,
+    pub handoff: Arc<HandoffManager>,
+    pub session_stream: Arc<LocalSessionStreamHub>,
 }
 
 impl LocalServicesHub {
@@ -144,7 +155,10 @@ impl LocalServicesHub {
                             )
                         }
                     });
-                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    let _ = http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .with_upgrades()
+                        .await;
                 });
             }
         });
@@ -237,6 +251,96 @@ fn map_power_err(err: HostPowerError) -> (StatusCode, serde_json::Value) {
         HostPowerError::ExecutionFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, serde_json::json!({ "error": err.to_string() }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateHandoffApiRequest {
+    session_key: SessionKey,
+    expected_writer_gen: u64,
+    #[serde(default)]
+    principal_id: Option<String>,
+    #[serde(default)]
+    account_epoch: Option<u64>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimHandoffApiRequest {
+    recipient_pid: u32,
+    #[serde(default)]
+    principal_id: Option<String>,
+    #[serde(default)]
+    account_epoch: Option<u64>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitHandoffApiRequest {
+    recipient_binding_id: Uuid,
+    #[serde(default)]
+    new_writer_gen: Option<u64>,
+    #[serde(default)]
+    principal_id: Option<String>,
+    #[serde(default)]
+    account_epoch: Option<u64>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AbortHandoffApiRequest {
+    #[serde(default = "default_abort_reason")]
+    reason: String,
+    #[serde(default)]
+    principal_id: Option<String>,
+    #[serde(default)]
+    account_epoch: Option<u64>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+}
+
+fn default_abort_reason() -> String {
+    "client_aborted".to_string()
+}
+
+fn map_handoff_err(err: HandoffError) -> (StatusCode, serde_json::Value) {
+    let (status, code) = match &err {
+        HandoffError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+        HandoffError::Unauthorized(_) => (StatusCode::FORBIDDEN, "unauthorized"),
+        HandoffError::AlreadyClaimed => (StatusCode::CONFLICT, "already_claimed"),
+        HandoffError::Expired => (StatusCode::GONE, "expired"),
+        HandoffError::InvalidState(_) => (StatusCode::CONFLICT, "invalid_state"),
+        HandoffError::CapacityExceeded => (StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded"),
+    };
+    (
+        status,
+        serde_json::json!({ "error": err.to_string(), "code": code }),
+    )
+}
+
+fn resolve_handoff_caller(
+    hub: &LocalServicesHub,
+    principal_id: Option<String>,
+    account_epoch: Option<u64>,
+) -> LocalCallerAuth {
+    let active = hub.handoff.current_auth();
+    LocalCallerAuth {
+        principal_id: principal_id.unwrap_or(active.principal_id),
+        account_epoch: account_epoch.unwrap_or(active.account_epoch),
+    }
+}
+
+fn parse_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k == key && !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    None
 }
 
 fn map_safe_browser_err(err: SafeBrowserError) -> (StatusCode, serde_json::Value) {
@@ -860,6 +964,173 @@ pub async fn dispatch_local_api(
         }
     }
 
+    // Zero-credential-on-argv Native Terminal Handoff endpoints (`/api/local/session/handoff*`)
+    if method == Method::POST && path == "/api/local/session/handoff" {
+        let req: CreateHandoffApiRequest = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": format!("invalid create handoff payload: {e}") }),
+                );
+            }
+        };
+        let caller = resolve_handoff_caller(hub, req.principal_id, req.account_epoch);
+        let now = req.now_ms.unwrap_or_else(handoff_now_unix_ms);
+        return match hub
+            .handoff
+            .create_handoff(&caller, req.session_key, req.expected_writer_gen, now)
+        {
+            Ok(tx) => (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "handoff_id": tx.handoff_id,
+                    "transaction": tx,
+                }),
+            ),
+            Err(e) => map_handoff_err(e),
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/api/local/session/handoff/") {
+        if let Some(id_raw) = rest.strip_suffix("/claim") {
+            if method == Method::POST {
+                let Ok(handoff_id) = Uuid::parse_str(id_raw) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "error": "invalid handoff_id UUID" }),
+                    );
+                };
+                let req: ClaimHandoffApiRequest = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({ "error": format!("invalid claim handoff payload: {e}") }),
+                        );
+                    }
+                };
+                let caller = resolve_handoff_caller(hub, req.principal_id, req.account_epoch);
+                let now = req.now_ms.unwrap_or_else(handoff_now_unix_ms);
+                return match hub
+                    .handoff
+                    .claim_recipient(handoff_id, &caller, req.recipient_pid, now)
+                {
+                    Ok(tx) => (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "ok": true,
+                            "transaction": tx,
+                        }),
+                    ),
+                    Err(e) => map_handoff_err(e),
+                };
+            }
+        } else if let Some(id_raw) = rest.strip_suffix("/commit") {
+            if method == Method::POST {
+                let Ok(handoff_id) = Uuid::parse_str(id_raw) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "error": "invalid handoff_id UUID" }),
+                    );
+                };
+                let req: CommitHandoffApiRequest = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({ "error": format!("invalid commit handoff payload: {e}") }),
+                        );
+                    }
+                };
+                let caller = resolve_handoff_caller(hub, req.principal_id, req.account_epoch);
+                let now = req.now_ms.unwrap_or_else(handoff_now_unix_ms);
+                let override_gen = req.new_writer_gen;
+                return match hub.handoff.commit_handoff(
+                    handoff_id,
+                    &caller,
+                    req.recipient_binding_id,
+                    now,
+                    |_skey, expected_gen, _rbid| {
+                        Ok(override_gen.unwrap_or_else(|| expected_gen.saturating_add(1)))
+                    },
+                ) {
+                    Ok(tx) => (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "ok": true,
+                            "transaction": tx,
+                        }),
+                    ),
+                    Err(e) => map_handoff_err(e),
+                };
+            }
+        } else if let Some(id_raw) = rest.strip_suffix("/abort") {
+            if method == Method::POST {
+                let Ok(handoff_id) = Uuid::parse_str(id_raw) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "error": "invalid handoff_id UUID" }),
+                    );
+                };
+                let req: AbortHandoffApiRequest = if body.is_empty() {
+                    AbortHandoffApiRequest {
+                        reason: default_abort_reason(),
+                        principal_id: None,
+                        account_epoch: None,
+                        now_ms: None,
+                    }
+                } else {
+                    match serde_json::from_slice(body) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                serde_json::json!({ "error": format!("invalid abort handoff payload: {e}") }),
+                            );
+                        }
+                    }
+                };
+                let caller = resolve_handoff_caller(hub, req.principal_id, req.account_epoch);
+                let now = req.now_ms.unwrap_or_else(handoff_now_unix_ms);
+                return match hub.handoff.abort_handoff(handoff_id, &caller, req.reason, now) {
+                    Ok(tx) => (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "ok": true,
+                            "transaction": tx,
+                        }),
+                    ),
+                    Err(e) => map_handoff_err(e),
+                };
+            }
+        } else if !rest.contains('/') && method == Method::GET {
+            let Ok(handoff_id) = Uuid::parse_str(rest) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "invalid handoff_id UUID" }),
+                );
+            };
+            let q_principal = parse_query_param(_query, "principal_id");
+            let q_epoch = parse_query_param(_query, "account_epoch")
+                .and_then(|v| v.parse::<u64>().ok());
+            let q_now = parse_query_param(_query, "now_ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or_else(handoff_now_unix_ms);
+            let caller = resolve_handoff_caller(hub, q_principal, q_epoch);
+            return match hub.handoff.query_status(handoff_id, &caller, q_now) {
+                Ok(tx) => (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "ok": true,
+                        "transaction": tx,
+                    }),
+                ),
+                Err(e) => map_handoff_err(e),
+            };
+        }
+    }
+
     (
         StatusCode::NOT_FOUND,
         serde_json::json!({ "error": "endpoint not found" }),
@@ -1282,7 +1553,7 @@ async fn handle_power_action(body: &[u8]) -> (StatusCode, serde_json::Value) {
 async fn handle_authenticated_local_request(
     hub: Arc<LocalServicesHub>,
     expected_token: &str,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     if !verify_bearer(req.headers(), expected_token) {
         return json_response(
@@ -1290,6 +1561,13 @@ async fn handle_authenticated_local_request(
             &serde_json::json!({ "error": "missing or invalid local API bearer token" }),
         );
     }
+
+    // Dedicated binary streaming LocalAPI channel (`/api/local/session/stream`),
+    // completely isolated from HTTP request/response `localapi_pool` retry connections.
+    if req.method() == Method::GET && req.uri().path() == "/api/local/session/stream" {
+        return handle_session_stream_upgrade(hub, &mut req);
+    }
+
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
@@ -1310,6 +1588,64 @@ async fn handle_authenticated_local_request(
         None => dispatch_local_api(&hub, &method, &path, query.as_deref(), &body).await,
     };
     json_response(status, &val)
+}
+
+fn handle_session_stream_upgrade(
+    hub: Arc<LocalServicesHub>,
+    req: &mut Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let upgrade_ws = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let ws_key = req
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if !upgrade_ws || ws_key.is_none() {
+        return json_response(
+            StatusCode::UPGRADE_REQUIRED,
+            &serde_json::json!({ "error": "websocket upgrade required for /api/local/session/stream" }),
+        );
+    }
+    let accept_key = derive_accept_key(ws_key.unwrap().as_bytes());
+    let on_upgrade = hyper::upgrade::on(req);
+    let stream_hub = Arc::clone(&hub.session_stream);
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let ws = WebSocketStream::from_raw_socket(
+                    TokioIo::new(upgraded),
+                    Role::Server,
+                    None,
+                )
+                .await;
+                serve_local_session_stream(ws, stream_hub).await;
+            }
+            Err(e) => {
+                tracing::debug!(%e, "local session stream websocket upgrade failed");
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::UPGRADE, HeaderValue::from_static("websocket"))
+        .header(header::CONNECTION, HeaderValue::from_static("Upgrade"))
+        .header(
+            header::HeaderName::from_static("sec-websocket-accept"),
+            HeaderValue::from_str(&accept_key).unwrap_or_else(|_| HeaderValue::from_static("")),
+        )
+        .header(
+            header::HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .body(Full::new(Bytes::new()))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
 fn verify_bearer(headers: &HeaderMap, expected: &str) -> bool {
@@ -1415,12 +1751,16 @@ mod tests {
         let (_tx, rx) = watch::channel(OverlayView::default());
         let forwards = LocalForwardsManager::new(TunnelClientHub::new("test".into()), rx);
         let safe_browser = SafeBrowserSessionManager::new();
+        let handoff = Arc::new(HandoffManager::new("test-principal", 1));
+        let session_stream = LocalSessionStreamHub::new(1);
         Arc::new(LocalServicesHub {
             vpn_service,
             quick_drop,
             clipboard,
             forwards,
             safe_browser,
+            handoff,
+            session_stream,
         })
     }
 
@@ -1754,13 +2094,17 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{probe_res}");
-        assert_eq!(probe_res["ok"], true);
         #[cfg(feature = "vpn-client")]
         {
+            assert_eq!(probe_res["ok"], true);
             assert_eq!(probe_res["udp_echo_measured"], true);
             assert!(probe_res["telemetry"]["rtt_ms"].as_f64().is_some());
             assert!(probe_res["telemetry"]["jitter_ms"].as_f64().is_some());
             assert!(probe_res["telemetry"]["game_score"].as_f64().is_some());
+        }
+        #[cfg(not(feature = "vpn-client"))]
+        {
+            assert_eq!(probe_res["ok"], false);
         }
 
         // 4. Reject invalid RS parameters, identical primary/backup manual entries, AND wrong-typed JSON with 400 (`P1-09`)
@@ -1965,5 +2309,363 @@ mod tests {
         assert!(cleared["target_proxy"].is_null());
 
         rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handoff_http_endpoints_enforce_single_claim_auth_expiry_and_300s_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        let session_key = SessionKey {
+            agent_id: meshharbor_id::ObjectId::new(),
+            session_id: Uuid::new_v4(),
+            host_incarnation: Uuid::new_v4(),
+        };
+        let t0 = 10_000_000u64;
+
+        // 1. POST /api/local/session/handoff -> CreateHandoff
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "session_key": session_key,
+            "expected_writer_gen": 4,
+            "now_ms": t0,
+        }))
+        .unwrap();
+        let (st, created) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/handoff",
+            None,
+            &create_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{created}");
+        let handoff_id = created["handoff_id"].as_str().unwrap().to_string();
+
+        // 2. Wrong account_epoch or wrong principal_id -> 403 Forbidden
+        let bad_epoch_body = serde_json::to_vec(&serde_json::json!({
+            "recipient_pid": 5555,
+            "account_epoch": 999,
+            "now_ms": t0 + 500,
+        }))
+        .unwrap();
+        let (st, _) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{handoff_id}/claim"),
+            None,
+            &bad_epoch_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 3. First claim succeeds -> Prepared { recipient_binding_id, recipient_pid }
+        let claim_body = serde_json::to_vec(&serde_json::json!({
+            "recipient_pid": 5555,
+            "now_ms": t0 + 1_000,
+        }))
+        .unwrap();
+        let (st, claimed) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{handoff_id}/claim"),
+            None,
+            &claim_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{claimed}");
+        let rbid = claimed["transaction"]["state"]["recipient_binding_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 4. Second claim gets 409 Conflict (already_claimed)!
+        let (st, dup) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{handoff_id}/claim"),
+            None,
+            &claim_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{dup}");
+        assert_eq!(dup["code"], "already_claimed");
+
+        // 5. Commit consumes exact recipient_binding_id -> Committed { new_writer_gen: 5 }
+        let commit_body = serde_json::to_vec(&serde_json::json!({
+            "recipient_binding_id": rbid,
+            "now_ms": t0 + 2_000,
+        }))
+        .unwrap();
+        let (st, committed) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{handoff_id}/commit"),
+            None,
+            &commit_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{committed}");
+        assert_eq!(committed["transaction"]["state"]["state"], "committed");
+        assert_eq!(committed["transaction"]["state"]["new_writer_gen"], 5);
+
+        // 6. GET /api/local/session/handoff/{id} retains terminal outcome 250s later!
+        let (st, queried) = dispatch_local_api(
+            &hub,
+            &Method::GET,
+            &format!("/api/local/session/handoff/{handoff_id}"),
+            Some(&format!("now_ms={}", t0 + 250_000)),
+            b"",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{queried}");
+        assert_eq!(queried["transaction"]["state"]["state"], "committed");
+        assert_eq!(queried["transaction"]["state"]["new_writer_gen"], 5);
+
+        // 7. Expired prepare_ttl returns 410 Gone!
+        let (st, exp_created) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/handoff",
+            None,
+            &create_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let exp_id = exp_created["handoff_id"].as_str().unwrap();
+        let late_claim = serde_json::to_vec(&serde_json::json!({
+            "recipient_pid": 6666,
+            "now_ms": t0 + 35_000,
+        }))
+        .unwrap();
+        let (st, exp_res) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{exp_id}/claim"),
+            None,
+            &late_claim,
+        )
+        .await;
+        assert_eq!(st, StatusCode::GONE, "{exp_res}");
+        assert_eq!(exp_res["code"], "expired");
+    }
+
+    #[tokio::test]
+    async fn dedicated_local_binary_session_stream_enforces_credits_fencing_and_barrier() {
+        use crate::ssh_persist::local_stream::LocalStreamBackendEvent;
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tunnel_core::localapi::session_stream::{
+            ClientFenceAction, ClientStreamFence, SessionStreamControl, SessionStreamFrame,
+            SessionStreamFrameKind, SessionStreamHello, SessionStreamRole, SnapshotBarrierPayload,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        // Spawn an ephemeral authenticated loopback HTTP+upgrade server.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = Arc::new("test-local-stream-bearer-token".to_string());
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = Arc::clone(&token);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let h = Arc::clone(&hub_srv);
+                let t = Arc::clone(&tok_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hc = Arc::clone(&h);
+                        let tc = Arc::clone(&t);
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                handle_authenticated_local_request(hc, &tc, req).await,
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+
+        let url = format!("ws://127.0.0.1:{}/api/local/session/stream", addr.port());
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token)).unwrap(),
+        );
+        let (mut ws, resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("connect dedicated binary session stream");
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no")
+        );
+
+        let stream_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let mut client_fence = ClientStreamFence::new(1, stream_id);
+
+        // Send Hello with tight 8-byte initial credit window.
+        let hello = SessionStreamHello {
+            agent_id: "507f1f77bcf86cd799439011".into(),
+            session_id,
+            host_incarnation: Uuid::new_v4(),
+            role: SessionStreamRole::Writer,
+            initial_credit_bytes: 8,
+        };
+        let hello_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            1,
+            stream_id,
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        );
+        ws.send(Message::Binary(hello_frame.encode().unwrap().into()))
+            .await
+            .unwrap();
+
+        // Expect Ready.
+        let Message::Binary(ready_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected binary Ready");
+        };
+        let ready = SessionStreamFrame::decode(&ready_raw).unwrap();
+        assert_eq!(ready.kind, SessionStreamFrameKind::Ready);
+
+        // Publish 14 bytes of live output -> host emits ONLY first 8 bytes and pauses!
+        hub.session_stream.publish_session_event(
+            session_id,
+            LocalStreamBackendEvent::Output {
+                start_offset: 0,
+                bytes: b"12345678ABCDEF".to_vec(),
+            },
+        );
+        let Message::Binary(out1_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected binary Output");
+        };
+        let out1 = SessionStreamFrame::decode(&out1_raw).unwrap();
+        match client_fence.accept_frame(out1).unwrap() {
+            ClientFenceAction::DeliverOutput {
+                start_offset,
+                bytes,
+                ..
+            } => {
+                assert_eq!(start_offset, 0);
+                assert_eq!(bytes, b"12345678");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // While credits == 0, send Input + Control::Ping -> BOTH succeed immediately without blocking!
+        let input_f = SessionStreamFrame::new(
+            SessionStreamFrameKind::Input,
+            1,
+            stream_id,
+            1,
+            vec![0x03],
+        );
+        ws.send(Message::Binary(input_f.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let Message::Binary(ack_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected binary InputAck");
+        };
+        let ack = SessionStreamFrame::decode(&ack_raw).unwrap();
+        assert_eq!(ack.kind, SessionStreamFrameKind::InputAck);
+        let (written_off, _, _) = ack.decode_input_ack().unwrap();
+        assert_eq!(written_off, 1);
+
+        let ping_f = SessionStreamFrame::new(
+            SessionStreamFrameKind::Control,
+            1,
+            stream_id,
+            1,
+            serde_json::to_vec(&SessionStreamControl::Ping { seq: 77 }).unwrap(),
+        );
+        ws.send(Message::Binary(ping_f.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let Message::Binary(pong_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected binary Pong");
+        };
+        let pong = SessionStreamFrame::decode(&pong_raw).unwrap();
+        assert_eq!(pong.kind, SessionStreamFrameKind::Control);
+        assert_eq!(
+            serde_json::from_slice::<SessionStreamControl>(&pong.payload).unwrap(),
+            SessionStreamControl::Pong { seq: 77 }
+        );
+
+        // Now explicitly replenish 8 bytes -> remaining 6 bytes ("ABCDEF") arrive!
+        let repl = client_fence.build_credit_replenish(8);
+        ws.send(Message::Binary(repl.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let Message::Binary(out2_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected binary Output part 2");
+        };
+        let out2 = SessionStreamFrame::decode(&out2_raw).unwrap();
+        match client_fence.accept_frame(out2).unwrap() {
+            ClientFenceAction::DeliverOutput {
+                start_offset,
+                bytes,
+                ..
+            } => {
+                assert_eq!(start_offset, 8);
+                assert_eq!(bytes, b"ABCDEF");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Push SnapshotBarrier -> client receives gen=2, acks atomically!
+        hub.session_stream.publish_session_event(
+            session_id,
+            LocalStreamBackendEvent::SnapshotBarrier(SnapshotBarrierPayload {
+                barrier_seq: 0,
+                at_offset: 14,
+                resize_seq: 1,
+                cols: 120,
+                rows: 40,
+                degraded: false,
+                state_b64: String::new(),
+                parser_carry_b64: String::new(),
+            }),
+        );
+        let Message::Binary(bar_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected binary SnapshotBarrier");
+        };
+        let bar = SessionStreamFrame::decode(&bar_raw).unwrap();
+        let bar_ack = match client_fence.accept_frame(bar).unwrap() {
+            ClientFenceAction::InstallSnapshotBarrier {
+                output_generation,
+                ack_frame,
+                ..
+            } => {
+                assert_eq!(output_generation, 2);
+                ack_frame
+            }
+            other => panic!("unexpected action: {other:?}"),
+        };
+        ws.send(Message::Binary(bar_ack.encode().unwrap().into()))
+            .await
+            .unwrap();
+
+        // Account epoch switch immediately disconnects active stream with Close!
+        hub.session_stream.set_account_epoch(2);
+        let Message::Binary(close_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected binary Close on account_epoch change");
+        };
+        let close_f = SessionStreamFrame::decode(&close_raw).unwrap();
+        assert_eq!(close_f.kind, SessionStreamFrameKind::Close);
+        assert_eq!(close_f.payload, b"account_epoch_changed");
+
+        srv.abort();
     }
 }

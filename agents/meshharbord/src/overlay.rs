@@ -1428,6 +1428,7 @@ pub async fn maybe_start(
             }
         }));
     let mut rt = OverlayRuntime::new_relay(keypair, outbound, tun_factory, OVERLAY_MTU)
+        .with_tenant_id(meshharbor_id::ObjectId::parse_str(&cfg.tenant_id).ok())
         .with_netmap_snapshot_sink(snapshot_sink)
         .with_p2pctl_supported(p2pctl_supported)
         .with_control_ws_attached(control_ws_attached)
