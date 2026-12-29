@@ -96,56 +96,85 @@ pub struct LocalServicesHub {
     pub safe_browser: Arc<SafeBrowserSessionManager>,
     pub handoff: Arc<HandoffManager>,
     pub session_stream: Arc<LocalSessionStreamHub>,
+    /// Serializes epoch allocation and atomic `(principal, epoch)` transition application
+    /// across BOTH `handoff` and `session_stream` so concurrent transitions can NEVER share
+    /// or invert epochs across principals (`R8-A2`).
+    pub account_transition_mu: std::sync::Mutex<()>,
 }
 
 impl LocalServicesHub {
     /// Synchronize the initial active principal on startup without bumping epoch when unchanged.
     pub fn sync_initial_account(&self, principal_id: &str) {
+        let _transition_guard = self
+            .account_transition_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let current = self.handoff.current_auth();
         let epoch = current.account_epoch.max(self.session_stream.account_epoch());
-        self.session_stream.set_active_principal_id(principal_id);
         if current.principal_id != principal_id || self.session_stream.account_epoch() != epoch {
             let _ = self
                 .handoff
                 .set_active_account(principal_id, epoch, handoff_now_unix_ms());
-            self.session_stream.set_account_epoch(epoch);
+            self.session_stream.set_active_account(principal_id, epoch);
+        } else {
+            self.session_stream.set_active_principal_id(principal_id);
         }
     }
 
     /// Authoritative account transition hook (login, account switch, logout, credential revocation).
     ///
-    /// Atomically advances `account_epoch` on BOTH [`HandoffManager`] and [`LocalSessionStreamHub`],
-    /// immediately aborting in-flight handoffs, actively cancelling/revoking any pending host-side
-    /// handoff grants (`Board A F7`), and closing active binary streams (`P1 #8`).
+    /// Serialized under `account_transition_mu`, atomically advances `(principal, account_epoch)`
+    /// on BOTH [`HandoffManager`] and [`LocalSessionStreamHub`], immediately aborting in-flight
+    /// handoffs, actively cancelling/revoking any pending host-side handoff grants (`Board A F7`),
+    /// and closing active binary streams (`P1 #8`, `R8-A2`).
     pub fn on_account_transition(&self, new_principal_id: &str, reason: &str) -> u64 {
-        let cur_epoch = self
-            .handoff
-            .current_auth()
-            .account_epoch
-            .max(self.session_stream.account_epoch());
-        let next_epoch = cur_epoch.saturating_add(1);
-        let now_ms = handoff_now_unix_ms();
-        let disposed_pending = self
-            .handoff
-            .set_active_account(new_principal_id, next_epoch, now_ms);
-        self.session_stream
-            .set_active_principal_id(new_principal_id);
-        self.session_stream.set_account_epoch(next_epoch);
+        let (next_epoch, should_start_worker) = {
+            let _transition_guard = self
+                .account_transition_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur_epoch = self
+                .handoff
+                .current_auth()
+                .account_epoch
+                .max(self.session_stream.account_epoch());
+            let next_epoch = cur_epoch.saturating_add(1);
+            let now_ms = handoff_now_unix_ms();
+            let disposed_pending = self
+                .handoff
+                .set_active_account(new_principal_id, next_epoch, now_ms);
+            self.session_stream
+                .set_active_account(new_principal_id, next_epoch);
+            #[cfg(feature = "ssh-server")]
+            let start_worker = if !disposed_pending.is_empty()
+                || self.handoff.pending_cancellation_count() > 0
+            {
+                let reason_str = format!("account_epoch_changed:{reason}");
+                for item in &disposed_pending {
+                    self.handoff.enqueue_pending_cancellation(
+                        item.handoff_id,
+                        item.session_key,
+                        reason_str.clone(),
+                        now_ms,
+                    );
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "ssh-server"))]
+            let start_worker = {
+                let _ = disposed_pending;
+                false
+            };
+            (next_epoch, start_worker)
+        };
         #[cfg(feature = "ssh-server")]
-        if !disposed_pending.is_empty() || self.handoff.pending_cancellation_count() > 0 {
-            let reason_str = format!("account_epoch_changed:{reason}");
-            for item in &disposed_pending {
-                self.handoff.enqueue_pending_cancellation(
-                    item.handoff_id,
-                    item.session_key,
-                    reason_str.clone(),
-                    now_ms,
-                );
-            }
+        if should_start_worker {
             self.ensure_handoff_cancellation_retry_worker();
         }
         #[cfg(not(feature = "ssh-server"))]
-        let _ = disposed_pending;
+        let _ = should_start_worker;
         tracing::info!(
             account_epoch = next_epoch,
             principal = new_principal_id,
@@ -2255,18 +2284,29 @@ where
 {
     session_stream.remove_prepared_handoff_binding(item.handoff_id);
     let live_obligation = handoff.pending_cancellation_for(item.handoff_id);
-    let same_epoch = session_stream.account_epoch() == item.originating_account_epoch
-        && handoff.current_auth().account_epoch == item.originating_account_epoch;
+    let current_handoff_auth = handoff.current_auth();
+    let origin_pid = item.originating_principal_id.trim();
+    let lease_pid = lease.principal_id.trim();
+    let same_account = !origin_pid.is_empty()
+        && session_stream.account_epoch() == item.originating_account_epoch
+        && current_handoff_auth.account_epoch == item.originating_account_epoch
+        && current_handoff_auth.principal_id == origin_pid
+        && session_stream.active_principal_id() == origin_pid
+        && (lease_pid.is_empty() || lease_pid == origin_pid);
     let obligation_unchanged_non_revoking = !item.revoke_if_committed
         && !handoff.is_handoff_disposed_by_account_transition(item.handoff_id, now_ms)
         && live_obligation.as_ref().is_some_and(|live| {
-            !live.revoke_if_committed && live.obligation_gen == item.obligation_gen
+            !live.revoke_if_committed
+                && live.obligation_gen == item.obligation_gen
+                && live.originating_account_epoch == item.originating_account_epoch
+                && live.originating_principal_id == item.originating_principal_id
         });
 
-    if same_epoch
+    if same_account
         && obligation_unchanged_non_revoking
-        && session_stream.record_local_writer_lease_if_epoch(
+        && session_stream.record_local_writer_lease_if_account_matches(
             item.originating_account_epoch,
+            origin_pid,
             item.session_key.session_id,
             item.session_key.host_incarnation,
             lease.clone(),
@@ -2278,10 +2318,12 @@ where
         return true;
     }
 
-    let revoke_principal = if lease.principal_id.trim().is_empty() {
-        handoff.current_auth().principal_id
+    let revoke_principal = if !lease_pid.is_empty() {
+        lease_pid.to_string()
+    } else if !origin_pid.is_empty() {
+        origin_pid.to_string()
     } else {
-        lease.principal_id.clone()
+        current_handoff_auth.principal_id
     };
     revoke_on_host(item.session_key, lease, revoke_principal).await
 }
@@ -3899,6 +3941,7 @@ mod tests {
             safe_browser,
             handoff,
             session_stream,
+            account_transition_mu: std::sync::Mutex::new(()),
         })
     }
 
@@ -7421,6 +7464,121 @@ mod tests {
                 .lookup_local_writer_lease(epoch_2, skey.session_id, skey.host_incarnation, 2)
                 .is_none(),
             "epoch 2 lease cache must remain unpolluted after host-confirmed revocation"
+        );
+    }
+
+    #[cfg(feature = "ssh-server")]
+    #[tokio::test]
+    async fn concurrent_account_transitions_serialize_epochs_and_fence_principal_changes() {
+        use meshharbor_node_core::session::{OpaqueRevocableToken, WriterLease};
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        let base_epoch = hub.on_account_transition("acct-init", "init");
+
+        // 1. Fire 16 concurrent transitions from parallel OS threads: every call MUST get a
+        //    strictly unique monotonic epoch, and final `(epoch, principal)` MUST agree across
+        //    BOTH `handoff` and `session_stream` (`R8-A2`).
+        let mut handles = Vec::new();
+        for i in 0..16usize {
+            let hub_c = Arc::clone(&hub);
+            handles.push(std::thread::spawn(move || {
+                hub_c.on_account_transition(&format!("acct-race-{i}"), "concurrent_switch")
+            }));
+        }
+        let mut epochs = HashSet::new();
+        for h in handles {
+            epochs.insert(h.join().unwrap());
+        }
+        assert_eq!(epochs.len(), 16, "concurrent transitions MUST never share an epoch");
+        let max_epoch = *epochs.iter().max().unwrap();
+        assert_eq!(max_epoch, base_epoch + 16);
+        assert_eq!(hub.handoff.current_auth().account_epoch, max_epoch);
+        assert_eq!(hub.session_stream.account_epoch(), max_epoch);
+        assert_eq!(
+            hub.handoff.current_auth().principal_id,
+            hub.session_stream.active_principal_id(),
+            "final principal MUST stay synchronized across handoff and session_stream"
+        );
+
+        // 2. Defense-in-depth principal fence even if an epoch unexpectedly matched:
+        //    an obligation created by `acct-alice` at epoch E MUST upgrade to `revoke_if_committed = true`
+        //    and refuse lease adoption when `acct-bob` becomes active even at the same epoch E!
+        let epoch_a = hub.on_account_transition("acct-alice", "login_alice");
+        let skey = SessionKey {
+            agent_id: meshharbor_id::ObjectId::new(),
+            session_id: Uuid::new_v4(),
+            host_incarnation: Uuid::new_v4(),
+        };
+        let now = handoff_now_unix_ms();
+        let caller_alice = LocalCallerAuth {
+            principal_id: "acct-alice".into(),
+            account_epoch: epoch_a,
+        };
+        let tx = hub
+            .handoff
+            .create_handoff(&caller_alice, skey, 1, now)
+            .unwrap();
+        let _ = hub.handoff.enqueue_pending_cancellation_with_mode(
+            tx.handoff_id,
+            skey,
+            "client_abort",
+            false,
+            now + 10,
+        );
+        let stale_snapshot = hub.handoff.pending_cancellation_for(tx.handoff_id).unwrap();
+        assert_eq!(stale_snapshot.originating_principal_id, "acct-alice");
+        assert!(!stale_snapshot.revoke_if_committed);
+
+        // Force a same-epoch principal change to prove defense-in-depth principal fencing.
+        let _ = hub.handoff.set_active_account("acct-bob", epoch_a, now + 20);
+        hub.session_stream.set_active_account("acct-bob", epoch_a);
+
+        let upgraded = hub.handoff.pending_cancellation_for(tx.handoff_id).unwrap();
+        assert!(
+            upgraded.revoke_if_committed,
+            "principal change MUST upgrade prior-principal obligation even at matching epoch"
+        );
+        assert!(upgraded.obligation_gen > stale_snapshot.obligation_gen);
+
+        let alice_lease = WriterLease {
+            writer_id: Uuid::new_v4(),
+            writer_gen: 7,
+            binding_gen: 3,
+            binding_id: Uuid::new_v4(),
+            principal_id: "acct-alice".into(),
+            device_label: Some("alice-cli".into()),
+            input_stream_id: Uuid::new_v4(),
+            capability_token: OpaqueRevocableToken::new("tok-alice"),
+        };
+        let revoke_calls = Arc::new(AtomicUsize::new(0));
+        let ok = apply_cancellation_already_committed(
+            &hub.handoff,
+            &hub.session_stream,
+            &stale_snapshot,
+            alice_lease,
+            128,
+            now + 30,
+            {
+                let calls = Arc::clone(&revoke_calls);
+                move |_skey, lease_arg, pid_arg| async move {
+                    assert_eq!(pid_arg, "acct-alice");
+                    assert_eq!(lease_arg.writer_gen, 7);
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    true
+                }
+            },
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            hub.session_stream
+                .lookup_local_writer_lease(epoch_a, skey.session_id, skey.host_incarnation, 7)
+                .is_none(),
+            "acct-alice lease MUST NEVER enter acct-bob lease cache even if epoch matched"
         );
     }
 }

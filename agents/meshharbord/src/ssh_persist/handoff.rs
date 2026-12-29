@@ -110,6 +110,10 @@ pub struct PendingHandoffCancellation {
     /// Account epoch that created this handoff transaction; cancellation retries MUST fence
     /// `AlreadyCommitted` lease adoption strictly against this epoch (`R7-A2`, `Board C #2`).
     pub originating_account_epoch: u64,
+    /// Authenticated local principal that created this handoff transaction; cancellation
+    /// retries MUST fence `AlreadyCommitted` lease adoption and transition upgrades against
+    /// BOTH `(originating_account_epoch, originating_principal_id)` (`R8-A2`).
+    pub originating_principal_id: String,
     /// Monotonic obligation revision incremented on creation and on every strength upgrade
     /// (e.g. `revoke_if_committed: false -> true` on account transition — `R7-A2`, `Board C #2`).
     pub obligation_gen: u64,
@@ -226,10 +230,14 @@ impl HandoffManager {
         let mut disposed = Vec::new();
         let mut upgraded_existing_obligation = false;
         if changed {
+            let current_principal_snapshot = guard.current_principal_id.clone();
             let prior_ids: Vec<Uuid> = guard
                 .records
                 .iter()
-                .filter(|(_, tx)| tx.account_epoch != account_epoch)
+                .filter(|(_, tx)| {
+                    tx.account_epoch != account_epoch
+                        || tx.principal_id != current_principal_snapshot
+                })
                 .map(|(&id, _)| id)
                 .collect();
             for id in &prior_ids {
@@ -238,6 +246,7 @@ impl HandoffManager {
                 guard.committed_leases.remove(id);
                 let disposed_entry = if let Some(tx) = guard.records.get_mut(id) {
                     let tx_origin_epoch = tx.account_epoch;
+                    let tx_origin_principal = tx.principal_id.clone();
                     let recipient_binding_id = match tx.state {
                         HandoffState::Prepared {
                             recipient_binding_id,
@@ -262,6 +271,7 @@ impl HandoffManager {
                                 recipient_binding_id,
                             },
                             tx_origin_epoch,
+                            tx_origin_principal,
                         ))
                     } else {
                         None
@@ -269,7 +279,7 @@ impl HandoffManager {
                 } else {
                     None
                 };
-                if let Some((entry, tx_origin_epoch)) = disposed_entry {
+                if let Some((entry, tx_origin_epoch, tx_origin_principal)) = disposed_entry {
                     guard.disposed_handoffs.insert(
                         *id,
                         now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
@@ -289,6 +299,7 @@ impl HandoffManager {
                             reason: "account_epoch_changed".to_string(),
                             revoke_if_committed: true,
                             originating_account_epoch: tx_origin_epoch,
+                            originating_principal_id: tx_origin_principal,
                             obligation_gen: next_gen,
                             queued_at_unix_ms: now_ms,
                             attempts: 0,
@@ -297,13 +308,15 @@ impl HandoffManager {
                 }
             }
             // Upgrade ANY pre-existing non-revoking cancellation obligation from a prior epoch
-            // (e.g. from `/abort` or recipient disconnect retry) to `revoke_if_committed = true`
-            // with a strictly incremented `obligation_gen` (`R7-A2`, `Board C #2`)!
+            // OR prior principal (even if an epoch somehow matched) to `revoke_if_committed = true`
+            // with a strictly incremented `obligation_gen` (`R7-A2`, `R8-A2`, `Board C #2`)!
             let upgrade_ids: Vec<Uuid> = guard
                 .pending_handoff_cancellations
                 .iter()
                 .filter(|(_, item)| {
-                    item.originating_account_epoch != account_epoch && !item.revoke_if_committed
+                    (item.originating_account_epoch != account_epoch
+                        || item.originating_principal_id != current_principal_snapshot)
+                        && !item.revoke_if_committed
                 })
                 .map(|(&id, _)| id)
                 .collect();
@@ -320,16 +333,16 @@ impl HandoffManager {
                     upgraded_existing_obligation = true;
                 }
             }
-            // Prune any orphaned auxiliary entries belonging to prior epochs (`Board A P2-E`).
+            // Prune any orphaned auxiliary entries belonging to prior epochs or principals (`Board A P2-E`, `R8-A2`).
             let drop_committed: Vec<Uuid> = guard
                 .committed_leases
                 .keys()
                 .copied()
                 .filter(|id| {
-                    !guard
-                        .records
-                        .get(id)
-                        .is_some_and(|tx| tx.account_epoch == account_epoch)
+                    !guard.records.get(id).is_some_and(|tx| {
+                        tx.account_epoch == account_epoch
+                            && tx.principal_id == current_principal_snapshot
+                    })
                 })
                 .collect();
             for id in drop_committed {
@@ -340,10 +353,10 @@ impl HandoffManager {
                 .keys()
                 .copied()
                 .filter(|id| {
-                    !guard
-                        .records
-                        .get(id)
-                        .is_some_and(|tx| tx.account_epoch == account_epoch)
+                    !guard.records.get(id).is_some_and(|tx| {
+                        tx.account_epoch == account_epoch
+                            && tx.principal_id == current_principal_snapshot
+                    })
                 })
                 .collect();
             for id in drop_pending {
@@ -381,14 +394,15 @@ impl HandoffManager {
                     now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
                 );
             }
-            let originating_account_epoch = if let Some(tx) = guard.records.get_mut(&handoff_id) {
-                tx.status_retention_until_unix_ms = tx
-                    .status_retention_until_unix_ms
-                    .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
-                tx.account_epoch
-            } else {
-                guard.current_account_epoch
-            };
+            let (originating_account_epoch, originating_principal_id) =
+                if let Some(tx) = guard.records.get_mut(&handoff_id) {
+                    tx.status_retention_until_unix_ms = tx
+                        .status_retention_until_unix_ms
+                        .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+                    (tx.account_epoch, tx.principal_id.clone())
+                } else {
+                    (guard.current_account_epoch, guard.current_principal_id.clone())
+                };
             let needs_new_gen = match guard.pending_handoff_cancellations.get(&handoff_id) {
                 None => true,
                 Some(existing) => !existing.revoke_if_committed && revoke_if_committed,
@@ -419,6 +433,7 @@ impl HandoffManager {
                     reason: reason_str,
                     revoke_if_committed,
                     originating_account_epoch,
+                    originating_principal_id,
                     obligation_gen: allocated_gen.unwrap_or(1),
                     queued_at_unix_ms: now_ms,
                     attempts: 0,
@@ -1100,10 +1115,10 @@ impl HandoffManager {
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.disposed_handoffs.contains_key(&handoff_id)
-            || guard
-                .records
-                .get(&handoff_id)
-                .is_some_and(|tx| tx.account_epoch != guard.current_account_epoch)
+            || guard.records.get(&handoff_id).is_some_and(|tx| {
+                tx.account_epoch != guard.current_account_epoch
+                    || tx.principal_id != guard.current_principal_id
+            })
         {
             return;
         }

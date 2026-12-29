@@ -239,6 +239,7 @@ pub struct StreamOwnedOutboundGrant {
     local_agent_id: meshharbor_id::ObjectId,
     grant_id: String,
     pkcs8_der: Zeroizing<Vec<u8>>,
+    expires_at_ms: u64,
 }
 
 impl StreamOwnedOutboundGrant {
@@ -272,6 +273,38 @@ impl StreamOwnedOutboundGrant {
             self.tenant_id,
             stream_id,
             session_id,
+            &nonce,
+        )
+        .map_err(|e| ("remote_grant_signing_failed", e))
+    }
+
+    /// Sign a standard unexpired `"stream"` admission proof for mixed-revision migration
+    /// toward peers that have not advertised post-expiry migration proof support (`Board C P1-2`).
+    pub fn sign_unexpired_stream_proof(
+        &self,
+        hub: &LocalSessionStreamHub,
+        now_ms: u64,
+    ) -> Result<RemoteSessionGrantProof, (&'static str, String)> {
+        if hub.account_epoch() != self.expected_account_epoch {
+            return Err((
+                "account_epoch_changed",
+                "account epoch changed before signing legacy stream proof".to_string(),
+            ));
+        }
+        if now_ms >= self.expires_at_ms {
+            return Err((
+                "remote_session_grant_required",
+                "legacy target requires an unexpired admission grant for stream migration"
+                    .to_string(),
+            ));
+        }
+        let nonce = Uuid::new_v4().simple().to_string();
+        sign_remote_session_grant_proof(
+            self.pkcs8_der.as_slice(),
+            &self.grant_id,
+            self.local_agent_id,
+            self.tenant_id,
+            "stream",
             &nonce,
         )
         .map_err(|e| ("remote_grant_signing_failed", e))
@@ -527,6 +560,7 @@ struct PreparedHandoffBinding {
 #[derive(Debug)]
 struct EpochFencedLeaseCache {
     epoch: u64,
+    principal_id: String,
     leases: HashMap<(Uuid, Uuid), WriterLease>,
     prepared_handoff_bindings: Vec<PreparedHandoffBinding>,
 }
@@ -608,6 +642,7 @@ impl LocalSessionStreamHub {
             staged_events: Mutex::new(HashMap::new()),
             lease_cache: Mutex::new(EpochFencedLeaseCache {
                 epoch: initial_account_epoch,
+                principal_id: String::new(),
                 leases: HashMap::new(),
                 prepared_handoff_bindings: Vec::new(),
             }),
@@ -683,10 +718,13 @@ impl LocalSessionStreamHub {
     }
 
     pub fn set_active_principal_id(&self, principal_id: &str) {
+        let cleaned = principal_id.trim().to_string();
+        let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.principal_id = cleaned.clone();
         *self
             .active_principal_id
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = principal_id.trim().to_string();
+            .unwrap_or_else(|e| e.into_inner()) = cleaned;
     }
 
     pub fn active_principal_id(&self) -> String {
@@ -1416,6 +1454,7 @@ impl LocalSessionStreamHub {
             local_agent_id: local_agent_oid,
             grant_id: grant.grant_id,
             pkcs8_der: grant.pkcs8_der,
+            expires_at_ms: grant.expires_at_ms,
         };
         Ok((proof, owned))
     }
@@ -1699,12 +1738,26 @@ impl LocalSessionStreamHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = active.get_mut(&auth.stream_id) {
-            if existing.auth != auth {
+            if existing.auth.session_id != auth.session_id
+                || existing.auth.tenant_id != auth.tenant_id
+                || existing.auth.peer_agent_id != auth.peer_agent_id
+                || existing.auth.principal_id != auth.principal_id
+            {
                 return Err((
                     "remote_stream_id_conflict",
                     "active stream_id is already registered to a different remote stream"
                         .to_string(),
                 ));
+            }
+            // Same verified `(stream_id, session_id, tenant_id, peer_agent_id, principal_id)`
+            // reopening/migrating with a freshly verified unexpired admission grant (e.g.
+            // mixed-revision legacy make-before-break migration): refresh bound grant metadata
+            // and increment `active_holders` cleanly (`Board C P1-2`).
+            existing.auth.grant_id = auth.grant_id;
+            existing.auth.public_key = auth.public_key;
+            existing.auth_rev_seq = existing.auth_rev_seq.max(auth_rev_seq);
+            if existing.session_grant_id.is_none() {
+                existing.session_grant_id = session_grant_id;
             }
             existing.active_holders = existing.active_holders.saturating_add(1);
             return Ok(());
@@ -2062,6 +2115,42 @@ impl LocalSessionStreamHub {
         self.account_epoch.load(Ordering::Acquire)
     }
 
+    pub fn subscribe_account_epoch(&self) -> watch::Receiver<u64> {
+        self.epoch_tx.subscribe()
+    }
+
+    /// Atomically advance local `(principal_id, account_epoch)` under one lock, fencing the
+    /// lease cache against BOTH epoch and principal, disconnecting all live streams from prior
+    /// epochs, and purging cached leases, prepared bindings, and outbound grants (`Board A F7`, `R8-A2`).
+    pub fn set_active_account(&self, principal_id: &str, new_epoch: u64) {
+        let cleaned = principal_id.trim().to_string();
+        {
+            let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.epoch = new_epoch;
+            cache.principal_id = cleaned.clone();
+            cache.leases.clear();
+            cache.prepared_handoff_bindings.clear();
+            *self
+                .active_principal_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = cleaned;
+            self.account_epoch.store(new_epoch, Ordering::Release);
+        }
+        self.remote_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.prepared_outbound_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.outbound_session_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let _ = self.epoch_tx.send_replace(new_epoch);
+    }
+
     /// Advance local account epoch (e.g. account switch / logout), atomically fencing
     /// the lease cache, disconnecting all live streams from prior epochs, and purging
     /// cached leases & prepared handoff bindings (`Board A F7`).
@@ -2085,7 +2174,7 @@ impl LocalSessionStreamHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        let _ = self.epoch_tx.send(new_epoch);
+        let _ = self.epoch_tx.send_replace(new_epoch);
     }
 
     pub fn active_stream_count(&self) -> usize {
@@ -2107,6 +2196,34 @@ impl LocalSessionStreamHub {
         if let Some(cb) = hook {
             cb(signal);
         }
+    }
+
+    /// Atomically record a `WriterLease` ONLY IF BOTH the active account epoch AND active
+    /// principal still equal `(captured_epoch, captured_principal_id)` under the lease-cache
+    /// lock (`R8-A2`).
+    pub fn record_local_writer_lease_if_account_matches(
+        &self,
+        captured_epoch: u64,
+        captured_principal_id: &str,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+        lease: WriterLease,
+    ) -> bool {
+        let expected_pid = captured_principal_id.trim();
+        if expected_pid.is_empty() {
+            return false;
+        }
+        let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.epoch != captured_epoch
+            || self.account_epoch.load(Ordering::Acquire) != captured_epoch
+            || cache.principal_id != expected_pid
+        {
+            return false;
+        }
+        cache
+            .leases
+            .insert((session_id, host_incarnation), lease);
+        true
     }
 
     /// Atomically record a `WriterLease` ONLY IF the active account epoch still equals

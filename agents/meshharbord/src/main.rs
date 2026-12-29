@@ -6703,6 +6703,7 @@ async fn run_cmd(
             safe_browser: safe_browser_mgr,
             handoff: handoff_mgr,
             session_stream: session_stream_hub,
+            account_transition_mu: std::sync::Mutex::new(()),
         });
         local_hub.sync_initial_account(&cfg.agent_id);
         meshharbord::vpn::set_primary_vpn_manager(vpn_mgr.clone());

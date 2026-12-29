@@ -121,8 +121,9 @@ pub enum SessionQuicRpcRequest {
         resume_lease: Option<QuicResumeLease>,
         /// True when opening a make-before-break replacement QUIC stream for an already-established
         /// `(stream_id, session_id)` so target authorization verifies against `ActiveRemoteStreamAuth`
-        /// past the 60s initial admission grant TTL (`Board A R7-A3`).
-        #[serde(default)]
+        /// past the 60s initial admission grant TTL (`Board A R7-A3`, `Board C P1-2`).
+        /// Omitted on the wire when `false` to preserve exact compatibility with legacy peers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_migration: bool,
         /// Highest `output_generation` observed by the viewer before migration (`R4-A1`).
         #[serde(default)]
@@ -161,6 +162,11 @@ pub const fn default_outer_mtu_for_carrier(carrier: SessionCarrierKind) -> u16 {
         SessionCarrierKind::DerpWssTcp => 1380,
     }
 }
+
+/// Header flag bit set on remote QUIC `SessionStreamFrameKind::Ready` frames by targets
+/// that accept domain-separated post-expiry stream migration proofs (`is_migration: true`),
+/// allowing safe mixed-revision rolling upgrades (`Board C P1-2`).
+pub const READY_FRAME_FLAG_STREAM_MIGRATION_PROOF: u8 = 0x01;
 
 /// Process-wide pointer to the primary overlay tenant's live [`SessionCarrierHub`].
 static PRIMARY_CARRIER_HUB: RwLock<Option<Arc<SessionCarrierHub>>> = RwLock::new(None);
@@ -348,7 +354,7 @@ impl SessionCarrierHub {
                 cur.last_migration_reason = Some(format!("{reason:?}"));
                 cur.clone()
             };
-            let _ = self.migration_tx.send(next_applied);
+            let _ = self.migration_tx.send_replace(next_applied);
             tracing::info!(
                 ?from,
                 ?to,
@@ -558,8 +564,8 @@ mod overlay_wired {
     use tunnel_core::stream_v2_transport::DemuxPumpGuard;
 
     /// Pre-QUIC cert-fingerprint probe magic (MSB=0, bit-6=0 -> disjoint from all RFC 9000 packets).
-    const MAGIC_CERT_HELLO: &[u8; 6] = b"\x00MHSQ\x01";
-    const MAGIC_CERT_REPLY: &[u8; 6] = b"\x00MHSQ\x02";
+    pub(super) const MAGIC_CERT_HELLO: &[u8; 6] = b"\x00MHSQ\x01";
+    pub(super) const MAGIC_CERT_REPLY: &[u8; 6] = b"\x00MHSQ\x02";
     const MAX_QUIC_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
     const MAX_RETAINED_MIGRATION_INPUT_BYTES: usize = 2 * 1024 * 1024;
     /// Maximum raw input payload bytes carried in a single binary migration replay frame
@@ -1536,6 +1542,7 @@ mod overlay_wired {
             let mut unconfirmed_input = UnconfirmedInputBuffer::new();
             let mut last_output_generation: u64 = 1;
             let mut last_barrier_seq: u64 = 0;
+            let mut target_supports_stream_migration_proof = false;
             let mut migration_retry = MigrationRetryState::default();
             // Backpressured WS Input frame awaiting 2 MiB retention headroom (`Board A F6`):
             // while `Some`, pauses `ws.next()` until `InputAck` trims `unconfirmed_input`!
@@ -1552,23 +1559,76 @@ mod overlay_wired {
                     }
                 };
 
-            // Single unified make-before-break migration attempt (`Board A F6`, `R4-A1`, `R4-A2`, `R5-A1`):
-            // sends a tiny JSON `Stream` header with a fresh signed grant proof, awaits `Ready` +
-            // `LeaseGrant`, replays all unconfirmed slices as bounded `<= 32 KiB` binary
-            // `SessionStreamFrameKind::Input` frames (ZERO JSON bloat!), and returns `Err(reason)`
-            // on ANY failure so the caller ALWAYS reschedules retry rather than silently swallowing it!
+            // Aborts a spawned QUIC reader task immediately if a migration future or
+            // `MigratedCutover` is dropped early (e.g. on account transition — `R8-A3`)!
+            struct CancelReaderOnDrop(Option<tokio::task::JoinHandle<()>>);
+            impl CancelReaderOnDrop {
+                fn disarm(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+                    self.0.take()
+                }
+            }
+            impl Drop for CancelReaderOnDrop {
+                fn drop(&mut self) {
+                    if let Some(h) = self.0.take() {
+                        h.abort();
+                    }
+                }
+            }
+
+            // Single unified make-before-break migration attempt (`Board A F6`, `R4-A1`, `R4-A2`, `R5-A1`, `R8-A3`, `Board C P1-2`):
+            // negotiates proof format against the target's advertised `READY_FRAME_FLAG_STREAM_MIGRATION_PROOF`
+            // capability, awaits `Ready` + `LeaseGrant`, replays all unconfirmed slices as bounded
+            // `<= 32 KiB` binary `SessionStreamFrameKind::Input` frames (ZERO JSON bloat!), and
+            // re-verifies `hub.account_epoch() == expected_epoch` before every replay write!
             struct MigratedCutover {
                 new_peer_lease: PeerStreamLease,
                 new_send: SessionQuicSendStream,
                 new_rx: mpsc::Receiver<Result<Option<Vec<u8>>, String>>,
-                new_reader: tokio::task::JoinHandle<()>,
+                new_reader: CancelReaderOnDrop,
                 promoted_frames: Vec<Vec<u8>>,
+                target_supports_stream_migration_proof: bool,
             }
 
+            enum MigrationAttemptResult {
+                AccountChanged,
+                Finished(Result<MigratedCutover, String>),
+            }
+
+            async fn run_cancellable_migration(
+                epoch_rx: &mut watch::Receiver<u64>,
+                expected_epoch: u64,
+                fut: impl std::future::Future<Output = Result<MigratedCutover, String>>,
+            ) -> MigrationAttemptResult {
+                if *epoch_rx.borrow() != expected_epoch {
+                    return MigrationAttemptResult::AccountChanged;
+                }
+                tokio::pin!(fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = epoch_rx.changed() => {
+                            if changed.is_err() || *epoch_rx.borrow() != expected_epoch {
+                                return MigrationAttemptResult::AccountChanged;
+                            }
+                        }
+                        res = &mut fut => {
+                            if *epoch_rx.borrow() != expected_epoch {
+                                return MigrationAttemptResult::AccountChanged;
+                            }
+                            return MigrationAttemptResult::Finished(res);
+                        }
+                    }
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
             async fn attempt_stream_migration(
                 dialer: &OverlaySessionDialer,
                 hub: &LocalSessionStreamHub,
                 stream_outbound_grant: &StreamOwnedOutboundGrant,
+                expected_epoch: u64,
+                caller_principal: &str,
+                target_supports_migration_proof: bool,
                 hello: &SessionStreamHello,
                 hello_frame: &SessionStreamFrame,
                 hello_wire: &[u8],
@@ -1584,10 +1644,37 @@ mod overlay_wired {
                 ),
                 observe_remote_frame_fencing: &impl Fn(&SessionStreamFrame, &mut u64, &mut u64),
             ) -> Result<MigratedCutover, String> {
-                let mig_proof = stream_outbound_grant
-                    .sign_migration_proof(hub, hello_frame.stream_id, hello.session_id)
-                    .map_err(|(code, detail)| format!("{code}: {detail}"))?;
+                if hub.account_epoch() != expected_epoch {
+                    return Err("account_epoch_changed: migration aborted before signing proof".into());
+                }
+                let (mig_proof, use_migration_proof_mode) = if target_supports_migration_proof {
+                    let p = stream_outbound_grant
+                        .sign_migration_proof(hub, hello_frame.stream_id, hello.session_id)
+                        .map_err(|(code, detail)| format!("{code}: {detail}"))?;
+                    (p, true)
+                } else {
+                    // Mixed-revision compatibility with legacy targets (`Board C P1-2`):
+                    // use standard unexpired `"stream"` admission proof and omit `is_migration`!
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let p = hub
+                        .acquire_and_sign_remote_grant_proof(
+                            expected_epoch,
+                            caller_principal,
+                            &hello.agent_id,
+                            "stream",
+                            None,
+                        )
+                        .or_else(|_| stream_outbound_grant.sign_unexpired_stream_proof(hub, now_ms))
+                        .map_err(|(code, detail)| format!("{code}: {detail}"))?;
+                    (p, false)
+                };
                 let new_peer_lease = dialer.get_or_dial_peer(&hello.agent_id).await?;
+                if hub.account_epoch() != expected_epoch {
+                    return Err("account_epoch_changed: migration aborted after peer dial".into());
+                }
                 let new_io = SessionStreamClass::Input
                     .open_bi(new_peer_lease.conn())
                     .await
@@ -1599,19 +1686,25 @@ mod overlay_wired {
                     grant_sig_b64: mig_proof.grant_sig_b64,
                     grant_nonce: mig_proof.grant_nonce,
                     resume_lease: *tracked_lease,
-                    is_migration: true,
+                    is_migration: use_migration_proof_mode,
                     last_output_generation: *last_output_generation,
                     last_barrier_seq: *last_barrier_seq,
                 };
                 let hdr_bytes = serde_json::to_vec(&mig_hdr)
                     .map_err(|e| format!("encode migration stream header failed: {e}"))?;
+                if hub.account_epoch() != expected_epoch {
+                    let _ = new_send.finish();
+                    return Err("account_epoch_changed: migration aborted before header write".into());
+                }
                 write_quic_len_frame(&mut new_send, &hdr_bytes)
                     .await
                     .map_err(|e| format!("write migration stream header failed: {e}"))?;
 
-                let (mut new_rx, new_reader) = spawn_quic_reader(new_recv);
+                let (mut new_rx, new_reader_handle) = spawn_quic_reader(new_recv);
+                let new_reader = CancelReaderOnDrop(Some(new_reader_handle));
                 let mut promoted_frames: Vec<Vec<u8>> = Vec::new();
                 let mut ready_ok = false;
+                let mut negotiated_migration_proof = target_supports_migration_proof;
                 let mut got_lease_grant = tracked_lease.is_none();
                 let mut next_tracked_lease = *tracked_lease;
                 let mut next_output_generation = *last_output_generation;
@@ -1632,6 +1725,9 @@ mod overlay_wired {
                                 );
                                 match f.kind {
                                     SessionStreamFrameKind::Ready => {
+                                        negotiated_migration_proof = (f.flags
+                                            & READY_FRAME_FLAG_STREAM_MIGRATION_PROOF)
+                                            != 0;
                                         ready_ok = true;
                                         if got_lease_grant {
                                             break;
@@ -1699,7 +1795,6 @@ mod overlay_wired {
                 }
 
                 if !(ready_ok && got_lease_grant) {
-                    new_reader.abort();
                     let _ = new_send.finish();
                     return Err(handshake_err.unwrap_or_else(|| {
                         "replacement stream did not complete Ready + LeaseGrant".into()
@@ -1709,7 +1804,7 @@ mod overlay_wired {
                 // Advance/trim retained input against the target's authoritative post-reconnect
                 // `confirmed_input_offset`, then transmit EVERY unconfirmed slice as bounded
                 // `<= 32 KiB` binary `SessionStreamFrameKind::Input` frames (`R5-A1`) BEFORE
-                // retiring the old stream!
+                // retiring the old stream, fencing every write against account transitions (`R8-A3`)!
                 if let Some((same_writer, off)) = confirmed_from_grant {
                     if same_writer {
                         unconfirmed_input.advance_confirmed(off);
@@ -1725,11 +1820,21 @@ mod overlay_wired {
                     next_output_generation,
                 );
                 for rf in &replay_frames {
+                    if hub.account_epoch() != expected_epoch {
+                        let _ = new_send.finish();
+                        return Err(
+                            "account_epoch_changed: migration aborted before replaying input"
+                                .into(),
+                        );
+                    }
                     if let Err(e) = write_session_frame_quic(&mut new_send, rf).await {
-                        new_reader.abort();
                         let _ = new_send.finish();
                         return Err(format!("migration replay binary frame write failed: {e}"));
                     }
+                }
+                if hub.account_epoch() != expected_epoch {
+                    let _ = new_send.finish();
+                    return Err("account_epoch_changed: migration aborted before cutover".into());
                 }
                 *tracked_lease = next_tracked_lease;
                 *last_output_generation = next_output_generation;
@@ -1741,6 +1846,7 @@ mod overlay_wired {
                     new_rx,
                     new_reader,
                     promoted_frames,
+                    target_supports_stream_migration_proof: negotiated_migration_proof,
                 })
             }
 
@@ -1782,43 +1888,69 @@ mod overlay_wired {
                         if target_gen > peer_lease.migration_gen()
                             && let Some(ref stream_grant) = stream_outbound_grant
                         {
-                            match attempt_stream_migration(
-                                self,
-                                hub,
-                                stream_grant,
-                                hello,
-                                hello_frame,
-                                &hello_wire,
-                                &mut tracked_lease,
-                                &mut unconfirmed_input,
-                                &mut last_output_generation,
-                                &mut last_barrier_seq,
-                                &spawn_quic_reader,
-                                &observe_remote_frame_fencing,
+                            match run_cancellable_migration(
+                                &mut *epoch_rx,
+                                expected_epoch,
+                                attempt_stream_migration(
+                                    self,
+                                    hub,
+                                    stream_grant,
+                                    expected_epoch,
+                                    &caller_principal,
+                                    target_supports_stream_migration_proof,
+                                    hello,
+                                    hello_frame,
+                                    &hello_wire,
+                                    &mut tracked_lease,
+                                    &mut unconfirmed_input,
+                                    &mut last_output_generation,
+                                    &mut last_barrier_seq,
+                                    &spawn_quic_reader,
+                                    &observe_remote_frame_fencing,
+                                ),
                             )
                             .await
                             {
-                                Ok(cutover) => {
+                                MigrationAttemptResult::AccountChanged => {
+                                    stream_outbound_grant.take();
+                                    let _ = send.finish();
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                                MigrationAttemptResult::Finished(Ok(mut cutover)) => {
+                                    if *epoch_rx.borrow() != expected_epoch {
+                                        stream_outbound_grant.take();
+                                        let _ = cutover.new_send.finish();
+                                        let _ = send.finish();
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
                                     migration_retry.on_attempt_succeeded();
+                                    target_supports_stream_migration_proof =
+                                        cutover.target_supports_stream_migration_proof;
                                     let mut ws_ok = true;
                                     for raw in cutover.promoted_frames {
-                                        if ws.send(Message::Binary(raw.into())).await.is_err() {
+                                        if *epoch_rx.borrow() != expected_epoch
+                                            || ws.send(Message::Binary(raw.into())).await.is_err()
+                                        {
                                             ws_ok = false;
                                             break;
                                         }
                                     }
-                                    if !ws_ok {
-                                        cutover.new_reader.abort();
-                                        let mut ns = cutover.new_send;
-                                        let _ = ns.finish();
+                                    if !ws_ok || *epoch_rx.borrow() != expected_epoch {
+                                        let _ = cutover.new_send.finish();
+                                        let _ = send.finish();
+                                        let _ = ws.close(None).await;
                                         break;
                                     }
+                                    let Some(disarmed_reader) = cutover.new_reader.disarm() else {
+                                        let _ = cutover.new_send.finish();
+                                        break;
+                                    };
                                     let mut old_send =
                                         std::mem::replace(&mut send, cutover.new_send);
-                                    let old_reader = std::mem::replace(
-                                        &mut reader_handle,
-                                        cutover.new_reader,
-                                    );
+                                    let old_reader =
+                                        std::mem::replace(&mut reader_handle, disarmed_reader);
                                     quic_in_rx = cutover.new_rx;
                                     let old_peer_lease = std::mem::replace(
                                         &mut peer_lease,
@@ -1836,7 +1968,7 @@ mod overlay_wired {
                                     let _ = old_send.finish();
                                     drop(old_peer_lease);
                                 }
-                                Err(err) => {
+                                MigrationAttemptResult::Finished(Err(err)) => {
                                     tracing::warn!(
                                         target_gen,
                                         attempt = migration_retry.failed_attempts + 1,
@@ -1858,44 +1990,73 @@ mod overlay_wired {
                             if target_gen > peer_lease.migration_gen()
                                 && let Some(ref stream_grant) = stream_outbound_grant
                             {
-                                match attempt_stream_migration(
-                                    self,
-                                    hub,
-                                    stream_grant,
-                                    hello,
-                                    hello_frame,
-                                    &hello_wire,
-                                    &mut tracked_lease,
-                                    &mut unconfirmed_input,
-                                    &mut last_output_generation,
-                                    &mut last_barrier_seq,
-                                    &spawn_quic_reader,
-                                    &observe_remote_frame_fencing,
+                                match run_cancellable_migration(
+                                    &mut *epoch_rx,
+                                    expected_epoch,
+                                    attempt_stream_migration(
+                                        self,
+                                        hub,
+                                        stream_grant,
+                                        expected_epoch,
+                                        &caller_principal,
+                                        target_supports_stream_migration_proof,
+                                        hello,
+                                        hello_frame,
+                                        &hello_wire,
+                                        &mut tracked_lease,
+                                        &mut unconfirmed_input,
+                                        &mut last_output_generation,
+                                        &mut last_barrier_seq,
+                                        &spawn_quic_reader,
+                                        &observe_remote_frame_fencing,
+                                    ),
                                 )
                                 .await
                                 {
-                                    Ok(cutover) => {
+                                    MigrationAttemptResult::AccountChanged => {
+                                        stream_outbound_grant.take();
+                                        let _ = send.finish();
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
+                                    MigrationAttemptResult::Finished(Ok(mut cutover)) => {
+                                        if *epoch_rx.borrow() != expected_epoch {
+                                            stream_outbound_grant.take();
+                                            let _ = cutover.new_send.finish();
+                                            let _ = send.finish();
+                                            let _ = ws.close(None).await;
+                                            break;
+                                        }
                                         migration_retry.on_attempt_succeeded();
+                                        target_supports_stream_migration_proof =
+                                            cutover.target_supports_stream_migration_proof;
                                         let mut ws_ok = true;
                                         for raw in cutover.promoted_frames {
-                                            if ws.send(Message::Binary(raw.into())).await.is_err()
+                                            if *epoch_rx.borrow() != expected_epoch
+                                                || ws
+                                                    .send(Message::Binary(raw.into()))
+                                                    .await
+                                                    .is_err()
                                             {
                                                 ws_ok = false;
                                                 break;
                                             }
                                         }
-                                        if !ws_ok {
-                                            cutover.new_reader.abort();
-                                            let mut ns = cutover.new_send;
-                                            let _ = ns.finish();
+                                        if !ws_ok || *epoch_rx.borrow() != expected_epoch {
+                                            let _ = cutover.new_send.finish();
+                                            let _ = send.finish();
+                                            let _ = ws.close(None).await;
                                             break;
                                         }
+                                        let Some(disarmed_reader) = cutover.new_reader.disarm()
+                                        else {
+                                            let _ = cutover.new_send.finish();
+                                            break;
+                                        };
                                         let mut old_send =
                                             std::mem::replace(&mut send, cutover.new_send);
-                                        let old_reader = std::mem::replace(
-                                            &mut reader_handle,
-                                            cutover.new_reader,
-                                        );
+                                        let old_reader =
+                                            std::mem::replace(&mut reader_handle, disarmed_reader);
                                         quic_in_rx = cutover.new_rx;
                                         let old_peer_lease = std::mem::replace(
                                             &mut peer_lease,
@@ -1914,7 +2075,7 @@ mod overlay_wired {
                                         let _ = old_send.finish();
                                         drop(old_peer_lease);
                                     }
-                                    Err(err) => {
+                                    MigrationAttemptResult::Finished(Err(err)) => {
                                         tracing::warn!(
                                             target_gen,
                                             attempt = migration_retry.failed_attempts + 1,
@@ -1933,14 +2094,21 @@ mod overlay_wired {
                     }
                     maybe_remote = quic_in_rx.recv() => {
                         match maybe_remote {
-                            Some(Ok(Some(raw))) => {
+                            Some(Ok(Some(mut raw))) => {
                                 if let Ok(frame) = SessionStreamFrame::decode(&raw) {
                                     observe_remote_frame_fencing(
                                         &frame,
                                         &mut last_output_generation,
                                         &mut last_barrier_seq,
                                     );
-                                    if frame.kind == SessionStreamFrameKind::InputAck
+                                    if frame.kind == SessionStreamFrameKind::Ready {
+                                        target_supports_stream_migration_proof = (frame.flags
+                                            & READY_FRAME_FLAG_STREAM_MIGRATION_PROOF)
+                                            != 0;
+                                        if raw.len() >= 6 {
+                                            raw[5] &= !READY_FRAME_FLAG_STREAM_MIGRATION_PROOF;
+                                        }
+                                    } else if frame.kind == SessionStreamFrameKind::InputAck
                                         && let Ok((written_offset, _pty_ms, _sched_ms)) =
                                             frame.decode_input_ack()
                                     {
@@ -2374,7 +2542,11 @@ mod overlay_wired {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let is_stream_migration = is_migration || resume_lease.is_some();
+        // Only require the post-expiry domain-separated `"stream_migrate"` proof when the
+        // peer explicitly sets `is_migration: true` (`Board C P1-2`); legacy peers sending
+        // `resume_lease: Some(...)` with `is_migration: false` continue to authenticate via
+        // the standard unexpired `"stream"` admission grant path!
+        let is_stream_migration = is_migration;
         let mut _active_stream_auth_guard: Option<ActiveRemoteStreamAuthGuard> = None;
         let mut pending_stream_auth_reg: Option<(String, u64)> = None;
         let caller_principal = if is_stream_migration {
@@ -2821,13 +2993,14 @@ mod overlay_wired {
             granted_credit_bytes: flow.remaining_credit_bytes().min(u32::MAX as usize) as u32,
         })
         .unwrap_or_default();
-        let ready_frame = SessionStreamFrame::new(
+        let mut ready_frame = SessionStreamFrame::new(
             SessionStreamFrameKind::Ready,
             flow.account_epoch(),
             flow.stream_id(),
             flow.output_generation(),
             ready_payload,
         );
+        ready_frame.flags |= READY_FRAME_FLAG_STREAM_MIGRATION_PROOF;
         if write_session_frame_quic(&mut send, &ready_frame)
             .await
             .is_err()
@@ -3033,19 +3206,23 @@ mod overlay_wired {
         }
 
         let (quic_in_tx, mut quic_in_rx) = mpsc::channel::<Result<Option<Vec<u8>>, String>>(128);
+        let (quic_term_tx, mut quic_term_rx) = watch::channel(false);
         let quic_reader_handle = tokio::spawn(async move {
             loop {
                 match read_quic_len_frame(&mut recv).await {
                     Ok(Some(raw)) => {
                         if quic_in_tx.send(Ok(Some(raw))).await.is_err() {
+                            let _ = quic_term_tx.send_replace(true);
                             break;
                         }
                     }
                     Ok(None) => {
+                        let _ = quic_term_tx.send_replace(true);
                         let _ = quic_in_tx.send(Ok(None)).await;
                         break;
                     }
                     Err(e) => {
+                        let _ = quic_term_tx.send_replace(true);
                         let _ = quic_in_tx.send(Err(e)).await;
                         break;
                     }
@@ -3230,6 +3407,19 @@ mod overlay_wired {
                     _ = conn.closed(), if stalled_input.is_some() => {
                         break;
                     }
+                    _ = send.stopped(), if stalled_input.is_some() => {
+                        break;
+                    }
+                    _ = async {
+                        if *quic_term_rx.borrow() {
+                            return;
+                        }
+                        let _ = quic_term_rx.changed().await;
+                    }, if stalled_input.is_some() => {
+                        if *quic_term_rx.borrow() {
+                            break;
+                        }
+                    }
                     _ = async {
                         match exit_drain_deadline {
                             Some(dl) => tokio::time::sleep_until(dl).await,
@@ -3279,6 +3469,9 @@ mod overlay_wired {
                         break;
                     }
                     _ = retry_tick.tick() => {
+                        if stalled_input.is_some() && *quic_term_rx.borrow() {
+                            break;
+                        }
                         if let Some(ref lease) = active_lease && !quiescence_pending {
                             if let Some(stalled) = stalled_input.take() {
                                 match input_queue.enqueue(stalled.payload.clone(), stalled.recv_at) {
@@ -3623,6 +3816,9 @@ mod overlay_wired {
                                         } => {
                                             input_queue.on_retryable_reject(written_offset, false);
                                         }
+                                    }
+                                    if stalled_input.is_some() && *quic_term_rx.borrow() {
+                                        break;
                                     }
                                     if let Some(ref lease) = active_lease && !quiescence_pending {
                                         if let Some(stalled) = stalled_input.take() {
@@ -6890,6 +7086,1683 @@ mod tests {
         drop(rt_b);
         crate::ssh_persist::remove_test_session_entry_for_stream(&sid);
         broker.release_session(sid_uuid);
+        primary.session_stream.set_local_tenant_id(prev_tenant);
+        primary.session_stream.set_local_agent_id(prev_agent);
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "ssh-server",
+        any(feature = "overlay-l3", feature = "overlay-netstack")
+    ))]
+    fn spawn_custom_test_quic_server<F, Fut>(
+        demux: Arc<tunnel_core::overlay::service_udp_demux::ServiceUdpDemux>,
+        on_stream: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(
+                tunnel_core::session_carrier::SessionQuicSendStream,
+                tunnel_core::session_carrier::SessionQuicRecvStream,
+            ) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use bytes::Bytes;
+        use std::collections::HashMap;
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use tokio::sync::mpsc;
+        use tunnel_core::overlay::service_udp_demux::{DemuxIngressDatagram, SESSION_QUIC_UDP_PORT};
+        use tunnel_core::session_carrier::DemuxQuicSessionEndpoint;
+
+        let on_stream = Arc::new(on_stream);
+        let mut ingress_rx = demux
+            .register_service(SESSION_QUIC_UDP_PORT, 256)
+            .expect("register mock QUIC server port");
+        tokio::spawn(async move {
+            struct MockPeer {
+                tx: mpsc::Sender<DemuxIngressDatagram>,
+                cert_fp: String,
+                _ep: tunnel_core::session_carrier::SessionQuicEndpoint,
+                _pump: Box<dyn std::any::Any + Send>,
+            }
+            let mut peers: HashMap<(meshharbor_id::ObjectId, meshharbor_id::ObjectId, u64, u16), MockPeer> =
+                HashMap::new();
+            let local_pseudo = SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                SESSION_QUIC_UDP_PORT,
+            ));
+            let plan = SessionCarrierHub::new(SessionCarrierKind::DirectUdp).current_transport_plan();
+            while let Some(dgram) = ingress_rx.recv().await {
+                let key = (
+                    dgram.binding.tenant_id,
+                    dgram.binding.peer_agent_id,
+                    dgram.binding.overlay_peer_epoch,
+                    dgram.remote_port,
+                );
+                if !peers.contains_key(&key) {
+                    let (tx, rx) = mpsc::channel(128);
+                    let peer_pseudo = SocketAddr::V4(SocketAddrV4::new(
+                        Ipv4Addr::LOCALHOST,
+                        dgram.remote_port.max(1),
+                    ));
+                    let (ep, cert_fp, pump) = DemuxQuicSessionEndpoint::build_server_over_demux(
+                        local_pseudo,
+                        peer_pseudo,
+                        dgram.reply_tx.clone(),
+                        rx,
+                        &plan,
+                    )
+                    .expect("build mock QUIC server endpoint");
+                    let ep_acc = ep.clone();
+                    let handler = Arc::clone(&on_stream);
+                    tokio::spawn(async move {
+                        while let Some(inc) = ep_acc.accept().await {
+                            let h = Arc::clone(&handler);
+                            if let Ok(conn) = inc.await {
+                                tokio::spawn(async move {
+                                    while let Ok((s, r)) = conn.accept_bi().await {
+                                        let h2 = Arc::clone(&h);
+                                        tokio::spawn(async move {
+                                            h2(s, r).await;
+                                        });
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    peers.insert(
+                        key,
+                        MockPeer {
+                            tx,
+                            cert_fp,
+                            _ep: ep,
+                            _pump: Box::new(pump),
+                        },
+                    );
+                }
+                if let Some(p) = peers.get(&key) {
+                    if dgram.payload.starts_with(overlay_wired::MAGIC_CERT_HELLO) {
+                        let mut reply = Vec::with_capacity(
+                            overlay_wired::MAGIC_CERT_REPLY.len() + p.cert_fp.len(),
+                        );
+                        reply.extend_from_slice(overlay_wired::MAGIC_CERT_REPLY);
+                        reply.extend_from_slice(p.cert_fp.as_bytes());
+                        let _ = dgram.reply_tx.try_send(Bytes::from(reply));
+                    } else {
+                        let _ = p.tx.try_send(dgram);
+                    }
+                }
+            }
+        })
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "ssh-server",
+        any(feature = "overlay-l3", feature = "overlay-netstack")
+    ))]
+    #[tokio::test]
+    async fn broker_stalled_stream_cleans_up_immediately_on_stream_close_over_shared_connection() {
+        use crate::ssh_persist::local_stream::{
+            AuthorizedRemotePeer, RemoteSessionGrant, sign_remote_session_grant_proof,
+        };
+        use ring::signature::KeyPair as _;
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tunnel_core::localapi::session_stream::{
+            SessionStreamControl, SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello,
+            SessionStreamRole,
+        };
+        use tunnel_core::session_carrier::SessionStreamClass;
+
+        let empty_view = || OverlayView {
+            path_trials: None,
+            self_ip: None,
+            self_ip6: None,
+            overlay_socks5_port: None,
+            peers: Vec::new(),
+            exit_node: None,
+            route_offer_withheld: None,
+            host_firewall: None,
+            dns: None,
+            srflx: None,
+            warm_relay: None,
+            direct_socks: Vec::new(),
+            derp_inbound_drops: None,
+            services: Vec::new(),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = match crate::local_http_api::primary_hub() {
+            Some(h) => h,
+            None => {
+                let h = crate::local_http_api::test_hub_for_crate(tmp.path());
+                crate::local_http_api::set_primary_hub(Arc::clone(&h));
+                h
+            }
+        };
+
+        let tenant = meshharbor_id::ObjectId::new();
+        let node_a = meshharbor_id::ObjectId::new();
+        let node_b = meshharbor_id::ObjectId::new();
+        let prev_tenant = primary.session_stream.local_tenant_id();
+        let prev_agent = primary.session_stream.local_agent_id();
+        primary
+            .session_stream
+            .set_local_tenant_id(Some(tenant.to_hex()));
+        primary
+            .session_stream
+            .set_local_agent_id(Some(node_b.to_hex()));
+        primary.session_stream.set_remote_ssh_enabled(true);
+        primary
+            .session_stream
+            .upsert_authorized_remote_peer(AuthorizedRemotePeer {
+                tenant_id: tenant,
+                peer_agent_id: node_a,
+                ssh_allowed: true,
+            });
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_key =
+            crate::ssh_origin::encode_openssh_ed25519_public_key(kp.public_key().as_ref()).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        primary
+            .session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-r8-stalled-close".into(),
+                tenant_id: tenant,
+                principal_id: "user-r8-stall".into(),
+                public_key: pub_key,
+                expires_at_ms: now_ms + 60_000,
+                resume_allowed: true,
+                one_command: false,
+            });
+
+        let sock_path = tmp.path().join("r8-stalled-close.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let sid = meshharbor_node_core::pty_resume::SessionId::generate();
+        let inc = uuid::Uuid::new_v4();
+        let desc = meshharbor_node_core::pty_resume::SessionDescriptor {
+            sid,
+            org_id: tenant.to_hex(),
+            agent_id: node_b.to_hex(),
+            grant_id: Some("g-r8-stalled-close".into()),
+            principal: "user-r8-stall".into(),
+            client_key_fp: "fp".into(),
+            host_key_fp: "hfp".into(),
+            run_as: meshharbor_node_core::pty_resume::RunAsDescriptor::Daemon,
+            mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
+            cmd_digest: None,
+            created_ms: 1,
+            deadline_ms: u64::MAX,
+            detach_ttl_ms: 60_000,
+            orphan_ttl_ms: 60_000,
+            two_factor_at_ms: None,
+            offline_iat_ms: None,
+            offline_exp_ms: None,
+            via_service: false,
+            key_list_auth: false,
+            policy_digest: "p".into(),
+            epoch: 1,
+        };
+        let sid_uuid = uuid::Uuid::from_bytes(sid.0);
+        let broker = crate::ssh_persist::resource_broker();
+        broker
+            .admit_session(sid_uuid, 64 * 1024, 64 * 1024)
+            .unwrap();
+        crate::ssh_persist::insert_test_session_entry_for_stream(
+            sid,
+            inc,
+            sock_path.to_string_lossy().into_owned(),
+            desc.clone(),
+        );
+
+        let disconnect_count = Arc::new(AtomicUsize::new(0));
+        let received_bytes: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        let disc_srv = Arc::clone(&disconnect_count);
+        let recv_srv = Arc::clone(&received_bytes);
+        let desc_srv = desc.clone();
+        let host_task = tokio::spawn(async move {
+            let writer_id = uuid::Uuid::new_v4();
+            let input_stream_id = uuid::Uuid::new_v4();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let desc_c = desc_srv.clone();
+                let disc_c = Arc::clone(&disc_srv);
+                let recv_c = Arc::clone(&recv_srv);
+                tokio::spawn(async move {
+                    let hello = meshharbor_node_core::pty_resume::ipc::IpcFrame::HostHello(
+                        meshharbor_node_core::pty_resume::ipc::HostHelloFrame {
+                            ipc_min: 1,
+                            ipc_max: 2,
+                            build: "test".into(),
+                            descriptor_json: serde_json::to_vec(&desc_c).unwrap(),
+                            seal: [0u8; 32],
+                            state: meshharbor_node_core::pty_resume::ipc::HostState::Running,
+                            s2c_head: 0,
+                            c2s_next: 0,
+                            attached: false,
+                            child_pid: None,
+                            exit_status: None,
+                            persist: meshharbor_node_core::pty_resume::PersistStatus::survives(),
+                            scope_unit: None,
+                            job_name: None,
+                            host_incarnation: Some(inc),
+                            host_pid: Some(std::process::id()),
+                        },
+                    );
+                    if hello.write_to(&mut sock).await.is_err() {
+                        return;
+                    }
+                    while let Ok(Some((tag, body))) =
+                        meshharbor_node_core::pty_resume::frame::read_raw_frame(&mut sock).await
+                    {
+                        match tag {
+                            crate::ssh_pty_host::IPC_SESSION_SUBSCRIBE_EVENTS => {}
+                            crate::ssh_pty_host::IPC_SESSION_CONTROL_REQ => {
+                                let req: crate::ssh_pty_host::SessionControlIpcRequest =
+                                    serde_json::from_slice(&body).unwrap();
+                                let (outcome, active_bid) = match req.request.intent {
+                                    meshharbor_node_core::session::SessionControlIntent::Attach {
+                                        ..
+                                    } => {
+                                        let lease = meshharbor_node_core::session::WriterLease {
+                                            writer_id,
+                                            writer_gen: 1,
+                                            binding_gen: 1,
+                                            binding_id: uuid::Uuid::new_v4(),
+                                            principal_id: "user-r8-stall".into(),
+                                            device_label: Some("quic".into()),
+                                            input_stream_id,
+                                            capability_token:
+                                                meshharbor_node_core::session::OpaqueRevocableToken::new(
+                                                    "tok",
+                                                ),
+                                        };
+                                        let bid = lease.binding_id;
+                                        (
+                                            meshharbor_node_core::session::ControlOutcome::Granted {
+                                                lease,
+                                            },
+                                            Some(bid),
+                                        )
+                                    }
+                                    meshharbor_node_core::session::SessionControlIntent::Disconnect {
+                                        ..
+                                    } => {
+                                        disc_c.fetch_add(1, Ordering::SeqCst);
+                                        (meshharbor_node_core::session::ControlOutcome::Ok, None)
+                                    }
+                                    _ => (meshharbor_node_core::session::ControlOutcome::Ok, None),
+                                };
+                                let resp = crate::ssh_pty_host::SessionControlIpcResponse {
+                                    outcome,
+                                    snapshot: None,
+                                    host_incarnation: inc,
+                                    confirmed_input_offset: 0,
+                                    active_binding_id: active_bid,
+                                };
+                                let _ = meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                                    &mut sock,
+                                    crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP,
+                                    &serde_json::to_vec(&resp).unwrap(),
+                                )
+                                .await;
+                            }
+                            crate::ssh_pty_host::IPC_SESSION_INPUT_REQ => {
+                                let frame: meshharbor_node_core::session::InputFrame =
+                                    serde_json::from_slice(&body).unwrap();
+                                recv_c.lock().unwrap().extend_from_slice(&frame.bytes);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let (_tx_a, rx_a) = tokio::sync::watch::channel(empty_view());
+        let (_tx_b, rx_b) = tokio::sync::watch::channel(empty_view());
+        let rt_a = SessionTransportRuntime::start_for_overlay_with_tenant(rx_a, tenant, false)
+            .expect("start A");
+        let rt_b = SessionTransportRuntime::start_for_overlay_with_tenant(rx_b, tenant, false)
+            .expect("start B");
+        let demux_a = rt_a.demux();
+        let demux_b = rt_b.demux();
+        demux_a.upsert_active_peer(tenant, node_b, Ipv4Addr::new(100, 64, 0, 2));
+        demux_b.upsert_active_peer(tenant, node_a, Ipv4Addr::new(100, 64, 0, 1));
+        let da1 = Arc::clone(&demux_a);
+        let db1 = Arc::clone(&demux_b);
+        let pump_ab = tokio::spawn(async move {
+            while let Some(out) = da1.next_verified_outbound().await {
+                let _ = db1.dispatch_ingress(
+                    tenant,
+                    node_a,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+        let da2 = Arc::clone(&demux_a);
+        let db2 = Arc::clone(&demux_b);
+        let pump_ba = tokio::spawn(async move {
+            while let Some(out) = db2.next_verified_outbound().await {
+                let _ = da2.dispatch_ingress(
+                    tenant,
+                    node_b,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+
+        let peer_lease = rt_a.dialer().get_or_dial_peer(&node_b.to_hex()).await.unwrap();
+
+        // Stream 1 (Writer) + Stream 2 (Observer keeping shared QUIC connection alive!)
+        let stream_id_1 = uuid::Uuid::new_v4();
+        let (mut send_1, mut recv_1) = SessionStreamClass::Input
+            .open_bi(peer_lease.conn())
+            .await
+            .unwrap()
+            .into_parts();
+        let hello_1 = SessionStreamHello {
+            agent_id: node_b.to_hex(),
+            session_id: sid_uuid,
+            host_incarnation: inc,
+            role: SessionStreamRole::Writer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame_1 = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            1,
+            stream_id_1,
+            1,
+            serde_json::to_vec(&hello_1).unwrap(),
+        );
+        let proof_1 = sign_remote_session_grant_proof(
+            pkcs8.as_ref(),
+            "g-r8-stalled-close",
+            node_a,
+            tenant,
+            "stream",
+            "nonce-r8-s1",
+        )
+        .unwrap();
+        let hdr_1 = SessionQuicRpcRequest::Stream {
+            hello_wire: hello_frame_1.encode().unwrap(),
+            grant_id: proof_1.grant_id,
+            grant_sig_b64: proof_1.grant_sig_b64,
+            grant_nonce: proof_1.grant_nonce,
+            resume_lease: None,
+            is_migration: false,
+            last_output_generation: 1,
+            last_barrier_seq: 0,
+        };
+        overlay_wired::write_quic_len_frame(&mut send_1, &serde_json::to_vec(&hdr_1).unwrap())
+            .await
+            .unwrap();
+        let mut saw_lease_1 = false;
+        while !saw_lease_1 {
+            let raw = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                overlay_wired::read_quic_len_frame(&mut recv_1),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let f = SessionStreamFrame::decode(&raw).unwrap();
+            if f.kind == SessionStreamFrameKind::Control {
+                saw_lease_1 = true;
+            }
+        }
+
+        let stream_id_2 = uuid::Uuid::new_v4();
+        let (mut send_2, mut recv_2) = SessionStreamClass::Input
+            .open_bi(peer_lease.conn())
+            .await
+            .unwrap()
+            .into_parts();
+        let hello_2 = SessionStreamHello {
+            agent_id: node_b.to_hex(),
+            session_id: sid_uuid,
+            host_incarnation: inc,
+            role: SessionStreamRole::Observer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame_2 = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            1,
+            stream_id_2,
+            1,
+            serde_json::to_vec(&hello_2).unwrap(),
+        );
+        let proof_2 = sign_remote_session_grant_proof(
+            pkcs8.as_ref(),
+            "g-r8-stalled-close",
+            node_a,
+            tenant,
+            "stream",
+            "nonce-r8-s2",
+        )
+        .unwrap();
+        let hdr_2 = SessionQuicRpcRequest::Stream {
+            hello_wire: hello_frame_2.encode().unwrap(),
+            grant_id: proof_2.grant_id,
+            grant_sig_b64: proof_2.grant_sig_b64,
+            grant_nonce: proof_2.grant_nonce,
+            resume_lease: None,
+            is_migration: false,
+            last_output_generation: 1,
+            last_barrier_seq: 0,
+        };
+        overlay_wired::write_quic_len_frame(&mut send_2, &serde_json::to_vec(&hdr_2).unwrap())
+            .await
+            .unwrap();
+        let raw_r2 = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            overlay_wired::read_quic_len_frame(&mut recv_2),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            SessionStreamFrame::decode(&raw_r2).unwrap().kind,
+            SessionStreamFrameKind::Ready
+        );
+
+        // Exhaust session input-memory broker ceiling so stream 1 stalls indefinitely on `BrokerMemoryExhausted`!
+        let max_sess_input = broker.envelope().max_input_queue_bytes_per_session as u64;
+        let held_by_other = max_sess_input.saturating_sub(1_024);
+        broker
+            .reserve_input_queue(sid_uuid, held_by_other)
+            .expect("reserve shared session input memory");
+
+        let stalled_payload = vec![b'X'; 4_096];
+        let input_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Input,
+            1,
+            stream_id_1,
+            1,
+            stalled_payload,
+        );
+        overlay_wired::write_quic_len_frame(&mut send_1, &input_frame.encode().unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            received_bytes.lock().unwrap().is_empty(),
+            "input must be stalled behind broker pressure before stream close"
+        );
+
+        // Close ONLY stream 1 while stream 2 keeps the shared QUIC connection alive!
+        let _ = send_1.finish();
+        drop(send_1);
+        drop(recv_1);
+
+        // Stream 1 MUST clean up promptly WITHOUT waiting for broker pressure to clear!
+        let cleanup_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < cleanup_deadline {
+            let auth_released = !primary.session_stream.is_active_remote_stream_still_authorized(
+                stream_id_1,
+                sid_uuid,
+                tenant,
+                "user-r8-stall",
+                "g-r8-stalled-close",
+                Some("g-r8-stalled-close"),
+            );
+            if disconnect_count.load(Ordering::SeqCst) >= 1 && auth_released {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            disconnect_count.load(Ordering::SeqCst) >= 1,
+            "stalled closed stream MUST promptly send writer Disconnect while shared QUIC connection stays alive"
+        );
+        assert!(
+            !primary.session_stream.is_active_remote_stream_still_authorized(
+                stream_id_1,
+                sid_uuid,
+                tenant,
+                "user-r8-stall",
+                "g-r8-stalled-close",
+                Some("g-r8-stalled-close"),
+            ),
+            "stalled closed stream MUST promptly release ActiveRemoteStreamAuth"
+        );
+
+        // Release broker pressure and confirm parked input was cancelled (NEVER dispatched)!
+        broker.release_input_queue(sid_uuid, held_by_other);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            received_bytes.lock().unwrap().is_empty(),
+            "parked input from closed stalled stream MUST NEVER be dispatched after capacity frees"
+        );
+
+        // Stream 2 on the SAME shared QUIC connection MUST remain alive & responsive!
+        let ping_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Control,
+            1,
+            stream_id_2,
+            1,
+            serde_json::to_vec(&SessionStreamControl::Ping { seq: 42 }).unwrap(),
+        );
+        overlay_wired::write_quic_len_frame(&mut send_2, &ping_frame.encode().unwrap())
+            .await
+            .unwrap();
+        let pong_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            overlay_wired::read_quic_len_frame(&mut recv_2),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let pong_f = SessionStreamFrame::decode(&pong_raw).unwrap();
+        assert_eq!(pong_f.kind, SessionStreamFrameKind::Control);
+        assert_eq!(
+            serde_json::from_slice::<SessionStreamControl>(&pong_f.payload).unwrap(),
+            SessionStreamControl::Pong { seq: 42 }
+        );
+
+        let _ = send_2.finish();
+        pump_ab.abort();
+        pump_ba.abort();
+        host_task.abort();
+        drop(peer_lease);
+        drop(rt_a);
+        drop(rt_b);
+        crate::ssh_persist::remove_test_session_entry_for_stream(&sid);
+        broker.release_session(sid_uuid);
+        primary.session_stream.set_local_tenant_id(prev_tenant);
+        primary.session_stream.set_local_agent_id(prev_agent);
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "ssh-server",
+        any(feature = "overlay-l3", feature = "overlay-netstack")
+    ))]
+    #[tokio::test]
+    async fn mixed_revision_migration_interoperates_in_both_directions() {
+        use crate::ssh_persist::local_stream::{
+            AuthorizedRemotePeer, RemoteSessionGrant, sign_remote_session_grant_proof,
+        };
+        use futures::{SinkExt, StreamExt};
+        use ring::signature::KeyPair as _;
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex as StdMutex;
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tunnel_core::localapi::PeerInfo;
+        use tunnel_core::localapi::session_stream::{
+            SessionStreamControl, SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello,
+            SessionStreamReady, SessionStreamRole,
+        };
+        use tunnel_core::session_carrier::SessionStreamClass;
+
+        let empty_view = || OverlayView {
+            path_trials: None,
+            self_ip: None,
+            self_ip6: None,
+            overlay_socks5_port: None,
+            peers: Vec::new(),
+            exit_node: None,
+            route_offer_withheld: None,
+            host_firewall: None,
+            dns: None,
+            srflx: None,
+            warm_relay: None,
+            direct_socks: Vec::new(),
+            derp_inbound_drops: None,
+            services: Vec::new(),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = match crate::local_http_api::primary_hub() {
+            Some(h) => h,
+            None => {
+                let h = crate::local_http_api::test_hub_for_crate(tmp.path());
+                crate::local_http_api::set_primary_hub(Arc::clone(&h));
+                h
+            }
+        };
+
+        let tenant = meshharbor_id::ObjectId::new();
+        let node_a = meshharbor_id::ObjectId::new();
+        let node_b = meshharbor_id::ObjectId::new();
+        let prev_tenant = primary.session_stream.local_tenant_id();
+        let prev_agent = primary.session_stream.local_agent_id();
+        primary
+            .session_stream
+            .set_local_tenant_id(Some(tenant.to_hex()));
+        primary
+            .session_stream
+            .set_local_agent_id(Some(node_b.to_hex()));
+        primary.session_stream.set_remote_ssh_enabled(true);
+        primary
+            .session_stream
+            .upsert_authorized_remote_peer(AuthorizedRemotePeer {
+                tenant_id: tenant,
+                peer_agent_id: node_a,
+                ssh_allowed: true,
+            });
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8_1 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp_1 = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8_1.as_ref()).unwrap();
+        let pub_1 =
+            crate::ssh_origin::encode_openssh_ed25519_public_key(kp_1.public_key().as_ref())
+                .unwrap();
+        let pkcs8_2 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp_2 = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8_2.as_ref()).unwrap();
+        let pub_2 =
+            crate::ssh_origin::encode_openssh_ed25519_public_key(kp_2.public_key().as_ref())
+                .unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        primary
+            .session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-mix-old-1".into(),
+                tenant_id: tenant,
+                principal_id: "user-mix".into(),
+                public_key: pub_1,
+                expires_at_ms: now_ms + 60_000,
+                resume_allowed: true,
+                one_command: false,
+            });
+        primary
+            .session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-mix-old-2".into(),
+                tenant_id: tenant,
+                principal_id: "user-mix".into(),
+                public_key: pub_2,
+                expires_at_ms: now_ms + 60_000,
+                resume_allowed: true,
+                one_command: false,
+            });
+
+        // Direction 1: Old-origin (`is_migration: false` omitted on wire, `resume_lease: Some(...)`,
+        // standard `"stream"` admission proof with freshly rotated grant!) -> New-target!
+        let sock_path = tmp.path().join("r8-mix-dir1.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let sid = meshharbor_node_core::pty_resume::SessionId::generate();
+        let sid_uuid = uuid::Uuid::from_bytes(sid.0);
+        let inc = uuid::Uuid::new_v4();
+        let desc = meshharbor_node_core::pty_resume::SessionDescriptor {
+            sid,
+            org_id: tenant.to_hex(),
+            agent_id: node_b.to_hex(),
+            grant_id: Some("g-mix-old-1".into()),
+            principal: "user-mix".into(),
+            client_key_fp: "fp".into(),
+            host_key_fp: "hfp".into(),
+            run_as: meshharbor_node_core::pty_resume::RunAsDescriptor::Daemon,
+            mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
+            cmd_digest: None,
+            created_ms: 1,
+            deadline_ms: u64::MAX,
+            detach_ttl_ms: 60_000,
+            orphan_ttl_ms: 60_000,
+            two_factor_at_ms: None,
+            offline_iat_ms: None,
+            offline_exp_ms: None,
+            via_service: false,
+            key_list_auth: false,
+            policy_digest: "p".into(),
+            epoch: 1,
+        };
+        let broker = crate::ssh_persist::resource_broker();
+        broker
+            .admit_session(sid_uuid, 64 * 1024, 64 * 1024)
+            .unwrap();
+        crate::ssh_persist::insert_test_session_entry_for_stream(
+            sid,
+            inc,
+            sock_path.to_string_lossy().into_owned(),
+            desc.clone(),
+        );
+        let desc_srv = desc.clone();
+        let host_task = tokio::spawn(async move {
+            let off = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let bgen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            let writer_id = uuid::Uuid::new_v4();
+            let input_stream_id = uuid::Uuid::new_v4();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let desc_c = desc_srv.clone();
+                let off_c = Arc::clone(&off);
+                let bgen_c = Arc::clone(&bgen);
+                tokio::spawn(async move {
+                    let hello = meshharbor_node_core::pty_resume::ipc::IpcFrame::HostHello(
+                        meshharbor_node_core::pty_resume::ipc::HostHelloFrame {
+                            ipc_min: 1,
+                            ipc_max: 2,
+                            build: "test".into(),
+                            descriptor_json: serde_json::to_vec(&desc_c).unwrap(),
+                            seal: [0u8; 32],
+                            state: meshharbor_node_core::pty_resume::ipc::HostState::Running,
+                            s2c_head: 0,
+                            c2s_next: 0,
+                            attached: false,
+                            child_pid: None,
+                            exit_status: None,
+                            persist: meshharbor_node_core::pty_resume::PersistStatus::survives(),
+                            scope_unit: None,
+                            job_name: None,
+                            host_incarnation: Some(inc),
+                            host_pid: Some(std::process::id()),
+                        },
+                    );
+                    if hello.write_to(&mut sock).await.is_err() {
+                        return;
+                    }
+                    let mut prep_bid: Option<uuid::Uuid> = None;
+                    while let Ok(Some((tag, body))) =
+                        meshharbor_node_core::pty_resume::frame::read_raw_frame(&mut sock).await
+                    {
+                        match tag {
+                            crate::ssh_pty_host::IPC_SESSION_SUBSCRIBE_EVENTS => {}
+                            crate::ssh_pty_host::IPC_SESSION_CONTROL_REQ => {
+                                let req: crate::ssh_pty_host::SessionControlIpcRequest =
+                                    serde_json::from_slice(&body).unwrap();
+                                let cur_off = off_c.load(std::sync::atomic::Ordering::Acquire);
+                                let (outcome, active_bid) = match req.request.intent {
+                                    meshharbor_node_core::session::SessionControlIntent::PrepareReconnect {
+                                        expected_writer_gen,
+                                        ..
+                                    } => {
+                                        let bid = uuid::Uuid::new_v4();
+                                        prep_bid = Some(bid);
+                                        (
+                                            meshharbor_node_core::session::ControlOutcome::PreparedReconnect {
+                                                writer_gen: expected_writer_gen,
+                                                prepared_binding_id: bid,
+                                                expires_at_unix_ms: u64::MAX,
+                                            },
+                                            Some(bid),
+                                        )
+                                    }
+                                    meshharbor_node_core::session::SessionControlIntent::CommitReconnect {
+                                        expected_writer_gen,
+                                        prepared_binding_id,
+                                        ..
+                                    } => {
+                                        let bg = bgen_c
+                                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                        let lease = meshharbor_node_core::session::WriterLease {
+                                            writer_id,
+                                            writer_gen: expected_writer_gen,
+                                            binding_gen: bg,
+                                            binding_id: prep_bid.unwrap_or(prepared_binding_id),
+                                            principal_id: "user-mix".into(),
+                                            device_label: Some("legacy".into()),
+                                            input_stream_id,
+                                            capability_token:
+                                                meshharbor_node_core::session::OpaqueRevocableToken::new(
+                                                    "tok",
+                                                ),
+                                        };
+                                        let bid = lease.binding_id;
+                                        (
+                                            meshharbor_node_core::session::ControlOutcome::Granted {
+                                                lease,
+                                            },
+                                            Some(bid),
+                                        )
+                                    }
+                                    meshharbor_node_core::session::SessionControlIntent::Attach {
+                                        ..
+                                    } => {
+                                        let bg = bgen_c
+                                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                        let lease = meshharbor_node_core::session::WriterLease {
+                                            writer_id,
+                                            writer_gen: 1,
+                                            binding_gen: bg,
+                                            binding_id: uuid::Uuid::new_v4(),
+                                            principal_id: "user-mix".into(),
+                                            device_label: Some("legacy".into()),
+                                            input_stream_id,
+                                            capability_token:
+                                                meshharbor_node_core::session::OpaqueRevocableToken::new(
+                                                    "tok",
+                                                ),
+                                        };
+                                        let bid = lease.binding_id;
+                                        (
+                                            meshharbor_node_core::session::ControlOutcome::Granted {
+                                                lease,
+                                            },
+                                            Some(bid),
+                                        )
+                                    }
+                                    _ => (meshharbor_node_core::session::ControlOutcome::Ok, None),
+                                };
+                                let resp = crate::ssh_pty_host::SessionControlIpcResponse {
+                                    outcome,
+                                    snapshot: None,
+                                    host_incarnation: inc,
+                                    confirmed_input_offset: cur_off,
+                                    active_binding_id: active_bid,
+                                };
+                                let _ = meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                                    &mut sock,
+                                    crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP,
+                                    &serde_json::to_vec(&resp).unwrap(),
+                                )
+                                .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let (_tx_a, rx_a) = tokio::sync::watch::channel(empty_view());
+        let (_tx_b, rx_b) = tokio::sync::watch::channel(empty_view());
+        let rt_a = SessionTransportRuntime::start_for_overlay_with_tenant(rx_a, tenant, false)
+            .expect("start A");
+        let rt_b = SessionTransportRuntime::start_for_overlay_with_tenant(rx_b, tenant, false)
+            .expect("start B");
+        let demux_a = rt_a.demux();
+        let demux_b = rt_b.demux();
+        demux_a.upsert_active_peer(tenant, node_b, Ipv4Addr::new(100, 64, 0, 2));
+        demux_b.upsert_active_peer(tenant, node_a, Ipv4Addr::new(100, 64, 0, 1));
+        let da1 = Arc::clone(&demux_a);
+        let db1 = Arc::clone(&demux_b);
+        let pump_ab = tokio::spawn(async move {
+            while let Some(out) = da1.next_verified_outbound().await {
+                let _ = db1.dispatch_ingress(
+                    tenant,
+                    node_a,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+        let da2 = Arc::clone(&demux_a);
+        let db2 = Arc::clone(&demux_b);
+        let pump_ba = tokio::spawn(async move {
+            while let Some(out) = db2.next_verified_outbound().await {
+                let _ = da2.dispatch_ingress(
+                    tenant,
+                    node_b,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+
+        let peer_lease = rt_a.dialer().get_or_dial_peer(&node_b.to_hex()).await.unwrap();
+        let stream_id = uuid::Uuid::new_v4();
+        let hello = SessionStreamHello {
+            agent_id: node_b.to_hex(),
+            session_id: sid_uuid,
+            host_incarnation: inc,
+            role: SessionStreamRole::Writer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            1,
+            stream_id,
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        );
+        let (mut send_old, mut recv_old) = SessionStreamClass::Input
+            .open_bi(peer_lease.conn())
+            .await
+            .unwrap()
+            .into_parts();
+        let p1 = sign_remote_session_grant_proof(
+            pkcs8_1.as_ref(),
+            "g-mix-old-1",
+            node_a,
+            tenant,
+            "stream",
+            "nonce-mix-1",
+        )
+        .unwrap();
+        let hdr_init = SessionQuicRpcRequest::Stream {
+            hello_wire: hello_frame.encode().unwrap(),
+            grant_id: p1.grant_id,
+            grant_sig_b64: p1.grant_sig_b64,
+            grant_nonce: p1.grant_nonce,
+            resume_lease: None,
+            is_migration: false,
+            last_output_generation: 1,
+            last_barrier_seq: 0,
+        };
+        let init_json = serde_json::to_string(&hdr_init).unwrap();
+        assert!(
+            !init_json.contains("is_migration"),
+            "is_migration: false MUST be omitted on wire for legacy compatibility"
+        );
+        overlay_wired::write_quic_len_frame(&mut send_old, init_json.as_bytes())
+            .await
+            .unwrap();
+        let mut init_lease = None;
+        let mut saw_ready_flag = false;
+        while init_lease.is_none() {
+            let raw = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                overlay_wired::read_quic_len_frame(&mut recv_old),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let f = SessionStreamFrame::decode(&raw).unwrap();
+            if f.kind == SessionStreamFrameKind::Ready {
+                saw_ready_flag = (f.flags & READY_FRAME_FLAG_STREAM_MIGRATION_PROOF) != 0;
+            } else if f.kind == SessionStreamFrameKind::Control
+                && let Ok(SessionStreamControl::LeaseGrant {
+                    writer_gen,
+                    binding_gen,
+                    binding_id,
+                    ..
+                }) = serde_json::from_slice::<SessionStreamControl>(&f.payload)
+            {
+                init_lease = Some(QuicResumeLease {
+                    writer_gen,
+                    binding_gen,
+                    binding_id,
+                });
+            }
+        }
+        assert!(
+            saw_ready_flag,
+            "new target Ready frame MUST advertise READY_FRAME_FLAG_STREAM_MIGRATION_PROOF"
+        );
+
+        // Old-origin opens replacement stream with `resume_lease: Some(...)`, `is_migration` omitted,
+        // and standard `"stream"` proof using freshly rotated grant `g-mix-old-2`!
+        let (mut send_rep, mut recv_rep) = SessionStreamClass::Input
+            .open_bi(peer_lease.conn())
+            .await
+            .unwrap()
+            .into_parts();
+        let p2 = sign_remote_session_grant_proof(
+            pkcs8_2.as_ref(),
+            "g-mix-old-2",
+            node_a,
+            tenant,
+            "stream",
+            "nonce-mix-2",
+        )
+        .unwrap();
+        let hdr_legacy_mig = SessionQuicRpcRequest::Stream {
+            hello_wire: hello_frame.encode().unwrap(),
+            grant_id: p2.grant_id,
+            grant_sig_b64: p2.grant_sig_b64,
+            grant_nonce: p2.grant_nonce,
+            resume_lease: init_lease,
+            is_migration: false,
+            last_output_generation: 1,
+            last_barrier_seq: 0,
+        };
+        let legacy_mig_json = serde_json::to_string(&hdr_legacy_mig).unwrap();
+        assert!(!legacy_mig_json.contains("is_migration"));
+        overlay_wired::write_quic_len_frame(&mut send_rep, legacy_mig_json.as_bytes())
+            .await
+            .unwrap();
+        let mut rep_ready = false;
+        let mut rep_lease = false;
+        while !(rep_ready && rep_lease) {
+            let raw = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                overlay_wired::read_quic_len_frame(&mut recv_rep),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let f = SessionStreamFrame::decode(&raw).unwrap();
+            match f.kind {
+                SessionStreamFrameKind::Ready => rep_ready = true,
+                SessionStreamFrameKind::Control => rep_lease = true,
+                SessionStreamFrameKind::Error => {
+                    panic!(
+                        "new target MUST accept legacy origin migration with standard stream proof: {}",
+                        String::from_utf8_lossy(&f.payload)
+                    );
+                }
+                _ => {}
+            }
+        }
+        let _ = send_old.finish();
+        let _ = send_rep.finish();
+        drop(send_old);
+        drop(recv_old);
+        drop(send_rep);
+        drop(recv_rep);
+        pump_ab.abort();
+        pump_ba.abort();
+        host_task.abort();
+        drop(peer_lease);
+        drop(rt_a);
+        drop(rt_b);
+        crate::ssh_persist::remove_test_session_entry_for_stream(&sid);
+        broker.release_session(sid_uuid);
+
+        // Direction 2: New-origin (`proxy_ws_stream`) -> Old-target (legacy Ready with flags == 0
+        // that REJECTS `is_migration: true` and accepts standard `"stream"` proof)!
+        let (_tx_orig, rx_orig) = tokio::sync::watch::channel(empty_view());
+        let rt_orig =
+            SessionTransportRuntime::start_for_overlay_with_tenant(rx_orig, tenant, false)
+                .expect("start origin");
+        let demux_orig = rt_orig.demux();
+        let demux_legacy = tunnel_core::overlay::service_udp_demux::ServiceUdpDemux::new(64);
+        demux_orig.upsert_active_peer(tenant, node_b, Ipv4Addr::new(100, 64, 0, 2));
+        demux_legacy.upsert_active_peer(tenant, node_a, Ipv4Addr::new(100, 64, 0, 1));
+        let d_o1 = Arc::clone(&demux_orig);
+        let d_l1 = Arc::clone(&demux_legacy);
+        let p_ol = tokio::spawn(async move {
+            while let Some(out) = d_o1.next_verified_outbound().await {
+                let _ = d_l1.dispatch_ingress(
+                    tenant,
+                    node_a,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+        let d_o2 = Arc::clone(&demux_orig);
+        let d_l2 = Arc::clone(&demux_legacy);
+        let p_lo = tokio::spawn(async move {
+            while let Some(out) = d_l2.next_verified_outbound().await {
+                let _ = d_o2.dispatch_ingress(
+                    tenant,
+                    node_b,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+
+        let saw_legacy_mig_raw: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let saw_legacy_mig_srv = Arc::clone(&saw_legacy_mig_raw);
+        let legacy_server = spawn_custom_test_quic_server(Arc::clone(&demux_legacy), move |mut s, mut r| {
+            let saw_c = Arc::clone(&saw_legacy_mig_srv);
+            async move {
+                let Ok(Ok(Some(raw_hdr))) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    overlay_wired::read_quic_len_frame(&mut r),
+                )
+                .await else {
+                    return;
+                };
+                let raw_str = String::from_utf8_lossy(&raw_hdr).into_owned();
+                let req: SessionQuicRpcRequest = serde_json::from_slice(&raw_hdr).unwrap();
+                let SessionQuicRpcRequest::Stream {
+                    hello_wire,
+                    resume_lease,
+                    is_migration,
+                    ..
+                } = req
+                else {
+                    return;
+                };
+                let hf = SessionStreamFrame::decode(&hello_wire).unwrap();
+                if resume_lease.is_some() {
+                    assert!(
+                        !is_migration,
+                        "new origin MUST send is_migration=false to legacy target"
+                    );
+                    *saw_c.lock().unwrap() = Some(raw_str);
+                }
+                let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                    initial_offset: 0,
+                    granted_credit_bytes: 65_536,
+                })
+                .unwrap();
+                // Legacy target emits Ready with flags == 0 (no migration proof flag!)
+                let ready_frame = SessionStreamFrame::new(
+                    SessionStreamFrameKind::Ready,
+                    hf.account_epoch,
+                    hf.stream_id,
+                    1,
+                    ready_payload,
+                );
+                let _ = overlay_wired::write_quic_len_frame(&mut s, &ready_frame.encode().unwrap())
+                    .await;
+                let lg = SessionStreamFrame::new(
+                    SessionStreamFrameKind::Control,
+                    hf.account_epoch,
+                    hf.stream_id,
+                    1,
+                    serde_json::to_vec(&SessionStreamControl::LeaseGrant {
+                        writer_gen: 1,
+                        binding_gen: if resume_lease.is_some() { 2 } else { 1 },
+                        binding_id: uuid::Uuid::new_v4(),
+                        confirmed_input_offset: 0,
+                    })
+                    .unwrap(),
+                );
+                let _ = overlay_wired::write_quic_len_frame(&mut s, &lg.encode().unwrap()).await;
+                let _ = overlay_wired::read_quic_len_frame(&mut r).await;
+            }
+        });
+
+        let epoch_orig = primary.on_account_transition("user-mix", "dir2");
+        primary
+            .session_stream
+            .set_local_agent_id(Some(node_a.to_hex()));
+        let (prep_id, _) = primary
+            .session_stream
+            .prepare_outbound_session_grant(epoch_orig, "user-mix", now_ms)
+            .unwrap();
+        primary
+            .session_stream
+            .bind_prepared_outbound_session_grant(
+                epoch_orig,
+                "user-mix",
+                prep_id,
+                &node_b.to_hex(),
+                "g-mix-dir2",
+                now_ms + 60_000,
+                now_ms,
+            )
+            .unwrap();
+
+        let (ws_a, ws_b) = tokio::io::duplex(64 * 1024);
+        let mut client_ws = WebSocketStream::from_raw_socket(ws_a, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(ws_b, Role::Server, None).await;
+        let hello_dir2 = SessionStreamHello {
+            agent_id: node_b.to_hex(),
+            session_id: sid_uuid,
+            host_incarnation: inc,
+            role: SessionStreamRole::Writer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame_dir2 = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            epoch_orig,
+            uuid::Uuid::new_v4(),
+            1,
+            serde_json::to_vec(&hello_dir2).unwrap(),
+        );
+        let dialer_orig = rt_orig.dialer();
+        let hub_orig = Arc::clone(&primary.session_stream);
+        let mut epoch_rx = primary.session_stream.subscribe_account_epoch();
+        let proxy_task = tokio::spawn(async move {
+            dialer_orig
+                .proxy_ws_stream(
+                    &mut server_ws,
+                    &hello_frame_dir2,
+                    &hello_dir2,
+                    &hub_orig,
+                    &mut epoch_rx,
+                )
+                .await
+        });
+
+        // Wait for initial Ready + LeaseGrant on client WS so `target_supports_stream_migration_proof` is observed as false.
+        let mut got_init_lg = false;
+        while !got_init_lg {
+            let msg = match tokio::time::timeout(std::time::Duration::from_secs(3), client_ws.next())
+                .await
+                .unwrap()
+            {
+                Some(Ok(m)) => m,
+                other => {
+                    let pres = proxy_task.await;
+                    panic!("client_ws failed before initial LeaseGrant: {other:?}; proxy={pres:?}");
+                }
+            };
+            if let Message::Binary(raw) = msg {
+                let f = SessionStreamFrame::decode(raw.as_ref()).unwrap();
+                if f.kind == SessionStreamFrameKind::Control {
+                    got_init_lg = true;
+                }
+            }
+        }
+
+        // Trigger a genuine carrier migration through `SessionCarrierSupervisor`
+        // (`DirectUdp -> OrgRelayUdp` failover when only org relay is reachable)!
+        let relay_view = OverlayView {
+            path_trials: None,
+            self_ip: Some("100.64.0.1".into()),
+            self_ip6: None,
+            overlay_socks5_port: None,
+            peers: vec![serde_json::from_value::<PeerInfo>(serde_json::json!({
+                "node_id": "peer-mix",
+                "name": "peer-mix",
+                "org": "primary",
+                "overlay_ip": "100.64.0.2",
+                "online": true,
+                "connection": "relay",
+                "relay_kind": "org",
+                "rtt_ms": 22,
+                "last_seen_ms": 1
+            }))
+            .unwrap()],
+            exit_node: None,
+            route_offer_withheld: None,
+            host_firewall: None,
+            dns: None,
+            srflx: None,
+            warm_relay: None,
+            direct_socks: Vec::new(),
+            derp_inbound_drops: None,
+            services: Vec::new(),
+        };
+        for _ in 0..4 {
+            let _ = rt_orig.carrier_hub().evaluate_overlay_view(&relay_view);
+        }
+        assert!(
+            rt_orig.carrier_hub().migration_gen() >= 1,
+            "carrier supervisor must trigger migration_gen >= 1"
+        );
+
+        let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while tokio::time::Instant::now() < wait_deadline {
+            if saw_legacy_mig_raw.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let observed = saw_legacy_mig_raw
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("legacy target MUST receive negotiated legacy migration header");
+        assert!(
+            !observed.contains("is_migration"),
+            "new origin MUST omit is_migration when migrating to legacy target: {observed}"
+        );
+
+        let _ = client_ws.send(Message::Close(None)).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), proxy_task).await;
+        legacy_server.abort();
+        p_ol.abort();
+        p_lo.abort();
+        drop(rt_orig);
+        primary.session_stream.set_local_tenant_id(prev_tenant);
+        primary.session_stream.set_local_agent_id(prev_agent);
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "ssh-server",
+        any(feature = "overlay-l3", feature = "overlay-netstack")
+    ))]
+    #[tokio::test]
+    async fn account_transition_cancels_in_flight_migration_immediately() {
+        use futures::{SinkExt, StreamExt};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tunnel_core::localapi::PeerInfo;
+        use tunnel_core::localapi::session_stream::{
+            SessionStreamControl, SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello,
+            SessionStreamReady, SessionStreamRole,
+        };
+
+        let empty_view = || OverlayView {
+            path_trials: None,
+            self_ip: None,
+            self_ip6: None,
+            overlay_socks5_port: None,
+            peers: Vec::new(),
+            exit_node: None,
+            route_offer_withheld: None,
+            host_firewall: None,
+            dns: None,
+            srflx: None,
+            warm_relay: None,
+            direct_socks: Vec::new(),
+            derp_inbound_drops: None,
+            services: Vec::new(),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = match crate::local_http_api::primary_hub() {
+            Some(h) => h,
+            None => {
+                let h = crate::local_http_api::test_hub_for_crate(tmp.path());
+                crate::local_http_api::set_primary_hub(Arc::clone(&h));
+                h
+            }
+        };
+
+        let tenant = meshharbor_id::ObjectId::new();
+        let node_a = meshharbor_id::ObjectId::new();
+        let node_b = meshharbor_id::ObjectId::new();
+        let prev_tenant = primary.session_stream.local_tenant_id();
+        let prev_agent = primary.session_stream.local_agent_id();
+        primary
+            .session_stream
+            .set_local_tenant_id(Some(tenant.to_hex()));
+        primary
+            .session_stream
+            .set_local_agent_id(Some(node_a.to_hex()));
+
+        let (_tx_orig, rx_orig) = tokio::sync::watch::channel(empty_view());
+        let rt_orig =
+            SessionTransportRuntime::start_for_overlay_with_tenant(rx_orig, tenant, false)
+                .expect("start origin");
+        let demux_orig = rt_orig.demux();
+        let demux_srv = tunnel_core::overlay::service_udp_demux::ServiceUdpDemux::new(64);
+        demux_orig.upsert_active_peer(tenant, node_b, Ipv4Addr::new(100, 64, 0, 2));
+        demux_srv.upsert_active_peer(tenant, node_a, Ipv4Addr::new(100, 64, 0, 1));
+        let d_o1 = Arc::clone(&demux_orig);
+        let d_s1 = Arc::clone(&demux_srv);
+        let p_os = tokio::spawn(async move {
+            while let Some(out) = d_o1.next_verified_outbound().await {
+                let _ = d_s1.dispatch_ingress(
+                    tenant,
+                    node_a,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+        let d_o2 = Arc::clone(&demux_orig);
+        let d_s2 = Arc::clone(&demux_srv);
+        let p_so = tokio::spawn(async move {
+            while let Some(out) = d_s2.next_verified_outbound().await {
+                let _ = d_o2.dispatch_ingress(
+                    tenant,
+                    node_b,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+
+        let mig_stream_arrived = Arc::new(tokio::sync::Notify::new());
+        let mig_stream_closed = Arc::new(AtomicBool::new(false));
+        let mig_replay_inputs = Arc::new(AtomicUsize::new(0));
+        let arrived_srv = Arc::clone(&mig_stream_arrived);
+        let closed_srv = Arc::clone(&mig_stream_closed);
+        let replay_srv = Arc::clone(&mig_replay_inputs);
+        let slow_server = spawn_custom_test_quic_server(Arc::clone(&demux_srv), move |mut s, mut r| {
+            let arrived_c = Arc::clone(&arrived_srv);
+            let closed_c = Arc::clone(&closed_srv);
+            let replay_c = Arc::clone(&replay_srv);
+            async move {
+                let Ok(Ok(Some(raw_hdr))) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    overlay_wired::read_quic_len_frame(&mut r),
+                )
+                .await else {
+                    return;
+                };
+                let req: SessionQuicRpcRequest = serde_json::from_slice(&raw_hdr).unwrap();
+                let SessionQuicRpcRequest::Stream {
+                    hello_wire,
+                    resume_lease,
+                    ..
+                } = req
+                else {
+                    return;
+                };
+                let hf = SessionStreamFrame::decode(&hello_wire).unwrap();
+                if resume_lease.is_some() {
+                    // Hold migration handshake open (stalling before Ready) and verify prompt
+                    // cancellation on account switch with ZERO replay Input frames!
+                    arrived_c.notify_one();
+                    loop {
+                        match overlay_wired::read_quic_len_frame(&mut r).await {
+                            Ok(Some(raw)) => {
+                                if let Ok(f) = SessionStreamFrame::decode(&raw)
+                                    && f.kind == SessionStreamFrameKind::Input
+                                {
+                                    replay_c.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            Ok(None) | Err(_) => {
+                                closed_c.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                    let _ = s.finish();
+                    return;
+                }
+                let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                    initial_offset: 0,
+                    granted_credit_bytes: 65_536,
+                })
+                .unwrap();
+                let mut ready_frame = SessionStreamFrame::new(
+                    SessionStreamFrameKind::Ready,
+                    hf.account_epoch,
+                    hf.stream_id,
+                    1,
+                    ready_payload,
+                );
+                ready_frame.flags |= READY_FRAME_FLAG_STREAM_MIGRATION_PROOF;
+                let _ = overlay_wired::write_quic_len_frame(&mut s, &ready_frame.encode().unwrap())
+                    .await;
+                let lg = SessionStreamFrame::new(
+                    SessionStreamFrameKind::Control,
+                    hf.account_epoch,
+                    hf.stream_id,
+                    1,
+                    serde_json::to_vec(&SessionStreamControl::LeaseGrant {
+                        writer_gen: 1,
+                        binding_gen: 1,
+                        binding_id: uuid::Uuid::new_v4(),
+                        confirmed_input_offset: 0,
+                    })
+                    .unwrap(),
+                );
+                let _ = overlay_wired::write_quic_len_frame(&mut s, &lg.encode().unwrap()).await;
+                // Drain initial input without ACKing so retained input stays non-empty.
+                while let Ok(Some(_)) = overlay_wired::read_quic_len_frame(&mut r).await {}
+            }
+        });
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let epoch_1 = primary.on_account_transition("user-r8-cancel", "init");
+        let (prep_id, _) = primary
+            .session_stream
+            .prepare_outbound_session_grant(epoch_1, "user-r8-cancel", now_ms)
+            .unwrap();
+        primary
+            .session_stream
+            .bind_prepared_outbound_session_grant(
+                epoch_1,
+                "user-r8-cancel",
+                prep_id,
+                &node_b.to_hex(),
+                "g-r8-cancel",
+                now_ms + 60_000,
+                now_ms,
+            )
+            .unwrap();
+
+        let (ws_a, ws_b) = tokio::io::duplex(64 * 1024);
+        let mut client_ws = WebSocketStream::from_raw_socket(ws_a, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(ws_b, Role::Server, None).await;
+        let stream_id = uuid::Uuid::new_v4();
+        let hello = SessionStreamHello {
+            agent_id: node_b.to_hex(),
+            session_id: uuid::Uuid::new_v4(),
+            host_incarnation: uuid::Uuid::new_v4(),
+            role: SessionStreamRole::Writer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            epoch_1,
+            stream_id,
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        );
+        let dialer = rt_orig.dialer();
+        let hub_orig = Arc::clone(&primary.session_stream);
+        let mut epoch_rx = primary.session_stream.subscribe_account_epoch();
+        let proxy_task = tokio::spawn(async move {
+            dialer
+                .proxy_ws_stream(
+                    &mut server_ws,
+                    &hello_frame,
+                    &hello,
+                    &hub_orig,
+                    &mut epoch_rx,
+                )
+                .await
+        });
+
+        // Await initial Ready + LeaseGrant.
+        let mut got_lg = false;
+        while !got_lg {
+            let msg = match tokio::time::timeout(std::time::Duration::from_secs(3), client_ws.next())
+                .await
+                .unwrap()
+            {
+                Some(Ok(m)) => m,
+                other => {
+                    let pres = proxy_task.await;
+                    panic!("client_ws failed before initial LeaseGrant: {other:?}; proxy={pres:?}");
+                }
+            };
+            if let Message::Binary(raw) = msg
+                && SessionStreamFrame::decode(raw.as_ref()).unwrap().kind
+                    == SessionStreamFrameKind::Control
+            {
+                got_lg = true;
+            }
+        }
+
+        // Send unconfirmed input so `unconfirmed_input` holds retained bytes.
+        let retained_in = SessionStreamFrame::new(
+            SessionStreamFrameKind::Input,
+            epoch_1,
+            stream_id,
+            1,
+            b"secret-retained-input-must-not-replay".to_vec(),
+        );
+        client_ws
+            .send(Message::Binary(retained_in.encode().unwrap().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Trigger migration (`DirectUdp -> OrgRelayUdp` failover) and wait until the
+        // replacement stream is actively awaiting Ready!
+        let relay_view = OverlayView {
+            path_trials: None,
+            self_ip: Some("100.64.0.1".into()),
+            self_ip6: None,
+            overlay_socks5_port: None,
+            peers: vec![serde_json::from_value::<PeerInfo>(serde_json::json!({
+                "node_id": "peer-cancel",
+                "name": "peer-cancel",
+                "org": "primary",
+                "overlay_ip": "100.64.0.2",
+                "online": true,
+                "connection": "relay",
+                "relay_kind": "org",
+                "rtt_ms": 22,
+                "last_seen_ms": 1
+            }))
+            .unwrap()],
+            exit_node: None,
+            route_offer_withheld: None,
+            host_firewall: None,
+            dns: None,
+            srflx: None,
+            warm_relay: None,
+            direct_socks: Vec::new(),
+            derp_inbound_drops: None,
+            services: Vec::new(),
+        };
+        for _ in 0..4 {
+            let _ = rt_orig.carrier_hub().evaluate_overlay_view(&relay_view);
+        }
+        assert!(
+            rt_orig.carrier_hub().migration_gen() >= 1,
+            "carrier supervisor must trigger migration_gen >= 1"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            mig_stream_arrived.notified(),
+        )
+        .await
+        .expect("replacement migration stream must arrive at target");
+
+        // Switch account while migration handshake is in flight -> proxy MUST cancel immediately
+        // (well below the 4s migration handshake timeout!), close the replacement stream, and
+        // transmit ZERO replay input frames!
+        let started_cancel = std::time::Instant::now();
+        let _epoch_2 = primary.on_account_transition("user-other", "logout_during_migration");
+        tokio::time::timeout(std::time::Duration::from_secs(1), proxy_task)
+            .await
+            .expect(
+                "account transition MUST cancel in-flight migration promptly (<1s, NOT 4s timeout)",
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            started_cancel.elapsed() < std::time::Duration::from_secs(1),
+            "in-flight migration cancellation must not wait for handshake timeout"
+        );
+
+        let close_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < close_deadline
+            && !mig_stream_closed.load(Ordering::SeqCst)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            mig_stream_closed.load(Ordering::SeqCst),
+            "cancelled in-flight migration MUST drop/close its replacement QUIC stream"
+        );
+        assert_eq!(
+            mig_replay_inputs.load(Ordering::SeqCst),
+            0,
+            "cancelled in-flight migration MUST transmit ZERO retained replay input frames"
+        );
+
+        slow_server.abort();
+        p_os.abort();
+        p_so.abort();
+        drop(rt_orig);
         primary.session_stream.set_local_tenant_id(prev_tenant);
         primary.session_stream.set_local_agent_id(prev_agent);
     }
