@@ -16,7 +16,8 @@ use meshharbor_id::ObjectId;
 use meshharbor_node_core::session::{
     AttachmentState, CommandBlockRecord, CommandProvenance, ConnectivityState, DirectoryEnvelope,
     DirectoryPayload, DirectorySessionRecord, ExpiryReason, MAX_CLOCK_SKEW_MS, MAX_TTL_LONG_MS,
-    PersistenceCapabilities, ProcessState, ProvenanceConfidence, RecordingState, SurvivalAxis,
+    NotifyPolicy, PersistenceCapabilities, ProcessState, ProvenanceConfidence, RecordingState,
+    SurvivalAxis,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -300,9 +301,36 @@ pub struct SshSessionRow {
     pub notify_min_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_on_nonzero: Option<bool>,
+    #[serde(default)]
+    pub notify_disabled: bool,
     pub last_activity_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub exited_at: Option<DateTime<Utc>>,
+}
+
+impl SshSessionRow {
+    /// Resolve the session's authoritative persisted notification policy.
+    /// Explicit `notify_disabled == true` ALWAYS returns [`NotifyPolicy::Never`].
+    pub fn effective_notify_policy(&self) -> NotifyPolicy {
+        if self.notify_disabled {
+            return NotifyPolicy::Never;
+        }
+        match (self.notify_min_secs, self.notify_on_nonzero) {
+            (None, None) => NotifyPolicy::Default,
+            (min_secs, on_nonzero) => {
+                let secs = u64::from(min_secs.unwrap_or(60));
+                let nonzero = on_nonzero.unwrap_or(true);
+                if secs == 0 && !nonzero {
+                    NotifyPolicy::Never
+                } else {
+                    NotifyPolicy::Custom {
+                        min_duration_secs: secs,
+                        on_nonzero_exit: nonzero,
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Persisted `ssh_session_events` row.
@@ -798,6 +826,7 @@ fn row_to_session(row: &PgRow) -> Result<SshSessionRow, SshDirectoryError> {
     let binding_gen_raw: i64 = row.try_get("binding_gen").map_err(map_pg_err)?;
     let notify_min_secs_raw: Option<i32> = row.try_get("notify_min_secs").map_err(map_pg_err)?;
     let notify_on_nonzero: Option<bool> = row.try_get("notify_on_nonzero").map_err(map_pg_err)?;
+    let notify_disabled: bool = row.try_get("notify_disabled").map_err(map_pg_err)?;
     Ok(SshSessionRow {
         session_id: row.try_get("session_id").map_err(map_pg_err)?,
         tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
@@ -822,6 +851,7 @@ fn row_to_session(row: &PgRow) -> Result<SshSessionRow, SshDirectoryError> {
         binding_gen: u64::try_from(binding_gen_raw).unwrap_or(0),
         notify_min_secs: notify_min_secs_raw.and_then(|v| u32::try_from(v).ok()),
         notify_on_nonzero,
+        notify_disabled,
         last_activity_at: row.try_get("last_activity_at").map_err(map_pg_err)?,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         exited_at: row.try_get("exited_at").map_err(map_pg_err)?,
@@ -855,8 +885,8 @@ const SESSION_SELECT_COLS: &str = "\
     process_state, connectivity_state, attachment_state, recording_state, \
     name, tags_serialized, cwd, fg_process, writer_device, persistence_caps_json, \
     metadata_revision, pinned, exit_code, attached_viewers, writer_gen, \
-    binding_gen, notify_min_secs, notify_on_nonzero, last_activity_at, \
-    created_at, exited_at";
+    binding_gen, notify_min_secs, notify_on_nonzero, notify_disabled, \
+    last_activity_at, created_at, exited_at";
 
 const MANIFEST_SELECT_COLS: &str = "\
     session_id, tenant_id, agent_id, host_incarnation, tail_excerpt, \
@@ -2510,20 +2540,23 @@ impl SshDirectoryDao {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Persist authoritative session notification policy (`notify_min_secs` and
-    /// `notify_on_nonzero`) after the target host acknowledges `notify_policy`.
+    /// Persist authoritative session notification policy (`notify_min_secs`,
+    /// `notify_on_nonzero`, and `notify_disabled`) after the target host
+    /// acknowledges `notify_policy` (Board C P2 #1).
     pub async fn update_session_notify_policy(
         &self,
         tenant_id: ObjectId,
         session_id: Uuid,
         notify_min_secs: Option<u32>,
         notify_on_nonzero: Option<bool>,
+        notify_disabled: Option<bool>,
     ) -> Result<Option<SshSessionRow>, SshDirectoryError> {
         let min_secs = notify_min_secs.map(|v| i32::try_from(v).unwrap_or(i32::MAX));
         let sql = format!(
             "UPDATE ssh_sessions \
              SET notify_min_secs = COALESCE($3, notify_min_secs), \
                  notify_on_nonzero = COALESCE($4, notify_on_nonzero), \
+                 notify_disabled = COALESCE($5, notify_disabled), \
                  updated_at = now() \
              WHERE tenant_id = $1 AND session_id = $2 \
              RETURNING {SESSION_SELECT_COLS}"
@@ -2533,10 +2566,25 @@ impl SshDirectoryDao {
             .bind(session_id)
             .bind(min_secs)
             .bind(notify_on_nonzero)
+            .bind(notify_disabled)
             .fetch_optional(self.db.pool())
             .await
             .map_err(map_pg_err)?;
         row.as_ref().map(row_to_session).transpose()
+    }
+
+    /// Resolve the session's authoritative persisted [`NotifyPolicy`].
+    /// Returns `Ok(None)` if the session does not exist.
+    pub async fn resolve_session_notify_policy(
+        &self,
+        tenant_id: ObjectId,
+        session_id: Uuid,
+    ) -> Result<Option<NotifyPolicy>, SshDirectoryError> {
+        match self.get_session(tenant_id, session_id).await {
+            Ok(sess) => Ok(Some(sess.effective_notify_policy())),
+            Err(SshDirectoryError::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Mark all sessions for an agent `connectivity_state = 'offline'` without
@@ -4039,5 +4087,62 @@ mod tests {
             &max_name, &max_tags, &max_cwd, &max_fg, &max_writer, &max_caps,
         );
         assert_eq!(total, MINIMAL_LIVE_STUB_BYTES);
+    }
+
+    #[test]
+    fn session_effective_notify_policy_enforces_disabled_never_and_custom_thresholds() {
+        let now = Utc::now();
+        let mut row = SshSessionRow {
+            session_id: Uuid::new_v4(),
+            tenant_id: ObjectId::new(),
+            agent_id: ObjectId::new(),
+            host_incarnation: Uuid::new_v4(),
+            owner_principal_id: ObjectId::new().to_hex(),
+            process_state: ProcessState::Running,
+            connectivity_state: ConnectivityState::Online,
+            attachment_state: AttachmentState::Detached,
+            recording_state: RecordingState::Active,
+            name: String::new(),
+            tags: Vec::new(),
+            cwd: String::new(),
+            fg_process: String::new(),
+            writer_device: String::new(),
+            persistence_caps_json: "{}".into(),
+            metadata_revision: 1,
+            pinned: false,
+            exit_code: None,
+            attached_viewers: 0,
+            writer_gen: 1,
+            binding_gen: 1,
+            notify_min_secs: None,
+            notify_on_nonzero: None,
+            notify_disabled: false,
+            last_activity_at: now,
+            created_at: now,
+            exited_at: None,
+        };
+
+        assert_eq!(row.effective_notify_policy(), NotifyPolicy::Default);
+
+        row.notify_min_secs = Some(120);
+        row.notify_on_nonzero = Some(true);
+        assert_eq!(
+            row.effective_notify_policy(),
+            NotifyPolicy::Custom {
+                min_duration_secs: 120,
+                on_nonzero_exit: true,
+            }
+        );
+
+        // Explicit `notify_disabled = true` ALWAYS yields `NotifyPolicy::Never` even if
+        // custom thresholds were previously persisted.
+        row.notify_disabled = true;
+        assert_eq!(row.effective_notify_policy(), NotifyPolicy::Never);
+
+        // Legacy `(0, false)` without `notify_disabled` also resolves safely to `Never`.
+        row.notify_disabled = false;
+        row.notify_min_secs = Some(0);
+        row.notify_on_nonzero = Some(false);
+        assert_eq!(row.effective_notify_policy(), NotifyPolicy::Never);
     }
 }

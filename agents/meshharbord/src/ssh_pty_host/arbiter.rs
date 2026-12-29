@@ -919,6 +919,63 @@ impl SessionArbiter {
             .unwrap_or(HostHandoffOutcome::Unknown)
     }
 
+    /// Actively cancel a pending handoff or revoke a lease promoted for `handoff_id`
+    /// (called on account transition / epoch disposal so a host NEVER promotes or retains
+    /// a disposed account's handoff grant — `Board A F7`).
+    pub fn cancel_handoff_transaction(
+        &mut self,
+        handoff_id: Uuid,
+        reason: &str,
+        now_ms: u64,
+    ) -> (bool, Vec<ArbiterEffect>) {
+        let _ = self.expire_timeouts(now_ms);
+        let mut effects = Vec::new();
+        let mut affected = false;
+
+        if let QuiesceState::Pending(ref p) = self.quiesce_state
+            && p.handoff_id == Some(handoff_id)
+        {
+            self.quiesce_state = QuiesceState::Idle;
+            self.record_handoff_outcome(
+                handoff_id,
+                HostHandoffOutcome::Rejected {
+                    reason: reason.to_string(),
+                },
+            );
+            affected = true;
+        }
+
+        if let Some(ref ph) = self.pending_handoff
+            && ph.handoff_id == handoff_id
+        {
+            self.pending_handoff = None;
+            self.record_handoff_outcome(
+                handoff_id,
+                HostHandoffOutcome::Rejected {
+                    reason: reason.to_string(),
+                },
+            );
+            affected = true;
+        }
+
+        if let Some(HostHandoffOutcome::Committed { lease, .. }) =
+            self.handoff_outcomes.get(&handoff_id).cloned()
+            && let Some(ref active) = self.active_writer
+            && active.writer_gen == lease.writer_gen
+        {
+            let revoked_gen = active.writer_gen;
+            self.active_writer = None;
+            self.prepared_bindings.clear();
+            effects.push(ArbiterEffect::NotifyIncumbentRevoked {
+                revoked_writer_gen: revoked_gen,
+                superseded_by_gen: self.writer_gen,
+            });
+            affected = true;
+        }
+
+        (affected, effects)
+    }
+
     fn record_handoff_outcome(&mut self, handoff_id: Uuid, outcome: HostHandoffOutcome) {
         if !self.handoff_outcomes.contains_key(&handoff_id) {
             while self.handoff_outcome_order.len() >= MAX_RETAINED_HANDOFF_OUTCOMES {
@@ -2496,5 +2553,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cancel_handoff_transaction_prevents_pending_quiescence_promotion_after_account_transition() {
+        let key = test_key();
+        let mut arb = SessionArbiter::new(key, 80, 24);
+        let t0 = 1_000_000u64;
+
+        // Attach incumbent writer and start an in-flight OS write so handoff parks in QuiescencePending.
+        let (out, _) = arb.handle_control(
+            &ctrl_req(
+                key,
+                Uuid::new_v4(),
+                t0,
+                t0 + 60_000,
+                SessionControlIntent::Attach { quiesce_wait_ms: 0 },
+            ),
+            caller("alice", "desktop"),
+            t0,
+        );
+        let lease = match out {
+            ControlOutcome::Granted { lease } => lease,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        assert!(matches!(
+            arb.accept_input(&input_frame(key, &lease, 0, b"hello"), t0 + 10),
+            InputAcceptOutcome::WriteFresh { .. }
+        ));
+        assert!(arb.has_in_flight_os_write());
+
+        // Commit handoff while OS write is in flight -> parks in QuiescencePending.
+        let hid = Uuid::new_v4();
+        let rbid = Uuid::new_v4();
+        let (ho_out, _) = arb.commit_handoff_transaction(
+            hid,
+            lease.writer_gen,
+            rbid,
+            caller("alice", "native"),
+            t0 + 20,
+        );
+        assert!(matches!(ho_out, ControlOutcome::QuiescencePending { .. }));
+        assert!(arb.is_quiescence_pending());
+
+        // Account transition occurs before OS write finishes -> cancel pending handoff (`Board A F7`)!
+        let (affected, _) = arb.cancel_handoff_transaction(hid, "account_epoch_changed", t0 + 25);
+        assert!(affected);
+        assert!(!arb.is_quiescence_pending());
+        assert!(matches!(
+            arb.handoff_outcome(hid),
+            HostHandoffOutcome::Rejected { .. }
+        ));
+
+        // Now OS write completes -> MUST NOT promote the disposed account's handoff grant!
+        let report = arb.on_os_write_progress(5, true, t0 + 30);
+        assert!(
+            report.promoted.is_none(),
+            "cancelled handoff must NEVER promote after OS write completes"
+        );
+        assert!(arb.active_writer().is_none());
     }
 }

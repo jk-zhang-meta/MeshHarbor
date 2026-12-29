@@ -167,6 +167,12 @@ fn verify_token_ct(expected: &str, presented: &str) -> bool {
     !a.is_empty() && a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
+struct ActiveStagingCopy {
+    cancel: tokio_util::sync::CancellationToken,
+    tmp_paths: Arc<Mutex<Vec<PathBuf>>>,
+    done_rx: watch::Receiver<bool>,
+}
+
 struct SyncInner {
     config: ClipboardSyncConfig,
     ring: ClipboardSyncRing,
@@ -182,6 +188,10 @@ struct SyncInner {
     pending_relay_items: HashMap<String, u64>,
     /// Active waiters currently inside relay backoff retry loop, woken immediately on `"relay_ready"`.
     relay_ready_waiters: HashMap<String, Arc<tokio::sync::Notify>>,
+    /// Single fetch owner enforcement per `(account_generation, item_id)` so overlapping
+    /// `relay_ready` notifications or concurrent applies NEVER spawn a competing writer
+    /// to the same `.part` path (`Board B #7`).
+    in_flight_downloads: HashMap<(u64, String), Arc<tokio::sync::Notify>>,
 }
 
 pub struct ClipboardSyncManager {
@@ -198,6 +208,11 @@ pub struct ClipboardSyncManager {
     /// Shared logout/commit fence lock serializing `clear_on_logout` against outbound
     /// source publication and staged Downloads commits (`Board B #4`).
     logout_commit_lock: tokio::sync::Mutex<()>,
+    /// Active Downloads staging copies tracked from BEFORE temp-file creation through
+    /// final rename so `clear_on_logout` cancels, joins, and deletes all temp files
+    /// synchronously before returning (`Board B #2`).
+    active_staging_copies: Mutex<HashMap<u64, ActiveStagingCopy>>,
+    next_staging_copy_id: AtomicU64,
     /// Cancellable desktop monitor lifecycle.
     monitor_cancel_tx: watch::Sender<bool>,
     monitor_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -248,9 +263,12 @@ impl ClipboardSyncManager {
                 outbound_sources: HashMap::new(),
                 pending_relay_items: HashMap::new(),
                 relay_ready_waiters: HashMap::new(),
+                in_flight_downloads: HashMap::new(),
             }),
             os_clipboard_lock: tokio::sync::Mutex::new(()),
             logout_commit_lock: tokio::sync::Mutex::new(()),
+            active_staging_copies: Mutex::new(HashMap::new()),
+            next_staging_copy_id: AtomicU64::new(1),
             monitor_cancel_tx,
             monitor_task: tokio::sync::Mutex::new(None),
             account_generation: AtomicU64::new(1),
@@ -437,18 +455,86 @@ impl ClipboardSyncManager {
                 tracing::warn!("clipboard-sync: monitor task did not exit within 3s during logout");
             }
         }
+        // Cancel every in-flight Downloads staging copy immediately AND synchronously join
+        // them before returning so zero staging temp files or workers survive logout (`Board B #2`)!
+        let mut active_copies: Vec<(
+            tokio_util::sync::CancellationToken,
+            watch::Receiver<bool>,
+            Arc<Mutex<Vec<PathBuf>>>,
+        )> = {
+            let g = self
+                .active_staging_copies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.values()
+                .map(|c| {
+                    (
+                        c.cancel.clone(),
+                        c.done_rx.clone(),
+                        Arc::clone(&c.tmp_paths),
+                    )
+                })
+                .collect()
+        };
+        for (tok, _, _) in &active_copies {
+            tok.cancel();
+        }
+        for (_, done_rx, tmp_paths) in &mut active_copies {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while !*done_rx.borrow_and_update() {
+                    if done_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            let leftover: Vec<PathBuf> = tmp_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect();
+            for p in leftover {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+
         let _commit_guard = self.logout_commit_lock.lock().await;
+        // Defensive sweep under `logout_commit_lock`: no new copy can register once
+        // `account_generation` bumped + `logged_out = true`, so cancel & unlink any residual paths.
+        {
+            let copies = self
+                .active_staging_copies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for c in copies.values() {
+                c.cancel.cancel();
+                let leftover: Vec<PathBuf> = c
+                    .tmp_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain(..)
+                    .collect();
+                for p in leftover {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
         let _os_guard = self.os_clipboard_lock.lock().await;
-        let waiters: Vec<Arc<tokio::sync::Notify>> = {
+        let (waiters, dl_waiters): (Vec<Arc<tokio::sync::Notify>>, Vec<Arc<tokio::sync::Notify>>) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.ring.clear_on_logout();
             g.outbound_sources.clear();
             g.pending_relay_items.clear();
             g.last_seen_sha = None;
             g.last_seen_files_fp = None;
-            g.relay_ready_waiters.drain().map(|(_, n)| n).collect()
+            let rw = g.relay_ready_waiters.drain().map(|(_, n)| n).collect();
+            let dw = g.in_flight_downloads.drain().map(|(_, n)| n).collect();
+            (rw, dw)
         };
         for n in waiters {
+            n.notify_waiters();
+        }
+        for n in dl_waiters {
             n.notify_waiters();
         }
         let _ = std::fs::remove_dir_all(&self.cache_dir);
@@ -1365,13 +1451,21 @@ impl ClipboardSyncManager {
         let is_relay_ready = env.transport.as_deref() == Some("relay_ready");
         if is_relay_ready {
             self.notify_relay_ready_waiter(&env.id);
-            let already_ready = {
+            let (already_ready, already_in_flight) = {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.ring
+                let ready = g
+                    .ring
                     .get_payload(&env.id)
-                    .is_some_and(|(it, _)| it.fetch_state.as_deref() == Some("ready"))
+                    .is_some_and(|(it, _)| it.fetch_state.as_deref() == Some("ready"));
+                let in_flight = g
+                    .in_flight_downloads
+                    .contains_key(&(start_gen, env.id.clone()));
+                (ready, in_flight)
             };
-            if already_ready {
+            // Single-owner fetch dedup (`Board B #7`): if an active fetch owner is already
+            // downloading this item for the current generation, `notify_relay_ready_waiter`
+            // already woke it — NEVER start a competing writer to the same `.part` file!
+            if already_ready || already_in_flight {
                 return Ok(None);
             }
         }
@@ -1544,13 +1638,21 @@ impl ClipboardSyncManager {
         let is_relay_ready = env.transport.as_deref() == Some("relay_ready");
         if is_relay_ready {
             self.notify_relay_ready_waiter(&env.id);
-            let already_ready = {
+            let (already_ready, already_in_flight) = {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.ring
+                let ready = g
+                    .ring
                     .get_payload(&env.id)
-                    .is_some_and(|(it, _)| it.fetch_state.as_deref() == Some("ready"))
+                    .is_some_and(|(it, _)| it.fetch_state.as_deref() == Some("ready"));
+                let in_flight = g
+                    .in_flight_downloads
+                    .contains_key(&(start_gen, env.id.clone()));
+                (ready, in_flight)
             };
-            if already_ready {
+            // Single-owner fetch dedup (`Board B #7`): if an active fetch owner is already
+            // downloading this item for the current generation, `notify_relay_ready_waiter`
+            // already woke it — NEVER start a competing writer to the same `.part` file!
+            if already_ready || already_in_flight {
                 return Ok(None);
             }
         }
@@ -1674,6 +1776,91 @@ impl ClipboardSyncManager {
                 "clipboard transfer cancelled by logout".into(),
             ));
         }
+
+        // Enforce strictly ONE fetch owner per `(expected_gen, item_id)` (`Board B #7`):
+        // concurrent callers (e.g. overlapping `relay_ready` or on-demand `apply`) wait for
+        // the active owner and reuse its validated files instead of truncating the same `.part`!
+        struct FetchOwnerGuard<'a> {
+            mgr: &'a ClipboardSyncManager,
+            key: (u64, String),
+            notify: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for FetchOwnerGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut g = self.mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(cur) = g.in_flight_downloads.get(&self.key)
+                        && Arc::ptr_eq(cur, &self.notify)
+                    {
+                        g.in_flight_downloads.remove(&self.key);
+                    }
+                }
+                self.notify.notify_waiters();
+            }
+        }
+
+        let owner_key = (expected_gen, item_id.to_string());
+        let mut owner_cancel_rx = self.transfer_cancel_tx.subscribe();
+        let _owner_guard = loop {
+            if !self.is_generation_current(expected_gen) {
+                return Err(ClipboardMgrError::Validation(
+                    "clipboard transfer cancelled by logout".into(),
+                ));
+            }
+            let existing = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(n) = g.in_flight_downloads.get(&owner_key) {
+                    Err(Arc::clone(n))
+                } else {
+                    let n = Arc::new(tokio::sync::Notify::new());
+                    g.in_flight_downloads.insert(owner_key.clone(), Arc::clone(&n));
+                    Ok(n)
+                }
+            };
+            match existing {
+                Ok(notify) => {
+                    break FetchOwnerGuard {
+                        mgr: self,
+                        key: owner_key,
+                        notify,
+                    };
+                }
+                Err(existing_notify) => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_generation_change(&mut owner_cancel_rx, expected_gen) => {
+                            return Err(ClipboardMgrError::Validation(
+                                "clipboard transfer cancelled by logout".into(),
+                            ));
+                        }
+                        _ = existing_notify.notified() => {}
+                    }
+                    // After the previous owner finishes, check if the item is already materialized & ready!
+                    let already_materialized: Option<(Vec<PathBuf>, &'static str)> = {
+                        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        g.ring.get_payload(item_id).and_then(|(it, _)| {
+                            if it.fetch_state.as_deref() == Some("ready")
+                                && it.local_paths.len() == files.len()
+                                && it.local_paths.iter().all(|p| Path::new(p).is_file())
+                            {
+                                let tr = if it.transport.as_deref() == Some("relay") {
+                                    "relay"
+                                } else {
+                                    "p2p"
+                                };
+                                Some((it.local_paths.iter().map(PathBuf::from).collect(), tr))
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(ready) = already_materialized {
+                        return Ok(ready);
+                    }
+                }
+            }
+        };
+
         let item_dir = self.cache_dir.join(sanitize_cache_segment(item_id));
         tokio::fs::create_dir_all(&item_dir).await.map_err(|e| {
             ClipboardMgrError::Persistence(format!("create clipboard cache dir failed: {e}"))
@@ -2878,15 +3065,81 @@ async fn post_envelope_best_effort(
 }
 
 impl ClipboardSyncManager {
-    /// Stage Downloads copies into hidden temp files, then acquire `logout_commit_lock`,
-    /// re-verify `account_generation`, and atomically rename into Downloads (deleting all
-    /// staged temp files immediately if logout occurred — `Board B #4`).
+    /// Stage Downloads copies into hidden temp files tracked under `active_staging_copies`
+    /// and fenced by `logout_commit_lock` from BEFORE creating any temp file through atomic
+    /// final rename (`Board B #2`).
+    ///
+    /// Guarantees:
+    /// - `clear_on_logout()` cancels, synchronously joins, and removes every in-flight staging
+    ///   temp file BEFORE returning, so zero old-account plaintext survives logout in Downloads.
+    /// - Every chunk checks cancellation & `account_generation` so even large copies abort immediately.
     async fn save_files_to_downloads_fenced(
         &self,
         local_paths: &[String],
         expected_gen: u64,
         dl_dir_override: Option<PathBuf>,
     ) -> Result<Vec<String>, ClipboardMgrError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let copy_id = self.next_staging_copy_id.fetch_add(1, Ordering::AcqRel);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let tracked_tmp_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = watch::channel(false);
+
+        // Register under `logout_commit_lock` + verify `account_generation` STRICTLY BEFORE
+        // creating any directory or temp file in Downloads (`Board B #2`)!
+        {
+            let _commit_guard = self.logout_commit_lock.lock().await;
+            if !self.is_generation_current(expected_gen) {
+                return Err(ClipboardMgrError::Validation(
+                    "clipboard apply cancelled by logout".into(),
+                ));
+            }
+            self.active_staging_copies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    copy_id,
+                    ActiveStagingCopy {
+                        cancel: cancel.clone(),
+                        tmp_paths: Arc::clone(&tracked_tmp_paths),
+                        done_rx,
+                    },
+                );
+        }
+
+        struct StagingCopyGuard<'a> {
+            mgr: &'a ClipboardSyncManager,
+            copy_id: u64,
+            tmp_paths: Arc<Mutex<Vec<PathBuf>>>,
+            done_tx: watch::Sender<bool>,
+        }
+        impl Drop for StagingCopyGuard<'_> {
+            fn drop(&mut self) {
+                let leftovers: Vec<PathBuf> = self
+                    .tmp_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain(..)
+                    .collect();
+                for p in leftovers {
+                    let _ = std::fs::remove_file(p);
+                }
+                self.mgr
+                    .active_staging_copies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.copy_id);
+                let _ = self.done_tx.send(true);
+            }
+        }
+        let _staging_guard = StagingCopyGuard {
+            mgr: self,
+            copy_id,
+            tmp_paths: Arc::clone(&tracked_tmp_paths),
+            done_tx,
+        };
+
         let dl_dir = dl_dir_override.unwrap_or_else(|| {
             directories::UserDirs::new()
                 .and_then(|u| u.download_dir().map(Path::to_path_buf))
@@ -2897,15 +3150,10 @@ impl ClipboardSyncManager {
         })?;
 
         let mut staged: Vec<(PathBuf, String)> = Vec::with_capacity(local_paths.len());
-        let cleanup_staged = |items: &[(PathBuf, String)]| {
-            for (tmp, _) in items {
-                let _ = std::fs::remove_file(tmp);
-            }
-        };
+        let mut buf = vec![0u8; 64 * 1024];
 
         for (idx, src_str) in local_paths.iter().enumerate() {
-            if !self.is_generation_current(expected_gen) {
-                cleanup_staged(&staged);
+            if cancel.is_cancelled() || !self.is_generation_current(expected_gen) {
                 return Err(ClipboardMgrError::Validation(
                     "clipboard apply cancelled by logout".into(),
                 ));
@@ -2920,26 +3168,57 @@ impl ClipboardSyncManager {
                 .unwrap_or("clipboard-file");
             let base_name = sanitize_cache_filename(raw_name, idx);
             let tmp_path = dl_dir.join(format!(".meshharbor-dl-stage-{}.tmp", new_uuid_v4()));
-            if let Err(e) = std::fs::copy(src, &tmp_path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                cleanup_staged(&staged);
-                return Err(ClipboardMgrError::Persistence(format!(
-                    "stage clipboard file for Downloads: {e}"
-                )));
+
+            // Track temp path BEFORE opening/creating on disk so logout always knows its exact path!
+            tracked_tmp_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(tmp_path.clone());
+
+            let mut reader = tokio::fs::File::open(src).await.map_err(|e| {
+                ClipboardMgrError::Persistence(format!("open clipboard file for Downloads: {e}"))
+            })?;
+            let mut writer = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
+                ClipboardMgrError::Persistence(format!("create clipboard Downloads staging file: {e}"))
+            })?;
+
+            loop {
+                if cancel.is_cancelled() || !self.is_generation_current(expected_gen) {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(ClipboardMgrError::Validation(
+                        "clipboard apply cancelled by logout".into(),
+                    ));
+                }
+                let n = reader.read(&mut buf).await.map_err(|e| {
+                    ClipboardMgrError::Persistence(format!("read clipboard source file: {e}"))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).await.map_err(|e| {
+                    ClipboardMgrError::Persistence(format!(
+                        "stage clipboard file for Downloads: {e}"
+                    ))
+                })?;
+                tokio::task::yield_now().await;
             }
+            writer.flush().await.map_err(|e| {
+                ClipboardMgrError::Persistence(format!("flush staged clipboard file: {e}"))
+            })?;
+            drop(writer);
             staged.push((tmp_path, base_name));
         }
 
         let _commit_guard = self.logout_commit_lock.lock().await;
-        if !self.is_generation_current(expected_gen) {
-            cleanup_staged(&staged);
+        if cancel.is_cancelled() || !self.is_generation_current(expected_gen) {
             return Err(ClipboardMgrError::Validation(
                 "clipboard apply cancelled by logout".into(),
             ));
         }
 
         let mut saved = Vec::with_capacity(staged.len());
-        for (i, (tmp_path, base_name)) in staged.iter().enumerate() {
+        for (tmp_path, base_name) in &staged {
             let mut dest = dl_dir.join(base_name);
             if dest.exists() {
                 let stem = Path::new(base_name)
@@ -2961,12 +3240,16 @@ impl ClipboardSyncManager {
                     }
                 }
             }
-            if let Err(e) = std::fs::rename(tmp_path, &dest) {
-                cleanup_staged(&staged[i..]);
-                return Err(ClipboardMgrError::Persistence(format!(
+            std::fs::rename(tmp_path, &dest).map_err(|e| {
+                ClipboardMgrError::Persistence(format!(
                     "commit staged clipboard file to Downloads: {e}"
-                )));
-            }
+                ))
+            })?;
+            // Successfully committed to final destination; remove from pending-cleanup list.
+            tracked_tmp_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|p| p != tmp_path);
             saved.push(dest.to_string_lossy().into_owned());
         }
         Ok(saved)
@@ -4258,6 +4541,192 @@ mod tests {
         assert_eq!(resumed.local_paths.len(), 1);
         assert_eq!(std::fs::read(&resumed.local_paths[0]).unwrap(), payload);
         assert!(!mgr.inner.lock().unwrap().pending_relay_items.contains_key(&item_id));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn clear_on_logout_cancels_joins_and_deletes_in_flight_downloads_staging_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            tmp.path().to_path_buf(),
+            "dev-a".into(),
+            "Mac".into(),
+            String::new(),
+            String::new(),
+        );
+        let gen_before = mgr.current_generation();
+        // Multi-megabyte source file so chunked copy is genuinely in flight when logout fires!
+        let src_file = tmp.path().join("big-secret.bin");
+        std::fs::write(&src_file, vec![0x5Au8; 16 * 1024 * 1024]).unwrap();
+        let dl_dir = tmp.path().join("downloads-live");
+
+        let mgr_copy = Arc::clone(&mgr);
+        let src_str = src_file.to_string_lossy().into_owned();
+        let dl_copy = dl_dir.clone();
+        let copy_task = tokio::spawn(async move {
+            mgr_copy
+                .save_files_to_downloads_fenced(&[src_str], gen_before, Some(dl_copy))
+                .await
+        });
+
+        // Wait until staging copy has registered itself in `active_staging_copies`.
+        for _ in 0..100 {
+            if !mgr.active_staging_copies.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Logout MUST cancel, join, and delete all Downloads staging temp files before returning!
+        mgr.clear_on_logout().await;
+        assert!(
+            mgr.active_staging_copies.lock().unwrap().is_empty(),
+            "clear_on_logout must join all active staging copies before returning"
+        );
+        let remaining: Vec<_> = std::fs::read_dir(&dl_dir)
+            .map(|rd| rd.flatten().collect())
+            .unwrap_or_default();
+        assert!(
+            remaining.is_empty(),
+            "Downloads must contain ZERO staging or committed files after clear_on_logout; got {:?}",
+            remaining
+        );
+        let res = copy_task.await.unwrap();
+        assert!(
+            res.is_err(),
+            "in-flight Downloads staging copy must fail on concurrent logout"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_relay_ready_wakes_single_fetch_owner_without_competing_part_writer() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let payload = vec![0x33u8; 256 * 1024];
+        let sha = sha256_hex(&payload);
+        let payload_len = payload.len();
+        let server_requests = Arc::new(AtomicUsize::new(0));
+        let req_count = Arc::clone(&server_requests);
+        let payload_srv = payload.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let count_c = Arc::clone(&req_count);
+                let data_c = payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 2048];
+                    let _ = sock.read(&mut req).await;
+                    let n = count_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        // First request gets 404 so owner parks on relay_ready waiter,
+                        // second request streams slowly to expose any competing writer!
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-MeshHarbor-Total-Chunks: 1\r\nConnection: close\r\n\r\n",
+                        data_c.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let half = data_c.len() / 2;
+                    let _ = sock.write_all(&data_c[..half]).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let _ = sock.write_all(&data_c[half..]).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            tmp.path().to_path_buf(),
+            "dev-b".into(),
+            "Linux".into(),
+            format!("http://{addr}"),
+            "tok".into(),
+        );
+        let desc = ClipboardFileDescriptor {
+            name: "archive.bin".into(),
+            size_bytes: payload_len as u64,
+            sha256: sha.clone(),
+            mime: Some("application/octet-stream".into()),
+            relative_path: None,
+        };
+        let (_, manifest_sha, _) = validate_file_descriptors(std::slice::from_ref(&desc)).unwrap();
+        let item_id = new_uuid_v4();
+
+        let initial_env = ClipboardSyncEnvelope {
+            id: item_id.clone(),
+            source_device_id: "dev-a".into(),
+            source_device_name: "Mac".into(),
+            kind: ClipboardItemKind::Files,
+            content_b64: String::new(),
+            size_bytes: payload_len,
+            sha256: manifest_sha,
+            created_at_ms: now_unix_ms(),
+            image_mime: None,
+            thumbnail_b64: None,
+            files: vec![desc],
+            transfer_source: Some(ClipboardTransferSource {
+                source_overlay_addr: None,
+                fetch_token: None,
+                expires_at_ms: Some(now_unix_ms() + 60_000),
+                relay_blob_id: Some(item_id.clone()),
+            }),
+            transport: Some("p2p".into()),
+        };
+
+        let mgr1 = Arc::clone(&mgr);
+        let env1 = serde_json::to_value(&initial_env).unwrap();
+        let t1 = tokio::spawn(async move { mgr1.handle_remote_sync(env1).await });
+
+        // Wait until first fetch owner is actively in flight and parked on relay retry.
+        for _ in 0..100 {
+            if server_requests.load(Ordering::SeqCst) >= 1
+                && mgr
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .in_flight_downloads
+                    .contains_key(&(mgr.current_generation(), item_id.clone()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Fire TWO overlapping `relay_ready` notifications while owner is still downloading!
+        let mut ready_env = initial_env;
+        ready_env.transport = Some("relay_ready".into());
+        let r_val = serde_json::to_value(&ready_env).unwrap();
+        let r2 = mgr.handle_remote_sync(r_val.clone()).await.unwrap();
+        let r3 = mgr.handle_remote_sync(r_val).await.unwrap();
+        assert!(
+            r2.is_none(),
+            "overlapping relay_ready must wake owner, not start competing fetch"
+        );
+        assert!(
+            r3.is_none(),
+            "second overlapping relay_ready must not start competing fetch"
+        );
+
+        let owner_res = t1.await.unwrap().unwrap().expect("owner finishes ready");
+        assert_eq!(owner_res.fetch_state.as_deref(), Some("ready"));
+        assert_eq!(std::fs::read(&owner_res.local_paths[0]).unwrap(), payload);
+        // Strictly 2 HTTP requests total: initial 404 + single woken owner retry (zero competing writers!).
+        assert_eq!(
+            server_requests.load(Ordering::SeqCst),
+            2,
+            "overlapping relay_ready notifications must NEVER launch competing downloads"
+        );
         srv.abort();
     }
 }

@@ -98,6 +98,11 @@ pub struct NodeSearchResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedAgentSearchHit {
     pub agent_id: ObjectId,
+    /// Exact per-agent RPC `request_id` used by the target agent to bind AEAD/HKDF
+    /// context (`"{request_id}:search"`, Board B #5).
+    pub request_id: String,
+    /// Explicit AEAD/HKDF E2EE context string (`format!("{request_id}:search")`).
+    pub e2ee_context: String,
     pub agent_pub_b64: String,
     pub agent_nonce_b64: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,7 +115,9 @@ pub struct EncryptedAgentSearchHit {
 
 impl EncryptedAgentSearchHit {
     pub fn estimated_bytes(&self) -> usize {
-        160 + self.agent_pub_b64.len()
+        160 + self.request_id.len()
+            + self.e2ee_context.len()
+            + self.agent_pub_b64.len()
             + self.agent_nonce_b64.len()
             + self.peer_auth_sig_b64.as_ref().map_or(0, String::len)
             + self.ciphertext_b64.len()
@@ -189,84 +196,16 @@ impl NodeRecordingSearchClient for HubNodeRecordingSearchClient {
 
     async fn search_node_recordings(
         &self,
-        agent_id: ObjectId,
-        request: &NodeSearchRequest,
+        _agent_id: ObjectId,
+        _request: &NodeSearchRequest,
     ) -> Result<NodeSearchResponse, NodeSearchError> {
-        let session_ids: Vec<String> = request.session_ids.iter().map(Uuid::to_string).collect();
-        let reply = self
-            .rc_hub
-            .ssh_recording_search_on_agent(
-                agent_id,
-                self.tenant_id,
-                request.query.clone(),
-                request.case_sensitive,
-                session_ids,
-                request.max_decompressed_bytes,
-                request.max_cpu_wall_ms,
-                u32::try_from(request.max_hits).unwrap_or(50),
-                None,
-                None,
-                self.per_node_timeout,
-            )
-            .await
-            .map_err(|err| match err {
-                meshharbor_remote_control::error::Error::AgentOffline(_) => {
-                    NodeSearchError::Offline
-                }
-                meshharbor_remote_control::error::Error::ExecTimeout(_) => {
-                    NodeSearchError::TimedOut
-                }
-                other => NodeSearchError::Failed(other.to_string()),
-            })?;
-
-        if let Some(err) = reply.error {
-            return Err(NodeSearchError::Failed(err));
-        }
-
-        let mut hits = Vec::with_capacity(reply.hits.len());
-        for raw in reply.hits {
-            let Some(session_id) = raw
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Uuid::parse_str(s).ok())
-            else {
-                continue;
-            };
-            // Only accept hits for sessions the caller was actually authorized to search!
-            if !request.session_ids.is_empty() && !request.session_ids.contains(&session_id) {
-                continue;
-            }
-            let frame_seq = raw
-                .get("frame_seq")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let raw_offset = raw
-                .get("raw_offset")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let ts_ms = raw.get("ts_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-            let snippet = raw
-                .get("snippet")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            hits.push(NodeSearchHit {
-                // Force authoritative `agent_id` from the authenticated hub target.
-                agent_id,
-                session_id,
-                frame_seq,
-                raw_offset,
-                ts_ms,
-                snippet,
-            });
-        }
-
-        Ok(NodeSearchResponse {
-            hits,
-            scanned_decompressed_bytes: reply.scanned_decompressed_bytes,
-            elapsed_ms: reply.elapsed_ms,
-            truncated: reply.truncated,
-        })
+        // Board B #5 + Board A F16: Production Tier-2 recording search is
+        // strictly mandatory-E2EE. NEVER dispatch an unencrypted
+        // `SshRecordingSearchRequest` to an agent or accept plaintext `hits`!
+        Err(NodeSearchError::Failed(
+            "plaintext Tier-2 recording search is forbidden; E2EE client_pub_b64 and client_nonce_b64 are required"
+                .into(),
+        ))
     }
 
     async fn search_node_recordings_encrypted(
@@ -288,8 +227,8 @@ impl NodeRecordingSearchClient for HubNodeRecordingSearchClient {
                 request.max_decompressed_bytes,
                 request.max_cpu_wall_ms,
                 u32::try_from(request.max_hits).unwrap_or(50),
-                Some(client_pub_b64.to_string()),
-                Some(client_nonce_b64.to_string()),
+                client_pub_b64.to_string(),
+                client_nonce_b64.to_string(),
                 self.per_node_timeout,
             )
             .await
@@ -307,6 +246,18 @@ impl NodeRecordingSearchClient for HubNodeRecordingSearchClient {
             return Err(NodeSearchError::Failed(err));
         }
 
+        if !reply.hits.is_empty() {
+            return Err(NodeSearchError::Failed(
+                "target agent returned forbidden plaintext hits on E2EE recording search".into(),
+            ));
+        }
+
+        if reply.request_id.trim().is_empty() {
+            return Err(NodeSearchError::Failed(
+                "target agent E2EE recording search reply missing request_id".into(),
+            ));
+        }
+
         let (Some(agent_pub_b64), Some(agent_nonce_b64), Some(ciphertext_b64)) = (
             reply.agent_pub_b64,
             reply.agent_nonce_b64,
@@ -317,8 +268,12 @@ impl NodeRecordingSearchClient for HubNodeRecordingSearchClient {
             ));
         };
 
+        let e2ee_context = format!("{}:search", reply.request_id);
+
         Ok(EncryptedAgentSearchHit {
             agent_id,
+            request_id: reply.request_id,
+            e2ee_context,
             agent_pub_b64,
             agent_nonce_b64,
             peer_auth_sig_b64: reply.peer_auth_sig_b64,
@@ -695,9 +650,12 @@ mod tests {
         assert!(cov.truncated.contains(&all_nodes[0]));
     }
 
-    /// P1 #12: `HubNodeRecordingSearchClient` dispatches real `ServerMsg::SshRecordingSearchRequest`
-    /// over `Hub` to online agents, enforces authorized `session_ids` + authoritative `agent_id`,
-    /// and truthfully reports offline and timed-out nodes.
+    /// Board B #5 + Board A F16 + P1 #12:
+    /// - Plaintext `search_node_recordings` on `HubNodeRecordingSearchClient` is
+    ///   STRICTLY FORBIDDEN and never sends an unencrypted RPC to the agent;
+    /// - Encrypted `search_node_recordings_encrypted` dispatches real
+    ///   `ServerMsg::SshRecordingSearchRequest`, rejects plaintext hits, and
+    ///   truthfully reports offline & timed-out nodes.
     #[tokio::test]
     async fn hub_node_recording_search_client_dispatches_online_and_reports_offline_and_timeout() {
         use meshharbor_mod_fleet::hub::{Hub, SshRecordingSearchReply};
@@ -713,62 +671,11 @@ mod tests {
         let slow_agent = ObjectId::new();
         let offline_agent = ObjectId::new();
         let allowed_sid = Uuid::new_v4();
-        let unauthorized_sid = Uuid::new_v4();
 
         let (_tx1, _cancel1, mut rx1) =
             hub.register_agent(online_agent, tid, owner, OsKind::Linux, 4, true, true);
         let (_tx2, _cancel2, mut rx2) =
             hub.register_agent(slow_agent, tid, owner, OsKind::Linux, 4, true, true);
-
-        let hub_resp = Arc::clone(&hub);
-        let responder = tokio::spawn(async move {
-            while let Some(msg) = rx1.recv().await {
-                if let ServerMsg::SshRecordingSearchRequest {
-                    request_id,
-                    query,
-                    ..
-                } = msg
-                {
-                    assert_eq!(query, "needle");
-                    // Attempt to spoof a wrong agent_id and smuggle an unauthorized session_id!
-                    let hits = vec![
-                        serde_json::json!({
-                            "agent_id": ObjectId::new(),
-                            "session_id": allowed_sid,
-                            "frame_seq": 7,
-                            "raw_offset": 256,
-                            "ts_ms": 99_000,
-                            "snippet": "found needle in allowed session"
-                        }),
-                        serde_json::json!({
-                            "agent_id": online_agent,
-                            "session_id": unauthorized_sid,
-                            "frame_seq": 8,
-                            "raw_offset": 512,
-                            "ts_ms": 99_500,
-                            "snippet": "smuggled unauthorized session hit"
-                        }),
-                    ];
-                    let delivered = hub_resp.deliver_ssh_recording_search_response(
-                        online_agent,
-                        &request_id,
-                        SshRecordingSearchReply {
-                            hits,
-                            scanned_decompressed_bytes: 4096,
-                            elapsed_ms: 4,
-                            truncated: false,
-                            agent_pub_b64: None,
-                            agent_nonce_b64: None,
-                            peer_auth_sig_b64: None,
-                            ciphertext_b64: None,
-                            error: None,
-                        },
-                    );
-                    assert!(delivered);
-                    break;
-                }
-            }
-        });
 
         let client = HubNodeRecordingSearchClient::with_timeout(
             Arc::clone(&hub),
@@ -788,35 +695,107 @@ mod tests {
             max_hits: 10,
         };
 
-        // 1. Online node succeeds, forces authoritative `online_agent`, and drops unauthorized session hit!
-        let resp = client
-            .search_node_recordings(online_agent, &req)
+        // 0. Plaintext Tier-2 recording search MUST fail closed without sending anything to the agent!
+        assert!(matches!(
+            client.search_node_recordings(online_agent, &req).await,
+            Err(NodeSearchError::Failed(_))
+        ));
+        assert!(
+            rx1.try_recv().is_err(),
+            "plaintext recording search MUST NEVER transmit SshRecordingSearchRequest to agent"
+        );
+
+        let hub_resp = Arc::clone(&hub);
+        let captured_req_id = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_req_id);
+        let responder = tokio::spawn(async move {
+            while let Some(msg) = rx1.recv().await {
+                if let ServerMsg::SshRecordingSearchRequest {
+                    request_id,
+                    query,
+                    client_pub_b64,
+                    client_nonce_b64,
+                    ..
+                } = msg
+                {
+                    assert_eq!(query, "needle");
+                    assert_eq!(client_pub_b64.as_deref(), Some("Y2xpZW50LXB1Yg=="));
+                    assert_eq!(client_nonce_b64.as_deref(), Some("Y2xpZW50LW5vbmNl"));
+                    *captured_clone.lock().unwrap() = request_id.clone();
+                    let delivered = hub_resp.deliver_ssh_recording_search_response(
+                        online_agent,
+                        &request_id,
+                        SshRecordingSearchReply {
+                            request_id: request_id.clone(),
+                            hits: Vec::new(),
+                            scanned_decompressed_bytes: 4096,
+                            elapsed_ms: 4,
+                            truncated: false,
+                            agent_pub_b64: Some("YWdlbnQtcHVi".into()),
+                            agent_nonce_b64: Some("YWdlbnQtbm9uY2U=".into()),
+                            peer_auth_sig_b64: Some("c2lnLWJ5dGVz".into()),
+                            ciphertext_b64: Some("ZW5jcnlwdGVkLWhpdHM=".into()),
+                            error: None,
+                        },
+                    );
+                    assert!(delivered);
+                    break;
+                }
+            }
+        });
+
+        // 1. Online node E2EE search succeeds and preserves `request_id` + `e2ee_context`!
+        let enc = client
+            .search_node_recordings_encrypted(
+                online_agent,
+                &req,
+                "Y2xpZW50LXB1Yg==",
+                "Y2xpZW50LW5vbmNl",
+            )
             .await
-            .expect("online node search succeeds");
-        assert_eq!(resp.hits.len(), 1);
-        assert_eq!(resp.hits[0].agent_id, online_agent);
-        assert_eq!(resp.hits[0].session_id, allowed_sid);
-        assert_eq!(resp.scanned_decompressed_bytes, 4096);
+            .expect("online E2EE node search succeeds");
+        let expected_req_id = captured_req_id.lock().unwrap().clone();
+        assert!(!expected_req_id.is_empty());
+        assert_eq!(enc.agent_id, online_agent);
+        assert_eq!(enc.request_id, expected_req_id);
+        assert_eq!(enc.e2ee_context, format!("{expected_req_id}:search"));
+        assert_eq!(enc.scanned_decompressed_bytes, 4096);
 
         // 2. Offline node reports Offline truthfully.
         assert!(matches!(
-            client.search_node_recordings(offline_agent, &req).await,
+            client
+                .search_node_recordings_encrypted(
+                    offline_agent,
+                    &req,
+                    "Y2xpZW50LXB1Yg==",
+                    "Y2xpZW50LW5vbmNl",
+                )
+                .await,
             Err(NodeSearchError::Offline)
         ));
 
         // 3. Stalled online node times out cleanly without leaking waiter!
         assert!(matches!(
-            client.search_node_recordings(slow_agent, &req).await,
+            client
+                .search_node_recordings_encrypted(
+                    slow_agent,
+                    &req,
+                    "Y2xpZW50LXB1Yg==",
+                    "Y2xpZW50LW5vbmNl",
+                )
+                .await,
             Err(NodeSearchError::TimedOut)
         ));
         let _ = rx2.try_recv();
         responder.await.unwrap();
     }
 
-    /// Board B #7: Tier-2 E2EE recording search forwards `client_pub_b64` + `client_nonce_b64`
-    /// and relays each agent's opaque encrypted envelope without inspecting plaintext!
+    /// Board B #5 + Board A F16: Full `agent -> Hub -> HubNodeRecordingSearchClient ->
+    /// TwoTierSearchResult -> serialized JSON` path preserves `request_id` AND
+    /// `e2ee_context == "{request_id}:search"` inside every `encrypted_agent_hits` item,
+    /// and rejects any agent response attempting to smuggle plaintext `hits`.
     #[tokio::test]
-    async fn hub_node_recording_search_encrypted_relays_opaque_ciphertext_envelope() {
+    async fn hub_node_recording_search_encrypted_preserves_request_id_and_context_in_serialized_json() {
         use meshharbor_mod_fleet::hub::{Hub, SshRecordingSearchReply};
         use meshharbor_remote_control::audit::AuditSink;
         use meshharbor_remote_control::models::OsKind;
@@ -832,8 +811,11 @@ mod tests {
         let (_tx, _cancel, mut rx) =
             hub.register_agent(agent, tid, owner, OsKind::Linux, 4, true, true);
 
+        let observed_req_id = Arc::new(std::sync::Mutex::new(String::new()));
+        let observed_clone = Arc::clone(&observed_req_id);
         let hub_resp = Arc::clone(&hub);
         let responder = tokio::spawn(async move {
+            let mut count = 0usize;
             while let Some(msg) = rx.recv().await {
                 if let ServerMsg::SshRecordingSearchRequest {
                     request_id,
@@ -844,22 +826,45 @@ mod tests {
                 {
                     assert_eq!(client_pub_b64.as_deref(), Some("Y2xpZW50LXB1Yg=="));
                     assert_eq!(client_nonce_b64.as_deref(), Some("Y2xpZW50LW5vbmNl"));
-                    assert!(hub_resp.deliver_ssh_recording_search_response(
-                        agent,
-                        &request_id,
-                        SshRecordingSearchReply {
-                            hits: Vec::new(),
-                            scanned_decompressed_bytes: 8192,
-                            elapsed_ms: 6,
-                            truncated: false,
-                            agent_pub_b64: Some("YWdlbnQtcHVi".into()),
-                            agent_nonce_b64: Some("YWdlbnQtbm9uY2U=".into()),
-                            peer_auth_sig_b64: Some("c2lnLWJ5dGVz".into()),
-                            ciphertext_b64: Some("b3BhcXVlLWNpcGhlcnRleHQ=".into()),
-                            error: None,
-                        },
-                    ));
-                    break;
+                    count += 1;
+                    if count == 1 {
+                        *observed_clone.lock().unwrap() = request_id.clone();
+                        assert!(hub_resp.deliver_ssh_recording_search_response(
+                            agent,
+                            &request_id,
+                            SshRecordingSearchReply {
+                                request_id: request_id.clone(),
+                                hits: Vec::new(),
+                                scanned_decompressed_bytes: 8192,
+                                elapsed_ms: 6,
+                                truncated: false,
+                                agent_pub_b64: Some("YWdlbnQtcHVi".into()),
+                                agent_nonce_b64: Some("YWdlbnQtbm9uY2U=".into()),
+                                peer_auth_sig_b64: Some("c2lnLWJ5dGVz".into()),
+                                ciphertext_b64: Some("b3BhcXVlLWNpcGhlcnRleHQ=".into()),
+                                error: None,
+                            },
+                        ));
+                    } else {
+                        // Second request: rogue agent attempts to return plaintext hits!
+                        assert!(hub_resp.deliver_ssh_recording_search_response(
+                            agent,
+                            &request_id,
+                            SshRecordingSearchReply {
+                                request_id: request_id.clone(),
+                                hits: vec![serde_json::json!({ "snippet": "plaintext-leak" })],
+                                scanned_decompressed_bytes: 128,
+                                elapsed_ms: 1,
+                                truncated: false,
+                                agent_pub_b64: Some("YWdlbnQtcHVi".into()),
+                                agent_nonce_b64: Some("YWdlbnQtbm9uY2U=".into()),
+                                peer_auth_sig_b64: None,
+                                ciphertext_b64: Some("b3BhcXVlLWNpcGhlcnRleHQ=".into()),
+                                error: None,
+                            },
+                        ));
+                        break;
+                    }
                 }
             }
         });
@@ -886,12 +891,55 @@ mod tests {
             )
             .await
             .expect("encrypted search succeeds");
+        let expected_req_id = observed_req_id.lock().unwrap().clone();
+        assert!(!expected_req_id.is_empty());
         assert_eq!(enc.agent_id, agent);
+        assert_eq!(enc.request_id, expected_req_id);
+        assert_eq!(enc.e2ee_context, format!("{expected_req_id}:search"));
         assert_eq!(enc.agent_pub_b64, "YWdlbnQtcHVi");
         assert_eq!(enc.agent_nonce_b64, "YWdlbnQtbm9uY2U=");
         assert_eq!(enc.peer_auth_sig_b64.as_deref(), Some("c2lnLWJ5dGVz"));
         assert_eq!(enc.ciphertext_b64, "b3BhcXVlLWNpcGhlcnRleHQ=");
         assert_eq!(enc.scanned_decompressed_bytes, 8192);
+
+        // Verify the exact serialized JSON shape consumed by Web & CLI!
+        let result = TwoTierSearchResult {
+            query: "secret".into(),
+            tier_one_hits: Vec::new(),
+            tier_two_hits: Vec::new(),
+            encrypted_agent_hits: vec![enc],
+            coverage: SearchCoverageReport {
+                searched: vec![agent],
+                ..Default::default()
+            },
+            elapsed_ms: 7,
+        };
+        let json = serde_json::to_value(&result).expect("serialize TwoTierSearchResult");
+        let item = &json["encrypted_agent_hits"][0];
+        assert_eq!(item["request_id"].as_str(), Some(expected_req_id.as_str()));
+        assert_eq!(
+            item["e2ee_context"].as_str(),
+            Some(format!("{expected_req_id}:search").as_str())
+        );
+        assert_eq!(item["agent_pub_b64"].as_str(), Some("YWdlbnQtcHVi"));
+        assert_eq!(item["agent_nonce_b64"].as_str(), Some("YWdlbnQtbm9uY2U="));
+        assert_eq!(
+            item["ciphertext_b64"].as_str(),
+            Some("b3BhcXVlLWNpcGhlcnRleHQ=")
+        );
+
+        // Second request: rogue plaintext hits MUST be rejected!
+        assert!(matches!(
+            client
+                .search_node_recordings_encrypted(
+                    agent,
+                    &req,
+                    "Y2xpZW50LXB1Yg==",
+                    "Y2xpZW50LW5vbmNl",
+                )
+                .await,
+            Err(NodeSearchError::Failed(_))
+        ));
         responder.await.unwrap();
     }
 }

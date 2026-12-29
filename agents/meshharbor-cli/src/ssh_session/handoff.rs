@@ -17,6 +17,7 @@
 //!    via `QueryHandoffStatus`), and RETAINS the live stream to run the
 //!    raw-mode terminal I/O pump until detach or termination (Board C P1 #16)!
 
+use std::collections::VecDeque;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::time::{Duration, Instant};
 
@@ -55,10 +56,33 @@ pub struct RecipientWriterLease {
 struct HandoffEnvelopeResponse {
     #[allow(dead_code)]
     ok: Option<bool>,
+    #[serde(default)]
+    quiescence_pending: bool,
     transaction: HandoffTransaction,
     #[serde(default)]
     lease: Option<RecipientWriterLease>,
 }
+
+/// Bounded reconciliation parameters when `POST /api/local/session/handoff/{id}/commit`
+/// enters host quiescence (`quiescence_pending: true` / `Prepared` state).
+#[derive(Debug, Clone, Copy)]
+struct HandoffWaitConfig {
+    initial_poll_interval: Duration,
+    max_poll_interval: Duration,
+    max_wait: Duration,
+}
+
+impl Default for HandoffWaitConfig {
+    fn default() -> Self {
+        Self {
+            initial_poll_interval: Duration::from_millis(50),
+            max_poll_interval: Duration::from_millis(500),
+            max_wait: Duration::from_secs(35),
+        }
+    }
+}
+
+const MAX_PREFETCHED_HANDOFF_FRAMES: usize = 512;
 
 #[derive(Debug, Serialize)]
 struct ClaimRequestBody {
@@ -93,6 +117,7 @@ pub struct BoundRecipientStream {
     account_epoch: u64,
     stream_id: Uuid,
     output_generation: u64,
+    prefetched_frames: VecDeque<SessionStreamFrame>,
 }
 
 /// Execute the complete transactional handoff handshake against a discovered
@@ -150,6 +175,23 @@ pub async fn execute_handoff_transaction_with_stream(
     recipient_pid: u32,
     connect_stream: bool,
 ) -> Result<(HandoffCompletion, Option<BoundRecipientStream>)> {
+    execute_handoff_transaction_with_stream_and_config(
+        client,
+        handoff_id,
+        recipient_pid,
+        connect_stream,
+        HandoffWaitConfig::default(),
+    )
+    .await
+}
+
+async fn execute_handoff_transaction_with_stream_and_config(
+    client: &LocalHttpClient,
+    handoff_id: Uuid,
+    recipient_pid: u32,
+    connect_stream: bool,
+    wait_cfg: HandoffWaitConfig,
+) -> Result<(HandoffCompletion, Option<BoundRecipientStream>)> {
     // Step 1: Independently authenticated single-consumption ClaimHandoffRecipient.
     let claim_path = format!("/api/local/session/handoff/{handoff_id}/claim");
     let claimed: HandoffEnvelopeResponse = client
@@ -173,14 +215,14 @@ pub async fn execute_handoff_transaction_with_stream(
         other => bail!("expected Prepared handoff state after claim, got {other:?}"),
     };
 
-    // Step 2: Authenticate & verify `/api/local/session/stream` BEFORE committing!
-    // Never suppress stream failures — committing without a usable recipient
-    // stream would revoke the incumbent writer without establishing a terminal.
-    let bound_stream = if connect_stream {
+    // Step 2: Authenticate & verify `/api/local/session/stream` BEFORE committing,
+    // advertising exact `handoff_binding_id` so the daemon never guesses a slot!
+    let mut bound_stream = if connect_stream {
         let stream = bind_authenticated_local_session_stream(
             client.base_url(),
             client.auth_token(),
             &tx,
+            recipient_binding_id,
         )
         .await
         .with_context(|| {
@@ -193,9 +235,15 @@ pub async fn execute_handoff_transaction_with_stream(
         None
     };
 
-    // Step 3: Commit exact `recipient_binding_id`. On ambiguous/lost commit reply,
-    // deterministically settle via `QueryHandoffStatus` (`300s` retention window)!
+    // Step 3: Commit exact `recipient_binding_id`.
+    // - If the host enters quiescence (`quiescence_pending: true` or `Prepared`),
+    //   KEEP the recipient stream alive and poll `GET /handoff/{id}` with bounded
+    //   backoff while simultaneously listening for `LeaseGrant` on the stream!
+    // - On ambiguous/lost commit reply, deterministically settle via
+    //   `QueryHandoffStatus` (continuing into pending reconciliation if the host
+    //   commit is in quiescence).
     let commit_path = format!("/api/local/session/handoff/{handoff_id}/commit");
+    let status_path = format!("/api/local/session/handoff/{handoff_id}");
     let commit_res: Result<HandoffEnvelopeResponse> = client
         .post_json(
             &commit_path,
@@ -206,9 +254,30 @@ pub async fn execute_handoff_transaction_with_stream(
         .await;
 
     let (committed_tx, commit_lease, recovered_via_status_query) = match commit_res {
-        Ok(resp) => (resp.transaction, resp.lease, false),
+        Ok(resp) => match &resp.transaction.state {
+            HandoffState::Committed { .. } if !resp.quiescence_pending => {
+                (resp.transaction, resp.lease, false)
+            }
+            HandoffState::Expired => {
+                bail!("handoff {handoff_id} expired before commit settled")
+            }
+            HandoffState::Aborted { reason } => {
+                bail!("handoff {handoff_id} aborted ({reason})")
+            }
+            HandoffState::Prepared { .. } | HandoffState::Pending | HandoffState::Committed { .. } => {
+                let (settled_tx, settled_lease) = wait_for_pending_handoff_resolution(
+                    client,
+                    &status_path,
+                    handoff_id,
+                    recipient_binding_id,
+                    bound_stream.as_mut(),
+                    wait_cfg,
+                )
+                .await?;
+                (settled_tx, settled_lease, false)
+            }
+        },
         Err(commit_err) => {
-            let status_path = format!("/api/local/session/handoff/{handoff_id}");
             let status: HandoffEnvelopeResponse = client
                 .get_json(&status_path)
                 .await
@@ -218,12 +287,26 @@ pub async fn execute_handoff_transaction_with_stream(
                     )
                 })?;
             match &status.transaction.state {
-                HandoffState::Committed { .. } => (status.transaction, status.lease, true),
+                HandoffState::Committed { .. } if !status.quiescence_pending => {
+                    (status.transaction, status.lease, true)
+                }
                 HandoffState::Expired => {
                     bail!("handoff {handoff_id} expired before commit settled")
                 }
                 HandoffState::Aborted { reason } => {
                     bail!("handoff {handoff_id} aborted ({reason})")
+                }
+                _ if status.quiescence_pending => {
+                    let (settled_tx, settled_lease) = wait_for_pending_handoff_resolution(
+                        client,
+                        &status_path,
+                        handoff_id,
+                        recipient_binding_id,
+                        bound_stream.as_mut(),
+                        wait_cfg,
+                    )
+                    .await?;
+                    (settled_tx, settled_lease, true)
                 }
                 other => {
                     bail!(
@@ -259,6 +342,122 @@ pub async fn execute_handoff_transaction_with_stream(
     Ok((completion, bound_stream))
 }
 
+/// Keep the bound recipient stream alive during a quiescence-pending commit,
+/// polling `GET /api/local/session/handoff/{id}` with bounded backoff while
+/// simultaneously listening for `SessionStreamControl::LeaseGrant` and preserving
+/// every inbound binary frame in arrival order.
+async fn wait_for_pending_handoff_resolution(
+    client: &LocalHttpClient,
+    status_path: &str,
+    handoff_id: Uuid,
+    recipient_binding_id: Uuid,
+    mut bound_stream: Option<&mut BoundRecipientStream>,
+    wait_cfg: HandoffWaitConfig,
+) -> Result<(HandoffTransaction, Option<RecipientWriterLease>)> {
+    let deadline = tokio::time::Instant::now() + wait_cfg.max_wait;
+    let mut poll_delay = wait_cfg.initial_poll_interval.max(Duration::from_millis(5));
+    let max_delay = wait_cfg.max_poll_interval.max(poll_delay);
+    let mut next_poll_at = tokio::time::Instant::now() + poll_delay;
+    let mut stream_eof = bound_stream.is_none();
+    let mut last_poll_err: Option<anyhow::Error> = None;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            if let Some(err) = last_poll_err {
+                bail!(
+                    "handoff {handoff_id} timed out waiting for quiescence commit resolution (last status poll error: {err})"
+                );
+            }
+            bail!(
+                "handoff {handoff_id} timed out waiting for quiescence commit resolution after {}ms",
+                wait_cfg.max_wait.as_millis()
+            );
+        }
+
+        let wake_at = next_poll_at.min(deadline);
+        let should_poll = tokio::select! {
+            _ = tokio::time::sleep_until(wake_at) => true,
+            maybe_msg = async {
+                if let Some(bound) = bound_stream.as_deref_mut() {
+                    bound.ws.next().await
+                } else {
+                    std::future::pending::<Option<Result<Message, tokio_tungstenite::tungstenite::Error>>>().await
+                }
+            }, if !stream_eof => {
+                let mut trigger_immediate_poll = false;
+                match maybe_msg {
+                    Some(Ok(Message::Ping(p))) => {
+                        if let Some(bound) = bound_stream.as_deref_mut() {
+                            let _ = bound.ws.send(Message::Pong(p)).await;
+                        }
+                    }
+                    Some(Ok(Message::Binary(raw))) => {
+                        if let Some(bound) = bound_stream.as_deref_mut()
+                            && let Ok(frame) = SessionStreamFrame::decode(&raw)
+                            && frame.account_epoch == bound.account_epoch
+                            && frame.stream_id == bound.stream_id
+                        {
+                            if frame.kind == SessionStreamFrameKind::Control
+                                && let Ok(SessionStreamControl::LeaseGrant { binding_id, .. }) =
+                                    serde_json::from_slice::<SessionStreamControl>(&frame.payload)
+                                && binding_id == recipient_binding_id
+                            {
+                                // Recipient stream just received its authoritative LeaseGrant:
+                                // reconcile status immediately without waiting for backoff!
+                                trigger_immediate_poll = true;
+                            }
+                            if frame.kind == SessionStreamFrameKind::Close {
+                                stream_eof = true;
+                                trigger_immediate_poll = true;
+                            }
+                            if bound.prefetched_frames.len() < MAX_PREFETCHED_HANDOFF_FRAMES {
+                                bound.prefetched_frames.push_back(frame);
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        stream_eof = true;
+                        trigger_immediate_poll = true;
+                    }
+                    Some(Ok(_)) => {}
+                }
+                trigger_immediate_poll
+            }
+        };
+
+        if !should_poll {
+            continue;
+        }
+
+        match client.get_json::<HandoffEnvelopeResponse>(status_path).await {
+            Ok(status) => {
+                last_poll_err = None;
+                match &status.transaction.state {
+                    HandoffState::Committed { .. } => {
+                        return Ok((status.transaction, status.lease));
+                    }
+                    HandoffState::Expired => {
+                        bail!("handoff {handoff_id} expired while awaiting quiescence commit")
+                    }
+                    HandoffState::Aborted { reason } => {
+                        bail!("handoff {handoff_id} aborted while awaiting quiescence commit ({reason})")
+                    }
+                    HandoffState::Prepared { .. } | HandoffState::Pending => {
+                        poll_delay = (poll_delay * 2).min(max_delay);
+                        next_poll_at = tokio::time::Instant::now() + poll_delay;
+                    }
+                }
+            }
+            Err(err) => {
+                last_poll_err = Some(err);
+                poll_delay = (poll_delay * 2).min(max_delay);
+                next_poll_at = tokio::time::Instant::now() + poll_delay;
+            }
+        }
+    }
+}
+
 /// Build an authenticated WebSocket client request targeting `/api/local/session/stream`
 /// carrying the OS-ACL LocalAPI bearer token in `Authorization: Bearer <token>`.
 pub(crate) fn build_authenticated_stream_ws_request(
@@ -288,6 +487,7 @@ async fn bind_authenticated_local_session_stream(
     base_http_url: &str,
     bearer_token: Option<&str>,
     tx: &HandoffTransaction,
+    recipient_binding_id: Uuid,
 ) -> Result<BoundRecipientStream> {
     let req = build_authenticated_stream_ws_request(base_http_url, bearer_token)?;
     let (mut ws, _) = tokio::time::timeout(
@@ -305,6 +505,7 @@ async fn bind_authenticated_local_session_stream(
         host_incarnation: tx.session_key.host_incarnation,
         role: SessionStreamRole::Writer,
         initial_credit_bytes: DEFAULT_INITIAL_CREDIT_BYTES,
+        handoff_binding_id: Some(recipient_binding_id),
     };
     let hello_frame = SessionStreamFrame::new(
         SessionStreamFrameKind::Hello,
@@ -349,6 +550,7 @@ async fn bind_authenticated_local_session_stream(
         account_epoch: tx.account_epoch,
         stream_id,
         output_generation: frame.output_generation.max(1),
+        prefetched_frames: VecDeque::new(),
     })
 }
 
@@ -456,6 +658,7 @@ async fn run_live_handoff_terminal_pump(
         bound.account_epoch,
         bound.stream_id,
         bound.output_generation,
+        bound.prefetched_frames,
         completion,
         stdin_rx,
         || crossterm::terminal::size().ok(),
@@ -477,11 +680,146 @@ async fn run_live_handoff_terminal_pump(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn process_inbound_handoff_frame<S, SizeF, OutF, ErrF>(
+    frame: SessionStreamFrame,
+    ws_sink: &mut S,
+    account_epoch: u64,
+    stream_id: Uuid,
+    output_generation: &mut u64,
+    completion: &HandoffCompletion,
+    active_lease: &mut Option<RecipientWriterLease>,
+    confirmed_input_offset: &mut u64,
+    next_input_offset: &mut u64,
+    resize_seq: &mut u64,
+    last_size: &mut Option<(u16, u16)>,
+    read_size: &mut SizeF,
+    on_stdout: &mut OutF,
+    on_error: &mut ErrF,
+) -> bool
+where
+    S: futures::Sink<Message> + Unpin,
+    SizeF: FnMut() -> Option<(u16, u16)>,
+    OutF: FnMut(&[u8]),
+    ErrF: FnMut(&str),
+{
+    if frame.account_epoch != account_epoch || frame.stream_id != stream_id {
+        return true;
+    }
+    match frame.kind {
+        SessionStreamFrameKind::Output => {
+            if frame.output_generation < *output_generation {
+                return true;
+            }
+            if let Ok((_off, bytes)) = frame.decode_output()
+                && !bytes.is_empty()
+            {
+                on_stdout(bytes);
+                let ack = SessionStreamFrame::credit_replenish(
+                    account_epoch,
+                    stream_id,
+                    frame.output_generation,
+                    bytes.len() as u32,
+                );
+                if let Ok(wire) = ack.encode() {
+                    let _ = ws_sink.send(Message::Binary(wire.into())).await;
+                }
+            }
+        }
+        SessionStreamFrameKind::InputAck => {
+            if let Ok((written_offset, _, _)) = frame.decode_input_ack() {
+                *confirmed_input_offset = (*confirmed_input_offset).max(written_offset);
+                *next_input_offset = (*next_input_offset).max(written_offset);
+            }
+        }
+        SessionStreamFrameKind::Control => {
+            if let Ok(SessionStreamControl::LeaseGrant {
+                writer_gen,
+                binding_gen,
+                binding_id,
+                confirmed_input_offset: granted_offset,
+            }) = serde_json::from_slice::<SessionStreamControl>(&frame.payload)
+            {
+                // Unlock keyboard input & Resize ONLY when the recipient stream itself
+                // receives its authoritative LeaseGrant matching `recipient_binding_id`!
+                let matches_recipient = binding_id == completion.recipient_binding_id
+                    && writer_gen >= completion.new_writer_gen;
+                let is_newer = active_lease.is_none_or(|cur| {
+                    writer_gen > cur.writer_gen
+                        || (writer_gen == cur.writer_gen && binding_gen >= cur.binding_gen)
+                });
+                if matches_recipient && is_newer {
+                    let new_lease = RecipientWriterLease {
+                        writer_gen,
+                        binding_gen,
+                        binding_id,
+                        confirmed_input_offset: granted_offset,
+                    };
+                    let was_unleased = active_lease.is_none();
+                    *active_lease = Some(new_lease);
+                    *confirmed_input_offset = granted_offset;
+                    *next_input_offset = granted_offset;
+                    if was_unleased && let Some((cols, rows)) = read_size() {
+                        *last_size = Some((cols, rows));
+                        send_resize_for_lease(
+                            ws_sink,
+                            account_epoch,
+                            stream_id,
+                            *output_generation,
+                            new_lease,
+                            resize_seq,
+                            cols,
+                            rows,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        SessionStreamFrameKind::SnapshotBarrier => {
+            if frame.output_generation < *output_generation {
+                return true;
+            }
+            if let Ok(barrier) = serde_json::from_slice::<SnapshotBarrierPayload>(&frame.payload) {
+                *output_generation = frame.output_generation;
+                let state_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&barrier.state_b64)
+                    .unwrap_or_default();
+                let carry_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&barrier.parser_carry_b64)
+                    .unwrap_or_default();
+                let mut combined = Vec::with_capacity(2 + state_bytes.len() + carry_bytes.len());
+                combined.extend_from_slice(b"\x1bc");
+                combined.extend_from_slice(&state_bytes);
+                combined.extend_from_slice(&carry_bytes);
+                on_stdout(&combined);
+                let ack = SessionStreamFrame::snapshot_barrier_ack(
+                    account_epoch,
+                    stream_id,
+                    *output_generation,
+                    barrier.barrier_seq,
+                );
+                if let Ok(wire) = ack.encode() {
+                    let _ = ws_sink.send(Message::Binary(wire.into())).await;
+                }
+            }
+        }
+        SessionStreamFrameKind::Close => return false,
+        SessionStreamFrameKind::Error => {
+            let detail = String::from_utf8_lossy(&frame.payload);
+            on_error(&detail);
+        }
+        _ => {}
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drive_handoff_stream_pump<T, SizeF, OutF, ErrF>(
     ws: WebSocketStream<T>,
     account_epoch: u64,
     stream_id: Uuid,
     initial_output_generation: u64,
+    mut prefetched_frames: VecDeque<SessionStreamFrame>,
     completion: &HandoffCompletion,
     mut stdin_rx: mpsc::Receiver<Vec<u8>>,
     mut read_size: SizeF,
@@ -497,36 +835,48 @@ where
     let (mut ws_sink, mut ws_stream) = ws.split();
     let mut output_generation = initial_output_generation;
     let mut resize_seq = 1u64;
-    let mut active_lease: Option<RecipientWriterLease> = completion.initial_lease;
-    let mut confirmed_input_offset: u64 = active_lease
-        .map(|l| l.confirmed_input_offset)
-        .unwrap_or(0);
-    let mut next_input_offset: u64 = confirmed_input_offset;
+    // Board C #3: NEVER unlock keyboard input or send Resize solely from the HTTP
+    // commit reply (`completion.initial_lease`); wait until this exact recipient
+    // stream receives `SessionStreamControl::LeaseGrant` matching `recipient_binding_id`!
+    let mut active_lease: Option<RecipientWriterLease> = None;
+    let mut confirmed_input_offset: u64 = 0;
+    let mut next_input_offset: u64 = 0;
     let mut sent_input_bytes: u64 = 0;
     let mut notify_enabled = true;
-
     let mut last_size = read_size();
-    if let Some(lease) = active_lease
-        && let Some((cols, rows)) = last_size
-    {
-        send_resize_for_lease(
+
+    // Drain any frames already received on the recipient stream while awaiting
+    // pending-quiescence commit settlement (in exact wire arrival order).
+    let mut stream_closed_early = false;
+    while let Some(frame) = prefetched_frames.pop_front() {
+        let keep_open = process_inbound_handoff_frame(
+            frame,
             &mut ws_sink,
             account_epoch,
             stream_id,
-            output_generation,
-            lease,
+            &mut output_generation,
+            completion,
+            &mut active_lease,
+            &mut confirmed_input_offset,
+            &mut next_input_offset,
             &mut resize_seq,
-            cols,
-            rows,
+            &mut last_size,
+            &mut read_size,
+            &mut on_stdout,
+            &mut on_error,
         )
         .await;
+        if !keep_open {
+            stream_closed_early = true;
+            break;
+        }
     }
 
     let mut parser = PasteAwareEscapeParser::new();
     let mut resize_poll = tokio::time::interval(Duration::from_millis(250));
     resize_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    loop {
+    while !stream_closed_early {
         let esc_deadline = if active_lease.is_some() {
             parser.next_marker_deadline()
         } else {
@@ -554,8 +904,8 @@ where
                     break;
                 }
             }
-            // Board C #5: fence ALL keyboard input strictly until the recipient
-            // stream holds the authoritative committed writer lease!
+            // Board C #3: fence ALL keyboard input strictly until the recipient
+            // stream itself acknowledges its granted lease via `LeaseGrant`!
             maybe_in = stdin_rx.recv(), if active_lease.is_some() => {
                 let Some(raw) = maybe_in else {
                     break;
@@ -604,119 +954,25 @@ where
                         let Ok(frame) = SessionStreamFrame::decode(&raw) else {
                             continue;
                         };
-                        if frame.account_epoch != account_epoch || frame.stream_id != stream_id {
-                            continue;
-                        }
-                        match frame.kind {
-                            SessionStreamFrameKind::Output => {
-                                if frame.output_generation < output_generation {
-                                    continue;
-                                }
-                                if let Ok((_off, bytes)) = frame.decode_output() && !bytes.is_empty() {
-                                    on_stdout(bytes);
-                                    let ack = SessionStreamFrame::credit_replenish(
-                                        account_epoch,
-                                        stream_id,
-                                        frame.output_generation,
-                                        bytes.len() as u32,
-                                    );
-                                    if let Ok(wire) = ack.encode() {
-                                        let _ = ws_sink.send(Message::Binary(wire.into())).await;
-                                    }
-                                }
-                            }
-                            SessionStreamFrameKind::InputAck => {
-                                if let Ok((written_offset, _, _)) = frame.decode_input_ack() {
-                                    confirmed_input_offset =
-                                        confirmed_input_offset.max(written_offset);
-                                    next_input_offset = next_input_offset.max(written_offset);
-                                }
-                            }
-                            SessionStreamFrameKind::Control => {
-                                if let Ok(SessionStreamControl::LeaseGrant {
-                                    writer_gen,
-                                    binding_gen,
-                                    binding_id,
-                                    confirmed_input_offset: granted_offset,
-                                }) = serde_json::from_slice::<SessionStreamControl>(&frame.payload)
-                                {
-                                    // Accept LeaseGrant matching this recipient binding (both
-                                    // immediate commit and quiescence-delayed commit).
-                                    let matches_recipient =
-                                        binding_id == completion.recipient_binding_id
-                                            && writer_gen >= completion.new_writer_gen;
-                                    let is_newer = active_lease.is_none_or(|cur| {
-                                        writer_gen > cur.writer_gen
-                                            || (writer_gen == cur.writer_gen
-                                                && binding_gen >= cur.binding_gen)
-                                    });
-                                    if matches_recipient && is_newer {
-                                        let new_lease = RecipientWriterLease {
-                                            writer_gen,
-                                            binding_gen,
-                                            binding_id,
-                                            confirmed_input_offset: granted_offset,
-                                        };
-                                        let was_unleased = active_lease.is_none();
-                                        active_lease = Some(new_lease);
-                                        confirmed_input_offset = granted_offset;
-                                        next_input_offset = granted_offset;
-                                        if was_unleased
-                                            && let Some((cols, rows)) = read_size()
-                                        {
-                                            last_size = Some((cols, rows));
-                                            send_resize_for_lease(
-                                                &mut ws_sink,
-                                                account_epoch,
-                                                stream_id,
-                                                output_generation,
-                                                new_lease,
-                                                &mut resize_seq,
-                                                cols,
-                                                rows,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                }
-                            }
-                            SessionStreamFrameKind::SnapshotBarrier => {
-                                if frame.output_generation < output_generation {
-                                    continue;
-                                }
-                                if let Ok(barrier) =
-                                    serde_json::from_slice::<SnapshotBarrierPayload>(&frame.payload)
-                                {
-                                    output_generation = frame.output_generation;
-                                    let state_bytes = base64::engine::general_purpose::STANDARD
-                                        .decode(&barrier.state_b64)
-                                        .unwrap_or_default();
-                                    let carry_bytes = base64::engine::general_purpose::STANDARD
-                                        .decode(&barrier.parser_carry_b64)
-                                        .unwrap_or_default();
-                                    let mut combined =
-                                        Vec::with_capacity(2 + state_bytes.len() + carry_bytes.len());
-                                    combined.extend_from_slice(b"\x1bc");
-                                    combined.extend_from_slice(&state_bytes);
-                                    combined.extend_from_slice(&carry_bytes);
-                                    on_stdout(&combined);
-                                    let ack = SessionStreamFrame::snapshot_barrier_ack(
-                                        account_epoch,
-                                        stream_id,
-                                        output_generation,
-                                        barrier.barrier_seq,
-                                    );
-                                    if let Ok(wire) = ack.encode() {
-                                        let _ = ws_sink.send(Message::Binary(wire.into())).await;
-                                    }
-                                }
-                            }
-                            SessionStreamFrameKind::Close => break,
-                            SessionStreamFrameKind::Error => {
-                                let detail = String::from_utf8_lossy(&frame.payload);
-                                on_error(&detail);
-                            }
-                            _ => {}
+                        let keep_open = process_inbound_handoff_frame(
+                            frame,
+                            &mut ws_sink,
+                            account_epoch,
+                            stream_id,
+                            &mut output_generation,
+                            completion,
+                            &mut active_lease,
+                            &mut confirmed_input_offset,
+                            &mut next_input_offset,
+                            &mut resize_seq,
+                            &mut last_size,
+                            &mut read_size,
+                            &mut on_stdout,
+                            &mut on_error,
+                        )
+                        .await;
+                        if !keep_open {
+                            break;
                         }
                     }
                     Message::Ping(p) => {
@@ -809,8 +1065,9 @@ where
             EscapeAction::ToggleNotify => {
                 let target_enabled = !*notify_enabled;
                 let ctrl = SessionStreamControl::NotifyPolicy {
-                    min_duration_secs: if target_enabled { 60 } else { 0 },
+                    min_duration_secs: 60,
                     on_nonzero_exit: target_enabled,
+                    disabled: !target_enabled,
                 };
                 if let Ok(payload) = serde_json::to_vec(&ctrl) {
                     let frame = SessionStreamFrame::new(
@@ -910,6 +1167,13 @@ mod tests {
                     if let Some(Ok(Message::Binary(raw))) = ws.next().await
                         && let Ok(hello) = SessionStreamFrame::decode(&raw)
                     {
+                        let hello_payload: SessionStreamHello =
+                            serde_json::from_slice(&hello.payload).unwrap();
+                        assert_eq!(
+                            hello_payload.handoff_binding_id,
+                            Some(bound_id),
+                            "SessionStreamHello MUST carry explicit handoff_binding_id"
+                        );
                         let ready_payload = serde_json::to_vec(&SessionStreamReady {
                             initial_offset: 0,
                             granted_credit_bytes: DEFAULT_INITIAL_CREDIT_BYTES,
@@ -1262,6 +1526,7 @@ mod tests {
             account_epoch,
             stream_id,
             1,
+            VecDeque::new(),
             &completion,
             stdin_rx,
             || Some((120, 40)),
@@ -1284,5 +1549,660 @@ mod tests {
         );
         assert_eq!(outcome.sent_input_bytes, 3);
         assert_eq!(outcome.next_input_offset, 4099);
+    }
+
+    #[tokio::test]
+    async fn immediate_http_commit_with_lease_still_fences_input_until_stream_lease_grant() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let account_epoch = 7u64;
+        let stream_id = Uuid::new_v4();
+        let recipient_binding_id = Uuid::new_v4();
+        let http_lease = RecipientWriterLease {
+            writer_gen: 5,
+            binding_gen: 3,
+            binding_id: recipient_binding_id,
+            confirmed_input_offset: 2048,
+        };
+        let completion = HandoffCompletion {
+            handoff_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            agent_id: ObjectId::new().to_hex(),
+            host_incarnation: Uuid::new_v4(),
+            account_epoch,
+            principal_id: "alice".into(),
+            recipient_binding_id,
+            new_writer_gen: 5,
+            // Even when immediate HTTP commit returned a full lease, keyboard input
+            // and Resize MUST stay fenced until this stream receives LeaseGrant!
+            initial_lease: Some(http_lease),
+            recovered_via_status_query: false,
+            stream_connected: true,
+        };
+
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+            // Verify ZERO Input or Resize frames arrive before LeaseGrant on WS!
+            let wait_until = tokio::time::Instant::now() + Duration::from_millis(90);
+            while tokio::time::Instant::now() < wait_until {
+                if let Ok(Some(Ok(Message::Binary(raw)))) =
+                    tokio::time::timeout(Duration::from_millis(20), ws.next()).await
+                {
+                    let f = SessionStreamFrame::decode(&raw).unwrap();
+                    assert_ne!(
+                        f.kind,
+                        SessionStreamFrameKind::Input,
+                        "Input MUST remain fenced even when HTTP commit returned initial_lease"
+                    );
+                    assert_ne!(
+                        f.kind,
+                        SessionStreamFrameKind::Control,
+                        "Resize MUST remain fenced until stream receives LeaseGrant"
+                    );
+                }
+            }
+
+            // Now push authoritative LeaseGrant over the recipient stream.
+            let grant = SessionStreamControl::LeaseGrant {
+                writer_gen: 5,
+                binding_gen: 3,
+                binding_id: recipient_binding_id,
+                confirmed_input_offset: 2048,
+            };
+            let grant_frame = SessionStreamFrame::new(
+                SessionStreamFrameKind::Control,
+                account_epoch,
+                stream_id,
+                1,
+                serde_json::to_vec(&grant).unwrap(),
+            );
+            ws.send(Message::Binary(grant_frame.encode().unwrap().into()))
+                .await
+                .unwrap();
+
+            let mut saw_resize = false;
+            let mut saw_input = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !(saw_resize && saw_input) && tokio::time::Instant::now() < deadline {
+                if let Ok(Some(Ok(Message::Binary(raw)))) =
+                    tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+                {
+                    let f = SessionStreamFrame::decode(&raw).unwrap();
+                    match f.kind {
+                        SessionStreamFrameKind::Control => {
+                            if let Ok(SessionStreamControl::Resize { binding_id, .. }) =
+                                serde_json::from_slice::<SessionStreamControl>(&f.payload)
+                            {
+                                assert_eq!(binding_id, recipient_binding_id);
+                                saw_resize = true;
+                            }
+                        }
+                        SessionStreamFrameKind::Input => {
+                            assert_eq!(f.payload, b"whoami\n");
+                            saw_input = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(saw_resize, "Resize must be sent after stream LeaseGrant");
+            assert!(saw_input, "Input must unlock after stream LeaseGrant");
+
+            let close = SessionStreamFrame::new(
+                SessionStreamFrameKind::Close,
+                account_epoch,
+                stream_id,
+                1,
+                b"done".to_vec(),
+            );
+            let _ = ws.send(Message::Binary(close.encode().unwrap().into())).await;
+        });
+
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (stdin_tx, stdin_rx) = mpsc::channel(8);
+        stdin_tx.send(b"whoami\n".to_vec()).await.unwrap();
+
+        let outcome = drive_handoff_stream_pump(
+            ws,
+            account_epoch,
+            stream_id,
+            1,
+            VecDeque::new(),
+            &completion,
+            stdin_rx,
+            || Some((100, 30)),
+            |_| {},
+            |e| panic!("unexpected error: {e}"),
+        )
+        .await
+        .unwrap();
+
+        srv.await.unwrap();
+        assert_eq!(outcome.active_lease, Some(http_lease));
+        assert_eq!(outcome.sent_input_bytes, 7);
+        assert_eq!(outcome.next_input_offset, 2055);
+    }
+
+    #[tokio::test]
+    async fn handoff_quiescence_pending_keeps_stream_alive_reconciles_and_unlocks_on_lease_grant() {
+        let tx_id = Uuid::new_v4();
+        let skey = SessionKey {
+            agent_id: ObjectId::new(),
+            session_id: Uuid::new_v4(),
+            host_incarnation: Uuid::new_v4(),
+        };
+        let bound_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_hello_binding = std::sync::Arc::new(std::sync::Mutex::new(None::<Option<Uuid>>));
+        let seen_hello_srv = std::sync::Arc::clone(&seen_hello_binding);
+        let saw_input_after_grant = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_input_srv = std::sync::Arc::clone(&saw_input_after_grant);
+        let (promote_tx, promote_rx) = tokio::sync::watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            let mut status_polls = 0u32;
+            let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/api/local/session/stream" {
+                    let key = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap();
+                    let accept = derive_accept_key(key.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        stream,
+                        tokio_tungstenite::tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
+                    let seen_clone = std::sync::Arc::clone(&seen_hello_srv);
+                    let saw_in_clone = std::sync::Arc::clone(&saw_input_srv);
+                    let mut rx_promote = promote_rx.clone();
+                    ws_task = Some(tokio::spawn(async move {
+                        let Some(Ok(Message::Binary(raw))) = ws.next().await else {
+                            return;
+                        };
+                        let hello_frame = SessionStreamFrame::decode(&raw).unwrap();
+                        let hello: SessionStreamHello =
+                            serde_json::from_slice(&hello_frame.payload).unwrap();
+                        *seen_clone.lock().unwrap() = Some(hello.handoff_binding_id);
+
+                        let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                            initial_offset: 0,
+                            granted_credit_bytes: DEFAULT_INITIAL_CREDIT_BYTES,
+                        })
+                        .unwrap();
+                        let ready = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Ready,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            ready_payload,
+                        )
+                        .encode()
+                        .unwrap();
+                        ws.send(Message::Binary(ready.into())).await.unwrap();
+
+                        // Wait until host promotion occurs during quiescence reconciliation.
+                        let _ = rx_promote.changed().await;
+                        let out = SessionStreamFrame::output(
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            0,
+                            b"promoted\n",
+                        );
+                        ws.send(Message::Binary(out.encode().unwrap().into()))
+                            .await
+                            .unwrap();
+
+                        let grant = SessionStreamControl::LeaseGrant {
+                            writer_gen: 4,
+                            binding_gen: 2,
+                            binding_id: bound_id,
+                            confirmed_input_offset: 512,
+                        };
+                        let grant_frame = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Control,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            serde_json::to_vec(&grant).unwrap(),
+                        );
+                        ws.send(Message::Binary(grant_frame.encode().unwrap().into()))
+                            .await
+                            .unwrap();
+
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        while tokio::time::Instant::now() < deadline {
+                            if let Ok(Some(Ok(Message::Binary(raw)))) =
+                                tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+                            {
+                                let f = SessionStreamFrame::decode(&raw).unwrap();
+                                if f.kind == SessionStreamFrameKind::Input && f.payload == b"ok\n" {
+                                    saw_in_clone
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                        let close = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Close,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            b"done".to_vec(),
+                        );
+                        let _ = ws.send(Message::Binary(close.encode().unwrap().into())).await;
+                    }));
+                    continue;
+                }
+
+                let (status, body) = if method == "POST" && path.ends_with("/claim") {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 3,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 4242,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({ "ok": true, "transaction": tx }).to_string(),
+                    )
+                } else if method == "POST" && path.ends_with("/commit") {
+                    // Return quiescence_pending: true with Prepared transaction!
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 3,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 4242,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "ok": true,
+                            "quiescence_pending": true,
+                            "transaction": tx
+                        })
+                        .to_string(),
+                    )
+                } else if method == "GET" && path.contains(&tx_id.to_string()) {
+                    status_polls += 1;
+                    if status_polls == 1 {
+                        // First status poll is still pending; trigger WS promotion afterwards.
+                        let _ = promote_tx.send(true);
+                        let tx = HandoffTransaction {
+                            handoff_id: tx_id,
+                            account_epoch: 7,
+                            principal_id: "alice".into(),
+                            session_key: skey,
+                            expected_writer_gen: 3,
+                            state: HandoffState::Prepared {
+                                recipient_binding_id: bound_id,
+                                recipient_pid: 4242,
+                            },
+                            created_at_unix_ms: 1000,
+                            prepare_expires_at_unix_ms: 31_000,
+                            status_retention_until_unix_ms: 301_000,
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "quiescence_pending": true,
+                                "transaction": tx
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        let tx = HandoffTransaction {
+                            handoff_id: tx_id,
+                            account_epoch: 7,
+                            principal_id: "alice".into(),
+                            session_key: skey,
+                            expected_writer_gen: 3,
+                            state: HandoffState::Committed { new_writer_gen: 4 },
+                            created_at_unix_ms: 1000,
+                            prepare_expires_at_unix_ms: 31_000,
+                            status_retention_until_unix_ms: 301_000,
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "quiescence_pending": false,
+                                "transaction": tx,
+                                "lease": {
+                                    "writer_gen": 4,
+                                    "binding_gen": 2,
+                                    "binding_id": bound_id,
+                                    "confirmed_input_offset": 512
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                if status_polls >= 2 {
+                    break;
+                }
+            }
+            if let Some(t) = ws_task {
+                let _ = t.await;
+            }
+        });
+
+        let client = LocalHttpClient::with_base_url(
+            format!("http://127.0.0.1:{port}"),
+            Some("tok".into()),
+        )
+        .unwrap();
+        let (completion, maybe_bound) = execute_handoff_transaction_with_stream_and_config(
+            &client,
+            tx_id,
+            4242,
+            true,
+            HandoffWaitConfig {
+                initial_poll_interval: Duration::from_millis(20),
+                max_poll_interval: Duration::from_millis(60),
+                max_wait: Duration::from_secs(3),
+            },
+        )
+        .await
+        .expect("quiescence_pending commit must wait cleanly and settle to Committed");
+
+        assert_eq!(completion.new_writer_gen, 4);
+        assert_eq!(completion.recipient_binding_id, bound_id);
+        assert_eq!(
+            *seen_hello_binding.lock().unwrap(),
+            Some(Some(bound_id)),
+            "SessionStreamHello must carry exact handoff_binding_id"
+        );
+
+        let bound = maybe_bound.expect("recipient stream must stay alive across quiescence wait");
+        let (stdin_tx, stdin_rx) = mpsc::channel(4);
+        stdin_tx.send(b"ok\n".to_vec()).await.unwrap();
+        let mut stdout = Vec::new();
+        let pump_out = drive_handoff_stream_pump(
+            bound.ws,
+            bound.account_epoch,
+            bound.stream_id,
+            bound.output_generation,
+            bound.prefetched_frames,
+            &completion,
+            stdin_rx,
+            || Some((80, 24)),
+            |b| stdout.extend_from_slice(b),
+            |e| panic!("unexpected stream error: {e}"),
+        )
+        .await
+        .unwrap();
+
+        srv.await.unwrap();
+        assert_eq!(stdout, b"promoted\n");
+        assert!(
+            saw_input_after_grant.load(std::sync::atomic::Ordering::Acquire),
+            "queued input must flow once LeaseGrant is delivered on recipient stream"
+        );
+        assert_eq!(pump_out.sent_input_bytes, 3);
+        assert_eq!(pump_out.next_input_offset, 515);
+    }
+
+    #[tokio::test]
+    async fn handoff_toggle_notify_sends_explicit_disabled_and_never_zero_min_secs() {
+        let (mut sink, mut rx) = futures::channel::mpsc::unbounded::<Message>();
+        let sid = Uuid::new_v4();
+        let mut next_off = 0u64;
+        let mut sent_bytes = 0u64;
+        let mut notify_enabled = true;
+
+        // Disable notifications (~n while enabled)
+        let keep_open = handle_handoff_escape_actions(
+            vec![EscapeAction::ToggleNotify],
+            &mut sink,
+            7,
+            sid,
+            1,
+            &mut next_off,
+            &mut sent_bytes,
+            &mut notify_enabled,
+        )
+        .await
+        .unwrap();
+        assert!(keep_open);
+        assert!(!notify_enabled);
+
+        // Re-enable notifications (~n while disabled)
+        let keep_open = handle_handoff_escape_actions(
+            vec![EscapeAction::ToggleNotify],
+            &mut sink,
+            7,
+            sid,
+            1,
+            &mut next_off,
+            &mut sent_bytes,
+            &mut notify_enabled,
+        )
+        .await
+        .unwrap();
+        assert!(keep_open);
+        assert!(notify_enabled);
+
+        drop(sink);
+        let mut sink_frames = Vec::new();
+        while let Some(m) = rx.next().await {
+            sink_frames.push(m);
+        }
+
+        assert_eq!(sink_frames.len(), 2);
+        let decode_ctrl = |msg: &Message| -> SessionStreamControl {
+            let Message::Binary(raw) = msg else {
+                panic!("expected binary frame");
+            };
+            let f = SessionStreamFrame::decode(raw).unwrap();
+            assert_eq!(f.kind, SessionStreamFrameKind::Control);
+            serde_json::from_slice(&f.payload).unwrap()
+        };
+        assert_eq!(
+            decode_ctrl(&sink_frames[0]),
+            SessionStreamControl::NotifyPolicy {
+                min_duration_secs: 60,
+                on_nonzero_exit: false,
+                disabled: true,
+            }
+        );
+        assert_eq!(
+            decode_ctrl(&sink_frames[1]),
+            SessionStreamControl::NotifyPolicy {
+                min_duration_secs: 60,
+                on_nonzero_exit: true,
+                disabled: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_quiescence_pending_settles_aborted_and_expired_cleanly() {
+        for terminal_state in [
+            HandoffState::Aborted {
+                reason: "incumbent_revoked".into(),
+            },
+            HandoffState::Expired,
+        ] {
+            let tx_id = Uuid::new_v4();
+            let bound_id = Uuid::new_v4();
+            let skey = SessionKey {
+                agent_id: ObjectId::new(),
+                session_id: Uuid::new_v4(),
+                host_incarnation: Uuid::new_v4(),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let expected_err = match &terminal_state {
+                HandoffState::Aborted { .. } => "incumbent_revoked",
+                HandoffState::Expired => "expired",
+                _ => unreachable!(),
+            };
+            let srv = tokio::spawn(async move {
+                let mut polls = 0u32;
+                for _ in 0..5 {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/claim") {
+                        serde_json::json!({
+                            "ok": true,
+                            "transaction": HandoffTransaction {
+                                handoff_id: tx_id,
+                                account_epoch: 7,
+                                principal_id: "alice".into(),
+                                session_key: skey,
+                                expected_writer_gen: 2,
+                                state: HandoffState::Prepared {
+                                    recipient_binding_id: bound_id,
+                                    recipient_pid: 99,
+                                },
+                                created_at_unix_ms: 1000,
+                                prepare_expires_at_unix_ms: 31_000,
+                                status_retention_until_unix_ms: 301_000,
+                            }
+                        })
+                        .to_string()
+                    } else if first.contains("/commit") {
+                        serde_json::json!({
+                            "ok": true,
+                            "quiescence_pending": true,
+                            "transaction": HandoffTransaction {
+                                handoff_id: tx_id,
+                                account_epoch: 7,
+                                principal_id: "alice".into(),
+                                session_key: skey,
+                                expected_writer_gen: 2,
+                                state: HandoffState::Prepared {
+                                    recipient_binding_id: bound_id,
+                                    recipient_pid: 99,
+                                },
+                                created_at_unix_ms: 1000,
+                                prepare_expires_at_unix_ms: 31_000,
+                                status_retention_until_unix_ms: 301_000,
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        polls += 1;
+                        let st = if polls == 1 {
+                            HandoffState::Prepared {
+                                recipient_binding_id: bound_id,
+                                recipient_pid: 99,
+                            }
+                        } else {
+                            terminal_state.clone()
+                        };
+                        serde_json::json!({
+                            "ok": true,
+                            "quiescence_pending": polls == 1,
+                            "transaction": HandoffTransaction {
+                                handoff_id: tx_id,
+                                account_epoch: 7,
+                                principal_id: "alice".into(),
+                                session_key: skey,
+                                expected_writer_gen: 2,
+                                state: st,
+                                created_at_unix_ms: 1000,
+                                prepare_expires_at_unix_ms: 31_000,
+                                status_retention_until_unix_ms: 301_000,
+                            }
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    if polls >= 2 {
+                        break;
+                    }
+                }
+            });
+
+            let client =
+                LocalHttpClient::with_base_url(format!("http://127.0.0.1:{port}"), None).unwrap();
+            let err = execute_handoff_transaction_with_stream_and_config(
+                &client,
+                tx_id,
+                99,
+                false,
+                HandoffWaitConfig {
+                    initial_poll_interval: Duration::from_millis(10),
+                    max_poll_interval: Duration::from_millis(30),
+                    max_wait: Duration::from_secs(2),
+                },
+            )
+            .await
+            .err()
+            .expect("aborted/expired quiescence handoff must return Err");
+            assert!(
+                err.to_string().contains(expected_err),
+                "expected `{expected_err}` in `{err}`"
+            );
+            srv.await.unwrap();
+        }
     }
 }

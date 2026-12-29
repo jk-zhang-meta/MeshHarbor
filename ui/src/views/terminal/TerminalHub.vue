@@ -130,9 +130,35 @@ const bannerMessage = ref<string | null>(null)
 const bannerTone = ref<'info' | 'warning' | 'error'>('info')
 
 let loadSeq = 0
+let selectJobSeq = 0
+let execStreamSeq = 0
 let activeSseAbort: AbortController | null = null
 let activeStreamJobId: string | null = null
-const hydratedJobIds = new Set<string>()
+let activeStreamCompleted = false
+const latestStreamSeqByJob = new Map<string, number>()
+// Tracks fully hydrated historical jobs mapped to their active attempt signature.
+// Populated ONLY when the full historical SSE backlog completes cleanly without abort!
+const hydratedJobIds = new Map<string, string>()
+
+function jobAttemptSignature(job: WebExecJob): string {
+  return job.runs
+    .map((r) => `${r.agent_id}:${r.attempt_id.trim()}`)
+    .sort()
+    .join('|')
+}
+
+function clearJobPartialOutput(jobId: string) {
+  const idx = jobs.value.findIndex((j) => j.job_id === jobId)
+  if (idx < 0) return
+  const target = jobs.value[idx]!
+  if (!target.runs.some((r) => r.chunks.length > 0)) return
+  const next = [...jobs.value]
+  next[idx] = {
+    ...target,
+    runs: target.runs.map((r) => ({ ...r, chunks: [] })),
+  }
+  jobs.value = next
+}
 
 function resolvePeerAuthKey(agentId: string, fallbackKey?: string | null): string | null {
   if (fallbackKey && fallbackKey.trim()) return fallbackKey.trim()
@@ -153,12 +179,24 @@ function buildPeerAuthKeyMap(): Record<string, string | null> {
 
 function mergeJobPreservingChunks(incoming: WebExecJob, prior?: WebExecJob): WebExecJob {
   if (!prior) return incoming
-  const byAttempt = new Map(prior.runs.map((r) => [r.attempt_id, r.chunks]))
-  const byAgent = new Map(prior.runs.map((r) => [r.agent_id, r.chunks]))
+  const byAttempt = new Map<string, WebExecJob['runs'][number]['chunks']>()
+  const byAgentWithoutAttempt = new Map<string, WebExecJob['runs'][number]['chunks']>()
+  for (const r of prior.runs) {
+    const attId = r.attempt_id.trim()
+    if (attId) {
+      byAttempt.set(attId, r.chunks)
+    } else if (r.agent_id) {
+      byAgentWithoutAttempt.set(r.agent_id, r.chunks)
+    }
+  }
   return {
     ...incoming,
     runs: incoming.runs.map((r) => {
-      const existing = byAttempt.get(r.attempt_id) ?? byAgent.get(r.agent_id) ?? []
+      const attId = r.attempt_id.trim()
+      // Strict attempt boundary: NEVER inherit chunks from an older attempt_id!
+      const existing = attId
+        ? (byAttempt.get(attId) ?? [])
+        : (byAgentWithoutAttempt.get(r.agent_id) ?? [])
       if (existing.length === 0) return r
       const combined = [...existing]
       for (const c of r.chunks) {
@@ -191,23 +229,55 @@ function isFenceCurrent(fence: { epoch: number; streamEpoch: number; tenant: str
 }
 
 function stopExecSseStream() {
+  const abortedJobId = activeStreamJobId
+  const wasCompleted = activeStreamCompleted
   if (activeSseAbort) {
     activeSseAbort.abort()
     activeSseAbort = null
   }
   activeStreamJobId = null
+  activeStreamCompleted = false
+  if (abortedJobId && !wasCompleted) {
+    // Switching away mid-stream leaves only partial history; invalidate cache
+    // and discard partial chunks so returning ALWAYS re-hydrates completely!
+    hydratedJobIds.delete(abortedJobId)
+    clearJobPartialOutput(abortedJobId)
+  }
 }
 
 function subscribeExecJobStream(jobId: string, fence: { epoch: number; streamEpoch: number; tenant: string }) {
   stopExecSseStream()
+  hydratedJobIds.delete(jobId)
   const ac = new AbortController()
+  const streamGen = ++execStreamSeq
+  latestStreamSeqByJob.set(jobId, streamGen)
   activeSseAbort = ac
   activeStreamJobId = jobId
+  activeStreamCompleted = false
+  let streamCompleted = false
+  let sawJobFinished = false
+  let reconcilingFinished = false
+
+  const markHydratedIfComplete = (candidate: WebExecJob) => {
+    if (ac.signal.aborted || !isFenceCurrent(fence) || latestStreamSeqByJob.get(jobId) !== streamGen) {
+      return
+    }
+    const allTerminal =
+      candidate.runs.length > 0 && candidate.runs.every((r) => isExecRunTerminal(r.status))
+    if (allTerminal) {
+      streamCompleted = true
+      hydratedJobIds.set(jobId, jobAttemptSignature(candidate))
+      if (activeSseAbort === ac) {
+        activeStreamCompleted = true
+      }
+    }
+  }
+
   void streamFleetExecJobOutput(
     fence.tenant,
     jobId,
     (ev) => {
-      if (!isFenceCurrent(fence)) {
+      if (ac.signal.aborted || !isFenceCurrent(fence) || latestStreamSeqByJob.get(jobId) !== streamGen) {
         ac.abort()
         return
       }
@@ -217,62 +287,105 @@ function subscribeExecJobStream(jobId: string, fence: { epoch: number; streamEpo
       const nextJobs = [...jobs.value]
       nextJobs[idx] = updated
       jobs.value = nextJobs
-      hydratedJobIds.add(jobId)
 
-      // Board C P1 #12: if job_finished arrives while any run is still non-terminal,
-      // reconcile authoritative run statuses from GET /exec/jobs/{id} without losing output!
-      if (
-        ev.event.trim().toLowerCase() === 'job_finished' &&
-        updated.runs.some((r) => !isExecRunTerminal(r.status))
-      ) {
-        void getFleetExecJob(fence.tenant, jobId)
-          .then((fresh) => {
-            if (!isFenceCurrent(fence)) return
-            const curIdx = jobs.value.findIndex((j) => j.job_id === jobId)
-            if (curIdx < 0) return
-            const reconciled = mergeJobPreservingChunks(fresh, jobs.value[curIdx])
-            const copy = [...jobs.value]
-            copy[curIdx] = reconciled
-            jobs.value = copy
-          })
-          .catch(() => {
-            /* keep SSE state if reconciliation request fails */
-          })
+      // Do NOT mark hydrated on partial SSE events (`job_snapshot`, `output_chunk`, `run_status`).
+      // Mark hydrated ONLY once the full backlog completes cleanly (`job_finished` / clean EOF)!
+      if (ev.event.trim().toLowerCase() === 'job_finished') {
+        sawJobFinished = true
+        if (updated.runs.some((r) => !isExecRunTerminal(r.status))) {
+          reconcilingFinished = true
+          // Board C P1 #12: if job_finished arrives while any run is still non-terminal,
+          // reconcile authoritative run statuses from GET /exec/jobs/{id} without losing output!
+          void getFleetExecJob(fence.tenant, jobId)
+            .then((fresh) => {
+              if (
+                ac.signal.aborted ||
+                !isFenceCurrent(fence) ||
+                latestStreamSeqByJob.get(jobId) !== streamGen
+              ) {
+                return
+              }
+              const curIdx = jobs.value.findIndex((j) => j.job_id === jobId)
+              if (curIdx < 0) return
+              const reconciled = mergeJobPreservingChunks(fresh, jobs.value[curIdx])
+              const copy = [...jobs.value]
+              copy[curIdx] = reconciled
+              jobs.value = copy
+              markHydratedIfComplete(reconciled)
+            })
+            .catch(() => {
+              /* keep SSE state if reconciliation request fails; do not mark hydrated */
+            })
+        } else {
+          markHydratedIfComplete(updated)
+        }
       }
     },
     ac.signal,
   )
+    .then(() => {
+      // Clean EOF without abort or transport error.
+      if (
+        ac.signal.aborted ||
+        !isFenceCurrent(fence) ||
+        latestStreamSeqByJob.get(jobId) !== streamGen ||
+        reconcilingFinished
+      ) {
+        return
+      }
+      const currentJob = jobs.value.find((j) => j.job_id === jobId)
+      if (!currentJob) return
+      if (
+        sawJobFinished ||
+        (currentJob.runs.length > 0 && currentJob.runs.every((r) => isExecRunTerminal(r.status)))
+      ) {
+        markHydratedIfComplete(currentJob)
+      }
+    })
     .catch(() => {
-      /* SSE stream ended or unavailable */
+      // Aborted or failed mid-stream: ensure this job is NOT cached as hydrated.
+      if (latestStreamSeqByJob.get(jobId) === streamGen && !streamCompleted) {
+        hydratedJobIds.delete(jobId)
+        if (ac.signal.aborted) {
+          clearJobPartialOutput(jobId)
+        }
+      }
     })
     .finally(() => {
       if (activeSseAbort === ac) {
         activeSseAbort = null
         activeStreamJobId = null
+        activeStreamCompleted = false
       }
     })
 }
 
 /**
- * Board C P1 #4: whenever ANY historical or active job is selected (including
- * immediately after page reload), actively fetch its authoritative detail AND
- * replay stored output chunks via SSE!
+ * Board C P1 #4 & P2 #3: whenever ANY historical or active job is selected
+ * (including immediately after page reload or after an interrupted mid-stream
+ * switch), actively fetch its authoritative detail AND replay stored output
+ * chunks via SSE until full backlog completion!
  */
 async function handleSelectJob(jobId: string) {
   if (!jobId) return
   if (activeStreamJobId === jobId) return
   const existing = jobs.value.find((j) => j.job_id === jobId)
-  const hasOutputAlready = Boolean(existing?.runs.some((r) => r.chunks.length > 0))
   const allTerminal = Boolean(
     existing && existing.runs.length > 0 && existing.runs.every((r) => isExecRunTerminal(r.status)),
   )
-  if (hydratedJobIds.has(jobId) && allTerminal && hasOutputAlready) {
+  const currentSig = existing ? jobAttemptSignature(existing) : ''
+  if (existing && allTerminal && hydratedJobIds.get(jobId) === currentSig) {
+    selectJobSeq += 1
+    stopExecSseStream()
     return
   }
+  const seq = ++selectJobSeq
   const fence = currentFence()
+  // Abort any in-flight stream for another job immediately before fetching the newly selected job.
+  stopExecSseStream()
   try {
     const detail = await getFleetExecJob(fence.tenant, jobId)
-    if (!isFenceCurrent(fence)) return
+    if (seq !== selectJobSeq || !isFenceCurrent(fence)) return
     const idx = jobs.value.findIndex((j) => j.job_id === jobId)
     if (idx >= 0) {
       const next = [...jobs.value]
@@ -284,7 +397,7 @@ async function handleSelectJob(jobId: string) {
   } catch {
     /* fall through to SSE replay which also carries JobSnapshot + OutputChunk backlog */
   }
-  if (!isFenceCurrent(fence)) return
+  if (seq !== selectJobSeq || !isFenceCurrent(fence)) return
   subscribeExecJobStream(jobId, fence)
 }
 
@@ -432,6 +545,7 @@ async function handleRerunJob(jobId: string, includeUnknown: boolean) {
   try {
     const updated = await rerunFleetExecJob(fence.tenant, jobId, includeUnknown)
     if (!isFenceCurrent(fence)) return
+    hydratedJobIds.delete(jobId)
     jobs.value = jobs.value.map((j) => (j.job_id === jobId ? updated : j))
     subscribeExecJobStream(updated.job_id, fence)
   } catch (err) {
@@ -514,8 +628,10 @@ async function handleExport(sess: WebTerminalSession, format: 'cast' | 'mhrec') 
 }
 
 watch([tenantId, () => platformStore.accountEpoch], () => {
+  selectJobSeq += 1
   stopExecSseStream()
   hydratedJobIds.clear()
+  latestStreamSeqByJob.clear()
   loadSeq += 1
   sessions.value = []
   jobs.value = []

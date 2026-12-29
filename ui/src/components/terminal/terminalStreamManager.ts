@@ -27,6 +27,7 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import {
   buildSessionStreamWsUrl,
   decodeBase64ToBytes,
+  type ResumeStreamLeaseParams,
   type WebSessionControlResult,
   type WebTerminalSession,
 } from '@/api/terminal'
@@ -173,6 +174,7 @@ interface InternalWebPane {
   connectLiveWs: boolean
   peerAuthKey: string | null
   streamMode: 'attach' | 'watch' | 'replay'
+  awaitingLeaseGrant: boolean
   e2eeKeypair: EphemeralE2eeKeypair | null
   e2eeChannel: SessionStreamE2eeChannel | null
   inboundChain: Promise<void>
@@ -391,6 +393,7 @@ export class WebTerminalStreamManager {
       connectLiveWs: connectLive,
       peerAuthKey: opts?.peerAuthKey ?? session.peer_auth_key ?? null,
       streamMode: role === 'writer' ? 'attach' : 'watch',
+      awaitingLeaseGrant: false,
       e2eeKeypair: null,
       e2eeChannel: null,
       inboundChain: Promise.resolve(),
@@ -511,6 +514,8 @@ export class WebTerminalStreamManager {
     }
 
     if (nextRole === 'observer') {
+      entry.awaitingLeaseGrant = false
+      entry.pendingInputQueue = []
       entry.state.grantedLease = null
       entry.state.bindingGen = 0
       entry.state.bindingId = ''
@@ -538,14 +543,32 @@ export class WebTerminalStreamManager {
     }
 
     if (entry.ws || entry.connectLiveWs) {
-      // Clear any stale lease until the rebound socket receives an authoritative LeaseGrant!
+      // Pass HTTP-granted lease via `resume_binding_id`/`resume_writer_gen`/`resume_binding_gen`
+      // so the agent binds the replacement transport authoritatively via reconnect and emits
+      // `SessionStreamControl::LeaseGrant`; keep keyboard input fenced until LeaseGrant arrives!
+      const resumeLease: ResumeStreamLeaseParams | null =
+        targetBindingId !== null &&
+        targetWriterGen !== null &&
+        targetWriterGen > 0 &&
+        targetBindingGen !== null &&
+        targetBindingGen > 0
+          ? {
+              bindingId: targetBindingId,
+              writerGen: targetWriterGen,
+              bindingGen: targetBindingGen,
+            }
+          : null
       entry.state.grantedLease = null
-      this.reconnectWebSocket(entry, tenantId, session)
+      this.reconnectWebSocket(entry, tenantId, session, {
+        resumeLease,
+        requireLeaseGrant: true,
+      })
       return
     }
 
     // Non-live / offline test mode: install authoritative lease directly when a valid UUID was returned.
     if (targetBindingId !== null) {
+      entry.awaitingLeaseGrant = false
       entry.state.grantedLease = {
         writerGen: targetWriterGen ?? entry.state.writerGen,
         bindingGen: targetBindingGen ?? Math.max(1, entry.state.bindingGen),
@@ -565,6 +588,10 @@ export class WebTerminalStreamManager {
     entry: InternalWebPane,
     tenantId: string,
     session: WebTerminalSession,
+    opts?: {
+      resumeLease?: ResumeStreamLeaseParams | null
+      requireLeaseGrant?: boolean
+    },
   ): void {
     try {
       entry.ws?.close()
@@ -574,6 +601,7 @@ export class WebTerminalStreamManager {
     entry.ws = null
     entry.e2eeKeypair = null
     entry.e2eeChannel = null
+    entry.pendingInputQueue = []
     entry.inboundChain = Promise.resolve()
     entry.outboundChain = Promise.resolve()
     entry.state.wireReady = false
@@ -587,13 +615,17 @@ export class WebTerminalStreamManager {
     entry.state.lastError = null
     entry.decoder = new TextDecoder('utf-8', { fatal: false })
     entry.sanitizer.reset()
-    this.connectWebSocket(entry, tenantId, session)
+    this.connectWebSocket(entry, tenantId, session, opts)
   }
 
   private connectWebSocket(
     entry: InternalWebPane,
     tenantId: string,
     session: WebTerminalSession,
+    opts?: {
+      resumeLease?: ResumeStreamLeaseParams | null
+      requireLeaseGrant?: boolean
+    },
   ): void {
     if (typeof WebSocket === 'undefined') {
       entry.state.connectionState = 'failed'
@@ -603,6 +635,7 @@ export class WebTerminalStreamManager {
     const localEpochAtConnect = this.reactiveState.accountEpoch
     const mode: 'attach' | 'watch' = entry.state.role === 'writer' ? 'attach' : 'watch'
     entry.streamMode = mode
+    entry.awaitingLeaseGrant = mode === 'attach' && Boolean(opts?.requireLeaseGrant)
     entry.state.connectionState = 'connecting'
     entry.state.lastError = null
     entry.state.wireReady = false
@@ -613,7 +646,13 @@ export class WebTerminalStreamManager {
     entry.e2eeChannel = null
 
     try {
-      const wsUrl = buildSessionStreamWsUrl(tenantId, session.session_id, mode)
+      const wsUrl = buildSessionStreamWsUrl(
+        tenantId,
+        session.session_id,
+        mode,
+        256 * 1024,
+        mode === 'attach' ? (opts?.resumeLease ?? null) : null,
+      )
       const ws = new WebSocket(wsUrl)
       ws.binaryType = 'arraybuffer'
       entry.ws = ws
@@ -897,6 +936,7 @@ export class WebTerminalStreamManager {
               bindingId,
               confirmedInputOffset: confirmedOffset,
             }
+            entry.awaitingLeaseGrant = false
             entry.state.grantedLease = lease
             entry.state.writerGen = lease.writerGen
             entry.state.bindingGen = lease.bindingGen
@@ -966,7 +1006,7 @@ export class WebTerminalStreamManager {
   }
 
   /**
-   * Encrypt an inner `SessionStreamFrame` (`Input` / `Control` / `SnapshotBarrierAck`)
+   * Encrypt an inner `SessionStreamFrame` (`Input` / `Control`)
    * with `key_c2s` and transmit strictly inside outer `CipherPayload(dir=1, seq, ct)`.
    * Serialized on `entry.outboundChain` so `seq` order is strictly monotonic.
    */
@@ -1036,6 +1076,7 @@ export class WebTerminalStreamManager {
       !entry.state.wireReady ||
       !entry.state.e2eeReady ||
       !entry.e2eeChannel ||
+      (entry.awaitingLeaseGrant && entry.state.grantedLease === null) ||
       entry.state.wireAccountEpoch === null ||
       !entry.state.streamId ||
       !entry.ws ||
@@ -1058,12 +1099,14 @@ export class WebTerminalStreamManager {
 
   private sendBinaryInput(entry: InternalWebPane, bytes: Uint8Array): void {
     if (bytes.byteLength === 0) return
+    const leaseReadyForInput = !entry.awaitingLeaseGrant || entry.state.grantedLease !== null
     if (
       entry.ws &&
       entry.ws.readyState === WebSocket.OPEN &&
       entry.state.wireReady &&
       entry.state.e2eeReady &&
       entry.e2eeChannel &&
+      leaseReadyForInput &&
       entry.state.wireAccountEpoch !== null &&
       entry.state.streamId
     ) {
@@ -1077,10 +1120,11 @@ export class WebTerminalStreamManager {
       )
       return
     }
-    // NEVER send plaintext Input over WSS! Buffer safely until Ready + E2EE handshake complete.
+    // NEVER send plaintext Input over WSS, and keep keyboard input fenced on a takeover
+    // replacement socket until E2EE handshake AND authoritative LeaseGrant complete!
     if (
       (entry.ws || entry.connectLiveWs) &&
-      (!entry.state.wireReady || !entry.state.e2eeReady) &&
+      (!entry.state.wireReady || !entry.state.e2eeReady || !leaseReadyForInput) &&
       entry.pendingInputQueue.length < MAX_PENDING_INPUT_CHUNKS
     ) {
       entry.pendingInputQueue.push(bytes)
@@ -1104,6 +1148,34 @@ export class WebTerminalStreamManager {
           streamId,
           outputGeneration,
           payload,
+        ),
+      )
+    }
+  }
+
+  /**
+   * Send `SnapshotBarrierAck` (`kind = 9`, 8-byte big-endian `u64` barrier_seq —
+   * zero terminal content) as an outer non-plaintext flow-control frame so Watch
+   * and Replay connections clear snapshot barriers cleanly through the relay's
+   * read-only `CipherPayload` block (Board C #6 / Board B #6).
+   */
+  public sendSnapshotBarrierAck(
+    entry: InternalWebPane,
+    wireAccountEpoch: number,
+    streamId: string,
+    outputGeneration: number,
+    barrierSeq: number,
+  ): void {
+    if (entry.ws && entry.ws.readyState === WebSocket.OPEN && entry.state.wireReady && streamId) {
+      const ackPayload = new Uint8Array(8)
+      new DataView(ackPayload.buffer).setBigUint64(0, BigInt(barrierSeq), false)
+      entry.ws.send(
+        encodeMhssFrame(
+          StreamFrameKind.SnapshotBarrierAck,
+          wireAccountEpoch,
+          streamId,
+          outputGeneration,
+          ackPayload,
         ),
       )
     }
@@ -1276,15 +1348,12 @@ export class WebTerminalStreamManager {
       }
       entry.state.barrierPending = false
       if (entry.ws && entry.ws.readyState === WebSocket.OPEN && entry.state.wireReady && entry.state.e2eeReady) {
-        const ackPayload = new Uint8Array(8)
-        new DataView(ackPayload.buffer).setBigUint64(0, BigInt(barrier.barrier_seq), false)
-        this.sendEncryptedInnerFrame(
+        this.sendSnapshotBarrierAck(
           entry,
-          StreamFrameKind.SnapshotBarrierAck,
           wireAccountEpoch,
           streamId,
           outputGeneration,
-          ackPayload,
+          barrier.barrier_seq,
         )
       }
       const queued = entry.postBarrierQueue.splice(0)

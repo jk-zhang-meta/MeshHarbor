@@ -207,13 +207,13 @@ async fn resolve_wire_auth_context_ordered<SyncF, SyncFut, ReadEpoch, IsSignedIn
 ) -> Result<WireAuthContext, String>
 where
     SyncF: FnOnce() -> SyncFut,
-    SyncFut: std::future::Future<Output = ()>,
+    SyncFut: std::future::Future<Output = Result<(), String>>,
     ReadEpoch: Fn() -> u64,
     IsSignedIn: Fn() -> bool,
     ReadDaemon: FnOnce() -> ReadDaemonFut,
     ReadDaemonFut: std::future::Future<Output = Result<(u64, String), String>>,
 {
-    sync_transition().await;
+    sync_transition().await?;
     if !is_signed_in() {
         return Err("Account is signed out or transitioning".to_string());
     }
@@ -622,7 +622,8 @@ pub async fn cmd_terminal_stream_open(
     )?;
     let mut reserve_guard = ReservationCleanupGuard::new(stream_id);
 
-    crate::route_b_bridge::ensure_daemon_account_transition_synced("terminal_stream_open").await;
+    crate::route_b_bridge::ensure_daemon_account_transition_synced("terminal_stream_open")
+        .await?;
     validate_live_epoch(desktop_auth_epoch)?;
 
     let (daemon_epoch, _) = resolve_daemon_account_epoch_strict().await?;
@@ -650,6 +651,7 @@ pub async fn cmd_terminal_stream_open(
         host_incarnation,
         role: input.role,
         initial_credit_bytes: initial_credit,
+        handoff_binding_id: None,
     };
     let hello_payload =
         serde_json::to_vec(&hello).map_err(|e| format!("Failed encoding Hello: {e}"))?;
@@ -1111,6 +1113,7 @@ mod tests {
                 log_sync.lock().unwrap().push("daemon_transition_complete");
                 ep_sync.store(2, Ordering::Release);
                 log_sync.lock().unwrap().push("desktop_epoch_exposed");
+                Ok(())
             },
             || epoch.load(Ordering::Acquire),
             || true,
@@ -1141,7 +1144,7 @@ mod tests {
         let epoch = Arc::new(AtomicU64::new(4));
         let ep_mut = Arc::clone(&epoch);
         let err = resolve_wire_auth_context_ordered(
-            || async {},
+            || async { Ok(()) },
             || epoch.load(Ordering::Acquire),
             || true,
             move || async move {
@@ -1156,7 +1159,7 @@ mod tests {
         let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let signed_mut = Arc::clone(&signed_in);
         let err2 = resolve_wire_auth_context_ordered(
-            || async {},
+            || async { Ok(()) },
             || 4,
             || signed_in.load(Ordering::Acquire),
             move || async move {
@@ -1167,6 +1170,26 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err2.contains("signed out"));
+
+        // Failed daemon transition sync MUST keep new wire context unavailable!
+        let daemon_read_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read_flag = Arc::clone(&daemon_read_called);
+        let err3 = resolve_wire_auth_context_ordered(
+            || async { Err("Local MeshHarbor daemon unreachable".to_string()) },
+            || 4,
+            || true,
+            move || async move {
+                read_flag.store(true, Ordering::Release);
+                Ok((4, "user-a".to_string()))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err3.contains("unreachable"));
+        assert!(
+            !daemon_read_called.load(Ordering::Acquire),
+            "wire auth context must NOT be exposed when daemon transition sync fails"
+        );
     }
 
     #[test]

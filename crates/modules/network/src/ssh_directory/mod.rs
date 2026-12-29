@@ -148,13 +148,41 @@ impl ResyncScheduler {
     }
 }
 
+/// Resolve the authoritative persisted [`NotifyPolicy`] for the session named
+/// inside `envelope` (falling back to [`NotifyPolicy::Default`] only when no
+/// session row exists yet, Board C P2 #1).
+pub async fn resolve_envelope_notify_policy(
+    dao: &SshDirectoryDao,
+    tenant_id: ObjectId,
+    envelope: &DirectoryEnvelope,
+) -> NotifyPolicy {
+    use meshharbor_node_core::session::DirectoryPayload;
+    let session_id = match &envelope.payload {
+        DirectoryPayload::CommandBlock(block) => Some(block.session_id),
+        DirectoryPayload::SessionExited { session_id, .. } => Some(*session_id),
+        DirectoryPayload::SessionOpened(session) => Some(session.session.session_id),
+        DirectoryPayload::StateDelta(delta) => Some(delta.session_id),
+        DirectoryPayload::ViewerDelta { session_id, .. } => Some(*session_id),
+        DirectoryPayload::InventorySnapshot { .. } => None,
+    };
+    let Some(sid) = session_id else {
+        return NotifyPolicy::Default;
+    };
+    dao.resolve_session_notify_policy(tenant_id, sid)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
 /// Complete Control Plane ingestion entrypoint for one [`DirectoryEnvelope`]:
 /// 1. Atomically applies the envelope in PostgreSQL;
 /// 2. Updates `ResyncScheduler` (clearing on accepted snapshot, scheduling coalesced resync on
 ///    sequence gap / new epoch / omitted live session / unprojected exit, and triggering capacity
 ///    backfill when capacity is released);
-/// 3. Dispatches deduplicated `>= 60s` / non-zero exit alerts via `meshharbor_mod_fleet::alerts`
-///    (reconciliation snapshots produce zero alert candidates and never replay old alerts!).
+/// 3. Dispatches deduplicated `>= 60s` / non-zero exit alerts via `meshharbor_mod_fleet::alerts`,
+///    ALWAYS honoring each session's authoritative persisted [`NotifyPolicy`] from PostgreSQL
+///    (including `NotifyPolicy::Never` when `notify_disabled = true`, Board C P2 #1)!
 pub async fn ingest_directory_envelope_and_dispatch<F>(
     dao: &SshDirectoryDao,
     notifications: Option<&meshharbor_services::dao::notification::NotificationDao>,
@@ -213,6 +241,22 @@ where
     for cand in &result.alert_candidates {
         let owner_uid =
             ObjectId::parse_str(&cand.owner_principal_id).unwrap_or_else(|_| ObjectId::new());
+        // Board C P2 #1: Resolve the session's authoritative persisted policy from PG
+        // so `notify_disabled = true` (`NotifyPolicy::Never`) or custom thresholds ALWAYS
+        // govern production alert delivery (never hardcoded `NotifyPolicy::default()`!).
+        let effective_policy = match dao.get_session(cand.tenant_id, cand.session_id).await {
+            Ok(sess) => {
+                if sess.notify_disabled
+                    || sess.notify_min_secs.is_some()
+                    || sess.notify_on_nonzero.is_some()
+                {
+                    sess.effective_notify_policy()
+                } else {
+                    notify_policy.clone()
+                }
+            }
+            Err(_) => notify_policy.clone(),
+        };
         let input = SshCompletionAlertInput {
             tenant_id: cand.tenant_id,
             agent_id: cand.agent_id,
@@ -224,7 +268,7 @@ where
             command_text: cand.command_text.clone(),
             exit_code: cand.exit_code,
             duration_ms: cand.duration_ms,
-            notify_policy: notify_policy.clone(),
+            notify_policy: effective_policy,
             is_reconciliation_replay: false,
         };
         if let Err(err) = record_ssh_completion_alert(dao.db(), notifications, &input).await {
@@ -364,6 +408,8 @@ pub struct SearchSessionsBody {
     pub case_sensitive: bool,
     #[serde(default)]
     pub include_recordings: bool,
+    #[serde(default)]
+    pub deep: bool,
     #[serde(default)]
     pub agent_id: Option<String>,
     #[serde(default)]
@@ -549,23 +595,62 @@ pub async fn scan_and_dispatch_backfill(
 }
 
 /// Retry any persisted `ssh_alert_outbox` alert intents whose initial delivery failed
-/// or was interrupted across a pod restart (`P2 #13`).
+/// or was interrupted across a pod restart (`P2 #13`), ALWAYS resolving each session's
+/// authoritative persisted [`NotifyPolicy`] so `NotifyPolicy::Never` suppresses retries
+/// as well as initial dispatch (`Board C P2 #1`).
 pub async fn retry_pending_ssh_alerts(state: &NetworkState) -> usize {
-    let Ok(pending) = state.ssh_directory.list_pending_alert_outbox(50).await else {
+    retry_pending_ssh_alerts_with_dao(
+        &state.ssh_directory,
+        Some(&state.core.notifications),
+        |tenant_id, agent_id| {
+            let agents = state.fleet.agents.clone();
+            async move {
+                agents
+                    .find_live_in_tenant(tenant_id, agent_id)
+                    .await
+                    .ok()
+                    .map(|a| a.name)
+            }
+        },
+    )
+    .await
+}
+
+/// Pure DAO-backed outbox retry consumer shared by production [`retry_pending_ssh_alerts`]
+/// and real PostgreSQL 17 integration tests (`Board C P2 #1`).
+pub async fn retry_pending_ssh_alerts_with_dao<F, Fut>(
+    dao: &SshDirectoryDao,
+    notifications: Option<&meshharbor_services::dao::notification::NotificationDao>,
+    resolve_device_name: F,
+) -> usize
+where
+    F: Fn(ObjectId, ObjectId) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let Ok(pending) = dao.list_pending_alert_outbox(50).await else {
         return 0;
     };
     let mut delivered = 0usize;
-    let policy = NotifyPolicy::default();
     for cand in pending {
+        let policy = match dao
+            .resolve_session_notify_policy(cand.tenant_id, cand.session_id)
+            .await
+        {
+            Ok(Some(p)) => p,
+            Ok(None) => NotifyPolicy::Default,
+            Err(err) => {
+                tracing::warn!(
+                    tenant_id = %cand.tenant_id,
+                    session_id = %cand.session_id,
+                    %err,
+                    "ssh-directory: failed to resolve session notify policy during alert outbox retry; deferring"
+                );
+                continue;
+            }
+        };
         let owner_uid =
             ObjectId::parse_str(&cand.owner_principal_id).unwrap_or_else(|_| ObjectId::new());
-        let device_name = state
-            .fleet
-            .agents
-            .find_live_in_tenant(cand.tenant_id, cand.agent_id)
-            .await
-            .ok()
-            .map(|a| a.name);
+        let device_name = resolve_device_name(cand.tenant_id, cand.agent_id).await;
         let input = SshCompletionAlertInput {
             tenant_id: cand.tenant_id,
             agent_id: cand.agent_id,
@@ -577,16 +662,11 @@ pub async fn retry_pending_ssh_alerts(state: &NetworkState) -> usize {
             command_text: cand.command_text.clone(),
             exit_code: cand.exit_code,
             duration_ms: cand.duration_ms,
-            notify_policy: policy.clone(),
+            notify_policy: policy,
             is_reconciliation_replay: false,
         };
-        if record_ssh_completion_alert(
-            state.ssh_directory.db(),
-            Some(&state.core.notifications),
-            &input,
-        )
-        .await
-        .is_ok()
+        if let Ok(meshharbor_mod_fleet::alerts::SshAlertDispatchOutcome::Emitted { .. }) =
+            record_ssh_completion_alert(dao.db(), notifications, &input).await
         {
             delivered += 1;
         }
@@ -715,6 +795,7 @@ pub async fn inspect_session(
                 detail.session.host_incarnation.to_string(),
                 auth.user_id.to_hex(),
                 "query_status".to_string(),
+                None,
                 None,
                 None,
                 None,
@@ -958,7 +1039,24 @@ pub async fn search_sessions(
         (None, allowed) => allowed,
     };
 
-    let candidate_nodes: Vec<(ObjectId, Vec<Uuid>)> = if body.include_recordings {
+    let tier_two_requested = body.include_recordings || body.deep;
+
+    // Board B #5 + Board A F16: Tier-2 deep recording search is strictly
+    // mandatory-E2EE. Reject missing/invalid client ephemeral P-256 parameters
+    // with `400 Bad Request` BEFORE fanning out to any agent!
+    let e2ee_pair = if tier_two_requested {
+        Some(validate_required_e2ee_client_params(
+            body.client_pub_b64.as_deref(),
+            body.client_nonce_b64.as_deref(),
+        )?)
+    } else {
+        validate_optional_e2ee_client_params(
+            body.client_pub_b64.as_deref(),
+            body.client_nonce_b64.as_deref(),
+        )?
+    };
+
+    let candidate_nodes: Vec<(ObjectId, Vec<Uuid>)> = if tier_two_requested {
         let sessions = state
             .ssh_directory
             .list_sessions(
@@ -982,11 +1080,6 @@ pub async fn search_sessions(
     } else {
         Vec::new()
     };
-
-    let e2ee_pair = validate_optional_e2ee_client_params(
-        body.client_pub_b64.as_deref(),
-        body.client_nonce_b64.as_deref(),
-    )?;
 
     let client: Arc<dyn NodeRecordingSearchClient> =
         Arc::new(HubNodeRecordingSearchClient::new(state.fleet.rc_hub.clone(), tid));
@@ -1040,11 +1133,31 @@ pub struct ControlDirectorySessionBody {
     pub notify_min_secs: Option<u32>,
     #[serde(default)]
     pub notify_on_nonzero: Option<bool>,
+    #[serde(default)]
+    pub notify_disabled: Option<bool>,
+}
+
+/// Resolve authoritative `notify_disabled` update from a `notify_policy` control request:
+/// explicit `notify_disabled` wins; legacy `(0, false)` normalizes to `Some(true)`;
+/// enabling a positive duration or `on_nonzero = true` clears `notify_disabled` (`Some(false)`).
+pub(crate) fn resolve_requested_notify_disabled(
+    notify_min_secs: Option<u32>,
+    notify_on_nonzero: Option<bool>,
+    notify_disabled: Option<bool>,
+) -> Option<bool> {
+    match notify_disabled {
+        Some(d) => Some(d),
+        None if notify_min_secs == Some(0) && notify_on_nonzero == Some(false) => Some(true),
+        None if notify_min_secs.is_some_and(|s| s > 0) || notify_on_nonzero == Some(true) => {
+            Some(false)
+        }
+        None => None,
+    }
 }
 
 /// Authoritative server-side control transition
 /// (`handoff` / `steal` / `watch` / `attach` / `detach` / `kill` / `query_status` / `notify_policy`)
-/// forwarded directly to the target agent's live `ssh-pty-host` `SessionArbiter` (Board C P1 #24 & P2 #4).
+/// forwarded directly to the target agent's live `ssh-pty-host` `SessionArbiter` (Board C P1 #24 & P2 #1).
 pub async fn control_session(
     State(state): State<NetworkState>,
     auth: AuthUser,
@@ -1066,11 +1179,19 @@ pub async fn control_session(
     if action == "notify_policy"
         && body.notify_min_secs.is_none()
         && body.notify_on_nonzero.is_none()
+        && body.notify_disabled.is_none()
     {
         return Err(ApiError::BadRequest(
-            "notify_policy requires notify_min_secs and/or notify_on_nonzero".into(),
+            "notify_policy requires notify_min_secs, notify_on_nonzero, and/or notify_disabled"
+                .into(),
         ));
     }
+
+    let effective_notify_disabled = resolve_requested_notify_disabled(
+        body.notify_min_secs,
+        body.notify_on_nonzero,
+        body.notify_disabled,
+    );
 
     let sess = state
         .ssh_directory
@@ -1099,6 +1220,7 @@ pub async fn control_session(
             body.device_label.or_else(|| Some("web-browser".to_string())),
             body.notify_min_secs,
             body.notify_on_nonzero,
+            effective_notify_disabled,
             std::time::Duration::from_secs(10),
         )
         .await
@@ -1106,6 +1228,7 @@ pub async fn control_session(
 
     let mut persisted_notify_min_secs = sess.notify_min_secs;
     let mut persisted_notify_on_nonzero = sess.notify_on_nonzero;
+    let mut persisted_notify_disabled = sess.notify_disabled;
 
     if reply.ok {
         if reply.writer_gen.is_some() || reply.binding_gen.is_some() {
@@ -1122,11 +1245,13 @@ pub async fn control_session(
                     sid,
                     body.notify_min_secs,
                     body.notify_on_nonzero,
+                    effective_notify_disabled,
                 )
                 .await
         {
             persisted_notify_min_secs = updated.notify_min_secs;
             persisted_notify_on_nonzero = updated.notify_on_nonzero;
+            persisted_notify_disabled = updated.notify_disabled;
         }
     }
 
@@ -1140,6 +1265,7 @@ pub async fn control_session(
         "confirmed_input_offset": reply.confirmed_input_offset,
         "notify_min_secs": persisted_notify_min_secs,
         "notify_on_nonzero": persisted_notify_on_nonzero,
+        "notify_disabled": persisted_notify_disabled,
         "message": reply.message,
         "conflict": reply.conflict,
     })))
@@ -1467,6 +1593,324 @@ mod tests {
         assert_eq!(
             validate_optional_e2ee_client_params(Some(&valid_pub), Some(&valid_nonce)).unwrap(),
             Some((valid_pub, valid_nonce))
+        );
+
+        // Board C P2 #1: resolve_requested_notify_disabled normalizes explicit toggle & legacy off/on.
+        assert_eq!(resolve_requested_notify_disabled(None, None, Some(true)), Some(true));
+        assert_eq!(resolve_requested_notify_disabled(None, None, Some(false)), Some(false));
+        assert_eq!(resolve_requested_notify_disabled(Some(0), Some(false), None), Some(true));
+        assert_eq!(resolve_requested_notify_disabled(Some(60), Some(true), None), Some(false));
+        assert_eq!(resolve_requested_notify_disabled(None, Some(true), None), Some(false));
+        assert_eq!(resolve_requested_notify_disabled(None, None, None), None);
+    }
+
+    /// Board C P2 #1: Toggling `notify_disabled = true` persists `NotifyPolicy::Never`
+    /// in PostgreSQL and suppresses BOTH initial alert dispatch AND `ssh_alert_outbox`
+    /// retry delivery (even when callers pass `&NotifyPolicy::Default` as fallback!).
+    #[tokio::test]
+    async fn pg_notify_disabled_persists_never_and_suppresses_initial_and_retry_alerts() {
+        use meshharbor_db::{Database, sqlx};
+        use meshharbor_id::now_ms_truncated;
+        use meshharbor_node_core::session::{
+            AttachmentState, CommandBlockRecord, CommandProvenance, DirectoryEnvelope,
+            DirectoryPayload, DirectorySessionRecord, PersistenceCapabilities,
+            ProvenanceConfidence, RecordingState, SessionKey, SurvivalAxis,
+        };
+
+        let Ok(url) = std::env::var("MESHHARBOR_PHASE2_PG_URL")
+            .or_else(|_| std::env::var("MESHHARBOR__DATABASE__URL"))
+        else {
+            eprintln!("MESHHARBOR_PHASE2_PG_URL unset — skipping notify_disabled PG17 test");
+            return;
+        };
+
+        struct SchemaGuard {
+            url: String,
+            schema: String,
+            db: Database,
+        }
+        impl Drop for SchemaGuard {
+            fn drop(&mut self) {
+                let url = self.url.clone();
+                let schema = self.schema.clone();
+                let _ = std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt.block_on(async {
+                        if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+                            .max_connections(1)
+                            .connect(&url)
+                            .await
+                        {
+                            let _ = sqlx::query(&format!(
+                                "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+                            ))
+                            .execute(&pool)
+                            .await;
+                            pool.close().await;
+                        }
+                    });
+                })
+                .join();
+            }
+        }
+
+        let schema = format!("mh_notify_never_{}", ObjectId::new().to_hex());
+        let db = Database::connect_with_schema(&url, &schema, 6)
+            .await
+            .expect("connect PG17");
+        db.run_migrations().await.expect("run migrations");
+        let guard = SchemaGuard { url, schema, db };
+        let dao = SshDirectoryDao::new(&guard.db);
+        let sched = ResyncScheduler::new();
+
+        let tid = ObjectId::new();
+        let owner_uid = ObjectId::new();
+        let aid = ObjectId::new();
+        let sid = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+        let now_dt = now_ms_truncated();
+
+        // Seed minimal user, tenant, and agent rows required by SSH directory projection.
+        sqlx::query(
+            "INSERT INTO users (id, email, email_identity, username, display_name, password_hash, created_at, updated_at) \
+             VALUES ($1, 'u@test.local', 'u@test.local', 'u', 'u', 'h', $2, $2)",
+        )
+        .bind(owner_uid)
+        .bind(now_dt)
+        .execute(guard.db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tenants (id, name, slug, owner_id, billing, created_at, updated_at) \
+             VALUES ($1, 't', 't', $2, '{}'::jsonb, $3, $3)",
+        )
+        .bind(tid)
+        .bind(owner_uid)
+        .bind(now_dt)
+        .execute(guard.db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agents (id, tenant_id, owner_user_id, machine_id, name, os, agent_version, agent_token_hash, status, last_seen_at, capabilities, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'm-prod', 'prod-box', 'linux', '9.1.0', 'tok', 'online', $4, '{}'::jsonb, $4, $4)",
+        )
+        .bind(aid)
+        .bind(tid)
+        .bind(owner_uid)
+        .bind(now_dt)
+        .execute(guard.db.pool())
+        .await
+        .unwrap();
+
+        let base_ms = 1_750_000_000_000u64;
+        // 1. Ingest initial InventorySnapshot establishing epoch 1 with the live session.
+        let snap_env = DirectoryEnvelope {
+            agent_id: aid,
+            publisher_epoch: 1,
+            publisher_seq: 1,
+            event_id: Uuid::new_v4(),
+            payload: DirectoryPayload::InventorySnapshot {
+                snapshot_seq: 1,
+                adoption_complete: true,
+                live_sessions: vec![DirectorySessionRecord {
+                    session: SessionKey {
+                        agent_id: aid,
+                        session_id: sid,
+                        host_incarnation: inc,
+                    },
+                    principal_id: owner_uid.to_hex(),
+                    name: Some("build".into()),
+                    tags: vec![],
+                    cwd: Some("/srv".into()),
+                    fg_process: Some("bash".into()),
+                    writer_device: Some("laptop".into()),
+                    process_state: ProcessState::Running,
+                    attachment_state: AttachmentState::Attached,
+                    recording_state: RecordingState::Active,
+                    persistence_caps: PersistenceCapabilities::new(
+                        SurvivalAxis::Verified,
+                        SurvivalAxis::Verified,
+                        SurvivalAxis::Verified,
+                    ),
+                    created_at_unix_ms: base_ms,
+                    last_activity_unix_ms: base_ms,
+                    exit_code: None,
+                }],
+                tombstones: vec![],
+            },
+        };
+        ingest_directory_envelope_and_dispatch(
+            &dao,
+            None,
+            &sched,
+            tid,
+            &snap_env,
+            &NotifyPolicy::Default,
+            Some("prod-box"),
+            base_ms,
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+        // 2. Toggle `notify_disabled = true` -> persists `NotifyPolicy::Never`!
+        let updated = dao
+            .update_session_notify_policy(tid, sid, None, None, Some(true))
+            .await
+            .unwrap()
+            .expect("session updated");
+        assert!(updated.notify_disabled);
+        assert_eq!(updated.effective_notify_policy(), NotifyPolicy::Never);
+        assert_eq!(
+            dao.resolve_session_notify_policy(tid, sid).await.unwrap(),
+            Some(NotifyPolicy::Never)
+        );
+
+        // 3. Initial alert dispatch for a 120s failing command MUST be suppressed even
+        //    if the caller passes `&NotifyPolicy::Default` as fallback!
+        let cmd1_id = Uuid::new_v4();
+        let cmd1_env = DirectoryEnvelope {
+            agent_id: aid,
+            publisher_epoch: 1,
+            publisher_seq: 2,
+            event_id: Uuid::new_v4(),
+            payload: DirectoryPayload::CommandBlock(CommandBlockRecord {
+                session_id: sid,
+                host_incarnation: inc,
+                command_block_id: cmd1_id,
+                provenance: CommandProvenance::ShellReported,
+                confidence: ProvenanceConfidence::High,
+                command_text: Some("make deploy".into()),
+                cwd: Some("/srv".into()),
+                exit_code: Some(1),
+                started_at_unix_ms: base_ms,
+                finished_at_unix_ms: Some(base_ms + 120_000),
+            }),
+        };
+        assert_eq!(
+            resolve_envelope_notify_policy(&dao, tid, &cmd1_env).await,
+            NotifyPolicy::Never
+        );
+        ingest_directory_envelope_and_dispatch(
+            &dao,
+            None,
+            &sched,
+            tid,
+            &cmd1_env,
+            &NotifyPolicy::Default,
+            Some("prod-box"),
+            base_ms + 120_000,
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+        let events_after_initial = list_ssh_completion_alerts(&guard.db, tid, None, 20)
+            .await
+            .unwrap();
+        assert!(
+            events_after_initial.is_empty(),
+            "notify_disabled = true MUST suppress initial alert dispatch"
+        );
+        assert!(
+            dao.list_pending_alert_outbox(20).await.unwrap().is_empty(),
+            "suppressed alert intent must be cleared from ssh_alert_outbox"
+        );
+
+        // 4. Outbox retry delivery MUST ALSO suppress when `notify_disabled = true`!
+        let retry_event_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO ssh_alert_outbox \
+             (agent_id, host_incarnation, source_event_id, tenant_id, session_id, \
+              owner_principal_id, command_text, exit_code, duration_ms, is_session_exit) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'cargo build --release', 2, 180000, FALSE)",
+        )
+        .bind(aid)
+        .bind(inc)
+        .bind(retry_event_id)
+        .bind(tid)
+        .bind(sid)
+        .bind(owner_uid.to_hex())
+        .execute(guard.db.pool())
+        .await
+        .unwrap();
+
+        let retried = retry_pending_ssh_alerts_with_dao(&dao, None, |_, _| async {
+            Some("prod-box".to_string())
+        })
+        .await;
+        assert_eq!(retried, 0, "notify_disabled = true MUST suppress outbox retry alerts");
+        let events_after_retry = list_ssh_completion_alerts(&guard.db, tid, None, 20)
+            .await
+            .unwrap();
+        assert!(
+            events_after_retry.is_empty(),
+            "zero alert events may be emitted on retry while notify_disabled = true"
+        );
+        assert!(
+            dao.list_pending_alert_outbox(20).await.unwrap().is_empty(),
+            "suppressed retry intent must be cleared from ssh_alert_outbox"
+        );
+
+        // 5. Re-enabling (`notify_disabled = false`, custom 30s threshold) restores alert delivery!
+        let reenabled = dao
+            .update_session_notify_policy(tid, sid, Some(30), Some(true), Some(false))
+            .await
+            .unwrap()
+            .expect("session reenabled");
+        assert!(!reenabled.notify_disabled);
+        assert_eq!(
+            reenabled.effective_notify_policy(),
+            NotifyPolicy::Custom {
+                min_duration_secs: 30,
+                on_nonzero_exit: true,
+            }
+        );
+
+        let cmd2_env = DirectoryEnvelope {
+            agent_id: aid,
+            publisher_epoch: 1,
+            publisher_seq: 3,
+            event_id: Uuid::new_v4(),
+            payload: DirectoryPayload::CommandBlock(CommandBlockRecord {
+                session_id: sid,
+                host_incarnation: inc,
+                command_block_id: Uuid::new_v4(),
+                provenance: CommandProvenance::ShellReported,
+                confidence: ProvenanceConfidence::High,
+                command_text: Some("deploy-prod".into()),
+                cwd: Some("/srv".into()),
+                exit_code: Some(0),
+                started_at_unix_ms: base_ms + 155_000,
+                finished_at_unix_ms: Some(base_ms + 200_000),
+            }),
+        };
+        ingest_directory_envelope_and_dispatch(
+            &dao,
+            None,
+            &sched,
+            tid,
+            &cmd2_env,
+            &NotifyPolicy::Default,
+            Some("prod-box"),
+            base_ms + 200_000,
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+        let events_after_reenable = list_ssh_completion_alerts(&guard.db, tid, None, 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            events_after_reenable.len(),
+            1,
+            "re-enabling with custom 30s threshold MUST emit alert for 45s command"
         );
     }
 }

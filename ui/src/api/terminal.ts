@@ -316,7 +316,7 @@ export function parseTimestampMs(val: unknown): number | null {
 
 function extractOneShotEnvelope(
   rec: UnknownRec,
-): (OneShotEncryptedEnvelope & { request_id: string }) | null {
+): (OneShotEncryptedEnvelope & { request_id: string; e2ee_context: string | null }) | null {
   const candidates: UnknownRec[] = [rec]
   if (rec.encrypted && typeof rec.encrypted === 'object') {
     candidates.push(asRec(rec.encrypted))
@@ -330,7 +330,8 @@ function extractOneShotEnvelope(
     const ciphertext = asOptStr(c.ciphertext_b64)
     if (agentPub && agentNonce && ciphertext) {
       return {
-        request_id: asStr(c.request_id, asStr(rec.request_id)),
+        request_id: asOptStr(c.request_id) ?? asOptStr(rec.request_id) ?? '',
+        e2ee_context: asOptStr(c.e2ee_context) ?? asOptStr(rec.e2ee_context),
         agent_pub_b64: agentPub,
         agent_nonce_b64: agentNonce,
         peer_auth_sig_b64: asOptStr(c.peer_auth_sig_b64),
@@ -780,12 +781,10 @@ export function adaptExecJobDetail(
     const runId = asStr(run.run_id)
     const agentId = asStr(run.agent_id)
     const activeAttemptId = asOptStr(run.active_attempt_id) ?? asOptStr(run.latest_attempt_id)
-    const att =
-      (activeAttemptId ? attemptById.get(activeAttemptId) : undefined) ??
-      latestByRun.get(runId) ??
-      latestByAgent.get(agentId) ??
-      {}
-    const attemptId = asStr(att.attempt_id, activeAttemptId ?? (runId || agentId))
+    const att = activeAttemptId
+      ? (attemptById.get(activeAttemptId) ?? {})
+      : (latestByRun.get(runId) ?? latestByAgent.get(agentId) ?? {})
+    const attemptId = activeAttemptId ?? asStr(att.attempt_id, runId || agentId)
     const startedMs = parseTimestampMs(
       att.started_at_ms ?? att.started_at ?? run.started_at_ms ?? run.started_at,
     )
@@ -1004,6 +1003,12 @@ export function adaptTwoTierSearchResponse(
   }
 }
 
+export interface ResumeStreamLeaseParams {
+  bindingId: string
+  writerGen: number
+  bindingGen: number
+}
+
 /**
  * Construct the same-origin bounded zero-disk WebSocket session stream URL
  * matching Phase 3 `crates/modules/network/src/ssh_directory/ws_bridge.rs`.
@@ -1013,13 +1018,31 @@ export function buildSessionStreamWsUrl(
   sessionId: string,
   mode: 'attach' | 'watch' | 'replay' = 'attach',
   initialCredits = 256 * 1024,
+  resumeLease?: ResumeStreamLeaseParams | null,
 ): string {
   const proto = typeof location !== 'undefined' && location.protocol === 'https:' ? 'wss:' : 'ws:'
   const host = typeof location !== 'undefined' ? location.host : 'localhost'
   const path = appPath(
     `/api/tenant/${encodeURIComponent(tenantId)}/ssh-directory/sessions/${encodeURIComponent(sessionId)}/stream`,
   )
-  return `${proto}//${host}${path}?mode=${encodeURIComponent(mode)}&initial_credits=${initialCredits}`
+  const qs = new URLSearchParams({
+    mode,
+    initial_credits: String(initialCredits),
+  })
+  if (
+    mode === 'attach' &&
+    resumeLease &&
+    resumeLease.bindingId.trim().length > 0 &&
+    Number.isFinite(resumeLease.writerGen) &&
+    resumeLease.writerGen > 0 &&
+    Number.isFinite(resumeLease.bindingGen) &&
+    resumeLease.bindingGen > 0
+  ) {
+    qs.set('resume_binding_id', resumeLease.bindingId.trim())
+    qs.set('resume_writer_gen', String(Math.trunc(resumeLease.writerGen)))
+    qs.set('resume_binding_gen', String(Math.trunc(resumeLease.bindingGen)))
+  }
+  return `${proto}//${host}${path}?${qs.toString()}`
 }
 
 export async function listDirectorySessions(tenantId: string): Promise<WebTerminalSession[]> {
@@ -1102,10 +1125,12 @@ export async function searchDirectorySessions(
     const agentId = asOptStr(rec.agent_id)
     const peerAuthKey =
       asOptStr(rec.peer_auth_key) ?? (agentId ? opts?.peerAuthKeysByAgent?.[agentId] : undefined)
+    const topContext =
+      asOptStr(rec.e2ee_context) ?? asOptStr(topEnv.e2ee_context) ?? `${topEnv.request_id}:search`
     const decrypted = await decryptOneShotRecordingJson<{ hits?: unknown[] }>({
       clientKeypair,
       envelope: topEnv,
-      context: `${topEnv.request_id}:search`,
+      context: topContext,
       peerAuthKey,
     })
     if (Array.isArray(decrypted?.hits)) {
@@ -1136,13 +1161,15 @@ export async function searchDirectorySessions(
     const nodeRec = asRec(rawNode)
     const nodeEnv = extractOneShotEnvelope(nodeRec)
     if (!nodeEnv) continue
-    const reqId = nodeEnv.request_id || asStr(rec.request_id)
+    const reqId =
+      asOptStr(nodeEnv.request_id) ?? asOptStr(nodeRec.request_id) ?? asOptStr(rec.request_id) ?? ''
     const agentId = asOptStr(nodeRec.agent_id)
     const deviceName = asOptStr(nodeRec.device_name)
     const peerAuthKey =
       asOptStr(nodeRec.peer_auth_key) ??
       (agentId ? opts?.peerAuthKeysByAgent?.[agentId] : undefined)
-    const context = asOptStr(nodeRec.e2ee_context) ?? `${reqId}:search`
+    const context =
+      asOptStr(nodeRec.e2ee_context) ?? asOptStr(nodeEnv.e2ee_context) ?? `${reqId}:search`
     const decrypted = await decryptOneShotRecordingJson<{ hits?: unknown[] }>({
       clientKeypair,
       envelope: nodeEnv,
@@ -1386,16 +1413,22 @@ export function applyExecSseEventToJob(job: WebExecJob, ev: WebExecSseEvent): We
   if ((evName === 'job_snapshot' || evName === 'snapshot') && ev.snapshot) {
     const snap = ev.snapshot
     const existingByAttempt = new Map<string, WebExecOutputChunk[]>()
-    const existingByAgent = new Map<string, WebExecOutputChunk[]>()
+    const existingByAgentWithoutAttempt = new Map<string, WebExecOutputChunk[]>()
     for (const r of job.runs) {
-      if (r.chunks.length > 0) {
-        existingByAttempt.set(r.attempt_id, [...r.chunks])
-        if (r.agent_id) existingByAgent.set(r.agent_id, [...r.chunks])
+      if (r.chunks.length === 0) continue
+      const attId = r.attempt_id.trim()
+      if (attId) {
+        existingByAttempt.set(attId, [...r.chunks])
+      } else if (r.agent_id) {
+        existingByAgentWithoutAttempt.set(r.agent_id, [...r.chunks])
       }
     }
     const mergedRuns: WebExecRun[] = snap.runs.map((sr) => {
-      const priorChunks =
-        existingByAttempt.get(sr.attempt_id) ?? existingByAgent.get(sr.agent_id) ?? []
+      const srAttId = sr.attempt_id.trim()
+      // Strict attempt boundary: NEVER inherit chunks across different attempt_ids!
+      const priorChunks = srAttId
+        ? (existingByAttempt.get(srAttId) ?? [])
+        : (existingByAgentWithoutAttempt.get(sr.agent_id) ?? [])
       const combined = [...priorChunks]
       for (const c of sr.chunks) {
         if (!combined.some((x) => x.stream === c.stream && x.stream_offset === c.stream_offset)) {
@@ -1423,20 +1456,18 @@ export function applyExecSseEventToJob(job: WebExecJob, ev: WebExecSseEvent): We
     }
   }
 
-  if (evName === 'output_chunk') {
-    const runIdx = job.runs.findIndex(
-      (r) =>
-        (ev.attempt_id && r.attempt_id === ev.attempt_id) ||
-        (!ev.attempt_id && ev.agent_id && r.agent_id === ev.agent_id),
-    )
-    const fallbackIdx =
-      runIdx >= 0
-        ? runIdx
-        : ev.agent_id
-          ? job.runs.findIndex((r) => r.agent_id === ev.agent_id)
-          : -1
-    if (fallbackIdx < 0) return job
-    const targetRun = job.runs[fallbackIdx]!
+  if (evName === 'output_chunk' || evName === 'chunk') {
+    const attId = ev.attempt_id?.trim()
+    const agentId = ev.agent_id?.trim()
+    // Strict attempt boundary: NEVER fall back to `agent_id` when an explicit
+    // `attempt_id` is present on the event!
+    const targetIdx = attId
+      ? job.runs.findIndex((r) => r.attempt_id.trim() === attId)
+      : agentId
+        ? job.runs.findIndex((r) => r.agent_id === agentId)
+        : -1
+    if (targetIdx < 0) return job
+    const targetRun = job.runs[targetIdx]!
     const stream: 'stdout' | 'stderr' = ev.stream === 'stderr' ? 'stderr' : 'stdout'
     const offset = typeof ev.stream_offset === 'number' ? ev.stream_offset : targetRun.chunks.length
     if (targetRun.chunks.some((c) => c.stream === stream && c.stream_offset === offset)) {
@@ -1449,16 +1480,19 @@ export function applyExecSseEventToJob(job: WebExecJob, ev: WebExecSseEvent): We
       { stream, stream_offset: offset, ts_ms: ev.ts_ms ?? Date.now(), text },
     ].sort((a, b) => a.stream_offset - b.stream_offset || a.ts_ms - b.ts_ms)
     const nextRuns = [...job.runs]
-    nextRuns[fallbackIdx] = { ...targetRun, chunks: nextChunks }
+    nextRuns[targetIdx] = { ...targetRun, chunks: nextChunks }
     return { ...job, runs: nextRuns }
   }
 
   if (evName === 'run_status') {
-    const runIdx = job.runs.findIndex(
-      (r) =>
-        (ev.attempt_id && r.attempt_id === ev.attempt_id) ||
-        (ev.agent_id && r.agent_id === ev.agent_id),
-    )
+    const attId = ev.attempt_id?.trim()
+    const agentId = ev.agent_id?.trim()
+    // Strict attempt boundary: NEVER apply an older attempt's status onto a newer attempt!
+    const runIdx = attId
+      ? job.runs.findIndex((r) => r.attempt_id.trim() === attId)
+      : agentId
+        ? job.runs.findIndex((r) => r.agent_id === agentId)
+        : -1
     if (runIdx < 0) return job
     const targetRun = job.runs[runIdx]!
     const contRaw = String(ev.containment_status ?? '').toLowerCase()
@@ -1587,14 +1621,34 @@ export async function streamFleetExecJobOutput(
     }
   }
 
+  const onAbort = () => {
+    void reader.cancel().catch(() => {})
+  }
+  if (signal) {
+    if (signal.aborted) {
+      onAbort()
+      throw new DOMException('The operation was aborted.', 'AbortError')
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  }
+
   try {
     while (true) {
+      if (signal?.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError')
+      }
       const { value, done } = await reader.read()
+      if (signal?.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError')
+      }
       if (done) break
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split(/\r?\n/)
       buffer = lines.pop() ?? ''
       for (const line of lines) {
+        if (signal?.aborted) {
+          throw new DOMException('The operation was aborted.', 'AbortError')
+        }
         if (line.startsWith('event:')) {
           currentEvent = line.slice(6).trim()
         } else if (line.startsWith('data:')) {
@@ -1604,8 +1658,12 @@ export async function streamFleetExecJobOutput(
         }
       }
     }
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError')
+    }
     flushBlock()
   } finally {
+    signal?.removeEventListener('abort', onAbort)
     try {
       reader.releaseLock()
     } catch {

@@ -74,7 +74,6 @@ pub async fn localapi_ssh_session_mutate(
 
 #[cfg(feature = "ssh-server")]
 use std::collections::HashMap;
-#[cfg(feature = "ssh-server")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "ssh-server")]
 use std::sync::{
@@ -192,7 +191,6 @@ pub fn open_wal_dir(base_state_dir: &Path) -> PathBuf {
     base_state_dir.join("open-wal")
 }
 
-#[cfg(feature = "ssh-server")]
 pub fn recordings_dir_for(base_state_dir: &Path) -> PathBuf {
     base_state_dir.join("recordings")
 }
@@ -524,7 +522,7 @@ pub async fn send_session_control(
         match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
             Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP, resp_body)))) => {
                 let resp: crate::ssh_pty_host::SessionControlIpcResponse =
-                    serde_json::from_slice(&resp_body)
+                    crate::ssh_pty_host::decode_session_ipc_json(&resp_body)
                         .map_err(|e| format!("decode session control ipc response: {e}"))?;
                 return Ok(resp);
             }
@@ -549,6 +547,48 @@ pub enum SessionHandoffCommitResult {
         binding_gen: u64,
         blocked_since_ms: u64,
     },
+    /// Host authoritatively rejected the handoff commit (not a lost reply / transport error).
+    Rejected {
+        reason: String,
+    },
+}
+
+/// Actively cancel a pending handoff or revoke a promoted lease for `handoff_id` on
+/// `ssh-pty-host` (called on account transition / epoch disposal — `Board A F7`).
+#[cfg(feature = "ssh-server")]
+pub async fn cancel_session_handoff(
+    session_key: meshharbor_node_core::session::SessionKey,
+    handoff_id: uuid::Uuid,
+    reason: String,
+) -> Result<(), String> {
+    let (_entry, mut stream) =
+        connect_live_session_ipc(session_key.session_id, session_key.host_incarnation).await?;
+    let ipc_req = crate::ssh_pty_host::SessionHandoffCancelIpcRequest { handoff_id, reason };
+    let body = serde_json::to_vec(&ipc_req)
+        .map_err(|e| format!("encode handoff cancel ipc request: {e}"))?;
+    write_raw_frame(
+        &mut stream,
+        crate::ssh_pty_host::IPC_SESSION_HANDOFF_CANCEL,
+        &body,
+    )
+    .await
+    .map_err(|e| format!("write handoff cancel ipc request: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for ssh-pty-host handoff cancel reply".into());
+        }
+        match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
+            Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP, _)))) => return Ok(()),
+            Ok(Ok(Some(_))) => continue,
+            Ok(Ok(None)) => {
+                return Err("ssh-pty-host closed IPC before handoff cancel reply".into());
+            }
+            Ok(Err(e)) => return Err(format!("read ssh-pty-host handoff cancel reply: {e}")),
+            Err(_) => return Err("timed out waiting for ssh-pty-host handoff cancel reply".into()),
+        }
+    }
 }
 
 /// Query the target `ssh-pty-host`'s authoritative per-`handoff_id` outcome (`Board A F2`).
@@ -670,9 +710,9 @@ pub async fn commit_session_handoff(
         }
         match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
             Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP, resp_body)))) => {
-                break serde_json::from_slice::<crate::ssh_pty_host::SessionControlIpcResponse>(
-                    &resp_body,
-                )
+                break crate::ssh_pty_host::decode_session_ipc_json::<
+                    crate::ssh_pty_host::SessionControlIpcResponse,
+                >(&resp_body)
                 .map_err(|e| format!("decode handoff commit ipc response: {e}"));
             }
             Ok(Ok(Some(_))) => continue,
@@ -701,10 +741,12 @@ pub async fn commit_session_handoff(
                 binding_gen,
                 blocked_since_ms,
             }),
-            other => Err(format!("target ssh-pty-host rejected handoff commit: {other:?}")),
+            other => Ok(SessionHandoffCommitResult::Rejected {
+                reason: format!("target ssh-pty-host rejected handoff commit: {other:?}"),
+            }),
         },
         Err(orig_err) => {
-            // Reconcile lost host reply authoritatively before reporting failure (`Board A F2`)!
+            // Reconcile lost host reply authoritatively before reporting uncertainty (`Board A F2`)!
             if let Ok(reconciled) = query_session_handoff_outcome(session_key, handoff_id).await {
                 match reconciled {
                     crate::ssh_pty_host::arbiter::HostHandoffOutcome::Committed {
@@ -729,7 +771,9 @@ pub async fn commit_session_handoff(
                         });
                     }
                     crate::ssh_pty_host::arbiter::HostHandoffOutcome::Rejected { reason } => {
-                        return Err(format!("target ssh-pty-host rejected handoff: {reason}"));
+                        return Ok(SessionHandoffCommitResult::Rejected {
+                            reason: format!("target ssh-pty-host rejected handoff: {reason}"),
+                        });
                     }
                     crate::ssh_pty_host::arbiter::HostHandoffOutcome::Unknown => {}
                 }
@@ -2321,6 +2365,7 @@ async fn spawn_session_inner(
             failed_entry.attached = false;
             failed_entry.revoking = true;
             failed_entry.failed_revoke = true;
+            let retry_entry = failed_entry.clone();
             let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
             let taken = slot_guard.slot.take();
             slot_guard.launched = None;
@@ -2344,6 +2389,9 @@ async fn spawn_session_inner(
                 f.store(true, std::sync::atomic::Ordering::Release);
                 d.notify_waiters();
             }
+            // Keep broker resource reservation alive until background termination confirms exit (`Board A N2`).
+            broker_guard.session_uuid = None;
+            spawn_background_terminate_retry(retry_entry);
         }
         return Err(revoke_err);
     }
@@ -2360,7 +2408,36 @@ async fn spawn_session_inner(
         let wal_err = RefuseReason::Internal {
             detail: format!("commit open-session WAL failed: {e}"),
         };
-        let _ = terminate_entry(&entry, TerminateReason::Revoked).await;
+        let term_confirmed = terminate_entry(&entry, TerminateReason::Revoked).await.is_ok();
+        if !term_confirmed {
+            // Termination NOT positively confirmed: keep registry entry marked `revoking` +
+            // `failed_revoke`, retain broker resource reservation, and spawn background retry (`Board A N2`)!
+            let mut failed_entry = entry.clone();
+            failed_entry.attached = false;
+            failed_entry.revoking = true;
+            failed_entry.failed_revoke = true;
+            let retry_entry = failed_entry.clone();
+            let open_done = {
+                let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                g.sessions.insert(sid, failed_entry);
+                open_guard.in_flight.take().map(|(key, done)| {
+                    g.open_requests.insert(
+                        key,
+                        OpenRequestRecord::Failed {
+                            reason: wal_err.clone(),
+                            recorded_ms: now_unix_ms(),
+                        },
+                    );
+                    done
+                })
+            };
+            if let Some(done) = open_done {
+                let _ = done.send(true);
+            }
+            broker_guard.session_uuid = None;
+            spawn_background_terminate_retry(retry_entry);
+            return Err(wal_err);
+        }
         let open_done = {
             let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
             g.sessions.remove(&sid);
@@ -3542,7 +3619,7 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                 }
                             }
                             Ok(Some((crate::ssh_pty_host::IPC_SESSION_EVENT_PUSH, body))) => {
-                                if let Ok(ev) = serde_json::from_slice::<
+                                if let Ok(ev) = crate::ssh_pty_host::decode_session_ipc_json::<
                                     crate::ssh_pty_host::SessionHostEventPush,
                                 >(&body) {
                                     match ev {
@@ -3597,12 +3674,22 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                                         budget_bytes: 0,
                                                     },
                                                 ) {
-                                                    let _ = write_raw_frame(
+                                                    if write_raw_frame(
                                                         &mut wr,
                                                         crate::ssh_pty_host::IPC_SESSION_RECORDING_QUOTA,
                                                         &qbody,
                                                     )
-                                                    .await;
+                                                    .await
+                                                    .is_ok()
+                                                    {
+                                                        // Release reserved quota ONLY after explicit
+                                                        // quota revocation IPC (`Board A F4`), keeping
+                                                        // measured on-disk bytes intact.
+                                                        resource_broker()
+                                                            .revoke_session_recording_quota(
+                                                                session_id, 0,
+                                                            );
+                                                    }
                                                 }
                                             }
                                         }
@@ -3616,13 +3703,45 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                                 && let Some(hid) = handoff_id
                                                 && let Some(hub) = crate::local_http_api::primary_hub()
                                             {
-                                                let _ = hub.handoff.apply_reconciled_host_outcome(
-                                                    hid,
-                                                    now_unix_ms(),
-                                                    Some(lease.writer_gen),
-                                                    None,
-                                                );
-                                                let _ = confirmed_input_offset;
+                                                let now_ms = now_unix_ms();
+                                                if hub
+                                                    .handoff
+                                                    .is_handoff_disposed_by_account_transition(
+                                                        hid, now_ms,
+                                                    )
+                                                {
+                                                    // Disposed account's handoff promoted late:
+                                                    // immediately cancel/revoke on host (`Board A F7`)!
+                                                    let skey = meshharbor_node_core::session::SessionKey {
+                                                        agent_id: meshharbor_id::ObjectId::new(),
+                                                        session_id: uuid::Uuid::from_bytes(sid.0),
+                                                        host_incarnation: lookup_session_entry_by_uuid(
+                                                            uuid::Uuid::from_bytes(sid.0),
+                                                        )
+                                                        .map(|e| e.host_incarnation)
+                                                        .unwrap_or_else(uuid::Uuid::nil),
+                                                    };
+                                                    tokio::spawn(async move {
+                                                        let _ = cancel_session_handoff(
+                                                            skey,
+                                                            hid,
+                                                            "account_epoch_changed".to_string(),
+                                                        )
+                                                        .await;
+                                                    });
+                                                } else {
+                                                    hub.handoff.record_committed_lease(
+                                                        hid,
+                                                        lease.clone(),
+                                                        confirmed_input_offset,
+                                                    );
+                                                    let _ = hub.handoff.apply_reconciled_host_outcome(
+                                                        hid,
+                                                        now_ms,
+                                                        Some(lease.writer_gen),
+                                                        None,
+                                                    );
+                                                }
                                             }
                                         }
                                         crate::ssh_pty_host::SessionHostEventPush::Exited {

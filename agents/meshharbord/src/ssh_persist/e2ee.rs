@@ -440,6 +440,144 @@ fn decode_nonce16(b64: &str, label: &str) -> Result<[u8; 16], String> {
 }
 
 #[cfg(test)]
+pub(crate) struct TestSessionStreamE2eeClient {
+    stream_id: Uuid,
+    session_id: Uuid,
+    mode_byte: u8,
+    c2s_key: LessSafeKey,
+    s2c_key: LessSafeKey,
+    next_c2s_seq: u64,
+}
+
+#[cfg(test)]
+pub(crate) struct TestSessionStreamE2eeClientInit {
+    priv_key: EphemeralPrivateKey,
+    cli_nonce: [u8; 16],
+}
+
+#[cfg(test)]
+impl TestSessionStreamE2eeClient {
+    pub(crate) fn begin_handshake() -> Result<(TestSessionStreamE2eeClientInit, CipherHandshakePayload), String> {
+        let rng = SystemRandom::new();
+        let priv_key = EphemeralPrivateKey::generate(&ECDH_P256, &rng)
+            .map_err(|_| "ephemeral P-256 keygen failed".to_string())?;
+        let pub_bytes = priv_key
+            .compute_public_key()
+            .map_err(|_| "compute public key failed".to_string())?
+            .as_ref()
+            .to_vec();
+        let mut cli_nonce = [0u8; 16];
+        rng.fill(&mut cli_nonce)
+            .map_err(|_| "nonce fill failed".to_string())?;
+        let payload = CipherHandshakePayload {
+            role: "client".into(),
+            pub_key_b64: BASE64_STANDARD.encode(&pub_bytes),
+            nonce_b64: BASE64_STANDARD.encode(cli_nonce),
+            peer_auth_sig_b64: None,
+        };
+        Ok((TestSessionStreamE2eeClientInit { priv_key, cli_nonce }, payload))
+    }
+
+    pub(crate) fn complete_handshake(
+        init: TestSessionStreamE2eeClientInit,
+        agent_hs: &CipherHandshakePayload,
+        stream_id: Uuid,
+        session_id: Uuid,
+        mode: &str,
+    ) -> Result<Self, String> {
+        let mode_byte = session_e2ee_mode_byte(mode);
+        let agent_pub = decode_uncompressed_p256_point(&agent_hs.pub_key_b64, "agent")?;
+        let agent_nonce = decode_nonce16(&agent_hs.nonce_b64, "agent")?;
+        let mut salt = [0u8; 32];
+        salt[0..16].copy_from_slice(&init.cli_nonce);
+        salt[16..32].copy_from_slice(&agent_nonce);
+        let mut suffix = Vec::with_capacity(33);
+        suffix.extend_from_slice(stream_id.as_bytes());
+        suffix.extend_from_slice(session_id.as_bytes());
+        suffix.push(mode_byte);
+        let mut info_c2s = SESSION_E2EE_INFO_C2S_PREFIX.to_vec();
+        info_c2s.extend_from_slice(&suffix);
+        let mut info_s2c = SESSION_E2EE_INFO_S2C_PREFIX.to_vec();
+        info_s2c.extend_from_slice(&suffix);
+        let peer_pub = UnparsedPublicKey::new(&ECDH_P256, &agent_pub);
+        let (k_c2s, k_s2c) = agree_ephemeral(init.priv_key, &peer_pub, |ss| {
+            Ok::<_, String>((
+                hkdf_expand_32(ss, &salt, &info_c2s)?,
+                hkdf_expand_32(ss, &salt, &info_s2c)?,
+            ))
+        })
+        .map_err(|_| "client ECDH failed".to_string())??;
+        let c2s_key = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &k_c2s).map_err(|_| "c2s key".to_string())?,
+        );
+        let s2c_key = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &k_s2c).map_err(|_| "s2c key".to_string())?,
+        );
+        Ok(Self {
+            stream_id,
+            session_id,
+            mode_byte,
+            c2s_key,
+            s2c_key,
+            next_c2s_seq: 1,
+        })
+    }
+
+    pub(crate) fn encrypt_client_frame(
+        &mut self,
+        inner: &SessionStreamFrame,
+        account_epoch: u64,
+    ) -> Result<SessionStreamFrame, String> {
+        let seq = self.next_c2s_seq;
+        self.next_c2s_seq += 1;
+        let mut buf = inner.encode().map_err(|e| e.to_string())?;
+        self.c2s_key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(build_stream_nonce(CipherDirection::ClientToAgent, seq)),
+                Aad::from(
+                    build_stream_aad(
+                        self.stream_id,
+                        self.session_id,
+                        self.mode_byte,
+                        CipherDirection::ClientToAgent,
+                        seq,
+                    )
+                    .as_slice(),
+                ),
+                &mut buf,
+            )
+            .map_err(|_| "encrypt client frame failed".to_string())?;
+        Ok(SessionStreamFrame::cipher_payload(
+            account_epoch,
+            self.stream_id,
+            CipherDirection::ClientToAgent,
+            seq,
+            &buf,
+        ))
+    }
+
+    pub(crate) fn decrypt_agent_frame(
+        &mut self,
+        outer: &SessionStreamFrame,
+    ) -> Result<SessionStreamFrame, String> {
+        let (dir, seq, ct) = outer.decode_cipher_payload().map_err(|e| e.to_string())?;
+        let mut buf = ct.to_vec();
+        let pt = self
+            .s2c_key
+            .open_in_place(
+                Nonce::assume_unique_for_key(build_stream_nonce(dir, seq)),
+                Aad::from(
+                    build_stream_aad(self.stream_id, self.session_id, self.mode_byte, dir, seq)
+                        .as_slice(),
+                ),
+                &mut buf,
+            )
+            .map_err(|_| "decrypt agent frame failed".to_string())?;
+        SessionStreamFrame::decode(pt).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tunnel_core::localapi::session_stream::SessionStreamFrameKind;

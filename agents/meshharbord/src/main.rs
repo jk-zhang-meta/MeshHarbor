@@ -6690,6 +6690,8 @@ async fn run_cmd(
         let session_stream_hub =
             meshharbord::ssh_persist::local_stream::LocalSessionStreamHub::new(1);
         session_stream_hub.set_local_agent_id(Some(cfg.agent_id.clone()));
+        session_stream_hub.set_local_tenant_id(Some(cfg.tenant_id.clone()));
+        session_stream_hub.set_remote_ssh_enabled(cfg.ssh_enabled);
         meshharbord::ssh_persist::session_transport::install_primary_stream_carrier_hook(
             &session_stream_hub,
         );

@@ -120,8 +120,9 @@ pub fn parse_opaque_relay_header(raw: &[u8]) -> Result<OpaqueRelayFrameHeader, S
 
 /// True iff `kind` is an allowed opaque outer relay frame permitted to traverse
 /// between browser and target agent (`CipherHandshake`, `CipherPayload`,
-/// `CreditReplenish`, `Close`). Plaintext frame kinds (`Output`, `Input`,
-/// `Control`, `SnapshotBarrier`, `InputAck`, etc.) ALWAYS return `false`!
+/// `CreditReplenish`, `SnapshotBarrierAck`, `Close`). Plaintext frame kinds
+/// (`Output`, `Input`, `Control`, `SnapshotBarrier`, `InputAck`, etc.) ALWAYS
+/// return `false`!
 pub const fn is_allowed_opaque_relay_kind(kind: SessionStreamFrameKind) -> bool {
     kind.is_opaque_relay_outer_kind() && !matches!(kind, SessionStreamFrameKind::Ready)
 }
@@ -151,6 +152,50 @@ pub struct WebStreamQuery {
     pub mode: BrowserStreamMode,
     #[serde(default)]
     pub initial_credits: Option<usize>,
+    #[serde(default)]
+    pub resume_binding_id: Option<String>,
+    #[serde(default)]
+    pub resume_writer_gen: Option<u64>,
+    #[serde(default)]
+    pub resume_binding_gen: Option<u64>,
+}
+
+/// Validated HTTP takeover lease-resume parameters forwarded inside
+/// `ServerMsg::SshSessionStreamOpen` for `Attach` sockets (Board C #5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValidatedStreamResumeParams {
+    pub resume_binding_id: Option<String>,
+    pub resume_writer_gen: Option<u64>,
+    pub resume_binding_gen: Option<u64>,
+}
+
+/// Validate optional `/sessions/{id}/stream` resume query parameters (validating
+/// UUID format whenever `resume_binding_id` is supplied, and forwarding lease
+/// resumption strictly on `Attach` sockets).
+pub fn validate_stream_resume_params(
+    query: &WebStreamQuery,
+) -> Result<ValidatedStreamResumeParams, &'static str> {
+    let parsed_binding_id = match query
+        .resume_binding_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            Uuid::parse_str(raw)
+                .map_err(|_| "Invalid resume_binding_id (expected UUID)")?
+                .to_string(),
+        ),
+        None => None,
+    };
+    if !matches!(query.mode, BrowserStreamMode::Attach) {
+        return Ok(ValidatedStreamResumeParams::default());
+    }
+    Ok(ValidatedStreamResumeParams {
+        resume_binding_id: parsed_binding_id,
+        resume_writer_gen: query.resume_writer_gen,
+        resume_binding_gen: query.resume_binding_gen,
+    })
 }
 
 /// Live revocation notice broadcast to active browser streams.
@@ -308,12 +353,15 @@ impl CreditRingState {
 }
 
 /// RAII guard holding in-flight byte accounting inside a [`BoundedStreamRelay`]
-/// (and transitively keeping its [`StreamProxyBudgetLease`] alive until the
-/// corresponding byte buffer has actually been transmitted/released, `P1 #8`).
+/// AND directly holding a cloned `Arc<StreamProxyBudgetLease>` so closing the
+/// originating browser stream NEVER prematurely releases the global `16 MiB`
+/// byte reservation while an already-enqueued frame is still sitting in the Hub
+/// lane or stalled inside `socket.rs`'s `ws.send().await` (Board B #1 / P1 #8).
 #[derive(Debug)]
 pub struct InflightByteGuard {
     relay: Arc<BoundedStreamRelay>,
     bytes: usize,
+    _budget_lease: Option<Arc<StreamProxyBudgetLease>>,
 }
 
 impl InflightByteGuard {
@@ -537,12 +585,14 @@ impl BoundedStreamRelay {
         let (bytes, accounted) = st.control_queue.pop_front()?;
         st.control_queued_bytes = st.control_queued_bytes.saturating_sub(accounted);
         st.inflight_bytes = st.inflight_bytes.saturating_add(accounted);
+        let budget_lease = st.budget_lease.clone();
         drop(st);
         Some((
             bytes,
             InflightByteGuard {
                 relay: Arc::clone(self),
                 bytes: accounted,
+                _budget_lease: budget_lease,
             },
         ))
     }
@@ -610,12 +660,14 @@ impl BoundedStreamRelay {
         let len = item.raw_bytes.len();
         st.output_queued_bytes = st.output_queued_bytes.saturating_sub(len);
         st.inflight_bytes = st.inflight_bytes.saturating_add(len);
+        let budget_lease = st.budget_lease.clone();
         drop(st);
         Some((
             item.raw_bytes,
             InflightByteGuard {
                 relay: Arc::clone(self),
                 bytes: len,
+                _budget_lease: budget_lease,
             },
         ))
     }
@@ -969,11 +1021,12 @@ fn core_revocation_matches(
 }
 
 /// Enforce ciphertext-only + read-only stream discipline strictly from the outer
-/// 44-byte header WITHOUT decrypting or inspecting payload bytes (`Board B #7`, `P2 #14`):
-/// - In ALL modes, reject every plaintext outer kind (`Output`, `Input`, `Control`,
-///   `SnapshotBarrier`, `InputAck`, `Hello`, `Ready`, `Error`, `SnapshotBarrierAck`).
-/// - In `Watch` / `Replay` mode, ALSO reject browser-sent `CipherPayload` (allowing
-///   ONLY `CipherHandshake`, `CreditReplenish`, and `Close` from browser -> agent).
+/// 44-byte header WITHOUT decrypting or inspecting payload bytes (`Board B #6`, `Board C #6`, `Board B #7`, `P2 #14`):
+/// - In ALL modes, reject every plaintext terminal/recording outer kind (`Output`,
+///   `Input`, `Control`, `SnapshotBarrier`, `InputAck`, `Hello`, `Ready`, `Error`).
+/// - In `Watch` / `Replay` mode, allow `CipherHandshake`, `CreditReplenish` (4 bytes),
+///   `SnapshotBarrierAck` (8-byte `u64` barrier sequence — zero terminal content!), and
+///   `Close`, while continuing to REJECT browser-sent `CipherPayload`.
 pub fn validate_inbound_header_for_mode(
     mode: BrowserStreamMode,
     header: &OpaqueRelayFrameHeader,
@@ -985,6 +1038,9 @@ pub fn validate_inbound_header_for_mode(
     }
     if header.kind == SessionStreamFrameKind::CreditReplenish && header.payload_len != 4 {
         return Err("CreditReplenish requires exact 4-byte payload");
+    }
+    if header.kind == SessionStreamFrameKind::SnapshotBarrierAck && header.payload_len != 8 {
+        return Err("SnapshotBarrierAck requires exact 8-byte u64 barrier_seq payload");
     }
     if matches!(mode, BrowserStreamMode::Watch | BrowserStreamMode::Replay)
         && header.kind == SessionStreamFrameKind::CipherPayload
@@ -1016,6 +1072,17 @@ pub async fn stream_session_ws(
             "invalid_session_id",
             "Invalid session_id",
         );
+    };
+
+    let resume_params = match validate_stream_resume_params(&query) {
+        Ok(params) => params,
+        Err(msg) => {
+            return error_response_no_buffer(
+                StatusCode::BAD_REQUEST,
+                "invalid_resume_binding_id",
+                msg,
+            );
+        }
     };
 
     let sess = match state.ssh_directory.get_session(tid, sid).await {
@@ -1090,6 +1157,7 @@ pub async fn stream_session_ws(
                 claims,
                 stream_id,
                 mode,
+                resume_params,
                 budget_lease,
             )
             .await;
@@ -1109,6 +1177,7 @@ async fn run_authenticated_browser_stream(
     claims: Claims,
     stream_id: Uuid,
     mode: BrowserStreamMode,
+    resume_params: ValidatedStreamResumeParams,
     budget_lease: StreamProxyBudgetLease,
 ) {
     let lease = Arc::new(budget_lease);
@@ -1143,7 +1212,7 @@ async fn run_authenticated_browser_stream(
         BrowserStreamMode::Replay => "replay",
     };
 
-    // Open the live upstream session stream on the authorized target agent (`P1 #11`).
+    // Open the live upstream session stream on the authorized target agent (`P1 #11`, `Board C #5`).
     if state
         .fleet
         .rc_hub
@@ -1155,6 +1224,9 @@ async fn run_authenticated_browser_stream(
                 mode: mode_str.to_string(),
                 principal_id: user_id.to_hex(),
                 initial_credits: granted_credits,
+                resume_binding_id: resume_params.resume_binding_id,
+                resume_writer_gen: resume_params.resume_writer_gen,
+                resume_binding_gen: resume_params.resume_binding_gen,
             },
         )
         .is_err()
@@ -1399,7 +1471,8 @@ pub async fn serve_browser_ws_loop<F, Fut, U>(
                             }
                             SessionStreamFrameKind::CipherHandshake
                             | SessionStreamFrameKind::CipherPayload
-                            | SessionStreamFrameKind::CreditReplenish => {
+                            | SessionStreamFrameKind::CreditReplenish
+                            | SessionStreamFrameKind::SnapshotBarrierAck => {
                                 if !relay.try_forward_upstream_opaque(raw.to_vec()) {
                                     let err_payload = serde_json::to_vec(
                                         &SessionStreamError::InvalidPayload {
@@ -1540,24 +1613,109 @@ mod tests {
             .expect("headroom freed after outbound guard dropped");
     }
 
+    /// Board B #1: A blocked/stalled socket writer inside `pump_agent_server_messages`
+    /// MUST hold BOTH the per-stream reservation AND the global 16 MiB budget across
+    /// JSON serialization, socket write-lock, AND `ws.send().await`, EVEN AFTER the
+    /// originating browser stream (`relay`) closes and drops!
     #[tokio::test]
     async fn stalled_hub_agent_writer_holds_stream_and_global_budget_until_drained_or_dropped() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
         use meshharbor_mod_fleet::hub::Hub;
+        use meshharbor_mod_fleet::socket::pump_agent_server_messages;
         use meshharbor_remote_control::audit::AuditSink;
         use meshharbor_remote_control::models::OsKind;
+
+        struct BlockingWsSink {
+            started_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            release_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+            flushing: bool,
+            sent: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl futures::Sink<Message> for BlockingWsSink {
+            type Error = ();
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+                if let Message::Text(t) = item {
+                    self.sent.lock().unwrap().push(t.to_string());
+                }
+                if self.release_rx.is_some() {
+                    self.flushing = true;
+                    if let Some(tx) = self.started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                Ok(())
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                if !self.flushing {
+                    return Poll::Ready(Ok(()));
+                }
+                let Some(rx) = self.release_rx.as_mut() else {
+                    self.flushing = false;
+                    return Poll::Ready(Ok(()));
+                };
+                match Pin::new(rx).poll(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.flushing = false;
+                        self.release_rx = None;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
 
         let (audit, _audit_rx) = AuditSink::channel_for_tests();
         let hub = Arc::new(Hub::new(audit, None));
         let tenant = ObjectId::new();
         let owner = ObjectId::new();
         let agent = ObjectId::new();
-        let (_tx, _cancel, mut agent_rx) =
+        let (tx, _cancel, agent_ctrl_rx) =
             hub.register_agent(agent, tenant, owner, OsKind::Linux, 4, false, true);
+        let lane = hub
+            .agent_terminal_relay_lane(agent, Some(&tx))
+            .expect("terminal lane bound");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(tokio::sync::Mutex::new(BlockingWsSink {
+            started_tx: Some(started_tx),
+            release_rx: Some(release_rx),
+            flushing: false,
+            sent: Arc::clone(&sent),
+        }));
+        let pump = tokio::spawn(pump_agent_server_messages(
+            agent_ctrl_rx,
+            Some(Arc::clone(&lane)),
+            sink,
+        ));
 
         let budget = GlobalStreamProxyBudget::new(PER_STREAM_BUFFER_CAP_BYTES);
         let lease = Arc::new(budget.try_acquire(PER_STREAM_BUFFER_CAP_BYTES).unwrap());
         let relay = BoundedStreamRelay::with_lease(Arc::clone(&lease), PER_STREAM_BUFFER_CAP_BYTES);
-        drop(lease); // relay now exclusively owns the global lease!
+        drop(lease); // relay + InflightByteGuards now exclusively own the global lease!
 
         // Two 160 KiB raw frames expand to ~213.5 KiB wire bytes each (~427 KiB <= 512 KiB).
         // A third 160 KiB frame expands to ~640 KiB > 512 KiB and MUST be rejected!
@@ -1583,37 +1741,49 @@ mod tests {
             )
             .expect("within terminal lane");
         }
-        // Let the terminal lane pump stage frame #0 while `agent_rx` stays unread (stalled!).
+
+        // Wait until frame #0 has been dequeued by `socket.rs`, serialized to JSON,
+        // acquired the sink lock, and is BLOCKED inside `ws.send().await`!
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("ws.send stalled on frame #0")
+            .expect("signal");
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        // BOTH reservations MUST stay held inside `relay.inflight_bytes()` and reject excess!
+        // BOTH frame #0 (blocked inside `ws.send`) AND frame #1 (queued in lane) MUST keep
+        // their reservations held inside `relay.inflight_bytes()` and reject excess!
         assert_eq!(relay.inflight_bytes(), chunk_wire * 2);
+        assert_eq!(lane.in_flight_bytes(), chunk_wire);
+        assert_eq!(lane.accounted_bytes(), chunk_wire * 2);
         assert!(
             !relay.try_forward_upstream_opaque(chunk_raw.clone()),
-            "excess frame past 512 KiB wire-expanded cap MUST be rejected while agent writer is stalled"
+            "excess frame past 512 KiB wire-expanded cap MUST be rejected while ws.send is stalled"
         );
 
-        // Even after closing/dropping the relay handle, the global 16 MiB budget MUST stay
-        // reserved until the stalled agent writer drains or disconnects!
+        // Even AFTER closing and dropping the originating browser stream (`relay`),
+        // BOTH the in-flight reservation AND the global 16 MiB budget MUST stay reserved
+        // while frame #0 is blocked inside `ws.send`!
         relay.close();
         drop(relay);
         assert_eq!(
             budget.snapshot().reserved_bytes,
             PER_STREAM_BUFFER_CAP_BYTES,
-            "global budget reservation MUST remain held while stalled agent writer holds reservations"
+            "global budget reservation MUST remain held after browser stream closes while socket writer is stalled"
         );
 
-        // Now drain the 2 frames from `agent_rx` -> reservations drop and global budget returns to 0!
-        for _ in 0..2 {
-            let msg = tokio::time::timeout(Duration::from_secs(2), agent_rx.recv())
-                .await
-                .expect("frame drained")
-                .expect("channel open");
-            assert!(matches!(msg, ServerMsg::SshSessionStreamFrame { .. }));
+        // Now release the blocked socket writer -> both frames finish transmitting and
+        // global budget deterministically drops to 0!
+        let _ = release_tx.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while budget.snapshot().reserved_bytes > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(sent.lock().unwrap().len(), 2);
         assert_eq!(budget.snapshot().reserved_bytes, 0);
         assert_eq!(budget.snapshot().active_streams, 0);
+        assert_eq!(lane.accounted_bytes(), 0);
+        pump.abort();
+        let _ = pump.await;
     }
 
     #[test]
@@ -1904,7 +2074,7 @@ mod tests {
             panic!("expected Ready");
         };
 
-        // 1. Watch mode ALLOWS CipherHandshake and CreditReplenish!
+        // 1. Watch mode ALLOWS CipherHandshake, CreditReplenish, AND outer SnapshotBarrierAck (Board B #6 / C #6)!
         let hs_wire = make_cipher_handshake_wire(1, stream_id, "client");
         ws.send(WsMessage::Binary(hs_wire.into())).await.unwrap();
         let credit_wire = SessionStreamFrame::credit_replenish(1, stream_id, 1, 4096)
@@ -1913,8 +2083,14 @@ mod tests {
         ws.send(WsMessage::Binary(credit_wire.into()))
             .await
             .unwrap();
+        let barrier_ack_wire = SessionStreamFrame::snapshot_barrier_ack(1, stream_id, 1, 42)
+            .encode()
+            .unwrap();
+        ws.send(WsMessage::Binary(barrier_ack_wire.into()))
+            .await
+            .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while forwarded_kinds.lock().unwrap().len() < 2 && tokio::time::Instant::now() < deadline {
+        while forwarded_kinds.lock().unwrap().len() < 3 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(
@@ -1922,10 +2098,34 @@ mod tests {
             vec![
                 SessionStreamFrameKind::CipherHandshake,
                 SessionStreamFrameKind::CreditReplenish,
+                SessionStreamFrameKind::SnapshotBarrierAck,
             ]
         );
 
-        // 2. Watch mode MUST reject browser-sent CipherPayload WITHOUT decryption!
+        // Invalid-length SnapshotBarrierAck (must be exact 8-byte u64) MUST be rejected!
+        let bad_barrier_ack = SessionStreamFrame::new(
+            SessionStreamFrameKind::SnapshotBarrierAck,
+            1,
+            stream_id,
+            1,
+            vec![0u8; 16],
+        )
+        .encode()
+        .unwrap();
+        let bad_hdr = parse_opaque_relay_header(&bad_barrier_ack).unwrap();
+        assert!(validate_inbound_header_for_mode(BrowserStreamMode::Watch, &bad_hdr).is_err());
+        assert!(validate_inbound_header_for_mode(BrowserStreamMode::Replay, &bad_hdr).is_err());
+
+        // Valid 8-byte SnapshotBarrierAck is also allowed in Replay mode!
+        let ok_barrier_hdr = parse_opaque_relay_header(
+            &SessionStreamFrame::snapshot_barrier_ack(1, stream_id, 1, 99)
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(validate_inbound_header_for_mode(BrowserStreamMode::Replay, &ok_barrier_hdr).is_ok());
+
+        // 2. Watch mode MUST STILL reject browser-sent CipherPayload WITHOUT decryption!
         let browser_cipher = make_cipher_payload_wire(
             1,
             stream_id,
@@ -1945,7 +2145,7 @@ mod tests {
         );
         assert_eq!(
             forwarded_kinds.lock().unwrap().len(),
-            2,
+            3,
             "browser CipherPayload MUST NEVER be forwarded in Watch/Replay mode"
         );
 
@@ -2109,5 +2309,51 @@ mod tests {
         assert!(!relay.is_closed());
         assert!(bridge.handle_agent_stream_closed(tid, agent_ok, stream_id));
         assert!(relay.is_closed());
+    }
+
+    /// Board C #5: `/sessions/{id}/stream` accepts and validates optional
+    /// `resume_binding_id`, `resume_writer_gen`, and `resume_binding_gen`
+    /// query params for `Attach` takeover sockets while rejecting invalid UUIDs
+    /// and stripping lease-resume params on `Watch`/`Replay` modes.
+    #[test]
+    fn stream_resume_query_params_validate_uuid_and_scope_to_attach_mode() {
+        let valid_uuid = Uuid::new_v4();
+        let attach_ok = validate_stream_resume_params(&WebStreamQuery {
+            mode: BrowserStreamMode::Attach,
+            initial_credits: None,
+            resume_binding_id: Some(valid_uuid.to_string()),
+            resume_writer_gen: Some(7),
+            resume_binding_gen: Some(11),
+        })
+        .expect("valid attach resume params");
+        assert_eq!(
+            attach_ok.resume_binding_id.as_deref(),
+            Some(valid_uuid.to_string().as_str())
+        );
+        assert_eq!(attach_ok.resume_writer_gen, Some(7));
+        assert_eq!(attach_ok.resume_binding_gen, Some(11));
+
+        // Invalid UUID MUST be rejected with error (maps to 400 Bad Request).
+        assert!(
+            validate_stream_resume_params(&WebStreamQuery {
+                mode: BrowserStreamMode::Attach,
+                initial_credits: None,
+                resume_binding_id: Some("not-a-uuid".into()),
+                resume_writer_gen: Some(7),
+                resume_binding_gen: Some(11),
+            })
+            .is_err()
+        );
+
+        // Watch/Replay modes strip lease-resume parameters so observers cannot bind writer leases.
+        let watch_cleared = validate_stream_resume_params(&WebStreamQuery {
+            mode: BrowserStreamMode::Watch,
+            initial_credits: None,
+            resume_binding_id: Some(valid_uuid.to_string()),
+            resume_writer_gen: Some(7),
+            resume_binding_gen: Some(11),
+        })
+        .expect("watch mode clears resume params");
+        assert_eq!(watch_cleared, ValidatedStreamResumeParams::default());
     }
 }

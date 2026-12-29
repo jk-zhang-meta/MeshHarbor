@@ -284,7 +284,7 @@ async fn execute_fenced_local_session_mutation<
 where
     CheckEpoch: Fn(u64) -> Result<(), String>,
     SyncF: FnOnce() -> SyncFut,
-    SyncFut: std::future::Future<Output = ()>,
+    SyncFut: std::future::Future<Output = Result<(), String>>,
     ResolveDaemon: FnOnce() -> ResolveDaemonFut,
     ResolveDaemonFut: std::future::Future<Output = Result<(u64, String), String>>,
     Dispatch: FnOnce(u64, Value) -> DispatchFut,
@@ -308,7 +308,7 @@ where
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    sync_transition().await;
+    sync_transition().await?;
     check_epoch(desktop_ep)?;
 
     let (daemon_ep, daemon_pid) = resolve_daemon().await?;
@@ -915,7 +915,7 @@ mod tests {
             "session open",
             json!({ "agent_id": "507f1f77bcf86cd799439011", "command": "bash" }),
             |_| Ok(()),
-            || async {},
+            || async { Ok(()) },
             || async { Ok((1, "alice".to_string())) },
             move |_, _| async move {
                 d1.store(true, std::sync::atomic::Ordering::Release);
@@ -943,7 +943,7 @@ mod tests {
                     Err(format!("AccountEpochMismatch: active 4, got {ep}"))
                 }
             },
-            || async {},
+            || async { Ok(()) },
             || async { Ok((4, "bob".to_string())) },
             move |_, _| async move {
                 d2.store(true, std::sync::atomic::Ordering::Release);
@@ -979,7 +979,7 @@ mod tests {
                 }
                 Ok(())
             },
-            || async {},
+            || async { Ok(()) },
             move || async move {
                 // Simulate sign-out landing while daemon discovery is awaited!
                 signed_mut.store(false, std::sync::atomic::Ordering::Release);
@@ -1010,7 +1010,7 @@ mod tests {
                 "action": "attach"
             }),
             |_| Ok(()),
-            || async {},
+            || async { Ok(()) },
             || async { Ok((8, "bob".to_string())) },
             move |_, _| async move {
                 disp2.store(true, std::sync::atomic::Ordering::Release);
@@ -1036,7 +1036,7 @@ mod tests {
                 "command": "htop"
             }),
             |ep| (ep == 9).then_some(()).ok_or_else(|| "bad epoch".into()),
-            || async {},
+            || async { Ok(()) },
             || async { Ok((9, "alice".to_string())) },
             move |ep, body| async move {
                 assert_eq!(ep, 9);

@@ -2445,6 +2445,7 @@ function createTauriDesktopApi(): DesktopApi {
           tenantId,
           payload: {
             query,
+            include_recordings: true,
             client_pub_b64: clientKeypair.pubKeyB64,
             client_nonce_b64: clientKeypair.nonceB64,
           },
@@ -2457,17 +2458,46 @@ function createTauriDesktopApi(): DesktopApi {
             const env = extractOneShotEnvelope(item)
             if (!env) continue
             const itemRec = item as Record<string, unknown>
-            const reqId = env.request_id ?? (typeof rec.request_id === 'string' ? rec.request_id : '')
+            const reqId =
+              (typeof env.request_id === 'string' && env.request_id.trim()) ||
+              (typeof itemRec.request_id === 'string' && itemRec.request_id.trim()) ||
+              (typeof rec.request_id === 'string' && rec.request_id.trim()) ||
+              ''
+            const context =
+              (typeof itemRec.e2ee_context === 'string' && itemRec.e2ee_context.trim()) ||
+              (typeof env.e2ee_context === 'string' && env.e2ee_context.trim()) ||
+              `${reqId}:search`
+            const agentId =
+              typeof itemRec.agent_id === 'string' && itemRec.agent_id.trim()
+                ? itemRec.agent_id.trim()
+                : undefined
+            const deviceName =
+              typeof itemRec.device_name === 'string' && itemRec.device_name.trim()
+                ? itemRec.device_name.trim()
+                : undefined
             const peerAuthKey =
               typeof itemRec.peer_auth_key === 'string' ? itemRec.peer_auth_key : null
             try {
               const dec = await decryptOneShotRecordingJson<{ hits?: unknown[] }>({
                 clientKeypair,
                 envelope: env,
-                context: `${reqId}:search`,
+                context,
                 peerAuthKey,
               })
-              if (Array.isArray(dec.hits)) decryptedHits.push(...dec.hits)
+              if (Array.isArray(dec.hits)) {
+                for (const hit of dec.hits) {
+                  const hr =
+                    hit && typeof hit === 'object' && !Array.isArray(hit)
+                      ? (hit as Record<string, unknown>)
+                      : {}
+                  decryptedHits.push({
+                    ...hr,
+                    tier: 'recording',
+                    ...(agentId && !hr.agent_id ? { agent_id: agentId } : {}),
+                    ...(deviceName && !hr.device_name ? { device_name: deviceName } : {}),
+                  })
+                }
+              }
             } catch {
               // Skip unverifiable agent hit envelope without dropping Tier-1 metadata hits
             }

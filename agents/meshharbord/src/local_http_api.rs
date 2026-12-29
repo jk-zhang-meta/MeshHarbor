@@ -62,7 +62,9 @@ use crate::safe_browser::{
 use crate::ssh_persist::handoff::{
     HandoffError, HandoffManager, LocalCallerAuth, now_unix_ms as handoff_now_unix_ms,
 };
-use crate::ssh_persist::local_stream::{LocalSessionStreamHub, serve_local_session_stream};
+use crate::ssh_persist::local_stream::{
+    LocalSessionStreamHub, serve_local_session_stream_with_handoff_binding,
+};
 use crate::vpn::device_service::{DeviceVpnService, DeviceVpnServiceError};
 use meshharbor_node_core::session::SessionKey;
 use tokio_tungstenite::WebSocketStream;
@@ -101,8 +103,10 @@ impl LocalServicesHub {
     pub fn sync_initial_account(&self, principal_id: &str) {
         let current = self.handoff.current_auth();
         let epoch = current.account_epoch.max(self.session_stream.account_epoch());
+        self.session_stream.set_active_principal_id(principal_id);
         if current.principal_id != principal_id || self.session_stream.account_epoch() != epoch {
-            self.handoff
+            let _ = self
+                .handoff
                 .set_active_account(principal_id, epoch, handoff_now_unix_ms());
             self.session_stream.set_account_epoch(epoch);
         }
@@ -111,7 +115,8 @@ impl LocalServicesHub {
     /// Authoritative account transition hook (login, account switch, logout, credential revocation).
     ///
     /// Atomically advances `account_epoch` on BOTH [`HandoffManager`] and [`LocalSessionStreamHub`],
-    /// immediately aborting in-flight handoffs and closing active binary streams (`P1 #8`).
+    /// immediately aborting in-flight handoffs, actively cancelling/revoking any pending host-side
+    /// handoff grants (`Board A F7`), and closing active binary streams (`P1 #8`).
     pub fn on_account_transition(&self, new_principal_id: &str, reason: &str) -> u64 {
         let cur_epoch = self
             .handoff
@@ -120,9 +125,30 @@ impl LocalServicesHub {
             .max(self.session_stream.account_epoch());
         let next_epoch = cur_epoch.saturating_add(1);
         let now_ms = handoff_now_unix_ms();
-        self.handoff
+        let disposed_pending = self
+            .handoff
             .set_active_account(new_principal_id, next_epoch, now_ms);
+        self.session_stream
+            .set_active_principal_id(new_principal_id);
         self.session_stream.set_account_epoch(next_epoch);
+        #[cfg(feature = "ssh-server")]
+        if !disposed_pending.is_empty()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            for item in disposed_pending {
+                let reason_str = format!("account_epoch_changed:{reason}");
+                rt.spawn(async move {
+                    let _ = crate::ssh_persist::cancel_session_handoff(
+                        item.session_key,
+                        item.handoff_id,
+                        reason_str,
+                    )
+                    .await;
+                });
+            }
+        }
+        #[cfg(not(feature = "ssh-server"))]
+        let _ = disposed_pending;
         tracing::info!(
             account_epoch = next_epoch,
             principal = new_principal_id,
@@ -348,6 +374,8 @@ struct LocalSessionOpenRequest {
     #[serde(default)]
     notify_on_nonzero: Option<bool>,
     #[serde(default)]
+    notify_disabled: Option<bool>,
+    #[serde(default)]
     operation_id: Option<Uuid>,
     #[serde(default)]
     issued_at_unix_ms: Option<u64>,
@@ -405,6 +433,77 @@ struct LocalSessionControlRequest {
     notify_min_secs: Option<u32>,
     #[serde(default)]
     notify_on_nonzero: Option<bool>,
+    #[serde(default)]
+    notify_disabled: Option<bool>,
+}
+
+/// Authorize an inbound remote QUIC peer + caller principal explicitly (`Board A N4`, `Board C #1`).
+///
+/// Guarantees:
+/// - Rejects cross-tenant peers (`peer_tenant_id != local_tenant_id`).
+/// - Rejects empty/missing `caller_principal_id` (NEVER inherits destination's local active account!).
+/// - Enforces destination's `remote_ssh_enabled` and optional remote principal allowlist.
+/// - Resolves `account_epoch` strictly from THIS target daemon's own local epoch (never comparing
+///   the controlling daemon's independent machine-local epoch counter!).
+fn verify_remote_session_caller(
+    hub: &LocalServicesHub,
+    remote_ctx: &crate::ssh_persist::session_transport::RemoteQuicCallerContext,
+) -> std::result::Result<LocalCallerAuth, (StatusCode, serde_json::Value)> {
+    if !hub.session_stream.remote_ssh_enabled() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "remote SSH/session management is disabled on this target device",
+                "code": "remote_ssh_disabled",
+            }),
+        ));
+    }
+    if remote_ctx.peer_tenant_id != remote_ctx.local_tenant_id {
+        return Err((
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "remote peer tenant does not match target daemon tenant",
+                "code": "remote_tenant_mismatch",
+            }),
+        ));
+    }
+    if let Some(local_tid) = hub.session_stream.local_tenant_id()
+        && !local_tid.eq_ignore_ascii_case(&remote_ctx.peer_tenant_id.to_hex())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "remote peer tenant does not match target hub tenant",
+                "code": "remote_tenant_mismatch",
+            }),
+        ));
+    }
+    let caller_principal = remote_ctx.caller_principal_id.trim();
+    if caller_principal.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "remote session RPC requires an explicit non-empty caller_principal_id",
+                "code": "remote_principal_required",
+            }),
+        ));
+    }
+    if !hub
+        .session_stream
+        .is_remote_principal_authorized(caller_principal)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": format!("remote principal {caller_principal} is not authorized on target device"),
+                "code": "remote_principal_forbidden",
+            }),
+        ));
+    }
+    Ok(LocalCallerAuth {
+        principal_id: caller_principal.to_string(),
+        account_epoch: hub.session_stream.account_epoch(),
+    })
 }
 
 fn verify_local_session_caller(
@@ -1381,6 +1480,16 @@ pub async fn dispatch_local_api(
                                         blocked_since_ms,
                                     } => {
                                         if stream_hub.account_epoch() != captured_epoch {
+                                            // Actively cancel/revoke the pending host grant so the
+                                            // host NEVER later promotes the disposed account (`Board A F7`)!
+                                            handoff_mgr
+                                                .mark_handoff_disposed(hid, handoff_now_unix_ms());
+                                            let _ = crate::ssh_persist::cancel_session_handoff(
+                                                skey,
+                                                hid,
+                                                "account_epoch_changed".to_string(),
+                                            )
+                                            .await;
                                             return Err(
                                                 "account_epoch_changed: account epoch changed while handoff entered quiescence"
                                                     .to_string(),
@@ -1391,6 +1500,9 @@ pub async fn dispatch_local_api(
                                             binding_gen,
                                             blocked_since_ms,
                                         })
+                                    }
+                                    SessionHandoffCommitResult::Rejected { reason } => {
+                                        Ok(HostCommitHandoffOutcome::Rejected { reason })
                                     }
                                 }
                             }
@@ -1502,9 +1614,10 @@ pub async fn dispatch_local_api(
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or_else(handoff_now_unix_ms);
             let caller = resolve_handoff_caller(hub, q_principal, q_epoch);
+            #[cfg(feature = "ssh-server")]
             let captured_epoch = caller.account_epoch;
             #[cfg(feature = "ssh-server")]
-            if hub.handoff.is_quiescence_pending(handoff_id).is_some()
+            if hub.handoff.needs_host_reconciliation(handoff_id)
                 && let Ok(pending_tx) = hub.handoff.query_status(handoff_id, &caller, q_now)
             {
                 let skey = pending_tx.session_key;
@@ -1516,17 +1629,42 @@ pub async fn dispatch_local_api(
                             lease,
                             confirmed_input_offset,
                         } => {
-                            let _ = hub.session_stream.record_local_writer_lease_if_epoch(
+                            if !hub.session_stream.record_local_writer_lease_if_epoch(
                                 captured_epoch,
                                 skey.session_id,
                                 skey.host_incarnation,
                                 lease.clone(),
+                            ) {
+                                rollback_writer_lease_on_host(skey, &lease, &caller.principal_id)
+                                    .await;
+                            } else {
+                                let wg = lease.writer_gen;
+                                hub.handoff.record_committed_lease(
+                                    handoff_id,
+                                    lease,
+                                    confirmed_input_offset,
+                                );
+                                hub.handoff.apply_reconciled_host_outcome(
+                                    handoff_id,
+                                    q_now,
+                                    Some(wg),
+                                    None,
+                                );
+                            }
+                        }
+                        crate::ssh_pty_host::arbiter::HostHandoffOutcome::PendingQuiescence {
+                            writer_gen,
+                            binding_gen,
+                            blocked_since_ms,
+                            ..
+                        } => {
+                            hub.handoff.record_reconciled_quiescence_pending(
+                                handoff_id,
+                                writer_gen,
+                                binding_gen,
+                                blocked_since_ms,
+                                q_now,
                             );
-                            let wg = lease.writer_gen;
-                            hub.handoff
-                                .record_committed_lease(handoff_id, lease, confirmed_input_offset);
-                            hub.handoff
-                                .apply_reconciled_host_outcome(handoff_id, q_now, Some(wg), None);
                         }
                         crate::ssh_pty_host::arbiter::HostHandoffOutcome::Rejected { reason } => {
                             hub.handoff.apply_reconciled_host_outcome(
@@ -1536,13 +1674,17 @@ pub async fn dispatch_local_api(
                                 Some(reason),
                             );
                         }
-                        _ => {}
+                        crate::ssh_pty_host::arbiter::HostHandoffOutcome::Unknown => {
+                            hub.handoff
+                                .clear_uncertain_if_host_unknown_and_expired(handoff_id, q_now);
+                        }
                     }
                 }
             }
             return match hub.handoff.query_status(handoff_id, &caller, q_now) {
                 Ok(tx) => {
                     let quiescence_pending = hub.handoff.is_quiescence_pending(handoff_id).is_some();
+                    let pending_reconciliation = hub.handoff.needs_host_reconciliation(handoff_id);
                     let lease_json = hub.handoff.committed_lease(handoff_id).map(
                         |(lease, confirmed_input_offset)| {
                             serde_json::json!({
@@ -1556,6 +1698,7 @@ pub async fn dispatch_local_api(
                     let mut resp_json = serde_json::json!({
                         "ok": true,
                         "quiescence_pending": quiescence_pending,
+                        "pending_reconciliation": pending_reconciliation,
                         "transaction": tx,
                     });
                     if let Some(lj) = lease_json {
@@ -1575,9 +1718,11 @@ pub async fn dispatch_local_api(
 }
 
 /// Entrypoint invoked by `session_transport.rs` when handling an accepted authenticated
-/// overlay QUIC `Open` RPC targeting THIS daemon (strictly local-only, never re-routed).
-pub(crate) async fn execute_local_session_open_on_primary(
+/// overlay QUIC `Open` RPC targeting THIS daemon (strictly local-only, explicitly authorized
+/// against `remote_ctx`, and using THIS daemon's independent local epoch — `Board A N4`, `Board C #1`).
+pub(crate) async fn execute_remote_session_open_on_primary(
     body_json: serde_json::Value,
+    remote_ctx: crate::ssh_persist::session_transport::RemoteQuicCallerContext,
 ) -> (StatusCode, serde_json::Value) {
     let Some(hub) = primary_hub() else {
         return (
@@ -1586,13 +1731,15 @@ pub(crate) async fn execute_local_session_open_on_primary(
         );
     };
     let bytes = serde_json::to_vec(&body_json).unwrap_or_default();
-    handle_local_session_open_inner(&hub, &bytes, false).await
+    handle_local_session_open_inner(&hub, &bytes, false, Some(&remote_ctx)).await
 }
 
 /// Entrypoint invoked by `session_transport.rs` when handling an accepted authenticated
-/// overlay QUIC `Control` RPC targeting THIS daemon (strictly local-only, never re-routed).
-pub(crate) async fn execute_local_session_control_on_primary(
+/// overlay QUIC `Control` RPC targeting THIS daemon (strictly local-only, explicitly authorized
+/// against `remote_ctx`, and using THIS daemon's independent local epoch — `Board A N4`, `Board C #1`).
+pub(crate) async fn execute_remote_session_control_on_primary(
     body_json: serde_json::Value,
+    remote_ctx: crate::ssh_persist::session_transport::RemoteQuicCallerContext,
 ) -> (StatusCode, serde_json::Value) {
     let Some(hub) = primary_hub() else {
         return (
@@ -1601,7 +1748,7 @@ pub(crate) async fn execute_local_session_control_on_primary(
         );
     };
     let bytes = serde_json::to_vec(&body_json).unwrap_or_default();
-    handle_local_session_control_inner(&hub, &bytes, false).await
+    handle_local_session_control_inner(&hub, &bytes, false, Some(&remote_ctx)).await
 }
 
 #[cfg(feature = "ssh-server")]
@@ -1643,7 +1790,7 @@ async fn handle_local_session_open(
     hub: &LocalServicesHub,
     body: &[u8],
 ) -> (StatusCode, serde_json::Value) {
-    handle_local_session_open_inner(hub, body, true).await
+    handle_local_session_open_inner(hub, body, true, None).await
 }
 
 #[cfg(not(feature = "ssh-server"))]
@@ -1651,6 +1798,7 @@ async fn handle_local_session_open_inner(
     _hub: &LocalServicesHub,
     _body: &[u8],
     _allow_remote_route: bool,
+    _remote_ctx: Option<&crate::ssh_persist::session_transport::RemoteQuicCallerContext>,
 ) -> (StatusCode, serde_json::Value) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1663,6 +1811,7 @@ async fn handle_local_session_open_inner(
     hub: &LocalServicesHub,
     body: &[u8],
     allow_remote_route: bool,
+    remote_ctx: Option<&crate::ssh_persist::session_transport::RemoteQuicCallerContext>,
 ) -> (StatusCode, serde_json::Value) {
     use meshharbor_node_core::pty_resume::{
         DEFAULT_RING_BYTES, RunAsDescriptor, SessionDescriptor, SessionId, SessionMode,
@@ -1679,14 +1828,20 @@ async fn handle_local_session_open_inner(
             );
         }
     };
-    let caller = match verify_local_session_caller(hub, req.principal_id, req.account_epoch) {
-        Ok(c) => c,
-        Err(resp) => return resp,
+    let caller = match remote_ctx {
+        Some(rctx) => match verify_remote_session_caller(hub, rctx) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        },
+        None => match verify_local_session_caller(hub, req.principal_id, req.account_epoch) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        },
     };
 
-    // Remote target routing (`Board A F6`, `Board C #2`): compare requested `agent_id`
-    // against this daemon's own enrolled `agent_id`. NEVER silently spawn locally when
-    // targeting a remote peer — route over authenticated overlay QUIC or fail closed 502!
+    // Remote target routing (`Board A F6`, `N4`, `Board C #1`): originating-account fencing
+    // was enforced above against THIS daemon's local epoch; strip local `account_epoch` and
+    // forward verified `caller.principal_id` explicitly over authenticated overlay QUIC!
     if allow_remote_route
         && let Some(ref requested_aid) = req.agent_id
         && hub.session_stream.is_remote_target_agent(requested_aid)
@@ -1695,6 +1850,7 @@ async fn handle_local_session_open_inner(
         return crate::ssh_persist::session_transport::remote_session_open(
             requested_aid.trim(),
             raw_json,
+            caller.principal_id,
         )
         .await;
     }
@@ -1766,7 +1922,9 @@ async fn handle_local_session_open_inner(
         env: Vec::new(),
         ring_bytes: DEFAULT_RING_BYTES as u32,
     };
-    let notify_policy = if req.notify_min_secs.is_some() || req.notify_on_nonzero.is_some() {
+    let notify_policy = if req.notify_disabled == Some(true) {
+        Some(NotifyPolicy::Never)
+    } else if req.notify_min_secs.is_some() || req.notify_on_nonzero.is_some() {
         Some(NotifyPolicy::Custom {
             min_duration_secs: req.notify_min_secs.unwrap_or(60),
             on_nonzero_exit: req.notify_on_nonzero.unwrap_or(true),
@@ -2006,7 +2164,7 @@ async fn handle_local_session_control(
     hub: &LocalServicesHub,
     body: &[u8],
 ) -> (StatusCode, serde_json::Value) {
-    handle_local_session_control_inner(hub, body, true).await
+    handle_local_session_control_inner(hub, body, true, None).await
 }
 
 #[cfg(not(feature = "ssh-server"))]
@@ -2014,6 +2172,7 @@ async fn handle_local_session_control_inner(
     _hub: &LocalServicesHub,
     _body: &[u8],
     _allow_remote_route: bool,
+    _remote_ctx: Option<&crate::ssh_persist::session_transport::RemoteQuicCallerContext>,
 ) -> (StatusCode, serde_json::Value) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -2026,6 +2185,7 @@ async fn handle_local_session_control_inner(
     hub: &LocalServicesHub,
     body: &[u8],
     allow_remote_route: bool,
+    remote_ctx: Option<&crate::ssh_persist::session_transport::RemoteQuicCallerContext>,
 ) -> (StatusCode, serde_json::Value) {
     use meshharbor_node_core::pty_resume::now_unix_ms;
     use meshharbor_node_core::session::{
@@ -2042,20 +2202,44 @@ async fn handle_local_session_control_inner(
             );
         }
     };
-    let caller = match verify_local_session_caller(hub, req.principal_id, req.account_epoch) {
-        Ok(c) => c,
-        Err(resp) => return resp,
+    let caller = match remote_ctx {
+        Some(rctx) => match verify_remote_session_caller(hub, rctx) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        },
+        None => match verify_local_session_caller(hub, req.principal_id, req.account_epoch) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        },
     };
 
-    // Remote target routing (`Board A F6`, `Board C #2`): route to authenticated overlay
-    // peer or fail closed 502 — NEVER fall through to local sessions.
+    // Remote target routing (`Board A F6`, `N4`, `Board C #1`): originating-account fencing
+    // was enforced above against THIS daemon's local epoch; strip local `account_epoch` and
+    // forward verified `caller.principal_id` explicitly over authenticated overlay QUIC!
     if allow_remote_route && hub.session_stream.is_remote_target_agent(&req.agent_id) {
         let raw_json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
         return crate::ssh_persist::session_transport::remote_session_control(
             req.agent_id.trim(),
             raw_json,
+            caller.principal_id,
         )
         .await;
+    }
+
+    // For inbound remote QUIC calls targeting an existing session on THIS daemon, enforce
+    // session-owner principal authorization explicitly (`Board A N4`)!
+    if remote_ctx.is_some()
+        && let Some(entry) = crate::ssh_persist::lookup_session_entry_by_uuid(req.session_id)
+        && !entry.descriptor.principal.is_empty()
+        && entry.descriptor.principal != caller.principal_id
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "remote caller principal is not authorized to control this session",
+                "code": "remote_session_forbidden",
+            }),
+        );
     }
 
     let Ok(agent_oid) = req.agent_id.trim().parse::<meshharbor_id::ObjectId>() else {
@@ -2069,13 +2253,17 @@ async fn handle_local_session_control_inner(
         session_id: req.session_id,
         host_incarnation: req.host_incarnation,
     };
-    // Capture account epoch BEFORE awaiting any host IPC (`Board A F7`).
+    // Capture THIS target daemon's local account epoch BEFORE awaiting any host IPC (`Board A F7`).
     let captured_epoch = caller.account_epoch;
 
     if req.action.trim().eq_ignore_ascii_case("notify_policy") {
-        let policy = NotifyPolicy::Custom {
-            min_duration_secs: u64::from(req.notify_min_secs.unwrap_or(60)),
-            on_nonzero_exit: req.notify_on_nonzero.unwrap_or(true),
+        let policy = if req.notify_disabled == Some(true) {
+            NotifyPolicy::Never
+        } else {
+            NotifyPolicy::Custom {
+                min_duration_secs: u64::from(req.notify_min_secs.unwrap_or(60)),
+                on_nonzero_exit: req.notify_on_nonzero.unwrap_or(true),
+            }
         };
         return match crate::ssh_persist::update_session_notify_policy(session_key, policy).await {
             Ok(()) => {
@@ -2878,6 +3066,18 @@ fn handle_session_stream_upgrade(
         );
     }
     let accept_key = derive_accept_key(ws_key.unwrap().as_bytes());
+    // Optional explicit recipient handoff binding ID via query param or header (`Board A F14`).
+    let upgrade_handoff_binding_id = req
+        .uri()
+        .query()
+        .and_then(|q| parse_query_param(Some(q), "handoff_binding_id"))
+        .or_else(|| {
+            req.headers()
+                .get("x-meshharbor-handoff-binding-id")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+        })
+        .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
     let on_upgrade = hyper::upgrade::on(req);
     let stream_hub = Arc::clone(&hub.session_stream);
     tokio::spawn(async move {
@@ -2889,7 +3089,12 @@ fn handle_session_stream_upgrade(
                     None,
                 )
                 .await;
-                serve_local_session_stream(ws, stream_hub).await;
+                serve_local_session_stream_with_handoff_binding(
+                    ws,
+                    stream_hub,
+                    upgrade_handoff_binding_id,
+                )
+                .await;
             }
             Err(e) => {
                 tracing::debug!(%e, "local session stream websocket upgrade failed");
@@ -4015,6 +4220,7 @@ mod tests {
             host_incarnation,
             role: SessionStreamRole::Writer,
             initial_credit_bytes: 8,
+            handoff_binding_id: None,
         };
         let hello_frame = SessionStreamFrame::new(
             SessionStreamFrameKind::Hello,
@@ -4265,6 +4471,7 @@ mod tests {
             host_incarnation: live.key.host_incarnation,
             role: SessionStreamRole::Writer,
             initial_credit_bytes: 64 * 1024,
+            handoff_binding_id: None,
         };
         ws.send(Message::Binary(
             SessionStreamFrame::new(
@@ -4359,6 +4566,7 @@ mod tests {
             host_incarnation: live.key.host_incarnation,
             role: SessionStreamRole::Observer,
             initial_credit_bytes: 8,
+            handoff_binding_id: None,
         };
         ws2.send(Message::Binary(
             SessionStreamFrame::new(
@@ -4656,5 +4864,462 @@ mod tests {
             hub.session_stream
                 .record_local_writer_lease_if_epoch(next_epoch, sid, inc, lease)
         );
+    }
+
+    #[test]
+    fn remote_quic_caller_authz_enforces_tenant_principal_ssh_enabled_and_independent_epochs() {
+        use crate::ssh_persist::session_transport::RemoteQuicCallerContext;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        let tenant = meshharbor_id::ObjectId::new();
+        let other_tenant = meshharbor_id::ObjectId::new();
+        let peer_agent = meshharbor_id::ObjectId::new();
+
+        hub.session_stream.set_local_tenant_id(Some(tenant.to_hex()));
+        hub.session_stream.set_remote_ssh_enabled(true);
+        hub.sync_initial_account("local-target-owner");
+        // Advance target daemon's local epoch to 5 (completely independent of source daemon's epoch!).
+        let target_epoch = hub.on_account_transition("local-target-owner", "target_independent_bump");
+        assert!(target_epoch >= 2);
+
+        // 1. Cross-tenant peer MUST be rejected with 403 remote_tenant_mismatch (`Board A N4`)!
+        let cross_tenant = RemoteQuicCallerContext {
+            local_tenant_id: tenant,
+            peer_tenant_id: other_tenant,
+            peer_agent_id: peer_agent,
+            caller_principal_id: "remote-alice".into(),
+        };
+        let (st, body) = verify_remote_session_caller(&hub, &cross_tenant).unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "remote_tenant_mismatch");
+
+        // 2. Empty caller_principal_id MUST NEVER inherit destination's local active account!
+        let empty_principal = RemoteQuicCallerContext {
+            local_tenant_id: tenant,
+            peer_tenant_id: tenant,
+            peer_agent_id: peer_agent,
+            caller_principal_id: "   ".into(),
+        };
+        let (st, body) = verify_remote_session_caller(&hub, &empty_principal).unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "remote_principal_required");
+
+        // 3. Disabled remote SSH MUST be rejected with 403 remote_ssh_disabled!
+        hub.session_stream.set_remote_ssh_enabled(false);
+        let valid_ctx = RemoteQuicCallerContext {
+            local_tenant_id: tenant,
+            peer_tenant_id: tenant,
+            peer_agent_id: peer_agent,
+            caller_principal_id: "remote-alice".into(),
+        };
+        let (st, body) = verify_remote_session_caller(&hub, &valid_ctx).unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "remote_ssh_disabled");
+
+        // 4. Same-tenant authenticated remote principal succeeds using TARGET's independent epoch!
+        hub.session_stream.set_remote_ssh_enabled(true);
+        let resolved = verify_remote_session_caller(&hub, &valid_ctx).unwrap();
+        assert_eq!(resolved.principal_id, "remote-alice");
+        assert_eq!(resolved.account_epoch, target_epoch);
+    }
+
+    #[cfg(all(unix, feature = "ssh-server"))]
+    #[tokio::test]
+    async fn web_watch_outer_snapshot_barrier_ack_and_web_takeover_resume_lease_work_end_to_end() {
+        use base64::Engine as _;
+        use meshharbor_remote_control::signaling::ClientMsg;
+        use tunnel_core::localapi::session_stream::{
+            SessionStreamControl, SessionStreamFrame, SessionStreamFrameKind,
+            SnapshotBarrierPayload,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        let live = spawn_live_test_session_for_local_api(
+            dir.path(),
+            "/bin/sh -c 'echo SNAP_INIT_LINE; cat'",
+        )
+        .await;
+        // Let initial echo produce bytes so Watch receives a SnapshotBarrier.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        // Part A (`Board C #5`): Execute HTTP Steal to mint a writer lease, then open replacement
+        // E2EE browser bridge passing `resume_lease = Some((binding_id, writer_gen, binding_gen))`!
+        let steal_body = serde_json::to_vec(&serde_json::json!({
+            "agent_id": live.key.agent_id.to_hex(),
+            "session_id": live.key.session_id,
+            "host_incarnation": live.key.host_incarnation,
+            "action": "steal",
+        }))
+        .unwrap();
+        let (st_st, st_resp) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/control",
+            None,
+            &steal_body,
+        )
+        .await;
+        assert_eq!(st_st, StatusCode::OK, "{st_resp}");
+        let wg = st_resp["writer_gen"].as_u64().unwrap();
+        let bg = st_resp["binding_gen"].as_u64().unwrap();
+        let bid = Uuid::parse_str(st_resp["binding_id"].as_str().unwrap()).unwrap();
+
+        let attach_stream_id = Uuid::new_v4();
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<ClientMsg>(128);
+        let live_sid = live.key.session_id;
+        let attach_bridge = tokio::spawn(async move {
+            crate::ssh_persist::local_stream::run_remote_bridge_stream(
+                attach_stream_id,
+                live_sid,
+                "attach".into(),
+                "local".into(),
+                64 * 1024,
+                Some((bid, wg, bg)),
+                in_rx,
+                out_tx,
+                None,
+            )
+            .await;
+        });
+
+        let (cli_hs_st, cli_hs) =
+            crate::ssh_persist::e2ee::TestSessionStreamE2eeClient::begin_handshake().unwrap();
+        in_tx
+            .send(
+                SessionStreamFrame::cipher_handshake(1, attach_stream_id, &cli_hs)
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let agent_hs_msg = tokio::time::timeout(std::time::Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let agent_hs_frame = match agent_hs_msg {
+            ClientMsg::SshSessionStreamFrame { payload_b64, .. } => {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(payload_b64)
+                    .unwrap();
+                SessionStreamFrame::decode(&raw).unwrap()
+            }
+            other => panic!("expected agent CipherHandshake, got {other:?}"),
+        };
+        let mut attach_cipher =
+            crate::ssh_persist::e2ee::TestSessionStreamE2eeClient::complete_handshake(
+                cli_hs_st,
+                &agent_hs_frame.decode_cipher_handshake().unwrap(),
+                attach_stream_id,
+                live_sid,
+                "attach",
+            )
+            .unwrap();
+
+        let mut granted_lease: Option<(u64, u64, Uuid)> = None;
+        let mut got_input_ack = false;
+        let mut saw_echo = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !(got_input_ack && saw_echo) {
+            let Ok(Some(msg)) =
+                tokio::time::timeout(std::time::Duration::from_millis(400), out_rx.recv()).await
+            else {
+                continue;
+            };
+            if let ClientMsg::SshSessionStreamFrame { payload_b64, .. } = msg {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(payload_b64)
+                    .unwrap();
+                let outer = SessionStreamFrame::decode(&raw).unwrap();
+                if outer.kind == SessionStreamFrameKind::CipherPayload {
+                    let inner = attach_cipher.decrypt_agent_frame(&outer).unwrap();
+                    match inner.kind {
+                        SessionStreamFrameKind::Control => {
+                            if let Ok(SessionStreamControl::LeaseGrant {
+                                writer_gen,
+                                binding_gen,
+                                binding_id,
+                                ..
+                            }) = serde_json::from_slice::<SessionStreamControl>(&inner.payload)
+                            {
+                                assert_eq!(writer_gen, wg, "CommitReconnect must preserve writer_gen");
+                                assert!(binding_gen > bg, "CommitReconnect must advance binding_gen");
+                                granted_lease = Some((writer_gen, binding_gen, binding_id));
+                                // Send Resize + real PTY Input over E2EE!
+                                let resize_f = SessionStreamFrame::new(
+                                    SessionStreamFrameKind::Control,
+                                    1,
+                                    attach_stream_id,
+                                    inner.output_generation,
+                                    serde_json::to_vec(&SessionStreamControl::Resize {
+                                        writer_gen,
+                                        binding_gen,
+                                        binding_id,
+                                        resize_seq: 1,
+                                        cols: 100,
+                                        rows: 30,
+                                    })
+                                    .unwrap(),
+                                );
+                                in_tx
+                                    .send(
+                                        attach_cipher
+                                            .encrypt_client_frame(&resize_f, 1)
+                                            .unwrap()
+                                            .encode()
+                                            .unwrap(),
+                                    )
+                                    .await
+                                    .unwrap();
+                                let input_f = SessionStreamFrame::new(
+                                    SessionStreamFrameKind::Input,
+                                    1,
+                                    attach_stream_id,
+                                    inner.output_generation,
+                                    b"TAKEOVER_OK_TOKEN\n".to_vec(),
+                                );
+                                in_tx
+                                    .send(
+                                        attach_cipher
+                                            .encrypt_client_frame(&input_f, 1)
+                                            .unwrap()
+                                            .encode()
+                                            .unwrap(),
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        SessionStreamFrameKind::SnapshotBarrier => {
+                            let bp: SnapshotBarrierPayload =
+                                serde_json::from_slice(&inner.payload).unwrap();
+                            let ack = SessionStreamFrame::snapshot_barrier_ack(
+                                inner.account_epoch,
+                                attach_stream_id,
+                                inner.output_generation,
+                                bp.barrier_seq,
+                            );
+                            in_tx.send(ack.encode().unwrap()).await.unwrap();
+                        }
+                        SessionStreamFrameKind::InputAck => {
+                            got_input_ack = true;
+                        }
+                        SessionStreamFrameKind::Output => {
+                            let (_, bytes) = inner.decode_output().unwrap();
+                            if bytes
+                                .windows(b"TAKEOVER_OK_TOKEN".len())
+                                .any(|w| w == b"TAKEOVER_OK_TOKEN")
+                            {
+                                saw_echo = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(
+            granted_lease.is_some(),
+            "replacement browser socket with resume_lease must receive LeaseGrant"
+        );
+        assert!(got_input_ack, "replacement writer socket must commit PTY input");
+        assert!(saw_echo, "replacement writer socket must echo PTY input");
+
+        // Part B (`Board B #6`, `Board C #6`): Open Watch stream on same session, acknowledge
+        // encrypted SnapshotBarrier with OUTER unencrypted SnapshotBarrierAck, and verify live
+        // output resumes cleanly while decrypted Input stays rejected!
+        let watch_stream_id = Uuid::new_v4();
+        let (w_in_tx, w_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let (w_out_tx, mut w_out_rx) = tokio::sync::mpsc::channel::<ClientMsg>(128);
+        let watch_bridge = tokio::spawn(async move {
+            crate::ssh_persist::local_stream::run_remote_bridge_stream(
+                watch_stream_id,
+                live_sid,
+                "watch".into(),
+                "local".into(),
+                64 * 1024,
+                None,
+                w_in_rx,
+                w_out_tx,
+                None,
+            )
+            .await;
+        });
+        let (w_hs_st, w_hs) =
+            crate::ssh_persist::e2ee::TestSessionStreamE2eeClient::begin_handshake().unwrap();
+        w_in_tx
+            .send(
+                SessionStreamFrame::cipher_handshake(1, watch_stream_id, &w_hs)
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let w_agent_hs_msg =
+            tokio::time::timeout(std::time::Duration::from_secs(3), w_out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let w_agent_hs_frame = match w_agent_hs_msg {
+            ClientMsg::SshSessionStreamFrame { payload_b64, .. } => {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(payload_b64)
+                    .unwrap();
+                SessionStreamFrame::decode(&raw).unwrap()
+            }
+            other => panic!("expected Watch agent CipherHandshake, got {other:?}"),
+        };
+        let mut watch_cipher =
+            crate::ssh_persist::e2ee::TestSessionStreamE2eeClient::complete_handshake(
+                w_hs_st,
+                &w_agent_hs_frame.decode_cipher_handshake().unwrap(),
+                watch_stream_id,
+                live_sid,
+                "watch",
+            )
+            .unwrap();
+
+        let mut watch_saw_barrier = false;
+        let mut watch_saw_live = false;
+        let mut w_seen_kinds: Vec<String> = Vec::new();
+        let w_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+        while tokio::time::Instant::now() < w_deadline && !watch_saw_live {
+            let msg = match tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                w_out_rx.recv(),
+            )
+            .await
+            {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    panic!(
+                        "Watch outbound channel closed unexpectedly (seen={w_seen_kinds:?})"
+                    );
+                }
+                Err(_) => continue,
+            };
+            match msg {
+                ClientMsg::SshSessionStreamClosed { reason, .. } => {
+                    panic!("Watch stream closed unexpectedly before SnapshotBarrier: {reason} (seen={w_seen_kinds:?})");
+                }
+                ClientMsg::SshSessionStreamFrame { payload_b64, .. } => {
+                    let raw = base64::engine::general_purpose::STANDARD
+                        .decode(payload_b64)
+                        .unwrap();
+                    let outer = SessionStreamFrame::decode(&raw).unwrap();
+                    if outer.kind == SessionStreamFrameKind::CipherPayload {
+                        let inner = watch_cipher.decrypt_agent_frame(&outer).unwrap();
+                        w_seen_kinds.push(format!("{:?}", inner.kind));
+                        match inner.kind {
+                            SessionStreamFrameKind::SnapshotBarrier => {
+                                let bp: SnapshotBarrierPayload =
+                                    serde_json::from_slice(&inner.payload).unwrap();
+                                watch_saw_barrier = true;
+                                // Send OUTER unencrypted SnapshotBarrierAck!
+                                let ack = SessionStreamFrame::snapshot_barrier_ack(
+                                    inner.account_epoch,
+                                    watch_stream_id,
+                                    inner.output_generation,
+                                    bp.barrier_seq,
+                                );
+                                w_in_tx.send(ack.encode().unwrap()).await.unwrap();
+                                // Trigger fresh output via the active writer so Watch proves post-barrier flow!
+                                let ping_in = SessionStreamFrame::new(
+                                    SessionStreamFrameKind::Input,
+                                    1,
+                                    attach_stream_id,
+                                    1,
+                                    b"WATCH_LIVE_AFTER_ACK\n".to_vec(),
+                                );
+                                in_tx
+                                    .send(
+                                        attach_cipher
+                                            .encrypt_client_frame(&ping_in, 1)
+                                            .unwrap()
+                                            .encode()
+                                            .unwrap(),
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                            SessionStreamFrameKind::Output => {
+                                let (_, bytes) = inner.decode_output().unwrap();
+                                if bytes
+                                    .windows(b"WATCH_LIVE_AFTER_ACK".len())
+                                    .any(|w| w == b"WATCH_LIVE_AFTER_ACK")
+                                {
+                                    watch_saw_live = true;
+                                }
+                            }
+                            SessionStreamFrameKind::Error => {
+                                panic!(
+                                    "Watch stream received unexpected Error: {}",
+                                    String::from_utf8_lossy(&inner.payload)
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(watch_saw_barrier, "Watch stream must receive initial SnapshotBarrier");
+        assert!(
+            watch_saw_live,
+            "outer SnapshotBarrierAck must unblock Watch stream so live output continues"
+        );
+
+        // Verify decrypted Input on Watch mode is STILL rejected!
+        let bad_in = SessionStreamFrame::new(
+            SessionStreamFrameKind::Input,
+            1,
+            watch_stream_id,
+            1,
+            b"blocked\n".to_vec(),
+        );
+        w_in_tx
+            .send(
+                watch_cipher
+                    .encrypt_client_frame(&bad_in, 1)
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut saw_ro_err = false;
+        for _ in 0..10 {
+            let Ok(Some(msg)) =
+                tokio::time::timeout(std::time::Duration::from_millis(300), w_out_rx.recv()).await
+            else {
+                break;
+            };
+            if let ClientMsg::SshSessionStreamFrame { payload_b64, .. } = msg {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(payload_b64)
+                    .unwrap();
+                let outer = SessionStreamFrame::decode(&raw).unwrap();
+                if outer.kind == SessionStreamFrameKind::CipherPayload {
+                    let inner = watch_cipher.decrypt_agent_frame(&outer).unwrap();
+                    if inner.kind == SessionStreamFrameKind::Error
+                        && String::from_utf8_lossy(&inner.payload).contains("read-only")
+                    {
+                        saw_ro_err = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_ro_err, "Watch mode must strictly reject decrypted Input");
+
+        drop(w_in_tx);
+        drop(in_tx);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), watch_bridge).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), attach_bridge).await;
     }
 }

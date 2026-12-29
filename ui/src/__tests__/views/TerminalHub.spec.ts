@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import {
   IncrementalReplaySanitizer,
   sanitizeReplayOutput,
@@ -53,6 +54,7 @@ import {
 } from '@/api/terminal'
 import { toBase64Url } from '@/utils/extauth'
 import TerminalExecStudio from '@/components/terminal/TerminalExecStudio.vue'
+import TerminalHub from '@/views/terminal/TerminalHub.vue'
 
 const SAMPLE_SESSION: WebTerminalSession = {
   session_id: '7d1f2a10-4b88-4c11-9e12-100000000001',
@@ -1201,5 +1203,685 @@ describe('Web TerminalHub E2EE Stream Manager, Takeover Rebinding, DTOs, SSE & R
     expect(vm.commandText).toBe('')
     vm.submitRun()
     expect(wrapper.emitted('run-job')).toHaveLength(1)
+  })
+
+  it('Board C #5: takeover replacement socket appends resume_binding_id/resume_writer_gen/resume_binding_gen, fences input until LeaseGrant, then sends encrypted input & UUID resize', async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+    const deviceIdentity = await createMockAgentDeviceIdentity()
+
+    const pane = mgr.openOrFocusSession('tenant-takeover', SAMPLE_SESSION, {
+      role: 'observer',
+      connectLiveWs: true,
+      peerAuthKey: deviceIdentity.peerAuthKeyB64,
+    })
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    const wsWatch = FakeWebSocket.instances[0]!
+    expect(wsWatch.url).toContain('mode=watch')
+
+    const internalMap = (
+      mgr as unknown as {
+        internal: Map<
+          string,
+          {
+            term: { write: unknown }
+            fitAddon: { proposeDimensions: () => { cols: number; rows: number } }
+            state: typeof pane
+          }
+        >
+      }
+    ).internal
+    const internalEntry = internalMap.get(SAMPLE_SESSION.session_id)!
+    internalEntry.term.write = vi.fn((_data: Uint8Array | string, cb?: () => void) => cb?.())
+    internalEntry.state.visible = true
+    internalEntry.fitAddon.proposeDimensions = () => ({ cols: 148, rows: 42 })
+
+    // HTTP Handoff/Steal takeover returns new authoritative lease!
+    const grantedUuid = 'ab12cd34-5678-49ab-8cde-0123456789ef'
+    mgr.applyServerControlTransition('tenant-takeover', SAMPLE_SESSION, {
+      ok: true,
+      status: 'active',
+      role: 'writer',
+      writer_gen: 7,
+      binding_gen: 11,
+      binding_id: grantedUuid,
+    })
+
+    expect(wsWatch.closed).toBe(true)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    const wsTakeover = FakeWebSocket.instances[1]!
+    const parsedUrl = new URL(wsTakeover.url)
+    expect(parsedUrl.searchParams.get('mode')).toBe('attach')
+    expect(parsedUrl.searchParams.get('resume_binding_id')).toBe(grantedUuid)
+    expect(parsedUrl.searchParams.get('resume_writer_gen')).toBe('7')
+    expect(parsedUrl.searchParams.get('resume_binding_gen')).toBe('11')
+    expect(pane.grantedLease).toBeNull()
+
+    // Complete outer Ready -> CipherHandshake on replacement socket.
+    const takeoverStreamId = '22222222-3333-4444-8555-666666666601'
+    wsTakeover.emitBinary(
+      encodeMhssFrame(StreamFrameKind.Ready, 1, takeoverStreamId, 1, new Uint8Array(0)),
+    )
+    await vi.waitFor(() => expect(wsTakeover.sent.length).toBe(1))
+    const clientHello = JSON.parse(
+      new TextDecoder().decode(decodeMhssFrame(wsTakeover.sent[0]!)!.payload),
+    ) as CipherHandshakePayload
+    const agentSide = await completeAgentSideStreamHandshake({
+      clientHello,
+      streamId: takeoverStreamId,
+      sessionId: SAMPLE_SESSION.session_id,
+      mode: 'attach',
+      deviceIdentity,
+    })
+    wsTakeover.emitBinary(
+      encodeMhssFrame(
+        StreamFrameKind.CipherHandshake,
+        1,
+        takeoverStreamId,
+        0,
+        new TextEncoder().encode(JSON.stringify(agentSide.agentHandshake)),
+      ),
+    )
+    await vi.waitFor(() => expect(pane.e2eeReady).toBe(true))
+
+    // Keyboard input AND Resize MUST stay fenced until authoritative LeaseGrant arrives!
+    ;(mgr as unknown as { sendBinaryInput: (e: unknown, b: Uint8Array) => void }).sendBinaryInput(
+      internalEntry,
+      new TextEncoder().encode('echo bound-writer\n'),
+    )
+    const fakeEl = { clientWidth: 1100, clientHeight: 640 } as HTMLElement
+    expect(mgr.fitIfWriter(SAMPLE_SESSION.session_id, fakeEl)).toBe(true)
+    await new Promise((r) => setTimeout(r, 25))
+    expect(wsTakeover.sent).toHaveLength(1) // ONLY CipherHandshake; zero CipherPayload yet!
+
+    // Agent confirms transport binding via encrypted SessionStreamControl::LeaseGrant!
+    const leaseGrantInner = encodeMhssFrame(
+      StreamFrameKind.Control,
+      1,
+      takeoverStreamId,
+      1,
+      new TextEncoder().encode(
+        JSON.stringify({
+          op: 'lease_grant',
+          writer_gen: 7,
+          binding_gen: 11,
+          binding_id: grantedUuid,
+          confirmed_input_offset: 64,
+        }),
+      ),
+    )
+    const leaseCipher = await agentSide.encryptFromAgent(1n, leaseGrantInner)
+    wsTakeover.emitBinary(
+      encodeMhssFrame(StreamFrameKind.CipherPayload, 1, takeoverStreamId, 0, leaseCipher),
+    )
+
+    await vi.waitFor(() => {
+      expect(pane.grantedLease).toEqual({
+        writerGen: 7,
+        bindingGen: 11,
+        bindingId: grantedUuid,
+        confirmedInputOffset: 64,
+      })
+      expect(wsTakeover.sent.length).toBeGreaterThanOrEqual(3)
+    })
+
+    // Both encrypted Input and encrypted UUID Resize were flushed cleanly after LeaseGrant!
+    const outerInput = decodeMhssFrame(wsTakeover.sent[1]!)!
+    expect(outerInput.kind).toBe(StreamFrameKind.CipherPayload)
+    const decInput = await agentSide.decryptFromClient(outerInput.payload)
+    expect(decInput.inner.kind).toBe(StreamFrameKind.Input)
+    expect(new TextDecoder().decode(decInput.inner.payload)).toBe('echo bound-writer\n')
+
+    const outerResize = decodeMhssFrame(wsTakeover.sent[2]!)!
+    expect(outerResize.kind).toBe(StreamFrameKind.CipherPayload)
+    const decResize = await agentSide.decryptFromClient(outerResize.payload)
+    expect(decResize.inner.kind).toBe(StreamFrameKind.Control)
+    expect(JSON.parse(new TextDecoder().decode(decResize.inner.payload))).toEqual({
+      op: 'resize',
+      writer_gen: 7,
+      binding_gen: 11,
+      binding_id: grantedUuid,
+      resize_seq: 1,
+      cols: 148,
+      rows: 42,
+    })
+  })
+
+  it('Board C #6 + Board B #6: Watch stream sends SnapshotBarrierAck as outer non-plaintext frame (never CipherPayload) and receives subsequent live encrypted Output', async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+    const deviceIdentity = await createMockAgentDeviceIdentity()
+
+    const pane = mgr.openOrFocusSession('tenant-watch', SAMPLE_SESSION, {
+      role: 'observer',
+      connectLiveWs: true,
+      peerAuthKey: deviceIdentity.peerAuthKeyB64,
+    })
+    const wsWatch = FakeWebSocket.instances[0]!
+    expect(wsWatch.url).toContain('mode=watch')
+
+    const internalMap = (
+      mgr as unknown as {
+        internal: Map<string, { term: { write: unknown } }>
+      }
+    ).internal
+    const writePayloads: Array<Uint8Array | string> = []
+    internalMap.get(SAMPLE_SESSION.session_id)!.term.write = vi.fn(
+      (data: Uint8Array | string, cb?: () => void) => {
+        writePayloads.push(data)
+        cb?.()
+      },
+    )
+
+    const watchStreamId = '33333333-4444-4555-8666-777777777702'
+    wsWatch.emitBinary(encodeMhssFrame(StreamFrameKind.Ready, 1, watchStreamId, 1, new Uint8Array(0)))
+    await vi.waitFor(() => expect(wsWatch.sent.length).toBe(1))
+    const clientHello = JSON.parse(
+      new TextDecoder().decode(decodeMhssFrame(wsWatch.sent[0]!)!.payload),
+    ) as CipherHandshakePayload
+
+    const agentSide = await completeAgentSideStreamHandshake({
+      clientHello,
+      streamId: watchStreamId,
+      sessionId: SAMPLE_SESSION.session_id,
+      mode: 'watch',
+      deviceIdentity,
+    })
+    wsWatch.emitBinary(
+      encodeMhssFrame(
+        StreamFrameKind.CipherHandshake,
+        1,
+        watchStreamId,
+        0,
+        new TextEncoder().encode(JSON.stringify(agentSide.agentHandshake)),
+      ),
+    )
+    await vi.waitFor(() => expect(pane.e2eeReady).toBe(true))
+
+    // Agent sends encrypted SnapshotBarrier over Watch stream!
+    const barrierInner = encodeMhssFrame(
+      StreamFrameKind.SnapshotBarrier,
+      1,
+      watchStreamId,
+      2,
+      new TextEncoder().encode(
+        JSON.stringify({
+          barrier_seq: 99,
+          at_offset: 128,
+          resize_seq: 1,
+          cols: 120,
+          rows: 32,
+          degraded: false,
+          state_b64: btoa('watch-snapshot-screen\r\n'),
+          parser_carry_b64: '',
+        }),
+      ),
+    )
+    const barrierCipher = await agentSide.encryptFromAgent(1n, barrierInner)
+    wsWatch.emitBinary(
+      encodeMhssFrame(StreamFrameKind.CipherPayload, 1, watchStreamId, 0, barrierCipher),
+    )
+
+    await vi.waitFor(() => expect(wsWatch.sent.length).toBeGreaterThanOrEqual(2))
+
+    // Verify browser sent outer SnapshotBarrierAck (kind=9, 8-byte u64 barrier_seq=99), NOT CipherPayload!
+    const sentFrames = wsWatch.sent.map((raw) => decodeMhssFrame(raw)!)
+    expect(sentFrames.some((f) => f.kind === StreamFrameKind.CipherPayload)).toBe(false)
+    const ackFrame = sentFrames.find((f) => f.kind === StreamFrameKind.SnapshotBarrierAck)
+    expect(ackFrame).toBeDefined()
+    expect(ackFrame!.payload.byteLength).toBe(8)
+    const ackView = new DataView(
+      ackFrame!.payload.buffer,
+      ackFrame!.payload.byteOffset,
+      ackFrame!.payload.byteLength,
+    )
+    expect(ackView.getBigUint64(0, false)).toBe(99n)
+    expect(Number(ackFrame!.outputGeneration)).toBe(2)
+
+    // Subsequent live encrypted Output arrives cleanly after barrier clears!
+    const liveInner = encodeMhssFrame(
+      StreamFrameKind.Output,
+      1,
+      watchStreamId,
+      2,
+      concatBytes(u64Be(128n), new TextEncoder().encode('live-after-barrier\r\n')),
+    )
+    const liveCipher = await agentSide.encryptFromAgent(2n, liveInner)
+    wsWatch.emitBinary(encodeMhssFrame(StreamFrameKind.CipherPayload, 1, watchStreamId, 0, liveCipher))
+
+    await vi.waitFor(() => {
+      expect(writePayloads.some((p) => typeof p === 'string' && p.includes('live-after-barrier'))).toBe(
+        true,
+      )
+    })
+    expect(pane.connectionState).toBe('ready')
+    expect(wsWatch.sent.map((raw) => decodeMhssFrame(raw)!.kind)).not.toContain(
+      StreamFrameKind.CipherPayload,
+    )
+  })
+
+  it('Board C #2: strictly isolates exec output by attempt_id so Attempt A offset-0 output never contaminates Attempt B rerun', async () => {
+    const attemptAJob = adaptExecJobDetail({
+      job: {
+        job_id: 'job-rerun-iso',
+        execution_mode: 'shell_typed',
+        command_display: 'verify.sh',
+        created_at: '2026-12-29T16:00:00Z',
+        finished_at: '2026-12-29T16:00:02Z',
+      },
+      runs: [
+        {
+          run_id: 'run-1',
+          agent_id: 'agent-1',
+          agent_name: 'siat63',
+          active_attempt_id: 'att-a',
+          status: 'failed',
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-a',
+          run_id: 'run-1',
+          agent_id: 'agent-1',
+          attempt_no: 1,
+          exit_code: 1,
+        },
+      ],
+    })
+    const attemptBSnapshot = adaptExecJobDetail({
+      job: {
+        job_id: 'job-rerun-iso',
+        execution_mode: 'shell_typed',
+        command_display: 'verify.sh',
+        created_at: '2026-12-29T16:00:00Z',
+        finished_at: '2026-12-29T16:00:09Z',
+      },
+      runs: [
+        {
+          run_id: 'run-1',
+          agent_id: 'agent-1',
+          agent_name: 'siat63',
+          active_attempt_id: 'att-b',
+          status: 'succeeded',
+        },
+      ],
+      attempts: [
+        { attempt_id: 'att-a', run_id: 'run-1', agent_id: 'agent-1', attempt_no: 1, exit_code: 1 },
+        { attempt_id: 'att-b', run_id: 'run-1', agent_id: 'agent-1', attempt_no: 2, exit_code: 0 },
+      ],
+    })
+
+    // Seed Attempt A with offset-0 "old-fail\n"
+    let state = applyExecSseEventToJob(attemptAJob, {
+      event: 'output_chunk',
+      job_id: 'job-rerun-iso',
+      attempt_id: 'att-a',
+      agent_id: 'agent-1',
+      stream: 'stdout',
+      stream_offset: 0,
+      data_b64: btoa('old-fail\n'),
+      ts_ms: 1000,
+    })
+    expect(state.runs[0]!.chunks[0]!.text).toBe('old-fail\n')
+
+    // Rerun snapshot moves active_attempt_id -> att-b; Attempt A chunks MUST NOT carry over!
+    state = applyExecSseEventToJob(state, {
+      event: 'job_snapshot',
+      job_id: 'job-rerun-iso',
+      snapshot: attemptBSnapshot,
+    })
+    expect(state.runs[0]!.attempt_id).toBe('att-b')
+    expect(state.runs[0]!.chunks).toHaveLength(0)
+
+    // Production SSE replays Attempt A offset-0 ("old-fail") & run_status(failed), then Attempt B offset-0 ("new-pass")!
+    state = applyExecSseEventToJob(state, {
+      event: 'output_chunk',
+      job_id: 'job-rerun-iso',
+      attempt_id: 'att-a',
+      agent_id: 'agent-1',
+      stream: 'stdout',
+      stream_offset: 0,
+      data_b64: btoa('old-fail\n'),
+      ts_ms: 1000,
+    })
+    state = applyExecSseEventToJob(state, {
+      event: 'run_status',
+      job_id: 'job-rerun-iso',
+      attempt_id: 'att-a',
+      agent_id: 'agent-1',
+      status: 'failed',
+      exit_code: 1,
+    })
+    state = applyExecSseEventToJob(state, {
+      event: 'output_chunk',
+      job_id: 'job-rerun-iso',
+      attempt_id: 'att-b',
+      agent_id: 'agent-1',
+      stream: 'stdout',
+      stream_offset: 0,
+      data_b64: btoa('new-pass\n'),
+      ts_ms: 2000,
+    })
+
+    expect(state.runs[0]!.attempt_id).toBe('att-b')
+    expect(state.runs[0]!.status).toBe('succeeded')
+    expect(state.runs[0]!.exit_code).toBe(0)
+    expect(state.runs[0]!.chunks).toHaveLength(1)
+    expect(state.runs[0]!.chunks[0]!.text).toBe('new-pass\n')
+  })
+
+  it('Board C P2 #3 + #2: TerminalHub invalidates aborted mid-stream history hydration and re-hydrates full output on return without cross-attempt contamination', async () => {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    )
+    const makeJobDetail = (jobId: string, attId: string, cmd: string) => ({
+      job: {
+        job_id: jobId,
+        execution_mode: 'shell_typed',
+        command_display: cmd,
+        created_at: '2026-12-29T16:10:00Z',
+        finished_at: '2026-12-29T16:10:03Z',
+      },
+      runs: [
+        {
+          run_id: `run-${jobId}`,
+          agent_id: 'agent-1',
+          agent_name: 'siat63',
+          active_attempt_id: attId,
+          status: 'succeeded',
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: `${attId}-old`,
+          run_id: `run-${jobId}`,
+          agent_id: 'agent-1',
+          attempt_no: 1,
+          exit_code: 1,
+        },
+        {
+          attempt_id: attId,
+          run_id: `run-${jobId}`,
+          agent_id: 'agent-1',
+          attempt_no: 2,
+          exit_code: 0,
+        },
+      ],
+    })
+
+    const job1Detail = makeJobDetail('job-partial-1', 'att-1b', 'echo job-1')
+    const job2Detail = makeJobDetail('job-partial-2', 'att-2b', 'echo job-2')
+
+    let job1StreamCalls = 0
+    let job1FirstSignalAborted = false
+    const encoder = new TextEncoder()
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.includes('/ssh-directory/sessions')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ sessions: [] }),
+        } as unknown as Response
+      }
+      if (url.includes('/exec/snippets')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ snippets: [] }),
+        } as unknown as Response
+      }
+      if (url.endsWith('/exec/jobs?limit=50')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ jobs: [job1Detail, job2Detail] }),
+        } as unknown as Response
+      }
+      if (url.endsWith('/exec/jobs/job-partial-1')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => job1Detail,
+        } as unknown as Response
+      }
+      if (url.endsWith('/exec/jobs/job-partial-2')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => job2Detail,
+        } as unknown as Response
+      }
+      if (url.endsWith('/exec/jobs/job-partial-1/stream')) {
+        job1StreamCalls += 1
+        const callNum = job1StreamCalls
+        if (callNum === 1) {
+          init?.signal?.addEventListener('abort', () => {
+            job1FirstSignalAborted = true
+          })
+          // First stream emits Attempt A stale chunk + Attempt B chunk 1, then stays open (mid-stream)!
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const partial = [
+                `data: ${JSON.stringify({
+                  event: 'output_chunk',
+                  job_id: 'job-partial-1',
+                  attempt_id: 'att-1b-old',
+                  agent_id: 'agent-1',
+                  stream: 'stdout',
+                  stream_offset: 0,
+                  data_b64: btoa('old-fail\n'),
+                })}\n\n`,
+                `data: ${JSON.stringify({
+                  event: 'output_chunk',
+                  job_id: 'job-partial-1',
+                  attempt_id: 'att-1b',
+                  agent_id: 'agent-1',
+                  stream: 'stdout',
+                  stream_offset: 0,
+                  data_b64: btoa('new-pass-chunk-1\n'),
+                })}\n\n`,
+              ].join('')
+              controller.enqueue(encoder.encode(partial))
+            },
+          })
+          return { ok: true, status: 200, body: stream } as unknown as Response
+        }
+        // Second stream (after switching back!) emits full backlog: Attempt A old + chunk 1 + chunk 2 + job_finished!
+        const full = [
+          `data: ${JSON.stringify({
+            event: 'output_chunk',
+            job_id: 'job-partial-1',
+            attempt_id: 'att-1b-old',
+            agent_id: 'agent-1',
+            stream: 'stdout',
+            stream_offset: 0,
+            data_b64: btoa('old-fail\n'),
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            event: 'output_chunk',
+            job_id: 'job-partial-1',
+            attempt_id: 'att-1b',
+            agent_id: 'agent-1',
+            stream: 'stdout',
+            stream_offset: 0,
+            data_b64: btoa('new-pass-chunk-1\n'),
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            event: 'output_chunk',
+            job_id: 'job-partial-1',
+            attempt_id: 'att-1b',
+            agent_id: 'agent-1',
+            stream: 'stdout',
+            stream_offset: 17,
+            data_b64: btoa('new-pass-chunk-2\n'),
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            event: 'job_finished',
+            job_id: 'job-partial-1',
+            counts: { total: 1, succeeded: 1 },
+          })}\n\n`,
+        ].join('')
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(full))
+            controller.close()
+          },
+        })
+        return { ok: true, status: 200, body: stream } as unknown as Response
+      }
+      if (url.endsWith('/exec/jobs/job-partial-2/stream')) {
+        const body = [
+          `data: ${JSON.stringify({
+            event: 'output_chunk',
+            job_id: 'job-partial-2',
+            attempt_id: 'att-2b',
+            agent_id: 'agent-1',
+            stream: 'stdout',
+            stream_offset: 0,
+            data_b64: btoa('job-2-complete\n'),
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            event: 'job_finished',
+            job_id: 'job-partial-2',
+            counts: { total: 1, succeeded: 1 },
+          })}\n\n`,
+        ].join('')
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(body))
+            controller.close()
+          },
+        })
+        return { ok: true, status: 200, body: stream } as unknown as Response
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`)
+    }) as unknown as typeof globalThis.fetch
+
+    const vuetify = createVuetify({ components, directives })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/tenant/:tenantId/terminal', name: 'terminal', component: TerminalHub }],
+    })
+    await router.push('/tenant/t-hist/terminal?tab=exec')
+    await router.isReady()
+
+    const wrapper = mount(TerminalHub, {
+      global: {
+        plugins: [pinia, vuetify, router],
+        stubs: {
+          VNavigationDrawer: { template: '<div data-stub="drawer"><slot /></div>' },
+          VDialog: { template: '<div data-stub="dialog"><slot /></div>' },
+        },
+      },
+    })
+
+    // 1. Job 1 receives partial chunk 1 (and ignores Attempt A's "old-fail").
+    await vi.waitFor(() => {
+      expect(wrapper.text()).toContain('new-pass-chunk-1')
+    })
+    expect(wrapper.text()).not.toContain('old-fail')
+    expect(job1StreamCalls).toBe(1)
+
+    // 2. User switches away to Job 2 mid-stream -> aborts Job 1's SSE stream!
+    await wrapper.find('[data-testid="web-exec-history-item-job-partial-2"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(job1FirstSignalAborted).toBe(true)
+      expect(wrapper.text()).toContain('job-2-complete')
+    })
+
+    // 3. User switches back to Job 1 -> MUST re-hydrate completely and recover chunk 1 + chunk 2!
+    await wrapper.find('[data-testid="web-exec-history-item-job-partial-1"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(job1StreamCalls).toBe(2)
+      expect(wrapper.text()).toContain('new-pass-chunk-1')
+      expect(wrapper.text()).toContain('new-pass-chunk-2')
+    })
+    expect(wrapper.text()).not.toContain('old-fail')
+
+    // 4. Now that Job 1 finished cleanly (`job_finished`), switching away and back skips redundant replay!
+    await wrapper.find('[data-testid="web-exec-history-item-job-partial-2"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="web-exec-history-item-job-partial-1"]').trigger('click')
+    await flushPromises()
+    expect(job1StreamCalls).toBe(2)
+
+    wrapper.unmount()
+  })
+
+  it('Board B #5: searchDirectorySessions decrypts multiple agents using distinct per-agent request_id and explicit e2ee_context', async () => {
+    const idA = await createMockAgentDeviceIdentity()
+    const idB = await createMockAgentDeviceIdentity()
+    globalThis.fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        query: string
+        client_pub_b64: string
+        client_nonce_b64: string
+      }
+      const encA = await encryptOneShotFromAgent({
+        clientPubB64: body.client_pub_b64,
+        clientNonceB64: body.client_nonce_b64,
+        context: 'agent-req-alpha:search',
+        plaintextObj: {
+          hits: [{ session_id: 'sess-alpha', snippet: 'alpha-decrypted-hit', ts_ms: 1735460000100 }],
+        },
+        deviceIdentity: idA,
+      })
+      const encB = await encryptOneShotFromAgent({
+        clientPubB64: body.client_pub_b64,
+        clientNonceB64: body.client_nonce_b64,
+        context: 'agent-req-beta:search',
+        plaintextObj: {
+          hits: [{ session_id: 'sess-beta', snippet: 'beta-context-hit', ts_ms: 1735460000200 }],
+        },
+        deviceIdentity: idB,
+      })
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          query: body.query,
+          tier_one_hits: [],
+          encrypted_agent_hits: [
+            {
+              request_id: 'agent-req-alpha',
+              agent_id: 'agent-alpha',
+              device_name: 'gpu-alpha',
+              ...encA,
+            },
+            {
+              request_id: 'ignored-when-ctx-present',
+              e2ee_context: 'agent-req-beta:search',
+              agent_id: 'agent-beta',
+              device_name: 'gpu-beta',
+              ...encB,
+            },
+          ],
+          coverage: { searched: ['agent-alpha', 'agent-beta'], offline: [], timed_out: [], truncated: [] },
+        }),
+      } as unknown as Response
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await searchDirectorySessions('t-search', 'gpu', {
+      peerAuthKeysByAgent: {
+        'agent-alpha': idA.peerAuthKeyB64,
+        'agent-beta': idB.peerAuthKeyB64,
+      },
+    })
+    expect(res.hits).toHaveLength(2)
+    expect(res.hits.find((h) => h.session_id === 'sess-alpha')?.line_excerpt).toBe('alpha-decrypted-hit')
+    expect(res.hits.find((h) => h.session_id === 'sess-beta')?.line_excerpt).toBe('beta-context-hit')
   })
 })

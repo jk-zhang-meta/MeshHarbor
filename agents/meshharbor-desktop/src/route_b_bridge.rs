@@ -2714,37 +2714,81 @@ pub(crate) fn mark_daemon_account_transition_required(target_epoch: u64) {
     DAEMON_TRANSITION_REQUIRED_EPOCH.fetch_max(target_epoch, Ordering::AcqRel);
 }
 
+/// Pure watermark advancement coordinator for daemon account-epoch transition sync:
+/// advances `synced_epoch` ONLY after `dispatch` returns a validated success (`Ok` and
+/// not `ok: false`). Transient failures leave `synced_epoch` untouched so the next
+/// caller retries cleanly and keeps new wire context unavailable until synced (Board C P2 #2).
+async fn sync_daemon_transition_watermark_with<F, Fut>(
+    required_epoch: &AtomicU64,
+    synced_epoch: &AtomicU64,
+    lock: &tokio::sync::Mutex<()>,
+    target_epoch: u64,
+    dispatch: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    required_epoch.fetch_max(target_epoch, Ordering::AcqRel);
+    let _guard = lock.lock().await;
+    let required = required_epoch.load(Ordering::Acquire).max(target_epoch);
+    if synced_epoch.load(Ordering::Acquire) >= required {
+        return Ok(());
+    }
+    let resp = dispatch().await?;
+    if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let detail = resp
+            .get("message")
+            .or_else(|| resp.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Local daemon rejected account-epoch transition");
+        return Err(detail.to_string());
+    }
+    synced_epoch.fetch_max(required, Ordering::AcqRel);
+    Ok(())
+}
+
 /// Serialize and `await` local daemon account-transition synchronization strictly
 /// BEFORE advancing/exposing a new `desktop_auth_epoch` so a delayed transition
-/// request can NEVER race and close a newly opened stream (Board C P2 #7).
-pub(crate) async fn sync_local_daemon_account_transition(target_epoch: u64, reason: &'static str) {
-    DAEMON_TRANSITION_REQUIRED_EPOCH.fetch_max(target_epoch, Ordering::AcqRel);
-    let _guard = DAEMON_ACCOUNT_TRANSITION_LOCK.lock().await;
-    let required = DAEMON_TRANSITION_REQUIRED_EPOCH
-        .load(Ordering::Acquire)
-        .max(target_epoch);
-    if DAEMON_TRANSITION_SYNCED_EPOCH.load(Ordering::Acquire) >= required {
-        return;
-    }
-    let body = json!({ "principal_id": "", "reason": reason });
-    let _ = try_local_daemon_http(
-        reqwest::Method::POST,
-        "/api/local/session/account-epoch/transition",
-        Some(&body),
+/// request can NEVER race and close a newly opened stream (Board C P2 #2).
+///
+/// Advances `DAEMON_TRANSITION_SYNCED_EPOCH` ONLY after validated success; on
+/// transient failure returns `Err(...)` without advancing the watermark so subsequent
+/// callers retry cleanly and keep new wire context unavailable until synced.
+pub(crate) async fn sync_local_daemon_account_transition(
+    target_epoch: u64,
+    reason: &'static str,
+) -> Result<(), String> {
+    sync_daemon_transition_watermark_with(
+        &DAEMON_TRANSITION_REQUIRED_EPOCH,
+        &DAEMON_TRANSITION_SYNCED_EPOCH,
+        &DAEMON_ACCOUNT_TRANSITION_LOCK,
+        target_epoch,
+        || async move {
+            let body = json!({ "principal_id": "", "reason": reason });
+            daemon_local_http_strict(
+                reqwest::Method::POST,
+                "/api/local/session/account-epoch/transition",
+                Some(&body),
+                5,
+            )
+            .await
+        },
     )
-    .await;
-    DAEMON_TRANSITION_SYNCED_EPOCH.fetch_max(required, Ordering::AcqRel);
+    .await
 }
 
 /// Drain any pending daemon account-transition synchronization synchronously
 /// under `DAEMON_ACCOUNT_TRANSITION_LOCK` before reading or exposing wire auth
-/// context (`cmd_terminal_wire_auth_context`, open/control/stream, Board C P2 #7).
-pub(crate) async fn ensure_daemon_account_transition_synced(reason: &'static str) {
+/// context (`cmd_terminal_wire_auth_context`, open/control/stream, Board C P2 #2).
+pub(crate) async fn ensure_daemon_account_transition_synced(
+    reason: &'static str,
+) -> Result<(), String> {
     let required = DAEMON_TRANSITION_REQUIRED_EPOCH.load(Ordering::Acquire);
     if DAEMON_TRANSITION_SYNCED_EPOCH.load(Ordering::Acquire) >= required {
-        return;
+        return Ok(());
     }
-    sync_local_daemon_account_transition(required, reason).await;
+    sync_local_daemon_account_transition(required, reason).await
 }
 
 /// Pure decision helper verifying whether a macOS remote clipboard history item
@@ -4632,5 +4676,82 @@ mod tests {
             std::os::unix::fs::symlink(&exe_path, &link_path).unwrap();
             assert!(validate_picked_game_executable_file(&link_path, true).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn account_transition_watermark_does_not_advance_on_failure_and_recovers_on_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let required = AtomicU64::new(1);
+        let synced = AtomicU64::new(1);
+        let lock = tokio::sync::Mutex::new(());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Transient daemon transport failure MUST return Err and NOT advance synced watermark!
+        let calls_1 = Arc::clone(&calls);
+        let err1 = sync_daemon_transition_watermark_with(
+            &required,
+            &synced,
+            &lock,
+            2,
+            || async move {
+                calls_1.fetch_add(1, Ordering::SeqCst);
+                Err("Local MeshHarbor daemon unreachable".to_string())
+            },
+        )
+        .await
+        .expect_err("transient daemon failure must propagate error");
+        assert!(err1.contains("unreachable"));
+        assert_eq!(required.load(Ordering::Acquire), 2);
+        assert_eq!(
+            synced.load(Ordering::Acquire),
+            1,
+            "synced watermark MUST NOT advance after transport error"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Explicit `ok: false` reply MUST ALSO return Err and NOT advance synced watermark!
+        let calls_2 = Arc::clone(&calls);
+        let err2 = sync_daemon_transition_watermark_with(
+            &required,
+            &synced,
+            &lock,
+            2,
+            || async move {
+                calls_2.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": false, "error": "daemon busy" }))
+            },
+        )
+        .await
+        .expect_err("rejected transition must propagate error");
+        assert!(err2.contains("daemon busy"));
+        assert_eq!(
+            synced.load(Ordering::Acquire),
+            1,
+            "synced watermark MUST NOT advance after ok:false rejection"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 3. Successful retry advances synced watermark to 2!
+        let calls_3 = Arc::clone(&calls);
+        sync_daemon_transition_watermark_with(&required, &synced, &lock, 2, || async move {
+            calls_3.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true, "account_epoch": 2 }))
+        })
+        .await
+        .expect("retry after daemon recovery must succeed");
+        assert_eq!(synced.load(Ordering::Acquire), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 4. Subsequent check for already-synced epoch fast-paths without re-invoking dispatch!
+        let calls_4 = Arc::clone(&calls);
+        sync_daemon_transition_watermark_with(&required, &synced, &lock, 2, || async move {
+            calls_4.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

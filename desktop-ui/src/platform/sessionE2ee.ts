@@ -25,6 +25,7 @@ export interface EphemeralE2eeKeypair {
 
 export interface OneShotEncryptedEnvelope {
   request_id?: string
+  e2ee_context?: string | null
   agent_pub_b64: string
   agent_nonce_b64: string
   peer_auth_sig_b64?: string | null
@@ -118,24 +119,43 @@ export async function generateEphemeralE2eeKeypair(): Promise<EphemeralE2eeKeypa
 
 export function extractOneShotEnvelope(raw: unknown): OneShotEncryptedEnvelope | null {
   if (!raw || typeof raw !== 'object') return null
-  const rec = raw as Record<string, unknown>
-  if (
-    typeof rec.agent_pub_b64 !== 'string' ||
-    !rec.agent_pub_b64.trim() ||
-    typeof rec.agent_nonce_b64 !== 'string' ||
-    !rec.agent_nonce_b64.trim() ||
-    typeof rec.ciphertext_b64 !== 'string' ||
-    !rec.ciphertext_b64.trim()
-  ) {
-    return null
+  const outer = raw as Record<string, unknown>
+  const candidates: Record<string, unknown>[] = [outer]
+  if (outer.encrypted && typeof outer.encrypted === 'object' && !Array.isArray(outer.encrypted)) {
+    candidates.push(outer.encrypted as Record<string, unknown>)
   }
-  return {
-    request_id: typeof rec.request_id === 'string' ? rec.request_id : undefined,
-    agent_pub_b64: rec.agent_pub_b64,
-    agent_nonce_b64: rec.agent_nonce_b64,
-    peer_auth_sig_b64: typeof rec.peer_auth_sig_b64 === 'string' ? rec.peer_auth_sig_b64 : null,
-    ciphertext_b64: rec.ciphertext_b64,
+  if (outer.envelope && typeof outer.envelope === 'object' && !Array.isArray(outer.envelope)) {
+    candidates.push(outer.envelope as Record<string, unknown>)
   }
+  for (const rec of candidates) {
+    if (
+      typeof rec.agent_pub_b64 !== 'string' ||
+      !rec.agent_pub_b64.trim() ||
+      typeof rec.agent_nonce_b64 !== 'string' ||
+      !rec.agent_nonce_b64.trim() ||
+      typeof rec.ciphertext_b64 !== 'string' ||
+      !rec.ciphertext_b64.trim()
+    ) {
+      continue
+    }
+    const reqId =
+      (typeof rec.request_id === 'string' && rec.request_id.trim()) ||
+      (typeof outer.request_id === 'string' && outer.request_id.trim()) ||
+      undefined
+    const ctx =
+      (typeof rec.e2ee_context === 'string' && rec.e2ee_context.trim()) ||
+      (typeof outer.e2ee_context === 'string' && outer.e2ee_context.trim()) ||
+      null
+    return {
+      request_id: reqId,
+      e2ee_context: ctx,
+      agent_pub_b64: rec.agent_pub_b64,
+      agent_nonce_b64: rec.agent_nonce_b64,
+      peer_auth_sig_b64: typeof rec.peer_auth_sig_b64 === 'string' ? rec.peer_auth_sig_b64 : null,
+      ciphertext_b64: rec.ciphertext_b64,
+    }
+  }
+  return null
 }
 
 export async function decryptOneShotRecordingJson<T = Record<string, unknown>>(args: {

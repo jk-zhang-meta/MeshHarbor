@@ -22,6 +22,11 @@ import {
   type SshSessionSummary,
 } from '@/platform'
 import { mockDesktopApi } from '@/platform/mockAdapter'
+import {
+  RECORDING_E2EE_HANDSHAKE_LABEL,
+  RECORDING_E2EE_INFO_PREFIX,
+  RECORDING_E2EE_NONCE_PREFIX,
+} from '@/platform/sessionE2ee'
 import { I18nProvider } from '@/lib/i18n'
 import { ToastProvider } from '@/design-system'
 import { ClipboardPage } from '@/features/clipboard/ClipboardPage'
@@ -797,5 +802,394 @@ describe('Board C Desktop Remediation Regressions', () => {
     const errBanner = await screen.findByTestId('new-session-error-banner')
     expect(errBanner.textContent).toContain('remote_target_unsupported')
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
+  })
+
+  it('Board C #2: isolates historical exec output strictly by attempt_id so Attempt A offset-0 output never contaminates or drops Attempt B rerun output', async () => {
+    const attemptAJob = adaptExecJobDetail({
+      job: {
+        job_id: 'job-attempt-boundary',
+        execution_mode: 'shell_typed',
+        command_display: 'deploy-check.sh',
+        created_at: '2026-12-29T16:00:00Z',
+        finished_at: '2026-12-29T16:00:02Z',
+      },
+      runs: [
+        {
+          run_id: 'run-1',
+          agent_id: 'agent-shared-1',
+          agent_name: 'gpu-01',
+          active_attempt_id: 'att-a',
+          status: 'failed',
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-a',
+          run_id: 'run-1',
+          agent_id: 'agent-shared-1',
+          attempt_no: 1,
+          exit_code: 1,
+          started_at: '2026-12-29T16:00:00Z',
+          finished_at: '2026-12-29T16:00:02Z',
+        },
+      ],
+    })
+
+    const attemptBDetailPayload = {
+      job: {
+        job_id: 'job-attempt-boundary',
+        execution_mode: 'shell_typed',
+        command_display: 'deploy-check.sh',
+        created_at: '2026-12-29T16:00:00Z',
+        finished_at: '2026-12-29T16:00:08Z',
+      },
+      runs: [
+        {
+          run_id: 'run-1',
+          agent_id: 'agent-shared-1',
+          agent_name: 'gpu-01',
+          active_attempt_id: 'att-b',
+          status: 'succeeded',
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-a',
+          run_id: 'run-1',
+          agent_id: 'agent-shared-1',
+          attempt_no: 1,
+          exit_code: 1,
+          started_at: '2026-12-29T16:00:00Z',
+          finished_at: '2026-12-29T16:00:02Z',
+        },
+        {
+          attempt_id: 'att-b',
+          run_id: 'run-1',
+          agent_id: 'agent-shared-1',
+          attempt_no: 2,
+          exit_code: 0,
+          started_at: '2026-12-29T16:00:05Z',
+          finished_at: '2026-12-29T16:00:08Z',
+        },
+      ],
+    }
+    const attemptBJob = adaptExecJobDetail(attemptBDetailPayload)
+
+    // 1. Direct adapter test: Attempt A already cached at offset 0 -> SSE replays
+    //    job_snapshot(active=att-b), then Attempt A offset 0 ("old-fail"),
+    //    Attempt A run_status(failed), and Attempt B offset 0 ("new-pass")!
+    const withOldCached = mergeExecSseEventsIntoJob(attemptAJob, [
+      {
+        event: 'output_chunk',
+        job_id: 'job-attempt-boundary',
+        attempt_id: 'att-a',
+        agent_id: 'agent-shared-1',
+        stream: 'stdout',
+        stream_offset: 0,
+        data_b64: btoa('old-fail\n'),
+        ts_ms: 1000,
+      },
+    ])
+    expect(withOldCached.runs[0]!.chunks[0]!.text).toBe('old-fail\n')
+
+    const mergedAfterRerun = mergeExecSseEventsIntoJob(withOldCached, [
+      {
+        event: 'job_snapshot',
+        ...attemptBDetailPayload,
+      },
+      {
+        event: 'output_chunk',
+        job_id: 'job-attempt-boundary',
+        attempt_id: 'att-a',
+        agent_id: 'agent-shared-1',
+        stream: 'stdout',
+        stream_offset: 0,
+        data_b64: btoa('old-fail\n'),
+        ts_ms: 1000,
+      },
+      {
+        event: 'run_status',
+        job_id: 'job-attempt-boundary',
+        attempt_id: 'att-a',
+        agent_id: 'agent-shared-1',
+        status: 'failed',
+        exit_code: 1,
+      },
+      {
+        event: 'output_chunk',
+        job_id: 'job-attempt-boundary',
+        attempt_id: 'att-b',
+        agent_id: 'agent-shared-1',
+        stream: 'stdout',
+        stream_offset: 0,
+        data_b64: btoa('new-pass\n'),
+        ts_ms: 2000,
+      },
+      {
+        event: 'job_finished',
+        job_id: 'job-attempt-boundary',
+        counts: { total: 1, succeeded: 1 },
+      },
+    ])
+    expect(mergedAfterRerun.runs[0]!.attempt_id).toBe('att-b')
+    expect(mergedAfterRerun.runs[0]!.status).toBe('succeeded')
+    expect(mergedAfterRerun.runs[0]!.exit_code).toBe(0)
+    expect(mergedAfterRerun.runs[0]!.chunks).toHaveLength(1)
+    expect(mergedAfterRerun.runs[0]!.chunks[0]!.text).toBe('new-pass\n')
+
+    // 2. End-to-end TerminalPage UI rerun flow: viewing Attempt A ("old-fail"),
+    //    then clicking Re-run Failed -> Attempt B ("new-pass") on same agent_id!
+    let reran = false
+    vi.spyOn(mockDesktopApi.terminal, 'listExecJobs').mockImplementation(async () => [
+      reran ? attemptBJob : attemptAJob,
+    ])
+    vi.spyOn(mockDesktopApi.terminal, 'getExecJobDetail').mockImplementation(async () =>
+      reran ? attemptBJob : attemptAJob,
+    )
+    vi.spyOn(mockDesktopApi.terminal, 'getExecJobOutput').mockImplementation(async () =>
+      reran
+        ? [
+            {
+              event: 'output_chunk',
+              job_id: 'job-attempt-boundary',
+              attempt_id: 'att-a',
+              agent_id: 'agent-shared-1',
+              stream: 'stdout',
+              stream_offset: 0,
+              data_b64: btoa('old-fail\n'),
+              ts_ms: 1000,
+            },
+            {
+              event: 'output_chunk',
+              job_id: 'job-attempt-boundary',
+              attempt_id: 'att-b',
+              agent_id: 'agent-shared-1',
+              stream: 'stdout',
+              stream_offset: 0,
+              data_b64: btoa('new-pass\n'),
+              ts_ms: 2000,
+            },
+          ]
+        : [
+            {
+              event: 'output_chunk',
+              job_id: 'job-attempt-boundary',
+              attempt_id: 'att-a',
+              agent_id: 'agent-shared-1',
+              stream: 'stdout',
+              stream_offset: 0,
+              data_b64: btoa('old-fail\n'),
+              ts_ms: 1000,
+            },
+          ],
+    )
+    vi.spyOn(mockDesktopApi.terminal, 'rerunExecJob').mockImplementation(async () => {
+      reran = true
+      return attemptBJob
+    })
+
+    window.location.hash = '#/terminal?tab=exec'
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nProvider>
+          <ToastProvider>
+            <RouterProvider>
+              <TerminalPage />
+            </RouterProvider>
+          </ToastProvider>
+        </I18nProvider>
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() =>
+      expect(screen.getByTestId('exec-output-viewer').textContent).toContain('old-fail'),
+    )
+
+    fireEvent.click(screen.getByTestId('btn-rerun-failed'))
+
+    await waitFor(() => {
+      const text = screen.getByTestId('exec-output-viewer').textContent ?? ''
+      expect(text).toContain('new-pass')
+      expect(text).not.toContain('old-fail')
+    })
+  })
+
+  it('Board B #5: Tauri searchSessions decrypts encrypted_agent_hits using per-agent request_id and optional e2ee_context', async () => {
+    const concatBytes = (...parts: Uint8Array[]): Uint8Array<ArrayBuffer> => {
+      const total = parts.reduce((sum, p) => sum + p.byteLength, 0)
+      const out = new Uint8Array(total)
+      let off = 0
+      for (const p of parts) {
+        out.set(p, off)
+        off += p.byteLength
+      }
+      return out
+    }
+    const toB64 = (bytes: Uint8Array) => {
+      let bin = ''
+      for (let i = 0; i < bytes.byteLength; i += 1) bin += String.fromCharCode(bytes[i]!)
+      return btoa(bin)
+    }
+    const fromB64 = (b64: string) => {
+      const bin = atob(b64)
+      const out = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i)
+      return out
+    }
+    const toB64Url = (bytes: Uint8Array) =>
+      toB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+
+    const encryptForAgent = async (args: {
+      clientPubB64: string
+      clientNonceB64: string
+      context: string
+      hits: unknown[]
+    }) => {
+      const devId = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, [
+        'sign',
+        'verify',
+      ])) as CryptoKeyPair
+      const devPubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', devId.publicKey))
+      const agentPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, [
+        'deriveBits',
+      ])) as CryptoKeyPair
+      const agentPubBytes = new Uint8Array(await crypto.subtle.exportKey('raw', agentPair.publicKey))
+      const agentNonceBytes = new Uint8Array(16)
+      crypto.getRandomValues(agentNonceBytes)
+      const clientPubBytes = fromB64(args.clientPubB64)
+      const clientNonceBytes = fromB64(args.clientNonceB64)
+      const clientPubKey = await crypto.subtle.importKey(
+        'raw',
+        clientPubBytes,
+        { name: 'ECDH', namedCurve: 'P-256' },
+        false,
+        [],
+      )
+      const sharedBits = new Uint8Array(
+        await crypto.subtle.deriveBits({ name: 'ECDH', public: clientPubKey }, agentPair.privateKey, 256),
+      )
+      const hkdfKey = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey'])
+      const salt = concatBytes(clientNonceBytes, agentNonceBytes)
+      const info = concatBytes(RECORDING_E2EE_INFO_PREFIX, new TextEncoder().encode(args.context))
+      const key = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt, info },
+        hkdfKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt'],
+      )
+      const seq1 = new Uint8Array(8)
+      new DataView(seq1.buffer).setBigUint64(0, 1n, false)
+      const nonce = concatBytes(RECORDING_E2EE_NONCE_PREFIX, seq1)
+      const ct = new Uint8Array(
+        await crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv: nonce, additionalData: info, tagLength: 128 },
+          key,
+          new TextEncoder().encode(JSON.stringify({ hits: args.hits })),
+        ),
+      )
+      const transcript = concatBytes(
+        RECORDING_E2EE_HANDSHAKE_LABEL,
+        new TextEncoder().encode(args.context),
+        clientPubBytes,
+        agentPubBytes,
+        clientNonceBytes,
+        agentNonceBytes,
+      )
+      const sigRaw = new Uint8Array(
+        await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, devId.privateKey, transcript),
+      )
+      return {
+        peer_auth_key: toB64(devPubRaw),
+        agent_pub_b64: toB64(agentPubBytes),
+        agent_nonce_b64: toB64(agentNonceBytes),
+        peer_auth_sig_b64: toB64Url(sigRaw),
+        ciphertext_b64: toB64(ct),
+      }
+    }
+
+    const mockInvoke = vi.fn(async (cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd !== 'cmd_ssh_sessions_search') return {}
+      const payload = args.payload as {
+        query: string
+        include_recordings: boolean
+        client_pub_b64: string
+        client_nonce_b64: string
+      }
+      expect(payload.include_recordings).toBe(true)
+      const encA = await encryptForAgent({
+        clientPubB64: payload.client_pub_b64,
+        clientNonceB64: payload.client_nonce_b64,
+        context: 'req-node-a:search',
+        hits: [
+          {
+            session_id: 'sess-a',
+            snippet: 'node-a-nvidia-smi-match',
+            ts_ms: 1735460000100,
+          },
+        ],
+      })
+      const encB = await encryptForAgent({
+        clientPubB64: payload.client_pub_b64,
+        clientNonceB64: payload.client_nonce_b64,
+        context: 'req-node-b:search',
+        hits: [
+          {
+            session_id: 'sess-b',
+            snippet: 'node-b-explicit-context-match',
+            ts_ms: 1735460000200,
+          },
+        ],
+      })
+      return {
+        query: payload.query,
+        tier_one_hits: [
+          {
+            session_id: 'sess-meta',
+            device_name: 'meta-host',
+            command_text: 'nvidia-smi -L',
+            ts_ms: 1735460000000,
+          },
+        ],
+        encrypted_agent_hits: [
+          {
+            request_id: 'req-node-a',
+            agent_id: 'agent-a',
+            device_name: 'gpu-node-a',
+            ...encA,
+          },
+          {
+            request_id: 'req-ignored-by-ctx',
+            e2ee_context: 'req-node-b:search',
+            agent_id: 'agent-b',
+            device_name: 'gpu-node-b',
+            ...encB,
+          },
+        ],
+        coverage: { searched: ['agent-a', 'agent-b'], offline: [], timed_out: [], truncated: [] },
+      }
+    })
+
+    const origTauri = (window as unknown as { __TAURI__?: unknown }).__TAURI__
+    ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke: mockInvoke },
+    }
+    try {
+      const res = await desktopApi.terminal.searchSessions('nvidia-smi', 'tenant-1')
+      expect(res.hits).toHaveLength(3)
+      const hitA = res.hits.find((h) => h.session_id === 'sess-a')
+      const hitB = res.hits.find((h) => h.session_id === 'sess-b')
+      const hitMeta = res.hits.find((h) => h.session_id === 'sess-meta')
+      expect(hitA?.tier).toBe('recording')
+      expect(hitA?.device_name).toBe('gpu-node-a')
+      expect(hitA?.line_excerpt).toContain('node-a-nvidia-smi-match')
+      expect(hitB?.tier).toBe('recording')
+      expect(hitB?.device_name).toBe('gpu-node-b')
+      expect(hitB?.line_excerpt).toContain('node-b-explicit-context-match')
+      expect(hitMeta?.tier).toBe('metadata')
+    } finally {
+      ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = origTauri
+    }
   })
 })

@@ -68,31 +68,52 @@ function classifyRemoteTargetError(
   return { code: null, detail }
 }
 
-function mergeHydratedJob(base: ExecJobView, hydrated?: ExecJobView): ExecJobView {
-  if (!hydrated) return base
-  const byAttempt = new Map(hydrated.runs.map((r) => [r.attempt_id, r]))
-  const byAgent = new Map(hydrated.runs.map((r) => [r.agent_id, r]))
-  const mergedRuns = (hydrated.runs.length > 0 ? hydrated.runs : base.runs).map((run) => {
-    const baseMatch = base.runs.find(
-      (b) => b.attempt_id === run.attempt_id || b.agent_id === run.agent_id,
-    )
-    const hydMatch = byAttempt.get(run.attempt_id) ?? byAgent.get(run.agent_id)
-    const combined = [...(baseMatch?.chunks ?? [])]
-    for (const c of hydMatch?.chunks ?? []) {
+interface HydratedExecJobEntry {
+  job: ExecJobView
+  listSeq: number
+}
+
+/**
+ * Merge a primary (more authoritative) job view with a secondary (cached/prior)
+ * view while strictly preserving execution-attempt boundaries: chunks from an
+ * older `attempt_id` NEVER bleed into a newer `attempt_id` on the same `agent_id`.
+ */
+function mergeHydratedJob(primary: ExecJobView, secondary?: ExecJobView): ExecJobView {
+  if (!secondary) return primary
+  const primaryRuns = primary.runs.length > 0 ? primary.runs : secondary.runs
+  const secByAttempt = new Map<string, ExecJobView['runs'][number]>()
+  const secByAgentWithoutAttempt = new Map<string, ExecJobView['runs'][number]>()
+  for (const r of secondary.runs) {
+    const attId = r.attempt_id.trim()
+    if (attId) {
+      secByAttempt.set(attId, r)
+    } else if (r.agent_id) {
+      secByAgentWithoutAttempt.set(r.agent_id, r)
+    }
+  }
+  const mergedRuns = primaryRuns.map((run) => {
+    const attId = run.attempt_id.trim()
+    const secMatch = attId
+      ? secByAttempt.get(attId)
+      : secByAgentWithoutAttempt.get(run.agent_id)
+    if (!secMatch || secMatch.chunks.length === 0) {
+      return run
+    }
+    const combined = [...run.chunks]
+    for (const c of secMatch.chunks) {
       if (!combined.some((x) => x.stream === c.stream && x.stream_offset === c.stream_offset)) {
         combined.push(c)
       }
     }
     combined.sort((a, b) => a.stream_offset - b.stream_offset || a.ts_ms - b.ts_ms)
     return {
-      ...(baseMatch ?? run),
-      ...(hydMatch ?? run),
+      ...run,
       chunks: combined,
     }
   })
   return {
-    ...base,
-    ...hydrated,
+    ...secondary,
+    ...primary,
     runs: mergedRuns,
   }
 }
@@ -142,10 +163,12 @@ export function TerminalPage() {
   const [selectedReplay, setSelectedReplay] = useState<ReplaySessionBundle | null>(null)
   const [searchResult, setSearchResult] = useState<TwoTierSearchResponse | null>(null)
   const [searchLoading, setSearchLoading] = useState(false)
-  const [hydratedJobsById, setHydratedJobsById] = useState<Record<string, ExecJobView>>({})
+  const [hydratedJobsById, setHydratedJobsById] = useState<Record<string, HydratedExecJobEntry>>({})
 
   const epochRef = useRef(epoch)
   epochRef.current = epoch
+  const execListSeqRef = useRef(0)
+  const rawJobsRef = useRef<ExecJobView[]>([])
   const hydratedJobFetchSeqRef = useRef<Record<string, number>>({})
   const deepLinkHandledRef = useRef<string>('')
   const autoOpenedSessionRef = useRef<number>(-1)
@@ -154,6 +177,7 @@ export function TerminalPage() {
   useEffect(() => {
     setHydratedJobsById({})
     hydratedJobFetchSeqRef.current = {}
+    execListSeqRef.current = 0
   }, [epoch])
 
   const statusQuery = useQuery({
@@ -185,6 +209,7 @@ export function TerminalPage() {
     queryKey: queryKeys.terminal.execJobs(epoch),
     queryFn: async () => {
       const list = await desktopApi.terminal.listExecJobs(tenantId)
+      execListSeqRef.current += 1
       // Board C P1 #10: hydrate real SSE OutputChunk logs for the latest job in Tauri mode.
       if (isTauriRuntime() && list.length > 0 && desktopApi.terminal.getExecJobOutput) {
         const latest = list[0]!
@@ -212,14 +237,24 @@ export function TerminalPage() {
   const devices = devicesQuery.data ?? []
   const nativeApps = nativeAppsQuery.data ?? []
   const rawJobs = execJobsQuery.data ?? []
+  rawJobsRef.current = rawJobs
+  const currentListSeq = execListSeqRef.current
   const jobs = useMemo(
-    () => rawJobs.map((j) => mergeHydratedJob(j, hydratedJobsById[j.job_id])),
-    [rawJobs, hydratedJobsById],
+    () =>
+      rawJobs.map((j) => {
+        const entry = hydratedJobsById[j.job_id]
+        if (!entry) return j
+        return entry.listSeq >= currentListSeq
+          ? mergeHydratedJob(entry.job, j)
+          : mergeHydratedJob(j, entry.job)
+      }),
+    [rawJobs, hydratedJobsById, currentListSeq],
   )
   const snippets = snippetsQuery.data ?? []
 
-  // Board C P1 #4: actively retrieve authoritative job detail AND stored output chunks
-  // whenever ANY historical or active job is selected (including immediately after reload!).
+  // Board C P1 #4 & Round 3 #2: actively retrieve authoritative job detail AND
+  // stored output chunks whenever ANY historical or active job is selected or
+  // rerun, strictly isolating output by `attempt_id`!
   const handleSelectExecJob = useCallback(
     async (jobId: string) => {
       if (!jobId) return
@@ -247,20 +282,25 @@ export function TerminalPage() {
       const fetchedEvents = outputRes.status === 'fulfilled' ? outputRes.value : []
 
       setHydratedJobsById((prev) => {
+        const prevJob = prev[jobId]?.job
         const base =
           fetchedDetail ??
-          prev[jobId] ??
-          rawJobs.find((j) => j.job_id === jobId)
+          prevJob ??
+          rawJobsRef.current.find((j) => j.job_id === jobId)
         if (!base) return prev
-        const priorMerged = prev[jobId] ? mergeHydratedJob(base, prev[jobId]) : base
+        // Fetched detail is authoritative; only carry over prior chunks whose attempt_id matches!
+        const priorMerged = prevJob && fetchedDetail ? mergeHydratedJob(fetchedDetail, prevJob) : base
         const nextJob =
           fetchedEvents.length > 0
             ? mergeExecSseEventsIntoJob(priorMerged, fetchedEvents)
             : priorMerged
-        return { ...prev, [jobId]: nextJob }
+        return {
+          ...prev,
+          [jobId]: { job: nextJob, listSeq: execListSeqRef.current },
+        }
       })
     },
-    [tenantId, rawJobs],
+    [tenantId],
   )
 
   // Sync external URL `?tab=` changes cleanly.
@@ -647,8 +687,18 @@ export function TerminalPage() {
           onRunJob={handleRunExecJob}
           onSelectJob={handleSelectExecJob}
           onRerunJob={async (jobId, includeUnknown) => {
-            await desktopApi.terminal.rerunExecJob({ job_id: jobId, include_unknown: includeUnknown }, tenantId)
+            const rerunJob = await desktopApi.terminal.rerunExecJob(
+              { job_id: jobId, include_unknown: includeUnknown },
+              tenantId,
+            )
+            // Replace cached hydration immediately with the new rerun attempts so
+            // previous attempt chunks are cleared and cannot contaminate the rerun!
+            setHydratedJobsById((prev) => ({
+              ...prev,
+              [jobId]: { job: rerunJob, listSeq: execListSeqRef.current },
+            }))
             await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.execJobs(epoch) })
+            void handleSelectExecJob(jobId)
             toast.success(
               includeUnknown
                 ? tr('已重新调度失败与 Unknown 目标', 'Re-ran failed and unknown targets')

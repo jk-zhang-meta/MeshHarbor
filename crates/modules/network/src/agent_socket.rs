@@ -568,7 +568,12 @@ impl AgentMsgHandler for NetworkAgentSocket {
                         tokio::spawn(async move {
                             let _order_guard = seq_lock.lock().await;
                             let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                            let policy = meshharbor_node_core::session::NotifyPolicy::default();
+                            let policy = crate::ssh_directory::resolve_envelope_notify_policy(
+                                &state.ssh_directory,
+                                tenant_id,
+                                &env,
+                            )
+                            .await;
                             let device_name = state
                                 .fleet
                                 .agents
@@ -651,7 +656,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
             }
             ClientMsg::SshRecordingSearchResponse {
                 request_id,
-                hits,
+                hits: _ignored_plaintext_hits,
                 scanned_decompressed_bytes,
                 elapsed_ms,
                 truncated,
@@ -661,11 +666,21 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 ciphertext_b64,
                 error,
             } => {
+                // Board B #5 + Board A F16: Tier-2 recording search is strictly
+                // mandatory-E2EE; discard any plaintext hits and fail closed if
+                // an agent replied without ciphertext or explicit error.
+                let effective_error = error.or_else(|| {
+                    ciphertext_b64.is_none().then(|| {
+                        "plaintext recording search responses are forbidden; agent must return E2EE ciphertext"
+                            .to_string()
+                    })
+                });
                 let delivered = state.fleet.rc_hub.deliver_ssh_recording_search_response(
                     ctx.agent_id,
                     &request_id,
                     meshharbor_mod_fleet::hub::SshRecordingSearchReply {
-                        hits,
+                        request_id: request_id.clone(),
+                        hits: Vec::new(),
                         scanned_decompressed_bytes,
                         elapsed_ms,
                         truncated,
@@ -673,7 +688,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
                         agent_nonce_b64,
                         peer_auth_sig_b64,
                         ciphertext_b64,
-                        error,
+                        error: effective_error,
                     },
                 );
                 if !delivered {

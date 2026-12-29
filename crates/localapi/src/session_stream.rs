@@ -85,6 +85,7 @@ impl SessionStreamFrameKind {
             self,
             Self::Ready
                 | Self::CreditReplenish
+                | Self::SnapshotBarrierAck
                 | Self::Close
                 | Self::CipherHandshake
                 | Self::CipherPayload
@@ -165,6 +166,10 @@ pub struct SessionStreamHello {
     pub host_incarnation: Uuid,
     pub role: SessionStreamRole,
     pub initial_credit_bytes: u32,
+    /// Optional explicit recipient binding ID for targeted native handoff promotion
+    /// (prevents unrelated writer streams from claiming another tab's prepared slot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_binding_id: Option<Uuid>,
 }
 
 /// Host readiness payload inside [`SessionStreamFrameKind::Ready`].
@@ -214,6 +219,8 @@ pub enum SessionStreamControl {
     NotifyPolicy {
         min_duration_secs: u32,
         on_nonzero_exit: bool,
+        #[serde(default)]
+        disabled: bool,
     },
 }
 

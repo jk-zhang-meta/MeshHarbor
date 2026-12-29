@@ -954,8 +954,15 @@ async fn handle_agent_socket_with_agent(
     state
         .rc_hub
         .set_agent_default_route_vpn(agent_id, caps.default_route_vpn);
+    let terminal_lane = state
+        .rc_hub
+        .agent_terminal_relay_lane(agent_id, Some(&registered_tx));
     let pump_socket_tx = socket_tx.clone();
-    let pump = tokio::spawn(pump_server_messages(rx, pump_socket_tx));
+    let pump = tokio::spawn(pump_agent_server_messages(
+        rx,
+        terminal_lane,
+        pump_socket_tx,
+    ));
 
     debug!(%agent_id, %machine_name, "agent registered in Hub");
 
@@ -2771,6 +2778,96 @@ pub async fn pump_server_messages(
             break;
         }
     }
+}
+
+async fn send_agent_outbound_envelope<S, E>(
+    envelope: crate::hub::AgentOutboundEnvelope,
+    socket_tx: &Arc<Mutex<S>>,
+) -> bool
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+{
+    let crate::hub::AgentOutboundEnvelope { msg, reservation } = envelope;
+    let json = match serde_json::to_string(&msg) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(%e, "serializing ServerMsg failed");
+            drop(reservation);
+            return true;
+        }
+    };
+    let mut guard = socket_tx.lock().await;
+    let send_ok = guard.send(Message::text(json)).await.is_ok();
+    drop(guard);
+    // Board B #1: Release the RAII byte-budget reservation ONLY AFTER JSON
+    // serialization, socket write-lock acquisition, AND `ws.send(...).await`
+    // have completed (or automatically when this future is dropped/aborted).
+    drop(reservation);
+    send_ok
+}
+
+/// Forwards both control [`ServerMsg`] values (prioritized so heartbeats,
+/// RPCs, and `Goodbye` are never starved) AND bounded terminal relay
+/// [`crate::hub::AgentOutboundEnvelope`] items to an agent WebSocket sink,
+/// holding each frame's [`crate::hub::TerminalRelayReservation`] across JSON
+/// serialization, write-lock acquisition, and awaited `ws.send(...)` (Board B #1).
+pub async fn pump_agent_server_messages<S, E>(
+    mut control_rx: mpsc::Receiver<ServerMsg>,
+    terminal_lane: Option<Arc<crate::hub::TerminalRelayOutboundLane>>,
+    socket_tx: Arc<Mutex<S>>,
+) where
+    S: futures::Sink<Message, Error = E> + Unpin,
+{
+    let Some(lane) = terminal_lane else {
+        while let Some(msg) = control_rx.recv().await {
+            let env = crate::hub::AgentOutboundEnvelope {
+                msg,
+                reservation: None,
+            };
+            if !send_agent_outbound_envelope(env, &socket_tx).await {
+                break;
+            }
+        }
+        return;
+    };
+
+    loop {
+        let envelope = tokio::select! {
+            biased;
+            maybe_ctrl = control_rx.recv() => {
+                match maybe_ctrl {
+                    Some(msg) => crate::hub::AgentOutboundEnvelope {
+                        msg,
+                        reservation: None,
+                    },
+                    None => break,
+                }
+            }
+            maybe_term = lane.recv_envelope() => {
+                match maybe_term {
+                    Some(env) => env,
+                    None => {
+                        // Terminal lane closed (e.g. displacement / kick): still drain any
+                        // queued control messages (such as `ServerMsg::Goodbye`) until `control_rx` closes.
+                        while let Some(msg) = control_rx.recv().await {
+                            let env = crate::hub::AgentOutboundEnvelope {
+                                msg,
+                                reservation: None,
+                            };
+                            if !send_agent_outbound_envelope(env, &socket_tx).await {
+                                return;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+        if !send_agent_outbound_envelope(envelope, &socket_tx).await {
+            break;
+        }
+    }
+    lane.close();
 }
 
 /// Resolve an agent's uppercase ISO-3166-1 alpha-2 country code from its live
@@ -4892,5 +4989,216 @@ mod relay_endpoint_unification_tests {
             &relays_by_id,
             |_| Some("cn"),
         ));
+    }
+
+    /// Board B #1: A blocked/stalled socket writer inside `pump_agent_server_messages`
+    /// MUST hold BOTH the `TerminalRelayReservation` AND lane byte accounting
+    /// across JSON serialization, socket write-lock acquisition, AND `ws.send().await`,
+    /// releasing them ONLY after `ws.send` completes or the pump/socket drops!
+    #[tokio::test]
+    async fn stalled_socket_writer_holds_terminal_relay_reservation_until_send_completes_or_drops() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+        use meshharbor_remote_control::models::OsKind;
+
+        struct GatedSink {
+            started_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            release_rx: tokio::sync::oneshot::Receiver<()>,
+            sent_texts: Arc<std::sync::Mutex<Vec<String>>>,
+            flushing: bool,
+        }
+
+        impl futures::Sink<Message> for GatedSink {
+            type Error = ();
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+                if let Message::Text(t) = item {
+                    self.sent_texts.lock().unwrap().push(t.to_string());
+                }
+                self.flushing = true;
+                if let Some(tx) = self.started_tx.take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                if !self.flushing {
+                    return Poll::Ready(Ok(()));
+                }
+                match Pin::new(&mut self.release_rx).poll(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.flushing = false;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct CountedReservation {
+            held_bytes: Arc<AtomicUsize>,
+            released_flag: Arc<AtomicBool>,
+            bytes: usize,
+        }
+        impl Drop for CountedReservation {
+            fn drop(&mut self) {
+                self.held_bytes.fetch_sub(self.bytes, Ordering::SeqCst);
+                self.released_flag.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (audit, _audit_rx) = meshharbor_remote_control::audit::AuditSink::channel_for_tests();
+        let hub = crate::hub::Hub::new(audit, None);
+        let tenant = ObjectId::new();
+        let owner = ObjectId::new();
+        let agent = ObjectId::new();
+        let (tx, _cancel, ctrl_rx) =
+            hub.register_agent(agent, tenant, owner, OsKind::Linux, 4, false, true);
+        let lane = hub
+            .agent_terminal_relay_lane(agent, Some(&tx))
+            .expect("terminal lane");
+
+        let held_bytes = Arc::new(AtomicUsize::new(0));
+        let released_first = Arc::new(AtomicBool::new(false));
+        let sent_texts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let sink = Arc::new(Mutex::new(GatedSink {
+            started_tx: Some(started_tx),
+            release_rx,
+            sent_texts: Arc::clone(&sent_texts),
+            flushing: false,
+        }));
+
+        let pump = tokio::spawn(pump_agent_server_messages(
+            ctrl_rx,
+            Some(Arc::clone(&lane)),
+            Arc::clone(&sink),
+        ));
+
+        // Enqueue one terminal frame with 65_536-byte reservation.
+        held_bytes.fetch_add(65_536, Ordering::SeqCst);
+        let res: crate::hub::TerminalRelayReservation = Arc::new(CountedReservation {
+            held_bytes: Arc::clone(&held_bytes),
+            released_flag: Arc::clone(&released_first),
+            bytes: 65_536,
+        });
+        hub.send_terminal_relay_to_agent_in_tenant(
+            agent,
+            tenant,
+            ServerMsg::SshSessionStreamFrame {
+                stream_id: "stalled-ws-send".into(),
+                payload_b64: "AAAA".into(),
+            },
+            65_536,
+            res,
+        )
+        .expect("enqueued");
+
+        // Wait until `pump_agent_server_messages` has serialized JSON, acquired `socket_tx`
+        // lock, called `start_send`, and is NOW BLOCKED inside `ws.send(...).await`!
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+            .await
+            .expect("sink started")
+            .expect("signal received");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        assert_eq!(sent_texts.lock().unwrap().len(), 1);
+        assert!(
+            !released_first.load(Ordering::SeqCst),
+            "reservation MUST NOT drop while ws.send().await is still blocked"
+        );
+        assert_eq!(held_bytes.load(Ordering::SeqCst), 65_536);
+        assert_eq!(lane.in_flight_bytes(), 65_536);
+        assert_eq!(hub.agent_terminal_relay_accounted_bytes(agent), 65_536);
+
+        // Now unblock `ws.send().await` -> reservation & accounting MUST drop cleanly!
+        let _ = release_tx.send(());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !released_first.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(released_first.load(Ordering::SeqCst));
+        assert_eq!(held_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(lane.in_flight_bytes(), 0);
+        assert_eq!(hub.agent_terminal_relay_accounted_bytes(agent), 0);
+
+        pump.abort();
+        let _ = pump.await;
+
+        // Also verify aborting/dropping a stalled pump while `ws.send()` is blocked
+        // immediately releases the in-flight reservation!
+        let agent2 = ObjectId::new();
+        let (tx2, _cancel2, ctrl_rx2) =
+            hub.register_agent(agent2, tenant, owner, OsKind::Linux, 4, false, true);
+        let lane2 = hub
+            .agent_terminal_relay_lane(agent2, Some(&tx2))
+            .expect("terminal lane 2");
+        let (started_tx2, started_rx2) = tokio::sync::oneshot::channel();
+        let (_hold_forever_tx2, release_rx2) = tokio::sync::oneshot::channel();
+        let sink2 = Arc::new(Mutex::new(GatedSink {
+            started_tx: Some(started_tx2),
+            release_rx: release_rx2,
+            sent_texts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            flushing: false,
+        }));
+        let pump2 = tokio::spawn(pump_agent_server_messages(
+            ctrl_rx2,
+            Some(Arc::clone(&lane2)),
+            sink2,
+        ));
+        let released_second = Arc::new(AtomicBool::new(false));
+        held_bytes.fetch_add(32_768, Ordering::SeqCst);
+        let res2: crate::hub::TerminalRelayReservation = Arc::new(CountedReservation {
+            held_bytes: Arc::clone(&held_bytes),
+            released_flag: Arc::clone(&released_second),
+            bytes: 32_768,
+        });
+        hub.send_terminal_relay_to_agent_in_tenant(
+            agent2,
+            tenant,
+            ServerMsg::SshSessionStreamFrame {
+                stream_id: "aborted-ws-send".into(),
+                payload_b64: "BBBB".into(),
+            },
+            32_768,
+            res2,
+        )
+        .expect("enqueued 2");
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx2)
+            .await
+            .expect("sink2 started")
+            .expect("signal2 received");
+        assert!(!released_second.load(Ordering::SeqCst));
+        assert_eq!(lane2.in_flight_bytes(), 32_768);
+        pump2.abort();
+        let _ = pump2.await;
+        assert!(
+            released_second.load(Ordering::SeqCst),
+            "aborting stalled pump MUST drop in-flight reservation"
+        );
+        assert_eq!(held_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(lane2.in_flight_bytes(), 0);
     }
 }

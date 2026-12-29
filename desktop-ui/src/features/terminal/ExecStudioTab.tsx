@@ -157,17 +157,21 @@ export function ExecStudioTab({
     }
   }, [jobs, activeJobId])
 
-  // Board C P1 #4: actively hydrate detail + stored output whenever ANY job is
-  // selected (including initial selection immediately after page reload!).
-  const resolvedActiveJobId = useMemo(
-    () => (activeJobId && jobs.some((j) => j.job_id === activeJobId) ? activeJobId : jobs[0]?.job_id ?? null),
+  // Board C P1 #4 & Round 3 #2: actively hydrate detail + stored output whenever
+  // ANY job is selected OR its active attempt IDs advance (e.g. rerun).
+  const resolvedActiveJob = useMemo(
+    () => (activeJobId ? jobs.find((j) => j.job_id === activeJobId) : undefined) ?? jobs[0] ?? null,
     [jobs, activeJobId],
   )
+  const resolvedActiveJobId = resolvedActiveJob?.job_id ?? null
+  const resolvedActiveAttemptSig = resolvedActiveJob
+    ? resolvedActiveJob.runs.map((r) => r.attempt_id).join('|')
+    : ''
   useEffect(() => {
     if (resolvedActiveJobId && onSelectJob) {
       void onSelectJob(resolvedActiveJobId)
     }
-  }, [resolvedActiveJobId, onSelectJob])
+  }, [resolvedActiveJobId, resolvedActiveAttemptSig, onSelectJob])
 
   const allTags = useMemo(() => {
     const set = new Set<string>()

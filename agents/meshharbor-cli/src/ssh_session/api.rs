@@ -710,16 +710,22 @@ impl ControlPlaneClient {
                 let item_agent = item
                     .get("agent_id")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 let item_req_id = item
                     .get("request_id")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(&top_req_id);
                 if let Some(env) = super::e2ee::extract_envelope_from_json(&item) {
                     if let Some(k) = primary_kp.take() {
                         let ctx = item
                             .get("e2ee_context")
                             .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .map(str::to_string)
                             .unwrap_or_else(|| {
                                 super::e2ee::recording_search_context(
@@ -729,7 +735,9 @@ impl ControlPlaneClient {
                             });
                         let decrypted: serde_json::Value = k.open_json(&env, &ctx, None)?;
                         append_decrypted_search_hits(&mut resp, item_agent.as_deref(), decrypted);
-                    } else if let Some(aid) = item_agent {
+                    } else if let Some(aid) = item_agent
+                        && !remaining_agents.contains(&aid)
+                    {
                         remaining_agents.push(aid);
                     }
                 }
@@ -752,17 +760,41 @@ impl ControlPlaneClient {
                     let sub_item = sub_resp
                         .get(arr_key)
                         .and_then(|v| v.as_array())
-                        .and_then(|a| a.first());
+                        .and_then(|a| {
+                            a.iter()
+                                .find(|i| {
+                                    i.get("agent_id")
+                                        .and_then(|v| v.as_str())
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&aid))
+                                })
+                                .or_else(|| a.first())
+                        });
                     let sub_env = super::e2ee::extract_envelope_from_json(&sub_resp)
                         .or_else(|| sub_item.and_then(super::e2ee::extract_envelope_from_json));
                     if let Some(env) = sub_env {
                         let sub_req_id = sub_item
                             .and_then(|i| i.get("request_id").and_then(|v| v.as_str()))
-                            .or_else(|| sub_resp.get("request_id").and_then(|v| v.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                sub_resp
+                                    .get("request_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
                             .unwrap_or("");
                         let ctx = sub_item
                             .and_then(|i| i.get("e2ee_context").and_then(|v| v.as_str()))
-                            .or_else(|| sub_resp.get("e2ee_context").and_then(|v| v.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                sub_resp
+                                    .get("e2ee_context")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
                             .map(str::to_string)
                             .unwrap_or_else(|| {
                                 super::e2ee::recording_search_context(sub_req_id, &aid)
@@ -1184,6 +1216,7 @@ mod tests {
                     )
                     .unwrap();
                     serde_json::json!({
+                        "request_id": "req-top-should-not-override",
                         "query": "needle",
                         "tier_one_hits": [],
                         "tier_two_hits": [],
@@ -1228,6 +1261,7 @@ mod tests {
                     )
                     .unwrap();
                     serde_json::json!({
+                        "request_id": "req-top-followup-should-not-override",
                         "query": "needle",
                         "tier_one_hits": [],
                         "tier_two_hits": [],

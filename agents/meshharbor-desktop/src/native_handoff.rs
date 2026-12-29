@@ -395,7 +395,7 @@ pub async fn cmd_terminal_handoff_create(input: CreateHandoffInput) -> Result<Va
         .map_err(|_| "Invalid session_id UUID".to_string())?;
     let inc_uuid = Uuid::parse_str(input.host_incarnation.trim())
         .map_err(|_| "Invalid host_incarnation UUID".to_string())?;
-    crate::route_b_bridge::ensure_daemon_account_transition_synced("handoff_create").await;
+    crate::route_b_bridge::ensure_daemon_account_transition_synced("handoff_create").await?;
     verify_local_epoch(desktop_epoch)?;
     let (daemon_epoch, daemon_principal) =
         crate::terminal_stream::resolve_daemon_account_epoch_strict().await?;
@@ -492,7 +492,7 @@ pub async fn cmd_terminal_handoff_status(
 ) -> Result<Value, String> {
     verify_local_epoch(account_epoch)?;
     let handoff_uuid = validate_handoff_uuid(&handoff_id)?;
-    crate::route_b_bridge::ensure_daemon_account_transition_synced("handoff_status").await;
+    crate::route_b_bridge::ensure_daemon_account_transition_synced("handoff_status").await?;
     verify_local_epoch(account_epoch)?;
     let (daemon_epoch, _) = crate::terminal_stream::resolve_daemon_account_epoch_strict().await?;
     verify_local_epoch(account_epoch)?;
@@ -524,7 +524,7 @@ pub async fn cmd_terminal_handoff_abort(
 ) -> Result<Value, String> {
     verify_local_epoch(account_epoch)?;
     let handoff_uuid = validate_handoff_uuid(&handoff_id)?;
-    crate::route_b_bridge::ensure_daemon_account_transition_synced("handoff_abort").await;
+    crate::route_b_bridge::ensure_daemon_account_transition_synced("handoff_abort").await?;
     verify_local_epoch(account_epoch)?;
     let (daemon_epoch, _) = crate::terminal_stream::resolve_daemon_account_epoch_strict().await?;
     verify_local_epoch(account_epoch)?;

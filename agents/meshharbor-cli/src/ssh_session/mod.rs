@@ -360,6 +360,11 @@ fn extract_writer_gen_from_json(val: &serde_json::Value) -> Option<u64> {
     val.get("writer_gen")
         .and_then(|v| v.as_u64())
         .or_else(|| {
+            val.get("summary")
+                .and_then(|s| s.get("writer_gen"))
+                .and_then(|v| v.as_u64())
+        })
+        .or_else(|| {
             val.get("session")
                 .and_then(|s| s.get("writer_gen"))
                 .and_then(|v| v.as_u64())
@@ -372,15 +377,41 @@ fn extract_writer_gen_from_json(val: &serde_json::Value) -> Option<u64> {
         })
 }
 
-/// Resolve authoritative `(host_incarnation, expected_writer_gen)` for `attach --handoff`
-/// from session inspect and/or live `query_status` responses.
+fn extract_live_verified_writer_gen(val: &serde_json::Value) -> Option<u64> {
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    if is_live_status_exited(val) {
+        return None;
+    }
+    extract_writer_gen_from_json(val).filter(|&wg| wg > 0)
+}
+
+fn is_live_status_exited(val: &serde_json::Value) -> bool {
+    val.get("status")
+        .and_then(|v| v.as_str())
+        .is_some_and(|st| st.eq_ignore_ascii_case("killed") || st.eq_ignore_ascii_case("exited"))
+        || val
+            .get("summary")
+            .and_then(|s| s.get("exited"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        || val
+            .get("outcome")
+            .and_then(|o| o.get("Status").or_else(|| o.get("status")))
+            .and_then(|s| s.get("exited"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+}
+
+/// Resolve authoritative `(host_incarnation, expected_writer_gen)` for `attach --handoff`.
 ///
-/// Strictly fails closed whenever `writer_gen` is absent OR `writer_gen == 0` while an
-/// active writer is present — NEVER silently defaulting `expected_writer_gen` to `0`
-/// (Board C #6).
+/// Strictly requires a freshly verified live `query_status` response (`ok == true`
+/// and `writer_gen > 0`) — NEVER accepts an unverified cached directory `writer_gen`
+/// from `inspect_detail` and NEVER defaults `expected_writer_gen` to `0` (Board C #4).
 pub fn resolve_authoritative_handoff_params(
     reference: &str,
-    summary: &SessionSummaryView,
+    _summary: &SessionSummaryView,
     inspect_detail: Option<&serde_json::Value>,
     live_status: Option<&serde_json::Value>,
 ) -> Result<AuthoritativeHandoffParams> {
@@ -388,12 +419,15 @@ pub fn resolve_authoritative_handoff_params(
         .and_then(|d| d.get("session"))
         .or(inspect_detail);
 
-    let host_incarnation = inspect_session
-        .and_then(|s| s.get("host_incarnation"))
+    let host_incarnation = live_status
+        .and_then(|s| {
+            s.get("host_incarnation")
+                .or_else(|| s.get("summary").and_then(|m| m.get("host_incarnation")))
+        })
         .and_then(|v| v.as_str())
         .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
         .or_else(|| {
-            live_status
+            inspect_session
                 .and_then(|s| s.get("host_incarnation"))
                 .and_then(|v| v.as_str())
                 .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
@@ -404,33 +438,39 @@ pub fn resolve_authoritative_handoff_params(
             )
         })?;
 
-    let writer_gen = live_status
-        .and_then(extract_writer_gen_from_json)
-        .or_else(|| inspect_detail.and_then(extract_writer_gen_from_json));
+    let Some(live) = live_status else {
+        bail!(
+            "cannot initiate transactional handoff for `{reference}`: live query_status refresh failed or was unavailable (refusing to trust unverified cached directory writer_gen); ensure the target host is online or use `mh ssh attach {reference} --takeover`"
+        );
+    };
 
-    let has_active_writer = summary.attachment_state == AttachmentState::Attached
-        || inspect_session
-            .and_then(|s| s.get("attachment_state"))
+    if live.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let detail = live
+            .get("message")
+            .or_else(|| live.get("error"))
+            .or_else(|| live.get("status"))
             .and_then(|v| v.as_str())
-            .is_some_and(|st| st.eq_ignore_ascii_case("attached"))
-        || inspect_session
-            .and_then(|s| s.get("writer_device"))
-            .and_then(|v| v.as_str())
-            .is_some_and(|w| !w.trim().is_empty())
-        || live_status
-            .and_then(|s| s.get("writer_device"))
-            .and_then(|v| v.as_str())
-            .is_some_and(|w| !w.trim().is_empty());
+            .unwrap_or("unverified status");
+        bail!(
+            "cannot initiate transactional handoff for `{reference}`: live query_status did not confirm authoritative session state ({detail}); refusing to submit unverified cached writer_gen"
+        );
+    }
 
-    let expected_writer_gen = match writer_gen {
+    if is_live_status_exited(live) {
+        bail!(
+            "cannot initiate transactional handoff for `{reference}`: live query_status reports session has already exited"
+        );
+    }
+
+    let expected_writer_gen = match extract_writer_gen_from_json(live) {
         None => {
             bail!(
-                "cannot initiate transactional handoff for `{reference}`: authoritative writer_gen is unavailable from session inspect/status (refusing to submit default 0); ensure the session directory/host reports live writer_gen or use `mh ssh attach {reference} --takeover`"
+                "cannot initiate transactional handoff for `{reference}`: live query_status response did not carry an authoritative writer_gen (refusing to trust cached directory metadata); use `mh ssh attach {reference} --takeover`"
             );
         }
-        Some(0) if has_active_writer => {
+        Some(0) => {
             bail!(
-                "cannot initiate transactional handoff for `{reference}`: session reports an active writer but writer_gen is 0 (stale or unavailable); refusing to submit expected_writer_gen=0"
+                "cannot initiate transactional handoff for `{reference}`: live query_status reported writer_gen is 0 (no active writer lease to hand off); use `mh ssh attach {reference}` or `mh ssh attach {reference} --takeover`"
             );
         }
         Some(wg) => wg,
@@ -442,9 +482,93 @@ pub fn resolve_authoritative_handoff_params(
     })
 }
 
+/// Fetch `inspect_detail` and ALWAYS perform a live `query_status` refresh from
+/// Control Plane and/or local daemon before resolving authoritative handoff params
+/// (Board C #4 — never trusting a stale cached directory `writer_gen`).
+async fn resolve_live_handoff_params_for_session(
+    reference: &str,
+    summary: &SessionSummaryView,
+    sid: Uuid,
+    cp: Option<&ControlPlaneClient>,
+    local: &crate::local_http::LocalHttpClient,
+    account_epoch: u64,
+    principal_id: Option<&str>,
+) -> Result<AuthoritativeHandoffParams> {
+    let mut inspect_detail: Option<serde_json::Value> = None;
+    let mut live_status: Option<serde_json::Value> = None;
+
+    if let Some(cp) = cp {
+        let path = cp.tenant_path(&format!("ssh-directory/sessions/{sid}"));
+        if let Ok(detail) = cp.get_json::<serde_json::Value>(&path).await {
+            inspect_detail = Some(detail);
+        }
+        // ALWAYS issue live `query_status` regardless of any cached directory writer_gen!
+        let ctrl_path = cp.tenant_path(&format!("ssh-directory/sessions/{sid}/control"));
+        if let Ok(resp) = cp
+            .post_json::<_, serde_json::Value>(
+                &ctrl_path,
+                &serde_json::json!({ "action": "query_status", "device_label": "mh-cli" }),
+            )
+            .await
+        {
+            live_status = Some(resp);
+        }
+    }
+
+    // If Control Plane live `query_status` was unavailable or did not confirm a
+    // verified live `writer_gen > 0`, attempt live `query_status` via local daemon
+    // before failing closed.
+    let maybe_inc = live_status
+        .as_ref()
+        .and_then(|s| {
+            s.get("host_incarnation")
+                .or_else(|| s.get("summary").and_then(|m| m.get("host_incarnation")))
+        })
+        .and_then(|v| v.as_str())
+        .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        .or_else(|| {
+            inspect_detail
+                .as_ref()
+                .and_then(|d| d.get("session").or(Some(d)))
+                .and_then(|s| s.get("host_incarnation"))
+                .and_then(|v| v.as_str())
+                .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        });
+    if live_status
+        .as_ref()
+        .and_then(extract_live_verified_writer_gen)
+        .is_none()
+        && let Some(inc) = maybe_inc
+    {
+        let query_body = serde_json::json!({
+            "agent_id": summary.agent_id,
+            "session_id": sid.to_string(),
+            "host_incarnation": inc.to_string(),
+            "action": "query_status",
+            "account_epoch": account_epoch,
+            "principal_id": principal_id,
+        });
+        if let Ok(local_resp) = local
+            .post_json::<_, serde_json::Value>("/api/local/session/control", &query_body)
+            .await
+        {
+            if extract_live_verified_writer_gen(&local_resp).is_some() || live_status.is_none() {
+                live_status = Some(local_resp);
+            }
+        }
+    }
+
+    resolve_authoritative_handoff_params(
+        reference,
+        summary,
+        inspect_detail.as_ref(),
+        live_status.as_ref(),
+    )
+}
+
 /// `mh ssh attach <ref> --handoff` — initiate & execute a transactional handoff
-/// to this terminal without silently discarding `--handoff` or defaulting
-/// `expected_writer_gen` to `0` (Board C #6).
+/// to this terminal only after verifying a fresh live `writer_gen > 0` via
+/// `query_status` (Board C #4).
 pub async fn cmd_attach_handoff(reference: &str) -> Result<i32> {
     let sessions = load_sessions_merged(None, None, None, false, false).await;
     let needle = reference.trim();
@@ -462,32 +586,7 @@ pub async fn cmd_attach_handoff(reference: &str) -> Result<i32> {
     let sid = Uuid::parse_str(summary.session_id.trim())
         .with_context(|| format!("session `{}` does not have a valid UUID", summary.session_id))?;
 
-    // Resolve host_incarnation and authoritative writer_gen from Control Plane inspect,
-    // falling back to live `query_status` control RPC if inspect lacks live writer_gen.
-    let mut inspect_detail: Option<serde_json::Value> = None;
-    let mut live_status: Option<serde_json::Value> = None;
-    if let Ok(cp) = ControlPlaneClient::discover().await {
-        let path = cp.tenant_path(&format!("ssh-directory/sessions/{sid}"));
-        if let Ok(detail) = cp.get_json::<serde_json::Value>(&path).await {
-            inspect_detail = Some(detail);
-        }
-        let needs_live_status = inspect_detail
-            .as_ref()
-            .and_then(extract_writer_gen_from_json)
-            .is_none_or(|wg| wg == 0 && summary.attachment_state == AttachmentState::Attached);
-        if needs_live_status {
-            let ctrl_path = cp.tenant_path(&format!("ssh-directory/sessions/{sid}/control"));
-            if let Ok(resp) = cp
-                .post_json::<_, serde_json::Value>(
-                    &ctrl_path,
-                    &serde_json::json!({ "action": "query_status", "device_label": "mh-cli" }),
-                )
-                .await
-            {
-                live_status = Some(resp);
-            }
-        }
-    }
+    let cp = ControlPlaneClient::discover().await.ok();
 
     // Create a local-daemon-tracked HandoffTransaction and immediately run the
     // authenticated claim -> stream bind -> commit -> live terminal I/O pump!
@@ -508,43 +607,16 @@ pub async fn cmd_attach_handoff(reference: &str) -> Result<i32> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // If live writer_gen is still missing/zero and host_incarnation is known, try local
-    // daemon `query_status` once before failing closed.
-    let maybe_inc = inspect_detail
-        .as_ref()
-        .and_then(|d| d.get("session").or(Some(d)))
-        .and_then(|s| s.get("host_incarnation"))
-        .and_then(|v| v.as_str())
-        .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
-    if live_status.as_ref().and_then(extract_writer_gen_from_json).is_none()
-        && inspect_detail
-            .as_ref()
-            .and_then(extract_writer_gen_from_json)
-            .is_none_or(|wg| wg == 0 && summary.attachment_state == AttachmentState::Attached)
-        && let Some(inc) = maybe_inc
-    {
-        let query_body = serde_json::json!({
-            "agent_id": summary.agent_id,
-            "session_id": sid.to_string(),
-            "host_incarnation": inc.to_string(),
-            "action": "query_status",
-            "account_epoch": account_epoch,
-            "principal_id": principal_id,
-        });
-        if let Ok(local_resp) = local
-            .post_json::<_, serde_json::Value>("/api/local/session/control", &query_body)
-            .await
-        {
-            live_status = Some(local_resp);
-        }
-    }
-
-    let auth_params = resolve_authoritative_handoff_params(
+    let auth_params = resolve_live_handoff_params_for_session(
         needle,
         &summary,
-        inspect_detail.as_ref(),
-        live_status.as_ref(),
-    )?;
+        sid,
+        cp.as_ref(),
+        &local,
+        account_epoch,
+        principal_id.as_deref(),
+    )
+    .await?;
 
     let create_body = serde_json::json!({
         "session_key": {
@@ -1649,7 +1721,7 @@ mod board_c_tests {
             last_activity_at_unix_ms: 2000,
         };
 
-        // 1. Missing writer_gen in inspect DTO MUST be rejected (NEVER default to 0!).
+        // 1. Missing live_status MUST fail closed even when inspect_detail has cached writer_gen!
         let detail_missing = serde_json::json!({
             "session": {
                 "host_incarnation": inc.to_string(),
@@ -1664,54 +1736,229 @@ mod board_c_tests {
             None,
         )
         .unwrap_err();
-        assert!(err_missing.to_string().contains("writer_gen"));
+        assert!(err_missing.to_string().contains("query_status"));
 
-        // 2. writer_gen == 0 when an active writer is present MUST be rejected!
-        let detail_zero = serde_json::json!({
-            "session": {
-                "host_incarnation": inc.to_string(),
-                "attachment_state": "attached",
-                "writer_device": "macbook",
-                "writer_gen": 0
-            }
-        });
-        let err_zero = resolve_authoritative_handoff_params(
-            "train",
-            &summary_attached,
-            Some(&detail_zero),
-            None,
-        )
-        .unwrap_err();
-        assert!(err_zero.to_string().contains("writer_gen is 0"));
-
-        // 3. Present authoritative writer_gen is forwarded faithfully!
-        let detail_ok = serde_json::json!({
+        // 2. Cached nonzero directory writer_gen WITHOUT live query_status MUST be rejected!
+        let detail_cached_stale = serde_json::json!({
             "session": {
                 "host_incarnation": inc.to_string(),
                 "attachment_state": "attached",
                 "writer_gen": 7
             }
         });
-        let ok = resolve_authoritative_handoff_params(
+        let err_cached = resolve_authoritative_handoff_params(
             "train",
             &summary_attached,
-            Some(&detail_ok),
+            Some(&detail_cached_stale),
             None,
         )
-        .unwrap();
-        assert_eq!(ok.host_incarnation, inc);
-        assert_eq!(ok.expected_writer_gen, 7);
+        .unwrap_err();
+        assert!(err_cached.to_string().contains("cached directory writer_gen"));
 
-        // 4. Live query_status writer_gen overrides missing inspect writer_gen cleanly!
+        // 3. Failed live query_status (`ok: false`) MUST fail closed even with cached writer_gen!
+        let live_failed = serde_json::json!({
+            "ok": false,
+            "writer_gen": 7,
+            "message": "host offline"
+        });
+        let err_failed = resolve_authoritative_handoff_params(
+            "train",
+            &summary_attached,
+            Some(&detail_cached_stale),
+            Some(&live_failed),
+        )
+        .unwrap_err();
+        assert!(err_failed.to_string().contains("host offline"));
+
+        // 4. Live query_status with writer_gen == 0 MUST fail closed!
+        let live_zero = serde_json::json!({ "ok": true, "writer_gen": 0 });
+        let err_zero = resolve_authoritative_handoff_params(
+            "train",
+            &summary_attached,
+            Some(&detail_cached_stale),
+            Some(&live_zero),
+        )
+        .unwrap_err();
+        assert!(err_zero.to_string().contains("writer_gen is 0"));
+
+        // 5. Verified live query_status (`ok: true`, `writer_gen > 0`) overrides stale cached value!
         let live_ok = serde_json::json!({ "ok": true, "writer_gen": 11 });
         let ok_live = resolve_authoritative_handoff_params(
             "train",
             &summary_attached,
-            Some(&detail_missing),
+            Some(&detail_cached_stale),
             Some(&live_ok),
         )
         .unwrap();
+        assert_eq!(ok_live.host_incarnation, inc);
         assert_eq!(ok_live.expected_writer_gen, 11);
+    }
+
+    #[tokio::test]
+    async fn attach_handoff_always_refreshes_stale_directory_writer_gen_via_live_query_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let sid = Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap();
+        let inc = Uuid::parse_str("99999999-aaaa-4bbb-8ccc-dddddddddddd").unwrap();
+        let summary = SessionSummaryView {
+            session_id: sid.to_string(),
+            short_id: "11111111".into(),
+            device: "gpu-box".into(),
+            agent_id: "507f1f77bcf86cd799439011".into(),
+            name: Some("train".into()),
+            tags: vec![],
+            cwd: None,
+            fg_process: None,
+            last_command: None,
+            exit_code: None,
+            oom_killed: None,
+            process_state: ProcessState::Running,
+            connectivity_state: ConnectivityState::Online,
+            attachment_state: AttachmentState::Attached,
+            recording_state: RecordingState::Active,
+            carrier: None,
+            rtt_ms: None,
+            watchers: 0,
+            pinned: false,
+            created_at_unix_ms: 1000,
+            last_activity_at_unix_ms: 2000,
+        };
+
+        // Case A: Directory inspect returns stale nonzero writer_gen=7, while live
+        // Control Plane `query_status` returns fresh authoritative writer_gen=12.
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_port = cp_listener.local_addr().unwrap().port();
+        let cp_query_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cp_query_srv = std::sync::Arc::clone(&cp_query_called);
+
+        let cp_srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = cp_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET ") {
+                    serde_json::json!({
+                        "session": {
+                            "host_incarnation": inc.to_string(),
+                            "attachment_state": "attached",
+                            "writer_gen": 7
+                        }
+                    })
+                    .to_string()
+                } else if first.starts_with("POST ") && first.contains("/control ") {
+                    assert!(req.contains("\"query_status\""));
+                    cp_query_srv.store(true, std::sync::atomic::Ordering::Release);
+                    serde_json::json!({
+                        "ok": true,
+                        "status": "active",
+                        "writer_gen": 12,
+                        "binding_gen": 3
+                    })
+                    .to_string()
+                } else {
+                    r#"{"error":"unexpected"}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dead_local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_local_port = dead_local_listener.local_addr().unwrap().port();
+        drop(dead_local_listener);
+
+        let cp = ControlPlaneClient::new(
+            format!("http://127.0.0.1:{cp_port}"),
+            "0123456789abcdef01234567",
+            "tok",
+        )
+        .unwrap();
+        let dead_local = crate::local_http::LocalHttpClient::with_base_url(
+            format!("http://127.0.0.1:{dead_local_port}"),
+            None,
+        )
+        .unwrap();
+
+        let params = resolve_live_handoff_params_for_session(
+            "train",
+            &summary,
+            sid,
+            Some(&cp),
+            &dead_local,
+            1,
+            Some("alice"),
+        )
+        .await
+        .expect("must refresh stale directory writer_gen via live query_status");
+        assert!(cp_query_called.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(params.host_incarnation, inc);
+        assert_eq!(params.expected_writer_gen, 12);
+        cp_srv.abort();
+
+        // Case B: Directory inspect returns cached nonzero writer_gen=7, but BOTH
+        // Control Plane and local daemon live query_status fail -> MUST fail closed!
+        let fail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_port = fail_listener.local_addr().unwrap().port();
+        let fail_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = fail_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET ") {
+                    serde_json::json!({
+                        "session": {
+                            "host_incarnation": inc.to_string(),
+                            "attachment_state": "attached",
+                            "writer_gen": 7
+                        }
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": false,
+                        "status": "failed",
+                        "message": "target unreachable"
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let cp_fail = ControlPlaneClient::new(
+            format!("http://127.0.0.1:{fail_port}"),
+            "0123456789abcdef01234567",
+            "tok",
+        )
+        .unwrap();
+        let err = resolve_live_handoff_params_for_session(
+            "train",
+            &summary,
+            sid,
+            Some(&cp_fail),
+            &dead_local,
+            1,
+            Some("alice"),
+        )
+        .await
+        .expect_err("failed live query_status must fail closed instead of using cached writer_gen=7");
+        assert!(err.to_string().contains("target unreachable"));
+        fail_srv.abort();
     }
 
     #[test]

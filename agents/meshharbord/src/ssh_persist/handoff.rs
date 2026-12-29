@@ -51,6 +51,49 @@ pub enum HostCommitHandoffOutcome {
         binding_gen: u64,
         blocked_since_ms: u64,
     },
+    /// Host authoritatively rejected the handoff commit (e.g. superseded writer_gen or exited session).
+    Rejected {
+        reason: String,
+    },
+    /// Host commit IPC outcome is uncertain (e.g. lost reply / timeout / transport error);
+    /// transaction MUST remain in `PendingHostCommit` reconciliation mode until resolved.
+    Uncertain {
+        detail: String,
+    },
+}
+
+/// Durable/in-memory tracking state for a handoff whose commit has been initiated
+/// toward `ssh-pty-host` (`Board A F2`, `Board C #3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingHostCommitState {
+    /// Recorded BEFORE invoking host IPC so any crash/timeout/lost reply keeps the
+    /// transaction eligible for host reconciliation and prevents bogus `Expired` transitions.
+    Submitted {
+        session_key: SessionKey,
+        recipient_binding_id: Uuid,
+        submitted_at_unix_ms: u64,
+    },
+    /// Host confirmed handoff is parked behind an in-flight OS write awaiting quiescence.
+    QuiescencePending {
+        writer_gen: u64,
+        binding_gen: u64,
+        blocked_since_ms: u64,
+    },
+    /// Commit reply was lost or uncertain; MUST be reconciled via `query_session_handoff_outcome`.
+    Uncertain {
+        last_error: String,
+        recorded_at_unix_ms: u64,
+    },
+}
+
+/// Record of a pending/submitted host handoff invalidated by an account transition so the
+/// caller can actively cancel/revoke any pending grant on `ssh-pty-host` (`Board A F7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisposedPendingHandoff {
+    pub handoff_id: Uuid,
+    pub session_key: SessionKey,
+    pub principal_id: String,
+    pub recipient_binding_id: Option<Uuid>,
 }
 
 /// Typed domain errors for [`HandoffManager`].
@@ -76,11 +119,14 @@ struct HandoffStore {
     current_account_epoch: u64,
     records: HashMap<Uuid, HandoffTransaction>,
     in_flight_commits: HashSet<Uuid>,
-    /// Tracks transactions whose commit reached `ssh-pty-host` and is parked in
-    /// `QuiescencePending` or awaiting lost-reply reconciliation (`Board A F2`).
-    pending_host_commits: HashMap<Uuid, (u64, u64, u64)>,
+    /// Tracks every transaction whose commit was initiated toward `ssh-pty-host`
+    /// (`Submitted`, `QuiescencePending`, or `Uncertain`) until authoritative resolution (`Board A F2`).
+    pending_host_commits: HashMap<Uuid, PendingHostCommitState>,
     /// Retained committed lease details (`(lease, confirmed_input_offset)`) for 300s status recovery.
     committed_leases: HashMap<Uuid, (WriterLease, u64)>,
+    /// Recently disposed handoff IDs aborted by an account transition (`Board A F7`) so late
+    /// `QuiescencePromoted` events on the keepalive monitor trigger immediate host rollback.
+    disposed_handoffs: HashMap<Uuid, u64>,
 }
 
 /// Local-daemon owner of transactional native-terminal handoffs.
@@ -99,6 +145,7 @@ impl HandoffManager {
                 in_flight_commits: HashSet::new(),
                 pending_host_commits: HashMap::new(),
                 committed_leases: HashMap::new(),
+                disposed_handoffs: HashMap::new(),
             }),
         }
     }
@@ -112,34 +159,122 @@ impl HandoffManager {
         }
     }
 
-    /// Advance local account epoch (e.g. account switch or logout), immediately
-    /// aborting any in-flight `Pending`/`Prepared` handoffs from prior epochs.
+    /// Advance local account epoch (e.g. account switch or logout), immediately aborting
+    /// any in-flight `Pending`/`Prepared` handoffs from prior epochs, pruning all prior-epoch
+    /// auxiliary maps (`committed_leases`, `pending_host_commits` — `Board A P2-E`), and
+    /// returning any submitted/pending host handoffs so callers can actively cancel/revoke
+    /// them on `ssh-pty-host` (`Board A F7`).
     pub fn set_active_account(
         &self,
         principal_id: impl Into<String>,
         account_epoch: u64,
         now_ms: u64,
-    ) {
+    ) -> Vec<DisposedPendingHandoff> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let new_principal = principal_id.into();
         let changed = guard.current_account_epoch != account_epoch
             || guard.current_principal_id != new_principal;
         guard.current_principal_id = new_principal;
         guard.current_account_epoch = account_epoch;
+        let mut disposed = Vec::new();
         if changed {
-            for tx in guard.records.values_mut() {
-                if matches!(tx.state, HandoffState::Pending | HandoffState::Prepared { .. })
-                    && tx.account_epoch != account_epoch
-                {
-                    tx.state = HandoffState::Aborted {
-                        reason: "account_epoch_changed".to_string(),
+            let prior_ids: Vec<Uuid> = guard
+                .records
+                .iter()
+                .filter(|(_, tx)| tx.account_epoch != account_epoch)
+                .map(|(&id, _)| id)
+                .collect();
+            for id in &prior_ids {
+                let had_pending_commit = guard.pending_host_commits.remove(id).is_some();
+                let had_in_flight = guard.in_flight_commits.contains(id);
+                guard.committed_leases.remove(id);
+                let disposed_entry = if let Some(tx) = guard.records.get_mut(id) {
+                    let recipient_binding_id = match tx.state {
+                        HandoffState::Prepared {
+                            recipient_binding_id,
+                            ..
+                        } => Some(recipient_binding_id),
+                        _ => None,
                     };
-                    tx.status_retention_until_unix_ms = tx
-                        .status_retention_until_unix_ms
-                        .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+                    if matches!(tx.state, HandoffState::Pending | HandoffState::Prepared { .. }) {
+                        tx.state = HandoffState::Aborted {
+                            reason: "account_epoch_changed".to_string(),
+                        };
+                        tx.status_retention_until_unix_ms = tx
+                            .status_retention_until_unix_ms
+                            .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+                    }
+                    if had_pending_commit || had_in_flight {
+                        Some(DisposedPendingHandoff {
+                            handoff_id: *id,
+                            session_key: tx.session_key,
+                            principal_id: tx.principal_id.clone(),
+                            recipient_binding_id,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(entry) = disposed_entry {
+                    guard.disposed_handoffs.insert(
+                        *id,
+                        now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
+                    );
+                    disposed.push(entry);
                 }
             }
+            // Prune any orphaned auxiliary entries belonging to prior epochs (`Board A P2-E`).
+            let drop_committed: Vec<Uuid> = guard
+                .committed_leases
+                .keys()
+                .copied()
+                .filter(|id| {
+                    !guard
+                        .records
+                        .get(id)
+                        .is_some_and(|tx| tx.account_epoch == account_epoch)
+                })
+                .collect();
+            for id in drop_committed {
+                guard.committed_leases.remove(&id);
+            }
+            let drop_pending: Vec<Uuid> = guard
+                .pending_host_commits
+                .keys()
+                .copied()
+                .filter(|id| {
+                    !guard
+                        .records
+                        .get(id)
+                        .is_some_and(|tx| tx.account_epoch == account_epoch)
+                })
+                .collect();
+            for id in drop_pending {
+                guard.pending_host_commits.remove(&id);
+            }
+            Self::gc_expired_retention(&mut guard, now_ms);
         }
+        disposed
+    }
+
+    /// True if `handoff_id` was explicitly invalidated by an account transition (`Board A F7`).
+    pub fn is_handoff_disposed_by_account_transition(&self, handoff_id: Uuid, now_ms: u64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.disposed_handoffs.retain(|_, until| *until > now_ms);
+        guard.disposed_handoffs.contains_key(&handoff_id)
+    }
+
+    /// Mark `handoff_id` as disposed by an account transition (used when epoch changes mid-IPC).
+    pub fn mark_handoff_disposed(&self, handoff_id: Uuid, now_ms: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_host_commits.remove(&handoff_id);
+        guard.committed_leases.remove(&handoff_id);
+        guard.disposed_handoffs.insert(
+            handoff_id,
+            now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
+        );
     }
 
     /// Create a fresh `Pending` handoff transaction returning a non-authorizing UUID.
@@ -151,7 +286,7 @@ impl HandoffManager {
         now_ms: u64,
     ) -> Result<HandoffTransaction, HandoffError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::gc_expired_retention(&mut guard.records, now_ms);
+        Self::gc_expired_retention(&mut guard, now_ms);
         Self::verify_active_caller(&guard, caller)?;
         if guard.records.len() >= MAX_TRACKED_HANDOFFS {
             return Err(HandoffError::CapacityExceeded);
@@ -176,7 +311,7 @@ impl HandoffManager {
         now_ms: u64,
     ) -> Result<HandoffTransaction, HandoffError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::gc_expired_retention(&mut guard.records, now_ms);
+        Self::gc_expired_retention(&mut guard, now_ms);
         Self::verify_active_caller(&guard, caller)?;
 
         let tx = guard
@@ -226,7 +361,7 @@ impl HandoffManager {
         F: FnOnce(SessionKey, u64, Uuid) -> Result<u64, String>,
     {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::gc_expired_retention(&mut guard.records, now_ms);
+        Self::gc_expired_retention(&mut guard, now_ms);
         Self::verify_active_caller(&guard, caller)?;
 
         let tx = guard
@@ -293,7 +428,7 @@ impl HandoffManager {
     {
         let (session_key, expected_writer_gen) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            Self::gc_expired_retention(&mut guard.records, now_ms);
+            Self::gc_expired_retention(&mut guard, now_ms);
             Self::verify_active_caller(&guard, caller)?;
             if guard.in_flight_commits.contains(&handoff_id) {
                 return Err(HandoffError::InvalidState(
@@ -326,7 +461,20 @@ impl HandoffManager {
                         return Err(HandoffError::Expired);
                     }
                     let info = (tx.session_key, tx.expected_writer_gen);
+                    // Record `PendingHostCommitState::Submitted` STRICTLY BEFORE invoking host IPC
+                    // so ANY lost reply, IPC error, or `QuiescencePending` keeps this transaction
+                    // in pending-reconciliation mode and NEVER expires as `Prepared` (`Board A F2`)!
+                    tx.status_retention_until_unix_ms = tx
+                        .status_retention_until_unix_ms
+                        .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
                     guard.in_flight_commits.insert(handoff_id);
+                    guard.pending_host_commits.entry(handoff_id).or_insert(
+                        PendingHostCommitState::Submitted {
+                            session_key: info.0,
+                            recipient_binding_id,
+                            submitted_at_unix_ms: now_ms,
+                        },
+                    );
                     info
                 }
                 HandoffState::Pending => {
@@ -367,7 +515,19 @@ impl HandoffManager {
             commit_on_host(handoff_id, session_key, expected_writer_gen, recipient_binding_id)
                 .await;
 
-        let host_outcome = host_res.map_err(HandoffError::InvalidState)?;
+        let host_outcome = match host_res {
+            Ok(outcome) => outcome,
+            Err(err_detail) => {
+                // If account epoch changed, mark disposed and fail cleanly.
+                if err_detail.contains("account_epoch_changed") {
+                    self.mark_handoff_disposed(handoff_id, now_ms);
+                    return Err(HandoffError::InvalidState(err_detail));
+                }
+                // Otherwise preserve `PendingHostCommitState::Uncertain` so `GET /handoff/{id}`
+                // keeps reconciling against `ssh-pty-host` instead of falsely expiring (`Board A F2`)!
+                HostCommitHandoffOutcome::Uncertain { detail: err_detail }
+            }
+        };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::verify_active_caller(&guard, caller)?;
         let tx = guard
@@ -406,15 +566,66 @@ impl HandoffManager {
                     .status_retention_until_unix_ms
                     .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
                 let out = tx.clone();
-                guard
-                    .pending_host_commits
-                    .insert(handoff_id, (writer_gen, binding_gen, blocked_since_ms));
+                guard.pending_host_commits.insert(
+                    handoff_id,
+                    PendingHostCommitState::QuiescencePending {
+                        writer_gen,
+                        binding_gen,
+                        blocked_since_ms,
+                    },
+                );
                 Ok((out, true))
             }
-            (HandoffState::Committed { .. }, _) => Ok((tx.clone(), false)),
-            (HandoffState::Expired, _) => Err(HandoffError::Expired),
+            (
+                HandoffState::Prepared {
+                    recipient_binding_id: bound_id,
+                    ..
+                },
+                HostCommitHandoffOutcome::Rejected { reason },
+            ) if *bound_id == recipient_binding_id => {
+                tx.state = HandoffState::Aborted {
+                    reason: reason.clone(),
+                };
+                tx.status_retention_until_unix_ms = tx
+                    .status_retention_until_unix_ms
+                    .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+                guard.pending_host_commits.remove(&handoff_id);
+                Err(HandoffError::InvalidState(reason))
+            }
+            (
+                HandoffState::Prepared {
+                    recipient_binding_id: bound_id,
+                    ..
+                },
+                HostCommitHandoffOutcome::Uncertain { detail },
+            ) if *bound_id == recipient_binding_id => {
+                tx.status_retention_until_unix_ms = tx
+                    .status_retention_until_unix_ms
+                    .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+                guard.pending_host_commits.insert(
+                    handoff_id,
+                    PendingHostCommitState::Uncertain {
+                        last_error: detail.clone(),
+                        recorded_at_unix_ms: now_ms,
+                    },
+                );
+                Err(HandoffError::InvalidState(format!(
+                    "handoff_commit_uncertain: {detail}"
+                )))
+            }
+            (HandoffState::Committed { .. }, _) => {
+                let out = tx.clone();
+                guard.pending_host_commits.remove(&handoff_id);
+                Ok((out, false))
+            }
+            (HandoffState::Expired, _) => {
+                guard.pending_host_commits.remove(&handoff_id);
+                Err(HandoffError::Expired)
+            }
             (HandoffState::Aborted { reason }, _) => {
-                Err(HandoffError::InvalidState(format!("aborted: {reason}")))
+                let r = reason.clone();
+                guard.pending_host_commits.remove(&handoff_id);
+                Err(HandoffError::InvalidState(format!("aborted: {r}")))
             }
             _ => Err(HandoffError::InvalidState(
                 "handoff state changed concurrently during commit".to_string(),
@@ -422,7 +633,7 @@ impl HandoffManager {
         }
     }
 
-    /// Reconcile a `Prepared` or quiescence-pending transaction against the host's
+    /// Reconcile a `Prepared` or pending-host-commit transaction against the host's
     /// authoritative `handoff_id` outcome (called on status query AND quiescence promotion
     /// events so delayed promotion or lost host replies always resolve cleanly — `Board A F2`).
     pub fn apply_reconciled_host_outcome(
@@ -435,7 +646,9 @@ impl HandoffManager {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard.records.get_mut(&handoff_id)?;
         if !matches!(tx.state, HandoffState::Prepared { .. }) {
-            return Some(tx.clone());
+            let out = tx.clone();
+            guard.pending_host_commits.remove(&handoff_id);
+            return Some(out);
         }
         if let Some(new_writer_gen) = committed_writer_gen {
             tx.state = HandoffState::Committed { new_writer_gen };
@@ -458,14 +671,74 @@ impl HandoffManager {
         Some(tx.clone())
     }
 
+    /// Update a pending host commit to `QuiescencePending` when reconciliation discovers the
+    /// host parked the handoff behind an in-flight OS write.
+    pub fn record_reconciled_quiescence_pending(
+        &self,
+        handoff_id: Uuid,
+        writer_gen: u64,
+        binding_gen: u64,
+        blocked_since_ms: u64,
+        now_ms: u64,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.records.get_mut(&handoff_id)
+            && matches!(tx.state, HandoffState::Prepared { .. })
+        {
+            tx.status_retention_until_unix_ms = tx
+                .status_retention_until_unix_ms
+                .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+            guard.pending_host_commits.insert(
+                handoff_id,
+                PendingHostCommitState::QuiescencePending {
+                    writer_gen,
+                    binding_gen,
+                    blocked_since_ms,
+                },
+            );
+        }
+    }
+
+    /// Clear `pending_host_commits` when the host authoritatively confirms `Unknown`
+    /// AND the transaction's prepare TTL has already expired (meaning commit never reached host).
+    pub fn clear_uncertain_if_host_unknown_and_expired(&self, handoff_id: Uuid, now_ms: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            guard.pending_host_commits.get(&handoff_id),
+            Some(PendingHostCommitState::Uncertain { .. })
+        ) && guard
+            .records
+            .get(&handoff_id)
+            .is_some_and(|tx| tx.is_prepare_expired(now_ms))
+        {
+            guard.pending_host_commits.remove(&handoff_id);
+        }
+    }
+
+    /// Whether `handoff_id` requires host outcome reconciliation via `query_session_handoff_outcome`
+    /// (`Submitted`, `QuiescencePending`, or `Uncertain` — `Board A F2`, `Board C #3`).
+    pub fn needs_host_reconciliation(&self, handoff_id: Uuid) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_host_commits.contains_key(&handoff_id)
+            || guard.in_flight_commits.contains(&handoff_id)
+    }
+
     /// Whether `handoff_id` is currently waiting on host quiescence promotion.
     pub fn is_quiescence_pending(&self, handoff_id: Uuid) -> Option<(u64, u64, u64)> {
-        self.inner
+        match self
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pending_host_commits
             .get(&handoff_id)
-            .copied()
+        {
+            Some(PendingHostCommitState::QuiescencePending {
+                writer_gen,
+                binding_gen,
+                blocked_since_ms,
+            }) => Some((*writer_gen, *binding_gen, *blocked_since_ms)),
+            _ => None,
+        }
     }
 
     /// Record the committed [`WriterLease`] + `confirmed_input_offset` for `handoff_id`
@@ -497,7 +770,7 @@ impl HandoffManager {
         now_ms: u64,
     ) -> Result<HandoffTransaction, HandoffError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::gc_expired_retention(&mut guard.records, now_ms);
+        Self::gc_expired_retention(&mut guard, now_ms);
         Self::verify_active_caller(&guard, caller)?;
 
         let tx = guard
@@ -514,7 +787,10 @@ impl HandoffManager {
                 tx.status_retention_until_unix_ms = tx
                     .status_retention_until_unix_ms
                     .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
-                Ok(tx.clone())
+                let out = tx.clone();
+                guard.pending_host_commits.remove(&handoff_id);
+                guard.committed_leases.remove(&handoff_id);
+                Ok(out)
             }
             HandoffState::Committed { .. } => Err(HandoffError::InvalidState(
                 "cannot abort already-committed handoff".to_string(),
@@ -531,7 +807,7 @@ impl HandoffManager {
         now_ms: u64,
     ) -> Result<HandoffTransaction, HandoffError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::gc_expired_retention(&mut guard.records, now_ms);
+        Self::gc_expired_retention(&mut guard, now_ms);
         Self::verify_active_caller(&guard, caller)?;
 
         let is_pending_host_commit = guard.pending_host_commits.contains_key(&handoff_id);
@@ -590,8 +866,14 @@ impl HandoffManager {
         Ok(())
     }
 
-    fn gc_expired_retention(records: &mut HashMap<Uuid, HandoffTransaction>, now_ms: u64) {
-        records.retain(|_, tx| tx.is_status_retained(now_ms));
+    fn gc_expired_retention(store: &mut HandoffStore, now_ms: u64) {
+        store.records.retain(|_, tx| tx.is_status_retained(now_ms));
+        let records = &store.records;
+        store.committed_leases.retain(|id, _| records.contains_key(id));
+        store
+            .pending_host_commits
+            .retain(|id, _| records.contains_key(id));
+        store.disposed_handoffs.retain(|_, until| *until > now_ms);
     }
 }
 
@@ -828,5 +1110,98 @@ mod tests {
             ),
             Err(HandoffError::NotFound)
         );
+    }
+
+    #[tokio::test]
+    async fn uncertain_commit_stays_reconcilable_past_prepare_ttl_and_prunes_auxiliary_maps() {
+        let mgr = HandoffManager::new("user-alice", 1);
+        let auth = LocalCallerAuth {
+            principal_id: "user-alice".into(),
+            account_epoch: 1,
+        };
+        let t0 = 10_000_000u64;
+        let key = sample_key();
+
+        let tx = mgr.create_handoff(&auth, key, 1, t0).unwrap();
+        let prep = mgr.claim_recipient(tx.handoff_id, &auth, 777, t0 + 100).unwrap();
+        let bound_id = match prep.state {
+            HandoffState::Prepared {
+                recipient_binding_id,
+                ..
+            } => recipient_binding_id,
+            other => panic!("expected Prepared, got {other:?}"),
+        };
+
+        // Simulate IPC timeout / lost commit reply -> MUST stay in pending reconciliation mode!
+        let err = mgr
+            .commit_handoff_async(tx.handoff_id, &auth, bound_id, t0 + 200, |_, _, _, _| async {
+                Err("ipc reply timed out".to_string())
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("handoff_commit_uncertain"));
+        assert!(
+            mgr.needs_host_reconciliation(tx.handoff_id),
+            "uncertain commit must remain in pending_host_commits for reconciliation"
+        );
+
+        // Even well past 30s prepare_ttl, query_status MUST NOT falsely expire it as Prepared!
+        let still_prep = mgr
+            .query_status(tx.handoff_id, &auth, t0 + HANDOFF_PREPARE_TTL_MS + 5_000)
+            .unwrap();
+        assert!(matches!(still_prep.state, HandoffState::Prepared { .. }));
+
+        // Once host reconciliation discovers Committed, transaction resolves cleanly!
+        let resolved = mgr
+            .apply_reconciled_host_outcome(
+                tx.handoff_id,
+                t0 + HANDOFF_PREPARE_TTL_MS + 6_000,
+                Some(2),
+                None,
+            )
+            .unwrap();
+        assert_eq!(resolved.state, HandoffState::Committed { new_writer_gen: 2 });
+        assert!(!mgr.needs_host_reconciliation(tx.handoff_id));
+
+        // Record a committed lease, then verify account transition & GC prune auxiliary maps (`Board A P2-E`).
+        let lease = WriterLease {
+            writer_id: Uuid::new_v4(),
+            writer_gen: 2,
+            binding_gen: 1,
+            binding_id: bound_id,
+            principal_id: "user-alice".into(),
+            device_label: None,
+            input_stream_id: Uuid::new_v4(),
+            capability_token: meshharbor_node_core::session::OpaqueRevocableToken::new("tok"),
+        };
+        mgr.record_committed_lease(tx.handoff_id, lease, 42);
+        assert!(mgr.committed_lease(tx.handoff_id).is_some());
+
+        // Pending commit in epoch 1 gets reported as disposed on account switch and all maps pruned!
+        let tx2 = mgr.create_handoff(&auth, key, 2, t0 + 50_000).unwrap();
+        let prep2 = mgr.claim_recipient(tx2.handoff_id, &auth, 778, t0 + 50_100).unwrap();
+        let bid2 = match prep2.state {
+            HandoffState::Prepared {
+                recipient_binding_id,
+                ..
+            } => recipient_binding_id,
+            _ => unreachable!(),
+        };
+        let _ = mgr
+            .commit_handoff_async(tx2.handoff_id, &auth, bid2, t0 + 50_200, |_, _, _, _| async {
+                Ok(HostCommitHandoffOutcome::PendingQuiescence {
+                    writer_gen: 3,
+                    binding_gen: 1,
+                    blocked_since_ms: t0 + 50_200,
+                })
+            })
+            .await
+            .unwrap();
+        let disposed = mgr.set_active_account("user-bob", 2, t0 + 51_000);
+        assert_eq!(disposed.len(), 1);
+        assert_eq!(disposed[0].handoff_id, tx2.handoff_id);
+        assert!(mgr.committed_lease(tx.handoff_id).is_none());
+        assert!(!mgr.needs_host_reconciliation(tx2.handoff_id));
+        assert!(mgr.is_handoff_disposed_by_account_transition(tx2.handoff_id, t0 + 51_000));
     }
 }

@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 const MAX_RETAINED_TOMBSTONES: usize = 256;
 const MAX_PENDING_OUTBOUND_ENVELOPES: usize = 256;
+const MAX_PENDING_COMMAND_BLOCKS: usize = 256;
 const EPOCH_FILE_NAME: &str = "directory-publisher-epoch.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -418,6 +419,9 @@ impl DirectoryPublisherHandle {
 
         tokio::spawn(async move {
             let mut pending_outbound: VecDeque<DirectoryEnvelope> = VecDeque::new();
+            // Separate bounded ring for non-reconstructible `CommandBlock` events (`Board A P2-D`):
+            // session/viewer delta overflow or reconnect snapshots NEVER drop pending command blocks!
+            let mut pending_command_blocks: VecDeque<CommandBlockRecord> = VecDeque::new();
             let mut overflow_needs_snapshot = false;
 
             let enqueue_delta = |pending: &mut VecDeque<DirectoryEnvelope>,
@@ -428,8 +432,8 @@ impl DirectoryPublisherHandle {
                     return;
                 }
                 if pending.len() >= MAX_PENDING_OUTBOUND_ENVELOPES {
-                    // Replace stale queued deltas with a pending fresh snapshot cut instead
-                    // of blocking the command actor indefinitely during an outage.
+                    // Replace stale queued session/inventory deltas with a pending fresh snapshot cut
+                    // without dropping `pending_command_blocks` or blocking command acks.
                     pending.clear();
                     *overflow = true;
                 } else {
@@ -446,6 +450,14 @@ impl DirectoryPublisherHandle {
                     pending.push_back(env);
                 };
 
+            let enqueue_command_block =
+                |ring: &mut VecDeque<CommandBlockRecord>, block: CommandBlockRecord| {
+                    while ring.len() >= MAX_PENDING_COMMAND_BLOCKS {
+                        ring.pop_front();
+                    }
+                    ring.push_back(block);
+                };
+
             loop {
                 // If overflow coalescing was triggered and pending queue is drained,
                 // materialize a fresh consistent snapshot from `core` ready to send.
@@ -455,7 +467,12 @@ impl DirectoryPublisherHandle {
                     overflow_needs_snapshot = false;
                 }
 
-                let has_pending = !pending_outbound.is_empty();
+                let can_send_cmd_block = !overflow_needs_snapshot
+                    && pending_outbound.is_empty()
+                    && !pending_command_blocks.is_empty()
+                    && core.adoption_complete()
+                    && core.snapshot_published_for_epoch;
+                let has_pending = !pending_outbound.is_empty() || can_send_cmd_block;
                 tokio::select! {
                     biased;
                     maybe_cmd = rx.recv() => {
@@ -480,8 +497,8 @@ impl DirectoryPublisherHandle {
                             PublisherCommand::Reconnect { reply } => match core.on_reconnect() {
                                 Ok(maybe_env) => {
                                     let epoch = core.publisher_epoch();
-                                    // Drop all superseded pre-reconnect offline deltas immediately
-                                    // and queue ONLY the fresh epoch snapshot without blocking ack!
+                                    // Drop superseded pre-reconnect session-state deltas and queue
+                                    // the fresh epoch snapshot, while PRESERVING pending command blocks!
                                     pending_outbound.clear();
                                     overflow_needs_snapshot = false;
                                     if let Some(env) = maybe_env {
@@ -521,9 +538,7 @@ impl DirectoryPublisherHandle {
                                 }
                             }
                             PublisherCommand::CommandBlock(block) => {
-                                if let Some(env) = core.record_command_block(block) {
-                                    enqueue_delta(&mut pending_outbound, &mut overflow_needs_snapshot, env);
-                                }
+                                enqueue_command_block(&mut pending_command_blocks, block);
                             }
                             PublisherCommand::ViewerDelta {
                                 session_id,
@@ -562,12 +577,17 @@ impl DirectoryPublisherHandle {
                             Ok(permit) => {
                                 if let Some(env) = pending_outbound.pop_front() {
                                     permit.send(env);
+                                } else if let Some(block) = pending_command_blocks.pop_front() {
+                                    if let Some(env) = core.record_command_block(block) {
+                                        permit.send(env);
+                                    }
                                 }
                             }
                             Err(_) => {
                                 // Outbound receiver permanently closed; keep processing commands
                                 // without hanging callers while dropping unsent envelopes.
                                 pending_outbound.clear();
+                                pending_command_blocks.clear();
                                 overflow_needs_snapshot = false;
                             }
                         }
@@ -847,6 +867,93 @@ mod tests {
         assert!(
             saw_epoch2_snapshot,
             "fresh epoch-2 InventorySnapshot must be delivered after draining full queue"
+        );
+    }
+
+    #[tokio::test]
+    async fn overflow_and_reconnect_preserve_pending_command_blocks_in_dedicated_ring() {
+        use meshharbor_node_core::session::{CommandProvenance, ProvenanceConfidence};
+
+        let tmp = TempDir::new().unwrap();
+        let agent_id = ObjectId::new();
+        // Tiny outbound channel so overflow coalescing definitely triggers while receiver pauses.
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let handle =
+            DirectoryPublisherHandle::spawn(agent_id, Some(tmp.path().to_path_buf()), out_tx)
+                .expect("spawn publisher");
+
+        let _ = handle
+            .complete_adoption(Vec::new(), Vec::new())
+            .await
+            .expect("complete adoption");
+
+        // Emit 3 distinct non-reconstructible CommandBlock records while channel is stalled,
+        // interleaved with 300 SessionOpened deltas that trigger overflow coalescing!
+        let sid = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+        let mut expected_block_ids = Vec::new();
+        for idx in 0..3u64 {
+            let block_id = Uuid::new_v4();
+            expected_block_ids.push(block_id);
+            handle
+                .emit_command_block(CommandBlockRecord {
+                    command_block_id: block_id,
+                    session_id: sid,
+                    host_incarnation: inc,
+                    provenance: CommandProvenance::ShellReported,
+                    confidence: ProvenanceConfidence::High,
+                    command_text: Some(format!("cargo test #{idx}")),
+                    cwd: Some("/work".into()),
+                    started_at_unix_ms: 1_000 + idx,
+                    finished_at_unix_ms: Some(1_500 + idx),
+                    exit_code: Some(0),
+                })
+                .await;
+        }
+        for i in 0..300usize {
+            let rec = sample_session(agent_id, &format!("flood-{i}"));
+            handle.emit_session_opened(rec).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Trigger Reconnect on top of overflow!
+        let epoch2 = handle.on_reconnect().await.expect("reconnect ok");
+        assert_eq!(epoch2, 2);
+
+        let mut saw_epoch2_snapshot = false;
+        let mut delivered_blocks = Vec::new();
+        let mut last_epoch2_seq = 0u64;
+        while let Ok(Some(env)) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), out_rx.recv()).await
+        {
+            if env.publisher_epoch == 2 {
+                assert!(
+                    env.publisher_seq > last_epoch2_seq,
+                    "epoch-2 sequence numbers must stay strictly monotonic"
+                );
+                last_epoch2_seq = env.publisher_seq;
+                match env.payload {
+                    DirectoryPayload::InventorySnapshot { .. } => {
+                        saw_epoch2_snapshot = true;
+                    }
+                    DirectoryPayload::CommandBlock(blk) => {
+                        assert!(
+                            saw_epoch2_snapshot,
+                            "command blocks must be delivered strictly after epoch snapshot"
+                        );
+                        delivered_blocks.push(blk.command_block_id);
+                    }
+                    _ => {}
+                }
+            }
+            if delivered_blocks.len() == expected_block_ids.len() {
+                break;
+            }
+        }
+        assert!(saw_epoch2_snapshot);
+        assert_eq!(
+            delivered_blocks, expected_block_ids,
+            "all pending CommandBlock records must survive delta overflow and reconnect"
         );
     }
 }

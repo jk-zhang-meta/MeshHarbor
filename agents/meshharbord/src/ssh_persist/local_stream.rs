@@ -145,9 +145,20 @@ pub struct LocalSessionStreamHub {
     staged_events: Mutex<HashMap<Uuid, Vec<LocalStreamBackendEvent>>>,
     /// Epoch-fenced writer leases & single-claim prepared handoff recipient bindings (`Board A F7`, `F14`).
     lease_cache: Mutex<EpochFencedLeaseCache>,
+    /// Remote peer writer leases cached strictly per `(session_id, host_incarnation, caller_principal_id)`
+    /// for authoritative QUIC `PrepareReconnect` + `CommitReconnect` (`Board A F13`, `N4`).
+    remote_leases: Mutex<HashMap<(Uuid, Uuid, String), WriterLease>>,
     carrier_hook: Mutex<Option<CarrierSignalHook>>,
     /// Enrolled local `agent_id` for remote target routing detection (`Board A F6`, `Board C #2`).
     local_agent_id: Mutex<Option<String>>,
+    /// Enrolled local `tenant_id` for remote QUIC peer tenant verification (`Board A N4`).
+    local_tenant_id: Mutex<Option<String>>,
+    /// Active local principal ID (synchronized on startup and every account transition).
+    active_principal_id: Mutex<String>,
+    /// Whether this node permits inbound remote SSH/session management (`Board A N4`).
+    remote_ssh_enabled: AtomicBool,
+    /// Optional explicit allowlist of authorized remote principals (`Board A N4`).
+    authorized_remote_principals: Mutex<Option<std::collections::HashSet<String>>>,
 }
 
 impl std::fmt::Debug for LocalSessionStreamHub {
@@ -173,9 +184,131 @@ impl LocalSessionStreamHub {
                 leases: HashMap::new(),
                 prepared_handoff_bindings: Vec::new(),
             }),
+            remote_leases: Mutex::new(HashMap::new()),
             carrier_hook: Mutex::new(None),
             local_agent_id: Mutex::new(None),
+            local_tenant_id: Mutex::new(None),
+            active_principal_id: Mutex::new(String::new()),
+            remote_ssh_enabled: AtomicBool::new(true),
+            authorized_remote_principals: Mutex::new(None),
         })
+    }
+
+    pub fn set_local_tenant_id(&self, tenant_id: Option<String>) {
+        let cleaned = tenant_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self
+            .local_tenant_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cleaned;
+    }
+
+    pub fn local_tenant_id(&self) -> Option<String> {
+        self.local_tenant_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_active_principal_id(&self, principal_id: &str) {
+        *self
+            .active_principal_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = principal_id.trim().to_string();
+    }
+
+    pub fn active_principal_id(&self) -> String {
+        self.active_principal_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_remote_ssh_enabled(&self, enabled: bool) {
+        self.remote_ssh_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn remote_ssh_enabled(&self) -> bool {
+        self.remote_ssh_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_authorized_remote_principals(
+        &self,
+        principals: Option<std::collections::HashSet<String>>,
+    ) {
+        *self
+            .authorized_remote_principals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = principals;
+    }
+
+    pub fn is_remote_principal_authorized(&self, principal_id: &str) -> bool {
+        let p = principal_id.trim();
+        if p.is_empty() {
+            return false;
+        }
+        let guard = self
+            .authorized_remote_principals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(allowlist) => allowlist.contains(p),
+            None => true,
+        }
+    }
+
+    /// Cache an authoritative writer lease for a remote peer principal (`Board A F13`).
+    pub fn record_remote_writer_lease(
+        &self,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+        principal_id: &str,
+        lease: WriterLease,
+    ) {
+        let p = principal_id.trim();
+        if p.is_empty() {
+            return;
+        }
+        self.remote_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((session_id, host_incarnation, p.to_string()), lease);
+    }
+
+    pub fn lookup_remote_writer_lease(
+        &self,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+        principal_id: &str,
+        expected_writer_gen: u64,
+    ) -> Option<WriterLease> {
+        let p = principal_id.trim();
+        if p.is_empty() {
+            return None;
+        }
+        self.remote_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(session_id, host_incarnation, p.to_string()))
+            .filter(|l| l.writer_gen == expected_writer_gen)
+            .cloned()
+    }
+
+    pub fn clear_remote_writer_lease(
+        &self,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+        principal_id: &str,
+    ) {
+        let p = principal_id.trim();
+        if p.is_empty() {
+            return;
+        }
+        self.remote_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(session_id, host_incarnation, p.to_string()));
     }
 
     pub fn set_local_agent_id(&self, agent_id: Option<String>) {
@@ -223,6 +356,10 @@ impl LocalSessionStreamHub {
             cache.prepared_handoff_bindings.clear();
             self.account_epoch.store(new_epoch, Ordering::Release);
         }
+        self.remote_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let _ = self.epoch_tx.send(new_epoch);
     }
 
@@ -350,33 +487,28 @@ impl LocalSessionStreamHub {
     }
 
     /// Single-claim binding of one newly attached `Writer` stream to a prepared handoff
-    /// recipient slot for `(captured_epoch, session_id, host_incarnation)`.
-    fn claim_prepared_handoff_binding_for_stream(
+    /// recipient slot for `(captured_epoch, session_id, host_incarnation)` (`Board A F14`).
+    ///
+    /// STRICTLY requires an explicit matching `handoff_binding_id` (from `SessionStreamHello.handoff_binding_id`
+    /// or explicit upgrade query/header parameter) — NEVER falls back to an arbitrary oldest slot!
+    pub(crate) fn claim_prepared_handoff_binding_for_stream(
         &self,
         captured_epoch: u64,
         session_id: Uuid,
         host_incarnation: Uuid,
         stream_id: Uuid,
+        explicit_handoff_binding_id: Option<Uuid>,
     ) -> Option<(Uuid, Uuid)> {
+        let target_binding_id = explicit_handoff_binding_id?;
         let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.epoch != captured_epoch {
             return None;
         }
-        // Prefer exact `stream_id == recipient_binding_id` match first.
         if let Some(slot) = cache.prepared_handoff_bindings.iter_mut().find(|b| {
             b.session_id == session_id
                 && b.host_incarnation == host_incarnation
-                && b.recipient_binding_id == stream_id
+                && b.recipient_binding_id == target_binding_id
                 && (b.bound_stream_id.is_none() || b.bound_stream_id == Some(stream_id))
-        }) {
-            slot.bound_stream_id = Some(stream_id);
-            return Some((slot.handoff_id, slot.recipient_binding_id));
-        }
-        // Otherwise claim the oldest unbound prepared slot for this exact session incarnation.
-        if let Some(slot) = cache.prepared_handoff_bindings.iter_mut().find(|b| {
-            b.session_id == session_id
-                && b.host_incarnation == host_incarnation
-                && b.bound_stream_id.is_none()
         }) {
             slot.bound_stream_id = Some(stream_id);
             return Some((slot.handoff_id, slot.recipient_binding_id));
@@ -717,7 +849,7 @@ impl Drop for PendingInputQueue {
 /// belongs to THIS stream (`Board A F14`, `Board C #5`).
 ///
 /// Unrelated observers and viewers NEVER match and NEVER adopt another stream's lease!
-fn should_accept_promoted_lease(
+pub(crate) fn should_accept_promoted_lease(
     allow_write: bool,
     pending_promotion_binding_id: Option<Uuid>,
     pending_promotion_handoff_id: Option<Uuid>,
@@ -866,13 +998,18 @@ pub(crate) async fn send_ipc_notify_policy<W>(
     wr: &mut W,
     min_duration_secs: u32,
     on_nonzero_exit: bool,
+    disabled: bool,
 ) -> Result<(), String>
 where
     W: AsyncWrite + Unpin,
 {
-    let policy = meshharbor_node_core::session::NotifyPolicy::Custom {
-        min_duration_secs: u64::from(min_duration_secs),
-        on_nonzero_exit,
+    let policy = if disabled {
+        meshharbor_node_core::session::NotifyPolicy::Never
+    } else {
+        meshharbor_node_core::session::NotifyPolicy::Custom {
+            min_duration_secs: u64::from(min_duration_secs),
+            on_nonzero_exit,
+        }
     };
     let body = serde_json::to_vec(&crate::ssh_pty_host::SessionNotifyPolicyIpcRequest { policy })
         .map_err(|e| e.to_string())?;
@@ -968,11 +1105,14 @@ pub(crate) async fn wait_control_response_buffering_events(
         }
         match tokio::time::timeout(rem, ipc_rx.recv()).await {
             Ok(Some(Ok(Some((IPC_SESSION_CONTROL_RESP, body))))) => {
-                return serde_json::from_slice::<SessionControlIpcResponse>(&body)
-                    .map_err(|e| format!("decode control response: {e}"));
+                return crate::ssh_pty_host::decode_session_ipc_json::<SessionControlIpcResponse>(
+                    &body,
+                )
+                .map_err(|e| format!("decode control response: {e}"));
             }
             Ok(Some(Ok(Some((IPC_SESSION_EVENT_PUSH, body))))) => {
-                if let Ok(ev) = serde_json::from_slice::<SessionHostEventPush>(&body)
+                if let Ok(ev) =
+                    crate::ssh_pty_host::decode_session_ipc_json::<SessionHostEventPush>(&body)
                     && early_events.len() < 256
                 {
                     early_events.push(ev);
@@ -990,8 +1130,20 @@ pub(crate) async fn wait_control_response_buffering_events(
 
 /// Serve one upgraded loopback binary WebSocket session stream (`/api/local/session/stream`).
 pub async fn serve_local_session_stream<S>(
+    ws: WebSocketStream<S>,
+    hub: Arc<LocalSessionStreamHub>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_local_session_stream_with_handoff_binding(ws, hub, None).await;
+}
+
+/// Serve one upgraded loopback binary WebSocket session stream with an optional explicit
+/// `handoff_binding_id` supplied via HTTP upgrade query/header parameter (`Board A F14`).
+pub async fn serve_local_session_stream_with_handoff_binding<S>(
     mut ws: WebSocketStream<S>,
     hub: Arc<LocalSessionStreamHub>,
+    upgrade_handoff_binding_id: Option<Uuid>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1042,6 +1194,22 @@ pub async fn serve_local_session_stream<S>(
         }
     };
 
+    if let (Some(h_bid), Some(u_bid)) = (hello.handoff_binding_id, upgrade_handoff_binding_id)
+        && h_bid != u_bid
+    {
+        let err_flow = HostStreamFlowController::new(expected_epoch, hello_frame.stream_id, 1);
+        let _ = send_error_frame(
+            &mut ws,
+            &err_flow,
+            &SessionStreamError::InvalidPayload {
+                detail: "handoff_binding_id mismatch between Hello and upgrade parameter".into(),
+            },
+        )
+        .await;
+        return;
+    }
+    let explicit_handoff_binding_id = hello.handoff_binding_id.or(upgrade_handoff_binding_id);
+
     let initial_credits = if hello.initial_credit_bytes == 0 {
         DEFAULT_INITIAL_CREDIT_BYTES
     } else {
@@ -1091,6 +1259,8 @@ pub async fn serve_local_session_stream<S>(
         }
     }
 
+    #[cfg(not(feature = "ssh-server"))]
+    let _ = (&explicit_handoff_binding_id, &epoch_rx);
     #[cfg(not(feature = "ssh-server"))]
     {
         let _ = send_error_frame(
@@ -1274,14 +1444,15 @@ pub async fn serve_local_session_stream<S>(
                 });
             }
             ControlOutcome::WriterOccupied { writer_gen, .. } => {
-                // First check whether this stream is the single recipient of a `Prepared`
-                // handoff transaction (`Board A F14`, `Board C #5`).
+                // First check whether this stream explicitly presents the exact
+                // `handoff_binding_id` of a `Prepared` handoff slot (`Board A F14`, `Board C #5`).
                 if allow_write
                     && let Some((hid, rbid)) = hub.claim_prepared_handoff_binding_for_stream(
                         expected_epoch,
                         hello.session_id,
                         entry.host_incarnation,
                         hello_frame.stream_id,
+                        explicit_handoff_binding_id,
                     )
                 {
                     claimed_handoff_slot = true;
@@ -1506,6 +1677,7 @@ pub async fn serve_local_session_stream<S>(
         let mut input_retry_deadline: Option<tokio::time::Instant> = None;
         let mut exit_drain_deadline: Option<tokio::time::Instant> = None;
         let mut host_exited = false;
+        let mut ipc_eof = false;
 
         // Deliver authoritative initial SnapshotBarrier if output already exists.
         if let Some(snap) = attach_resp.snapshot
@@ -1713,7 +1885,7 @@ pub async fn serve_local_session_stream<S>(
                         &mut ws,
                         &flow,
                         &SessionStreamError::InvalidPayload {
-                            detail: "final_output_drain_timed_out: pending output undrained before exit".into(),
+                            detail: "incomplete_final_output_delivery: pending output undrained before exit".into(),
                         },
                     )
                     .await;
@@ -1898,11 +2070,13 @@ pub async fn serve_local_session_stream<S>(
                                             SessionStreamControl::NotifyPolicy {
                                                 min_duration_secs,
                                                 on_nonzero_exit,
+                                                disabled,
                                             } => {
                                                 let _ = send_ipc_notify_policy(
                                                     &mut ipc_wr,
                                                     min_duration_secs,
                                                     on_nonzero_exit,
+                                                    disabled,
                                                 )
                                                 .await;
                                             }
@@ -1976,7 +2150,7 @@ pub async fn serve_local_session_stream<S>(
                         _ => {}
                     }
                 }
-                ipc_raw = ipc_rx.recv() => {
+                ipc_raw = ipc_rx.recv(), if !ipc_eof => {
                     match ipc_raw {
                         Some(Ok(Some((IPC_SESSION_INPUT_ACK, body)))) => {
                             let Ok(ack_msg) = serde_json::from_slice::<SessionInputIpcResponse>(&body) else {
@@ -2093,7 +2267,9 @@ pub async fn serve_local_session_stream<S>(
                             }
                         }
                         Some(Ok(Some((IPC_SESSION_CONTROL_RESP, body)))) => {
-                            let Ok(resp) = serde_json::from_slice::<SessionControlIpcResponse>(&body) else {
+                            let Ok(resp) = crate::ssh_pty_host::decode_session_ipc_json::<
+                                SessionControlIpcResponse,
+                            >(&body) else {
                                 continue;
                             };
                             if allow_write
@@ -2139,7 +2315,9 @@ pub async fn serve_local_session_stream<S>(
                             }
                         }
                         Some(Ok(Some((IPC_SESSION_EVENT_PUSH, body)))) => {
-                            let Ok(ev) = serde_json::from_slice::<SessionHostEventPush>(&body) else {
+                            let Ok(ev) = crate::ssh_pty_host::decode_session_ipc_json::<
+                                SessionHostEventPush,
+                            >(&body) else {
                                 continue;
                             };
                             match ev {
@@ -2262,8 +2440,28 @@ pub async fn serve_local_session_stream<S>(
                         }
                         Some(Ok(Some(_))) => {}
                         Some(Ok(None)) | Some(Err(_)) | None => {
-                            let _ = ws.close(None).await;
-                            break;
+                            // Never abandon pending downstream output drain on upstream IPC EOF (`Board A F9`)!
+                            ipc_eof = true;
+                            host_exited = true;
+                            if resync_pending {
+                                let _ = send_error_frame(
+                                    &mut ws,
+                                    &flow,
+                                    &SessionStreamError::InvalidPayload {
+                                        detail: "incomplete_final_output_delivery: host IPC closed before snapshot resync completed".into(),
+                                    },
+                                )
+                                .await;
+                                break;
+                            }
+                            if !flush_pending_output(&mut ws, &mut flow).await {
+                                break;
+                            }
+                            if flow.pending_output_bytes() > 0 || flow.is_output_paused() {
+                                exit_drain_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + FINAL_EXIT_DRAIN_GRACE
+                                });
+                            }
                         }
                     }
                 }
@@ -2475,7 +2673,17 @@ where
         Err(crate::ssh_persist::resource_broker::ResourceAdmissionError::SessionNotRegistered(
             _,
         )) => None,
-        Err(_) => return false,
+        Err(err) => {
+            let _ = send_error_frame(
+                ws,
+                flow,
+                &SessionStreamError::InvalidPayload {
+                    detail: format!("snapshot_admission_rejected: {err}"),
+                },
+            )
+            .await;
+            return false;
+        }
     };
     let Ok(frame) = flow.begin_snapshot_barrier(payload) else {
         return false;
@@ -2548,6 +2756,7 @@ pub async fn run_remote_bridge_stream(
     mode: String,
     principal_id: String,
     initial_credits: u32,
+    resume_lease: Option<(Uuid, u64, u64)>,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
     outbound_tx: mpsc::Sender<meshharbor_remote_control::signaling::ClientMsg>,
     device_key: Option<Arc<crate::peer_auth::DeviceKey>>,
@@ -2653,7 +2862,8 @@ pub async fn run_remote_bridge_stream(
                         notify_closed(&outbound_tx, "client_close");
                         return;
                     }
-                    SessionStreamFrameKind::CreditReplenish => continue,
+                    SessionStreamFrameKind::CreditReplenish
+                    | SessionStreamFrameKind::SnapshotBarrierAck => continue,
                     _ => {
                         // Fail closed: NEVER accept plaintext Input/Control before E2EE handshake!
                         notify_closed(&outbound_tx, "e2ee_handshake_required");
@@ -2730,91 +2940,182 @@ pub async fn run_remote_bridge_stream(
     }
 
     let mut early_events: Vec<SessionHostEventPush> = Vec::new();
-    let initial_intent = if allow_write {
-        SessionControlIntent::Attach {
-            quiesce_wait_ms: 500,
-        }
-    } else {
-        SessionControlIntent::Watch
-    };
-    if let Err(detail) = send_ipc_control(
-        &mut ipc_wr,
-        session_key,
-        &effective_principal,
-        initial_intent,
-        true,
-    )
-    .await
-    {
-        notify_closed(&outbound_tx, &detail);
-        return;
-    }
-
-    let attach_resp = match wait_control_response_buffering_events(
-        &mut ipc_rx,
-        &mut early_events,
-        Duration::from_secs(5),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(detail) => {
-            notify_closed(&outbound_tx, &detail);
-            return;
-        }
-    };
-
     let mut writer_lease: Option<WriterLease> = None;
     let mut owns_writer_lease = false;
     let mut quiescence_pending = false;
+    let mut pending_promotion_binding_id: Option<Uuid> = None;
     let mut pending_quiescence_target: Option<(u64, u64)> = None;
-    let initial_confirmed_input_offset: u64 = attach_resp.confirmed_input_offset;
+    let mut initial_confirmed_input_offset: u64 = 0;
+    let mut initial_snapshot: Option<meshharbor_node_core::session::SnapshotFrame> = None;
 
-    match attach_resp.outcome {
-        ControlOutcome::Granted { lease } | ControlOutcome::HandoffCommitted { lease } => {
-            if allow_write {
-                writer_lease = Some(lease);
-                owns_writer_lease = true;
-            }
-        }
-        ControlOutcome::QuiescencePending {
-            writer_gen,
-            binding_gen,
-            ..
-        } => {
-            quiescence_pending = true;
-            pending_quiescence_target = Some((writer_gen, binding_gen));
-        }
-        ControlOutcome::WriterOccupied { .. } => {
-            let _ = send_ipc_control(
-                &mut ipc_wr,
-                session_key,
-                &effective_principal,
-                SessionControlIntent::Watch,
-                false,
-            )
-            .await;
-            let _ = wait_control_response_buffering_events(
+    // When reconnecting after HTTP takeover/steal/handoff (`Board C #5`), bind the
+    // HTTP-granted writer lease authoritatively via `PrepareReconnect` + `CommitReconnect`
+    // so the replacement browser socket actually acquires writer authority!
+    let mut bound_via_resume = false;
+    if allow_write && let Some((res_bid, res_wg, res_bg)) = resume_lease {
+        if send_ipc_control(
+            &mut ipc_wr,
+            session_key,
+            &effective_principal,
+            SessionControlIntent::PrepareReconnect {
+                expected_writer_gen: res_wg,
+                current_binding_gen: res_bg,
+                current_binding_id: res_bid,
+            },
+            true,
+        )
+        .await
+        .is_ok()
+            && let Ok(prep_resp) = wait_control_response_buffering_events(
                 &mut ipc_rx,
                 &mut early_events,
-                Duration::from_secs(3),
+                Duration::from_secs(5),
             )
-            .await;
+            .await
+        {
+            if initial_snapshot.is_none() {
+                initial_snapshot = prep_resp.snapshot;
+            }
+            if let ControlOutcome::PreparedReconnect {
+                writer_gen: prep_wg,
+                prepared_binding_id,
+                ..
+            } = prep_resp.outcome
+                && send_ipc_control(
+                    &mut ipc_wr,
+                    session_key,
+                    &effective_principal,
+                    SessionControlIntent::CommitReconnect {
+                        expected_writer_gen: prep_wg,
+                        prepared_binding_id,
+                        quiesce_wait_ms: 500,
+                    },
+                    true,
+                )
+                .await
+                .is_ok()
+                && let Ok(commit_resp) = wait_control_response_buffering_events(
+                    &mut ipc_rx,
+                    &mut early_events,
+                    Duration::from_secs(5),
+                )
+                .await
+            {
+                if commit_resp.snapshot.is_some() {
+                    initial_snapshot = commit_resp.snapshot;
+                }
+                match commit_resp.outcome {
+                    ControlOutcome::Granted { lease }
+                    | ControlOutcome::HandoffCommitted { lease } => {
+                        initial_confirmed_input_offset = commit_resp.confirmed_input_offset;
+                        writer_lease = Some(lease);
+                        owns_writer_lease = true;
+                        bound_via_resume = true;
+                    }
+                    ControlOutcome::QuiescencePending {
+                        writer_gen: q_wg,
+                        binding_gen: q_bg,
+                        ..
+                    } => {
+                        quiescence_pending = true;
+                        pending_promotion_binding_id = Some(prepared_binding_id);
+                        pending_quiescence_target = Some((q_wg, q_bg));
+                        initial_confirmed_input_offset = commit_resp.confirmed_input_offset;
+                        bound_via_resume = true;
+                    }
+                    ControlOutcome::SessionExited { .. } => {
+                        notify_closed(&outbound_tx, "session_exited");
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
-        ControlOutcome::ObserverAttached { .. } | ControlOutcome::Ok => {}
-        ControlOutcome::SessionExited { .. } => {
-            notify_closed(&outbound_tx, "session_exited");
+    }
+
+    if !bound_via_resume {
+        let initial_intent = if allow_write {
+            SessionControlIntent::Attach {
+                quiesce_wait_ms: 500,
+            }
+        } else {
+            SessionControlIntent::Watch
+        };
+        if let Err(detail) = send_ipc_control(
+            &mut ipc_wr,
+            session_key,
+            &effective_principal,
+            initial_intent,
+            true,
+        )
+        .await
+        {
+            notify_closed(&outbound_tx, &detail);
             return;
         }
-        other => {
-            notify_closed(&outbound_tx, &format!("attach_rejected: {other:?}"));
-            return;
+
+        let attach_resp = match wait_control_response_buffering_events(
+            &mut ipc_rx,
+            &mut early_events,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(detail) => {
+                notify_closed(&outbound_tx, &detail);
+                return;
+            }
+        };
+
+        initial_confirmed_input_offset = attach_resp.confirmed_input_offset;
+        initial_snapshot = attach_resp.snapshot;
+
+        match attach_resp.outcome {
+            ControlOutcome::Granted { lease } | ControlOutcome::HandoffCommitted { lease } => {
+                if allow_write {
+                    writer_lease = Some(lease);
+                    owns_writer_lease = true;
+                }
+            }
+            ControlOutcome::QuiescencePending {
+                writer_gen,
+                binding_gen,
+                ..
+            } => {
+                quiescence_pending = true;
+                pending_quiescence_target = Some((writer_gen, binding_gen));
+            }
+            ControlOutcome::WriterOccupied { .. } => {
+                let _ = send_ipc_control(
+                    &mut ipc_wr,
+                    session_key,
+                    &effective_principal,
+                    SessionControlIntent::Watch,
+                    false,
+                )
+                .await;
+                let _ = wait_control_response_buffering_events(
+                    &mut ipc_rx,
+                    &mut early_events,
+                    Duration::from_secs(3),
+                )
+                .await;
+            }
+            ControlOutcome::ObserverAttached { .. } | ControlOutcome::Ok => {}
+            ControlOutcome::SessionExited { .. } => {
+                notify_closed(&outbound_tx, "session_exited");
+                return;
+            }
+            other => {
+                notify_closed(&outbound_tx, &format!("attach_rejected: {other:?}"));
+                return;
+            }
         }
     }
 
     let mut input_queue = PendingInputQueue::new(session_id, initial_confirmed_input_offset);
-    let initial_offset = attach_resp
-        .snapshot
+    let initial_offset = initial_snapshot
         .as_ref()
         .map(|s| s.at_offset)
         .unwrap_or(0);
@@ -2826,6 +3127,45 @@ pub async fn run_remote_bridge_stream(
     let mut input_retry_deadline: Option<tokio::time::Instant> = None;
     let mut exit_drain_deadline: Option<tokio::time::Instant> = None;
     let mut host_exited = false;
+    let mut ipc_eof = false;
+
+    // Enforce `NodeResourceBroker::try_reserve_snapshot_guard` strictly on every browser
+    // snapshot barrier (`Board A F4`) — NEVER ignore admission rejection!
+    let try_emit_encrypted_snapshot =
+        |snap: &meshharbor_node_core::session::SnapshotFrame,
+         flow: &mut HostStreamFlowController,
+         e2ee: &mut SessionStreamE2eeAgent|
+         -> Result<(), &'static str> {
+            let payload = snapshot_frame_to_barrier_payload(snap);
+            let snap_bytes =
+                (payload.state_b64.len() + payload.parser_carry_b64.len()).max(64) as u64;
+            let _snap_guard = match broker.try_reserve_snapshot_guard(session_id, snap_bytes) {
+                Ok(g) => Some(g),
+                Err(crate::ssh_persist::resource_broker::ResourceAdmissionError::SessionNotRegistered(_)) => None,
+                Err(err) => {
+                    let err_payload = serde_json::to_vec(&SessionStreamError::InvalidPayload {
+                        detail: format!("snapshot_admission_rejected: {err}"),
+                    })
+                    .unwrap_or_default();
+                    let ef = SessionStreamFrame::new(
+                        SessionStreamFrameKind::Error,
+                        flow.account_epoch(),
+                        stream_id,
+                        flow.output_generation(),
+                        err_payload,
+                    );
+                    let _ = send_encrypted_frame(&outbound_tx, e2ee, flow.account_epoch(), &ef);
+                    return Err("snapshot_admission_rejected");
+                }
+            };
+            let Ok(frame) = flow.begin_snapshot_barrier(payload) else {
+                return Err("snapshot_barrier_encode_failed");
+            };
+            if !send_encrypted_frame(&outbound_tx, e2ee, flow.account_epoch(), &frame) {
+                return Err("outbound_closed");
+            }
+            Ok(())
+        };
 
     // Push encrypted `LeaseGrant` if this remote attach already owns the writer lease!
     if let Some(ref lease) = writer_lease
@@ -2837,18 +3177,13 @@ pub async fn run_remote_bridge_stream(
     }
 
     if close_reason == "stream_closed"
-        && let Some(snap) = attach_resp.snapshot
+        && let Some(snap) = initial_snapshot
         && snap.at_offset > 0
     {
-        let payload = snapshot_frame_to_barrier_payload(&snap);
-        let snap_bytes = (payload.state_b64.len() + payload.parser_carry_b64.len()).max(64) as u64;
-        let _snap_guard = broker.try_reserve_snapshot_guard(session_id, snap_bytes).ok();
         min_output_offset = snap.at_offset;
         expected_next_output_offset = Some(snap.at_offset);
-        if let Ok(frame) = flow.begin_snapshot_barrier(payload)
-            && !send_encrypted_frame(&outbound_tx, &mut e2ee, flow.account_epoch(), &frame)
-        {
-            close_reason = "outbound_closed";
+        if let Err(reason) = try_emit_encrypted_snapshot(&snap, &mut flow, &mut e2ee) {
+            close_reason = reason;
         }
     }
 
@@ -2916,13 +3251,14 @@ pub async fn run_remote_bridge_stream(
                 } => {
                     if should_accept_promoted_lease(
                         allow_write,
-                        None,
+                        pending_promotion_binding_id,
                         None,
                         pending_quiescence_target,
                         &lease,
                         handoff_id,
                     ) {
                         quiescence_pending = false;
+                        pending_promotion_binding_id = None;
                         pending_quiescence_target = None;
                         input_queue.reset_for_lease(confirmed_input_offset);
                         if let Some(grant_frame) =
@@ -2974,7 +3310,7 @@ pub async fn run_remote_bridge_stream(
                     }
                 }, if exit_drain_deadline.is_some() => {
                     let err_payload = serde_json::to_vec(&SessionStreamError::InvalidPayload {
-                        detail: "final_output_drain_timed_out".into(),
+                        detail: "incomplete_final_output_delivery: pending output undrained before exit".into(),
                     })
                     .unwrap_or_default();
                     let ef = SessionStreamFrame::new(
@@ -2985,7 +3321,7 @@ pub async fn run_remote_bridge_stream(
                         err_payload,
                     );
                     let _ = send_encrypted_frame(&outbound_tx, &mut e2ee, flow.account_epoch(), &ef);
-                    close_reason = "final_output_drain_timed_out";
+                    close_reason = "incomplete_final_output_delivery";
                     break;
                 }
                 _ = async {
@@ -3025,12 +3361,35 @@ pub async fn run_remote_bridge_stream(
                         break;
                     }
 
-                    // Outer metadata-only frames allowed unencrypted: CreditReplenish & Close.
+                    // Outer metadata-only frames allowed unencrypted: CreditReplenish, SnapshotBarrierAck, & Close (`Board B #6`, `Board C #6`).
                     // ALL terminal content/control frames MUST arrive inside `CipherPayload` (`Board A F16`, `Board B #7`)!
                     let frame = match outer.kind {
                         SessionStreamFrameKind::CreditReplenish => {
                             if flow.apply_credit_replenish(&outer).is_err() {
                                 close_reason = "invalid_credit_replenish";
+                                break;
+                            }
+                            if !resync_pending {
+                                while let Some(out_frame) = flow.pop_outbound_output() {
+                                    if !send_encrypted_frame(
+                                        &outbound_tx,
+                                        &mut e2ee,
+                                        flow.account_epoch(),
+                                        &out_frame,
+                                    ) {
+                                        close_reason = "outbound_closed";
+                                        break;
+                                    }
+                                }
+                                if close_reason == "outbound_closed" {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        SessionStreamFrameKind::SnapshotBarrierAck => {
+                            if flow.complete_snapshot_barrier(&outer).is_err() {
+                                close_reason = "invalid_snapshot_barrier_ack";
                                 break;
                             }
                             if !resync_pending {
@@ -3228,11 +3587,13 @@ pub async fn run_remote_bridge_stream(
                                     SessionStreamControl::NotifyPolicy {
                                         min_duration_secs,
                                         on_nonzero_exit,
+                                        disabled,
                                     } if allow_write => {
                                         let _ = send_ipc_notify_policy(
                                             &mut ipc_wr,
                                             min_duration_secs,
                                             on_nonzero_exit,
+                                            disabled,
                                         )
                                         .await;
                                     }
@@ -3313,7 +3674,7 @@ pub async fn run_remote_bridge_stream(
                         _ => {}
                     }
                 }
-                ipc_raw = ipc_rx.recv() => {
+                ipc_raw = ipc_rx.recv(), if !ipc_eof => {
                     match ipc_raw {
                         Some(Ok(Some((IPC_SESSION_INPUT_ACK, body)))) => {
                             let Ok(ack_msg) = serde_json::from_slice::<SessionInputIpcResponse>(&body) else {
@@ -3395,7 +3756,9 @@ pub async fn run_remote_bridge_stream(
                             }
                         }
                         Some(Ok(Some((IPC_SESSION_CONTROL_RESP, body)))) => {
-                            let Ok(resp) = serde_json::from_slice::<SessionControlIpcResponse>(&body) else {
+                            let Ok(resp) = crate::ssh_pty_host::decode_session_ipc_json::<
+                                SessionControlIpcResponse,
+                            >(&body) else {
                                 continue;
                             };
                             if allow_write
@@ -3421,31 +3784,22 @@ pub async fn run_remote_bridge_stream(
                                 owns_writer_lease = true;
                             }
                             if let Some(snap) = resp.snapshot {
-                                let payload = snapshot_frame_to_barrier_payload(&snap);
-                                let snap_bytes =
-                                    (payload.state_b64.len() + payload.parser_carry_b64.len())
-                                        .max(64) as u64;
-                                let _snap_guard =
-                                    broker.try_reserve_snapshot_guard(session_id, snap_bytes).ok();
                                 min_output_offset = snap.at_offset;
                                 expected_next_output_offset = Some(snap.at_offset);
                                 resync_pending = false;
                                 resync_requested = false;
-                                if let Ok(frame) = flow.begin_snapshot_barrier(payload)
-                                    && !send_encrypted_frame(
-                                        &outbound_tx,
-                                        &mut e2ee,
-                                        flow.account_epoch(),
-                                        &frame,
-                                    )
+                                if let Err(reason) =
+                                    try_emit_encrypted_snapshot(&snap, &mut flow, &mut e2ee)
                                 {
-                                    close_reason = "outbound_closed";
+                                    close_reason = reason;
                                     break;
                                 }
                             }
                         }
                         Some(Ok(Some((IPC_SESSION_EVENT_PUSH, body)))) => {
-                            let Ok(ev) = serde_json::from_slice::<SessionHostEventPush>(&body) else {
+                            let Ok(ev) = crate::ssh_pty_host::decode_session_ipc_json::<
+                                SessionHostEventPush,
+                            >(&body) else {
                                 continue;
                             };
                             match ev {
@@ -3506,26 +3860,14 @@ pub async fn run_remote_bridge_stream(
                                     .await;
                                 }
                                 SessionHostEventPush::SnapshotReady(snap) => {
-                                    let payload = snapshot_frame_to_barrier_payload(&snap);
-                                    let snap_bytes =
-                                        (payload.state_b64.len() + payload.parser_carry_b64.len())
-                                            .max(64) as u64;
-                                    let _snap_guard = broker
-                                        .try_reserve_snapshot_guard(session_id, snap_bytes)
-                                        .ok();
                                     min_output_offset = snap.at_offset;
                                     expected_next_output_offset = Some(snap.at_offset);
                                     resync_pending = false;
                                     resync_requested = false;
-                                    if let Ok(frame) = flow.begin_snapshot_barrier(payload)
-                                        && !send_encrypted_frame(
-                                            &outbound_tx,
-                                            &mut e2ee,
-                                            flow.account_epoch(),
-                                            &frame,
-                                        )
+                                    if let Err(reason) =
+                                        try_emit_encrypted_snapshot(&snap, &mut flow, &mut e2ee)
                                     {
-                                        close_reason = "outbound_closed";
+                                        close_reason = reason;
                                         break;
                                     }
                                 }
@@ -3535,16 +3877,17 @@ pub async fn run_remote_bridge_stream(
                                     confirmed_input_offset,
                                     ..
                                 } => {
-                                    // ONLY adopt if this stream owns the exact pending quiescence grant (`Board A F14`)!
+                                    // ONLY adopt if this stream owns the exact pending quiescence grant (`Board A F14`, `Board C #5`)!
                                     if should_accept_promoted_lease(
                                         allow_write,
-                                        None,
+                                        pending_promotion_binding_id,
                                         None,
                                         pending_quiescence_target,
                                         &lease,
                                         handoff_id,
                                     ) {
                                         quiescence_pending = false;
+                                        pending_promotion_binding_id = None;
                                         pending_quiescence_target = None;
                                         input_queue.reset_for_lease(confirmed_input_offset);
                                         if let Some(grant_frame) = build_lease_grant_frame(
@@ -3585,8 +3928,51 @@ pub async fn run_remote_bridge_stream(
                         }
                         Some(Ok(Some(_))) => {}
                         Some(Ok(None)) | Some(Err(_)) | None => {
-                            close_reason = "ipc_closed";
-                            break;
+                            // Never abandon pending downstream output drain on upstream IPC EOF (`Board A F9`)!
+                            ipc_eof = true;
+                            host_exited = true;
+                            if resync_pending {
+                                let err_payload = serde_json::to_vec(
+                                    &SessionStreamError::InvalidPayload {
+                                        detail: "incomplete_final_output_delivery: host IPC closed before snapshot resync completed".into(),
+                                    },
+                                )
+                                .unwrap_or_default();
+                                let ef = SessionStreamFrame::new(
+                                    SessionStreamFrameKind::Error,
+                                    flow.account_epoch(),
+                                    stream_id,
+                                    flow.output_generation(),
+                                    err_payload,
+                                );
+                                let _ = send_encrypted_frame(
+                                    &outbound_tx,
+                                    &mut e2ee,
+                                    flow.account_epoch(),
+                                    &ef,
+                                );
+                                close_reason = "incomplete_final_output_delivery";
+                                break;
+                            }
+                            while let Some(out_frame) = flow.pop_outbound_output() {
+                                if !send_encrypted_frame(
+                                    &outbound_tx,
+                                    &mut e2ee,
+                                    flow.account_epoch(),
+                                    &out_frame,
+                                ) {
+                                    close_reason = "outbound_closed";
+                                    break;
+                                }
+                            }
+                            if close_reason == "outbound_closed" {
+                                break;
+                            }
+                            if flow.pending_output_bytes() > 0 || flow.is_output_paused() {
+                                exit_drain_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + FINAL_EXIT_DRAIN_GRACE
+                                });
+                            }
                         }
                     }
                 }
@@ -3757,5 +4143,57 @@ mod tests {
         }
         writer.await.unwrap();
         handle.abort();
+    }
+
+    #[test]
+    fn prepared_handoff_slot_requires_exact_handoff_binding_id_no_oldest_slot_fallback() {
+        let hub = LocalSessionStreamHub::new(3);
+        let sid = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+        let hid = Uuid::new_v4();
+        let recipient_bid = Uuid::new_v4();
+        assert!(hub.register_prepared_handoff_binding(3, sid, inc, hid, recipient_bid));
+
+        // Unrelated writer stream with NO handoff_binding_id MUST NOT claim the prepared slot (`Board A F14`)!
+        let unrelated_stream_id = Uuid::new_v4();
+        assert_eq!(
+            hub.claim_prepared_handoff_binding_for_stream(3, sid, inc, unrelated_stream_id, None),
+            None,
+            "unrelated writer stream without explicit handoff_binding_id must never claim another tab's slot"
+        );
+        // Unrelated writer stream with WRONG handoff_binding_id MUST NOT claim the prepared slot!
+        assert_eq!(
+            hub.claim_prepared_handoff_binding_for_stream(
+                3,
+                sid,
+                inc,
+                unrelated_stream_id,
+                Some(Uuid::new_v4()),
+            ),
+            None
+        );
+        // Intended recipient presenting exact `handoff_binding_id` claims it cleanly!
+        let recipient_stream_id = Uuid::new_v4();
+        assert_eq!(
+            hub.claim_prepared_handoff_binding_for_stream(
+                3,
+                sid,
+                inc,
+                recipient_stream_id,
+                Some(recipient_bid),
+            ),
+            Some((hid, recipient_bid))
+        );
+        // Second concurrent stream with same binding ID is rejected (single-claim)!
+        assert_eq!(
+            hub.claim_prepared_handoff_binding_for_stream(
+                3,
+                sid,
+                inc,
+                Uuid::new_v4(),
+                Some(recipient_bid),
+            ),
+            None
+        );
     }
 }

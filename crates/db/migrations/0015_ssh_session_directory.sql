@@ -56,11 +56,15 @@ CREATE TABLE IF NOT EXISTS ssh_sessions (
     binding_gen BIGINT NOT NULL DEFAULT 0 CHECK (binding_gen >= 0),
     notify_min_secs INTEGER CHECK (notify_min_secs IS NULL OR notify_min_secs >= 0),
     notify_on_nonzero BOOLEAN,
+    notify_disabled BOOLEAN NOT NULL DEFAULT FALSE,
     last_activity_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
     exited_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE ssh_sessions
+    ADD COLUMN IF NOT EXISTS notify_disabled BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_ssh_sessions_tenant_activity
     ON ssh_sessions (tenant_id, last_activity_at DESC, created_at DESC, session_id DESC);

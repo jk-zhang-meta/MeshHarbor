@@ -2330,7 +2330,9 @@ pub fn evaluate_ssh_completion_trigger(
         } => {
             if *on_nonzero_exit && is_nonzero {
                 Some(AlertRuleKind::SshTaskNonzeroExit)
-            } else if duration_ms >= min_duration_secs.saturating_mul(1_000) {
+            } else if *min_duration_secs > 0
+                && duration_ms >= min_duration_secs.saturating_mul(1_000)
+            {
                 Some(AlertRuleKind::SshLongTaskCompleted)
             } else {
                 None
@@ -3357,5 +3359,49 @@ mod tests {
         let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{iso_db}\""))
             .execute(&admin_pool)
             .await;
+    }
+
+    #[test]
+    fn ssh_completion_trigger_suppresses_never_and_zero_duration_disabled_custom_policy() {
+        use meshharbor_node_core::session::NotifyPolicy;
+
+        // NotifyPolicy::Never MUST suppress both long tasks and non-zero exits.
+        assert_eq!(
+            evaluate_ssh_completion_trigger(&NotifyPolicy::Never, 300_000, Some(1)),
+            None
+        );
+        assert_eq!(
+            evaluate_ssh_completion_trigger(&NotifyPolicy::Never, 300_000, Some(0)),
+            None
+        );
+
+        // Board C P2 #1: Custom { min_duration_secs: 0, on_nonzero_exit: false } MUST NEVER
+        // match every command!
+        let disabled_custom = NotifyPolicy::Custom {
+            min_duration_secs: 0,
+            on_nonzero_exit: false,
+        };
+        assert_eq!(
+            evaluate_ssh_completion_trigger(&disabled_custom, 0, Some(0)),
+            None
+        );
+        assert_eq!(
+            evaluate_ssh_completion_trigger(&disabled_custom, 600_000, Some(1)),
+            None
+        );
+
+        // Custom with min_duration_secs = 0 and on_nonzero_exit = true alerts ONLY on nonzero exit.
+        let nonzero_only = NotifyPolicy::Custom {
+            min_duration_secs: 0,
+            on_nonzero_exit: true,
+        };
+        assert_eq!(
+            evaluate_ssh_completion_trigger(&nonzero_only, 120_000, Some(0)),
+            None
+        );
+        assert_eq!(
+            evaluate_ssh_completion_trigger(&nonzero_only, 50, Some(2)),
+            Some(AlertRuleKind::SshTaskNonzeroExit)
+        );
     }
 }

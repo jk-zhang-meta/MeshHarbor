@@ -501,12 +501,10 @@ export function adaptExecJobDetail(
     const runId = asString(run.run_id)
     const agentId = asString(run.agent_id)
     const activeAttemptId = asOptionalString(run.active_attempt_id) ?? asOptionalString(run.latest_attempt_id)
-    const att =
-      (activeAttemptId ? attemptById.get(activeAttemptId) : undefined) ??
-      latestAttemptByRun.get(runId) ??
-      latestAttemptByAgent.get(agentId) ??
-      {}
-    const attemptId = asString(att.attempt_id, activeAttemptId ?? (runId || agentId))
+    const att = activeAttemptId
+      ? (attemptById.get(activeAttemptId) ?? {})
+      : (latestAttemptByRun.get(runId) ?? latestAttemptByAgent.get(agentId) ?? {})
+    const attemptId = activeAttemptId ?? asString(att.attempt_id, runId || agentId)
     const startedMs = parseTimestampMs(
       att.started_at_ms ?? att.started_at ?? run.started_at_ms ?? run.started_at,
     )
@@ -639,9 +637,13 @@ export function mergeExecSseEventsIntoJob(
   for (const ev of events) {
     const evName = String(ev.event ?? '').trim().toLowerCase()
     if ((evName === 'job_snapshot' || evName === 'snapshot') && (ev.job || Array.isArray(ev.runs))) {
-      const existingByAttempt = new Map<string, ExecOutputChunk[]>(
-        current.runs.map((r) => [r.attempt_id, [...r.chunks]]),
-      )
+      const existingByAttempt = new Map<string, ExecOutputChunk[]>()
+      for (const r of current.runs) {
+        const key = r.attempt_id.trim()
+        if (key && r.chunks.length > 0) {
+          existingByAttempt.set(key, [...r.chunks])
+        }
+      }
       const adapted = adaptExecJobDetail(ev, existingByAttempt)
       current = {
         ...current,
@@ -654,15 +656,13 @@ export function mergeExecSseEventsIntoJob(
     if (evName === 'output_chunk' || evName === 'chunk') {
       const attId = ev.attempt_id?.trim()
       const agentId = ev.agent_id?.trim()
-      const runIdx = current.runs.findIndex(
-        (r) => (attId && r.attempt_id === attId) || (!attId && agentId && r.agent_id === agentId),
-      )
-      const targetIdx =
-        runIdx >= 0
-          ? runIdx
-          : agentId
-            ? current.runs.findIndex((r) => r.agent_id === agentId)
-            : -1
+      // Strict attempt boundary: NEVER fall back to `agent_id` when an explicit
+      // `attempt_id` is present on the event!
+      const targetIdx = attId
+        ? current.runs.findIndex((r) => r.attempt_id.trim() === attId)
+        : agentId
+          ? current.runs.findIndex((r) => r.agent_id === agentId)
+          : -1
       if (targetIdx < 0) continue
       const targetRun = current.runs[targetIdx]!
       const stream: 'stdout' | 'stderr' = ev.stream === 'stderr' ? 'stderr' : 'stdout'
@@ -689,9 +689,12 @@ export function mergeExecSseEventsIntoJob(
     if (evName === 'run_status') {
       const attId = ev.attempt_id?.trim()
       const agentId = ev.agent_id?.trim()
-      const runIdx = current.runs.findIndex(
-        (r) => (attId && r.attempt_id === attId) || (agentId && r.agent_id === agentId),
-      )
+      // Strict attempt boundary: NEVER apply an older attempt's status onto a newer attempt!
+      const runIdx = attId
+        ? current.runs.findIndex((r) => r.attempt_id.trim() === attId)
+        : agentId
+          ? current.runs.findIndex((r) => r.agent_id === agentId)
+          : -1
       if (runIdx < 0) continue
       const run = current.runs[runIdx]!
       if (ev.status) run.status = normalizeExecRunStatus(ev.status)
@@ -1054,12 +1057,31 @@ export function adaptExportRecordingResult(
 export function adaptTwoTierSearchResponse(raw: unknown, fallbackQuery: string): TwoTierSearchResponse {
   const rec = asRecord(raw)
   const cov = asRecord(rec.coverage)
-  const rawHits = Array.isArray(rec.hits) ? rec.hits : []
-  const hits: TwoTierSearchHit[] = rawHits.map((entry, idx) => {
-    const h = asRecord(entry)
+  const rawCombined: Array<{ entry: UnknownRecord; defaultTier: 'metadata' | 'recording' }> = []
+  if (Array.isArray(rec.hits)) {
+    for (const h of rec.hits) rawCombined.push({ entry: asRecord(h), defaultTier: 'metadata' })
+  }
+  if (Array.isArray(rec.tier_one_hits)) {
+    for (const h of rec.tier_one_hits) {
+      rawCombined.push({ entry: asRecord(h), defaultTier: 'metadata' })
+    }
+  }
+  if (Array.isArray(rec.tier_two_hits)) {
+    for (const h of rec.tier_two_hits) {
+      const hr = asRecord(h)
+      if (!asOptionalString(hr.ciphertext_b64)) {
+        rawCombined.push({ entry: hr, defaultTier: 'recording' })
+      }
+    }
+  }
+  const hits: TwoTierSearchHit[] = rawCombined.map(({ entry: h, defaultTier }, idx) => {
     const tierRaw = String(h.tier ?? '').toLowerCase()
     const tier: 'metadata' | 'recording' =
-      tierRaw === 'recording' || tierRaw === '2' || tierRaw === 'deep' ? 'recording' : 'metadata'
+      tierRaw === 'recording' || tierRaw === '2' || tierRaw === 'deep'
+        ? 'recording'
+        : tierRaw === 'metadata' || tierRaw === '1'
+          ? 'metadata'
+          : defaultTier
     return {
       hit_id: asString(h.hit_id, `hit-${idx + 1}`),
       session_id: asString(h.session_id),

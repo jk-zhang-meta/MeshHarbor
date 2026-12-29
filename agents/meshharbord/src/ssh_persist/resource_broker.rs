@@ -94,6 +94,15 @@ pub struct SessionReservation {
     pub pending_request_count: usize,
     pub input_queue_bytes: u64,
     pub viewer_output_queues: BTreeMap<Uuid, u64>,
+    /// Active recording quota currently granted to this live host (`Board A F4`).
+    /// Never overwritten by usage reports; released ONLY upon explicit quota revocation or host exit.
+    #[serde(default)]
+    pub reserved_recording_quota_bytes: u64,
+    /// Actual measured on-disk recording bytes reported by this live host or scanned on disk (`Board A F4`).
+    #[serde(default)]
+    pub measured_recording_disk_bytes: u64,
+    /// Legacy persisted field retained solely for backward-compatible ledger reads.
+    #[serde(default)]
     pub recording_disk_bytes: u64,
 }
 
@@ -106,6 +115,13 @@ impl SessionReservation {
             .saturating_add(self.pending_request_bytes)
             .saturating_add(self.input_queue_bytes)
             .saturating_add(transport)
+    }
+
+    /// Effective recording budget footprint reserved against `local_recording_blob_budget_bytes`:
+    /// always `max(reserved_recording_quota_bytes, measured_recording_disk_bytes)`.
+    pub fn effective_recording_bytes(&self) -> u64 {
+        self.reserved_recording_quota_bytes
+            .max(self.measured_recording_disk_bytes)
     }
 }
 
@@ -125,6 +141,8 @@ pub struct ResourceUsageSnapshot {
     pub transport_buf_bytes: u64,
     pub total_memory_bytes: u64,
     pub node_session_memory_ceiling: u64,
+    pub reserved_recording_quota_bytes: u64,
+    pub measured_recording_disk_bytes: u64,
     pub recording_disk_bytes: u64,
     pub local_recording_blob_budget_bytes: u64,
 }
@@ -164,6 +182,8 @@ impl BrokerState {
         let mut pending_request_bytes = 0u64;
         let mut input_queue_bytes = 0u64;
         let mut transport_buf_bytes = 0u64;
+        let mut reserved_recording_quota_bytes = 0u64;
+        let mut measured_recording_disk_bytes = 0u64;
         let mut recording_disk_bytes = 0u64;
 
         for s in self.sessions.values() {
@@ -176,10 +196,17 @@ impl BrokerState {
             input_queue_bytes = input_queue_bytes.saturating_add(s.input_queue_bytes);
             let viewer_sum: u64 = s.viewer_output_queues.values().copied().sum();
             transport_buf_bytes = transport_buf_bytes.saturating_add(viewer_sum);
-            recording_disk_bytes = recording_disk_bytes.saturating_add(s.recording_disk_bytes);
+            reserved_recording_quota_bytes =
+                reserved_recording_quota_bytes.saturating_add(s.reserved_recording_quota_bytes);
+            measured_recording_disk_bytes =
+                measured_recording_disk_bytes.saturating_add(s.measured_recording_disk_bytes);
+            recording_disk_bytes =
+                recording_disk_bytes.saturating_add(s.effective_recording_bytes());
         }
         for (sid, &retained) in &self.retained_recording_disk_bytes {
             if !self.sessions.contains_key(sid) {
+                measured_recording_disk_bytes =
+                    measured_recording_disk_bytes.saturating_add(retained);
                 recording_disk_bytes = recording_disk_bytes.saturating_add(retained);
             }
         }
@@ -205,6 +232,8 @@ impl BrokerState {
             transport_buf_bytes,
             total_memory_bytes,
             node_session_memory_ceiling: env.node_session_memory_ceiling,
+            reserved_recording_quota_bytes,
+            measured_recording_disk_bytes,
             recording_disk_bytes,
             local_recording_blob_budget_bytes: env.local_recording_blob_budget_bytes,
         }
@@ -231,7 +260,15 @@ impl NodeResourceBroker {
             let path = dir.join(RESERVATIONS_FILE_NAME);
             match std::fs::read(&path) {
                 Ok(bytes) => {
-                    if let Ok(parsed) = serde_json::from_slice::<PersistedBrokerLedger>(&bytes) {
+                    if let Ok(mut parsed) = serde_json::from_slice::<PersistedBrokerLedger>(&bytes) {
+                        for res in parsed.sessions.values_mut() {
+                            if res.reserved_recording_quota_bytes == 0
+                                && res.measured_recording_disk_bytes == 0
+                                && res.recording_disk_bytes > 0
+                            {
+                                res.reserved_recording_quota_bytes = res.recording_disk_bytes;
+                            }
+                        }
                         initial.sessions = parsed.sessions;
                         initial.retained_recording_disk_bytes =
                             parsed.retained_recording_disk_bytes;
@@ -317,8 +354,9 @@ impl NodeResourceBroker {
                 true
             } else {
                 freed_memory_bytes = freed_memory_bytes.saturating_add(res.memory_bytes());
-                if res.recording_disk_bytes > 0 {
-                    newly_retained_disks.push((*sid, res.recording_disk_bytes));
+                let retained_bytes = res.measured_recording_disk_bytes;
+                if retained_bytes > 0 {
+                    newly_retained_disks.push((*sid, retained_bytes));
                 }
                 false
             }
@@ -363,7 +401,8 @@ impl NodeResourceBroker {
         guard.retained_recording_disk_bytes.clear();
         for (sid, bytes) in discovered {
             if let Some(active) = guard.sessions.get_mut(&sid) {
-                active.recording_disk_bytes = active.recording_disk_bytes.max(bytes);
+                active.measured_recording_disk_bytes = bytes;
+                active.recording_disk_bytes = active.effective_recording_bytes();
             } else {
                 guard.retained_recording_disk_bytes.insert(sid, bytes);
             }
@@ -373,7 +412,7 @@ impl NodeResourceBroker {
         total
     }
 
-    /// Pre-allocate a bounded recording byte budget slice for a newly opening session BEFORE
+    /// Pre-allocate a bounded recording byte quota slice for a newly opening session BEFORE
     /// spawning `ssh-pty-host` so concurrent hosts can NEVER collectively exceed
     /// `node_local_blob_budget_bytes` (`Board A F4`).
     pub fn allocate_recording_budget_for_session(
@@ -393,20 +432,39 @@ impl NodeResourceBroker {
         let current_self = guard
             .sessions
             .get(&session_id)
-            .map(|s| s.recording_disk_bytes)
+            .map(|s| s.effective_recording_bytes())
             .unwrap_or(0);
         let used_by_others = current_total.saturating_sub(current_self);
         let remaining = node_budget.saturating_sub(used_by_others);
         let granted = desired_cap_bytes.min(remaining);
         if let Some(entry) = guard.sessions.get_mut(&session_id) {
-            entry.recording_disk_bytes = granted;
+            entry.reserved_recording_quota_bytes = granted;
+            entry.recording_disk_bytes = entry.effective_recording_bytes();
         }
         self.persist_locked(&guard);
         Ok(granted)
     }
 
-    /// Release live memory reservations of an exited session while RETAINING its actual
-    /// on-disk recording bytes until the recording directory is evicted/deleted (`Board A F4`).
+    /// Explicitly revoke or adjust a live host's reserved recording quota (ONLY called
+    /// after host quota revocation / pause IPC, NEVER by usage reports — `Board A F4`).
+    /// Retains `measured_recording_disk_bytes` intact while files remain on disk.
+    pub fn revoke_session_recording_quota(
+        &self,
+        session_id: Uuid,
+        new_quota_bytes: u64,
+    ) -> ResourceUsageSnapshot {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(entry) = guard.sessions.get_mut(&session_id) {
+            entry.reserved_recording_quota_bytes = new_quota_bytes;
+            entry.recording_disk_bytes = entry.effective_recording_bytes();
+        }
+        self.persist_locked(&guard);
+        guard.snapshot(&self.envelope)
+    }
+
+    /// Release live memory reservations and reserved recording quota of an exited session while
+    /// RETAINING its actual measured on-disk recording bytes until the recording directory is
+    /// evicted/deleted (`Board A F4`).
     pub fn release_session_retaining_recording(
         &self,
         session_id: Uuid,
@@ -430,7 +488,8 @@ impl NodeResourceBroker {
         let mut guard = self.state.lock().unwrap();
         guard.retained_recording_disk_bytes.remove(&session_id);
         if let Some(active) = guard.sessions.get_mut(&session_id) {
-            active.recording_disk_bytes = 0;
+            active.measured_recording_disk_bytes = 0;
+            active.recording_disk_bytes = active.effective_recording_bytes();
         }
         self.persist_locked(&guard);
         guard.snapshot(&self.envelope)
@@ -521,16 +580,17 @@ impl NodeResourceBroker {
         Ok(guard.snapshot(&self.envelope))
     }
 
-    /// Release all memory reservations owned by a terminated session, preserving any
-    /// non-zero `recording_disk_bytes` in `retained_recording_disk_bytes` until deleted on disk.
+    /// Release all memory reservations and active recording quota owned by a terminated session,
+    /// preserving any non-zero `measured_recording_disk_bytes` in `retained_recording_disk_bytes`
+    /// until deleted on disk.
     pub fn release_session(&self, session_id: Uuid) -> ResourceUsageSnapshot {
         let mut guard = self.state.lock().unwrap();
         if let Some(removed) = guard.sessions.remove(&session_id)
-            && removed.recording_disk_bytes > 0
+            && removed.measured_recording_disk_bytes > 0
         {
             guard
                 .retained_recording_disk_bytes
-                .insert(session_id, removed.recording_disk_bytes);
+                .insert(session_id, removed.measured_recording_disk_bytes);
         }
         self.persist_locked(&guard);
         guard.snapshot(&self.envelope)
@@ -777,7 +837,11 @@ impl NodeResourceBroker {
         guard.transport_conns = guard.transport_conns.saturating_sub(1);
     }
 
-    /// Enforce node-wide `local_recording_blob_budget_bytes` (strictly `0` on `isvoro-hk`!).
+    /// Record measured recording disk usage reported by a live host (`Board A F4`).
+    ///
+    /// Updates ONLY `measured_recording_disk_bytes` — NEVER overwrites or lowers
+    /// `reserved_recording_quota_bytes` while the host still holds its active quota!
+    /// Enforces node-wide `local_recording_blob_budget_bytes` (strictly `0` on `isvoro-hk`!).
     pub fn set_session_recording_disk_bytes(
         &self,
         session_id: Uuid,
@@ -794,21 +858,21 @@ impl NodeResourceBroker {
         let Some(entry) = guard.sessions.get(&session_id) else {
             return Err(ResourceAdmissionError::SessionNotRegistered(session_id));
         };
+        let prev_effective = entry.effective_recording_bytes();
+        let next_effective = entry.reserved_recording_quota_bytes.max(disk_bytes);
         let projected = snap
             .recording_disk_bytes
-            .saturating_sub(entry.recording_disk_bytes)
-            .saturating_add(disk_bytes);
+            .saturating_sub(prev_effective)
+            .saturating_add(next_effective);
         if projected > self.envelope.local_recording_blob_budget_bytes {
             return Err(ResourceAdmissionError::RecordingDiskBudgetExceeded {
                 projected,
                 budget: self.envelope.local_recording_blob_budget_bytes,
             });
         }
-        guard
-            .sessions
-            .get_mut(&session_id)
-            .unwrap()
-            .recording_disk_bytes = disk_bytes;
+        let mutable = guard.sessions.get_mut(&session_id).unwrap();
+        mutable.measured_recording_disk_bytes = disk_bytes;
+        mutable.recording_disk_bytes = mutable.effective_recording_bytes();
         self.persist_locked(&guard);
         Ok(guard.snapshot(&self.envelope))
     }
@@ -1196,5 +1260,42 @@ mod tests {
         // Deleting retained recording frees its bytes cleanly.
         broker.release_retained_recording(existing_sid);
         assert_eq!(broker.usage_snapshot().recording_disk_bytes, 1500 + 1904);
+    }
+
+    #[test]
+    fn usage_reporting_never_releases_active_reserved_recording_quota_until_revoked_or_exited() {
+        let mut env = NodeSessionResourceEnvelope::compact_vps();
+        env.local_recording_blob_budget_bytes = 10_000;
+        let broker = NodeResourceBroker::open(env, None).unwrap();
+
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        broker.admit_session(s1, 64 * 1024, 64 * 1024).unwrap();
+        broker.admit_session(s2, 64 * 1024, 64 * 1024).unwrap();
+
+        // Grant s1 an 8,000-byte recording quota slice.
+        assert_eq!(broker.allocate_recording_budget_for_session(s1, 8_000).unwrap(), 8_000);
+        // Host s1 reports only 200 bytes measured on disk so far -> reserved quota MUST stay 8,000!
+        let snap = broker.set_session_recording_disk_bytes(s1, 200).unwrap();
+        assert_eq!(snap.reserved_recording_quota_bytes, 8_000);
+        assert_eq!(snap.measured_recording_disk_bytes, 200);
+        assert_eq!(snap.recording_disk_bytes, 8_000);
+
+        // Concurrent host s2 MUST receive at most the remaining 2,000 bytes (NEVER 9,800!).
+        let s2_slice = broker.allocate_recording_budget_for_session(s2, 8_000).unwrap();
+        assert_eq!(
+            s2_slice, 2_000,
+            "low measured usage on s1 must never free s1's active reserved quota for s2"
+        );
+
+        // Explicit quota revocation on s1 lowers reserved quota to 0 while keeping measured 200 bytes!
+        let after_revoke = broker.revoke_session_recording_quota(s1, 0);
+        assert_eq!(after_revoke.reserved_recording_quota_bytes, 2_000);
+        assert_eq!(after_revoke.measured_recording_disk_bytes, 200);
+        assert_eq!(after_revoke.recording_disk_bytes, 2_200);
+
+        // Now s2 can expand into the newly freed 7,800 bytes (up to 9,800 total for s2).
+        let s2_expanded = broker.allocate_recording_budget_for_session(s2, 9_800).unwrap();
+        assert_eq!(s2_expanded, 9_800);
     }
 }

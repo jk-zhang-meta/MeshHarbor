@@ -661,6 +661,13 @@ impl MhRecRecorder {
         self.append_sealed_frame::<fn(u64) -> Vec<u8>>(frame, None, None)
     }
 
+    /// Explicitly mark the recording as interrupted (e.g. forced teardown timeout before
+    /// post-exit PTY drain completed — `Board A F10`).
+    pub fn mark_interrupted(&mut self) {
+        self.manifest.completeness = RecordingCompleteness::Interrupted;
+        self.manifest.recording_state = RecordingState::Interrupted;
+    }
+
     /// Mark the recording cleanly finalized on session exit (unless unavailable or interrupted).
     pub fn finalize(&mut self) -> Result<(), MhRecError> {
         if self.config.node_local_blob_budget_bytes == 0 {

@@ -5430,6 +5430,12 @@ pub enum ServerMsg {
         mode: String,
         principal_id: String,
         initial_credits: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_binding_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_writer_gen: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_binding_gen: Option<u64>,
     },
 
     /// Control Plane -> Agent live browser session relay frame (`SessionStreamFrame` bytes, base64).
@@ -5489,6 +5495,8 @@ pub enum ServerMsg {
         notify_min_secs: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         notify_on_nonzero: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify_disabled: Option<bool>,
     },
 }
 

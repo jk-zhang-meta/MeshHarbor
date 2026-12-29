@@ -2880,11 +2880,11 @@ async fn persist_notify_policy_toggle(
     current_enabled: bool,
 ) -> Result<bool> {
     let target_enabled = !current_enabled;
-    let notify_min_secs: u32 = if target_enabled { 60 } else { 0 };
     let path = cp.tenant_path(&format!("ssh-directory/sessions/{session_uuid}/control"));
     let body = serde_json::json!({
         "action": "notify_policy",
-        "notify_min_secs": notify_min_secs,
+        "notify_disabled": !target_enabled,
+        "notify_min_secs": 60u32,
         "notify_on_nonzero": target_enabled,
         "device_label": "mh-cli",
     });
@@ -5919,7 +5919,7 @@ mod tests {
         let seen_srv = std::sync::Arc::clone(&seen_bodies);
 
         let srv = tokio::spawn(async move {
-            for idx in 0..2 {
+            for idx in 0..3 {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap();
@@ -5929,14 +5929,14 @@ mod tests {
                 {
                     seen_srv.lock().unwrap().push(val);
                 }
-                let (status, body) = if idx == 0 {
-                    ("200 OK", r#"{"ok":true,"status":"ok"}"#.to_string())
-                } else {
-                    (
+                let (status, body) = match idx {
+                    0 => ("200 OK", r#"{"ok":true,"status":"ok"}"#.to_string()),
+                    1 => (
                         "200 OK",
                         r#"{"ok":false,"status":"failed","message":"target host offline"}"#
                             .to_string(),
-                    )
+                    ),
+                    _ => ("200 OK", r#"{"ok":true,"status":"ok"}"#.to_string()),
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -5954,7 +5954,7 @@ mod tests {
         .unwrap();
 
         let mut notify_enabled = true;
-        // 1. Successful persistence flips state to false and transmits notify_policy action.
+        // 1. Disabling sends explicit `notify_disabled: true` (NEVER `notify_min_secs: 0`).
         let next = persist_notify_policy_toggle(&cp, sid, notify_enabled)
             .await
             .unwrap();
@@ -5968,14 +5968,27 @@ mod tests {
         assert!(err.to_string().contains("target host offline"));
         assert!(!notify_enabled, "local notify_enabled MUST remain unchanged on persistence error");
 
+        // 3. Re-enabling sends explicit `notify_disabled: false`, `notify_min_secs: 60`, `notify_on_nonzero: true`.
+        let re_enabled = persist_notify_policy_toggle(&cp, sid, notify_enabled)
+            .await
+            .unwrap();
+        notify_enabled = re_enabled;
+        assert!(notify_enabled);
+
         srv.await.unwrap();
         let bodies = seen_bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies.len(), 3);
         assert_eq!(bodies[0]["action"], "notify_policy");
-        assert_eq!(bodies[0]["notify_min_secs"], 0);
+        assert_eq!(bodies[0]["notify_disabled"], true);
+        assert_eq!(bodies[0]["notify_min_secs"], 60);
         assert_eq!(bodies[0]["notify_on_nonzero"], false);
         assert_eq!(bodies[1]["action"], "notify_policy");
+        assert_eq!(bodies[1]["notify_disabled"], false);
         assert_eq!(bodies[1]["notify_min_secs"], 60);
         assert_eq!(bodies[1]["notify_on_nonzero"], true);
+        assert_eq!(bodies[2]["action"], "notify_policy");
+        assert_eq!(bodies[2]["notify_disabled"], false);
+        assert_eq!(bodies[2]["notify_min_secs"], 60);
+        assert_eq!(bodies[2]["notify_on_nonzero"], true);
     }
 }

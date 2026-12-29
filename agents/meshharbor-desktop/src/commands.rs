@@ -1325,10 +1325,30 @@ async fn bump_auth_epoch_synced(reason: &'static str) -> u64 {
     let _syncing = TransitionSyncingGuard::enter();
     teardown_auth_epoch_local_state();
     let target_epoch = AUTH_EPOCH.load(Ordering::Acquire).saturating_add(1);
-    crate::route_b_bridge::sync_local_daemon_account_transition(target_epoch, reason).await;
+    let first_sync =
+        crate::route_b_bridge::sync_local_daemon_account_transition(target_epoch, reason).await;
+    if let Err(ref err) = first_sync {
+        tracing::warn!(
+            reason,
+            target_epoch,
+            error = %err,
+            "local daemon account transition sync failed; watermark retained for retry"
+        );
+    }
     let next = AUTH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    // Mark exact allocated epoch synced as well in case concurrent bumps occurred.
-    crate::route_b_bridge::sync_local_daemon_account_transition(next, reason).await;
+    // Mark exact allocated epoch required and only advance watermark on validated success.
+    if first_sync.is_err() && next <= target_epoch {
+        crate::route_b_bridge::mark_daemon_account_transition_required(next);
+    } else if let Err(err) =
+        crate::route_b_bridge::sync_local_daemon_account_transition(next, reason).await
+    {
+        tracing::warn!(
+            reason,
+            target_epoch = next,
+            error = %err,
+            "local daemon account transition sync failed after epoch bump; watermark retained for retry"
+        );
+    }
     CONSENT_WATCH_WAKE.notify_one();
     crate::tray::wake_on_auth_epoch_bump();
     next
@@ -5158,10 +5178,16 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                     },
                 )
                 .await;
-                crate::route_b_bridge::ensure_daemon_account_transition_synced(
+                if let Err(err) = crate::route_b_bridge::ensure_daemon_account_transition_synced(
                     "switch_commit_teardown",
                 )
-                .await;
+                .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "daemon account transition sync deferred after switch commit; will retry before next terminal context"
+                    );
+                }
                 bump_auth_revision();
                 let snap = build_account_state_snapshot().await;
                 emit_auth_changed(&app_commit, &snap);
@@ -5261,10 +5287,16 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                     },
                 )
                 .await;
-                crate::route_b_bridge::ensure_daemon_account_transition_synced(
+                if let Err(err) = crate::route_b_bridge::ensure_daemon_account_transition_synced(
                     "switch_fallback_teardown",
                 )
-                .await;
+                .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "daemon account transition sync deferred after switch fallback; will retry before next terminal context"
+                    );
+                }
             } else if outcome.reload_pending {
                 set_reload_pending(PendingReloadExpectation {
                     old_pid: old_instance.map(|(p, _)| p),

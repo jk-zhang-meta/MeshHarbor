@@ -96,6 +96,9 @@ pub fn assess_linux_survival(inputs: &LinuxSurvivalInputs) -> PersistenceCapabil
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacOsSurvivalInputs {
     pub abandon_process_group: Option<bool>,
+    /// True only when the queried launchd job explicitly reports `pid = <daemon_pid>`
+    /// (and `ppid == 1`), proving that launchd job actually supervises THIS daemon (`Board A P2-B`).
+    pub supervisor_pid_verified: bool,
     pub ipc_ready: bool,
     pub is_root_launch_daemon: bool,
 }
@@ -106,6 +109,11 @@ pub fn assess_macos_survival(inputs: &MacOsSurvivalInputs) -> PersistenceCapabil
         (
             SurvivalAxis::degraded("host_ipc_unverified"),
             SurvivalAxis::degraded("host_ipc_unverified"),
+        )
+    } else if !inputs.supervisor_pid_verified {
+        (
+            SurvivalAxis::unknown("launchd_supervisor_pid_unmatched"),
+            SurvivalAxis::unknown("launchd_supervisor_pid_unmatched"),
         )
     } else {
         match inputs.abandon_process_group {
@@ -405,28 +413,81 @@ pub fn parse_macos_launchctl_abandon_process_group(output: &str) -> Option<bool>
     None
 }
 
+/// Extract the top-level `pid = <u32>` reported by `launchctl print` for a loaded job.
+pub fn parse_macos_launchctl_pid(output: &str) -> Option<u32> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("could not find service") || lower.contains("bad request") {
+        return None;
+    }
+    for line in trimmed.lines() {
+        let l = line.trim().to_ascii_lowercase();
+        if let Some(rest) = l.strip_prefix("pid") {
+            let Some(rhs) = rest.trim().strip_prefix('=') else {
+                continue;
+            };
+            if let Ok(pid) = rhs.trim().parse::<u32>() {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+/// Verify both that the queried `launchctl print` job actually supervises `expected_pid`
+/// (with `parent_pid == Some(1)` when provided) AND extract its effective `AbandonProcessGroup`
+/// setting (`Board A P2-B`).
+///
+/// Returns `(supervisor_pid_verified, abandon_process_group)`: if `parent_pid` is not `1`
+/// (launchd) or `launchctl print` does not report `pid = expected_pid`, returns `(false, None)`
+/// so callers report `SurvivalAxis::unknown("launchd_supervisor_pid_unmatched")`.
+pub fn parse_macos_launchctl_supervised_abandon_process_group(
+    output: &str,
+    expected_pid: u32,
+    parent_pid: Option<u32>,
+) -> (bool, Option<bool>) {
+    if parent_pid.is_some_and(|ppid| ppid != 1) {
+        return (false, None);
+    }
+    let Some(reported_pid) = parse_macos_launchctl_pid(output) else {
+        return (false, None);
+    };
+    if reported_pid != expected_pid {
+        return (false, None);
+    }
+    (true, parse_macos_launchctl_abandon_process_group(output))
+}
+
 /// Live OS-level macOS survival probe querying the effective loaded `launchd` job
-/// (`launchctl print`) rather than blindly reading candidate plists from disk (`P2-B`).
+/// (`launchctl print`) and verifying `ppid == 1` + exact `pid = <daemon_pid>` match
+/// before claiming `AbandonProcessGroup = true` (`Board A P2-B`).
 #[cfg(target_os = "macos")]
 pub fn probe_macos_live_survival(ipc_ready: bool) -> PersistenceCapabilities {
     let uid = unsafe { libc::geteuid() };
+    let ppid = unsafe { libc::getppid() } as u32;
+    let self_pid = std::process::id();
     let is_root_launch_daemon = uid == 0;
     let domain_target = if is_root_launch_daemon {
         "system/fans.itachi.meshharbor.daemon".to_string()
     } else {
         format!("gui/{uid}/fans.itachi.meshharbor.agent")
     };
-    let abandon = std::process::Command::new("/bin/launchctl")
+    let (supervisor_pid_verified, abandon) = std::process::Command::new("/bin/launchctl")
         .args(["print", &domain_target])
         .output()
         .ok()
         .filter(|out| out.status.success())
-        .and_then(|out| {
+        .map(|out| {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            parse_macos_launchctl_abandon_process_group(&stdout)
-        });
+            parse_macos_launchctl_supervised_abandon_process_group(&stdout, self_pid, Some(ppid))
+        })
+        .unwrap_or((false, None));
     assess_macos_survival(&MacOsSurvivalInputs {
         abandon_process_group: abandon,
+        supervisor_pid_verified,
         ipc_ready,
         is_root_launch_daemon,
     })
@@ -483,6 +544,7 @@ mod tests {
     fn macos_survival_respects_abandon_process_group_and_root_vs_agent() {
         let root_ok = assess_macos_survival(&MacOsSurvivalInputs {
             abandon_process_group: Some(true),
+            supervisor_pid_verified: true,
             ipc_ready: true,
             is_root_launch_daemon: true,
         });
@@ -494,6 +556,7 @@ mod tests {
 
         let user_agent = assess_macos_survival(&MacOsSurvivalInputs {
             abandon_process_group: Some(true),
+            supervisor_pid_verified: true,
             ipc_ready: true,
             is_root_launch_daemon: false,
         });
@@ -502,6 +565,22 @@ mod tests {
             user_agent.survives_user_logout,
             SurvivalAxis::Degraded { .. }
         ));
+
+        // Unmatched launchd supervisor PID must report Unknown even if job claims AbandonProcessGroup!
+        let unmatched = assess_macos_survival(&MacOsSurvivalInputs {
+            abandon_process_group: Some(true),
+            supervisor_pid_verified: false,
+            ipc_ready: true,
+            is_root_launch_daemon: true,
+        });
+        assert_eq!(
+            unmatched.survives_daemon_restart,
+            SurvivalAxis::unknown("launchd_supervisor_pid_unmatched")
+        );
+        assert_eq!(
+            unmatched.survives_package_upgrade,
+            SurvivalAxis::unknown("launchd_supervisor_pid_unmatched")
+        );
     }
 
     #[test]
@@ -615,14 +694,38 @@ mod tests {
 
         let unloaded = "Could not find service \"fans.itachi.meshharbor.daemon\" in domain for system";
         assert_eq!(parse_macos_launchctl_abandon_process_group(unloaded), None);
+        let (sup_ok, ab) = parse_macos_launchctl_supervised_abandon_process_group(unloaded, 4242, Some(1));
+        assert!(!sup_ok);
+        assert_eq!(ab, None);
         let unknown_caps = assess_macos_survival(&MacOsSurvivalInputs {
-            abandon_process_group: parse_macos_launchctl_abandon_process_group(unloaded),
+            abandon_process_group: ab,
+            supervisor_pid_verified: sup_ok,
             ipc_ready: true,
             is_root_launch_daemon: true,
         });
         assert_eq!(
             unknown_caps.survives_daemon_restart,
-            SurvivalAxis::unknown("launchd_effective_job_unverified")
+            SurvivalAxis::unknown("launchd_supervisor_pid_unmatched")
+        );
+
+        // Matching PID + ppid == 1 verifies actual launchd supervision (`Board A P2-B`).
+        assert_eq!(
+            parse_macos_launchctl_supervised_abandon_process_group(loaded_true, 4242, Some(1)),
+            (true, Some(true))
+        );
+        // Different PID or non-launchd ppid (e.g. launched manually from shell) MUST NOT verify!
+        assert_eq!(
+            parse_macos_launchctl_supervised_abandon_process_group(loaded_true, 9999, Some(1)),
+            (false, None)
+        );
+        assert_eq!(
+            parse_macos_launchctl_supervised_abandon_process_group(loaded_true, 4242, Some(500)),
+            (false, None)
+        );
+        // Loaded job without any reported PID cannot prove it supervises us.
+        assert_eq!(
+            parse_macos_launchctl_supervised_abandon_process_group(loaded_false, 4242, Some(1)),
+            (false, None)
         );
     }
 

@@ -9786,11 +9786,18 @@ async fn handle_server_msg(
             mode,
             principal_id,
             initial_credits,
+            resume_binding_id,
+            resume_writer_gen,
+            resume_binding_gen,
         } => {
             #[cfg(feature = "ssh-server")]
             {
                 let parsed_stream = uuid::Uuid::parse_str(stream_id.trim());
                 let parsed_session = uuid::Uuid::parse_str(session_id.trim());
+                let resume_lease = resume_binding_id
+                    .as_deref()
+                    .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+                    .and_then(|bid| Some((bid, resume_writer_gen?, resume_binding_gen?)));
                 if let (Ok(stream_uuid), Ok(session_uuid)) = (parsed_stream, parsed_session) {
                     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
                     ctx.remote_ssh_streams.insert(stream_id.clone(), in_tx);
@@ -9806,6 +9813,7 @@ async fn handle_server_msg(
                             mode,
                             principal_id,
                             initial_credits,
+                            resume_lease,
                             in_rx,
                             out_tx,
                             device_key,
@@ -9822,7 +9830,15 @@ async fn handle_server_msg(
             }
             #[cfg(not(feature = "ssh-server"))]
             {
-                let _ = (session_id, mode, principal_id, initial_credits);
+                let _ = (
+                    session_id,
+                    mode,
+                    principal_id,
+                    initial_credits,
+                    resume_binding_id,
+                    resume_writer_gen,
+                    resume_binding_gen,
+                );
                 let _ = outbound_tx.try_send(ClientMsg::SshSessionStreamClosed {
                     stream_id,
                     reason: "ssh_server_disabled".into(),
@@ -9892,6 +9908,39 @@ async fn handle_server_msg(
                 crate::peer_auth::device_key(remote_cfg.config_path(), tenant_id).ok();
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
+                // Mandatory E2EE for recording search (`Board A F16`, `Board B #5`):
+                // NEVER return plaintext snippets — fail closed whenever ephemeral client key is missing!
+                let e2ee_req = client_pub_b64
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .zip(
+                        client_nonce_b64
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    );
+                let Some((cpub, cnonce)) = e2ee_req else {
+                    let _ = out_tx
+                        .send(ClientMsg::SshRecordingSearchResponse {
+                            request_id,
+                            hits: Vec::new(),
+                            scanned_decompressed_bytes: 0,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            truncated: false,
+                            agent_pub_b64: None,
+                            agent_nonce_b64: None,
+                            peer_auth_sig_b64: None,
+                            ciphertext_b64: None,
+                            error: Some(
+                                "recording search requires ephemeral client E2EE key".to_string(),
+                            ),
+                        })
+                        .await;
+                    return;
+                };
                 let search_res = tokio::task::spawn_blocking(move || {
                     #[cfg(feature = "ssh-server")]
                     let recordings_root =
@@ -9971,56 +10020,31 @@ async fn handle_server_msg(
 
                 let msg = match search_res {
                     Ok((hits, scanned_decompressed_bytes, elapsed_ms, truncated)) => {
-                        let e2ee_req = client_pub_b64
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .zip(
-                                client_nonce_b64
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty()),
-                            );
-                        if let Some((cpub, cnonce)) = e2ee_req {
-                            let payload_json = serde_json::json!({ "hits": hits });
-                            let plaintext = serde_json::to_vec(&payload_json).unwrap_or_default();
-                            let context = format!("{request_id}:search");
-                            match crate::ssh_persist::e2ee::seal_recording_payload_for_client(
-                                cpub,
-                                cnonce,
-                                &context,
-                                &plaintext,
-                                device_key.as_deref(),
-                            ) {
-                                Ok(sealed) => ClientMsg::SshRecordingSearchResponse {
-                                    request_id,
-                                    hits: Vec::new(),
-                                    scanned_decompressed_bytes,
-                                    elapsed_ms,
-                                    truncated,
-                                    agent_pub_b64: Some(sealed.agent_pub_b64),
-                                    agent_nonce_b64: Some(sealed.agent_nonce_b64),
-                                    peer_auth_sig_b64: sealed.peer_auth_sig_b64,
-                                    ciphertext_b64: Some(sealed.ciphertext_b64),
-                                    error: None,
-                                },
-                                Err(err) => ClientMsg::SshRecordingSearchResponse {
-                                    request_id,
-                                    hits: Vec::new(),
-                                    scanned_decompressed_bytes,
-                                    elapsed_ms,
-                                    truncated,
-                                    agent_pub_b64: None,
-                                    agent_nonce_b64: None,
-                                    peer_auth_sig_b64: None,
-                                    ciphertext_b64: None,
-                                    error: Some(format!("recording search E2EE seal failed: {err}")),
-                                },
-                            }
-                        } else {
-                            ClientMsg::SshRecordingSearchResponse {
+                        let payload_json = serde_json::json!({ "hits": hits });
+                        let plaintext = serde_json::to_vec(&payload_json).unwrap_or_default();
+                        let context = format!("{request_id}:search");
+                        match crate::ssh_persist::e2ee::seal_recording_payload_for_client(
+                            &cpub,
+                            &cnonce,
+                            &context,
+                            &plaintext,
+                            device_key.as_deref(),
+                        ) {
+                            Ok(sealed) => ClientMsg::SshRecordingSearchResponse {
                                 request_id,
-                                hits,
+                                hits: Vec::new(),
+                                scanned_decompressed_bytes,
+                                elapsed_ms,
+                                truncated,
+                                agent_pub_b64: Some(sealed.agent_pub_b64),
+                                agent_nonce_b64: Some(sealed.agent_nonce_b64),
+                                peer_auth_sig_b64: sealed.peer_auth_sig_b64,
+                                ciphertext_b64: Some(sealed.ciphertext_b64),
+                                error: None,
+                            },
+                            Err(err) => ClientMsg::SshRecordingSearchResponse {
+                                request_id,
+                                hits: Vec::new(),
                                 scanned_decompressed_bytes,
                                 elapsed_ms,
                                 truncated,
@@ -10028,8 +10052,8 @@ async fn handle_server_msg(
                                 agent_nonce_b64: None,
                                 peer_auth_sig_b64: None,
                                 ciphertext_b64: None,
-                                error: None,
-                            }
+                                error: Some(format!("recording search E2EE seal failed: {err}")),
+                            },
                         }
                     }
                     Err(e) => ClientMsg::SshRecordingSearchResponse {
@@ -10192,6 +10216,7 @@ async fn handle_server_msg(
             device_label,
             notify_min_secs,
             notify_on_nonzero,
+            notify_disabled,
         } => {
             let out_tx = outbound_tx.clone();
             let self_agent_id = agent_cfg.agent_id.clone();
@@ -10207,6 +10232,7 @@ async fn handle_server_msg(
                         device_label,
                         notify_min_secs,
                         notify_on_nonzero,
+                        notify_disabled,
                         self_agent_id,
                     );
                     let _ = out_tx
@@ -10260,9 +10286,13 @@ async fn handle_server_msg(
                         host_incarnation: inc,
                     };
                     if action.trim().eq_ignore_ascii_case("notify_policy") {
-                        let policy = NotifyPolicy::Custom {
-                            min_duration_secs: u64::from(notify_min_secs.unwrap_or(60)),
-                            on_nonzero_exit: notify_on_nonzero.unwrap_or(true),
+                        let policy = if notify_disabled == Some(true) {
+                            NotifyPolicy::Never
+                        } else {
+                            NotifyPolicy::Custom {
+                                min_duration_secs: u64::from(notify_min_secs.unwrap_or(60)),
+                                on_nonzero_exit: notify_on_nonzero.unwrap_or(true),
+                            }
                         };
                         let reply = match crate::ssh_persist::update_session_notify_policy(
                             session_key,
@@ -10425,6 +10455,24 @@ async fn handle_server_msg(
                                 )),
                                 conflict: None,
                             },
+                            ControlOutcome::Status(summary) => {
+                                ClientMsg::SshSessionControlResponse {
+                                    request_id,
+                                    ok: true,
+                                    status: "status".into(),
+                                    role: if summary.has_active_writer {
+                                        Some("writer".into())
+                                    } else {
+                                        None
+                                    },
+                                    writer_gen: Some(summary.writer_gen),
+                                    binding_gen: Some(summary.binding_gen),
+                                    binding_id: resp.active_binding_id.map(|id| id.to_string()),
+                                    confirmed_input_offset: Some(summary.written_offset),
+                                    message: None,
+                                    conflict: None,
+                                }
+                            }
                             ControlOutcome::Ok => ClientMsg::SshSessionControlResponse {
                                 request_id,
                                 ok: true,
