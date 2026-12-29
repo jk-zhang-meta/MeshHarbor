@@ -4,15 +4,55 @@
 //! - `.mhrec`: byte-exact over all retained ranges preserving `CompactionGap` markers & offsets
 //! - `.cast`: Asciicast JSONL UTF-8 export reporting exact `replaced_non_utf8_bytes` count
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::format::{FrameKind, SealedFrame};
+use super::format::{
+    FrameHeader, FrameKind, MHREC_HEADER_LEN, MHREC_TRAILER_LEN, SealedFrame,
+};
 use super::recorder::{
     CompactionGapRecord, MANIFEST_FILE_NAME, MhRecError, MhRecManifest, RetainedRange,
 };
+
+/// Read and CRC32C-verify the next framed `MHRec` record incrementally from a reader
+/// without ever reading an entire multi-megabyte segment file into memory at once.
+fn read_next_sealed_frame<R: Read>(
+    reader: &mut R,
+) -> Result<Option<(SealedFrame, Vec<u8>)>, MhRecError> {
+    let mut hdr_buf = [0u8; MHREC_HEADER_LEN];
+    let mut read_so_far = 0usize;
+    while read_so_far < MHREC_HEADER_LEN {
+        match reader.read(&mut hdr_buf[read_so_far..])? {
+            0 => {
+                if read_so_far == 0 {
+                    return Ok(None);
+                }
+                return Err(MhRecError::Format(
+                    super::format::MhRecFormatError::TruncatedFrame,
+                ));
+            }
+            n => read_so_far += n,
+        }
+    }
+    let header = FrameHeader::decode(&hdr_buf)?;
+    let rest_len = (header.payload_len as usize).saturating_add(MHREC_TRAILER_LEN);
+    let mut raw = Vec::with_capacity(MHREC_HEADER_LEN.saturating_add(rest_len));
+    raw.extend_from_slice(&hdr_buf);
+    raw.resize(MHREC_HEADER_LEN + rest_len, 0);
+    reader.read_exact(&mut raw[MHREC_HEADER_LEN..]).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            MhRecError::Format(super::format::MhRecFormatError::TruncatedFrame)
+        } else {
+            MhRecError::Io(e)
+        }
+    })?;
+    let (frame, consumed) = SealedFrame::decode_from_slice(&raw)?;
+    debug_assert_eq!(consumed, raw.len());
+    Ok(Some((frame, raw)))
+}
 
 /// Result of a byte-exact `.mhrec` export across retained Head + CompactionGap + Tail segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,20 +77,42 @@ pub struct AsciicastExportReport {
 /// Export all retained ranges of an `MHRec` recording directory byte-for-byte, verifying
 /// every frame's CRC32C and preserving `CompactionGap` markers and original offsets.
 pub fn export_mhrec(dir: &Path) -> Result<MhRecExportReport, MhRecError> {
+    export_mhrec_bounded(dir, usize::MAX)
+}
+
+/// Export all retained ranges of an `MHRec` recording directory byte-for-byte while
+/// enforcing `max_bytes` incrementally BEFORE buffering each frame (never materializing
+/// an unbounded allocation first — `Board A F4`).
+pub fn export_mhrec_bounded(dir: &Path, max_bytes: usize) -> Result<MhRecExportReport, MhRecError> {
+    let _worker_guard = crate::ssh_persist::resource_broker()
+        .try_acquire_worker_guard()
+        .map_err(|e| MhRecError::Unavailable(format!("export worker cap reached: {e}")))?;
     let manifest_raw = fs::read(dir.join(MANIFEST_FILE_NAME))?;
     let manifest: MhRecManifest = serde_json::from_slice(&manifest_raw)?;
 
-    let mut out = Vec::with_capacity(manifest.total_compressed_bytes as usize);
+    let declared_total = manifest.total_compressed_bytes as usize;
+    if declared_total > max_bytes {
+        return Err(MhRecError::Unavailable(format!(
+            "mhrec export {} bytes exceeds cap {}",
+            manifest.total_compressed_bytes, max_bytes
+        )));
+    }
+
+    let mut out = Vec::with_capacity(declared_total.min(max_bytes).min(2 * 1024 * 1024));
     let mut frame_count = 0u64;
 
     for seg in &manifest.segments {
-        let raw = fs::read(dir.join(&seg.file_name))?;
-        let mut offset = 0usize;
-        while offset < raw.len() {
-            let (_frame, consumed) = SealedFrame::decode_from_slice(&raw[offset..])?;
-            out.extend_from_slice(&raw[offset..offset + consumed]);
+        let mut reader = BufReader::new(File::open(dir.join(&seg.file_name))?);
+        while let Some((_frame, raw_frame)) = read_next_sealed_frame(&mut reader)? {
+            let projected = out.len().saturating_add(raw_frame.len());
+            if projected > max_bytes {
+                return Err(MhRecError::Unavailable(format!(
+                    "mhrec export exceeds cap {} bytes",
+                    max_bytes
+                )));
+            }
+            out.extend_from_slice(&raw_frame);
             frame_count += 1;
-            offset += consumed;
         }
     }
 
@@ -142,12 +204,26 @@ fn parse_resize_payload(plain: &[u8]) -> Option<(u16, u16)> {
 /// Export an `MHRec` recording directory to Asciicast JSONL (UTF-8), explicitly reporting
 /// exact `replaced_non_utf8_bytes` and `compaction_gaps_encountered`, exporting `Keyframe`
 /// restoration payloads and `Resize` events in exact relative order (`P1 #17`), and carrying
-/// split UTF-8 characters across contiguous `Output` frames (`P2 #4`).
+/// split UTF-8 characters across contiguous `Output` and `Resize` frames (`P2 #4`, `P2-A`).
 pub fn export_asciicast(
     dir: &Path,
     override_cols: Option<u16>,
     override_rows: Option<u16>,
 ) -> Result<AsciicastExportReport, MhRecError> {
+    export_asciicast_bounded(dir, override_cols, override_rows, usize::MAX)
+}
+
+/// Export an `MHRec` recording directory to Asciicast JSONL (UTF-8) while enforcing
+/// `max_bytes` incrementally BEFORE appending each line (`Board A F4`, `P2-A`).
+pub fn export_asciicast_bounded(
+    dir: &Path,
+    override_cols: Option<u16>,
+    override_rows: Option<u16>,
+    max_bytes: usize,
+) -> Result<AsciicastExportReport, MhRecError> {
+    let _worker_guard = crate::ssh_persist::resource_broker()
+        .try_acquire_worker_guard()
+        .map_err(|e| MhRecError::Unavailable(format!("export worker cap reached: {e}")))?;
     let manifest_raw = fs::read(dir.join(MANIFEST_FILE_NAME))?;
     let manifest: MhRecManifest = serde_json::from_slice(&manifest_raw)?;
 
@@ -163,8 +239,19 @@ pub fn export_asciicast(
     .to_string();
 
     let mut lines = String::new();
-    lines.push_str(&header_line);
-    lines.push('\n');
+    let push_line_bounded = |buf: &mut String, line: &str| -> Result<(), MhRecError> {
+        let needed = buf.len().saturating_add(line.len()).saturating_add(1);
+        if needed > max_bytes {
+            return Err(MhRecError::Unavailable(format!(
+                "cast export exceeds cap {} bytes",
+                max_bytes
+            )));
+        }
+        buf.push_str(line);
+        buf.push('\n');
+        Ok(())
+    };
+    push_line_bounded(&mut lines, &header_line)?;
 
     let mut event_count = 0u64;
     let mut replaced_non_utf8_bytes = 0u64;
@@ -177,28 +264,25 @@ pub fn export_asciicast(
                             rel_secs: f64,
                             lines: &mut String,
                             event_count: &mut u64,
-                            replaced_total: &mut u64| {
+                            replaced_total: &mut u64|
+     -> Result<(), MhRecError> {
         if carry.is_empty() {
-            return;
+            return Ok(());
         }
         let leftover = std::mem::take(carry);
         let (flushed, replaced) = decode_utf8_counting_replaced_bytes(&leftover);
         *replaced_total = replaced_total.saturating_add(replaced);
         if !flushed.is_empty() {
             let row = serde_json::json!([rel_secs, "o", flushed]).to_string();
-            lines.push_str(&row);
-            lines.push('\n');
+            push_line_bounded(lines, &row)?;
             *event_count += 1;
         }
+        Ok(())
     };
 
     for seg in &manifest.segments {
-        let raw = fs::read(dir.join(&seg.file_name))?;
-        let mut offset = 0usize;
-        while offset < raw.len() {
-            let (frame, consumed) = SealedFrame::decode_from_slice(&raw[offset..])?;
-            offset += consumed;
-
+        let mut reader = BufReader::new(File::open(dir.join(&seg.file_name))?);
+        while let Some((frame, _raw_frame)) = read_next_sealed_frame(&mut reader)? {
             let rel_secs = frame.header.ts_start_ms.saturating_sub(base_ts_ms) as f64 / 1_000.0;
             match frame.header.frame_kind {
                 FrameKind::Output => {
@@ -211,7 +295,7 @@ pub fn export_asciicast(
                             &mut lines,
                             &mut event_count,
                             &mut replaced_non_utf8_bytes,
-                        );
+                        )?;
                     }
                     let plain = frame.decompress()?;
                     let combined: Vec<u8> = if utf8_carry.is_empty() {
@@ -228,8 +312,7 @@ pub fn export_asciicast(
                     last_output_rel_secs = rel_secs;
                     if !utf8_text.is_empty() {
                         let row = serde_json::json!([rel_secs, "o", utf8_text]).to_string();
-                        lines.push_str(&row);
-                        lines.push('\n');
+                        push_line_bounded(&mut lines, &row)?;
                         event_count += 1;
                     }
                 }
@@ -240,33 +323,25 @@ pub fn export_asciicast(
                         &mut lines,
                         &mut event_count,
                         &mut replaced_non_utf8_bytes,
-                    );
+                    )?;
                     last_output_end_offset = None;
                     let plain = frame.decompress()?;
                     let (utf8_text, replaced) = decode_utf8_counting_replaced_bytes(&plain);
                     replaced_non_utf8_bytes = replaced_non_utf8_bytes.saturating_add(replaced);
                     if !utf8_text.is_empty() {
                         let row = serde_json::json!([rel_secs, "o", utf8_text]).to_string();
-                        lines.push_str(&row);
-                        lines.push('\n');
+                        push_line_bounded(&mut lines, &row)?;
                         event_count += 1;
                     }
                 }
                 FrameKind::Resize => {
-                    flush_utf8_carry(
-                        &mut utf8_carry,
-                        last_output_rel_secs,
-                        &mut lines,
-                        &mut event_count,
-                        &mut replaced_non_utf8_bytes,
-                    );
-                    last_output_end_offset = None;
+                    // Preserve `utf8_carry` and `last_output_end_offset` across `Resize`
+                    // metadata frames because raw PTY output remains byte-contiguous (`P2-A`).
                     let plain = frame.decompress()?;
                     if let Some((cols, rows)) = parse_resize_payload(&plain) {
                         let row =
                             serde_json::json!([rel_secs, "r", format!("{cols}x{rows}")]).to_string();
-                        lines.push_str(&row);
-                        lines.push('\n');
+                        push_line_bounded(&mut lines, &row)?;
                         event_count += 1;
                     }
                 }
@@ -277,7 +352,7 @@ pub fn export_asciicast(
                         &mut lines,
                         &mut event_count,
                         &mut replaced_non_utf8_bytes,
-                    );
+                    )?;
                     last_output_end_offset = None;
                     compaction_gaps_encountered += 1;
                     let marker = serde_json::json!([
@@ -289,8 +364,7 @@ pub fn export_asciicast(
                         )
                     ])
                     .to_string();
-                    lines.push_str(&marker);
-                    lines.push('\n');
+                    push_line_bounded(&mut lines, &marker)?;
                     event_count += 1;
                 }
                 FrameKind::KeyframeOmitted => {
@@ -300,7 +374,7 @@ pub fn export_asciicast(
                         &mut lines,
                         &mut event_count,
                         &mut replaced_non_utf8_bytes,
-                    );
+                    )?;
                     last_output_end_offset = None;
                 }
                 FrameKind::CommandMarker => {}
@@ -314,7 +388,7 @@ pub fn export_asciicast(
         &mut lines,
         &mut event_count,
         &mut replaced_non_utf8_bytes,
-    );
+    )?;
 
     Ok(AsciicastExportReport {
         output_bytes: lines.into_bytes(),
@@ -358,6 +432,9 @@ pub fn export_replay_events(
     max_events: usize,
     max_bytes: usize,
 ) -> Result<ReplayEventsReport, MhRecError> {
+    let _worker_guard = crate::ssh_persist::resource_broker()
+        .try_acquire_worker_guard()
+        .map_err(|e| MhRecError::Unavailable(format!("export worker cap reached: {e}")))?;
     let manifest_raw = fs::read(dir.join(MANIFEST_FILE_NAME))?;
     let manifest: MhRecManifest = serde_json::from_slice(&manifest_raw)?;
 
@@ -404,12 +481,8 @@ pub fn export_replay_events(
     };
 
     'outer: for seg in &manifest.segments {
-        let raw = fs::read(dir.join(&seg.file_name))?;
-        let mut offset = 0usize;
-        while offset < raw.len() {
-            let (frame, consumed) = SealedFrame::decode_from_slice(&raw[offset..])?;
-            offset += consumed;
-
+        let mut reader = BufReader::new(File::open(dir.join(&seg.file_name))?);
+        while let Some((frame, _raw_frame)) = read_next_sealed_frame(&mut reader)? {
             if events.len() >= event_cap || emitted_bytes >= byte_cap {
                 truncated = true;
                 break 'outer;
@@ -432,6 +505,10 @@ pub fn export_replay_events(
                             &mut emitted_bytes,
                             &mut replaced_non_utf8_bytes,
                         );
+                        if events.len() >= event_cap || emitted_bytes >= byte_cap {
+                            truncated = true;
+                            break 'outer;
+                        }
                     }
                     let plain = frame.decompress()?;
                     let combined: Vec<u8> = if utf8_carry.is_empty() {
@@ -493,15 +570,7 @@ pub fn export_replay_events(
                     }
                 }
                 FrameKind::Resize => {
-                    flush_carry(
-                        &mut utf8_carry,
-                        last_output_offset_ms,
-                        last_output_raw_offset,
-                        &mut events,
-                        &mut emitted_bytes,
-                        &mut replaced_non_utf8_bytes,
-                    );
-                    last_output_end_offset = None;
+                    // Preserve UTF-8 carry across Resize frames (`P2-A`).
                     let plain = frame.decompress()?;
                     if let Some((c, r)) = parse_resize_payload(&plain) {
                         events.push(ReplayEventItem {
@@ -529,6 +598,10 @@ pub fn export_replay_events(
                         "\r\n[compaction_gap: {}..{}]\r\n",
                         frame.header.raw_offset_start, frame.header.raw_offset_end
                     );
+                    if emitted_bytes.saturating_add(msg.len()) > byte_cap {
+                        truncated = true;
+                        break 'outer;
+                    }
                     emitted_bytes = emitted_bytes.saturating_add(msg.len());
                     events.push(ReplayEventItem {
                         offset_ms,
@@ -561,6 +634,11 @@ pub fn export_replay_events(
                 FrameKind::CommandMarker => {
                     let plain = frame.decompress().unwrap_or_default();
                     let text = String::from_utf8_lossy(&plain).into_owned();
+                    if emitted_bytes.saturating_add(text.len()) > byte_cap {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    emitted_bytes = emitted_bytes.saturating_add(text.len());
                     events.push(ReplayEventItem {
                         offset_ms,
                         raw_offset,
@@ -766,5 +844,66 @@ mod tests {
         assert_eq!(rows[4][1], "o");
         assert_eq!(rows[4][2], "\u{FFFD}");
         assert_eq!(rows[5][1], "m");
+    }
+
+    #[test]
+    fn resize_frame_preserves_utf8_carry_and_bounded_exporters_enforce_cap_incrementally() {
+        let tmp = TempDir::new().unwrap();
+        let rec_dir = tmp.path().join("exp-resize-carry");
+        let cfg = MhRecConfig::standard(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            80,
+            24,
+            1_700_000_000_000,
+            64 * 1024 * 1024,
+        );
+        let (mut rec, _) = MhRecRecorder::recover_or_open(rec_dir.clone(), cfg).unwrap();
+
+        let rocket = "🚀".as_bytes();
+        let mut first = b"pre ".to_vec();
+        first.extend_from_slice(&rocket[..2]);
+        let mut second = rocket[2..].to_vec();
+        second.extend_from_slice(b" post");
+
+        rec.append_output::<fn(u64) -> Vec<u8>>(
+            1_700_000_001_000,
+            1_700_000_001_010,
+            0,
+            &first,
+            None,
+        )
+        .unwrap();
+        // Intervening Resize frame MUST NOT corrupt the split 4-byte UTF-8 sequence!
+        rec.append_frame_raw(
+            FrameKind::Resize,
+            1_700_000_001_015,
+            1_700_000_001_015,
+            first.len() as u64,
+            first.len() as u64,
+            br#"{"cols":100,"rows":30}"#,
+        )
+        .unwrap();
+        rec.append_output::<fn(u64) -> Vec<u8>>(
+            1_700_000_001_020,
+            1_700_000_001_030,
+            first.len() as u64,
+            &second,
+            None,
+        )
+        .unwrap();
+
+        let cast = export_asciicast(&rec_dir, None, None).unwrap();
+        assert_eq!(cast.replaced_non_utf8_bytes, 0);
+        let cast_str = String::from_utf8(cast.output_bytes).unwrap();
+        assert!(cast_str.contains("🚀 post"), "got: {cast_str}");
+
+        let replay = export_replay_events(&rec_dir, 100, 64 * 1024).unwrap();
+        assert_eq!(replay.replaced_non_utf8_bytes, 0);
+        assert!(replay.events.iter().any(|e| e.kind == "output" && e.data.contains("🚀 post")));
+
+        // Incremental cap enforcement rejects oversized exports cleanly before materializing all output.
+        assert!(export_asciicast_bounded(&rec_dir, None, None, 40).is_err());
+        assert!(export_mhrec_bounded(&rec_dir, 16).is_err());
     }
 }

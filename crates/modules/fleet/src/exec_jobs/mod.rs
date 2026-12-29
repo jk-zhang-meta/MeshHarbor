@@ -394,20 +394,57 @@ pub async fn authorize_exec_job_read_with_core(
     }
 
     // Object scoping: non-platform-admins cannot inspect jobs targeting guest devices
-    // unless they originated the job themselves.
+    // unless they originated the job themselves. Fail closed on tombstone, hard-delete,
+    // empty target list, or database lookup error (`Board B #1 / P1 #3`).
     let is_padmin = meshharbor_core::guards::is_platform_admin(core, user_id);
     if !is_padmin && job.created_by_user_id != user_id {
-        for aid in &job.frozen_target_agent_ids {
-            if let Ok(agent) = agents.find_live_in_tenant(tenant_id, *aid).await
-                && agent.is_guest
-            {
+        verify_exec_job_target_scope(agents, tenant_id, job).await?;
+    }
+
+    Ok(())
+}
+
+/// Fail-closed historical target scope check for retained exec job output (`P1 #3`).
+/// Evaluates persisted `has_guest_target` AND tombstone-aware agent lookup across
+/// EVERY `frozen_target_agent_ids` entry: any guest target, missing/purged target,
+/// empty target list, or lookup error returns `ApiError::Forbidden`.
+async fn verify_exec_job_target_scope(
+    agents: &meshharbor_services::dao::agent::AgentDao,
+    tenant_id: ObjectId,
+    job: &meshharbor_services::dao::exec_jobs::ExecJobRow,
+) -> Result<(), ApiError> {
+    if job.has_guest_target {
+        return Err(ApiError::Forbidden(
+            "Not authorized to view execution output for guest devices".into(),
+        ));
+    }
+    if job.frozen_target_agent_ids.is_empty() {
+        return Err(ApiError::Forbidden(
+            "Unable to verify target device scope for exec job".into(),
+        ));
+    }
+    for aid in &job.frozen_target_agent_ids {
+        match agents.find_in_tenant_including_deleted(tenant_id, *aid).await {
+            Ok(Some(agent)) => {
+                if agent.is_guest {
+                    return Err(ApiError::Forbidden(
+                        "Not authorized to view execution output for guest devices".into(),
+                    ));
+                }
+            }
+            Ok(None) => {
                 return Err(ApiError::Forbidden(
-                    "Not authorized to view execution output for guest devices".into(),
+                    "Not authorized to view execution output for purged or unknown target device"
+                        .into(),
+                ));
+            }
+            Err(_) => {
+                return Err(ApiError::Forbidden(
+                    "Unable to verify target device scope for exec job".into(),
                 ));
             }
         }
     }
-
     Ok(())
 }
 
@@ -439,15 +476,7 @@ pub async fn authorize_exec_job_read_with_db(
             ));
         }
         if !is_padmin && job.created_by_user_id != user_id {
-            for aid in &job.frozen_target_agent_ids {
-                if let Ok(agent) = agents.find_live_in_tenant(tenant_id, *aid).await
-                    && agent.is_guest
-                {
-                    return Err(ApiError::Forbidden(
-                        "Not authorized to view execution output for guest devices".into(),
-                    ));
-                }
-            }
+            verify_exec_job_target_scope(agents, tenant_id, job).await?;
         }
     }
     Ok(())
@@ -983,5 +1012,330 @@ fn map_err(err: ExecJobsError) -> ApiError {
         )),
         ExecJobsError::Crypto(msg) => ApiError::Internal(format!("secret cipher error: {msg}")),
         ExecJobsError::Dao(dao) => ApiError::from(dao),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshharbor_db::{Database, sqlx};
+    use meshharbor_id::now_ms_truncated;
+    use meshharbor_services::dao::{
+        agent::AgentDao,
+        exec_jobs::{ExecJobsDao, ExecSecretCipher},
+        tenant::TenantDao,
+    };
+
+    struct IsolatedExecAuthzPg {
+        url: String,
+        schema: String,
+        db: Database,
+    }
+
+    impl IsolatedExecAuthzPg {
+        async fn connect() -> Option<Self> {
+            let url = std::env::var("MESHHARBOR_PHASE4_PG_URL")
+                .or_else(|_| std::env::var("MESHHARBOR__DATABASE__URL"))
+                .ok()?;
+            let schema = format!("mh_exec_authz_{}", ObjectId::new().to_hex());
+            let db = Database::connect_with_schema(&url, &schema, 4).await.ok()?;
+            db.run_migrations().await.expect("run_migrations");
+            Some(Self { url, schema, db })
+        }
+    }
+
+    impl Drop for IsolatedExecAuthzPg {
+        fn drop(&mut self) {
+            let url = self.url.clone();
+            let schema = self.schema.clone();
+            let _ = std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async {
+                    if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(1)
+                        .connect(&url)
+                        .await
+                    {
+                        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                            .execute(&pool)
+                            .await;
+                        pool.close().await;
+                    }
+                });
+            })
+            .join();
+        }
+    }
+
+    /// Board B #1 (P1 #3): Deleting (soft-delete OR hard-delete) a guest target
+    /// MUST NOT allow another tenant auditor to read retained exec output, and
+    /// any missing/unknown target scope MUST fail closed with `ApiError::Forbidden`.
+    #[tokio::test]
+    async fn pg_deleted_guest_and_missing_target_fail_closed_for_retained_exec_output() {
+        let Some(env) = IsolatedExecAuthzPg::connect().await else {
+            eprintln!("MESHHARBOR_PHASE4_PG_URL unset — skipping PG deleted-guest authz test");
+            return;
+        };
+        let db = &env.db;
+        let tid = ObjectId::new();
+        let creator_uid = ObjectId::new();
+        let auditor_uid = ObjectId::new();
+        let guest_aid = ObjectId::new();
+        let normal_aid = ObjectId::new();
+        let missing_aid = ObjectId::new();
+        let now = now_ms_truncated();
+
+        for (uid, email, uname) in [
+            (creator_uid, "creator@example.com", "creator"),
+            (auditor_uid, "auditor@example.com", "auditor"),
+        ] {
+            sqlx::query(
+                "INSERT INTO users (id, email, email_identity, username, display_name, password_hash, created_at, updated_at) \
+                 VALUES ($1, $2, $2, $3, $3, 'hash', $4, $4)",
+            )
+            .bind(uid)
+            .bind(email)
+            .bind(uname)
+            .bind(now)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO tenants (id, name, slug, owner_id, billing, created_at, updated_at) \
+             VALUES ($1, 'guest-authz', 'guest-authz', $2, '{}'::jsonb, $3, $3)",
+        )
+        .bind(tid)
+        .bind(creator_uid)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let audit_role_id = ObjectId::new();
+        sqlx::query(
+            "INSERT INTO roles (id, tenant_id, name, permissions, created_at, updated_at) \
+             VALUES ($1, $2, 'auditor', $3, $4, $4)",
+        )
+        .bind(audit_role_id)
+        .bind(tid)
+        .bind(permissions::VIEW_EXEC_AUDIT as i64)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO tenant_members (id, tenant_id, user_id, role_ids, joined_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $5, $5)",
+        )
+        .bind(ObjectId::new())
+        .bind(tid)
+        .bind(auditor_uid)
+        .bind(vec![audit_role_id])
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        for (aid, name, is_guest) in [
+            (guest_aid, "guest-laptop", true),
+            (normal_aid, "prod-server", false),
+        ] {
+            sqlx::query(
+                "INSERT INTO agents (id, tenant_id, owner_user_id, machine_id, name, os, agent_version, \
+                                     agent_token_hash, status, is_guest, last_seen_at, capabilities, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'linux', '9.1.0', 'tok', 'online', $6, $7, '{}'::jsonb, $7, $7)",
+            )
+            .bind(aid)
+            .bind(tid)
+            .bind(creator_uid)
+            .bind(format!("mach-{aid}"))
+            .bind(name)
+            .bind(is_guest)
+            .bind(now)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+
+        let tenants = TenantDao::new(db);
+        let agents = AgentDao::new(db);
+        let dao = ExecJobsDao::new(db);
+        let cipher = ExecSecretCipher::derive_from_server_secret("board-b1-kek");
+        let now_utc = Utc::now();
+        let now_ms = now_utc.timestamp_millis() as u64;
+
+        let make_job = |target_aid: ObjectId, label: &str| CreateJobInput {
+            tenant_id: tid,
+            created_by_user_id: creator_uid,
+            request_id: Uuid::new_v4(),
+            request_digest: [42u8; 32],
+            issued_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms + 60_000,
+            target_selector: label.into(),
+            snippet_id: None,
+            snippet_version: None,
+            execution_mode: ExecExecutionMode::ShellTyped,
+            command_display: "echo sensitive".into(),
+            frozen_spec_json: serde_json::json!({}),
+            public_params_json: serde_json::json!({}),
+            shell: "bash".into(),
+            timeout_secs: 30,
+            parallelism: 1,
+            fail_fast: false,
+            runs: vec![CreateJobRunSeed {
+                agent_id: target_aid,
+                agent_name: label.into(),
+                dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                initial_status: ExecRunStatus::Queued,
+            }],
+            secret_params: BTreeMap::new(),
+            secret_ttl_ms: None,
+            now: now_utc,
+        };
+
+        let CreateJobOutcome::Created(guest_detail) = dao
+            .create_job_with_outbox(&make_job(guest_aid, "guest-laptop"), &cipher)
+            .await
+            .unwrap()
+        else {
+            panic!("expected guest job");
+        };
+        assert!(guest_detail.job.has_guest_target);
+
+        let CreateJobOutcome::Created(normal_detail) = dao
+            .create_job_with_outbox(&make_job(normal_aid, "prod-server"), &cipher)
+            .await
+            .unwrap()
+        else {
+            panic!("expected normal job");
+        };
+        assert!(!normal_detail.job.has_guest_target);
+
+        let CreateJobOutcome::Created(missing_detail) = dao
+            .create_job_with_outbox(&make_job(missing_aid, "ghost-target"), &cipher)
+            .await
+            .unwrap()
+        else {
+            panic!("expected missing-target job");
+        };
+
+        // 1. Live non-guest job: tenant auditor is allowed.
+        authorize_exec_job_read_with_db(
+            &tenants,
+            &agents,
+            false,
+            tid,
+            auditor_uid,
+            Some(&normal_detail.job),
+        )
+        .await
+        .expect("auditor can inspect live non-guest job");
+
+        // 2. Live guest job: tenant auditor (non-creator, non-padmin) is DENIED.
+        assert!(matches!(
+            authorize_exec_job_read_with_db(
+                &tenants,
+                &agents,
+                false,
+                tid,
+                auditor_uid,
+                Some(&guest_detail.job),
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 3. Soft-delete the guest device (`deleted_at = now`): tombstone-aware lookup
+        //    MUST still deny the tenant auditor (even if `has_guest_target` were false)!
+        sqlx::query("UPDATE agents SET deleted_at = $2 WHERE id = $1")
+            .bind(guest_aid)
+            .bind(now)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let tomb = agents
+            .find_in_tenant_including_deleted(tid, guest_aid)
+            .await
+            .unwrap()
+            .expect("tombstone lookup must find soft-deleted guest");
+        assert!(tomb.is_guest);
+
+        let mut legacy_style_guest_job = guest_detail.job.clone();
+        legacy_style_guest_job.has_guest_target = false;
+        assert!(matches!(
+            authorize_exec_job_read_with_db(
+                &tenants,
+                &agents,
+                false,
+                tid,
+                auditor_uid,
+                Some(&legacy_style_guest_job),
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 4. Hard-delete the guest device completely: BOTH `guest_detail.job` AND
+        //    `legacy_style_guest_job` AND `missing_detail.job` MUST fail closed!
+        sqlx::query("DELETE FROM agents WHERE id = $1")
+            .bind(guest_aid)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            authorize_exec_job_read_with_db(
+                &tenants,
+                &agents,
+                false,
+                tid,
+                auditor_uid,
+                Some(&guest_detail.job),
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            authorize_exec_job_read_with_db(
+                &tenants,
+                &agents,
+                false,
+                tid,
+                auditor_uid,
+                Some(&legacy_style_guest_job),
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            authorize_exec_job_read_with_db(
+                &tenants,
+                &agents,
+                false,
+                tid,
+                auditor_uid,
+                Some(&missing_detail.job),
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 5. Creator and platform admin remain allowed even after guest deletion.
+        authorize_exec_job_read_with_db(
+            &tenants,
+            &agents,
+            true,
+            tid,
+            auditor_uid,
+            Some(&guest_detail.job),
+        )
+        .await
+        .expect("platform admin can still inspect guest job");
     }
 }

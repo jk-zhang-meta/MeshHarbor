@@ -10,6 +10,7 @@ import {
   adaptReplayBundle,
   adaptSnippetList,
   bumpAccountEpoch,
+  desktopApi,
   getAccountEpoch,
   getWireAuthEpoch,
   mergeExecSseEventsIntoJob,
@@ -17,6 +18,7 @@ import {
   resetMockState,
   toServerCreateExecJobPayload,
   toServerUpsertSnippetPayload,
+  type DesktopDeviceItem,
   type SshSessionSummary,
 } from '@/platform'
 import { mockDesktopApi } from '@/platform/mockAdapter'
@@ -29,6 +31,9 @@ import {
   type StreamTransportBridge,
 } from '@/features/terminal/engine/terminalStreamManager'
 import { RecordingsSearchTab } from '@/features/terminal/RecordingsSearchTab'
+import { NewSessionDialog } from '@/features/terminal/TerminalModals'
+import { TerminalPage } from '@/features/terminal/TerminalPage'
+import { RouterProvider } from '@/app/RouterContext'
 
 function makeSession(id: string, name: string): SshSessionSummary {
   return adaptDirectorySessionRow({
@@ -398,5 +403,399 @@ describe('Board C Desktop Remediation Regressions', () => {
 
     await new Promise((r) => setTimeout(r, 40))
     expect(pushSpy).not.toHaveBeenCalled()
+  })
+
+  it('Board C #10: toServerUpsertSnippetPayload sends empty string (never null) for unused program/script across all 3 modes', () => {
+    const argvPayload = toServerUpsertSnippetPayload({
+      name: 'Restart Unit',
+      description: 'Argv mode',
+      execution_mode: 'Argv',
+      command_template: 'systemctl restart nginx',
+      tags: ['ops'],
+      params: [],
+      timeout_secs: 60,
+    })
+    expect(argvPayload.execution_mode).toBe('argv')
+    expect(argvPayload.program).toBe('systemctl')
+    expect(argvPayload.args).toEqual(['restart', 'nginx'])
+    expect(argvPayload.script).toBe('')
+    expect(typeof argvPayload.program).toBe('string')
+    expect(typeof argvPayload.script).toBe('string')
+
+    const shellTypedPayload = toServerUpsertSnippetPayload({
+      name: 'Check Logs',
+      description: 'ShellTyped mode',
+      execution_mode: 'ShellTyped',
+      command_template: 'journalctl -n 50',
+      tags: ['logs'],
+      params: [],
+      timeout_secs: 60,
+    })
+    expect(shellTypedPayload.execution_mode).toBe('shell_typed')
+    expect(shellTypedPayload.program).toBe('')
+    expect(shellTypedPayload.script).toBe('journalctl -n 50')
+    expect(typeof shellTypedPayload.program).toBe('string')
+    expect(typeof shellTypedPayload.script).toBe('string')
+
+    const rawShellPayload = toServerUpsertSnippetPayload({
+      name: 'GPU Pipeline',
+      description: 'RawShellTemplate mode',
+      execution_mode: 'RawShellTemplate',
+      command_template: 'nvidia-smi | head -n 10',
+      tags: ['gpu'],
+      params: [],
+      timeout_secs: 45,
+    })
+    expect(rawShellPayload.execution_mode).toBe('raw_shell_template')
+    expect(rawShellPayload.program).toBe('')
+    expect(rawShellPayload.script).toBe('nvidia-smi | head -n 10')
+    expect(typeof rawShellPayload.program).toBe('string')
+    expect(typeof rawShellPayload.script).toBe('string')
+  })
+
+  it('Board C #4: adapts actual Phase 4 ISO-8601 DTO fields (started_at, finished_at, created_at, command_display, active_attempt_id) with valid non-NaN durations and loads historical output on selection', async () => {
+    const adapted = adaptExecJobDetail({
+      job: {
+        job_id: 'job-hist-iso-1',
+        created_by_user_id: '6760000000000000000000aa',
+        execution_mode: 'shell_typed',
+        command_display: 'df -h /srv && uptime',
+        public_params_json: { mount: '/srv' },
+        timeout_secs: 90,
+        created_at: '2026-12-29T10:00:00.000Z',
+        finished_at: '2026-12-29T10:00:04.250Z',
+      },
+      counts: { total: 1, succeeded: 1 },
+      runs: [
+        {
+          run_id: 'run-hist-1',
+          job_id: 'job-hist-iso-1',
+          agent_id: '676000000000000000000004',
+          agent_name: 'siat63',
+          active_attempt_id: 'att-hist-2',
+          status: 'succeeded',
+          created_at: '2026-12-29T10:00:00.000Z',
+          updated_at: '2026-12-29T10:00:04.250Z',
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-hist-1',
+          run_id: 'run-hist-1',
+          agent_id: '676000000000000000000004',
+          attempt_no: 1,
+          requires_secrets: false,
+          process_outcome: 'exited',
+          exit_code: 1,
+          containment_status: 'confirmed_clean',
+          output_drain_status: 'complete',
+          started_at: '2026-12-29T10:00:00.500Z',
+          finished_at: '2026-12-29T10:00:01.000Z',
+        },
+        {
+          attempt_id: 'att-hist-2',
+          run_id: 'run-hist-1',
+          agent_id: '676000000000000000000004',
+          attempt_no: 2,
+          requires_secrets: true,
+          process_outcome: 'exited',
+          exit_code: 0,
+          containment_status: 'confirmed_clean',
+          output_drain_status: 'complete',
+          started_at: '2026-12-29T10:00:01.500Z',
+          finished_at: '2026-12-29T10:00:04.250Z',
+        },
+      ],
+    })
+
+    expect(adapted.command_preview).toBe('df -h /srv && uptime')
+    expect(adapted.title).toBe('df -h /srv && uptime')
+    expect(adapted.created_at_ms).toBe(Date.parse('2026-12-29T10:00:00.000Z'))
+    expect(adapted.finished_at_ms).toBe(Date.parse('2026-12-29T10:00:04.250Z'))
+    expect(adapted.has_secret_params).toBe(true)
+    expect(adapted.public_params).toEqual({ mount: '/srv' })
+    expect(adapted.runs).toHaveLength(1)
+    expect(adapted.runs[0]!.attempt_id).toBe('att-hist-2')
+    expect(adapted.runs[0]!.status).toBe('succeeded')
+    expect(adapted.runs[0]!.exit_code).toBe(0)
+    expect(adapted.runs[0]!.duration_ms).toBe(2750)
+    expect(Number.isNaN(adapted.runs[0]!.duration_ms)).toBe(false)
+
+    // Verify TerminalPage actively fetches stored output when selecting an older historical job!
+    const histJobA = adaptExecJobDetail({
+      job: {
+        job_id: 'hist-job-a',
+        execution_mode: 'shell_typed',
+        command_display: 'echo job-a',
+        created_at: '2026-12-29T09:00:00Z',
+        finished_at: '2026-12-29T09:00:02Z',
+      },
+      runs: [
+        {
+          run_id: 'r-a',
+          agent_id: 'agent-1',
+          agent_name: 'node-a',
+          active_attempt_id: 'att-a',
+          status: 'succeeded',
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-a',
+          run_id: 'r-a',
+          agent_id: 'agent-1',
+          attempt_no: 1,
+          exit_code: 0,
+          started_at: '2026-12-29T09:00:00Z',
+          finished_at: '2026-12-29T09:00:02Z',
+        },
+      ],
+    })
+    const histJobB = adaptExecJobDetail({
+      job: {
+        job_id: 'hist-job-b',
+        execution_mode: 'argv',
+        command_display: 'uname -r',
+        created_at: '2026-12-29T08:00:00Z',
+        finished_at: '2026-12-29T08:00:01Z',
+      },
+      runs: [
+        {
+          run_id: 'r-b',
+          agent_id: 'agent-2',
+          agent_name: 'node-b',
+          active_attempt_id: 'att-b',
+          status: 'succeeded',
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att-b',
+          run_id: 'r-b',
+          agent_id: 'agent-2',
+          attempt_no: 1,
+          exit_code: 0,
+          started_at: '2026-12-29T08:00:00Z',
+          finished_at: '2026-12-29T08:00:01Z',
+        },
+      ],
+    })
+
+    vi.spyOn(mockDesktopApi.terminal, 'listExecJobs').mockResolvedValue([histJobA, histJobB])
+    const getDetailSpy = vi
+      .spyOn(mockDesktopApi.terminal, 'getExecJobDetail')
+      .mockImplementation(async (jid: string) => (jid === 'hist-job-b' ? histJobB : histJobA))
+    const getOutputSpy = vi
+      .spyOn(mockDesktopApi.terminal, 'getExecJobOutput')
+      .mockImplementation(async (jid: string) =>
+        jid === 'hist-job-b'
+          ? [
+              {
+                event: 'output_chunk',
+                job_id: 'hist-job-b',
+                attempt_id: 'att-b',
+                agent_id: 'agent-2',
+                stream: 'stdout',
+                stream_offset: 0,
+                text: '6.8.0-historical-kernel-b\n',
+                ts_ms: 1735459201000,
+              },
+            ]
+          : [
+              {
+                event: 'output_chunk',
+                job_id: 'hist-job-a',
+                attempt_id: 'att-a',
+                agent_id: 'agent-1',
+                stream: 'stdout',
+                stream_offset: 0,
+                text: 'historical-output-a\n',
+                ts_ms: 1735462801000,
+              },
+            ],
+      )
+
+    window.location.hash = '#/terminal?tab=exec'
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nProvider>
+          <ToastProvider>
+            <RouterProvider>
+              <TerminalPage />
+            </RouterProvider>
+          </ToastProvider>
+        </I18nProvider>
+      </QueryClientProvider>,
+    )
+
+    // Right after reload/mount, initial historical job A output is actively fetched & shown!
+    await waitFor(() =>
+      expect(screen.getByTestId('exec-output-viewer').textContent).toContain('historical-output-a'),
+    )
+    expect(getOutputSpy).toHaveBeenCalledWith('hist-job-a', expect.anything())
+
+    // Clicking older historical job B fetches its detail + stored output chunks!
+    fireEvent.click(screen.getByTestId('exec-history-item-hist-job-b'))
+    await waitFor(() =>
+      expect(screen.getByTestId('exec-output-viewer').textContent).toContain(
+        '6.8.0-historical-kernel-b',
+      ),
+    )
+    expect(getDetailSpy).toHaveBeenCalledWith('hist-job-b', expect.anything())
+    expect(getOutputSpy).toHaveBeenCalledWith('hist-job-b', expect.anything())
+  })
+
+  it('Board C #2 & #3: Tauri IPC attaches desktop_auth_epoch on open/control/handoff/stream, fences async completions, and surfaces remote_target_unreachable/unsupported honestly', async () => {
+    const invokeCalls: Array<{ cmd: string; args: Record<string, unknown> }> = []
+    let resolveDelayedOpen: ((v: unknown) => void) | null = null
+    const mockInvoke = vi.fn(async (cmd: string, args: Record<string, unknown> = {}) => {
+      invokeCalls.push({ cmd, args })
+      if (cmd === 'cmd_terminal_wire_auth_context') {
+        return {
+          desktop_auth_epoch: 42,
+          daemon_account_epoch: 9,
+          daemon_principal_id: '6760000000000000000000ab',
+        }
+      }
+      if (cmd === 'cmd_ssh_session_open') {
+        const p = args.payload as Record<string, unknown>
+        if (p.name === 'delayed-race') {
+          return new Promise((resolve) => {
+            resolveDelayedOpen = resolve
+          })
+        }
+        if (p.agent_id === 'remote-offline') {
+          return { ok: false, code: 'remote_target_unreachable', error: 'Agent offline' }
+        }
+        return {
+          session_id: '99999999-1111-4222-8333-444444444444',
+          agent_id: p.agent_id,
+          device_name: 'remote-gpu',
+          process_state: 'running',
+          connectivity_state: 'online',
+          attachment_state: 'attached',
+          recording_state: 'active',
+        }
+      }
+      if (cmd === 'cmd_ssh_session_control') {
+        return { ok: true, status: 'active', writer_gen: 3 }
+      }
+      if (cmd === 'cmd_terminal_handoff_create') {
+        return {
+          transaction: {
+            handoff_id: 'hoff-1',
+            account_epoch: 42,
+            principal_id: '6760000000000000000000ab',
+            session_id: '99999999-1111-4222-8333-444444444444',
+            expected_writer_gen: 2,
+            state: 'pending',
+            prepare_expires_at_ms: Date.now() + 30_000,
+            status_retention_until_ms: Date.now() + 60_000,
+          },
+        }
+      }
+      if (cmd === 'cmd_terminal_stream_open') {
+        return {
+          stream_id: '11111111-2222-4333-8444-555555555555',
+          account_epoch: 42,
+          output_generation: 1,
+          initial_credit_bytes: 262144,
+        }
+      }
+      return {}
+    })
+
+    const origTauri = (window as unknown as { __TAURI__?: unknown }).__TAURI__
+    ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke: mockInvoke },
+    }
+    try {
+      // Synchronize active session on desktop_auth_epoch=42 before user initiates terminal actions.
+      reconcileAuthChangedPayload({ auth_epoch: 42, signed_in: true })
+
+      await desktopApi.terminal.openSession({ agent_id: '676000000000000000000004', name: 'ok' })
+      await desktopApi.terminal.controlSession({
+        session_id: '99999999-1111-4222-8333-444444444444',
+        agent_id: '676000000000000000000004',
+        host_incarnation: '8a112233-4455-4666-8777-8899aabbcc01',
+        action: 'handoff',
+        expected_writer_gen: 2,
+      })
+      await desktopApi.terminal.createNativeHandoff('99999999-1111-4222-8333-444444444444', 2, {
+        agentId: '676000000000000000000004',
+        hostIncarnation: '8a112233-4455-4666-8777-8899aabbcc01',
+      })
+      await desktopApi.terminal.openStream!({
+        account_epoch: 42,
+        agent_id: '676000000000000000000004',
+        session_id: '99999999-1111-4222-8333-444444444444',
+        host_incarnation: '8a112233-4455-4666-8777-8899aabbcc01',
+        role: 'writer',
+      })
+
+      const openCall = invokeCalls.find((c) => c.cmd === 'cmd_ssh_session_open')!
+      expect((openCall.args.payload as Record<string, unknown>).desktop_auth_epoch).toBe(42)
+
+      const ctrlCall = invokeCalls.find((c) => c.cmd === 'cmd_ssh_session_control')!
+      expect((ctrlCall.args.payload as Record<string, unknown>).desktop_auth_epoch).toBe(42)
+
+      const handoffCall = invokeCalls.find((c) => c.cmd === 'cmd_terminal_handoff_create')!
+      expect((handoffCall.args.input as Record<string, unknown>).desktop_auth_epoch).toBe(42)
+
+      const streamCall = invokeCalls.find((c) => c.cmd === 'cmd_terminal_stream_open')!
+      expect((streamCall.args.input as Record<string, unknown>).desktop_auth_epoch).toBe(42)
+
+      // Remote target unreachable must reject instead of pretending success!
+      await expect(
+        desktopApi.terminal.openSession({ agent_id: 'remote-offline' }),
+      ).rejects.toThrow(/remote_target_unreachable/)
+
+      // Epoch change mid-await MUST discard stale completion!
+      const pendingOpen = desktopApi.terminal.openSession({
+        agent_id: '676000000000000000000004',
+        name: 'delayed-race',
+      })
+      await waitFor(() => expect(resolveDelayedOpen).not.toBeNull())
+      bumpAccountEpoch(43)
+      resolveDelayedOpen!({
+        session_id: '99999999-1111-4222-8333-444444444445',
+        agent_id: '676000000000000000000004',
+        device_name: 'stale-device',
+      })
+      await expect(pendingOpen).rejects.toThrow(/AccountEpochMismatch/)
+    } finally {
+      ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = origTauri
+    }
+
+    // Verify NewSessionDialog surfaces remote_target_unsupported cleanly without closing!
+    const onOpenChange = vi.fn()
+    const fakeDevices: DesktopDeviceItem[] = [
+      {
+        id: '676000000000000000000099',
+        name: 'edge-router',
+        os: 'linux',
+        status: 'online',
+        is_online: true,
+        overlay_ip: '100.64.0.9',
+      },
+    ]
+    render(
+      <I18nProvider>
+        <NewSessionDialog
+          open
+          onOpenChange={onOpenChange}
+          devices={fakeDevices}
+          defaultAgentId="676000000000000000000099"
+          onSubmit={async () => {
+            throw new Error('remote_target_unsupported: target agent lacks durable pty host')
+          }}
+        />
+      </I18nProvider>,
+    )
+    fireEvent.click(screen.getByTestId('modal-new-session-submit'))
+    const errBanner = await screen.findByTestId('new-session-error-banner')
+    expect(errBanner.textContent).toContain('remote_target_unsupported')
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
   })
 })

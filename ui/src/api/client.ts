@@ -11,6 +11,44 @@ const BASE_URL = appPath('/api')
 
 const AUTH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/oauth/']
 const VIEW_HEADER = 'X-MeshHarbor-View'
+export const EXPECTED_PRINCIPAL_HEADER = 'X-Expected-Principal-Id'
+
+// Monotonic client-side auth epoch + optional live principal resolver so
+// principal-fenced requests (e.g. clipboard pushes carrying `X-Expected-Principal-Id`)
+// can NEVER be retried under a different account after a 401 token refresh!
+let clientAuthEpoch = 0
+let clientPrincipalResolver: (() => string | null) | null = null
+
+export function getClientAuthEpoch(): number {
+  return clientAuthEpoch
+}
+
+export function bumpClientAuthEpoch(): number {
+  clientAuthEpoch += 1
+  return clientAuthEpoch
+}
+
+export function setClientPrincipalResolver(resolver: (() => string | null) | null): void {
+  clientPrincipalResolver = resolver
+}
+
+if (typeof window !== 'undefined') {
+  const onAuthReset = () => {
+    clientAuthEpoch += 1
+  }
+  window.addEventListener('mh:account-cleared', onAuthReset)
+  window.addEventListener('mh:session-ended', onAuthReset)
+}
+
+function findHeaderIgnoreCase(headers: Record<string, string>, target: string): string | null {
+  const lower = target.toLowerCase()
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower && typeof v === 'string' && v.trim().length > 0) {
+      return v.trim()
+    }
+  }
+  return null
+}
 
 // Only cookie-authenticated management APIs participate. In particular,
 // public consent links, sign-in callbacks and shared-device links do not.
@@ -27,6 +65,8 @@ export interface RequestOptions {
   body?: unknown
   headers?: Record<string, string>
   signal?: AbortSignal
+  expectedPrincipalId?: string | null
+  expectedAccountEpoch?: number
 }
 
 function abortError(): Error {
@@ -202,9 +242,14 @@ export function rateLimitMessage(resp: Response, data: unknown): string {
  */
 export type RefreshOutcome = 'ok' | 'failed' | 'throttled' | 'unknown'
 
-let refreshPromise: Promise<RefreshOutcome> | null = null
+interface RefreshResult {
+  outcome: RefreshOutcome
+  principalId: string | null
+}
 
-async function tryRefreshToken(): Promise<RefreshOutcome> {
+let refreshPromise: Promise<RefreshResult> | null = null
+
+async function tryRefreshToken(): Promise<RefreshResult> {
   // Deduplicate concurrent refresh attempts
   if (refreshPromise) return refreshPromise
   refreshPromise = doRefresh()
@@ -213,7 +258,19 @@ async function tryRefreshToken(): Promise<RefreshOutcome> {
   return result
 }
 
-async function doRefresh(): Promise<RefreshOutcome> {
+function extractPrincipalFromRefreshBody(data: unknown): string | null {
+  if (!data || typeof data !== 'object') return null
+  const rec = data as Record<string, unknown>
+  if (typeof rec.principal_id === 'string' && rec.principal_id.trim()) return rec.principal_id.trim()
+  if (typeof rec.user_id === 'string' && rec.user_id.trim()) return rec.user_id.trim()
+  if (rec.user && typeof rec.user === 'object') {
+    const u = rec.user as Record<string, unknown>
+    if (typeof u.id === 'string' && u.id.trim()) return u.id.trim()
+  }
+  return null
+}
+
+async function doRefresh(): Promise<RefreshResult> {
   // No token to send and none to keep: the refresh credential is an HttpOnly
   // cookie scoped to this exact endpoint, so the browser attaches it and the
   // response replaces it. An empty body is the whole request.
@@ -223,14 +280,22 @@ async function doRefresh(): Promise<RefreshOutcome> {
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     })
-    // The new access token arrives as a Set-Cookie; the body copy is ignored.
-    if (resp.ok) return 'ok'
-    if (resp.status === 401 || resp.status === 403) return 'failed'
-    if (resp.status === 429) return 'throttled'
-    return 'unknown'
+    // The new access token arrives as a Set-Cookie; read optional principal metadata
+    // strictly for cross-account retry fencing.
+    if (resp.ok) {
+      let principalId: string | null = null
+      if (typeof resp.json === 'function') {
+        const body = await resp.json().catch(() => null)
+        principalId = extractPrincipalFromRefreshBody(body)
+      }
+      return { outcome: 'ok', principalId }
+    }
+    if (resp.status === 401 || resp.status === 403) return { outcome: 'failed', principalId: null }
+    if (resp.status === 429) return { outcome: 'throttled', principalId: null }
+    return { outcome: 'unknown', principalId: null }
   } catch {
     // A network error, or the fetch the browser aborts when the page unloads.
-    return 'unknown'
+    return { outcome: 'unknown', principalId: null }
   }
 }
 
@@ -261,6 +326,30 @@ async function request<T>(
   for (const name of Object.keys(fetchHeaders)) {
     if (name.toLowerCase() === VIEW_HEADER.toLowerCase()) delete fetchHeaders[name]
   }
+  const expectedPrincipal =
+    (typeof options.expectedPrincipalId === 'string' && options.expectedPrincipalId.trim()) ||
+    findHeaderIgnoreCase(fetchHeaders, EXPECTED_PRINCIPAL_HEADER)
+  if (expectedPrincipal && !findHeaderIgnoreCase(fetchHeaders, EXPECTED_PRINCIPAL_HEADER)) {
+    fetchHeaders[EXPECTED_PRINCIPAL_HEADER] = expectedPrincipal
+  }
+  const expectedAccountEpoch = options.expectedAccountEpoch
+  const startAuthEpoch = clientAuthEpoch
+  const isPrincipalOrEpochFenceBroken = (refreshedPrincipalId?: string | null): boolean => {
+    if (signal?.aborted) return true
+    if (expectedAccountEpoch !== undefined && clientAuthEpoch !== expectedAccountEpoch) {
+      return true
+    }
+    if (expectedPrincipal) {
+      if (clientAuthEpoch !== startAuthEpoch) return true
+      if (refreshedPrincipalId && refreshedPrincipalId !== expectedPrincipal) return true
+      if (clientPrincipalResolver) {
+        const livePrincipal = clientPrincipalResolver()
+        if (livePrincipal && livePrincipal !== expectedPrincipal) return true
+      }
+    }
+    return false
+  }
+  if (isPrincipalOrEpochFenceBroken()) throw abortError()
   const platform = (view || options.verifyPlatform) && isManagementRequest(path) &&
     !Object.keys(fetchHeaders).some(name => name.toLowerCase() === 'authorization')
   const managedDevices = /^\/platform\/(?:managed-devices(?:\/|$)|invite-cleanup-retry$)/.test(path)
@@ -315,8 +404,14 @@ async function request<T>(
         // refused: the credential really is dead.
         endSessionLocally()
       } else {
-        const outcome = await tryRefreshToken()
+        const { outcome, principalId: refreshedPrincipalId } = await tryRefreshToken()
         if (managedDevices && (signal?.aborted || view !== currentPlatformView())) throw abortError()
+        // Board C P1 #1: NEVER retry a principal/epoch-fenced request (such as
+        // clipboard submission carrying `X-Expected-Principal-Id`) if the session
+        // principal or auth epoch changed while refreshing the token!
+        if (isPrincipalOrEpochFenceBroken(refreshedPrincipalId)) {
+          throw abortError()
+        }
         // Retry through this same function. Nothing to re-attach: the refresh
         // response replaced the session cookie, so the retry carries the new
         // one. And the retry's own failure is handled as what it is (a 429
@@ -399,10 +494,23 @@ export const api = {
   // Confirm that the browser accepted the cookie on this one read. All other
   // requests and WS handshakes stay personal until the same account is verified.
   platformProfile: <T>() => request<T>('/auth/me', { verifyPlatform: true }),
-  get: <T>(path: string, options?: Pick<RequestOptions, 'headers' | 'signal'>) =>
-    options ? request<T>(path, options) : request<T>(path),
-  post: <T>(path: string, body?: unknown, options?: Pick<RequestOptions, 'signal' | 'headers'>) =>
-    request<T>(path, { method: 'POST', body, signal: options?.signal, headers: options?.headers }),
+  get: <T>(
+    path: string,
+    options?: Pick<RequestOptions, 'headers' | 'signal' | 'expectedPrincipalId' | 'expectedAccountEpoch'>,
+  ) => (options ? request<T>(path, options) : request<T>(path)),
+  post: <T>(
+    path: string,
+    body?: unknown,
+    options?: Pick<RequestOptions, 'signal' | 'headers' | 'expectedPrincipalId' | 'expectedAccountEpoch'>,
+  ) =>
+    request<T>(path, {
+      method: 'POST',
+      body,
+      signal: options?.signal,
+      headers: options?.headers,
+      expectedPrincipalId: options?.expectedPrincipalId,
+      expectedAccountEpoch: options?.expectedAccountEpoch,
+    }),
   put: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PUT', body }),
   patch: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PATCH', body }),
   delete: <T>(path: string) => request<T>(path, { method: 'DELETE' }),

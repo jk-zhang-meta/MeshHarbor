@@ -111,15 +111,28 @@ export function NewSessionDialog({
   const [notifyMinSecs, setNotifyMinSecs] = useState('60')
   const [notifyOnNonzero, setNotifyOnNonzero] = useState(true)
   const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setSubmitError(null)
+      return
+    }
+    setSubmitError(null)
     if (defaultAgentId) {
       setAgentId(defaultAgentId)
     } else if (!agentId && (onlineDevices[0]?.id || devices[0]?.id)) {
       setAgentId(onlineDevices[0]?.id || devices[0]?.id || '')
     }
   }, [open, defaultAgentId, agentId, onlineDevices, devices])
+
+  const selectedDevice = useMemo(
+    () => devices.find((d) => d.id === agentId) ?? null,
+    [devices, agentId],
+  )
+  const selectedDeviceOffline = Boolean(
+    selectedDevice && (selectedDevice.is_online === false || selectedDevice.status === 'offline'),
+  )
 
   const deviceOptions = useMemo(
     () =>
@@ -130,9 +143,32 @@ export function NewSessionDialog({
     [devices],
   )
 
+  const formatCreateError = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err ?? '')
+    const code =
+      err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+        ? String((err as { code?: unknown }).code)
+        : ''
+    const lower = `${code} ${raw}`.toLowerCase()
+    if (lower.includes('remote_target_unreachable')) {
+      return tr(
+        `远端目标不可达 (remote_target_unreachable)：无法在所选主机创建会话，未回退到本机。${raw ? ` (${raw})` : ''}`,
+        `Remote target unreachable (remote_target_unreachable): cannot open session on the selected device; refusing local fallback.${raw ? ` (${raw})` : ''}`,
+      )
+    }
+    if (lower.includes('remote_target_unsupported')) {
+      return tr(
+        `远端目标不支持该持久化会话操作 (remote_target_unsupported)：请升级目标节点代理，未回退到本机。${raw ? ` (${raw})` : ''}`,
+        `Remote target unsupported (remote_target_unsupported): selected device does not support this durable session operation; refusing local fallback.${raw ? ` (${raw})` : ''}`,
+      )
+    }
+    return raw || tr('创建终端会话失败', 'Failed to open terminal session')
+  }
+
   const handleCreate = async () => {
     if (!agentId) return
     setSubmitting(true)
+    setSubmitError(null)
     try {
       await onSubmit({
         agent_id: agentId,
@@ -151,6 +187,10 @@ export function NewSessionDialog({
         notify_on_nonzero: notifyOnNonzero,
       })
       onOpenChange(false)
+    } catch (err) {
+      // Board C P1 #2: keep modal open and surface real remote target errors
+      // cleanly — NEVER pretend a failed remote open succeeded locally!
+      setSubmitError(formatCreateError(err))
     } finally {
       setSubmitting(false)
     }
@@ -186,10 +226,33 @@ export function NewSessionDialog({
       }
     >
       <div className="space-y-3.5">
-        <FormField label={tr('目标主机', 'Target Device')}>
+        {submitError && (
+          <AlertBanner
+            tone="error"
+            testId="new-session-error-banner"
+            title={tr('无法打开目标主机终端', 'Unable to open remote terminal session')}
+          >
+            {submitError}
+          </AlertBanner>
+        )}
+
+        <FormField
+          label={tr('目标主机', 'Target Device')}
+          hint={
+            selectedDeviceOffline
+              ? tr(
+                  '所选设备当前离线，连接请求将由远端传输拒绝 (remote_target_unreachable) 而不会在本机代跑。',
+                  'Selected device is offline; opening will fail with remote_target_unreachable instead of spawning locally.',
+                )
+              : undefined
+          }
+        >
           <Select
             value={agentId}
-            onChange={(e) => setAgentId(e.target.value)}
+            onChange={(e) => {
+              setAgentId(e.target.value)
+              setSubmitError(null)
+            }}
             options={deviceOptions}
             data-testid="new-session-device-select"
           />

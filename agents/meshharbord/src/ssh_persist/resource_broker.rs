@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use meshharbor_node_core::session::NodeSessionResourceEnvelope;
 use serde::{Deserialize, Serialize};
@@ -140,11 +140,16 @@ pub struct ReservationReconcileReport {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedBrokerLedger {
     sessions: BTreeMap<Uuid, SessionReservation>,
+    /// Disk bytes still occupied on disk by exited/closed sessions whose recording
+    /// directories have NOT yet been deleted/evicted (`Board A F4`).
+    #[serde(default)]
+    retained_recording_disk_bytes: BTreeMap<Uuid, u64>,
 }
 
 #[derive(Debug, Default)]
 struct BrokerState {
     sessions: BTreeMap<Uuid, SessionReservation>,
+    retained_recording_disk_bytes: BTreeMap<Uuid, u64>,
     transport_conns: usize,
     active_search_compression_workers: usize,
 }
@@ -172,6 +177,11 @@ impl BrokerState {
             let viewer_sum: u64 = s.viewer_output_queues.values().copied().sum();
             transport_buf_bytes = transport_buf_bytes.saturating_add(viewer_sum);
             recording_disk_bytes = recording_disk_bytes.saturating_add(s.recording_disk_bytes);
+        }
+        for (sid, &retained) in &self.retained_recording_disk_bytes {
+            if !self.sessions.contains_key(sid) {
+                recording_disk_bytes = recording_disk_bytes.saturating_add(retained);
+            }
         }
 
         let total_memory_bytes = vt_bytes
@@ -223,6 +233,8 @@ impl NodeResourceBroker {
                 Ok(bytes) => {
                     if let Ok(parsed) = serde_json::from_slice::<PersistedBrokerLedger>(&bytes) {
                         initial.sessions = parsed.sessions;
+                        initial.retained_recording_disk_bytes =
+                            parsed.retained_recording_disk_bytes;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -260,6 +272,7 @@ impl NodeResourceBroker {
         };
         let ledger = PersistedBrokerLedger {
             sessions: state.sessions.clone(),
+            retained_recording_disk_bytes: state.retained_recording_disk_bytes.clone(),
         };
         let Ok(encoded) = serde_json::to_vec(&ledger) else {
             return;
@@ -282,7 +295,9 @@ impl NodeResourceBroker {
     }
 
     /// Reconcile persisted reservations during daemon startup adoption:
-    /// retain ONLY surviving adopted hosts and release reservations of dead hosts.
+    /// retain ONLY surviving adopted hosts' memory reservations, release dead hosts'
+    /// memory reservations, AND preserve any retained recording disk bytes until
+    /// reconciled with actual disk directories via [`Self::scan_existing_recordings_dir`].
     pub fn reconcile_adopted_sessions(
         &self,
         adopted_session_ids: &HashSet<Uuid>,
@@ -290,6 +305,7 @@ impl NodeResourceBroker {
         let mut guard = self.state.lock().unwrap();
         let before_count = guard.sessions.len();
         let mut freed_memory_bytes = 0u64;
+        let mut newly_retained_disks: Vec<(Uuid, u64)> = Vec::new();
         guard.sessions.retain(|sid, res| {
             if adopted_session_ids.contains(sid) {
                 // Transient snapshot copies / viewers / pending IPC requests do not survive daemon crash.
@@ -301,9 +317,15 @@ impl NodeResourceBroker {
                 true
             } else {
                 freed_memory_bytes = freed_memory_bytes.saturating_add(res.memory_bytes());
+                if res.recording_disk_bytes > 0 {
+                    newly_retained_disks.push((*sid, res.recording_disk_bytes));
+                }
                 false
             }
         });
+        for (sid, disk_bytes) in newly_retained_disks {
+            guard.retained_recording_disk_bytes.insert(sid, disk_bytes);
+        }
         let retained_sessions = guard.sessions.len();
         let released_orphan_sessions = before_count.saturating_sub(retained_sessions);
         self.persist_locked(&guard);
@@ -312,6 +334,106 @@ impl NodeResourceBroker {
             released_orphan_sessions,
             freed_memory_bytes,
         }
+    }
+
+    /// Measure actual bytes on disk inside `<recordings_root>/<session_uuid>/` on startup
+    /// and initialize recording disk accounting accurately across live & retained exited sessions (`Board A F4`).
+    pub fn scan_existing_recordings_dir(&self, recordings_root: &Path) -> u64 {
+        let mut discovered: BTreeMap<Uuid, u64> = BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(recordings_root) {
+            for ent in entries.flatten() {
+                let path = ent.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Ok(sid) = Uuid::parse_str(name) else {
+                    continue;
+                };
+                let bytes = directory_tree_disk_bytes(&path);
+                if bytes > 0 {
+                    discovered.insert(sid, bytes);
+                }
+            }
+        }
+        let mut guard = self.state.lock().unwrap();
+        // Rebuild retained map strictly from actual on-disk directories for non-active sessions.
+        guard.retained_recording_disk_bytes.clear();
+        for (sid, bytes) in discovered {
+            if let Some(active) = guard.sessions.get_mut(&sid) {
+                active.recording_disk_bytes = active.recording_disk_bytes.max(bytes);
+            } else {
+                guard.retained_recording_disk_bytes.insert(sid, bytes);
+            }
+        }
+        let total = guard.snapshot(&self.envelope).recording_disk_bytes;
+        self.persist_locked(&guard);
+        total
+    }
+
+    /// Pre-allocate a bounded recording byte budget slice for a newly opening session BEFORE
+    /// spawning `ssh-pty-host` so concurrent hosts can NEVER collectively exceed
+    /// `node_local_blob_budget_bytes` (`Board A F4`).
+    pub fn allocate_recording_budget_for_session(
+        &self,
+        session_id: Uuid,
+        desired_cap_bytes: u64,
+    ) -> Result<u64, ResourceAdmissionError> {
+        let node_budget = self.envelope.local_recording_blob_budget_bytes;
+        if node_budget == 0 {
+            return Ok(0);
+        }
+        let mut guard = self.state.lock().unwrap();
+        if !guard.sessions.contains_key(&session_id) {
+            return Err(ResourceAdmissionError::SessionNotRegistered(session_id));
+        }
+        let current_total = guard.snapshot(&self.envelope).recording_disk_bytes;
+        let current_self = guard
+            .sessions
+            .get(&session_id)
+            .map(|s| s.recording_disk_bytes)
+            .unwrap_or(0);
+        let used_by_others = current_total.saturating_sub(current_self);
+        let remaining = node_budget.saturating_sub(used_by_others);
+        let granted = desired_cap_bytes.min(remaining);
+        if let Some(entry) = guard.sessions.get_mut(&session_id) {
+            entry.recording_disk_bytes = granted;
+        }
+        self.persist_locked(&guard);
+        Ok(granted)
+    }
+
+    /// Release live memory reservations of an exited session while RETAINING its actual
+    /// on-disk recording bytes until the recording directory is evicted/deleted (`Board A F4`).
+    pub fn release_session_retaining_recording(
+        &self,
+        session_id: Uuid,
+        actual_recording_disk_bytes: u64,
+    ) -> ResourceUsageSnapshot {
+        let mut guard = self.state.lock().unwrap();
+        guard.sessions.remove(&session_id);
+        if actual_recording_disk_bytes > 0 {
+            guard
+                .retained_recording_disk_bytes
+                .insert(session_id, actual_recording_disk_bytes);
+        } else {
+            guard.retained_recording_disk_bytes.remove(&session_id);
+        }
+        self.persist_locked(&guard);
+        guard.snapshot(&self.envelope)
+    }
+
+    /// Release retained recording disk accounting once a recording directory has been deleted on disk.
+    pub fn release_retained_recording(&self, session_id: Uuid) -> ResourceUsageSnapshot {
+        let mut guard = self.state.lock().unwrap();
+        guard.retained_recording_disk_bytes.remove(&session_id);
+        if let Some(active) = guard.sessions.get_mut(&session_id) {
+            active.recording_disk_bytes = 0;
+        }
+        self.persist_locked(&guard);
+        guard.snapshot(&self.envelope)
     }
 
     /// Validate requested terminal geometry against `max_cols x max_rows` (`512 x 256`).
@@ -399,10 +521,17 @@ impl NodeResourceBroker {
         Ok(guard.snapshot(&self.envelope))
     }
 
-    /// Release all reservations owned by a terminated session.
+    /// Release all memory reservations owned by a terminated session, preserving any
+    /// non-zero `recording_disk_bytes` in `retained_recording_disk_bytes` until deleted on disk.
     pub fn release_session(&self, session_id: Uuid) -> ResourceUsageSnapshot {
         let mut guard = self.state.lock().unwrap();
-        guard.sessions.remove(&session_id);
+        if let Some(removed) = guard.sessions.remove(&session_id)
+            && removed.recording_disk_bytes > 0
+        {
+            guard
+                .retained_recording_disk_bytes
+                .insert(session_id, removed.recording_disk_bytes);
+        }
         self.persist_locked(&guard);
         guard.snapshot(&self.envelope)
     }
@@ -704,6 +833,54 @@ impl NodeResourceBroker {
             guard.active_search_compression_workers.saturating_sub(1);
     }
 
+    pub fn try_acquire_worker_guard(
+        self: &Arc<Self>,
+    ) -> Result<CompressionWorkerGuard, ResourceAdmissionError> {
+        self.acquire_search_compression_worker()?;
+        Ok(CompressionWorkerGuard {
+            broker: Arc::clone(self),
+        })
+    }
+
+    pub fn try_reserve_snapshot_guard(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        snapshot_bytes: u64,
+    ) -> Result<SnapshotReservationGuard, ResourceAdmissionError> {
+        self.reserve_snapshot_copy(session_id, snapshot_bytes)?;
+        Ok(SnapshotReservationGuard {
+            broker: Arc::clone(self),
+            session_id,
+            bytes: snapshot_bytes,
+        })
+    }
+
+    pub fn try_reserve_request_guard(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        payload_bytes: u64,
+    ) -> Result<RequestReservationGuard, ResourceAdmissionError> {
+        self.reserve_pending_request(session_id, payload_bytes)?;
+        Ok(RequestReservationGuard {
+            broker: Arc::clone(self),
+            session_id,
+            bytes: payload_bytes,
+        })
+    }
+
+    pub fn try_reserve_input_guard(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        bytes: u64,
+    ) -> Result<InputQueueReservationGuard, ResourceAdmissionError> {
+        self.reserve_input_queue(session_id, bytes)?;
+        Ok(InputQueueReservationGuard {
+            broker: Arc::clone(self),
+            session_id,
+            bytes,
+        })
+    }
+
     /// Evaluate the deterministic 5-stage pressure degradation ladder from current
     /// node memory and subsystem utilization.
     ///
@@ -779,6 +956,88 @@ impl NodeResourceBroker {
             self.persist_locked(&guard);
         }
         freed
+    }
+}
+
+/// Sum actual file sizes inside one recording directory (shallow + nested).
+pub fn directory_tree_disk_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(directory_tree_disk_bytes(&path));
+            }
+        }
+    }
+    total
+}
+
+/// RAII guard for a node-wide compression/search worker permit (`Board A F4`).
+pub struct CompressionWorkerGuard {
+    broker: Arc<NodeResourceBroker>,
+}
+
+impl Drop for CompressionWorkerGuard {
+    fn drop(&mut self) {
+        self.broker.release_search_compression_worker();
+    }
+}
+
+/// RAII guard for a concurrent snapshot copy memory reservation (`Board A F4`).
+pub struct SnapshotReservationGuard {
+    broker: Arc<NodeResourceBroker>,
+    session_id: Uuid,
+    bytes: u64,
+}
+
+impl Drop for SnapshotReservationGuard {
+    fn drop(&mut self) {
+        self.broker.release_snapshot_copy(self.session_id, self.bytes);
+    }
+}
+
+/// RAII guard for a pending IPC control request payload reservation (`Board A F4`).
+pub struct RequestReservationGuard {
+    broker: Arc<NodeResourceBroker>,
+    session_id: Uuid,
+    bytes: u64,
+}
+
+impl Drop for RequestReservationGuard {
+    fn drop(&mut self) {
+        self.broker
+            .release_pending_request(self.session_id, self.bytes);
+    }
+}
+
+/// RAII guard for queued PTY input bytes (`Board A F4`).
+pub struct InputQueueReservationGuard {
+    broker: Arc<NodeResourceBroker>,
+    session_id: Uuid,
+    bytes: u64,
+}
+
+impl InputQueueReservationGuard {
+    pub fn release_partial(&mut self, released_bytes: u64) {
+        let take = released_bytes.min(self.bytes);
+        if take > 0 {
+            self.bytes -= take;
+            self.broker.release_input_queue(self.session_id, take);
+        }
+    }
+}
+
+impl Drop for InputQueueReservationGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.broker.release_input_queue(self.session_id, self.bytes);
+        }
     }
 }
 
@@ -891,5 +1150,51 @@ mod tests {
                 PressureDegradationAction::ApplyPtyReadBackpressure,
             ]
         );
+    }
+
+    #[test]
+    fn shared_recording_budget_slices_across_hosts_retains_exited_disk_and_scans_startup() {
+        let tmp = TempDir::new().unwrap();
+        let rec_root = tmp.path().join("recordings");
+        let existing_sid = Uuid::new_v4();
+        let existing_dir = rec_root.join(existing_sid.to_string());
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        std::fs::write(existing_dir.join("head.mhrec"), vec![0xAAu8; 4096]).unwrap();
+
+        let mut env = NodeSessionResourceEnvelope::compact_vps();
+        env.local_recording_blob_budget_bytes = 10_000;
+        let broker = Arc::new(NodeResourceBroker::open(env, None).unwrap());
+
+        // Startup disk scan initializes retained recording bytes accurately.
+        let scanned = broker.scan_existing_recordings_dir(&rec_root);
+        assert_eq!(scanned, 4096);
+        assert_eq!(broker.usage_snapshot().recording_disk_bytes, 4096);
+
+        // Two concurrent sessions share the REMAINING 5,904 bytes — NEVER handed the full 10,000!
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        broker.admit_session(s1, 64 * 1024, 64 * 1024).unwrap();
+        broker.admit_session(s2, 64 * 1024, 64 * 1024).unwrap();
+
+        let slice1 = broker.allocate_recording_budget_for_session(s1, 4000).unwrap();
+        assert_eq!(slice1, 4000);
+        let slice2 = broker.allocate_recording_budget_for_session(s2, 4000).unwrap();
+        assert_eq!(
+            slice2, 1904,
+            "second concurrent host must only receive remaining node budget"
+        );
+        assert_eq!(broker.usage_snapshot().recording_disk_bytes, 10_000);
+
+        // Exiting s1 with 1,500 bytes actually written retains 1,500 bytes and returns 2,500 headroom!
+        broker.release_session_retaining_recording(s1, 1500);
+        assert_eq!(broker.usage_snapshot().active_sessions, 1);
+        assert_eq!(
+            broker.usage_snapshot().recording_disk_bytes,
+            4096 + 1500 + 1904
+        );
+
+        // Deleting retained recording frees its bytes cleanly.
+        broker.release_retained_recording(existing_sid);
+        assert_eq!(broker.usage_snapshot().recording_disk_bytes, 1500 + 1904);
     }
 }

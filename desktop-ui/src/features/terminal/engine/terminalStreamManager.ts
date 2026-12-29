@@ -229,6 +229,7 @@ function createDefaultTransport(): StreamTransportBridge {
       if (isTauriRuntime() && desktopApi.terminal.openStream) {
         const res = await desktopApi.terminal.openStream({
           account_epoch: input.accountEpoch,
+          desktop_auth_epoch: input.accountEpoch,
           agent_id: input.agentId,
           session_id: input.sessionId,
           host_incarnation: input.hostIncarnation,
@@ -959,6 +960,22 @@ export class TerminalStreamManager {
       case 'input_ack':
         if (typeof ev.pty_commit_ms === 'number') {
           target.snapshot.lastLatencyMs = ev.pty_commit_ms
+          this.emitChange()
+        }
+        break
+      case 'control':
+        if (ev.control?.op === 'lease_grant') {
+          if (typeof ev.control.writer_gen === 'number') {
+            target.snapshot.writerGen = ev.control.writer_gen
+          }
+          if (typeof ev.control.binding_gen === 'number') {
+            target.snapshot.bindingGen = ev.control.binding_gen
+          }
+          if (typeof ev.control.binding_id === 'string' && ev.control.binding_id.trim()) {
+            target.snapshot.bindingId = ev.control.binding_id.trim()
+          }
+          target.snapshot.role = 'writer'
+          target.term.options.cursorBlink = true
           this.emitChange()
         }
         break

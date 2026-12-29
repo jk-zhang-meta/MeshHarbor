@@ -234,6 +234,7 @@ import {
   type WebTerminalSession,
   type WebTwoTierSearchResponse,
 } from '@/api/terminal'
+import { useAgentStore } from '@/stores/agents'
 import { IncrementalReplaySanitizer, stripAnsiToPlainText } from './replaySanitizer'
 
 const props = defineProps<{
@@ -249,6 +250,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const agentsStore = useAgentStore()
 const searchQuery = ref('')
 const selectedSessionId = ref<string | null>(props.sessions[0]?.session_id ?? null)
 const replayBundle = ref<WebReplayEventsBundle | null>(null)
@@ -306,7 +308,12 @@ async function fetchRecordingEvents(sessionId: string) {
     timer = null
   }
   try {
-    const bundle = await getDirectoryRecordingEvents(tid, sessionId)
+    const sess = props.sessions.find((s) => s.session_id === sessionId)
+    const peerAuthKey =
+      sess?.peer_auth_key ??
+      (sess ? agentsStore.agents.find((a) => a.id === sess.agent_id)?.peer_auth_key : null) ??
+      null
+    const bundle = await getDirectoryRecordingEvents(tid, sessionId, { peerAuthKey })
     if (seq !== fetchSeq || tid !== props.tenantId) return
     replayBundle.value = bundle
     const maxDur = Math.max(

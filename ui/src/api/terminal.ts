@@ -8,6 +8,11 @@
  */
 import { api } from '@/api/client'
 import { appPath } from '@/utils/deployment'
+import {
+  decryptOneShotRecordingJson,
+  generateEphemeralE2eeKeypair,
+  type OneShotEncryptedEnvelope,
+} from '@/components/terminal/sessionE2ee'
 
 export type WebSessionProcessState = 'starting' | 'running' | 'exited' | 'lost' | 'unknown'
 export type WebSessionConnectivityState = 'online' | 'offline'
@@ -70,6 +75,7 @@ export interface WebTerminalSession {
   host_incarnation: string
   device_name: string
   device_os?: string
+  peer_auth_key?: string | null
   name: string | null
   tags: string[]
   remote_user: string
@@ -187,6 +193,8 @@ export interface WebExecRun {
   exit_code: number | null
   containment_status: 'confirmed_clean' | 'best_effort_pgid' | 'unconfirmed'
   output_drain_status: 'complete' | 'incomplete_inherited_fd' | 'truncated'
+  started_at_ms?: number | null
+  ended_at_ms?: number | null
   duration_ms: number
   error_detail?: string | null
   chunks: WebExecOutputChunk[]
@@ -201,6 +209,7 @@ export interface WebExecJob {
   has_secret_params: boolean
   redacted_param_names: string[]
   created_at_ms: number
+  finished_at_ms?: number | null
   runs: WebExecRun[]
 }
 
@@ -246,6 +255,8 @@ export interface WebSessionControlResult {
 
 export interface WebExecSseEvent {
   event: string
+  job_id?: string
+  run_id?: string
   attempt_id?: string
   agent_id?: string
   stream?: 'stdout' | 'stderr'
@@ -255,6 +266,10 @@ export interface WebExecSseEvent {
   ts_ms?: number
   status?: string
   exit_code?: number | null
+  containment_status?: string
+  output_drain_status?: string
+  snapshot?: WebExecJob
+  counts?: Record<string, number>
 }
 
 type UnknownRec = Record<string, unknown>
@@ -282,6 +297,48 @@ function asNum(val: unknown, fallback = 0): number {
 
 function asOptNum(val: unknown): number | null {
   return typeof val === 'number' && Number.isFinite(val) ? val : null
+}
+
+export function parseTimestampMs(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val
+  if (typeof val === 'string') {
+    const trimmed = val.trim()
+    if (!trimmed) return null
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed)
+      return Number.isFinite(n) ? n : null
+    }
+    const parsed = Date.parse(trimmed)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
+function extractOneShotEnvelope(
+  rec: UnknownRec,
+): (OneShotEncryptedEnvelope & { request_id: string }) | null {
+  const candidates: UnknownRec[] = [rec]
+  if (rec.encrypted && typeof rec.encrypted === 'object') {
+    candidates.push(asRec(rec.encrypted))
+  }
+  if (rec.envelope && typeof rec.envelope === 'object') {
+    candidates.push(asRec(rec.envelope))
+  }
+  for (const c of candidates) {
+    const agentPub = asOptStr(c.agent_pub_b64)
+    const agentNonce = asOptStr(c.agent_nonce_b64)
+    const ciphertext = asOptStr(c.ciphertext_b64)
+    if (agentPub && agentNonce && ciphertext) {
+      return {
+        request_id: asStr(c.request_id, asStr(rec.request_id)),
+        agent_pub_b64: agentPub,
+        agent_nonce_b64: agentNonce,
+        peer_auth_sig_b64: asOptStr(c.peer_auth_sig_b64),
+        ciphertext_b64: ciphertext,
+      }
+    }
+  }
+  return null
 }
 
 export function decodeBase64ToBytes(b64: string): Uint8Array {
@@ -513,6 +570,7 @@ export function adaptDirectorySessionRow(raw: unknown): WebTerminalSession {
     host_incarnation: asStr(row.host_incarnation, 'unknown'),
     device_name: deviceName,
     device_os: asOptStr(row.device_os) ?? undefined,
+    peer_auth_key: asOptStr(row.peer_auth_key),
     name: asOptStr(row.name),
     tags: Array.isArray(row.tags) ? row.tags.map(String) : [],
     remote_user: asStr(row.remote_user, 'root'),
@@ -582,7 +640,7 @@ export function adaptDirectorySessionList(raw: unknown): WebTerminalSession[] {
   return list.map(adaptDirectorySessionRow)
 }
 
-function normalizeRunStatus(raw: unknown): WebExecRunStatus {
+export function normalizeExecRunStatus(raw: unknown): WebExecRunStatus {
   const s = String(raw ?? '').trim().toLowerCase()
   switch (s) {
     case 'queued':
@@ -590,6 +648,7 @@ function normalizeRunStatus(raw: unknown): WebExecRunStatus {
       return 'queued'
     case 'running':
     case 'dispatched':
+    case 'dispatching':
       return 'running'
     case 'succeeded':
     case 'ok':
@@ -609,6 +668,8 @@ function normalizeRunStatus(raw: unknown): WebExecRunStatus {
     case 'cancelled_before_start':
     case 'cancelled':
     case 'canceled':
+    case 'killed':
+    case 'skipped':
       return 'cancelled_before_start'
     case 'secret_expired':
       return 'secret_expired'
@@ -617,22 +678,66 @@ function normalizeRunStatus(raw: unknown): WebExecRunStatus {
   }
 }
 
-export function adaptExecJobDetail(raw: unknown): WebExecJob {
+function deriveStatusFromAttemptOutcome(
+  processOutcome: unknown,
+  exitCode: number | null,
+): WebExecRunStatus | null {
+  const norm = String(processOutcome ?? '').trim().toLowerCase()
+  if (!norm) return null
+  if (norm === 'pending') return 'running'
+  if (norm === 'exited') return exitCode === 0 ? 'succeeded' : 'failed'
+  if (norm === 'timed_out') return 'timed_out'
+  if (norm === 'killed' || norm === 'cancelled_before_start') return 'cancelled_before_start'
+  if (norm === 'secret_expired') return 'secret_expired'
+  if (norm === 'unknown') return 'unknown'
+  return null
+}
+
+function deriveCommandPreviewFromJob(job: UnknownRec): string {
+  const direct =
+    asOptStr(job.command_display) ??
+    asOptStr(job.command_preview) ??
+    asOptStr(job.command) ??
+    asOptStr(job.script)
+  if (direct) return direct
+  const prog = asOptStr(job.program)
+  if (prog) {
+    return [prog, ...(Array.isArray(job.args) ? job.args.map(String) : [])].join(' ')
+  }
+  const spec = asRec(job.frozen_spec_json)
+  const specDirect =
+    asOptStr(spec.command_display) ?? asOptStr(spec.script) ?? asOptStr(spec.command)
+  if (specDirect) return specDirect
+  const specProg = asOptStr(spec.program)
+  if (specProg) {
+    return [specProg, ...(Array.isArray(spec.args) ? spec.args.map(String) : [])].join(' ')
+  }
+  return ''
+}
+
+export function adaptExecJobDetail(
+  raw: unknown,
+  existingChunksByAttempt?: Map<string, WebExecOutputChunk[]>,
+): WebExecJob {
   const outer = asRec(raw)
   const root = outer.detail && typeof outer.detail === 'object' ? asRec(outer.detail) : outer
 
   if (typeof root.job_id === 'string' && !root.job) {
+    const cmdPreview = deriveCommandPreviewFromJob(root)
     return {
       job_id: root.job_id,
-      title: asStr(root.title, asStr(root.command_preview)),
-      command_preview: asStr(root.command_preview),
+      title: asOptStr(root.title) ?? asOptStr(root.snippet_name) ?? cmdPreview.slice(0, 64),
+      command_preview: cmdPreview,
       execution_mode: fromServerExecutionMode(root.execution_mode),
       snippet_name: asOptStr(root.snippet_name),
       has_secret_params: Boolean(root.has_secret_params),
       redacted_param_names: Array.isArray(root.redacted_param_names)
         ? root.redacted_param_names.map(String)
         : [],
-      created_at_ms: asNum(root.created_at_ms, Date.now()),
+      created_at_ms:
+        parseTimestampMs(root.created_at_ms ?? root.created_at ?? root.issued_at_unix_ms) ??
+        Date.now(),
+      finished_at_ms: parseTimestampMs(root.finished_at_ms ?? root.finished_at),
       runs: Array.isArray(root.runs) ? (root.runs as WebExecRun[]) : [],
     }
   }
@@ -640,49 +745,101 @@ export function adaptExecJobDetail(raw: unknown): WebExecJob {
   const job = asRec(root.job)
   const rawRuns = Array.isArray(root.runs) ? root.runs.map(asRec) : []
   const rawAttempts = Array.isArray(root.attempts) ? root.attempts.map(asRec) : []
+  const attemptById = new Map<string, UnknownRec>()
   const latestByRun = new Map<string, UnknownRec>()
   const latestByAgent = new Map<string, UnknownRec>()
   for (const att of rawAttempts) {
+    const attId = asStr(att.attempt_id)
     const runId = asStr(att.run_id)
     const agentId = asStr(att.agent_id)
-    const num = asNum(att.attempt_number, 1)
-    if (runId && (!latestByRun.has(runId) || num >= asNum(latestByRun.get(runId)?.attempt_number, 0))) {
+    const num = asNum(att.attempt_no ?? att.attempt_number, 1)
+    if (attId) attemptById.set(attId, att)
+    if (
+      runId &&
+      (!latestByRun.has(runId) ||
+        num >= asNum(latestByRun.get(runId)?.attempt_no ?? latestByRun.get(runId)?.attempt_number, 0))
+    ) {
       latestByRun.set(runId, att)
     }
-    if (agentId && (!latestByAgent.has(agentId) || num >= asNum(latestByAgent.get(agentId)?.attempt_number, 0))) {
+    if (
+      agentId &&
+      (!latestByAgent.has(agentId) ||
+        num >=
+          asNum(
+            latestByAgent.get(agentId)?.attempt_no ?? latestByAgent.get(agentId)?.attempt_number,
+            0,
+          ))
+    ) {
       latestByAgent.set(agentId, att)
     }
   }
 
+  const jobFinishedMs = parseTimestampMs(job.finished_at_ms ?? job.finished_at)
+
   const runs: WebExecRun[] = rawRuns.map((run) => {
     const runId = asStr(run.run_id)
     const agentId = asStr(run.agent_id)
-    const att = latestByRun.get(runId) ?? latestByAgent.get(agentId) ?? {}
-    const attemptId = asStr(att.attempt_id, asStr(run.latest_attempt_id, runId || agentId))
-    const startedMs = asOptNum(att.started_at_ms) ?? asOptNum(run.started_at_ms)
-    const endedMs = asOptNum(att.finished_at_ms) ?? asOptNum(att.ended_at_ms) ?? asOptNum(run.finished_at_ms)
-    const durationMs =
+    const activeAttemptId = asOptStr(run.active_attempt_id) ?? asOptStr(run.latest_attempt_id)
+    const att =
+      (activeAttemptId ? attemptById.get(activeAttemptId) : undefined) ??
+      latestByRun.get(runId) ??
+      latestByAgent.get(agentId) ??
+      {}
+    const attemptId = asStr(att.attempt_id, activeAttemptId ?? (runId || agentId))
+    const startedMs = parseTimestampMs(
+      att.started_at_ms ?? att.started_at ?? run.started_at_ms ?? run.started_at,
+    )
+    const endedMs = parseTimestampMs(
+      att.finished_at_ms ??
+        att.ended_at_ms ??
+        att.finished_at ??
+        run.finished_at_ms ??
+        run.finished_at,
+    )
+    const computedDuration =
       startedMs !== null && endedMs !== null && endedMs >= startedMs
         ? endedMs - startedMs
-        : asNum(att.duration_ms, 0)
+        : asNum(att.duration_ms ?? run.duration_ms, 0)
+    const durationMs =
+      Number.isFinite(computedDuration) && computedDuration >= 0 ? computedDuration : 0
+    const exitCode = asOptNum(att.exit_code) ?? asOptNum(run.exit_code)
+    const explicitStatus = att.state ?? att.status ?? run.status ?? run.state
+    const status =
+      explicitStatus !== undefined && explicitStatus !== null && String(explicitStatus).trim() !== ''
+        ? normalizeExecRunStatus(explicitStatus)
+        : (deriveStatusFromAttemptOutcome(att.process_outcome, exitCode) ?? 'unknown')
     const tailText = asOptStr(att.output_tail) ?? asOptStr(att.stderr_tail)
     const contRaw = String(att.containment_status ?? run.containment_status ?? '').toLowerCase()
     const drainRaw = String(att.output_drain_status ?? run.output_drain_status ?? '').toLowerCase()
+    const existingChunks = existingChunksByAttempt?.get(attemptId) ?? []
+    const chunks: WebExecOutputChunk[] =
+      existingChunks.length > 0
+        ? existingChunks
+        : tailText
+          ? [
+              {
+                stream: 'stdout',
+                stream_offset: 0,
+                ts_ms: endedMs ?? startedMs ?? jobFinishedMs ?? Date.now(),
+                text: tailText,
+              },
+            ]
+          : []
     return {
       attempt_id: attemptId,
       agent_id: agentId,
       device_name: asStr(run.agent_name, asStr(run.device_name, agentId)),
-      status: normalizeRunStatus(att.state ?? att.status ?? run.state ?? run.status),
-      exit_code: asOptNum(att.exit_code) ?? asOptNum(run.exit_code),
+      status,
+      exit_code: exitCode,
       containment_status:
         contRaw === 'confirmed_clean' || contRaw === 'best_effort_pgid' ? contRaw : 'unconfirmed',
       output_drain_status:
         drainRaw === 'complete' || drainRaw === 'incomplete_inherited_fd' ? drainRaw : 'truncated',
+      started_at_ms: startedMs,
+      ended_at_ms: endedMs,
       duration_ms: durationMs,
       error_detail: asOptStr(att.error_message) ?? asOptStr(run.error_message),
-      chunks: tailText
-        ? [{ stream: 'stdout', stream_offset: 0, ts_ms: endedMs ?? Date.now(), text: tailText }]
-        : [],
+      chunks,
     }
   })
 
@@ -691,32 +848,32 @@ export function adaptExecJobDetail(raw: unknown): WebExecJob {
     : Array.isArray(job.redacted_param_names)
       ? job.redacted_param_names.map(String)
       : []
-  const cmdPreview =
-    asOptStr(job.command_preview) ??
-    asOptStr(job.command) ??
-    asOptStr(job.script) ??
-    (asOptStr(job.program)
-      ? [asStr(job.program), ...(Array.isArray(job.args) ? job.args.map(String) : [])].join(' ')
-      : '')
+  const cmdPreview = deriveCommandPreviewFromJob(job)
+  const createdAtMs =
+    parseTimestampMs(job.created_at_ms ?? job.created_at ?? job.issued_at_unix_ms) ?? Date.now()
 
   return {
     job_id: asStr(job.job_id),
-    title: asOptStr(job.title) ?? asOptStr(job.snippet_name) ?? cmdPreview.slice(0, 48),
+    title: asOptStr(job.title) ?? asOptStr(job.snippet_name) ?? cmdPreview.slice(0, 64),
     command_preview: cmdPreview,
     execution_mode: fromServerExecutionMode(job.execution_mode),
     snippet_name: asOptStr(job.snippet_name),
-    has_secret_params: Boolean(job.has_secret_params) || redacted.length > 0,
+    has_secret_params:
+      Boolean(job.has_secret_params) ||
+      redacted.length > 0 ||
+      rawAttempts.some((a) => Boolean(a.requires_secrets)),
     redacted_param_names: redacted,
-    created_at_ms: asNum(job.created_at_ms, Date.now()),
+    created_at_ms: createdAtMs,
+    finished_at_ms: jobFinishedMs,
     runs,
   }
 }
 
 export function adaptExecJobList(raw: unknown): WebExecJob[] {
-  if (Array.isArray(raw)) return raw.map(adaptExecJobDetail)
+  if (Array.isArray(raw)) return raw.map((item) => adaptExecJobDetail(item))
   const rec = asRec(raw)
   const list = Array.isArray(rec.jobs) ? rec.jobs : Array.isArray(rec.items) ? rec.items : []
-  return list.map(adaptExecJobDetail)
+  return list.map((item) => adaptExecJobDetail(item))
 }
 
 export function adaptSnippetRow(raw: unknown): WebExecSnippet {
@@ -788,15 +945,38 @@ export function adaptSnippetList(raw: unknown): WebExecSnippet[] {
 export function adaptTwoTierSearchResponse(
   raw: unknown,
   fallbackQuery: string,
+  extraDecryptedHits: UnknownRec[] = [],
 ): WebTwoTierSearchResponse {
   const rec = asRec(raw)
   const cov = asRec(rec.coverage)
-  const rawHits = Array.isArray(rec.hits) ? rec.hits : []
-  const hits: WebTwoTierSearchHit[] = rawHits.map((entry, idx) => {
-    const h = asRec(entry)
+  const rawCombined: Array<{ entry: UnknownRec; defaultTier: 'metadata' | 'recording' }> = []
+  if (Array.isArray(rec.hits)) {
+    for (const h of rec.hits) rawCombined.push({ entry: asRec(h), defaultTier: 'metadata' })
+  }
+  if (Array.isArray(rec.tier_one_hits)) {
+    for (const h of rec.tier_one_hits) {
+      rawCombined.push({ entry: asRec(h), defaultTier: 'metadata' })
+    }
+  }
+  if (Array.isArray(rec.tier_two_hits)) {
+    for (const h of rec.tier_two_hits) {
+      const hr = asRec(h)
+      if (!asOptStr(hr.ciphertext_b64)) {
+        rawCombined.push({ entry: hr, defaultTier: 'recording' })
+      }
+    }
+  }
+  for (const h of extraDecryptedHits) {
+    rawCombined.push({ entry: h, defaultTier: 'recording' })
+  }
+  const hits: WebTwoTierSearchHit[] = rawCombined.map(({ entry: h, defaultTier }, idx) => {
     const tierRaw = String(h.tier ?? '').toLowerCase()
     const tier: 'metadata' | 'recording' =
-      tierRaw === 'recording' || tierRaw === '2' || tierRaw === 'deep' ? 'recording' : 'metadata'
+      tierRaw === 'recording' || tierRaw === '2' || tierRaw === 'deep'
+        ? 'recording'
+        : tierRaw === 'metadata' || tierRaw === '1'
+          ? 'metadata'
+          : defaultTier
     return {
       hit_id: asStr(h.hit_id, `hit-${idx + 1}`),
       session_id: asStr(h.session_id),
@@ -819,7 +999,7 @@ export function adaptTwoTierSearchResponse(
         typeof cov.truncated === 'boolean'
           ? cov.truncated
           : Boolean(cov.response_truncated) || (Array.isArray(cov.truncated) && cov.truncated.length > 0),
-      elapsed_ms: asNum(cov.elapsed_ms, 0),
+      elapsed_ms: asNum(cov.elapsed_ms ?? rec.elapsed_ms, 0),
     },
   }
 }
@@ -898,25 +1078,106 @@ export async function deleteDirectorySession(
 export async function searchDirectorySessions(
   tenantId: string,
   query: string,
+  opts?: {
+    includeRecordings?: boolean
+    peerAuthKeysByAgent?: Record<string, string | null | undefined>
+  },
 ): Promise<WebTwoTierSearchResponse> {
+  const clientKeypair = await generateEphemeralE2eeKeypair()
   const res = await api.post<unknown>(
     `/tenant/${encodeURIComponent(tenantId)}/ssh-directory/search`,
-    { query },
+    {
+      query,
+      include_recordings: opts?.includeRecordings ?? true,
+      client_pub_b64: clientKeypair.pubKeyB64,
+      client_nonce_b64: clientKeypair.nonceB64,
+    },
   )
-  return adaptTwoTierSearchResponse(res, query)
+  const rec = asRec(res)
+  const decryptedHits: UnknownRec[] = []
+
+  // Top-level opaque E2EE search response envelope
+  const topEnv = extractOneShotEnvelope(rec)
+  if (topEnv) {
+    const agentId = asOptStr(rec.agent_id)
+    const peerAuthKey =
+      asOptStr(rec.peer_auth_key) ?? (agentId ? opts?.peerAuthKeysByAgent?.[agentId] : undefined)
+    const decrypted = await decryptOneShotRecordingJson<{ hits?: unknown[] }>({
+      clientKeypair,
+      envelope: topEnv,
+      context: `${topEnv.request_id}:search`,
+      peerAuthKey,
+    })
+    if (Array.isArray(decrypted?.hits)) {
+      for (const hit of decrypted.hits) {
+        const hr = asRec(hit)
+        decryptedHits.push({
+          ...hr,
+          tier: 'recording',
+          ...(agentId && !hr.agent_id ? { agent_id: agentId } : {}),
+        })
+      }
+    }
+  }
+
+  // Per-node opaque E2EE search envelopes (`encrypted_agent_hits` from Control Plane Tier-2 fanout)
+  const encryptedNodeLists: unknown[] = [
+    ...(Array.isArray(rec.encrypted_agent_hits) ? rec.encrypted_agent_hits : []),
+    ...(Array.isArray(rec.encrypted_tier_two_results) ? rec.encrypted_tier_two_results : []),
+    ...(Array.isArray(rec.encrypted_results) ? rec.encrypted_results : []),
+    ...(Array.isArray(rec.encrypted_nodes) ? rec.encrypted_nodes : []),
+    ...(Array.isArray(rec.tier_two_encrypted) ? rec.tier_two_encrypted : []),
+    ...(Array.isArray(rec.envelopes) ? rec.envelopes : []),
+    ...(Array.isArray(rec.tier_two_hits)
+      ? rec.tier_two_hits.filter((item) => Boolean(asOptStr(asRec(item).ciphertext_b64)))
+      : []),
+  ]
+  for (const rawNode of encryptedNodeLists) {
+    const nodeRec = asRec(rawNode)
+    const nodeEnv = extractOneShotEnvelope(nodeRec)
+    if (!nodeEnv) continue
+    const reqId = nodeEnv.request_id || asStr(rec.request_id)
+    const agentId = asOptStr(nodeRec.agent_id)
+    const deviceName = asOptStr(nodeRec.device_name)
+    const peerAuthKey =
+      asOptStr(nodeRec.peer_auth_key) ??
+      (agentId ? opts?.peerAuthKeysByAgent?.[agentId] : undefined)
+    const context = asOptStr(nodeRec.e2ee_context) ?? `${reqId}:search`
+    const decrypted = await decryptOneShotRecordingJson<{ hits?: unknown[] }>({
+      clientKeypair,
+      envelope: nodeEnv,
+      context,
+      peerAuthKey,
+    })
+    if (Array.isArray(decrypted?.hits)) {
+      for (const hit of decrypted.hits) {
+        const hr = asRec(hit)
+        decryptedHits.push({
+          ...hr,
+          tier: 'recording',
+          ...(agentId && !hr.agent_id ? { agent_id: agentId } : {}),
+          ...(deviceName && !hr.device_name ? { device_name: deviceName } : {}),
+        })
+      }
+    }
+  }
+
+  return adaptTwoTierSearchResponse(rec, query, decryptedHits)
 }
 
 export async function getDirectoryRecordingEvents(
   tenantId: string,
   sessionId: string,
-  opts?: { maxEvents?: number; maxBytes?: number },
+  opts?: { maxEvents?: number; maxBytes?: number; peerAuthKey?: string | null },
 ): Promise<WebReplayEventsBundle> {
+  const clientKeypair = await generateEphemeralE2eeKeypair()
   const qs = new URLSearchParams()
   if (opts?.maxEvents) qs.set('max_events', String(opts.maxEvents))
   if (opts?.maxBytes) qs.set('max_bytes', String(opts.maxBytes))
-  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  qs.set('client_pub_b64', clientKeypair.pubKeyB64)
+  qs.set('client_nonce_b64', clientKeypair.nonceB64)
   const raw = await api.get<unknown>(
-    `/tenant/${encodeURIComponent(tenantId)}/ssh-directory/sessions/${encodeURIComponent(sessionId)}/recording/events${suffix}`,
+    `/tenant/${encodeURIComponent(tenantId)}/ssh-directory/sessions/${encodeURIComponent(sessionId)}/recording/events?${qs.toString()}`,
   )
   const rec = asRec(raw)
   const session = adaptDirectorySessionRow({
@@ -930,7 +1191,22 @@ export async function getDirectoryRecordingEvents(
     session.recording_state,
     session.pinned,
   )
-  const rawEvents = Array.isArray(rec.events) ? rec.events : []
+
+  let payloadRec: UnknownRec = rec
+  const env = extractOneShotEnvelope(rec)
+  if (env) {
+    const peerAuthKey =
+      opts?.peerAuthKey ?? asOptStr(rec.peer_auth_key) ?? session.peer_auth_key ?? null
+    const decrypted = await decryptOneShotRecordingJson<UnknownRec>({
+      clientKeypair,
+      envelope: env,
+      context: `${env.request_id}:${sessionId}:events`,
+      peerAuthKey,
+    })
+    payloadRec = { ...rec, ...asRec(decrypted) }
+  }
+
+  const rawEvents = Array.isArray(payloadRec.events) ? payloadRec.events : []
   const events: WebReplayEvent[] = rawEvents.map((item) => {
     const ev = asRec(item)
     const kindRaw = asStr(ev.kind, 'output')
@@ -956,15 +1232,18 @@ export async function getDirectoryRecordingEvents(
   return {
     session,
     recording_manifest: manifest,
-    cols: asNum(rec.cols, manifest.cols || 120),
-    rows: asNum(rec.rows, manifest.rows || 32),
-    duration_ms: asNum(rec.duration_ms, manifest.duration_ms || 0),
+    cols: asNum(payloadRec.cols, manifest.cols || 120),
+    rows: asNum(payloadRec.rows, manifest.rows || 32),
+    duration_ms: asNum(payloadRec.duration_ms, manifest.duration_ms || 0),
     events,
-    replaced_non_utf8_bytes: asNum(rec.replaced_non_utf8_bytes, 0),
-    compaction_gaps: asNum(rec.compaction_gaps, manifest.compaction_gaps.length),
-    truncated: Boolean(rec.truncated),
-    source: asStr(rec.source, 'agent_live'),
-    unavailable_reason: asOptStr(rec.unavailable_reason) ?? manifest.unavailable_reason,
+    replaced_non_utf8_bytes: asNum(payloadRec.replaced_non_utf8_bytes, 0),
+    compaction_gaps: asNum(payloadRec.compaction_gaps, manifest.compaction_gaps.length),
+    truncated: Boolean(payloadRec.truncated),
+    source: asStr(payloadRec.source, env ? 'agent_mhrec_e2ee' : 'agent_live'),
+    unavailable_reason:
+      asOptStr(payloadRec.unavailable_reason) ??
+      (rec.ok === false ? asOptStr(rec.error) : null) ??
+      manifest.unavailable_reason,
   }
 }
 
@@ -972,25 +1251,52 @@ export async function exportDirectoryRecording(
   tenantId: string,
   sessionId: string,
   format: 'cast' | 'mhrec',
+  opts?: { peerAuthKey?: string | null },
 ): Promise<WebRecordingExportResult> {
+  const clientKeypair = await generateEphemeralE2eeKeypair()
+  const qs = new URLSearchParams({
+    format,
+    client_pub_b64: clientKeypair.pubKeyB64,
+    client_nonce_b64: clientKeypair.nonceB64,
+  })
   const raw = await api.get<unknown>(
-    `/tenant/${encodeURIComponent(tenantId)}/ssh-directory/sessions/${encodeURIComponent(sessionId)}/recording/export?format=${format}`,
+    `/tenant/${encodeURIComponent(tenantId)}/ssh-directory/sessions/${encodeURIComponent(sessionId)}/recording/export?${qs.toString()}`,
   )
   const rec = asRec(raw)
-  const contentText = asStr(rec.content_text)
-  const contentB64 = asOptStr(rec.content_b64)
+  let payloadRec: UnknownRec = rec
+  const env = extractOneShotEnvelope(rec)
+  if (env) {
+    const peerAuthKey = opts?.peerAuthKey ?? asOptStr(rec.peer_auth_key) ?? null
+    const decrypted = await decryptOneShotRecordingJson<UnknownRec>({
+      clientKeypair,
+      envelope: env,
+      context: `${env.request_id}:${sessionId}:${format}`,
+      peerAuthKey,
+    })
+    payloadRec = { ...rec, ...asRec(decrypted) }
+  } else if (rec.ok === false && asOptStr(rec.error)) {
+    throw new Error(asOptStr(rec.error)!)
+  }
+  const contentText = asStr(payloadRec.content_text)
+  const contentB64 = asOptStr(payloadRec.content_b64)
+  const computedBytes = contentB64
+    ? decodeBase64ToBytes(contentB64).byteLength
+    : new TextEncoder().encode(contentText).byteLength
   return {
-    format: rec.format === 'mhrec' ? 'mhrec' : format,
-    filename: asStr(rec.filename, `meshharbor-${sessionId.slice(0, 8)}.${format}`),
+    format: payloadRec.format === 'mhrec' ? 'mhrec' : format,
+    filename: asStr(payloadRec.filename, `meshharbor-${sessionId.slice(0, 8)}.${format}`),
     mime_type: asStr(
-      rec.mime_type,
+      payloadRec.mime_type,
       format === 'cast' ? 'application/x-asciicast+json' : 'application/octet-stream',
     ),
     content_text: contentText,
     content_b64: contentB64,
-    byte_length: asNum(rec.byte_length, new TextEncoder().encode(contentText).byteLength),
-    non_utf8_replacements: asNum(rec.non_utf8_replacements, 0),
-    compaction_gaps: asNum(rec.compaction_gaps, 0),
+    byte_length: asNum(payloadRec.byte_length, computedBytes),
+    non_utf8_replacements: asNum(
+      payloadRec.non_utf8_replacements ?? payloadRec.replaced_non_utf8_bytes,
+      0,
+    ),
+    compaction_gaps: asNum(payloadRec.compaction_gaps, 0),
   }
 }
 
@@ -999,6 +1305,13 @@ export async function listFleetExecJobs(tenantId: string): Promise<WebExecJob[]>
     `/tenant/${encodeURIComponent(tenantId)}/exec/jobs?limit=50`,
   )
   return adaptExecJobList(res)
+}
+
+export async function getFleetExecJob(tenantId: string, jobId: string): Promise<WebExecJob> {
+  const res = await api.get<unknown>(
+    `/tenant/${encodeURIComponent(tenantId)}/exec/jobs/${encodeURIComponent(jobId)}`,
+  )
+  return adaptExecJobDetail(res)
 }
 
 export async function createFleetExecJob(
@@ -1038,10 +1351,175 @@ export async function rerunFleetExecJob(
   return adaptExecJobDetail(res)
 }
 
+function parseCountsMap(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'number' && Number.isFinite(v)) out[k] = v
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+const TERMINAL_WEB_EXEC_RUN_STATUSES = new Set<WebExecRunStatus>([
+  'succeeded',
+  'failed',
+  'timed_out',
+  'unreachable',
+  'unknown',
+  'cancelled_before_start',
+  'secret_expired',
+])
+
+export function isExecRunTerminal(status: WebExecRunStatus): boolean {
+  return TERMINAL_WEB_EXEC_RUN_STATUSES.has(status)
+}
+
+/**
+ * Apply one parsed Phase 4 Fleet Exec SSE event (`job_snapshot`/`snapshot`,
+ * `output_chunk`, `run_status`, `job_finished`) onto a `WebExecJob` cleanly so
+ * fast/pre-completed jobs immediately transition out of `queued` with full
+ * stored output (Board C P1 #4 & #12).
+ */
+export function applyExecSseEventToJob(job: WebExecJob, ev: WebExecSseEvent): WebExecJob {
+  const evName = String(ev.event ?? '').trim().toLowerCase()
+
+  if ((evName === 'job_snapshot' || evName === 'snapshot') && ev.snapshot) {
+    const snap = ev.snapshot
+    const existingByAttempt = new Map<string, WebExecOutputChunk[]>()
+    const existingByAgent = new Map<string, WebExecOutputChunk[]>()
+    for (const r of job.runs) {
+      if (r.chunks.length > 0) {
+        existingByAttempt.set(r.attempt_id, [...r.chunks])
+        if (r.agent_id) existingByAgent.set(r.agent_id, [...r.chunks])
+      }
+    }
+    const mergedRuns: WebExecRun[] = snap.runs.map((sr) => {
+      const priorChunks =
+        existingByAttempt.get(sr.attempt_id) ?? existingByAgent.get(sr.agent_id) ?? []
+      const combined = [...priorChunks]
+      for (const c of sr.chunks) {
+        if (!combined.some((x) => x.stream === c.stream && x.stream_offset === c.stream_offset)) {
+          combined.push(c)
+        }
+      }
+      combined.sort((a, b) => a.stream_offset - b.stream_offset || a.ts_ms - b.ts_ms)
+      return {
+        ...sr,
+        chunks: combined,
+      }
+    })
+    return {
+      ...job,
+      title: snap.title || job.title,
+      command_preview: snap.command_preview || job.command_preview,
+      execution_mode: snap.execution_mode,
+      snippet_name: snap.snippet_name ?? job.snippet_name,
+      has_secret_params: snap.has_secret_params || job.has_secret_params,
+      redacted_param_names:
+        snap.redacted_param_names.length > 0 ? snap.redacted_param_names : job.redacted_param_names,
+      created_at_ms: snap.created_at_ms || job.created_at_ms,
+      finished_at_ms: snap.finished_at_ms ?? job.finished_at_ms,
+      runs: mergedRuns.length > 0 ? mergedRuns : job.runs,
+    }
+  }
+
+  if (evName === 'output_chunk') {
+    const runIdx = job.runs.findIndex(
+      (r) =>
+        (ev.attempt_id && r.attempt_id === ev.attempt_id) ||
+        (!ev.attempt_id && ev.agent_id && r.agent_id === ev.agent_id),
+    )
+    const fallbackIdx =
+      runIdx >= 0
+        ? runIdx
+        : ev.agent_id
+          ? job.runs.findIndex((r) => r.agent_id === ev.agent_id)
+          : -1
+    if (fallbackIdx < 0) return job
+    const targetRun = job.runs[fallbackIdx]!
+    const stream: 'stdout' | 'stderr' = ev.stream === 'stderr' ? 'stderr' : 'stdout'
+    const offset = typeof ev.stream_offset === 'number' ? ev.stream_offset : targetRun.chunks.length
+    if (targetRun.chunks.some((c) => c.stream === stream && c.stream_offset === offset)) {
+      return job
+    }
+    const text = ev.data_b64 ? decodeBase64Utf8(ev.data_b64) : (ev.text ?? '')
+    if (!text) return job
+    const nextChunks = [
+      ...targetRun.chunks,
+      { stream, stream_offset: offset, ts_ms: ev.ts_ms ?? Date.now(), text },
+    ].sort((a, b) => a.stream_offset - b.stream_offset || a.ts_ms - b.ts_ms)
+    const nextRuns = [...job.runs]
+    nextRuns[fallbackIdx] = { ...targetRun, chunks: nextChunks }
+    return { ...job, runs: nextRuns }
+  }
+
+  if (evName === 'run_status') {
+    const runIdx = job.runs.findIndex(
+      (r) =>
+        (ev.attempt_id && r.attempt_id === ev.attempt_id) ||
+        (ev.agent_id && r.agent_id === ev.agent_id),
+    )
+    if (runIdx < 0) return job
+    const targetRun = job.runs[runIdx]!
+    const contRaw = String(ev.containment_status ?? '').toLowerCase()
+    const drainRaw = String(ev.output_drain_status ?? '').toLowerCase()
+    const nextRuns = [...job.runs]
+    nextRuns[runIdx] = {
+      ...targetRun,
+      status: ev.status ? normalizeExecRunStatus(ev.status) : targetRun.status,
+      exit_code: ev.exit_code !== undefined ? ev.exit_code : targetRun.exit_code,
+      containment_status:
+        contRaw === 'confirmed_clean' || contRaw === 'best_effort_pgid' || contRaw === 'unconfirmed'
+          ? contRaw
+          : targetRun.containment_status,
+      output_drain_status:
+        drainRaw === 'complete' ||
+        drainRaw === 'incomplete_inherited_fd' ||
+        drainRaw === 'truncated'
+          ? drainRaw
+          : targetRun.output_drain_status,
+    }
+    return { ...job, runs: nextRuns }
+  }
+
+  if (evName === 'job_finished') {
+    const counts = ev.counts
+    let inferredTerminal: WebExecRunStatus | null = null
+    if (counts) {
+      const terminalCandidates: Array<[string, WebExecRunStatus]> = [
+        ['succeeded', 'succeeded'],
+        ['failed', 'failed'],
+        ['timed_out', 'timed_out'],
+        ['cancelled', 'cancelled_before_start'],
+        ['skipped', 'cancelled_before_start'],
+        ['unreachable', 'unreachable'],
+        ['unknown', 'unknown'],
+        ['secret_expired', 'secret_expired'],
+      ]
+      const nonZero = terminalCandidates.filter(([k]) => (counts[k] ?? 0) > 0)
+      if (nonZero.length === 1) {
+        inferredTerminal = nonZero[0]![1]
+      }
+    }
+    const nextRuns = job.runs.map((r) => {
+      if (isExecRunTerminal(r.status)) return r
+      if (inferredTerminal) return { ...r, status: inferredTerminal }
+      return r
+    })
+    return {
+      ...job,
+      finished_at_ms: job.finished_at_ms ?? Date.now(),
+      runs: nextRuns,
+    }
+  }
+
+  return job
+}
+
 /**
  * Consume real Phase 4 Fleet Exec SSE output stream (`/exec/jobs/{id}/stream`)
- * emitting monotonic `output_chunk` (`data_b64` / `text`), `run_status`, and
- * `job_finished` events (Board C P1 #10).
+ * emitting `job_snapshot`/`snapshot`, monotonic `output_chunk` (`data_b64` / `text`),
+ * `run_status`, and `job_finished` events (Board C P1 #10 & #12).
  */
 export async function streamFleetExecJobOutput(
   tenantId: string,
@@ -1079,8 +1557,17 @@ export async function streamFleetExecJobOutput(
     if (!rawJson) return
     try {
       const parsed = JSON.parse(rawJson) as Record<string, unknown>
+      const evName = asStr(parsed.event, eventName)
+      const normName = evName.trim().toLowerCase()
+      const isSnapshot =
+        normName === 'job_snapshot' ||
+        normName === 'snapshot' ||
+        (Boolean(parsed.job) && Array.isArray(parsed.runs))
+      const snapshot = isSnapshot ? adaptExecJobDetail(parsed) : undefined
       onEvent({
-        event: asStr(parsed.event, eventName),
+        event: isSnapshot ? 'job_snapshot' : evName,
+        job_id: asOptStr(parsed.job_id) ?? snapshot?.job_id ?? undefined,
+        run_id: asOptStr(parsed.run_id) ?? undefined,
         attempt_id: asOptStr(parsed.attempt_id) ?? undefined,
         agent_id: asOptStr(parsed.agent_id) ?? undefined,
         stream: parsed.stream === 'stderr' ? 'stderr' : parsed.stream === 'stdout' ? 'stdout' : undefined,
@@ -1090,6 +1577,10 @@ export async function streamFleetExecJobOutput(
         ts_ms: asOptNum(parsed.ts_ms) ?? undefined,
         status: asOptStr(parsed.status ?? parsed.state) ?? undefined,
         exit_code: asOptNum(parsed.exit_code),
+        containment_status: asOptStr(parsed.containment_status) ?? undefined,
+        output_drain_status: asOptStr(parsed.output_drain_status) ?? undefined,
+        snapshot,
+        counts: parseCountsMap(parsed.counts),
       })
     } catch {
       /* ignore non-JSON keepalive comments */
@@ -1139,8 +1630,8 @@ export async function createFleetSnippet(
     name: payload.name,
     description: payload.description,
     execution_mode: mode,
-    script: mode === 'argv' ? null : payload.command_template,
-    program: mode === 'argv' ? splitArgvCommand(payload.command_template).program : null,
+    script: mode === 'argv' ? '' : (payload.command_template ?? ''),
+    program: mode === 'argv' ? splitArgvCommand(payload.command_template).program : '',
     args: mode === 'argv' ? splitArgvCommand(payload.command_template).args : [],
     tags: payload.tags,
     timeout_secs: payload.timeout_secs,

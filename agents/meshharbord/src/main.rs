@@ -6689,6 +6689,7 @@ async fn run_cmd(
         ));
         let session_stream_hub =
             meshharbord::ssh_persist::local_stream::LocalSessionStreamHub::new(1);
+        session_stream_hub.set_local_agent_id(Some(cfg.agent_id.clone()));
         meshharbord::ssh_persist::session_transport::install_primary_stream_carrier_hook(
             &session_stream_hub,
         );

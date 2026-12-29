@@ -14,7 +14,7 @@
 //!   and `CommitReconnect`), entering explicit `QuiescencePending` with input fenced until the
 //!   single-owner OS write thread actually returns (`Signal`/`Kill` never clear quiescence).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
 use meshharbor_node_core::session::{
@@ -24,7 +24,31 @@ use meshharbor_node_core::session::{
     RequestDedupGuard, RequestEnvelopeMeta, SESSION_CONTROL_RING_CAPACITY, SessionControlIntent,
     SessionControlRequest, SessionKey, SessionStatusSummary, WRITER_IDLE_GRACE_MS, WriterLease,
 };
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+const MAX_RETAINED_HANDOFF_OUTCOMES: usize = 256;
+
+/// Authoritative host-side outcome recorded per `handoff_id` so the daemon can
+/// reconcile `QuiescencePending` delayed promotion or lost host replies cleanly (`Board A F2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HostHandoffOutcome {
+    PendingQuiescence {
+        recipient_binding_id: Uuid,
+        writer_gen: u64,
+        binding_gen: u64,
+        blocked_since_ms: u64,
+    },
+    Committed {
+        lease: WriterLease,
+        confirmed_input_offset: u64,
+    },
+    Rejected {
+        reason: String,
+    },
+    Unknown,
+}
 
 /// Caller identity supplied over OS-ACL-protected local IPC by `meshharbord`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +137,7 @@ pub struct PendingQuiesceGrant {
     pub blocked_since_ms: u64,
     pub is_handoff_commit: bool,
     pub is_reconnect_promotion: bool,
+    pub handoff_id: Option<Uuid>,
 }
 
 /// Universal quiescence barrier state (`I6`).
@@ -141,6 +166,8 @@ pub enum ArbiterEffect {
     QuiescencePromoted {
         lease: WriterLease,
         is_handoff_commit: bool,
+        handoff_id: Option<Uuid>,
+        confirmed_input_offset: u64,
     },
 }
 
@@ -186,6 +213,8 @@ pub struct SessionArbiter {
     prepared_bindings: HashMap<Uuid, PreparedBinding>,
     handoff_recipients: HashMap<Uuid, HandoffRecipientSlot>,
     pending_handoff: Option<PendingHandoff>,
+    handoff_outcomes: HashMap<Uuid, HostHandoffOutcome>,
+    handoff_outcome_order: VecDeque<Uuid>,
     quiesce_state: QuiesceState,
     in_flight_os_write: Option<InFlightOsWrite>,
     /// Exact OS-verified `written_offset` keyed by `input_stream_id` (`I5`).
@@ -226,6 +255,8 @@ impl SessionArbiter {
             prepared_bindings: HashMap::new(),
             handoff_recipients: HashMap::new(),
             pending_handoff: None,
+            handoff_outcomes: HashMap::new(),
+            handoff_outcome_order: VecDeque::new(),
             quiesce_state: QuiesceState::Idle,
             in_flight_os_write: None,
             stream_written_offsets: HashMap::new(),
@@ -558,7 +589,7 @@ impl SessionArbiter {
 
         // Seat is vacant (fresh, post-Detach, or post-disconnected_grace expiry):
         // MUST STILL pass through the universal quiescence barrier (`I6`)!
-        self.grant_or_park_quiescence(caller, None, false, false, now_ms)
+        self.grant_or_park_quiescence(caller, None, false, false, None, now_ms)
     }
 
     fn handle_steal(
@@ -595,6 +626,16 @@ impl SessionArbiter {
                 QuiesceState::Pending(p) => Some(p.writer_gen),
                 QuiesceState::Idle => None,
             });
+        if let QuiesceState::Pending(ref p) = self.quiesce_state
+            && let Some(hid) = p.handoff_id
+        {
+            self.record_handoff_outcome(
+                hid,
+                HostHandoffOutcome::Rejected {
+                    reason: "superseded_by_steal".into(),
+                },
+            );
+        }
 
         // Atomically revoke incumbent authority, cancel pending handoffs, and
         // invalidate ALL incumbent `prepared_bindings`!
@@ -604,7 +645,7 @@ impl SessionArbiter {
         self.quiesce_state = QuiesceState::Idle;
 
         let (outcome, mut effects) =
-            self.grant_or_park_quiescence(caller, None, false, false, now_ms);
+            self.grant_or_park_quiescence(caller, None, false, false, None, now_ms);
         if let Some(old_gen) = revoked_gen {
             effects.insert(
                 0,
@@ -744,9 +785,150 @@ impl SessionArbiter {
             Some(pending.recipient_binding_id),
             true,
             false,
+            Some(pending.handoff_id),
             now_ms,
         );
         Some((outcome, effects))
+    }
+
+    /// Authoritatively commit a daemon-tracked `handoff_id` transaction directly on this
+    /// host arbiter, tracking its durable outcome across BOTH immediate commit AND
+    /// `QuiescencePending` delayed promotion so lost replies or delayed commits reconcile
+    /// deterministically (`Board A F2`, `F14`, `Board C #5`).
+    pub fn commit_handoff_transaction(
+        &mut self,
+        handoff_id: Uuid,
+        expected_writer_gen: u64,
+        recipient_binding_id: Uuid,
+        recipient_caller: CallerIdentity,
+        now_ms: u64,
+    ) -> (ControlOutcome, Vec<ArbiterEffect>) {
+        let _ = self.expire_timeouts(now_ms);
+        if let Some(code) = self.exited {
+            let out = ControlOutcome::SessionExited { exit_code: code };
+            self.record_handoff_outcome(
+                handoff_id,
+                HostHandoffOutcome::Rejected {
+                    reason: format!("session_exited:{code:?}"),
+                },
+            );
+            return (out, Vec::new());
+        }
+        // Idempotent replay of an already-tracked `handoff_id` (e.g. lost host reply!).
+        if let Some(existing) = self.handoff_outcomes.get(&handoff_id).cloned() {
+            return match existing {
+                HostHandoffOutcome::Committed { lease, .. } => {
+                    (ControlOutcome::HandoffCommitted { lease }, Vec::new())
+                }
+                HostHandoffOutcome::PendingQuiescence {
+                    writer_gen,
+                    binding_gen,
+                    blocked_since_ms,
+                    ..
+                } => (
+                    ControlOutcome::QuiescencePending {
+                        writer_gen,
+                        binding_gen,
+                        blocked_since_ms,
+                    },
+                    Vec::new(),
+                ),
+                HostHandoffOutcome::Rejected { reason } => {
+                    (ControlOutcome::Conflict { detail: reason }, Vec::new())
+                }
+                HostHandoffOutcome::Unknown => (
+                    ControlOutcome::Conflict {
+                        detail: "unknown handoff state".into(),
+                    },
+                    Vec::new(),
+                ),
+            };
+        }
+
+        let Some(ref writer) = self.active_writer else {
+            let out = if self.writer_gen > expected_writer_gen {
+                ControlOutcome::Superseded {
+                    current_writer_gen: self.writer_gen,
+                }
+            } else {
+                ControlOutcome::ExpectedGenMismatch {
+                    expected: expected_writer_gen,
+                    current: self.writer_gen,
+                }
+            };
+            self.record_handoff_outcome(
+                handoff_id,
+                HostHandoffOutcome::Rejected {
+                    reason: format!("{out:?}"),
+                },
+            );
+            return (out, Vec::new());
+        };
+        if writer.writer_gen != expected_writer_gen {
+            let out = if expected_writer_gen < writer.writer_gen {
+                ControlOutcome::Superseded {
+                    current_writer_gen: writer.writer_gen,
+                }
+            } else {
+                ControlOutcome::ExpectedGenMismatch {
+                    expected: expected_writer_gen,
+                    current: writer.writer_gen,
+                }
+            };
+            self.record_handoff_outcome(
+                handoff_id,
+                HostHandoffOutcome::Rejected {
+                    reason: format!("{out:?}"),
+                },
+            );
+            return (out, Vec::new());
+        }
+
+        let revoked_gen = writer.writer_gen;
+        self.register_handoff_recipient(recipient_binding_id, recipient_caller.clone());
+        if let Some(slot) = self.handoff_recipients.get_mut(&recipient_binding_id) {
+            slot.consumed = true;
+        }
+        self.active_writer = None;
+        self.pending_handoff = None;
+        self.prepared_bindings.clear();
+
+        let (outcome, mut effects) = self.grant_or_park_quiescence(
+            recipient_caller,
+            Some(recipient_binding_id),
+            true,
+            false,
+            Some(handoff_id),
+            now_ms,
+        );
+        effects.insert(
+            0,
+            ArbiterEffect::NotifyIncumbentRevoked {
+                revoked_writer_gen: revoked_gen,
+                superseded_by_gen: self.writer_gen,
+            },
+        );
+        (outcome, effects)
+    }
+
+    /// Query the host's authoritative outcome for a given `handoff_id`.
+    pub fn handoff_outcome(&self, handoff_id: Uuid) -> HostHandoffOutcome {
+        self.handoff_outcomes
+            .get(&handoff_id)
+            .cloned()
+            .unwrap_or(HostHandoffOutcome::Unknown)
+    }
+
+    fn record_handoff_outcome(&mut self, handoff_id: Uuid, outcome: HostHandoffOutcome) {
+        if !self.handoff_outcomes.contains_key(&handoff_id) {
+            while self.handoff_outcome_order.len() >= MAX_RETAINED_HANDOFF_OUTCOMES {
+                if let Some(oldest) = self.handoff_outcome_order.pop_front() {
+                    self.handoff_outcomes.remove(&oldest);
+                }
+            }
+            self.handoff_outcome_order.push_back(handoff_id);
+        }
+        self.handoff_outcomes.insert(handoff_id, outcome);
     }
 
     fn handle_prepare_reconnect(
@@ -840,7 +1022,7 @@ impl SessionArbiter {
             principal_id: writer.principal_id.clone(),
             device_label: writer.device_label.clone(),
         };
-        self.grant_or_park_quiescence(caller, Some(prepared_binding_id), false, true, now_ms)
+        self.grant_or_park_quiescence(caller, Some(prepared_binding_id), false, true, None, now_ms)
     }
 
     fn handle_detach(
@@ -944,6 +1126,7 @@ impl SessionArbiter {
         explicit_binding_id: Option<Uuid>,
         is_handoff_commit: bool,
         is_reconnect_promotion: bool,
+        handoff_id: Option<Uuid>,
         now_ms: u64,
     ) -> (ControlOutcome, Vec<ArbiterEffect>) {
         let (writer_id, new_writer_gen, input_stream_id) = if is_reconnect_promotion {
@@ -976,6 +1159,17 @@ impl SessionArbiter {
             } else {
                 self.active_writer = None;
             }
+            if let Some(hid) = handoff_id {
+                self.record_handoff_outcome(
+                    hid,
+                    HostHandoffOutcome::PendingQuiescence {
+                        recipient_binding_id: binding_id,
+                        writer_gen: new_writer_gen,
+                        binding_gen: new_binding_gen,
+                        blocked_since_ms,
+                    },
+                );
+            }
             self.quiesce_state = QuiesceState::Pending(PendingQuiesceGrant {
                 writer_id,
                 writer_gen: new_writer_gen,
@@ -988,6 +1182,7 @@ impl SessionArbiter {
                 blocked_since_ms,
                 is_handoff_commit,
                 is_reconnect_promotion,
+                handoff_id,
             });
             return (
                 ControlOutcome::QuiescencePending {
@@ -1011,6 +1206,16 @@ impl SessionArbiter {
             capability_token,
             now_ms,
         );
+        let confirmed_input_offset = self.written_offset_for(lease.input_stream_id);
+        if let Some(hid) = handoff_id {
+            self.record_handoff_outcome(
+                hid,
+                HostHandoffOutcome::Committed {
+                    lease: lease.clone(),
+                    confirmed_input_offset,
+                },
+            );
+        }
         let outcome = if is_handoff_commit {
             ControlOutcome::HandoffCommitted { lease }
         } else {
@@ -1213,9 +1418,21 @@ impl SessionArbiter {
             grant.capability_token,
             now_ms,
         );
+        let confirmed_input_offset = self.written_offset_for(lease.input_stream_id);
+        if let Some(hid) = grant.handoff_id {
+            self.record_handoff_outcome(
+                hid,
+                HostHandoffOutcome::Committed {
+                    lease: lease.clone(),
+                    confirmed_input_offset,
+                },
+            );
+        }
         Some(ArbiterEffect::QuiescencePromoted {
             lease,
             is_handoff_commit: grant.is_handoff_commit,
+            handoff_id: grant.handoff_id,
+            confirmed_input_offset,
         })
     }
 

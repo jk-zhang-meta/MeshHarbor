@@ -57,7 +57,12 @@ pub struct NativeTerminalAppOption {
 /// Request payload for `cmd_terminal_handoff_create`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateHandoffInput {
-    pub account_epoch: u64,
+    #[serde(default)]
+    pub desktop_auth_epoch: Option<u64>,
+    #[serde(default)]
+    pub account_epoch: Option<u64>,
+    #[serde(default)]
+    pub daemon_account_epoch: Option<u64>,
     pub principal_id: Option<String>,
     pub agent_id: String,
     pub session_id: String,
@@ -68,10 +73,26 @@ pub struct CreateHandoffInput {
 /// Request payload for `cmd_terminal_handoff_launch`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct LaunchHandoffInput {
-    pub account_epoch: u64,
+    #[serde(default)]
+    pub desktop_auth_epoch: Option<u64>,
+    #[serde(default)]
+    pub account_epoch: Option<u64>,
     pub handoff_id: String,
     #[serde(default)]
     pub preferred_app: Option<NativeTerminalApp>,
+}
+
+fn require_handoff_desktop_epoch(
+    desktop_auth_epoch: Option<u64>,
+    account_epoch: Option<u64>,
+) -> Result<u64, String> {
+    match (desktop_auth_epoch, account_epoch) {
+        (Some(a), Some(b)) if a != b => Err(format!(
+            "AccountEpochMismatch: conflicting desktop_auth_epoch ({a}) and account_epoch ({b})"
+        )),
+        (Some(ep), _) | (None, Some(ep)) if ep > 0 => Ok(ep),
+        _ => Err("AccountEpochMismatch: desktop_auth_epoch is required for handoff".to_string()),
+    }
 }
 
 /// Result returned by `cmd_terminal_handoff_launch`.
@@ -99,16 +120,7 @@ pub fn validate_handoff_uuid(raw: &str) -> Result<Uuid, String> {
 }
 
 fn verify_local_epoch(account_epoch: u64) -> Result<(), String> {
-    if crate::commands::is_sign_out_in_progress() {
-        return Err("Sign-out is in progress".to_string());
-    }
-    let current = crate::commands::current_auth_epoch();
-    if account_epoch != current {
-        return Err(format!(
-            "AccountEpochMismatch: active epoch is {current}, got {account_epoch}"
-        ));
-    }
-    Ok(())
+    crate::commands::validate_terminal_auth_epoch(account_epoch)
 }
 
 /// Resolve the `mh` CLI executable path safely (sibling of desktop binary first, else `mh`).
@@ -375,15 +387,26 @@ pub fn cmd_terminal_native_apps() -> Vec<NativeTerminalAppOption> {
 /// Create a local-daemon-tracked `HandoffTransaction` returning a non-authorizing UUID.
 #[tauri::command]
 pub async fn cmd_terminal_handoff_create(input: CreateHandoffInput) -> Result<Value, String> {
-    verify_local_epoch(input.account_epoch)?;
+    let desktop_epoch =
+        require_handoff_desktop_epoch(input.desktop_auth_epoch, input.account_epoch)?;
+    verify_local_epoch(desktop_epoch)?;
     let _ = crate::route_b_bridge::validate_oid(&input.agent_id, "agent_id")?;
     let session_uuid = Uuid::parse_str(input.session_id.trim())
         .map_err(|_| "Invalid session_id UUID".to_string())?;
     let inc_uuid = Uuid::parse_str(input.host_incarnation.trim())
         .map_err(|_| "Invalid host_incarnation UUID".to_string())?;
+    crate::route_b_bridge::ensure_daemon_account_transition_synced("handoff_create").await;
+    verify_local_epoch(desktop_epoch)?;
     let (daemon_epoch, daemon_principal) =
-        crate::terminal_stream::resolve_daemon_account_epoch().await;
-    verify_local_epoch(input.account_epoch)?;
+        crate::terminal_stream::resolve_daemon_account_epoch_strict().await?;
+    verify_local_epoch(desktop_epoch)?;
+    if let Some(expected_daemon) = input.daemon_account_epoch.filter(|&e| e > 0)
+        && expected_daemon != daemon_epoch
+    {
+        return Err(format!(
+            "AccountEpochMismatch: daemon epoch changed from {expected_daemon} to {daemon_epoch}"
+        ));
+    }
 
     let principal = input
         .principal_id
@@ -403,7 +426,8 @@ pub async fn cmd_terminal_handoff_create(input: CreateHandoffInput) -> Result<Va
         "account_epoch": daemon_epoch,
         "principal_id": principal,
     });
-    crate::route_b_bridge::daemon_local_http_strict(
+    crate::route_b_bridge::daemon_local_http_strict_for_epoch(
+        desktop_epoch,
         reqwest::Method::POST,
         "/api/local/session/handoff",
         Some(&payload),
@@ -420,7 +444,9 @@ pub async fn cmd_terminal_handoff_create(input: CreateHandoffInput) -> Result<Va
 pub async fn cmd_terminal_handoff_launch(
     input: LaunchHandoffInput,
 ) -> Result<LaunchHandoffOutput, String> {
-    verify_local_epoch(input.account_epoch)?;
+    let desktop_epoch =
+        require_handoff_desktop_epoch(input.desktop_auth_epoch, input.account_epoch)?;
+    verify_local_epoch(desktop_epoch)?;
     let handoff_uuid = validate_handoff_uuid(&input.handoff_id)?;
     let app = input.preferred_app.unwrap_or(NativeTerminalApp::Auto);
     let mh_path = resolve_mh_cli_path();
@@ -466,7 +492,9 @@ pub async fn cmd_terminal_handoff_status(
 ) -> Result<Value, String> {
     verify_local_epoch(account_epoch)?;
     let handoff_uuid = validate_handoff_uuid(&handoff_id)?;
-    let (daemon_epoch, _) = crate::terminal_stream::resolve_daemon_account_epoch().await;
+    crate::route_b_bridge::ensure_daemon_account_transition_synced("handoff_status").await;
+    verify_local_epoch(account_epoch)?;
+    let (daemon_epoch, _) = crate::terminal_stream::resolve_daemon_account_epoch_strict().await?;
     verify_local_epoch(account_epoch)?;
     let mut query = format!("/api/local/session/handoff/{handoff_uuid}?account_epoch={daemon_epoch}");
     if let Some(p) = principal_id
@@ -477,7 +505,14 @@ pub async fn cmd_terminal_handoff_status(
         query.push_str("&principal_id=");
         query.push_str(p);
     }
-    crate::route_b_bridge::daemon_local_http_strict(reqwest::Method::GET, &query, None, 5).await
+    crate::route_b_bridge::daemon_local_http_strict_for_epoch(
+        account_epoch,
+        reqwest::Method::GET,
+        &query,
+        None,
+        5,
+    )
+    .await
 }
 
 /// Abort a pending/prepared native handoff transaction cleanly (keeps embedded writer).
@@ -489,13 +524,16 @@ pub async fn cmd_terminal_handoff_abort(
 ) -> Result<Value, String> {
     verify_local_epoch(account_epoch)?;
     let handoff_uuid = validate_handoff_uuid(&handoff_id)?;
-    let (daemon_epoch, _) = crate::terminal_stream::resolve_daemon_account_epoch().await;
+    crate::route_b_bridge::ensure_daemon_account_transition_synced("handoff_abort").await;
+    verify_local_epoch(account_epoch)?;
+    let (daemon_epoch, _) = crate::terminal_stream::resolve_daemon_account_epoch_strict().await?;
     verify_local_epoch(account_epoch)?;
     let body = json!({
         "account_epoch": daemon_epoch,
         "reason": reason.unwrap_or_else(|| "desktop_aborted".to_string()),
     });
-    crate::route_b_bridge::daemon_local_http_strict(
+    crate::route_b_bridge::daemon_local_http_strict_for_epoch(
+        account_epoch,
         reqwest::Method::POST,
         &format!("/api/local/session/handoff/{handoff_uuid}/abort"),
         Some(&body),

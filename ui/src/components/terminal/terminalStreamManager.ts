@@ -31,6 +31,14 @@ import {
   type WebTerminalSession,
 } from '@/api/terminal'
 import { IncrementalReplaySanitizer, sanitizeReplayOutput } from './replaySanitizer'
+import {
+  establishSessionE2eeChannel,
+  generateEphemeralE2eeKeypair,
+  isValidUuid,
+  type CipherHandshakePayload,
+  type EphemeralE2eeKeypair,
+  type SessionStreamE2eeChannel,
+} from './sessionE2ee'
 
 export const MHSS_MAGIC = new Uint8Array([0x4d, 0x48, 0x53, 0x53]) // "MHSS"
 export const MHSS_HEADER_LEN = 44
@@ -47,6 +55,15 @@ export const enum StreamFrameKind {
   SnapshotBarrierAck = 9,
   Error = 10,
   Close = 11,
+  CipherHandshake = 12,
+  CipherPayload = 13,
+}
+
+export interface GrantedWriterLease {
+  writerGen: number
+  bindingGen: number
+  bindingId: string
+  confirmedInputOffset: number
 }
 
 export interface DecodedMhssFrame {
@@ -127,6 +144,9 @@ export interface WebPaneState {
   wireAccountEpoch: number | null
   streamId: string
   wireReady: boolean
+  e2eeReady: boolean
+  peerAuthVerified: boolean
+  grantedLease: GrantedWriterLease | null
   outputGeneration: number
   writerGen: number
   bindingGen: number
@@ -150,6 +170,14 @@ interface InternalWebPane {
   state: WebPaneState
   tenantId: string
   session: WebTerminalSession
+  connectLiveWs: boolean
+  peerAuthKey: string | null
+  streamMode: 'attach' | 'watch' | 'replay'
+  e2eeKeypair: EphemeralE2eeKeypair | null
+  e2eeChannel: SessionStreamE2eeChannel | null
+  inboundChain: Promise<void>
+  outboundChain: Promise<void>
+  pendingResize: boolean
   term: Terminal
   fitAddon: FitAddon
   searchAddon: SearchAddon
@@ -238,7 +266,12 @@ export class WebTerminalStreamManager {
   public openOrFocusSession(
     tenantId: string,
     session: WebTerminalSession,
-    opts?: { role?: 'writer' | 'observer'; inSplit?: boolean; connectLiveWs?: boolean },
+    opts?: {
+      role?: 'writer' | 'observer'
+      inSplit?: boolean
+      connectLiveWs?: boolean
+      peerAuthKey?: string | null
+    },
   ): WebPaneState {
     const existing = this.internal.get(session.session_id)
     if (
@@ -248,6 +281,11 @@ export class WebTerminalStreamManager {
       existing.tenantId === tenantId
     ) {
       existing.session = session
+      if (opts?.peerAuthKey !== undefined) {
+        existing.peerAuthKey = opts.peerAuthKey
+      } else if (session.peer_auth_key) {
+        existing.peerAuthKey = session.peer_auth_key
+      }
       if (opts?.role && opts.role !== existing.state.role) {
         existing.state.role = opts.role
         existing.term.options.cursorBlink = opts.role === 'writer'
@@ -318,10 +356,13 @@ export class WebTerminalStreamManager {
       wireAccountEpoch: connectLive ? null : epoch,
       streamId: initialStreamId,
       wireReady: !connectLive,
+      e2eeReady: !connectLive,
+      peerAuthVerified: false,
+      grantedLease: null,
       outputGeneration: 1,
       writerGen: session.writer_gen ?? 0,
-      bindingGen: Math.max(1, (session.writer_gen ?? 0) * 2),
-      bindingId: `web-${session.short_id || session.session_id.slice(0, 8)}-${session.writer_gen ?? 0}`,
+      bindingGen: 0,
+      bindingId: '',
       cols,
       rows,
       resizeSeq: 0,
@@ -347,6 +388,14 @@ export class WebTerminalStreamManager {
       state: paneState,
       tenantId,
       session,
+      connectLiveWs: connectLive,
+      peerAuthKey: opts?.peerAuthKey ?? session.peer_auth_key ?? null,
+      streamMode: role === 'writer' ? 'attach' : 'watch',
+      e2eeKeypair: null,
+      e2eeChannel: null,
+      inboundChain: Promise.resolve(),
+      outboundChain: Promise.resolve(),
+      pendingResize: false,
       term,
       fitAddon,
       searchAddon,
@@ -423,7 +472,10 @@ export class WebTerminalStreamManager {
 
   /**
    * Apply a server-acknowledged control transition (`handoff`, `steal`, `watch`, `attach`)
-   * to a live pane and rebind WSS in the matching stream mode (Board C P1 #24).
+   * to a live pane and ALWAYS rebind/reconnect the active socket whenever the active
+   * socket does not already hold the exact authoritative `(writer_gen, binding_gen, binding_id)`
+   * lease — NEVER skipping rebinding merely because the displayed role badge was already
+   * `'writer'` (Board C P1 #7 / #24).
    */
   public applyServerControlTransition(
     tenantId: string,
@@ -434,20 +486,72 @@ export class WebTerminalStreamManager {
     if (!entry || entry.disposed) return
     const nextRole: 'writer' | 'observer' =
       result.role === 'observer' || result.status === 'watching' ? 'observer' : 'writer'
-    const roleChanged = entry.state.role !== nextRole
+    const nextStreamMode: 'attach' | 'watch' = nextRole === 'writer' ? 'attach' : 'watch'
+    const targetWriterGen = typeof result.writer_gen === 'number' ? result.writer_gen : null
+    const targetBindingGen = typeof result.binding_gen === 'number' ? result.binding_gen : null
+    const targetBindingId =
+      typeof result.binding_id === 'string' && isValidUuid(result.binding_id.trim())
+        ? result.binding_id.trim()
+        : null
+
+    const prevLease = entry.state.grantedLease
+    const prevMode = entry.streamMode
+
     entry.state.role = nextRole
+    entry.streamMode = nextStreamMode
     entry.term.options.cursorBlink = nextRole === 'writer'
-    if (typeof result.writer_gen === 'number') {
-      entry.state.writerGen = result.writer_gen
+    if (targetWriterGen !== null) {
+      entry.state.writerGen = targetWriterGen
     }
-    if (typeof result.binding_gen === 'number') {
-      entry.state.bindingGen = result.binding_gen
+    if (targetBindingGen !== null) {
+      entry.state.bindingGen = targetBindingGen
     }
-    if (typeof result.binding_id === 'string' && result.binding_id.trim()) {
-      entry.state.bindingId = result.binding_id.trim()
+    if (targetBindingId !== null) {
+      entry.state.bindingId = targetBindingId
     }
-    if (roleChanged && entry.ws) {
+
+    if (nextRole === 'observer') {
+      entry.state.grantedLease = null
+      entry.state.bindingGen = 0
+      entry.state.bindingId = ''
+      if ((entry.ws || entry.connectLiveWs) && (prevMode !== 'watch' || prevLease !== null)) {
+        this.reconnectWebSocket(entry, tenantId, session)
+      }
+      return
+    }
+
+    const activeSocketHoldsExactLease = Boolean(
+      entry.ws &&
+        entry.ws.readyState === WebSocket.OPEN &&
+        entry.state.wireReady &&
+        entry.state.e2eeReady &&
+        prevMode === 'attach' &&
+        prevLease !== null &&
+        isValidUuid(prevLease.bindingId) &&
+        (targetWriterGen === null || prevLease.writerGen === targetWriterGen) &&
+        (targetBindingGen === null || prevLease.bindingGen === targetBindingGen) &&
+        (targetBindingId === null || prevLease.bindingId === targetBindingId),
+    )
+
+    if (activeSocketHoldsExactLease) {
+      return
+    }
+
+    if (entry.ws || entry.connectLiveWs) {
+      // Clear any stale lease until the rebound socket receives an authoritative LeaseGrant!
+      entry.state.grantedLease = null
       this.reconnectWebSocket(entry, tenantId, session)
+      return
+    }
+
+    // Non-live / offline test mode: install authoritative lease directly when a valid UUID was returned.
+    if (targetBindingId !== null) {
+      entry.state.grantedLease = {
+        writerGen: targetWriterGen ?? entry.state.writerGen,
+        bindingGen: targetBindingGen ?? Math.max(1, entry.state.bindingGen),
+        bindingId: targetBindingId,
+        confirmedInputOffset: 0,
+      }
     }
   }
 
@@ -468,7 +572,14 @@ export class WebTerminalStreamManager {
       /* ignore */
     }
     entry.ws = null
+    entry.e2eeKeypair = null
+    entry.e2eeChannel = null
+    entry.inboundChain = Promise.resolve()
+    entry.outboundChain = Promise.resolve()
     entry.state.wireReady = false
+    entry.state.e2eeReady = false
+    entry.state.peerAuthVerified = false
+    entry.state.grantedLease = null
     entry.state.wireAccountEpoch = null
     entry.state.streamId = ''
     entry.state.connected = false
@@ -490,15 +601,19 @@ export class WebTerminalStreamManager {
       return
     }
     const localEpochAtConnect = this.reactiveState.accountEpoch
+    const mode: 'attach' | 'watch' = entry.state.role === 'writer' ? 'attach' : 'watch'
+    entry.streamMode = mode
     entry.state.connectionState = 'connecting'
     entry.state.lastError = null
     entry.state.wireReady = false
+    entry.state.e2eeReady = false
+    entry.state.peerAuthVerified = false
+    entry.state.grantedLease = null
+    entry.e2eeKeypair = null
+    entry.e2eeChannel = null
+
     try {
-      const wsUrl = buildSessionStreamWsUrl(
-        tenantId,
-        session.session_id,
-        entry.state.role === 'writer' ? 'attach' : 'watch',
-      )
+      const wsUrl = buildSessionStreamWsUrl(tenantId, session.session_id, mode)
       const ws = new WebSocket(wsUrl)
       ws.binaryType = 'arraybuffer'
       entry.ws = ws
@@ -512,87 +627,18 @@ export class WebTerminalStreamManager {
         ) {
           return
         }
-        const decoded = decodeMhssFrame(new Uint8Array(ev.data))
-        if (!decoded) return
-        const frameEpoch = Number(decoded.accountEpoch)
-        const frameStreamId = bytesToUuid(decoded.streamIdBytes)
-        const frameGen = Number(decoded.outputGeneration)
-
-        // Board C P1 #13: negotiate authoritative wire `(wireAccountEpoch, streamId, outputGeneration)`
-        // strictly from server's `Ready` frame and flush queued input/resize immediately!
-        if (decoded.kind === StreamFrameKind.Ready) {
-          entry.state.wireAccountEpoch = frameEpoch
-          entry.state.streamId = frameStreamId
-          entry.state.outputGeneration = Math.max(1, frameGen)
-          entry.state.wireReady = true
-          entry.state.connected = true
-          entry.state.reconnecting = false
-          entry.state.connectionState = 'ready'
-          entry.state.lastError = null
-          this.flushPendingInput(entry)
-          this.sendWriterResizeFrame(entry)
-          return
-        }
-
-        if (decoded.kind === StreamFrameKind.Error) {
-          const msg = new TextDecoder('utf-8', { fatal: false }).decode(decoded.payload).trim()
-          entry.state.connectionState = 'failed'
-          entry.state.connected = false
-          entry.state.lastError = msg || 'Session stream error'
-          return
-        }
-
-        if (decoded.kind === StreamFrameKind.Close) {
-          const msg = new TextDecoder('utf-8', { fatal: false }).decode(decoded.payload).trim()
-          entry.state.connected = false
-          entry.state.wireReady = false
-          entry.state.connectionState = 'disconnected'
-          if (msg) entry.state.lastError = msg
-          return
-        }
-
-        if (!entry.state.wireReady) {
-          entry.state.droppedStaleFrames += 1
-          return
-        }
-
-        if (decoded.kind === StreamFrameKind.Output && decoded.payload.byteLength >= 8) {
-          const dv = new DataView(
-            decoded.payload.buffer,
-            decoded.payload.byteOffset,
-            decoded.payload.byteLength,
-          )
-          const startOffset = Number(dv.getBigUint64(0, false))
-          this.ingestOutputChunk(
-            entry.state.sessionId,
-            frameEpoch,
-            frameStreamId,
-            frameGen,
-            startOffset,
-            decoded.payload.subarray(8),
-          )
-        } else if (decoded.kind === StreamFrameKind.SnapshotBarrier) {
-          try {
-            const jsonDecoder = new TextDecoder('utf-8', { fatal: false })
-            const parsed = JSON.parse(jsonDecoder.decode(decoded.payload)) as {
-              barrier_seq: number
-              at_offset: number
-              cols: number
-              rows: number
-              state_b64: string
-              parser_carry_b64?: string
-            }
-            this.installSnapshotBarrier(
-              entry.state.sessionId,
-              frameEpoch,
-              frameStreamId,
-              frameGen,
-              parsed,
-            )
-          } catch {
-            /* ignore malformed barrier */
+        const rawBytes = new Uint8Array(ev.data)
+        // Serialize inbound async WebCrypto handshake & AEAD decryption strictly in arrival order!
+        entry.inboundChain = entry.inboundChain.then(async () => {
+          if (
+            entry.disposed ||
+            entry.ws !== ws ||
+            localEpochAtConnect !== this.reactiveState.accountEpoch
+          ) {
+            return
           }
-        }
+          await this.handleOuterWsBinaryFrame(entry, ws, rawBytes)
+        })
       }
 
       ws.onerror = () => {
@@ -606,6 +652,8 @@ export class WebTerminalStreamManager {
         if (entry.disposed || entry.ws !== ws) return
         entry.state.connected = false
         entry.state.wireReady = false
+        entry.state.e2eeReady = false
+        entry.state.grantedLease = null
         if (entry.state.connectionState !== 'failed') {
           entry.state.connectionState = ev.wasClean ? 'disconnected' : 'failed'
           if (!ev.wasClean && !entry.state.lastError) {
@@ -620,10 +668,374 @@ export class WebTerminalStreamManager {
     }
   }
 
+  private async handleOuterWsBinaryFrame(
+    entry: InternalWebPane,
+    ws: WebSocket,
+    rawBytes: Uint8Array,
+  ): Promise<void> {
+    const decoded = decodeMhssFrame(rawBytes)
+    if (!decoded) return
+    const frameEpoch = Number(decoded.accountEpoch)
+    const frameStreamId = bytesToUuid(decoded.streamIdBytes)
+    const frameGen = Number(decoded.outputGeneration)
+
+    // 1. Outer Ready: learn authoritative (wireAccountEpoch, streamId) and immediately
+    //    initiate browser ephemeral P-256 ECDH CipherHandshake!
+    if (decoded.kind === StreamFrameKind.Ready) {
+      entry.state.wireAccountEpoch = frameEpoch
+      entry.state.streamId = frameStreamId
+      entry.state.outputGeneration = Math.max(1, frameGen)
+      entry.state.wireReady = true
+      entry.state.e2eeReady = false
+      entry.state.connectionState = 'connecting'
+      entry.state.lastError = null
+      try {
+        const keypair = await generateEphemeralE2eeKeypair()
+        if (entry.disposed || entry.ws !== ws) return
+        entry.e2eeKeypair = keypair
+        const clientHello: CipherHandshakePayload = {
+          role: 'client',
+          pub_key_b64: keypair.pubKeyB64,
+          nonce_b64: keypair.nonceB64,
+        }
+        const helloFrame = encodeMhssFrame(
+          StreamFrameKind.CipherHandshake,
+          frameEpoch,
+          frameStreamId,
+          0,
+          this.encoder.encode(JSON.stringify(clientHello)),
+        )
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(helloFrame)
+        }
+      } catch (err) {
+        this.failClosedStream(
+          entry,
+          ws,
+          err instanceof Error ? err.message : 'Failed to initialize browser WebCrypto E2EE handshake',
+        )
+      }
+      return
+    }
+
+    // 2. Outer transport Error / Close
+    if (decoded.kind === StreamFrameKind.Error) {
+      const msg = new TextDecoder('utf-8', { fatal: false }).decode(decoded.payload).trim()
+      entry.state.connectionState = 'failed'
+      entry.state.connected = false
+      entry.state.lastError = msg || 'Session stream error'
+      return
+    }
+
+    if (decoded.kind === StreamFrameKind.Close) {
+      const msg = new TextDecoder('utf-8', { fatal: false }).decode(decoded.payload).trim()
+      entry.state.connected = false
+      entry.state.wireReady = false
+      entry.state.e2eeReady = false
+      entry.state.grantedLease = null
+      entry.state.connectionState = 'disconnected'
+      if (msg) entry.state.lastError = msg
+      return
+    }
+
+    if (!entry.state.wireReady || frameStreamId !== entry.state.streamId) {
+      entry.state.droppedStaleFrames += 1
+      return
+    }
+
+    // 3. Outer CipherHandshake from Agent -> establish bidirectional AES-256-GCM keys!
+    if (decoded.kind === StreamFrameKind.CipherHandshake) {
+      if (!entry.e2eeKeypair || entry.e2eeChannel) {
+        this.failClosedStream(entry, ws, 'Unexpected or duplicate CipherHandshake frame')
+        return
+      }
+      try {
+        const parsed = JSON.parse(
+          new TextDecoder('utf-8', { fatal: false }).decode(decoded.payload),
+        ) as CipherHandshakePayload
+        const channel = await establishSessionE2eeChannel({
+          clientKeypair: entry.e2eeKeypair,
+          agentHandshake: parsed,
+          streamId: entry.state.streamId,
+          sessionId: entry.state.sessionId,
+          mode: entry.streamMode,
+          peerAuthKey: entry.peerAuthKey,
+        })
+        if (entry.disposed || entry.ws !== ws) return
+        entry.e2eeChannel = channel
+        entry.state.e2eeReady = true
+        entry.state.peerAuthVerified = channel.peerAuthVerified
+        entry.state.connected = true
+        entry.state.reconnecting = false
+        entry.state.connectionState = 'ready'
+        entry.state.lastError = null
+        this.flushPendingInput(entry)
+        if (entry.pendingResize || entry.state.grantedLease) {
+          this.sendWriterResizeFrame(entry)
+        }
+      } catch (err) {
+        this.failClosedStream(
+          entry,
+          ws,
+          err instanceof Error ? err.message : 'E2EE CipherHandshake verification failed',
+        )
+      }
+      return
+    }
+
+    // 4. Outer CipherPayload -> decrypt with key_s2c (enforcing dir=2 & strict monotonic seq)
+    //    and dispatch inner SessionStreamFrame!
+    if (decoded.kind === StreamFrameKind.CipherPayload) {
+      if (!entry.e2eeChannel || !entry.state.e2eeReady) {
+        this.failClosedStream(entry, ws, 'Received CipherPayload before E2EE handshake completed')
+        return
+      }
+      try {
+        const { plaintext } = await entry.e2eeChannel.decryptAgentPayload(decoded.payload)
+        if (entry.disposed || entry.ws !== ws) return
+        const inner = decodeMhssFrame(plaintext)
+        if (!inner) {
+          this.failClosedStream(entry, ws, 'Malformed inner MHSS frame inside CipherPayload')
+          return
+        }
+        this.dispatchDecryptedInnerFrame(entry, ws, inner)
+      } catch (err) {
+        this.failClosedStream(
+          entry,
+          ws,
+          err instanceof Error ? err.message : 'E2EE CipherPayload authentication failed',
+        )
+      }
+      return
+    }
+
+    // Never accept unencrypted Output / SnapshotBarrier / Control frames over WSS!
+    entry.state.droppedStaleFrames += 1
+  }
+
+  private dispatchDecryptedInnerFrame(
+    entry: InternalWebPane,
+    ws: WebSocket,
+    inner: DecodedMhssFrame,
+  ): void {
+    const innerEpoch = Number(inner.accountEpoch)
+    const innerStreamId = bytesToUuid(inner.streamIdBytes)
+    const innerGen = Number(inner.outputGeneration)
+
+    if (inner.kind === StreamFrameKind.Output && inner.payload.byteLength >= 8) {
+      const dv = new DataView(inner.payload.buffer, inner.payload.byteOffset, inner.payload.byteLength)
+      const startOffset = Number(dv.getBigUint64(0, false))
+      this.ingestOutputChunk(
+        entry.state.sessionId,
+        innerEpoch,
+        innerStreamId,
+        innerGen,
+        startOffset,
+        inner.payload.subarray(8),
+      )
+      return
+    }
+
+    if (inner.kind === StreamFrameKind.SnapshotBarrier) {
+      try {
+        const parsed = JSON.parse(
+          new TextDecoder('utf-8', { fatal: false }).decode(inner.payload),
+        ) as {
+          barrier_seq: number
+          at_offset: number
+          cols: number
+          rows: number
+          state_b64: string
+          parser_carry_b64?: string
+        }
+        this.installSnapshotBarrier(
+          entry.state.sessionId,
+          innerEpoch,
+          innerStreamId,
+          innerGen,
+          parsed,
+        )
+      } catch {
+        /* ignore malformed barrier */
+      }
+      return
+    }
+
+    if (inner.kind === StreamFrameKind.InputAck && inner.payload.byteLength === 16) {
+      const dv = new DataView(inner.payload.buffer, inner.payload.byteOffset, inner.payload.byteLength)
+      const writtenOffset = Number(dv.getBigUint64(0, false))
+      const ptyCommitMs = dv.getUint32(8, false) / 100
+      const localSchedMs = dv.getUint32(12, false) / 100
+      if (entry.state.grantedLease) {
+        entry.state.grantedLease.confirmedInputOffset = Math.max(
+          entry.state.grantedLease.confirmedInputOffset,
+          writtenOffset,
+        )
+      }
+      if (entry.session.latency) {
+        entry.session.latency.pty_commit_ms = ptyCommitMs
+        entry.session.latency.local_sched_ms = localSchedMs
+      }
+      return
+    }
+
+    if (inner.kind === StreamFrameKind.Control) {
+      try {
+        const ctrl = JSON.parse(
+          new TextDecoder('utf-8', { fatal: false }).decode(inner.payload),
+        ) as Record<string, unknown>
+        if (ctrl.op === 'lease_grant') {
+          const writerGen = typeof ctrl.writer_gen === 'number' ? ctrl.writer_gen : null
+          const bindingGen = typeof ctrl.binding_gen === 'number' ? ctrl.binding_gen : null
+          const bindingId = typeof ctrl.binding_id === 'string' ? ctrl.binding_id.trim() : ''
+          const confirmedOffset =
+            typeof ctrl.confirmed_input_offset === 'number' ? ctrl.confirmed_input_offset : 0
+          if (writerGen !== null && bindingGen !== null && isValidUuid(bindingId)) {
+            const lease: GrantedWriterLease = {
+              writerGen,
+              bindingGen,
+              bindingId,
+              confirmedInputOffset: confirmedOffset,
+            }
+            entry.state.grantedLease = lease
+            entry.state.writerGen = lease.writerGen
+            entry.state.bindingGen = lease.bindingGen
+            entry.state.bindingId = lease.bindingId
+            entry.state.role = 'writer'
+            entry.term.options.cursorBlink = true
+            this.flushPendingInput(entry)
+            if (entry.pendingResize) {
+              this.sendWriterResizeFrame(entry)
+            }
+          }
+        } else if (ctrl.op === 'latency_telemetry' && entry.session.latency) {
+          if (typeof ctrl.local_sched_ms === 'number') {
+            entry.session.latency.local_sched_ms = ctrl.local_sched_ms
+          }
+          if (typeof ctrl.transport_rtt_ms === 'number') {
+            entry.session.latency.transport_rtt_ms = ctrl.transport_rtt_ms
+          }
+          if (typeof ctrl.pty_commit_ms === 'number') {
+            entry.session.latency.pty_commit_ms = ctrl.pty_commit_ms
+          }
+        }
+      } catch {
+        /* ignore malformed control payload */
+      }
+      return
+    }
+
+    if (inner.kind === StreamFrameKind.Error) {
+      const msg = new TextDecoder('utf-8', { fatal: false }).decode(inner.payload).trim()
+      entry.state.connectionState = 'failed'
+      entry.state.connected = false
+      entry.state.lastError = msg || 'Session stream error'
+      return
+    }
+
+    if (inner.kind === StreamFrameKind.Close) {
+      const msg = new TextDecoder('utf-8', { fatal: false }).decode(inner.payload).trim()
+      entry.state.connected = false
+      entry.state.wireReady = false
+      entry.state.e2eeReady = false
+      entry.state.grantedLease = null
+      entry.state.connectionState = 'disconnected'
+      if (msg) entry.state.lastError = msg
+      try {
+        ws.close()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private failClosedStream(entry: InternalWebPane, ws: WebSocket, reason: string): void {
+    entry.state.connected = false
+    entry.state.wireReady = false
+    entry.state.e2eeReady = false
+    entry.state.grantedLease = null
+    entry.e2eeChannel = null
+    entry.e2eeKeypair = null
+    entry.state.connectionState = 'failed'
+    entry.state.lastError = reason
+    try {
+      ws.close()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Encrypt an inner `SessionStreamFrame` (`Input` / `Control` / `SnapshotBarrierAck`)
+   * with `key_c2s` and transmit strictly inside outer `CipherPayload(dir=1, seq, ct)`.
+   * Serialized on `entry.outboundChain` so `seq` order is strictly monotonic.
+   */
+  private sendEncryptedInnerFrame(
+    entry: InternalWebPane,
+    innerKind: StreamFrameKind,
+    wireAccountEpoch: number,
+    streamId: string,
+    outputGeneration: number,
+    innerPayload: Uint8Array,
+  ): void {
+    const ws = entry.ws
+    const channel = entry.e2eeChannel
+    if (
+      entry.disposed ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN ||
+      !entry.state.wireReady ||
+      !entry.state.e2eeReady ||
+      !channel ||
+      !streamId
+    ) {
+      return
+    }
+    const innerWire = encodeMhssFrame(
+      innerKind,
+      wireAccountEpoch,
+      streamId,
+      outputGeneration,
+      innerPayload,
+    )
+    entry.outboundChain = entry.outboundChain.then(async () => {
+      if (
+        entry.disposed ||
+        entry.ws !== ws ||
+        entry.e2eeChannel !== channel ||
+        ws.readyState !== WebSocket.OPEN
+      ) {
+        return
+      }
+      try {
+        const { payload: cipherBody } = await channel.encryptClientFrame(innerWire)
+        if (entry.disposed || entry.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+          return
+        }
+        const outerWire = encodeMhssFrame(
+          StreamFrameKind.CipherPayload,
+          wireAccountEpoch,
+          streamId,
+          0,
+          cipherBody,
+        )
+        ws.send(outerWire)
+      } catch (err) {
+        this.failClosedStream(
+          entry,
+          ws,
+          err instanceof Error ? err.message : 'E2EE outbound encryption failed',
+        )
+      }
+    })
+  }
+
   private flushPendingInput(entry: InternalWebPane): void {
     if (
       entry.disposed ||
       !entry.state.wireReady ||
+      !entry.state.e2eeReady ||
+      !entry.e2eeChannel ||
       entry.state.wireAccountEpoch === null ||
       !entry.state.streamId ||
       !entry.ws ||
@@ -633,14 +1045,14 @@ export class WebTerminalStreamManager {
     }
     const queued = entry.pendingInputQueue.splice(0)
     for (const chunk of queued) {
-      const frame = encodeMhssFrame(
+      this.sendEncryptedInnerFrame(
+        entry,
         StreamFrameKind.Input,
         entry.state.wireAccountEpoch,
         entry.state.streamId,
         entry.state.outputGeneration,
         chunk,
       )
-      entry.ws.send(frame)
     }
   }
 
@@ -650,21 +1062,27 @@ export class WebTerminalStreamManager {
       entry.ws &&
       entry.ws.readyState === WebSocket.OPEN &&
       entry.state.wireReady &&
+      entry.state.e2eeReady &&
+      entry.e2eeChannel &&
       entry.state.wireAccountEpoch !== null &&
       entry.state.streamId
     ) {
-      const frame = encodeMhssFrame(
+      this.sendEncryptedInnerFrame(
+        entry,
         StreamFrameKind.Input,
         entry.state.wireAccountEpoch,
         entry.state.streamId,
         entry.state.outputGeneration,
         bytes,
       )
-      entry.ws.send(frame)
       return
     }
-    // Board C P1 #13: queue input safely until server `Ready` negotiates wire streamId!
-    if (entry.ws && !entry.state.wireReady && entry.pendingInputQueue.length < MAX_PENDING_INPUT_CHUNKS) {
+    // NEVER send plaintext Input over WSS! Buffer safely until Ready + E2EE handshake complete.
+    if (
+      (entry.ws || entry.connectLiveWs) &&
+      (!entry.state.wireReady || !entry.state.e2eeReady) &&
+      entry.pendingInputQueue.length < MAX_PENDING_INPUT_CHUNKS
+    ) {
       entry.pendingInputQueue.push(bytes)
     }
   }
@@ -692,37 +1110,46 @@ export class WebTerminalStreamManager {
   }
 
   private sendWriterResizeFrame(entry: InternalWebPane): void {
-    // Board C P2 #9: send authorized remote PTY Resize control frame with monotonic resize_seq!
+    // Board C P2 #2 / #9: NEVER fabricate a `web-...` binding ID!
+    // Emit Resize ONLY inside E2EE CipherPayload using the authoritative
+    // agent/server-granted UUID `binding_id` from `grantedLease`!
+    if (entry.disposed || entry.state.role !== 'writer') {
+      return
+    }
+    const lease = entry.state.grantedLease
     if (
-      entry.disposed ||
-      entry.state.role !== 'writer' ||
       !entry.ws ||
       entry.ws.readyState !== WebSocket.OPEN ||
       !entry.state.wireReady ||
+      !entry.state.e2eeReady ||
+      !entry.e2eeChannel ||
       entry.state.wireAccountEpoch === null ||
-      !entry.state.streamId
+      !entry.state.streamId ||
+      !lease ||
+      !isValidUuid(lease.bindingId)
     ) {
+      entry.pendingResize = true
       return
     }
+    entry.pendingResize = false
     const payload = this.encoder.encode(
       JSON.stringify({
         op: 'resize',
-        writer_gen: entry.state.writerGen,
-        binding_gen: entry.state.bindingGen,
-        binding_id: entry.state.bindingId,
+        writer_gen: lease.writerGen,
+        binding_gen: lease.bindingGen,
+        binding_id: lease.bindingId,
         resize_seq: entry.state.resizeSeq,
         cols: entry.state.cols,
         rows: entry.state.rows,
       }),
     )
-    entry.ws.send(
-      encodeMhssFrame(
-        StreamFrameKind.Control,
-        entry.state.wireAccountEpoch,
-        entry.state.streamId,
-        entry.state.outputGeneration,
-        payload,
-      ),
+    this.sendEncryptedInnerFrame(
+      entry,
+      StreamFrameKind.Control,
+      entry.state.wireAccountEpoch,
+      entry.state.streamId,
+      entry.state.outputGeneration,
+      payload,
     )
   }
 
@@ -848,17 +1275,16 @@ export class WebTerminalStreamManager {
         return
       }
       entry.state.barrierPending = false
-      if (entry.ws && entry.ws.readyState === WebSocket.OPEN && entry.state.wireReady) {
+      if (entry.ws && entry.ws.readyState === WebSocket.OPEN && entry.state.wireReady && entry.state.e2eeReady) {
         const ackPayload = new Uint8Array(8)
         new DataView(ackPayload.buffer).setBigUint64(0, BigInt(barrier.barrier_seq), false)
-        entry.ws.send(
-          encodeMhssFrame(
-            StreamFrameKind.SnapshotBarrierAck,
-            wireAccountEpoch,
-            streamId,
-            outputGeneration,
-            ackPayload,
-          ),
+        this.sendEncryptedInnerFrame(
+          entry,
+          StreamFrameKind.SnapshotBarrierAck,
+          wireAccountEpoch,
+          streamId,
+          outputGeneration,
+          ackPayload,
         )
       }
       const queued = entry.postBarrierQueue.splice(0)
@@ -1025,6 +1451,9 @@ export class WebTerminalStreamManager {
     entry.disposed = true
     entry.pendingInputQueue = []
     entry.postBarrierQueue = []
+    entry.e2eeKeypair = null
+    entry.e2eeChannel = null
+    entry.state.grantedLease = null
     entry.sanitizer.reset()
     this.disposeWebgl(entry)
     try {

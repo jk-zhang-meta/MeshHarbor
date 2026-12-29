@@ -1346,6 +1346,26 @@ impl AgentDao {
         row_to_agent(&row)
     }
 
+    /// Tombstone-aware device lookup within a tenant (includes soft-deleted rows).
+    /// Returns `Ok(None)` when the row does not exist in `tenant_id` (e.g. purged
+    /// or cross-tenant) and `Err(_)` on DB failure so authorization callers can
+    /// fail closed deterministically.
+    pub async fn find_in_tenant_including_deleted(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+    ) -> DaoResult<Option<Agent>> {
+        let sql =
+            format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE id = $1 AND tenant_id = $2");
+        let row = sqlx::query(&sql)
+            .bind(agent_id)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_agent).transpose()
+    }
+
     /// Projected twin of [`Self::find_any_in_tenant`] for periodic admission
     /// watchdogs that only need revocation/owner facts (~140 B instead of
     /// decoding the full ~5.3 KB `Agent`). Returns tombstones too so deleted

@@ -67,6 +67,7 @@
       :snippets="snippets"
       @run-job="handleRunJob"
       @rerun-job="handleRerunJob"
+      @select-job="handleSelectJob"
     />
 
     <TerminalReplayStudio
@@ -86,12 +87,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
+  applyExecSseEventToJob,
   controlDirectorySession,
   createFleetExecJob,
   decodeBase64ToBytes,
-  decodeBase64Utf8,
   deleteDirectorySession,
   exportDirectoryRecording,
+  getFleetExecJob,
+  isExecRunTerminal,
   listDirectorySessions,
   listFleetExecJobs,
   listFleetSnippets,
@@ -100,12 +103,12 @@ import {
   searchDirectorySessions,
   streamFleetExecJobOutput,
   type WebExecJob,
-  type WebExecRunStatus,
   type WebExecSnippet,
   type WebSnippetMode,
   type WebTerminalSession,
   type WebTwoTierSearchResponse,
 } from '@/api/terminal'
+import { useAgentStore } from '@/stores/agents'
 import { usePlatformStore } from '@/stores/platform'
 import { webTerminalStreamManager } from '@/components/terminal/terminalStreamManager'
 import TerminalSessionsTab from '@/components/terminal/TerminalSessionsTab.vue'
@@ -115,6 +118,7 @@ import TerminalReplayStudio from '@/components/terminal/TerminalReplayStudio.vue
 const route = useRoute()
 const { t } = useI18n()
 const platformStore = usePlatformStore()
+const agentsStore = useAgentStore()
 
 const tenantId = computed(() => String(route.params.tenantId || 'default'))
 const activeTab = ref<'sessions' | 'exec' | 'recordings'>('sessions')
@@ -127,6 +131,46 @@ const bannerTone = ref<'info' | 'warning' | 'error'>('info')
 
 let loadSeq = 0
 let activeSseAbort: AbortController | null = null
+let activeStreamJobId: string | null = null
+const hydratedJobIds = new Set<string>()
+
+function resolvePeerAuthKey(agentId: string, fallbackKey?: string | null): string | null {
+  if (fallbackKey && fallbackKey.trim()) return fallbackKey.trim()
+  const agent = agentsStore.agents.find((a) => a.id === agentId)
+  return agent?.peer_auth_key ?? null
+}
+
+function buildPeerAuthKeyMap(): Record<string, string | null> {
+  const out: Record<string, string | null> = {}
+  for (const a of agentsStore.agents) {
+    if (a.peer_auth_key) out[a.id] = a.peer_auth_key
+  }
+  for (const s of sessions.value) {
+    if (s.peer_auth_key && !out[s.agent_id]) out[s.agent_id] = s.peer_auth_key
+  }
+  return out
+}
+
+function mergeJobPreservingChunks(incoming: WebExecJob, prior?: WebExecJob): WebExecJob {
+  if (!prior) return incoming
+  const byAttempt = new Map(prior.runs.map((r) => [r.attempt_id, r.chunks]))
+  const byAgent = new Map(prior.runs.map((r) => [r.agent_id, r.chunks]))
+  return {
+    ...incoming,
+    runs: incoming.runs.map((r) => {
+      const existing = byAttempt.get(r.attempt_id) ?? byAgent.get(r.agent_id) ?? []
+      if (existing.length === 0) return r
+      const combined = [...existing]
+      for (const c of r.chunks) {
+        if (!combined.some((x) => x.stream === c.stream && x.stream_offset === c.stream_offset)) {
+          combined.push(c)
+        }
+      }
+      combined.sort((a, b) => a.stream_offset - b.stream_offset || a.ts_ms - b.ts_ms)
+      return { ...r, chunks: combined }
+    }),
+  }
+}
 
 const liveCount = computed(() => sessions.value.filter((s) => s.process_state === 'running').length)
 
@@ -151,12 +195,14 @@ function stopExecSseStream() {
     activeSseAbort.abort()
     activeSseAbort = null
   }
+  activeStreamJobId = null
 }
 
 function subscribeExecJobStream(jobId: string, fence: { epoch: number; streamEpoch: number; tenant: string }) {
   stopExecSseStream()
   const ac = new AbortController()
   activeSseAbort = ac
+  activeStreamJobId = jobId
   void streamFleetExecJobOutput(
     fence.tenant,
     jobId,
@@ -165,34 +211,81 @@ function subscribeExecJobStream(jobId: string, fence: { epoch: number; streamEpo
         ac.abort()
         return
       }
-      const targetJob = jobs.value.find((j) => j.job_id === jobId)
-      if (!targetJob) return
-      if (ev.event === 'output_chunk' && ev.attempt_id) {
-        const run = targetJob.runs.find((r) => r.attempt_id === ev.attempt_id)
-        if (!run) return
-        const stream: 'stdout' | 'stderr' = ev.stream === 'stderr' ? 'stderr' : 'stdout'
-        const offset = typeof ev.stream_offset === 'number' ? ev.stream_offset : run.chunks.length
-        if (run.chunks.some((c) => c.stream === stream && c.stream_offset === offset)) return
-        const text = ev.data_b64 ? decodeBase64Utf8(ev.data_b64) : (ev.text ?? '')
-        if (!text) return
-        run.chunks.push({
-          stream,
-          stream_offset: offset,
-          ts_ms: ev.ts_ms ?? Date.now(),
-          text,
-        })
-      } else if (ev.event === 'run_status' && ev.attempt_id) {
-        const run = targetJob.runs.find((r) => r.attempt_id === ev.attempt_id)
-        if (run) {
-          if (ev.status) run.status = ev.status as WebExecRunStatus
-          if (ev.exit_code !== undefined) run.exit_code = ev.exit_code
-        }
+      const idx = jobs.value.findIndex((j) => j.job_id === jobId)
+      if (idx < 0) return
+      const updated = applyExecSseEventToJob(jobs.value[idx]!, ev)
+      const nextJobs = [...jobs.value]
+      nextJobs[idx] = updated
+      jobs.value = nextJobs
+      hydratedJobIds.add(jobId)
+
+      // Board C P1 #12: if job_finished arrives while any run is still non-terminal,
+      // reconcile authoritative run statuses from GET /exec/jobs/{id} without losing output!
+      if (
+        ev.event.trim().toLowerCase() === 'job_finished' &&
+        updated.runs.some((r) => !isExecRunTerminal(r.status))
+      ) {
+        void getFleetExecJob(fence.tenant, jobId)
+          .then((fresh) => {
+            if (!isFenceCurrent(fence)) return
+            const curIdx = jobs.value.findIndex((j) => j.job_id === jobId)
+            if (curIdx < 0) return
+            const reconciled = mergeJobPreservingChunks(fresh, jobs.value[curIdx])
+            const copy = [...jobs.value]
+            copy[curIdx] = reconciled
+            jobs.value = copy
+          })
+          .catch(() => {
+            /* keep SSE state if reconciliation request fails */
+          })
       }
     },
     ac.signal,
-  ).catch(() => {
-    /* SSE stream ended or unavailable */
-  })
+  )
+    .catch(() => {
+      /* SSE stream ended or unavailable */
+    })
+    .finally(() => {
+      if (activeSseAbort === ac) {
+        activeSseAbort = null
+        activeStreamJobId = null
+      }
+    })
+}
+
+/**
+ * Board C P1 #4: whenever ANY historical or active job is selected (including
+ * immediately after page reload), actively fetch its authoritative detail AND
+ * replay stored output chunks via SSE!
+ */
+async function handleSelectJob(jobId: string) {
+  if (!jobId) return
+  if (activeStreamJobId === jobId) return
+  const existing = jobs.value.find((j) => j.job_id === jobId)
+  const hasOutputAlready = Boolean(existing?.runs.some((r) => r.chunks.length > 0))
+  const allTerminal = Boolean(
+    existing && existing.runs.length > 0 && existing.runs.every((r) => isExecRunTerminal(r.status)),
+  )
+  if (hydratedJobIds.has(jobId) && allTerminal && hasOutputAlready) {
+    return
+  }
+  const fence = currentFence()
+  try {
+    const detail = await getFleetExecJob(fence.tenant, jobId)
+    if (!isFenceCurrent(fence)) return
+    const idx = jobs.value.findIndex((j) => j.job_id === jobId)
+    if (idx >= 0) {
+      const next = [...jobs.value]
+      next[idx] = mergeJobPreservingChunks(detail, jobs.value[idx])
+      jobs.value = next
+    } else {
+      jobs.value = [detail, ...jobs.value]
+    }
+  } catch {
+    /* fall through to SSE replay which also carries JobSnapshot + OutputChunk backlog */
+  }
+  if (!isFenceCurrent(fence)) return
+  subscribeExecJobStream(jobId, fence)
 }
 
 /**
@@ -248,10 +341,11 @@ function openSession(sess: WebTerminalSession, inSplit = false) {
     bannerTone.value = 'warning'
     bannerMessage.value = 'zero_local_blob_budget: local recording spooling is disabled on this node.'
   }
-  // Board C P1 #12: connect live bounded WSS transport in production Web Hub!
+  // Board C P1 #12: connect live bounded WSS transport with E2EE in production Web Hub!
   webTerminalStreamManager.openOrFocusSession(tenantId.value, sess, {
     inSplit,
     connectLiveWs: true,
+    peerAuthKey: resolvePeerAuthKey(sess.agent_id, sess.peer_auth_key),
   })
 }
 
@@ -350,7 +444,10 @@ async function handleRerunJob(jobId: string, includeUnknown: boolean) {
 async function handleSearch(query: string) {
   const fence = currentFence()
   try {
-    const res = await searchDirectorySessions(fence.tenant, query)
+    const res = await searchDirectorySessions(fence.tenant, query, {
+      includeRecordings: true,
+      peerAuthKeysByAgent: buildPeerAuthKeyMap(),
+    })
     if (!isFenceCurrent(fence)) return
     searchResult.value = res
     bannerMessage.value = null
@@ -376,10 +473,12 @@ async function handlePinSession(sess: WebTerminalSession) {
 }
 
 async function handleExport(sess: WebTerminalSession, format: 'cast' | 'mhrec') {
-  // Board C P2 #8: resolve returned export content and trigger a real browser file download!
+  // Board C P2 #8: resolve returned E2EE export content and trigger a real browser file download!
   const fence = currentFence()
   try {
-    const exported = await exportDirectoryRecording(fence.tenant, sess.session_id, format)
+    const exported = await exportDirectoryRecording(fence.tenant, sess.session_id, format, {
+      peerAuthKey: resolvePeerAuthKey(sess.agent_id, sess.peer_auth_key),
+    })
     if (!isFenceCurrent(fence)) return
     let blob: Blob
     if (exported.content_b64) {
@@ -416,6 +515,7 @@ async function handleExport(sess: WebTerminalSession, format: 'cast' | 'mhrec') 
 
 watch([tenantId, () => platformStore.accountEpoch], () => {
   stopExecSseStream()
+  hydratedJobIds.clear()
   loadSeq += 1
   sessions.value = []
   jobs.value = []

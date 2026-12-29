@@ -60,6 +60,7 @@ export interface ExecStudioTabProps {
   onOpenSnippetParamModal: (snippet: ExecSnippet) => void
   onRunJob: (input: CreateExecJobInput) => Promise<ExecJobView>
   onRerunJob: (jobId: string, includeUnknown: boolean) => Promise<void>
+  onSelectJob?: (jobId: string) => Promise<void> | void
 }
 
 function runStatusMeta(status: ExecRunStatus): { tone: BadgeTone; label: string } {
@@ -97,6 +98,7 @@ export function ExecStudioTab({
   onOpenSnippetParamModal,
   onRunJob,
   onRerunJob,
+  onSelectJob,
 }: ExecStudioTabProps) {
   const { tr } = useI18n()
   const [selectedTargets, setSelectedTargets] = useState<string[]>(() => {
@@ -117,6 +119,7 @@ export function ExecStudioTab({
   const [streamFilter, setStreamFilter] = useState<'all' | 'stdout' | 'stderr'>('all')
   const [historySearch, setHistorySearch] = useState('')
   const [rerunning, setRerunning] = useState(false)
+  const [redactedError, setRedactedError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!targetsSeeded && devices.length > 0) {
@@ -143,6 +146,7 @@ export function ExecStudioTab({
     if (selectedSnippetDraft) {
       setCommand(selectedSnippetDraft.renderedCommand)
       setExecMode(selectedSnippetDraft.snippet.execution_mode)
+      setRedactedError(null)
     }
   }, [selectedSnippetDraft])
 
@@ -152,6 +156,18 @@ export function ExecStudioTab({
       setActiveRunAttemptId(jobs[0].runs[0]?.attempt_id ?? null)
     }
   }, [jobs, activeJobId])
+
+  // Board C P1 #4: actively hydrate detail + stored output whenever ANY job is
+  // selected (including initial selection immediately after page reload!).
+  const resolvedActiveJobId = useMemo(
+    () => (activeJobId && jobs.some((j) => j.job_id === activeJobId) ? activeJobId : jobs[0]?.job_id ?? null),
+    [jobs, activeJobId],
+  )
+  useEffect(() => {
+    if (resolvedActiveJobId && onSelectJob) {
+      void onSelectJob(resolvedActiveJobId)
+    }
+  }, [resolvedActiveJobId, onSelectJob])
 
   const allTags = useMemo(() => {
     const set = new Set<string>()
@@ -205,19 +221,42 @@ export function ExecStudioTab({
   }
 
   const handleDispatch = async () => {
-    if (selectedTargets.length === 0 || !command.trim()) return
+    const trimmed = command.trim()
+    if (selectedTargets.length === 0 || !trimmed) return
+    setRedactedError(null)
+    const usingStagedDraft = Boolean(
+      selectedSnippetDraft && command === selectedSnippetDraft.renderedCommand,
+    )
+    if (!usingStagedDraft && trimmed.includes('[REDACTED]')) {
+      setRedactedError(
+        tr(
+          '命令包含已脱敏的 [REDACTED] 占位符，请重新填写密钥参数后再执行。',
+          'Command contains literal [REDACTED] placeholder. Supply fresh secret parameters before running.',
+        ),
+      )
+      return
+    }
     setRunning(true)
     try {
+      const dispatchCommand = usingStagedDraft
+        ? selectedSnippetDraft!.snippet.command_template
+        : trimmed
       const created = await onRunJob({
-        title: selectedSnippetDraft?.snippet.name || command.trim().slice(0, 48),
+        title: usingStagedDraft ? selectedSnippetDraft!.snippet.name : trimmed.slice(0, 48),
         target_agent_ids: selectedTargets,
-        command: command.trim(),
+        command: dispatchCommand,
         execution_mode: execMode,
-        snippet_id: selectedSnippetDraft?.snippet.id ?? null,
-        public_params: selectedSnippetDraft?.publicParams,
-        secret_params: selectedSnippetDraft?.secretParams,
-        timeout_secs: selectedSnippetDraft?.snippet.timeout_secs ?? 120,
+        snippet_id: usingStagedDraft ? selectedSnippetDraft!.snippet.id : null,
+        public_params: usingStagedDraft ? selectedSnippetDraft!.publicParams : undefined,
+        secret_params: usingStagedDraft ? selectedSnippetDraft!.secretParams : undefined,
+        timeout_secs: usingStagedDraft ? selectedSnippetDraft!.snippet.timeout_secs : 120,
       })
+      if (usingStagedDraft) {
+        onClearSnippetDraft()
+        if (Object.keys(selectedSnippetDraft!.secretParams).length > 0 || trimmed.includes('[REDACTED]')) {
+          setCommand('')
+        }
+      }
       setActiveJobId(created.job_id)
       setActiveRunAttemptId(created.runs[0]?.attempt_id ?? null)
     } finally {
@@ -371,7 +410,9 @@ export function ExecStudioTab({
           <Textarea
             value={command}
             onChange={(e) => {
-              setCommand(e.target.value)
+              const nextVal = e.target.value
+              setCommand(nextVal)
+              setRedactedError(null)
               if (selectedSnippetDraft) onClearSnippetDraft()
             }}
             rows={3}
@@ -379,6 +420,16 @@ export function ExecStudioTab({
             placeholder={tr('输入在多台主机并发执行的命令或从指令库载入…', 'Enter fleet command or load a typed snippet…')}
             data-testid="exec-command-textarea"
           />
+
+          {redactedError && (
+            <AlertBanner
+              tone="warning"
+              testId="exec-redacted-error-banner"
+              title={tr('请重新提供密钥参数', 'Fresh secret parameters required')}
+            >
+              {redactedError}
+            </AlertBanner>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <SegmentedControl
@@ -534,7 +585,7 @@ export function ExecStudioTab({
                     <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--mh-ink-muted)] mh-mono">
                       <span>
                         {run.exit_code !== null ? `exit ${run.exit_code}` : 'exit —'} ·{' '}
-                        {(run.duration_ms / 1000).toFixed(1)}s
+                        {Number.isFinite(run.duration_ms) ? (run.duration_ms / 1000).toFixed(1) : '0.0'}s
                       </span>
                       <span className="truncate">
                         {run.containment_status} · {run.output_drain_status}
@@ -669,9 +720,11 @@ export function ExecStudioTab({
                 <button
                   key={job.job_id}
                   type="button"
+                  data-testid={`exec-history-item-${job.job_id}`}
                   onClick={() => {
                     setActiveJobId(job.job_id)
                     setActiveRunAttemptId(job.runs[0]?.attempt_id ?? null)
+                    void onSelectJob?.(job.job_id)
                   }}
                   className={cn(
                     'flex w-full flex-wrap items-center justify-between gap-2 px-2 py-2 text-left text-[12px] transition-colors',

@@ -39,7 +39,7 @@ pub const MAX_LIVE_OUTPUT_CHUNK_BYTES: usize = 32 * 1024;
 /// Maximum queued live-output bytes buffered per local stream before producer pause (512 KiB).
 pub const MAX_HOST_PENDING_OUTPUT_BYTES: usize = 512 * 1024;
 
-/// Binary frame kinds carried on `/api/local/session/stream`.
+/// Binary frame kinds carried on `/api/local/session/stream` and opaque E2EE browser relays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SessionStreamFrameKind {
@@ -54,6 +54,8 @@ pub enum SessionStreamFrameKind {
     SnapshotBarrierAck = 9,
     Error = 10,
     Close = 11,
+    CipherHandshake = 12,
+    CipherPayload = 13,
 }
 
 impl SessionStreamFrameKind {
@@ -70,9 +72,80 @@ impl SessionStreamFrameKind {
             9 => Some(Self::SnapshotBarrierAck),
             10 => Some(Self::Error),
             11 => Some(Self::Close),
+            12 => Some(Self::CipherHandshake),
+            13 => Some(Self::CipherPayload),
             _ => None,
         }
     }
+
+    /// True when this outer frame kind carries zero plaintext terminal/recording content
+    /// and is permitted to traverse the opaque server relay.
+    pub const fn is_opaque_relay_outer_kind(self) -> bool {
+        matches!(
+            self,
+            Self::Ready
+                | Self::CreditReplenish
+                | Self::Close
+                | Self::CipherHandshake
+                | Self::CipherPayload
+        )
+    }
+}
+
+/// Direction tag embedded inside [`SessionStreamFrameKind::CipherPayload`] frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CipherDirection {
+    ClientToAgent = 1,
+    AgentToClient = 2,
+}
+
+/// Canonical HKDF/AAD domain prefixes shared byte-for-byte between Rust (`ring`)
+/// and Browser (`WebCrypto`) P-256 ECDH + HKDF-SHA256 + AES-256-GCM implementations.
+pub const SESSION_E2EE_INFO_C2S_PREFIX: &[u8] = b"meshharbor-session-e2ee:c2s:";
+pub const SESSION_E2EE_INFO_S2C_PREFIX: &[u8] = b"meshharbor-session-e2ee:s2c:";
+pub const SESSION_E2EE_HANDSHAKE_LABEL: &[u8] = b"meshharbor-session-e2ee-hs:";
+pub const SESSION_E2EE_NONCE_C2S_PREFIX: [u8; 4] = *b"C2S\0";
+pub const SESSION_E2EE_NONCE_S2C_PREFIX: [u8; 4] = *b"S2C\0";
+pub const RECORDING_E2EE_INFO_PREFIX: &[u8] = b"meshharbor-recording-e2ee:";
+pub const RECORDING_E2EE_HANDSHAKE_LABEL: &[u8] = b"meshharbor-recording-e2ee-hs:";
+pub const RECORDING_E2EE_NONCE_PREFIX: [u8; 4] = *b"REC\0";
+
+/// Mode byte bound into stream HKDF info, AEAD AAD, and handshake transcript.
+pub fn session_e2ee_mode_byte(mode: &str) -> u8 {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "watch" | "observer" => 2,
+        "replay" => 3,
+        _ => 1,
+    }
+}
+
+impl CipherDirection {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ClientToAgent),
+            2 => Some(Self::AgentToClient),
+            _ => None,
+        }
+    }
+}
+
+/// JSON payload carried inside [`SessionStreamFrameKind::CipherHandshake`].
+///
+/// Establishes an ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM session directly
+/// between the browser/client and target agent without exposing terminal or recording
+/// plaintext to the coordinating server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CipherHandshakePayload {
+    /// `"client"` or `"agent"`.
+    pub role: String,
+    /// Standard base64-encoded 65-byte uncompressed P-256 public point (`0x04 || X || Y`).
+    pub pub_key_b64: String,
+    /// Standard base64-encoded 16-byte random handshake nonce.
+    pub nonce_b64: String,
+    /// Optional agent device-key ECDSA-P256-SHA256 signature (base64url) over the handshake transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_auth_sig_b64: Option<String>,
 }
 
 /// Role requested when opening a dedicated session stream.
@@ -128,6 +201,19 @@ pub enum SessionStreamControl {
         local_sched_ms: Option<f64>,
         transport_rtt_ms: Option<f64>,
         pty_commit_ms: Option<f64>,
+    },
+    /// Authoritative writer lease grant pushed exclusively to the matching recipient stream
+    /// after immediate or quiescence-delayed handoff / steal / reconnect commit.
+    LeaseGrant {
+        writer_gen: u64,
+        binding_gen: u64,
+        binding_id: Uuid,
+        confirmed_input_offset: u64,
+    },
+    /// Authoritative notification policy update persisted on the target host.
+    NotifyPolicy {
+        min_duration_secs: u32,
+        on_nonzero_exit: bool,
     },
 }
 
@@ -307,6 +393,70 @@ impl SessionStreamFrame {
             });
         }
         Ok(u64::from_be_bytes(self.payload[0..8].try_into().unwrap()))
+    }
+
+    pub fn cipher_handshake(
+        account_epoch: u64,
+        stream_id: Uuid,
+        payload: &CipherHandshakePayload,
+    ) -> Result<Self, SessionStreamError> {
+        let bytes = serde_json::to_vec(payload).map_err(|e| SessionStreamError::InvalidPayload {
+            detail: format!("encode CipherHandshakePayload: {e}"),
+        })?;
+        Ok(Self::new(
+            SessionStreamFrameKind::CipherHandshake,
+            account_epoch,
+            stream_id,
+            0,
+            bytes,
+        ))
+    }
+
+    pub fn decode_cipher_handshake(&self) -> Result<CipherHandshakePayload, SessionStreamError> {
+        if self.kind != SessionStreamFrameKind::CipherHandshake {
+            return Err(SessionStreamError::InvalidPayload {
+                detail: "frame is not CipherHandshake".into(),
+            });
+        }
+        serde_json::from_slice(&self.payload).map_err(|e| SessionStreamError::InvalidPayload {
+            detail: format!("decode CipherHandshakePayload: {e}"),
+        })
+    }
+
+    /// Encode an opaque AEAD-encrypted inner frame: `[dir:1 | seq:8 BE | ciphertext_with_tag]`.
+    pub fn cipher_payload(
+        account_epoch: u64,
+        stream_id: Uuid,
+        direction: CipherDirection,
+        seq: u64,
+        ciphertext: &[u8],
+    ) -> Self {
+        let mut payload = Vec::with_capacity(9 + ciphertext.len());
+        payload.push(direction as u8);
+        payload.extend_from_slice(&seq.to_be_bytes());
+        payload.extend_from_slice(ciphertext);
+        Self::new(
+            SessionStreamFrameKind::CipherPayload,
+            account_epoch,
+            stream_id,
+            0,
+            payload,
+        )
+    }
+
+    pub fn decode_cipher_payload(&self) -> Result<(CipherDirection, u64, &[u8]), SessionStreamError> {
+        if self.kind != SessionStreamFrameKind::CipherPayload || self.payload.len() < 9 + 16 {
+            return Err(SessionStreamError::InvalidPayload {
+                detail: "CipherPayload requires 9-byte header plus 16-byte AEAD tag".into(),
+            });
+        }
+        let dir = CipherDirection::from_u8(self.payload[0]).ok_or_else(|| {
+            SessionStreamError::InvalidPayload {
+                detail: format!("unknown CipherDirection byte {}", self.payload[0]),
+            }
+        })?;
+        let seq = u64::from_be_bytes(self.payload[1..9].try_into().unwrap());
+        Ok((dir, seq, &self.payload[9..]))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, SessionStreamError> {
@@ -843,5 +993,46 @@ mod tests {
             host.remaining_credit_bytes(),
             MAX_LIVE_OUTPUT_CHUNK_BYTES - 10_000
         );
+    }
+
+    #[test]
+    fn cipher_handshake_payload_and_lease_grant_roundtrip() {
+        let sid = Uuid::new_v4();
+        let bid = Uuid::new_v4();
+        let hs = CipherHandshakePayload {
+            role: "client".to_string(),
+            pub_key_b64: "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            nonce_b64: "AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
+            peer_auth_sig_b64: None,
+        };
+        let hs_frame = SessionStreamFrame::cipher_handshake(9, sid, &hs).unwrap();
+        assert!(hs_frame.kind.is_opaque_relay_outer_kind());
+        let hs_dec = SessionStreamFrame::decode(&hs_frame.encode().unwrap())
+            .unwrap()
+            .decode_cipher_handshake()
+            .unwrap();
+        assert_eq!(hs_dec, hs);
+
+        let ct = vec![0xABu8; 32];
+        let cp_frame =
+            SessionStreamFrame::cipher_payload(9, sid, CipherDirection::ClientToAgent, 7, &ct);
+        assert!(cp_frame.kind.is_opaque_relay_outer_kind());
+        assert!(!SessionStreamFrameKind::Output.is_opaque_relay_outer_kind());
+        assert!(!SessionStreamFrameKind::Input.is_opaque_relay_outer_kind());
+        let decoded_cp = SessionStreamFrame::decode(&cp_frame.encode().unwrap()).unwrap();
+        let (dir, seq, body) = decoded_cp.decode_cipher_payload().unwrap();
+        assert_eq!(dir, CipherDirection::ClientToAgent);
+        assert_eq!(seq, 7);
+        assert_eq!(body, ct.as_slice());
+
+        let ctrl = SessionStreamControl::LeaseGrant {
+            writer_gen: 4,
+            binding_gen: 2,
+            binding_id: bid,
+            confirmed_input_offset: 128,
+        };
+        let ctrl_json = serde_json::to_vec(&ctrl).unwrap();
+        let decoded: SessionStreamControl = serde_json::from_slice(&ctrl_json).unwrap();
+        assert_eq!(decoded, ctrl);
     }
 }

@@ -19,6 +19,7 @@ import {
   useAccountEpoch,
   useDocumentVisible,
   type CreateExecJobInput,
+  type ExecJobView,
   type ExecSnippet,
   type OpenSessionInput,
   type ReplaySessionBundle,
@@ -48,6 +49,53 @@ import {
 } from './TerminalModals'
 
 type TerminalTabId = 'sessions' | 'exec' | 'recordings'
+
+function classifyRemoteTargetError(
+  err: unknown,
+): { code: 'remote_target_unreachable' | 'remote_target_unsupported' | null; detail: string } {
+  const detail = err instanceof Error ? err.message : String(err ?? '')
+  const codeField =
+    err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+      ? String((err as { code?: unknown }).code)
+      : ''
+  const hay = `${codeField} ${detail}`.toLowerCase()
+  if (hay.includes('remote_target_unreachable')) {
+    return { code: 'remote_target_unreachable', detail }
+  }
+  if (hay.includes('remote_target_unsupported')) {
+    return { code: 'remote_target_unsupported', detail }
+  }
+  return { code: null, detail }
+}
+
+function mergeHydratedJob(base: ExecJobView, hydrated?: ExecJobView): ExecJobView {
+  if (!hydrated) return base
+  const byAttempt = new Map(hydrated.runs.map((r) => [r.attempt_id, r]))
+  const byAgent = new Map(hydrated.runs.map((r) => [r.agent_id, r]))
+  const mergedRuns = (hydrated.runs.length > 0 ? hydrated.runs : base.runs).map((run) => {
+    const baseMatch = base.runs.find(
+      (b) => b.attempt_id === run.attempt_id || b.agent_id === run.agent_id,
+    )
+    const hydMatch = byAttempt.get(run.attempt_id) ?? byAgent.get(run.agent_id)
+    const combined = [...(baseMatch?.chunks ?? [])]
+    for (const c of hydMatch?.chunks ?? []) {
+      if (!combined.some((x) => x.stream === c.stream && x.stream_offset === c.stream_offset)) {
+        combined.push(c)
+      }
+    }
+    combined.sort((a, b) => a.stream_offset - b.stream_offset || a.ts_ms - b.ts_ms)
+    return {
+      ...(baseMatch ?? run),
+      ...(hydMatch ?? run),
+      chunks: combined,
+    }
+  })
+  return {
+    ...base,
+    ...hydrated,
+    runs: mergedRuns,
+  }
+}
 
 export function TerminalPage() {
   const { tr } = useI18n()
@@ -94,9 +142,19 @@ export function TerminalPage() {
   const [selectedReplay, setSelectedReplay] = useState<ReplaySessionBundle | null>(null)
   const [searchResult, setSearchResult] = useState<TwoTierSearchResponse | null>(null)
   const [searchLoading, setSearchLoading] = useState(false)
+  const [hydratedJobsById, setHydratedJobsById] = useState<Record<string, ExecJobView>>({})
 
+  const epochRef = useRef(epoch)
+  epochRef.current = epoch
+  const hydratedJobFetchSeqRef = useRef<Record<string, number>>({})
   const deepLinkHandledRef = useRef<string>('')
   const autoOpenedSessionRef = useRef<number>(-1)
+
+  // Clear per-account hydrated historical exec job cache immediately on epoch change!
+  useEffect(() => {
+    setHydratedJobsById({})
+    hydratedJobFetchSeqRef.current = {}
+  }, [epoch])
 
   const statusQuery = useQuery({
     queryKey: queryKeys.daemon.status(epoch),
@@ -153,8 +211,57 @@ export function TerminalPage() {
   const sessions = sessionsQuery.data ?? []
   const devices = devicesQuery.data ?? []
   const nativeApps = nativeAppsQuery.data ?? []
-  const jobs = execJobsQuery.data ?? []
+  const rawJobs = execJobsQuery.data ?? []
+  const jobs = useMemo(
+    () => rawJobs.map((j) => mergeHydratedJob(j, hydratedJobsById[j.job_id])),
+    [rawJobs, hydratedJobsById],
+  )
   const snippets = snippetsQuery.data ?? []
+
+  // Board C P1 #4: actively retrieve authoritative job detail AND stored output chunks
+  // whenever ANY historical or active job is selected (including immediately after reload!).
+  const handleSelectExecJob = useCallback(
+    async (jobId: string) => {
+      if (!jobId) return
+      const startEpoch = epochRef.current
+      const startTenant = tenantId
+      const seq = (hydratedJobFetchSeqRef.current[jobId] ?? 0) + 1
+      hydratedJobFetchSeqRef.current[jobId] = seq
+
+      const [detailRes, outputRes] = await Promise.allSettled([
+        desktopApi.terminal.getExecJobDetail
+          ? desktopApi.terminal.getExecJobDetail(jobId, startTenant)
+          : Promise.resolve(null),
+        desktopApi.terminal.getExecJobOutput
+          ? desktopApi.terminal.getExecJobOutput(jobId, startTenant)
+          : Promise.resolve([]),
+      ])
+      if (
+        epochRef.current !== startEpoch ||
+        hydratedJobFetchSeqRef.current[jobId] !== seq
+      ) {
+        return
+      }
+
+      const fetchedDetail = detailRes.status === 'fulfilled' ? detailRes.value : null
+      const fetchedEvents = outputRes.status === 'fulfilled' ? outputRes.value : []
+
+      setHydratedJobsById((prev) => {
+        const base =
+          fetchedDetail ??
+          prev[jobId] ??
+          rawJobs.find((j) => j.job_id === jobId)
+        if (!base) return prev
+        const priorMerged = prev[jobId] ? mergeHydratedJob(base, prev[jobId]) : base
+        const nextJob =
+          fetchedEvents.length > 0
+            ? mergeExecSseEventsIntoJob(priorMerged, fetchedEvents)
+            : priorMerged
+        return { ...prev, [jobId]: nextJob }
+      })
+    },
+    [tenantId, rawJobs],
+  )
 
   // Sync external URL `?tab=` changes cleanly.
   useEffect(() => {
@@ -170,9 +277,17 @@ export function TerminalPage() {
       } else if (session.recording_unavailable_reason === 'zero_local_blob_budget') {
         setActiveBanner({ code: 'zero_local_blob_budget' })
       }
-      await terminalStreamManager.openOrFocusSession(session, { inSplit: opts?.inSplit })
+      try {
+        await terminalStreamManager.openOrFocusSession(session, { inSplit: opts?.inSplit })
+      } catch (err) {
+        const classified = classifyRemoteTargetError(err)
+        if (classified.code) {
+          setActiveBanner({ code: classified.code, detail: classified.detail })
+        }
+        toast.error(classified.detail || tr('无法打开终端流', 'Failed to open terminal stream'))
+      }
     },
-    [],
+    [toast, tr],
   )
 
   // Auto-open the first live session once per accountEpoch so workbench opens immediately ready.
@@ -285,10 +400,27 @@ export function TerminalPage() {
   }
 
   const handleCreateSession = async (input: OpenSessionInput) => {
-    const created = await desktopApi.terminal.openSession(input)
-    await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.sessions(epoch) })
-    await handleOpenSession(created)
-    toast.success(tr(`已创建会话 ${created.name || created.short_id}`, `Opened ${created.name || created.short_id}`))
+    const startEpoch = epochRef.current
+    try {
+      const created = await desktopApi.terminal.openSession(input)
+      if (epochRef.current !== startEpoch) return
+      await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.sessions(epoch) })
+      await handleOpenSession(created)
+      toast.success(
+        tr(`已创建会话 ${created.name || created.short_id}`, `Opened ${created.name || created.short_id}`),
+      )
+    } catch (err) {
+      if (epochRef.current !== startEpoch) return
+      const classified = classifyRemoteTargetError(err)
+      if (classified.code) {
+        setActiveBanner({ code: classified.code, detail: classified.detail })
+      }
+      toast.error(
+        classified.detail ||
+          tr('无法在目标主机创建终端会话', 'Failed to open terminal session on target device'),
+      )
+      throw err
+    }
   }
 
   const handleNativeHandoff = async (session: SshSessionSummary) => {
@@ -360,7 +492,11 @@ export function TerminalPage() {
           : tr(`已获取写入控制权 (gen ${outcome.writer_gen ?? session.writer_gen + 1})`, `Acquired writer seat (gen ${outcome.writer_gen ?? session.writer_gen + 1})`),
       )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : tr('控制操作失败', 'Control action failed'))
+      const classified = classifyRemoteTargetError(err)
+      if (classified.code) {
+        setActiveBanner({ code: classified.code, detail: classified.detail })
+      }
+      toast.error(classified.detail || tr('控制操作失败', 'Control action failed'))
     }
   }
 
@@ -509,6 +645,7 @@ export function TerminalPage() {
           onOpenSnippetsDrawer={() => setSnippetsDrawerOpen(true)}
           onOpenSnippetParamModal={(snip) => setParamModalSnippet(snip)}
           onRunJob={handleRunExecJob}
+          onSelectJob={handleSelectExecJob}
           onRerunJob={async (jobId, includeUnknown) => {
             await desktopApi.terminal.rerunExecJob({ job_id: jobId, include_unknown: includeUnknown }, tenantId)
             await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.execJobs(epoch) })

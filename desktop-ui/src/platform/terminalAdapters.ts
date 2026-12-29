@@ -67,6 +67,25 @@ function asOptionalNumber(value: unknown): number | null {
   return null
 }
 
+/**
+ * Parse ISO-8601 timestamps (Rust `DateTime<Utc>`) OR numeric epoch milliseconds
+ * without ever producing `NaN`.
+ */
+export function parseTimestampMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed)
+      return Number.isFinite(n) ? n : null
+    }
+    const parsed = Date.parse(trimmed)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
 function decodeBase64Utf8(b64: string): string {
   try {
     const binary = atob(b64)
@@ -218,9 +237,9 @@ export function toServerUpsertSnippetPayload(
     name: snippet.name,
     description: snippet.description ?? '',
     execution_mode: mode,
-    program: parsedArgv?.program ?? null,
-    args: parsedArgv?.args ?? [],
-    script: mode === 'argv' ? null : snippet.command_template,
+    program: mode === 'argv' ? (parsedArgv?.program ?? '') : '',
+    args: mode === 'argv' ? (parsedArgv?.args ?? []) : [],
+    script: mode === 'argv' ? '' : (snippet.command_template ?? ''),
     params_schema: paramsSchema,
     tags: snippet.tags ?? [],
     timeout_secs: snippet.timeout_secs ?? 120,
@@ -301,6 +320,7 @@ function normalizeExecRunStatus(raw: unknown): ExecRunStatus {
       return 'queued'
     case 'running':
     case 'dispatched':
+    case 'dispatching':
       return 'running'
     case 'succeeded':
     case 'ok':
@@ -320,12 +340,53 @@ function normalizeExecRunStatus(raw: unknown): ExecRunStatus {
     case 'cancelled_before_start':
     case 'cancelled':
     case 'canceled':
+    case 'killed':
+    case 'skipped':
       return 'cancelled_before_start'
     case 'secret_expired':
       return 'secret_expired'
     default:
       return 'unknown'
   }
+}
+
+function deriveStatusFromAttemptOutcome(
+  processOutcome: unknown,
+  exitCode: number | null,
+): ExecRunStatus | null {
+  const norm = String(processOutcome ?? '').trim().toLowerCase()
+  if (!norm) return null
+  if (norm === 'pending') return 'running'
+  if (norm === 'exited') return exitCode === 0 ? 'succeeded' : 'failed'
+  if (norm === 'timed_out') return 'timed_out'
+  if (norm === 'killed' || norm === 'cancelled_before_start') return 'cancelled_before_start'
+  if (norm === 'secret_expired') return 'secret_expired'
+  if (norm === 'unknown') return 'unknown'
+  return null
+}
+
+function deriveCommandPreviewFromJob(job: UnknownRecord): string {
+  const direct =
+    asOptionalString(job.command_display) ??
+    asOptionalString(job.command_preview) ??
+    asOptionalString(job.command) ??
+    asOptionalString(job.script)
+  if (direct) return direct
+  const prog = asOptionalString(job.program)
+  if (prog) {
+    return [prog, ...(Array.isArray(job.args) ? job.args.map(String) : [])].join(' ')
+  }
+  const spec = asRecord(job.frozen_spec_json)
+  const specDirect =
+    asOptionalString(spec.command_display) ??
+    asOptionalString(spec.script) ??
+    asOptionalString(spec.command)
+  if (specDirect) return specDirect
+  const specProg = asOptionalString(spec.program)
+  if (specProg) {
+    return [specProg, ...(Array.isArray(spec.args) ? spec.args.map(String) : [])].join(' ')
+  }
+  return ''
 }
 
 function normalizeContainment(raw: unknown): ExecContainmentStatus {
@@ -355,42 +416,52 @@ export function adaptExecJobDetail(
     const runs = Array.isArray(root.runs)
       ? root.runs.map((r) => {
           const rr = asRecord(r)
-          const attemptId = asString(rr.attempt_id, asString(rr.agent_id))
+          const attemptId = asString(rr.attempt_id, asString(rr.active_attempt_id, asString(rr.agent_id)))
           const existing = existingChunksByAttempt?.get(attemptId)
           const rawChunks = Array.isArray(rr.chunks)
             ? (rr.chunks as ExecOutputChunk[])
             : existing ?? []
+          const startedMs = parseTimestampMs(rr.started_at_ms ?? rr.started_at)
+          const endedMs = parseTimestampMs(rr.ended_at_ms ?? rr.finished_at_ms ?? rr.finished_at)
+          const computedDur =
+            startedMs !== null && endedMs !== null && endedMs >= startedMs
+              ? endedMs - startedMs
+              : asNumber(rr.duration_ms, 0)
           return {
             attempt_id: attemptId,
             agent_id: asString(rr.agent_id),
-            device_name: asString(rr.device_name, asString(rr.agent_id)),
+            device_name: asString(rr.device_name, asString(rr.agent_name, asString(rr.agent_id))),
             device_os: asOptionalString(rr.device_os) ?? undefined,
             status: normalizeExecRunStatus(rr.status),
             exit_code: asOptionalNumber(rr.exit_code),
             containment_status: normalizeContainment(rr.containment_status),
             output_drain_status: normalizeDrain(rr.output_drain_status),
-            started_at_ms: asOptionalNumber(rr.started_at_ms),
-            ended_at_ms: asOptionalNumber(rr.ended_at_ms),
-            duration_ms: asNumber(rr.duration_ms, 0),
+            started_at_ms: startedMs,
+            ended_at_ms: endedMs,
+            duration_ms: Number.isFinite(computedDur) && computedDur >= 0 ? computedDur : 0,
             error_detail: asOptionalString(rr.error_detail),
             chunks: rawChunks,
           }
         })
       : []
+    const cmdPreview = deriveCommandPreviewFromJob(root)
     return {
       job_id: root.job_id,
-      title: asString(root.title, asString(root.command_preview)),
-      command_preview: asString(root.command_preview),
+      title: asOptionalString(root.title) ?? asOptionalString(root.snippet_name) ?? cmdPreview.slice(0, 64),
+      command_preview: cmdPreview,
       execution_mode: fromServerExecutionMode(root.execution_mode),
       snippet_id: asOptionalString(root.snippet_id),
       snippet_name: asOptionalString(root.snippet_name),
       has_secret_params: Boolean(root.has_secret_params),
-      public_params: asRecord(root.public_params) as Record<string, string>,
+      public_params: asRecord(root.public_params ?? root.public_params_json) as Record<string, string>,
       redacted_param_names: Array.isArray(root.redacted_param_names)
         ? root.redacted_param_names.map((v) => String(v))
         : [],
-      created_at_ms: asNumber(root.created_at_ms, Date.now()),
-      created_by: asString(root.created_by, 'unknown'),
+      created_at_ms:
+        parseTimestampMs(root.created_at_ms ?? root.created_at ?? root.issued_at_unix_ms) ??
+        Date.now(),
+      finished_at_ms: parseTimestampMs(root.finished_at_ms ?? root.finished_at),
+      created_by: asString(root.created_by, asString(root.created_by_user_id, 'unknown')),
       timeout_secs: asNumber(root.timeout_secs, 120),
       runs,
     }
@@ -401,37 +472,62 @@ export function adaptExecJobDetail(
   const rawRuns = Array.isArray(root.runs) ? root.runs.map(asRecord) : []
   const rawAttempts = Array.isArray(root.attempts) ? root.attempts.map(asRecord) : []
 
+  const attemptById = new Map<string, UnknownRecord>()
   const latestAttemptByRun = new Map<string, UnknownRecord>()
   const latestAttemptByAgent = new Map<string, UnknownRecord>()
   for (const att of rawAttempts) {
+    const attId = asString(att.attempt_id)
     const runId = asString(att.run_id)
     const agentId = asString(att.agent_id)
-    const attNum = asNumber(att.attempt_number, 1)
+    const attNum = asNumber(att.attempt_no ?? att.attempt_number, 1)
+    if (attId) attemptById.set(attId, att)
     if (runId) {
       const prev = latestAttemptByRun.get(runId)
-      if (!prev || attNum >= asNumber(prev.attempt_number, 0)) {
+      if (!prev || attNum >= asNumber(prev.attempt_no ?? prev.attempt_number, 0)) {
         latestAttemptByRun.set(runId, att)
       }
     }
     if (agentId) {
       const prev = latestAttemptByAgent.get(agentId)
-      if (!prev || attNum >= asNumber(prev.attempt_number, 0)) {
+      if (!prev || attNum >= asNumber(prev.attempt_no ?? prev.attempt_number, 0)) {
         latestAttemptByAgent.set(agentId, att)
       }
     }
   }
 
+  const jobFinishedMs = parseTimestampMs(job.finished_at_ms ?? job.finished_at)
+
   const runs: ExecJobTargetRun[] = rawRuns.map((run) => {
     const runId = asString(run.run_id)
     const agentId = asString(run.agent_id)
-    const att = latestAttemptByRun.get(runId) ?? latestAttemptByAgent.get(agentId) ?? {}
-    const attemptId = asString(att.attempt_id, asString(run.latest_attempt_id, runId || agentId))
-    const startedMs = asOptionalNumber(att.started_at_ms) ?? asOptionalNumber(run.started_at_ms)
-    const endedMs = asOptionalNumber(att.finished_at_ms) ?? asOptionalNumber(att.ended_at_ms) ?? asOptionalNumber(run.finished_at_ms)
-    const durationMs =
+    const activeAttemptId = asOptionalString(run.active_attempt_id) ?? asOptionalString(run.latest_attempt_id)
+    const att =
+      (activeAttemptId ? attemptById.get(activeAttemptId) : undefined) ??
+      latestAttemptByRun.get(runId) ??
+      latestAttemptByAgent.get(agentId) ??
+      {}
+    const attemptId = asString(att.attempt_id, activeAttemptId ?? (runId || agentId))
+    const startedMs = parseTimestampMs(
+      att.started_at_ms ?? att.started_at ?? run.started_at_ms ?? run.started_at,
+    )
+    const endedMs = parseTimestampMs(
+      att.finished_at_ms ??
+        att.ended_at_ms ??
+        att.finished_at ??
+        run.finished_at_ms ??
+        run.finished_at,
+    )
+    const computedDur =
       startedMs !== null && endedMs !== null && endedMs >= startedMs
         ? endedMs - startedMs
-        : asNumber(att.duration_ms, 0)
+        : asNumber(att.duration_ms ?? run.duration_ms, 0)
+    const durationMs = Number.isFinite(computedDur) && computedDur >= 0 ? computedDur : 0
+    const exitCode = asOptionalNumber(att.exit_code) ?? asOptionalNumber(run.exit_code)
+    const explicitStatus = att.state ?? att.status ?? run.status ?? run.state
+    const status =
+      explicitStatus !== undefined && explicitStatus !== null && String(explicitStatus).trim() !== ''
+        ? normalizeExecRunStatus(explicitStatus)
+        : (deriveStatusFromAttemptOutcome(att.process_outcome, exitCode) ?? 'unknown')
     const chunks = existingChunksByAttempt?.get(attemptId) ?? []
     const tailText = asOptionalString(att.output_tail) ?? asOptionalString(att.stderr_tail)
     const hydratedChunks =
@@ -442,7 +538,7 @@ export function adaptExecJobDetail(
               {
                 stream: 'stdout' as const,
                 stream_offset: 0,
-                ts_ms: endedMs ?? startedMs ?? Date.now(),
+                ts_ms: endedMs ?? startedMs ?? jobFinishedMs ?? Date.now(),
                 text: tailText,
               },
             ]
@@ -453,8 +549,8 @@ export function adaptExecJobDetail(
       agent_id: agentId,
       device_name: asString(run.agent_name, asString(run.device_name, agentId)),
       device_os: asOptionalString(run.device_os) ?? undefined,
-      status: normalizeExecRunStatus(att.state ?? att.status ?? run.state ?? run.status),
-      exit_code: asOptionalNumber(att.exit_code) ?? asOptionalNumber(run.exit_code),
+      status,
+      exit_code: exitCode,
       containment_status: normalizeContainment(att.containment_status ?? run.containment_status),
       output_drain_status: normalizeDrain(att.output_drain_status ?? run.output_drain_status),
       started_at_ms: startedMs,
@@ -468,7 +564,7 @@ export function adaptExecJobDetail(
     }
   })
 
-  const publicParamsObj = asRecord(job.public_params ?? job.params)
+  const publicParamsObj = asRecord(job.public_params_json ?? job.public_params ?? job.params)
   const publicParams: Record<string, string> = {}
   for (const [k, v] of Object.entries(publicParamsObj)) {
     if (v !== undefined && v !== null) publicParams[k] = String(v)
@@ -479,26 +575,32 @@ export function adaptExecJobDetail(
       ? job.redacted_param_names.map((v) => String(v))
       : []
 
-  const commandPreview =
-    asOptionalString(job.command_preview) ??
-    asOptionalString(job.command) ??
-    asOptionalString(job.script) ??
-    (asOptionalString(job.program)
-      ? [asString(job.program), ...(Array.isArray(job.args) ? job.args.map(String) : [])].join(' ')
-      : '')
+  const commandPreview = deriveCommandPreviewFromJob(job)
+  const createdAtMs =
+    parseTimestampMs(job.created_at_ms ?? job.created_at ?? job.issued_at_unix_ms) ?? Date.now()
 
   return {
     job_id: asString(job.job_id),
-    title: asOptionalString(job.title) ?? asOptionalString(job.snippet_name) ?? commandPreview.slice(0, 48),
+    title:
+      asOptionalString(job.title) ??
+      asOptionalString(job.snippet_name) ??
+      commandPreview.slice(0, 64),
     command_preview: commandPreview,
     execution_mode: fromServerExecutionMode(job.execution_mode),
     snippet_id: asOptionalString(job.snippet_id),
     snippet_name: asOptionalString(job.snippet_name),
-    has_secret_params: Boolean(job.has_secret_params) || redactedNames.length > 0,
+    has_secret_params:
+      Boolean(job.has_secret_params) ||
+      redactedNames.length > 0 ||
+      rawAttempts.some((a) => Boolean(a.requires_secrets)),
     public_params: publicParams,
     redacted_param_names: redactedNames,
-    created_at_ms: asNumber(job.created_at_ms, Date.now()),
-    created_by: asString(job.created_by_principal, asString(job.created_by, 'unknown')),
+    created_at_ms: createdAtMs,
+    finished_at_ms: jobFinishedMs,
+    created_by: asString(
+      job.created_by_principal,
+      asString(job.created_by, asString(job.created_by_user_id, 'unknown')),
+    ),
     timeout_secs: asNumber(job.timeout_secs, 120),
     runs,
   }
@@ -521,51 +623,116 @@ export function adaptExecJobList(
 }
 
 /**
- * Merge real SSE `output_chunk` events (`data_b64` or `text` + monotonic
- * `stream_offset`) into an `ExecJobView` without duplicating offsets.
+ * Merge real SSE `job_snapshot`/`snapshot`, `output_chunk`, `run_status`, and
+ * `job_finished` events into an `ExecJobView` without duplicating offsets.
  */
 export function mergeExecSseEventsIntoJob(
   job: ExecJobView,
   events: ExecJobSseOutputEvent[],
 ): ExecJobView {
   if (!events || events.length === 0) return job
-  const byAttempt = new Map<string, ExecOutputChunk[]>()
-  for (const run of job.runs) {
-    byAttempt.set(run.attempt_id, [...run.chunks])
+  let current: ExecJobView = {
+    ...job,
+    runs: job.runs.map((r) => ({ ...r, chunks: [...r.chunks] })),
   }
+
   for (const ev of events) {
-    if (ev.event !== 'output_chunk' && ev.event !== 'chunk') continue
-    const attId = ev.attempt_id?.trim()
-    if (!attId) continue
-    const list = byAttempt.get(attId)
-    if (!list) continue
-    const stream: 'stdout' | 'stderr' = ev.stream === 'stderr' ? 'stderr' : 'stdout'
-    const offset = typeof ev.stream_offset === 'number' ? ev.stream_offset : list.length
-    if (list.some((c) => c.stream === stream && c.stream_offset === offset)) {
+    const evName = String(ev.event ?? '').trim().toLowerCase()
+    if ((evName === 'job_snapshot' || evName === 'snapshot') && (ev.job || Array.isArray(ev.runs))) {
+      const existingByAttempt = new Map<string, ExecOutputChunk[]>(
+        current.runs.map((r) => [r.attempt_id, [...r.chunks]]),
+      )
+      const adapted = adaptExecJobDetail(ev, existingByAttempt)
+      current = {
+        ...current,
+        ...adapted,
+        runs: adapted.runs.length > 0 ? adapted.runs : current.runs,
+      }
       continue
     }
-    const text =
-      typeof ev.data_b64 === 'string' && ev.data_b64.length > 0
-        ? decodeBase64Utf8(ev.data_b64)
-        : typeof ev.text === 'string'
-          ? ev.text
-          : ''
-    if (!text) continue
-    list.push({
-      stream,
-      stream_offset: offset,
-      ts_ms: typeof ev.ts_ms === 'number' ? ev.ts_ms : Date.now(),
-      text,
-    })
-  }
-  return {
-    ...job,
-    runs: job.runs.map((run) => {
-      const chunks = (byAttempt.get(run.attempt_id) ?? run.chunks).sort(
-        (a, b) => a.stream_offset - b.stream_offset || a.ts_ms - b.ts_ms,
+
+    if (evName === 'output_chunk' || evName === 'chunk') {
+      const attId = ev.attempt_id?.trim()
+      const agentId = ev.agent_id?.trim()
+      const runIdx = current.runs.findIndex(
+        (r) => (attId && r.attempt_id === attId) || (!attId && agentId && r.agent_id === agentId),
       )
-      return { ...run, chunks }
-    }),
+      const targetIdx =
+        runIdx >= 0
+          ? runIdx
+          : agentId
+            ? current.runs.findIndex((r) => r.agent_id === agentId)
+            : -1
+      if (targetIdx < 0) continue
+      const targetRun = current.runs[targetIdx]!
+      const stream: 'stdout' | 'stderr' = ev.stream === 'stderr' ? 'stderr' : 'stdout'
+      const offset = typeof ev.stream_offset === 'number' ? ev.stream_offset : targetRun.chunks.length
+      if (targetRun.chunks.some((c) => c.stream === stream && c.stream_offset === offset)) {
+        continue
+      }
+      const text =
+        typeof ev.data_b64 === 'string' && ev.data_b64.length > 0
+          ? decodeBase64Utf8(ev.data_b64)
+          : typeof ev.text === 'string'
+            ? ev.text
+            : ''
+      if (!text) continue
+      targetRun.chunks.push({
+        stream,
+        stream_offset: offset,
+        ts_ms: typeof ev.ts_ms === 'number' ? ev.ts_ms : Date.now(),
+        text,
+      })
+      continue
+    }
+
+    if (evName === 'run_status') {
+      const attId = ev.attempt_id?.trim()
+      const agentId = ev.agent_id?.trim()
+      const runIdx = current.runs.findIndex(
+        (r) => (attId && r.attempt_id === attId) || (agentId && r.agent_id === agentId),
+      )
+      if (runIdx < 0) continue
+      const run = current.runs[runIdx]!
+      if (ev.status) run.status = normalizeExecRunStatus(ev.status)
+      if (ev.exit_code !== undefined) run.exit_code = ev.exit_code
+      if (ev.containment_status) run.containment_status = normalizeContainment(ev.containment_status)
+      if (ev.output_drain_status) run.output_drain_status = normalizeDrain(ev.output_drain_status)
+      continue
+    }
+
+    if (evName === 'job_finished') {
+      current.finished_at_ms = current.finished_at_ms ?? Date.now()
+      if (ev.counts) {
+        const terminalPairs: Array<[string, ExecRunStatus]> = [
+          ['succeeded', 'succeeded'],
+          ['failed', 'failed'],
+          ['timed_out', 'timed_out'],
+          ['cancelled', 'cancelled_before_start'],
+          ['skipped', 'cancelled_before_start'],
+          ['unreachable', 'unreachable'],
+          ['unknown', 'unknown'],
+          ['secret_expired', 'secret_expired'],
+        ]
+        const nonZero = terminalPairs.filter(([k]) => (ev.counts?.[k] ?? 0) > 0)
+        if (nonZero.length === 1) {
+          const onlyStatus = nonZero[0]![1]
+          for (const run of current.runs) {
+            if (run.status === 'queued' || run.status === 'running') {
+              run.status = onlyStatus
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ...current,
+    runs: current.runs.map((run) => ({
+      ...run,
+      chunks: [...run.chunks].sort((a, b) => a.stream_offset - b.stream_offset || a.ts_ms - b.ts_ms),
+    })),
   }
 }
 

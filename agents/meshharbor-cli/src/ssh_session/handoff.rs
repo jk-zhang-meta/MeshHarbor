@@ -40,11 +40,24 @@ use uuid::Uuid;
 use super::escape::{EscapeAction, PasteAwareEscapeParser};
 use crate::local_http::LocalHttpClient;
 
+/// Authoritative committed writer lease granted to the recipient stream either
+/// via pushed `SessionStreamControl::LeaseGrant` (immediate or quiescence-delayed
+/// commit) or via an explicit full lease embedded in the authoritative commit reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipientWriterLease {
+    pub writer_gen: u64,
+    pub binding_gen: u64,
+    pub binding_id: Uuid,
+    pub confirmed_input_offset: u64,
+}
+
 #[derive(Debug, Deserialize)]
 struct HandoffEnvelopeResponse {
     #[allow(dead_code)]
     ok: Option<bool>,
     transaction: HandoffTransaction,
+    #[serde(default)]
+    lease: Option<RecipientWriterLease>,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,6 +81,8 @@ pub struct HandoffCompletion {
     pub principal_id: String,
     pub recipient_binding_id: Uuid,
     pub new_writer_gen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_lease: Option<RecipientWriterLease>,
     pub recovered_via_status_query: bool,
     pub stream_connected: bool,
 }
@@ -190,8 +205,8 @@ pub async fn execute_handoff_transaction_with_stream(
         )
         .await;
 
-    let (committed_tx, recovered_via_status_query) = match commit_res {
-        Ok(resp) => (resp.transaction, false),
+    let (committed_tx, commit_lease, recovered_via_status_query) = match commit_res {
+        Ok(resp) => (resp.transaction, resp.lease, false),
         Err(commit_err) => {
             let status_path = format!("/api/local/session/handoff/{handoff_id}");
             let status: HandoffEnvelopeResponse = client
@@ -203,7 +218,7 @@ pub async fn execute_handoff_transaction_with_stream(
                     )
                 })?;
             match &status.transaction.state {
-                HandoffState::Committed { .. } => (status.transaction, true),
+                HandoffState::Committed { .. } => (status.transaction, status.lease, true),
                 HandoffState::Expired => {
                     bail!("handoff {handoff_id} expired before commit settled")
                 }
@@ -224,6 +239,10 @@ pub async fn execute_handoff_transaction_with_stream(
         other => bail!("expected Committed handoff state, got {other:?}"),
     };
 
+    let initial_lease = commit_lease.filter(|l| {
+        l.binding_id == recipient_binding_id && l.writer_gen >= new_writer_gen
+    });
+
     let completion = HandoffCompletion {
         handoff_id,
         session_id: committed_tx.session_key.session_id,
@@ -233,6 +252,7 @@ pub async fn execute_handoff_transaction_with_stream(
         principal_id: committed_tx.principal_id,
         recipient_binding_id,
         new_writer_gen,
+        initial_lease,
         recovered_via_status_query,
         stream_connected: bound_stream.is_some(),
     };
@@ -353,49 +373,69 @@ impl Drop for RawTerminalRestoreGuard {
     }
 }
 
+/// Observable state snapshot returned when the recipient terminal pump exits
+/// (used by tests to assert lease binding & input offset initialization).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandoffPumpOutcome {
+    active_lease: Option<RecipientWriterLease>,
+    next_input_offset: u64,
+    confirmed_input_offset: u64,
+    sent_input_bytes: u64,
+}
+
+async fn send_resize_for_lease<S>(
+    ws_sink: &mut S,
+    account_epoch: u64,
+    stream_id: Uuid,
+    output_generation: u64,
+    lease: RecipientWriterLease,
+    resize_seq: &mut u64,
+    cols: u16,
+    rows: u16,
+) where
+    S: futures::Sink<Message> + Unpin,
+{
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    let ctrl = SessionStreamControl::Resize {
+        writer_gen: lease.writer_gen,
+        binding_gen: lease.binding_gen,
+        binding_id: lease.binding_id,
+        resize_seq: *resize_seq,
+        cols: cols.clamp(1, 512),
+        rows: rows.clamp(1, 256),
+    };
+    *resize_seq = resize_seq.saturating_add(1);
+    if let Ok(payload) = serde_json::to_vec(&ctrl) {
+        let frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Control,
+            account_epoch,
+            stream_id,
+            output_generation,
+            payload,
+        );
+        if let Ok(wire) = frame.encode() {
+            let _ = ws_sink.send(Message::Binary(wire.into())).await;
+        }
+    }
+}
+
 /// Interactive raw-mode terminal pump running on the retained authenticated
 /// recipient stream until user detaches (`~d`), terminates (`~.`), or the remote
-/// session exits (Board C P1 #16).
+/// session exits (Board C #5).
+///
+/// Strictly fences keyboard input and `Resize` until the recipient stream holds
+/// the authoritative committed writer lease (pushed via `SessionStreamControl::LeaseGrant`
+/// on immediate or quiescence-delayed commit, or embedded in an authoritative commit
+/// response), initializing `next_input_offset` from `confirmed_input_offset`!
 async fn run_live_handoff_terminal_pump(
     bound: BoundRecipientStream,
     completion: &HandoffCompletion,
 ) -> Result<i32> {
     let _raw_guard = RawTerminalRestoreGuard::enter_if_tty();
-    let (mut ws_sink, mut ws_stream) = bound.ws.split();
-    let account_epoch = bound.account_epoch;
-    let stream_id = bound.stream_id;
-    let mut output_generation = bound.output_generation;
-    let mut resize_seq = 1u64;
 
-    // Report current terminal size cleanly once bound.
-    if let Ok((cols, rows)) = crossterm::terminal::size()
-        && cols > 0
-        && rows > 0
-    {
-        let ctrl = SessionStreamControl::Resize {
-            writer_gen: completion.new_writer_gen,
-            binding_gen: 0,
-            binding_id: completion.recipient_binding_id,
-            resize_seq,
-            cols: cols.clamp(1, 512),
-            rows: rows.clamp(1, 256),
-        };
-        resize_seq += 1;
-        if let Ok(payload) = serde_json::to_vec(&ctrl) {
-            let frame = SessionStreamFrame::new(
-                SessionStreamFrameKind::Control,
-                account_epoch,
-                stream_id,
-                output_generation,
-                payload,
-            );
-            if let Ok(wire) = frame.encode() {
-                let _ = ws_sink.send(Message::Binary(wire.into())).await;
-            }
-        }
-    }
-
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
@@ -411,13 +451,87 @@ async fn run_live_handoff_terminal_pump(
         }
     });
 
+    let _outcome = drive_handoff_stream_pump(
+        bound.ws,
+        bound.account_epoch,
+        bound.stream_id,
+        bound.output_generation,
+        completion,
+        stdin_rx,
+        || crossterm::terminal::size().ok(),
+        |bytes| {
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(bytes);
+            let _ = stdout.flush();
+        },
+        |detail| {
+            let _ = write!(
+                std::io::stderr(),
+                "\r\nmeshharbor: stream error: {detail}\r\n"
+            );
+        },
+    )
+    .await?;
+
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_handoff_stream_pump<T, SizeF, OutF, ErrF>(
+    ws: WebSocketStream<T>,
+    account_epoch: u64,
+    stream_id: Uuid,
+    initial_output_generation: u64,
+    completion: &HandoffCompletion,
+    mut stdin_rx: mpsc::Receiver<Vec<u8>>,
+    mut read_size: SizeF,
+    mut on_stdout: OutF,
+    mut on_error: ErrF,
+) -> Result<HandoffPumpOutcome>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    SizeF: FnMut() -> Option<(u16, u16)>,
+    OutF: FnMut(&[u8]),
+    ErrF: FnMut(&str),
+{
+    let (mut ws_sink, mut ws_stream) = ws.split();
+    let mut output_generation = initial_output_generation;
+    let mut resize_seq = 1u64;
+    let mut active_lease: Option<RecipientWriterLease> = completion.initial_lease;
+    let mut confirmed_input_offset: u64 = active_lease
+        .map(|l| l.confirmed_input_offset)
+        .unwrap_or(0);
+    let mut next_input_offset: u64 = confirmed_input_offset;
+    let mut sent_input_bytes: u64 = 0;
+    let mut notify_enabled = true;
+
+    let mut last_size = read_size();
+    if let Some(lease) = active_lease
+        && let Some((cols, rows)) = last_size
+    {
+        send_resize_for_lease(
+            &mut ws_sink,
+            account_epoch,
+            stream_id,
+            output_generation,
+            lease,
+            &mut resize_seq,
+            cols,
+            rows,
+        )
+        .await;
+    }
+
     let mut parser = PasteAwareEscapeParser::new();
-    let mut last_size = crossterm::terminal::size().ok();
     let mut resize_poll = tokio::time::interval(Duration::from_millis(250));
     resize_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        let esc_deadline = parser.next_marker_deadline();
+        let esc_deadline = if active_lease.is_some() {
+            parser.next_marker_deadline()
+        } else {
+            None
+        };
         tokio::select! {
             _ = async {
                 if let Some(dl) = esc_deadline {
@@ -433,11 +547,16 @@ async fn run_live_handoff_terminal_pump(
                     account_epoch,
                     stream_id,
                     output_generation,
+                    &mut next_input_offset,
+                    &mut sent_input_bytes,
+                    &mut notify_enabled,
                 ).await? {
                     break;
                 }
             }
-            maybe_in = stdin_rx.recv() => {
+            // Board C #5: fence ALL keyboard input strictly until the recipient
+            // stream holds the authoritative committed writer lease!
+            maybe_in = stdin_rx.recv(), if active_lease.is_some() => {
                 let Some(raw) = maybe_in else {
                     break;
                 };
@@ -448,38 +567,32 @@ async fn run_live_handoff_terminal_pump(
                     account_epoch,
                     stream_id,
                     output_generation,
+                    &mut next_input_offset,
+                    &mut sent_input_bytes,
+                    &mut notify_enabled,
                 ).await? {
                     break;
                 }
             }
-            _ = resize_poll.tick() => {
-                if let Ok(cur) = crossterm::terminal::size()
+            _ = resize_poll.tick(), if active_lease.is_some() => {
+                if let Some(lease) = active_lease
+                    && let Some(cur) = read_size()
                     && Some(cur) != last_size
                     && cur.0 > 0
                     && cur.1 > 0
                 {
                     last_size = Some(cur);
-                    let ctrl = SessionStreamControl::Resize {
-                        writer_gen: completion.new_writer_gen,
-                        binding_gen: 0,
-                        binding_id: completion.recipient_binding_id,
-                        resize_seq,
-                        cols: cur.0.clamp(1, 512),
-                        rows: cur.1.clamp(1, 256),
-                    };
-                    resize_seq += 1;
-                    if let Ok(payload) = serde_json::to_vec(&ctrl) {
-                        let frame = SessionStreamFrame::new(
-                            SessionStreamFrameKind::Control,
-                            account_epoch,
-                            stream_id,
-                            output_generation,
-                            payload,
-                        );
-                        if let Ok(wire) = frame.encode() {
-                            let _ = ws_sink.send(Message::Binary(wire.into())).await;
-                        }
-                    }
+                    send_resize_for_lease(
+                        &mut ws_sink,
+                        account_epoch,
+                        stream_id,
+                        output_generation,
+                        lease,
+                        &mut resize_seq,
+                        cur.0,
+                        cur.1,
+                    )
+                    .await;
                 }
             }
             maybe_ws = ws_stream.next() => {
@@ -500,9 +613,7 @@ async fn run_live_handoff_terminal_pump(
                                     continue;
                                 }
                                 if let Ok((_off, bytes)) = frame.decode_output() && !bytes.is_empty() {
-                                    let mut stdout = std::io::stdout().lock();
-                                    let _ = stdout.write_all(bytes);
-                                    let _ = stdout.flush();
+                                    on_stdout(bytes);
                                     let ack = SessionStreamFrame::credit_replenish(
                                         account_epoch,
                                         stream_id,
@@ -511,6 +622,61 @@ async fn run_live_handoff_terminal_pump(
                                     );
                                     if let Ok(wire) = ack.encode() {
                                         let _ = ws_sink.send(Message::Binary(wire.into())).await;
+                                    }
+                                }
+                            }
+                            SessionStreamFrameKind::InputAck => {
+                                if let Ok((written_offset, _, _)) = frame.decode_input_ack() {
+                                    confirmed_input_offset =
+                                        confirmed_input_offset.max(written_offset);
+                                    next_input_offset = next_input_offset.max(written_offset);
+                                }
+                            }
+                            SessionStreamFrameKind::Control => {
+                                if let Ok(SessionStreamControl::LeaseGrant {
+                                    writer_gen,
+                                    binding_gen,
+                                    binding_id,
+                                    confirmed_input_offset: granted_offset,
+                                }) = serde_json::from_slice::<SessionStreamControl>(&frame.payload)
+                                {
+                                    // Accept LeaseGrant matching this recipient binding (both
+                                    // immediate commit and quiescence-delayed commit).
+                                    let matches_recipient =
+                                        binding_id == completion.recipient_binding_id
+                                            && writer_gen >= completion.new_writer_gen;
+                                    let is_newer = active_lease.is_none_or(|cur| {
+                                        writer_gen > cur.writer_gen
+                                            || (writer_gen == cur.writer_gen
+                                                && binding_gen >= cur.binding_gen)
+                                    });
+                                    if matches_recipient && is_newer {
+                                        let new_lease = RecipientWriterLease {
+                                            writer_gen,
+                                            binding_gen,
+                                            binding_id,
+                                            confirmed_input_offset: granted_offset,
+                                        };
+                                        let was_unleased = active_lease.is_none();
+                                        active_lease = Some(new_lease);
+                                        confirmed_input_offset = granted_offset;
+                                        next_input_offset = granted_offset;
+                                        if was_unleased
+                                            && let Some((cols, rows)) = read_size()
+                                        {
+                                            last_size = Some((cols, rows));
+                                            send_resize_for_lease(
+                                                &mut ws_sink,
+                                                account_epoch,
+                                                stream_id,
+                                                output_generation,
+                                                new_lease,
+                                                &mut resize_seq,
+                                                cols,
+                                                rows,
+                                            )
+                                            .await;
+                                        }
                                     }
                                 }
                             }
@@ -528,13 +694,12 @@ async fn run_live_handoff_terminal_pump(
                                     let carry_bytes = base64::engine::general_purpose::STANDARD
                                         .decode(&barrier.parser_carry_b64)
                                         .unwrap_or_default();
-                                    {
-                                        let mut stdout = std::io::stdout().lock();
-                                        let _ = stdout.write_all(b"\x1bc");
-                                        let _ = stdout.write_all(&state_bytes);
-                                        let _ = stdout.write_all(&carry_bytes);
-                                        let _ = stdout.flush();
-                                    }
+                                    let mut combined =
+                                        Vec::with_capacity(2 + state_bytes.len() + carry_bytes.len());
+                                    combined.extend_from_slice(b"\x1bc");
+                                    combined.extend_from_slice(&state_bytes);
+                                    combined.extend_from_slice(&carry_bytes);
+                                    on_stdout(&combined);
                                     let ack = SessionStreamFrame::snapshot_barrier_ack(
                                         account_epoch,
                                         stream_id,
@@ -549,7 +714,7 @@ async fn run_live_handoff_terminal_pump(
                             SessionStreamFrameKind::Close => break,
                             SessionStreamFrameKind::Error => {
                                 let detail = String::from_utf8_lossy(&frame.payload);
-                                let _ = write!(std::io::stderr(), "\r\nmeshharbor: stream error: {detail}\r\n");
+                                on_error(&detail);
                             }
                             _ => {}
                         }
@@ -565,15 +730,24 @@ async fn run_live_handoff_terminal_pump(
     }
 
     let _ = ws_sink.send(Message::Close(None)).await;
-    Ok(0)
+    Ok(HandoffPumpOutcome {
+        active_lease,
+        next_input_offset,
+        confirmed_input_offset,
+        sent_input_bytes,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_handoff_escape_actions<S>(
     actions: Vec<EscapeAction>,
     ws_sink: &mut S,
     account_epoch: u64,
     stream_id: Uuid,
     output_generation: u64,
+    next_input_offset: &mut u64,
+    sent_input_bytes: &mut u64,
+    notify_enabled: &mut bool,
 ) -> Result<bool>
 where
     S: futures::Sink<Message> + Unpin,
@@ -584,6 +758,7 @@ where
                 if bytes.is_empty() {
                     continue;
                 }
+                let n = bytes.len() as u64;
                 let frame = SessionStreamFrame::new(
                     SessionStreamFrameKind::Input,
                     account_epoch,
@@ -596,6 +771,8 @@ where
                 {
                     return Ok(false);
                 }
+                *next_input_offset = next_input_offset.saturating_add(n);
+                *sent_input_bytes = sent_input_bytes.saturating_add(n);
             }
             EscapeAction::Detach | EscapeAction::CtrlCDoubleDetach => {
                 if let Ok(payload) = serde_json::to_vec(&SessionStreamControl::Detach) {
@@ -629,7 +806,28 @@ where
                 }
                 return Ok(false);
             }
-            EscapeAction::Palette | EscapeAction::ToggleNotify | EscapeAction::CtrlCFirstQueued => {}
+            EscapeAction::ToggleNotify => {
+                let target_enabled = !*notify_enabled;
+                let ctrl = SessionStreamControl::NotifyPolicy {
+                    min_duration_secs: if target_enabled { 60 } else { 0 },
+                    on_nonzero_exit: target_enabled,
+                };
+                if let Ok(payload) = serde_json::to_vec(&ctrl) {
+                    let frame = SessionStreamFrame::new(
+                        SessionStreamFrameKind::Control,
+                        account_epoch,
+                        stream_id,
+                        output_generation,
+                        payload,
+                    );
+                    if let Ok(wire) = frame.encode()
+                        && ws_sink.send(Message::Binary(wire.into())).await.is_ok()
+                    {
+                        *notify_enabled = target_enabled;
+                    }
+                }
+            }
+            EscapeAction::Palette | EscapeAction::CtrlCFirstQueued => {}
         }
     }
     Ok(true)
@@ -928,5 +1126,163 @@ mod tests {
             "commit endpoint must NEVER be called when stream bind failed"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn recipient_stream_fences_input_until_lease_grant_and_initializes_confirmed_offset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let account_epoch = 7u64;
+        let stream_id = Uuid::new_v4();
+        let recipient_binding_id = Uuid::new_v4();
+        let completion = HandoffCompletion {
+            handoff_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            agent_id: ObjectId::new().to_hex(),
+            host_incarnation: Uuid::new_v4(),
+            account_epoch,
+            principal_id: "alice".into(),
+            recipient_binding_id,
+            new_writer_gen: 5,
+            initial_lease: None,
+            recovered_via_status_query: false,
+            stream_connected: true,
+        };
+
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+            // 1. Before LeaseGrant arrives, emit Output and verify ZERO Input/Resize arrives!
+            let out = SessionStreamFrame::output(account_epoch, stream_id, 1, 0, b"banner\n");
+            ws.send(Message::Binary(out.encode().unwrap().into()))
+                .await
+                .unwrap();
+
+            // Wait 80ms while client already has keyboard input queued in stdin_rx:
+            // client may send CreditReplenish, but MUST NOT send Input or Resize!
+            let wait_until = tokio::time::Instant::now() + Duration::from_millis(80);
+            while tokio::time::Instant::now() < wait_until {
+                match tokio::time::timeout(Duration::from_millis(20), ws.next()).await {
+                    Ok(Some(Ok(Message::Binary(raw)))) => {
+                        let f = SessionStreamFrame::decode(&raw).unwrap();
+                        assert_ne!(
+                            f.kind,
+                            SessionStreamFrameKind::Input,
+                            "Input frame MUST be fenced until LeaseGrant arrives"
+                        );
+                        assert_ne!(
+                            f.kind,
+                            SessionStreamFrameKind::Control,
+                            "Resize Control frame MUST NOT be sent before LeaseGrant arrives"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            // 2. Push quiescence-delayed LeaseGrant carrying authoritative lease + confirmed_input_offset.
+            let grant = SessionStreamControl::LeaseGrant {
+                writer_gen: 5,
+                binding_gen: 3,
+                binding_id: recipient_binding_id,
+                confirmed_input_offset: 4096,
+            };
+            let grant_frame = SessionStreamFrame::new(
+                SessionStreamFrameKind::Control,
+                account_epoch,
+                stream_id,
+                1,
+                serde_json::to_vec(&grant).unwrap(),
+            );
+            ws.send(Message::Binary(grant_frame.encode().unwrap().into()))
+                .await
+                .unwrap();
+
+            // 3. Now expect Resize with exact (writer_gen=5, binding_gen=3, binding_id) AND Input("ls\n").
+            let mut saw_resize = false;
+            let mut saw_input = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !(saw_resize && saw_input) && tokio::time::Instant::now() < deadline {
+                if let Ok(Some(Ok(Message::Binary(raw)))) =
+                    tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+                {
+                    let f = SessionStreamFrame::decode(&raw).unwrap();
+                    match f.kind {
+                        SessionStreamFrameKind::Control => {
+                            let ctrl: SessionStreamControl =
+                                serde_json::from_slice(&f.payload).unwrap();
+                            if let SessionStreamControl::Resize {
+                                writer_gen,
+                                binding_gen,
+                                binding_id,
+                                cols,
+                                rows,
+                                ..
+                            } = ctrl
+                            {
+                                assert_eq!(writer_gen, 5);
+                                assert_eq!(binding_gen, 3);
+                                assert_eq!(binding_id, recipient_binding_id);
+                                assert_eq!((cols, rows), (120, 40));
+                                saw_resize = true;
+                            }
+                        }
+                        SessionStreamFrameKind::Input => {
+                            assert_eq!(f.payload, b"ls\n");
+                            saw_input = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(saw_resize, "must emit Resize with committed lease after LeaseGrant");
+            assert!(saw_input, "must emit queued Input after LeaseGrant");
+
+            let close = SessionStreamFrame::new(
+                SessionStreamFrameKind::Close,
+                account_epoch,
+                stream_id,
+                1,
+                b"done".to_vec(),
+            );
+            let _ = ws.send(Message::Binary(close.encode().unwrap().into())).await;
+        });
+
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (stdin_tx, stdin_rx) = mpsc::channel(8);
+        // Queue keyboard input BEFORE LeaseGrant arrives!
+        stdin_tx.send(b"ls\n".to_vec()).await.unwrap();
+
+        let mut received_stdout = Vec::new();
+        let outcome = drive_handoff_stream_pump(
+            ws,
+            account_epoch,
+            stream_id,
+            1,
+            &completion,
+            stdin_rx,
+            || Some((120, 40)),
+            |b| received_stdout.extend_from_slice(b),
+            |e| panic!("unexpected stream error: {e}"),
+        )
+        .await
+        .unwrap();
+
+        srv.await.unwrap();
+        assert_eq!(received_stdout, b"banner\n");
+        assert_eq!(
+            outcome.active_lease,
+            Some(RecipientWriterLease {
+                writer_gen: 5,
+                binding_gen: 3,
+                binding_id: recipient_binding_id,
+                confirmed_input_offset: 4096,
+            })
+        );
+        assert_eq!(outcome.sent_input_bytes, 3);
+        assert_eq!(outcome.next_input_offset, 4099);
     }
 }

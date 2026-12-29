@@ -16,6 +16,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, patch, post},
 };
+use base64::Engine as _;
 use dashmap::DashMap;
 use meshharbor_core::{ApiError, Core, extractors::auth::AuthUser};
 use meshharbor_id::ObjectId;
@@ -35,7 +36,7 @@ use crate::NetworkState;
 use authz::{authorize_session_access, resolve_principal_scope};
 use search::{
     HubNodeRecordingSearchClient, NodeRecordingSearchClient, TwoTierSearchBounds,
-    execute_two_tier_search,
+    execute_two_tier_search_with_e2ee,
 };
 
 /// One pending coalesced `RequestInventoryResync` queued for an agent.
@@ -365,16 +366,88 @@ pub struct SearchSessionsBody {
     pub include_recordings: bool,
     #[serde(default)]
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub client_pub_b64: Option<String>,
+    #[serde(default)]
+    pub client_nonce_b64: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RecordingEventsQuery {
+    #[serde(default)]
+    pub client_pub_b64: Option<String>,
+    #[serde(default)]
+    pub client_nonce_b64: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ExportRecordingQuery {
     #[serde(default = "default_export_format")]
     pub format: String,
+    #[serde(default)]
+    pub client_pub_b64: Option<String>,
+    #[serde(default)]
+    pub client_nonce_b64: Option<String>,
 }
 
 fn default_export_format() -> String {
     "mhrec".to_string()
+}
+
+/// Validate required client ephemeral E2EE parameters (`client_pub_b64`, `client_nonce_b64`)
+/// for opaque ciphertext-only recording endpoints (`Board B #7`).
+pub(crate) fn validate_required_e2ee_client_params(
+    client_pub_b64: Option<&str>,
+    client_nonce_b64: Option<&str>,
+) -> Result<(String, String), ApiError> {
+    let pub_raw = client_pub_b64
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "client_pub_b64 query parameter is required for E2EE recording retrieval".into(),
+            )
+        })?;
+    let nonce_raw = client_nonce_b64
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "client_nonce_b64 query parameter is required for E2EE recording retrieval".into(),
+            )
+        })?;
+
+    let pub_bytes = base64::engine::general_purpose::STANDARD
+        .decode(pub_raw)
+        .map_err(|_| ApiError::BadRequest("Invalid base64 in client_pub_b64".into()))?;
+    if pub_bytes.is_empty() || pub_bytes.len() > 256 {
+        return Err(ApiError::BadRequest(
+            "Invalid decoded length for client_pub_b64".into(),
+        ));
+    }
+    let nonce_bytes = base64::engine::general_purpose::STANDARD
+        .decode(nonce_raw)
+        .map_err(|_| ApiError::BadRequest("Invalid base64 in client_nonce_b64".into()))?;
+    if nonce_bytes.is_empty() || nonce_bytes.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "Invalid decoded length for client_nonce_b64".into(),
+        ));
+    }
+    Ok((pub_raw.to_string(), nonce_raw.to_string()))
+}
+
+/// Validate optional client ephemeral E2EE parameters on `/search`: if either is supplied,
+/// both must be present and valid base64.
+pub(crate) fn validate_optional_e2ee_client_params(
+    client_pub_b64: Option<&str>,
+    client_nonce_b64: Option<&str>,
+) -> Result<Option<(String, String)>, ApiError> {
+    let has_pub = client_pub_b64.is_some_and(|s| !s.trim().is_empty());
+    let has_nonce = client_nonce_b64.is_some_and(|s| !s.trim().is_empty());
+    if !has_pub && !has_nonce {
+        return Ok(None);
+    }
+    validate_required_e2ee_client_params(client_pub_b64, client_nonce_b64).map(Some)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -617,12 +690,55 @@ pub async fn inspect_session(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = parse_tid(&tenant_id)?;
     let sid = parse_sid(&session_id)?;
-    let detail = state
+    let mut detail = state
         .ssh_directory
         .get_session_detail(tid, sid)
         .await
         .map_err(map_dir_err)?;
     authorize_session_access(&state.core, tid, auth.user_id, &detail.session, false).await?;
+
+    // Opportunistically refresh authoritative live `writer_gen` / `binding_gen`
+    // from the online target host's `SessionArbiter` so CLI/Web handoff never sees
+    // stale generation zero (`Board C #6`).
+    let is_live = matches!(
+        detail.session.process_state,
+        ProcessState::Starting | ProcessState::Running
+    );
+    if is_live && state.fleet.rc_hub.is_agent_online(detail.session.agent_id) {
+        if let Ok(reply) = state
+            .fleet
+            .rc_hub
+            .ssh_session_control_on_agent(
+                detail.session.agent_id,
+                tid,
+                sid.to_string(),
+                detail.session.host_incarnation.to_string(),
+                auth.user_id.to_hex(),
+                "query_status".to_string(),
+                None,
+                None,
+                None,
+                None,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            && reply.ok
+        {
+            if let Some(wg) = reply.writer_gen {
+                detail.session.writer_gen = wg;
+            }
+            if let Some(bg) = reply.binding_gen {
+                detail.session.binding_gen = bg;
+            }
+            if reply.writer_gen.is_some() || reply.binding_gen.is_some() {
+                let _ = state
+                    .ssh_directory
+                    .update_session_writer_lease(tid, sid, reply.writer_gen, reply.binding_gen)
+                    .await;
+            }
+        }
+    }
+
     Ok(Json(serde_json::to_value(detail).unwrap_or_default()))
 }
 
@@ -867,9 +983,14 @@ pub async fn search_sessions(
         Vec::new()
     };
 
+    let e2ee_pair = validate_optional_e2ee_client_params(
+        body.client_pub_b64.as_deref(),
+        body.client_nonce_b64.as_deref(),
+    )?;
+
     let client: Arc<dyn NodeRecordingSearchClient> =
         Arc::new(HubNodeRecordingSearchClient::new(state.fleet.rc_hub.clone(), tid));
-    let res = execute_two_tier_search(
+    let res = execute_two_tier_search_with_e2ee(
         &state.ssh_directory,
         tid,
         &body.query,
@@ -878,6 +999,8 @@ pub async fn search_sessions(
         &candidate_nodes,
         client,
         TwoTierSearchBounds::default(),
+        e2ee_pair.as_ref().map(|(p, _)| p.as_str()),
+        e2ee_pair.as_ref().map(|(_, n)| n.as_str()),
     )
     .await
     .map_err(map_dir_err)?;
@@ -913,10 +1036,15 @@ pub struct ControlDirectorySessionBody {
     pub expected_writer_gen: Option<u64>,
     #[serde(default)]
     pub device_label: Option<String>,
+    #[serde(default)]
+    pub notify_min_secs: Option<u32>,
+    #[serde(default)]
+    pub notify_on_nonzero: Option<bool>,
 }
 
-/// Authoritative server-side control transition (`handoff` / `steal` / `watch` / `attach` / `detach` / `kill`)
-/// forwarded directly to the target agent's live `ssh-pty-host` `SessionArbiter` (Board C P1 #24).
+/// Authoritative server-side control transition
+/// (`handoff` / `steal` / `watch` / `attach` / `detach` / `kill` / `query_status` / `notify_policy`)
+/// forwarded directly to the target agent's live `ssh-pty-host` `SessionArbiter` (Board C P1 #24 & P2 #4).
 pub async fn control_session(
     State(state): State<NetworkState>,
     auth: AuthUser,
@@ -928,13 +1056,22 @@ pub async fn control_session(
     let action = body.action.trim().to_ascii_lowercase();
     let require_write = match action.as_str() {
         "watch" | "query_status" => false,
-        "handoff" | "steal" | "attach" | "detach" | "kill" => true,
+        "handoff" | "steal" | "attach" | "detach" | "kill" | "notify_policy" => true,
         other => {
             return Err(ApiError::BadRequest(format!(
                 "Unsupported session control action: {other}"
             )));
         }
     };
+    if action == "notify_policy"
+        && body.notify_min_secs.is_none()
+        && body.notify_on_nonzero.is_none()
+    {
+        return Err(ApiError::BadRequest(
+            "notify_policy requires notify_min_secs and/or notify_on_nonzero".into(),
+        ));
+    }
+
     let sess = state
         .ssh_directory
         .get_session(tid, sid)
@@ -957,13 +1094,41 @@ pub async fn control_session(
             sid.to_string(),
             sess.host_incarnation.to_string(),
             auth.user_id.to_hex(),
-            action,
+            action.clone(),
             body.expected_writer_gen,
             body.device_label.or_else(|| Some("web-browser".to_string())),
+            body.notify_min_secs,
+            body.notify_on_nonzero,
             std::time::Duration::from_secs(10),
         )
         .await
         .map_err(|e| ApiError::ServiceUnavailable(format!("Session control failed: {e}")))?;
+
+    let mut persisted_notify_min_secs = sess.notify_min_secs;
+    let mut persisted_notify_on_nonzero = sess.notify_on_nonzero;
+
+    if reply.ok {
+        if reply.writer_gen.is_some() || reply.binding_gen.is_some() {
+            let _ = state
+                .ssh_directory
+                .update_session_writer_lease(tid, sid, reply.writer_gen, reply.binding_gen)
+                .await;
+        }
+        if action == "notify_policy"
+            && let Ok(Some(updated)) = state
+                .ssh_directory
+                .update_session_notify_policy(
+                    tid,
+                    sid,
+                    body.notify_min_secs,
+                    body.notify_on_nonzero,
+                )
+                .await
+        {
+            persisted_notify_min_secs = updated.notify_min_secs;
+            persisted_notify_on_nonzero = updated.notify_on_nonzero;
+        }
+    }
 
     Ok(Json(serde_json::json!({
         "ok": reply.ok,
@@ -972,19 +1137,29 @@ pub async fn control_session(
         "writer_gen": reply.writer_gen,
         "binding_gen": reply.binding_gen,
         "binding_id": reply.binding_id,
+        "confirmed_input_offset": reply.confirmed_input_offset,
+        "notify_min_secs": persisted_notify_min_secs,
+        "notify_on_nonzero": persisted_notify_on_nonzero,
         "message": reply.message,
         "conflict": reply.conflict,
     })))
 }
 
-/// Zero-disk bounded replay event retrieval endpoint (Board C P1 #15).
-/// Enforces live revocation and streams decoded timed `MHRec` events directly from the
-/// target node in memory without ever writing recording blobs to Control Plane disk or PG.
+/// Zero-disk bounded E2EE replay event retrieval endpoint (`Board B #7`).
+/// Requires valid `client_pub_b64` and `client_nonce_b64` query parameters, enforces
+/// live revocation, and returns ONLY the opaque ciphertext envelope encrypted by the
+/// target agent directly to the requesting client's ephemeral P-256 key (zero plaintext
+/// recording bytes ever exist on the Control Plane!).
 pub async fn get_recording_events(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path((tenant_id, session_id)): Path<(String, String)>,
+    Query(q): Query<RecordingEventsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let (client_pub_b64, client_nonce_b64) = validate_required_e2ee_client_params(
+        q.client_pub_b64.as_deref(),
+        q.client_nonce_b64.as_deref(),
+    )?;
     let tid = parse_tid(&tenant_id)?;
     let sid = parse_sid(&session_id)?;
     let detail = state
@@ -1009,75 +1184,92 @@ pub async fn get_recording_events(
         .as_ref()
         .and_then(|m| m.manifest.unavailable_reason.clone());
 
-    if state.fleet.rc_hub.is_agent_online(detail.session.agent_id)
-        && unavailable_reason.is_none()
-    {
-        if let Ok(reply) = state
-            .fleet
-            .rc_hub
-            .ssh_recording_events_on_agent(
-                detail.session.agent_id,
-                tid,
-                sid.to_string(),
-                "events".to_string(),
-                2 * 1024 * 1024,
-                std::time::Duration::from_secs(10),
-            )
-            .await
-            && reply.ok
-        {
-            return Ok((
-                StatusCode::OK,
-                headers,
-                Json(serde_json::json!({
-                    "session": detail.session,
-                    "commands": detail.commands,
-                    "recording_manifest": detail.recording_manifest,
-                    "cols": reply.cols.max(80),
-                    "rows": reply.rows.max(24),
-                    "duration_ms": reply.duration_ms,
-                    "events": reply.events,
-                    "replaced_non_utf8_bytes": reply.replaced_non_utf8_bytes,
-                    "compaction_gaps": reply.compaction_gaps,
-                    "truncated": reply.truncated,
-                    "source": "agent_mhrec",
-                    "control_plane_blob_buffering": false,
-                })),
-            ));
-        }
+    if unavailable_reason.is_some() {
+        return Ok((
+            StatusCode::OK,
+            headers,
+            Json(serde_json::json!({
+                "ok": false,
+                "request_id": "",
+                "session_id": sid,
+                "format": "events",
+                "agent_pub_b64": null,
+                "agent_nonce_b64": null,
+                "peer_auth_sig_b64": null,
+                "ciphertext_b64": null,
+                "error": unavailable_reason,
+                "control_plane_blob_buffering": false,
+            })),
+        ));
     }
+
+    if !state.fleet.rc_hub.is_agent_online(detail.session.agent_id) {
+        return Ok((
+            StatusCode::OK,
+            headers,
+            Json(serde_json::json!({
+                "ok": false,
+                "request_id": "",
+                "session_id": sid,
+                "format": "events",
+                "agent_pub_b64": null,
+                "agent_nonce_b64": null,
+                "peer_auth_sig_b64": null,
+                "ciphertext_b64": null,
+                "error": "agent_offline",
+                "control_plane_blob_buffering": false,
+            })),
+        ));
+    }
+
+    let reply = state
+        .fleet
+        .rc_hub
+        .ssh_recording_events_on_agent(
+            detail.session.agent_id,
+            tid,
+            sid.to_string(),
+            "events".to_string(),
+            2 * 1024 * 1024,
+            client_pub_b64,
+            client_nonce_b64,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("Recording retrieval failed: {e}")))?;
 
     Ok((
         StatusCode::OK,
         headers,
         Json(serde_json::json!({
-            "session": detail.session,
-            "commands": detail.commands,
-            "recording_manifest": detail.recording_manifest,
-            "cols": 120,
-            "rows": 32,
-            "duration_ms": 0,
-            "events": [],
-            "replaced_non_utf8_bytes": 0,
-            "compaction_gaps": 0,
-            "truncated": false,
-            "source": if unavailable_reason.is_some() { "recording_unavailable" } else { "agent_offline_or_missing" },
-            "unavailable_reason": unavailable_reason,
+            "ok": reply.ok,
+            "request_id": reply.request_id,
+            "session_id": sid,
+            "format": "events",
+            "agent_pub_b64": reply.agent_pub_b64,
+            "agent_nonce_b64": reply.agent_nonce_b64,
+            "peer_auth_sig_b64": reply.peer_auth_sig_b64,
+            "ciphertext_b64": reply.ciphertext_b64,
+            "error": reply.error,
             "control_plane_blob_buffering": false,
         })),
     ))
 }
 
-/// Recording export descriptor endpoint (`.mhrec` or `.cast`).
-/// Strictly enforces live access revocation AND zero disk buffering (`X-Accel-Buffering: no`)
-/// on the Control Plane: streams bounded export content in memory when the target node is
-/// online without ever buffering recording blobs onto Control Plane disk or PostgreSQL.
+/// Opaque E2EE recording export endpoint (`.mhrec` or `.cast`).
+/// Requires valid `client_pub_b64` and `client_nonce_b64` query parameters, enforces live
+/// access revocation AND zero disk buffering (`X-Accel-Buffering: no`), and returns ONLY
+/// the opaque ciphertext envelope encrypted directly by the target agent to the client.
 pub async fn export_recording(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path((tenant_id, session_id)): Path<(String, String)>,
     Query(q): Query<ExportRecordingQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let (client_pub_b64, client_nonce_b64) = validate_required_e2ee_client_params(
+        q.client_pub_b64.as_deref(),
+        q.client_nonce_b64.as_deref(),
+    )?;
     let format = match q.format.trim().to_ascii_lowercase().as_str() {
         "mhrec" => "mhrec",
         "cast" => "cast",
@@ -1112,61 +1304,73 @@ pub async fn export_recording(
         HeaderValue::from_static("no-store, no-cache"),
     );
 
-    let short_id: String = sid.to_string().chars().take(8).collect();
-    let filename = format!("meshharbor-{short_id}.{format}");
-    let mut content_text: Option<String> = None;
-    let mut content_b64: Option<String> = None;
-    let mut byte_length: u64 = manifest.total_compressed_bytes.max(0) as u64;
-    let mut non_utf8_replacements: u64 = 0;
-    let mut compaction_gaps: u64 = manifest.manifest.gap_markers.len() as u64;
-
-    if state.fleet.rc_hub.is_agent_online(sess.agent_id)
-        && manifest.manifest.unavailable_reason.is_none()
-        && let Ok(reply) = state
-            .fleet
-            .rc_hub
-            .ssh_recording_events_on_agent(
-                sess.agent_id,
-                tid,
-                sid.to_string(),
-                format.to_string(),
-                2 * 1024 * 1024,
-                std::time::Duration::from_secs(10),
-            )
-            .await
-        && reply.ok
-    {
-        if let Some(txt) = reply.content_text {
-            byte_length = txt.len() as u64;
-            content_text = Some(txt);
-        }
-        if let Some(b64) = reply.content_b64 {
-            content_b64 = Some(b64);
-        }
-        non_utf8_replacements = reply.replaced_non_utf8_bytes;
-        compaction_gaps = reply.compaction_gaps;
+    if manifest.manifest.unavailable_reason.is_some() {
+        return Ok((
+            StatusCode::OK,
+            headers,
+            Json(serde_json::json!({
+                "ok": false,
+                "request_id": "",
+                "session_id": sid,
+                "format": format,
+                "agent_pub_b64": null,
+                "agent_nonce_b64": null,
+                "peer_auth_sig_b64": null,
+                "ciphertext_b64": null,
+                "error": manifest.manifest.unavailable_reason,
+                "control_plane_blob_buffering": false,
+            })),
+        ));
     }
+
+    if !state.fleet.rc_hub.is_agent_online(sess.agent_id) {
+        return Ok((
+            StatusCode::OK,
+            headers,
+            Json(serde_json::json!({
+                "ok": false,
+                "request_id": "",
+                "session_id": sid,
+                "format": format,
+                "agent_pub_b64": null,
+                "agent_nonce_b64": null,
+                "peer_auth_sig_b64": null,
+                "ciphertext_b64": null,
+                "error": "agent_offline",
+                "control_plane_blob_buffering": false,
+            })),
+        ));
+    }
+
+    let reply = state
+        .fleet
+        .rc_hub
+        .ssh_recording_events_on_agent(
+            sess.agent_id,
+            tid,
+            sid.to_string(),
+            format.to_string(),
+            2 * 1024 * 1024,
+            client_pub_b64,
+            client_nonce_b64,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("Recording export failed: {e}")))?;
 
     Ok((
         StatusCode::OK,
         headers,
         Json(serde_json::json!({
+            "ok": reply.ok,
+            "request_id": reply.request_id,
             "session_id": sid,
-            "agent_id": sess.agent_id,
-            "host_incarnation": sess.host_incarnation,
             "format": format,
-            "filename": filename,
-            "completeness": manifest.completeness,
-            "sha256": manifest.sha256,
-            "total_compressed_bytes": manifest.total_compressed_bytes,
-            "byte_length": byte_length,
-            "content_text": content_text,
-            "content_b64": content_b64,
-            "non_utf8_replacements": non_utf8_replacements,
-            "compaction_gaps": compaction_gaps,
-            "storage_locations": manifest.manifest.storage_locations,
-            "retained_ranges": manifest.manifest.retained_ranges,
-            "gap_markers": manifest.manifest.gap_markers,
+            "agent_pub_b64": reply.agent_pub_b64,
+            "agent_nonce_b64": reply.agent_nonce_b64,
+            "peer_auth_sig_b64": reply.peer_auth_sig_b64,
+            "ciphertext_b64": reply.ciphertext_b64,
+            "error": reply.error,
             "control_plane_blob_buffering": false,
         })),
     ))
@@ -1219,4 +1423,50 @@ pub async fn verify_retained_recording_access(
         .map_err(map_dir_err)?;
     authorize_session_access(core, tenant_id, user_id, &sess, false).await?;
     Ok(sess)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_e2ee_client_param_validation_rejects_missing_and_invalid_base64() {
+        let valid_pub = base64::engine::general_purpose::STANDARD.encode([4u8; 65]);
+        let valid_nonce = base64::engine::general_purpose::STANDARD.encode([9u8; 16]);
+
+        assert!(matches!(
+            validate_required_e2ee_client_params(None, Some(&valid_nonce)),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_required_e2ee_client_params(Some(&valid_pub), None),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_required_e2ee_client_params(Some("!!!not-base64!!!"), Some(&valid_nonce)),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_required_e2ee_client_params(Some(&valid_pub), Some("bad*nonce")),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert_eq!(
+            validate_required_e2ee_client_params(Some(&valid_pub), Some(&valid_nonce)).unwrap(),
+            (valid_pub.clone(), valid_nonce.clone())
+        );
+
+        // Optional search E2EE pair: neither -> Ok(None); only one -> 400 BadRequest; both valid -> Ok(Some).
+        assert_eq!(
+            validate_optional_e2ee_client_params(None, None).unwrap(),
+            None
+        );
+        assert!(matches!(
+            validate_optional_e2ee_client_params(Some(&valid_pub), None),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert_eq!(
+            validate_optional_e2ee_client_params(Some(&valid_pub), Some(&valid_nonce)).unwrap(),
+            Some((valid_pub, valid_nonce))
+        );
+    }
 }

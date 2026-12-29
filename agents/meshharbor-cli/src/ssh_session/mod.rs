@@ -5,6 +5,7 @@
 //! Native Terminal Handoff (`_handoff`).
 
 pub mod api;
+pub mod e2ee;
 pub mod escape;
 pub mod handoff;
 pub mod mission_control;
@@ -348,8 +349,102 @@ pub async fn cmd_mission_control(
     }
 }
 
+/// Authoritative session coordinates required before creating a transactional handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthoritativeHandoffParams {
+    pub host_incarnation: Uuid,
+    pub expected_writer_gen: u64,
+}
+
+fn extract_writer_gen_from_json(val: &serde_json::Value) -> Option<u64> {
+    val.get("writer_gen")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            val.get("session")
+                .and_then(|s| s.get("writer_gen"))
+                .and_then(|v| v.as_u64())
+        })
+        .or_else(|| {
+            val.get("outcome")
+                .and_then(|o| o.get("Status").or_else(|| o.get("status")))
+                .and_then(|s| s.get("writer_gen"))
+                .and_then(|v| v.as_u64())
+        })
+}
+
+/// Resolve authoritative `(host_incarnation, expected_writer_gen)` for `attach --handoff`
+/// from session inspect and/or live `query_status` responses.
+///
+/// Strictly fails closed whenever `writer_gen` is absent OR `writer_gen == 0` while an
+/// active writer is present — NEVER silently defaulting `expected_writer_gen` to `0`
+/// (Board C #6).
+pub fn resolve_authoritative_handoff_params(
+    reference: &str,
+    summary: &SessionSummaryView,
+    inspect_detail: Option<&serde_json::Value>,
+    live_status: Option<&serde_json::Value>,
+) -> Result<AuthoritativeHandoffParams> {
+    let inspect_session = inspect_detail
+        .and_then(|d| d.get("session"))
+        .or(inspect_detail);
+
+    let host_incarnation = inspect_session
+        .and_then(|s| s.get("host_incarnation"))
+        .and_then(|v| v.as_str())
+        .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        .or_else(|| {
+            live_status
+                .and_then(|s| s.get("host_incarnation"))
+                .and_then(|v| v.as_str())
+                .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot initiate transactional handoff for `{reference}`: authoritative host_incarnation unavailable"
+            )
+        })?;
+
+    let writer_gen = live_status
+        .and_then(extract_writer_gen_from_json)
+        .or_else(|| inspect_detail.and_then(extract_writer_gen_from_json));
+
+    let has_active_writer = summary.attachment_state == AttachmentState::Attached
+        || inspect_session
+            .and_then(|s| s.get("attachment_state"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|st| st.eq_ignore_ascii_case("attached"))
+        || inspect_session
+            .and_then(|s| s.get("writer_device"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|w| !w.trim().is_empty())
+        || live_status
+            .and_then(|s| s.get("writer_device"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|w| !w.trim().is_empty());
+
+    let expected_writer_gen = match writer_gen {
+        None => {
+            bail!(
+                "cannot initiate transactional handoff for `{reference}`: authoritative writer_gen is unavailable from session inspect/status (refusing to submit default 0); ensure the session directory/host reports live writer_gen or use `mh ssh attach {reference} --takeover`"
+            );
+        }
+        Some(0) if has_active_writer => {
+            bail!(
+                "cannot initiate transactional handoff for `{reference}`: session reports an active writer but writer_gen is 0 (stale or unavailable); refusing to submit expected_writer_gen=0"
+            );
+        }
+        Some(wg) => wg,
+    };
+
+    Ok(AuthoritativeHandoffParams {
+        host_incarnation,
+        expected_writer_gen,
+    })
+}
+
 /// `mh ssh attach <ref> --handoff` — initiate & execute a transactional handoff
-/// to this terminal without silently discarding `--handoff` (Board C P1 #23).
+/// to this terminal without silently discarding `--handoff` or defaulting
+/// `expected_writer_gen` to `0` (Board C #6).
 pub async fn cmd_attach_handoff(reference: &str) -> Result<i32> {
     let sessions = load_sessions_merged(None, None, None, false, false).await;
     let needle = reference.trim();
@@ -367,20 +462,29 @@ pub async fn cmd_attach_handoff(reference: &str) -> Result<i32> {
     let sid = Uuid::parse_str(summary.session_id.trim())
         .with_context(|| format!("session `{}` does not have a valid UUID", summary.session_id))?;
 
-    // Resolve host_incarnation and expected_writer_gen from Control Plane inspect when available.
-    let mut host_incarnation: Option<Uuid> = None;
-    let mut expected_writer_gen: u64 = 0;
+    // Resolve host_incarnation and authoritative writer_gen from Control Plane inspect,
+    // falling back to live `query_status` control RPC if inspect lacks live writer_gen.
+    let mut inspect_detail: Option<serde_json::Value> = None;
+    let mut live_status: Option<serde_json::Value> = None;
     if let Ok(cp) = ControlPlaneClient::discover().await {
         let path = cp.tenant_path(&format!("ssh-directory/sessions/{sid}"));
-        if let Ok(detail) = cp.get_json::<serde_json::Value>(&path).await
-            && let Some(s) = detail.get("session")
-        {
-            host_incarnation = s
-                .get("host_incarnation")
-                .and_then(|v| v.as_str())
-                .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
-            if let Some(wg) = s.get("writer_gen").and_then(|v| v.as_u64()) {
-                expected_writer_gen = wg;
+        if let Ok(detail) = cp.get_json::<serde_json::Value>(&path).await {
+            inspect_detail = Some(detail);
+        }
+        let needs_live_status = inspect_detail
+            .as_ref()
+            .and_then(extract_writer_gen_from_json)
+            .is_none_or(|wg| wg == 0 && summary.attachment_state == AttachmentState::Attached);
+        if needs_live_status {
+            let ctrl_path = cp.tenant_path(&format!("ssh-directory/sessions/{sid}/control"));
+            if let Ok(resp) = cp
+                .post_json::<_, serde_json::Value>(
+                    &ctrl_path,
+                    &serde_json::json!({ "action": "query_status", "device_label": "mh-cli" }),
+                )
+                .await
+            {
+                live_status = Some(resp);
             }
         }
     }
@@ -404,18 +508,51 @@ pub async fn cmd_attach_handoff(reference: &str) -> Result<i32> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let inc = host_incarnation.ok_or_else(|| {
-        anyhow::anyhow!(
-            "cannot initiate transactional handoff for `{needle}`: authoritative host_incarnation unavailable"
-        )
-    })?;
+    // If live writer_gen is still missing/zero and host_incarnation is known, try local
+    // daemon `query_status` once before failing closed.
+    let maybe_inc = inspect_detail
+        .as_ref()
+        .and_then(|d| d.get("session").or(Some(d)))
+        .and_then(|s| s.get("host_incarnation"))
+        .and_then(|v| v.as_str())
+        .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
+    if live_status.as_ref().and_then(extract_writer_gen_from_json).is_none()
+        && inspect_detail
+            .as_ref()
+            .and_then(extract_writer_gen_from_json)
+            .is_none_or(|wg| wg == 0 && summary.attachment_state == AttachmentState::Attached)
+        && let Some(inc) = maybe_inc
+    {
+        let query_body = serde_json::json!({
+            "agent_id": summary.agent_id,
+            "session_id": sid.to_string(),
+            "host_incarnation": inc.to_string(),
+            "action": "query_status",
+            "account_epoch": account_epoch,
+            "principal_id": principal_id,
+        });
+        if let Ok(local_resp) = local
+            .post_json::<_, serde_json::Value>("/api/local/session/control", &query_body)
+            .await
+        {
+            live_status = Some(local_resp);
+        }
+    }
+
+    let auth_params = resolve_authoritative_handoff_params(
+        needle,
+        &summary,
+        inspect_detail.as_ref(),
+        live_status.as_ref(),
+    )?;
+
     let create_body = serde_json::json!({
         "session_key": {
             "agent_id": summary.agent_id,
             "session_id": sid.to_string(),
-            "host_incarnation": inc.to_string(),
+            "host_incarnation": auth_params.host_incarnation.to_string(),
         },
-        "expected_writer_gen": expected_writer_gen,
+        "expected_writer_gen": auth_params.expected_writer_gen,
         "account_epoch": account_epoch,
         "principal_id": principal_id,
     });
@@ -762,6 +899,26 @@ pub fn filter_search_result_since(
     res
 }
 
+/// Record explicit reduced/degraded coverage in `fb.coverage.offline` for BOTH
+/// Tier-1 (metadata) and Tier-2 (deep) search whenever the server search failed
+/// or was unreachable — including when local fallback yields 0 hits (Board C P2 #3).
+pub fn apply_control_plane_fallback_coverage(
+    fb: &mut SearchResultView,
+    deep: bool,
+    reason: Option<&str>,
+) {
+    let scope = if deep {
+        "local metadata fallback only; server directory & tier-2 recording scan skipped"
+    } else {
+        "local metadata fallback only; server directory search skipped"
+    };
+    let entry = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(detail) => format!("reduced coverage ({scope}): {detail}"),
+        None => format!("reduced coverage ({scope})"),
+    };
+    fb.coverage.offline.push(entry);
+}
+
 /// Two-Tier Search (`mh ssh search <query> [--deep] [--device D] [--since 7d] [--json]`).
 pub async fn cmd_search(
     query: &str,
@@ -778,21 +935,23 @@ pub async fn cmd_search(
         .transpose()?
         .map(|dur| now_unix_ms().saturating_sub(dur));
 
-    // Try Control Plane Two-Tier Search endpoint first; propagate auth failures
-    // explicitly, resolve device names -> ObjectId, normalize `--since`, and
-    // disclose degraded coverage honestly if falling back offline (Board C P2 #11).
+    // Try Control Plane Two-Tier Search endpoint first (with E2EE for deep recording
+    // search); propagate auth failures explicitly, resolve device names -> ObjectId,
+    // normalize `--since`, and disclose reduced coverage honestly for BOTH Tier-1 and
+    // Tier-2 whenever falling back offline (Board C P2 #3 & Board A F16).
     let result = match ControlPlaneClient::discover().await {
         Ok(cp) => {
             let resolved_agent_id = resolve_search_agent_id(&cp, device).await?;
-            let path = cp.tenant_path("ssh-directory/search");
-            let req = serde_json::json!({
-                "query": query,
-                "case_sensitive": case_sensitive,
-                "include_recordings": deep,
-                "agent_id": resolved_agent_id,
-                "since_unix_ms": min_ts_ms,
-            });
-            match cp.post_json::<_, serde_json::Value>(&path, &req).await {
+            match cp
+                .search_sessions_e2ee(
+                    query,
+                    case_sensitive,
+                    deep,
+                    resolved_agent_id.as_deref(),
+                    min_ts_ms,
+                )
+                .await
+            {
                 Ok(val) => filter_search_result_since(
                     parse_two_tier_search_response(query, deep, &val),
                     min_ts_ms,
@@ -810,11 +969,8 @@ pub async fn cmd_search(
                         started.elapsed().as_millis() as u64,
                     )
                     .await;
-                    if deep {
-                        fb.coverage.offline.push(format!(
-                            "control_plane_unreachable ({err}); tier-2 recording scan skipped"
-                        ));
-                    }
+                    let detail = format!("control_plane_unreachable ({err})");
+                    apply_control_plane_fallback_coverage(&mut fb, deep, Some(&detail));
                     fb
                 }
             }
@@ -832,12 +988,8 @@ pub async fn cmd_search(
                 started.elapsed().as_millis() as u64,
             )
             .await;
-            if deep {
-                fb.coverage.offline.push(
-                    "control_plane_unavailable; tier-2 recording scan skipped (local metadata only)"
-                        .to_string(),
-                );
-            }
+            let detail = format!("control_plane_unavailable ({err})");
+            apply_control_plane_fallback_coverage(&mut fb, deep, Some(&detail));
             fb
         }
     };
@@ -1032,6 +1184,93 @@ fn parse_since_duration_ms(raw: &str) -> Result<u64> {
     Ok(n.saturating_mul(mult_ms))
 }
 
+fn replay_recording_from_e2ee_events(
+    label: &str,
+    device: &str,
+    val: &serde_json::Value,
+) -> Result<ReplayRecording> {
+    let cols = val
+        .get("cols")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120)
+        .clamp(20, 512) as u16;
+    let rows = val
+        .get("rows")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(32)
+        .clamp(5, 256) as u16;
+    let mut events = Vec::new();
+    let mut chapters = Vec::new();
+    let mut raw_off = 0u64;
+    if let Some(arr) = val.get("events").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let ts_ms = item
+                .get("offset_ms")
+                .or_else(|| item.get("ts_ms"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let kind_str = item
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("output")
+                .to_ascii_lowercase();
+            let payload = if let Some(b64) = item.get("data_b64").and_then(|v| v.as_str()) {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.as_bytes())
+                    .unwrap_or_default()
+            } else {
+                item.get("data")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.as_bytes().to_vec())
+                    .unwrap_or_default()
+            };
+            let start = item
+                .get("raw_offset")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(raw_off);
+            let end = start.saturating_add(payload.len() as u64);
+            raw_off = end;
+            let kind = match kind_str.as_str() {
+                "marker" | "command" | "command_marker" => {
+                    chapters.push(self::replay::ReplayChapter {
+                        index: chapters.len(),
+                        ts_ms,
+                        command_text: String::from_utf8_lossy(&payload).trim().to_string(),
+                        exit_code: item
+                            .get("exit_code")
+                            .and_then(|v| v.as_i64())
+                            .map(|c| c as i32),
+                        event_index: events.len(),
+                    });
+                    self::replay::ReplayFrameKind::CommandMarker
+                }
+                "gap" | "compaction_gap" => self::replay::ReplayFrameKind::CompactionGap,
+                "resize" => self::replay::ReplayFrameKind::Resize,
+                _ => self::replay::ReplayFrameKind::Output,
+            };
+            events.push(self::replay::ReplayEvent {
+                frame_seq: idx as u64 + 1,
+                ts_ms,
+                raw_offset_start: start,
+                raw_offset_end: end,
+                kind,
+                payload,
+            });
+        }
+    }
+    Ok(ReplayRecording {
+        session_label: label.to_string(),
+        device: device.to_string(),
+        cols,
+        rows,
+        started_unix_ms: 0,
+        events,
+        chapters,
+        raw_mhrec_bytes: None,
+    })
+}
+
 /// Teleport-style `mh ssh replay <ref> [--at MM:SS] [--text] [--export file.cast|file.mhrec]`.
 pub async fn cmd_replay(
     reference: &str,
@@ -1046,7 +1285,7 @@ pub async fn cmd_replay(
     };
 
     // Load directly from disk when `reference` points to a `.mhrec` / `.cast` file;
-    // otherwise resolve local recording store under state dir.
+    // otherwise check local recording store, then fetch remotely over E2EE Control Plane!
     let candidate_path = PathBuf::from(reference);
     let rec = if candidate_path.is_file() {
         ReplayRecording::load_from_path(&candidate_path)?
@@ -1061,6 +1300,51 @@ pub async fn cmd_replay(
             ReplayRecording::load_from_path(&mhrec_candidate)?
         } else if cast_candidate.is_file() {
             ReplayRecording::load_from_path(&cast_candidate)?
+        } else if let Ok(cp) = ControlPlaneClient::discover().await
+            && let Ok(sid) = resolve_uuid_reference(reference).await
+        {
+            if let Some(ref dest) = export_path {
+                let ext = dest
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(ext.as_str(), "cast" | "mhrec") {
+                    let exported = cp.fetch_recording_export_e2ee(sid, &ext, None).await?;
+                    if let Some(b64) = exported.get("content_b64").and_then(|v| v.as_str()) {
+                        use base64::Engine as _;
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(b64.as_bytes())
+                            .context("decoding decrypted export content_b64")?;
+                        std::fs::write(dest, &bytes)
+                            .with_context(|| format!("writing {}", dest.display()))?;
+                        println!("Exported {} bytes to {}.", bytes.len(), dest.display());
+                        return Ok(0);
+                    } else if let Some(txt) = exported.get("content_text").and_then(|v| v.as_str())
+                    {
+                        std::fs::write(dest, txt.as_bytes())
+                            .with_context(|| format!("writing {}", dest.display()))?;
+                        let replaced = exported
+                            .get("non_utf8_replacements")
+                            .or_else(|| exported.get("replaced_non_utf8_bytes"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        println!(
+                            "Exported {} bytes to {} ({replaced} non-UTF-8 byte(s) replaced).",
+                            txt.len(),
+                            dest.display()
+                        );
+                        return Ok(0);
+                    }
+                }
+            }
+            let events_val = cp.fetch_recording_events_e2ee(sid, None).await?;
+            let dev = events_val
+                .get("session")
+                .and_then(|s| s.get("device_name").or_else(|| s.get("agent_id")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("remote");
+            replay_recording_from_e2ee_events(reference, dev, &events_val)?
         } else {
             bail!(
                 "recording for `{reference}` not found locally at {} — pass a `.mhrec`/`.cast` path or ensure recording is enabled on the target node",
@@ -1336,5 +1620,130 @@ mod board_c_tests {
         let res = filter_search_result_since(res, Some(3_000));
         assert_eq!(res.hits.len(), 1);
         assert_eq!(res.hits[0].session_id, "s2");
+    }
+
+    #[test]
+    fn attach_handoff_rejects_missing_or_zero_writer_gen_and_forwards_present_writer_gen() {
+        let inc = Uuid::parse_str("99999999-aaaa-4bbb-8ccc-dddddddddddd").unwrap();
+        let summary_attached = SessionSummaryView {
+            session_id: "11111111-2222-4333-8444-555555555555".into(),
+            short_id: "11111111".into(),
+            device: "gpu-box".into(),
+            agent_id: "507f1f77bcf86cd799439011".into(),
+            name: Some("train".into()),
+            tags: vec![],
+            cwd: None,
+            fg_process: None,
+            last_command: None,
+            exit_code: None,
+            oom_killed: None,
+            process_state: ProcessState::Running,
+            connectivity_state: ConnectivityState::Online,
+            attachment_state: AttachmentState::Attached,
+            recording_state: RecordingState::Active,
+            carrier: None,
+            rtt_ms: None,
+            watchers: 0,
+            pinned: false,
+            created_at_unix_ms: 1000,
+            last_activity_at_unix_ms: 2000,
+        };
+
+        // 1. Missing writer_gen in inspect DTO MUST be rejected (NEVER default to 0!).
+        let detail_missing = serde_json::json!({
+            "session": {
+                "host_incarnation": inc.to_string(),
+                "attachment_state": "attached",
+                "writer_device": "macbook"
+            }
+        });
+        let err_missing = resolve_authoritative_handoff_params(
+            "train",
+            &summary_attached,
+            Some(&detail_missing),
+            None,
+        )
+        .unwrap_err();
+        assert!(err_missing.to_string().contains("writer_gen"));
+
+        // 2. writer_gen == 0 when an active writer is present MUST be rejected!
+        let detail_zero = serde_json::json!({
+            "session": {
+                "host_incarnation": inc.to_string(),
+                "attachment_state": "attached",
+                "writer_device": "macbook",
+                "writer_gen": 0
+            }
+        });
+        let err_zero = resolve_authoritative_handoff_params(
+            "train",
+            &summary_attached,
+            Some(&detail_zero),
+            None,
+        )
+        .unwrap_err();
+        assert!(err_zero.to_string().contains("writer_gen is 0"));
+
+        // 3. Present authoritative writer_gen is forwarded faithfully!
+        let detail_ok = serde_json::json!({
+            "session": {
+                "host_incarnation": inc.to_string(),
+                "attachment_state": "attached",
+                "writer_gen": 7
+            }
+        });
+        let ok = resolve_authoritative_handoff_params(
+            "train",
+            &summary_attached,
+            Some(&detail_ok),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.host_incarnation, inc);
+        assert_eq!(ok.expected_writer_gen, 7);
+
+        // 4. Live query_status writer_gen overrides missing inspect writer_gen cleanly!
+        let live_ok = serde_json::json!({ "ok": true, "writer_gen": 11 });
+        let ok_live = resolve_authoritative_handoff_params(
+            "train",
+            &summary_attached,
+            Some(&detail_missing),
+            Some(&live_ok),
+        )
+        .unwrap();
+        assert_eq!(ok_live.expected_writer_gen, 11);
+    }
+
+    #[test]
+    fn search_fallback_discloses_reduced_coverage_for_both_tiers_including_empty_hits() {
+        for deep in [false, true] {
+            let mut fb = SearchResultView {
+                query: "nonexistent".into(),
+                deep,
+                hits: Vec::new(),
+                coverage: SearchCoverageView {
+                    searched: Vec::new(),
+                    offline: Vec::new(),
+                    timed_out: Vec::new(),
+                    truncated: Vec::new(),
+                    response_truncated: false,
+                    elapsed_ms: 12,
+                },
+            };
+            apply_control_plane_fallback_coverage(
+                &mut fb,
+                deep,
+                Some("control_plane_unreachable (connection refused)"),
+            );
+            assert!(fb.hits.is_empty());
+            assert_eq!(fb.coverage.offline.len(), 1);
+            assert!(fb.coverage.offline[0].contains("reduced coverage"));
+
+            let rendered =
+                render_search_results(&fb, 100, &Theme::plain(), CjkWidthMode::Narrow);
+            assert!(rendered.contains("No matching sessions"));
+            assert!(rendered.contains("offline=1"));
+            assert!(rendered.contains("reduced coverage"));
+        }
     }
 }

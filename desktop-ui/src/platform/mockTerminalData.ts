@@ -1328,6 +1328,30 @@ export function createMockTerminalDomain(getState: () => MockTerminalState, getA
         runs: j.runs.map((r) => ({ ...r, chunks: [...r.chunks] })),
       }))
     },
+    async getExecJobDetail(jobId: string): Promise<ExecJobView> {
+      const target = getState().jobs.find((j) => j.job_id === jobId)
+      if (!target) throw new Error('Job not found')
+      return {
+        ...target,
+        runs: target.runs.map((r) => ({ ...r, chunks: [...r.chunks] })),
+      }
+    },
+    async getExecJobOutput(jobId: string) {
+      const target = getState().jobs.find((j) => j.job_id === jobId)
+      if (!target) return []
+      return target.runs.flatMap((r) =>
+        r.chunks.map((c) => ({
+          event: 'output_chunk',
+          job_id: target.job_id,
+          attempt_id: r.attempt_id,
+          agent_id: r.agent_id,
+          stream: c.stream,
+          stream_offset: c.stream_offset,
+          text: c.text,
+          ts_ms: c.ts_ms,
+        })),
+      )
+    },
     async createExecJob(input: CreateExecJobInput): Promise<ExecJobView> {
       const st = getState()
       const seq = ++st.nextSeq

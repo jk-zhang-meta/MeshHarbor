@@ -90,7 +90,7 @@ pub(crate) const IPC_V2_META_PUSH: u8 = 0x93;
 #[cfg(feature = "ssh-server")]
 pub(crate) const IPC_V2_ATTACHED: u8 = 0x94;
 
-/// Session-arbiter & event-stream IPC frame tags (`0x95..=0x9B`).
+/// Session-arbiter & event-stream IPC frame tags (`0x95..=0x9F`).
 #[cfg(feature = "ssh-server")]
 pub(crate) const IPC_SESSION_CONTROL_REQ: u8 = 0x95;
 #[cfg(feature = "ssh-server")]
@@ -105,6 +105,14 @@ pub(crate) const IPC_SESSION_HANDOFF_COMMIT: u8 = 0x99;
 pub(crate) const IPC_SESSION_EVENT_PUSH: u8 = 0x9A;
 #[cfg(feature = "ssh-server")]
 pub(crate) const IPC_SESSION_SUBSCRIBE_EVENTS: u8 = 0x9B;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_HANDOFF_QUERY: u8 = 0x9C;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_HANDOFF_QUERY_RESP: u8 = 0x9D;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_NOTIFY_POLICY: u8 = 0x9E;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_RECORDING_QUOTA: u8 = 0x9F;
 
 /// Structured session control IPC request forwarded from `meshharbord` to `ssh-pty-host`
 /// and executed directly by [`arbiter::SessionArbiter`].
@@ -128,6 +136,9 @@ pub struct SessionControlIpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<meshharbor_node_core::session::SnapshotFrame>,
     pub host_incarnation: uuid::Uuid,
+    /// Host's authoritative OS-confirmed `written_offset` for the active or granted writer (`Board A F13`).
+    #[serde(default)]
+    pub confirmed_input_offset: u64,
 }
 
 /// OS-confirmed input response emitted strictly after low-level `write_once()` advances
@@ -163,6 +174,8 @@ pub enum SessionInputIpcResponse {
 #[cfg(feature = "ssh-server")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionHandoffCommitIpcRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<uuid::Uuid>,
     pub expected_writer_gen: u64,
     pub recipient_binding_id: uuid::Uuid,
     pub recipient_principal_id: String,
@@ -170,6 +183,36 @@ pub struct SessionHandoffCommitIpcRequest {
     pub recipient_device_label: Option<String>,
     #[serde(default = "default_handoff_commit_deadline_ms")]
     pub deadline_ms: u32,
+}
+
+/// Authoritative per-`handoff_id` status query sent from daemon to `ssh-pty-host` (`Board A F2`).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHandoffQueryIpcRequest {
+    pub handoff_id: uuid::Uuid,
+}
+
+/// Authoritative per-`handoff_id` status reply returned by `ssh-pty-host`.
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHandoffQueryIpcResponse {
+    pub handoff_id: uuid::Uuid,
+    pub outcome: arbiter::HostHandoffOutcome,
+    pub host_incarnation: uuid::Uuid,
+}
+
+/// Authoritative notification policy update persisted on target `ssh-pty-host` (`Board C P2 #4`).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionNotifyPolicyIpcRequest {
+    pub policy: meshharbor_node_core::session::NotifyPolicy,
+}
+
+/// Dynamic recording byte quota update pushed from daemon `NodeResourceBroker` (`Board A F4`).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRecordingQuotaIpcRequest {
+    pub budget_bytes: u64,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -210,10 +253,23 @@ pub enum SessionHostEventPush {
         start_offset: u64,
         bytes: Vec<u8>,
     },
+    /// Explicit signal pushed whenever a slow subscriber's host IPC queue overflowed
+    /// so even a dropped final chunk triggers immediate snapshot recovery (`Board A F9`).
+    OutputOverflow {
+        output_generation: u64,
+        head_offset: u64,
+    },
     SnapshotReady(meshharbor_node_core::session::SnapshotFrame),
+    /// Targeted lease promotion delivered on BOTH immediate handoff commit AND
+    /// quiescence-delayed promotion; streams apply it ONLY if `target_binding_id` or
+    /// `handoff_id` matches their own pending promotion (`Board A F2`, `F14`, `Board C #5`).
     QuiescencePromoted {
         lease: meshharbor_node_core::session::WriterLease,
         is_handoff_commit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff_id: Option<uuid::Uuid>,
+        #[serde(default)]
+        confirmed_input_offset: u64,
     },
     RecordingUsage {
         session_id: uuid::Uuid,
@@ -720,6 +776,36 @@ enum StdinOp {
     Eof,
 }
 
+/// Internal signal channel type preserving `SIGQUIT` distinctly from `SIGTERM` (`Board A P2-C`).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostProcessSignal {
+    Int,
+    Term,
+    Hup,
+    Kill,
+    Quit,
+}
+
+#[cfg(feature = "ssh-server")]
+impl From<SignalKind> for HostProcessSignal {
+    fn from(s: SignalKind) -> Self {
+        match s {
+            SignalKind::Int => Self::Int,
+            SignalKind::Term => Self::Term,
+            SignalKind::Hup => Self::Hup,
+            SignalKind::Kill => Self::Kill,
+        }
+    }
+}
+
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone)]
+struct SessionSubState {
+    sub: SessionSubscribeEventsRequest,
+    output_overflowed: bool,
+}
+
 #[cfg(feature = "ssh-server")]
 struct PendingLegacyQuiesceAttach {
     conn_id: u64,
@@ -831,7 +917,7 @@ struct HostCore {
     stdin_tx: Option<mpsc::Sender<StdinOp>>,
     /// Spillover queue when an earlier OS write is in flight on the legacy streaming path.
     pending_stdin: std::collections::VecDeque<(u64, u64, Vec<u8>)>,
-    sig_tx: Option<mpsc::Sender<SignalKind>>,
+    sig_tx: Option<mpsc::Sender<HostProcessSignal>>,
     pty_kill_tx: Option<tokio::sync::oneshot::Sender<u32>>,
     pty_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
     child_pid: Option<u32>,
@@ -850,7 +936,7 @@ struct HostCore {
     /// Session-protocol observer connections mapped to arbiter observer UUIDs.
     session_observers: std::collections::HashMap<u64, uuid::Uuid>,
     /// Subscribed IPC connections receiving live [`SessionHostEventPush`] updates.
-    session_event_subs: std::collections::HashMap<u64, SessionSubscribeEventsRequest>,
+    session_event_subs: std::collections::HashMap<u64, SessionSubState>,
     /// All currently open daemon IPC control/attach connections.
     conns: std::collections::HashMap<u64, ConnHandle>,
     /// Per-connection attach nonces & pixel geometry received before `AttachStart`.
@@ -894,6 +980,8 @@ struct HostCore {
     recording_session_cap_bytes: Option<u64>,
     recording_state: meshharbor_node_core::session::RecordingState,
     last_reported_recording_bytes: u64,
+    /// Authoritative session notification policy persisted on this host (`Board C P2 #4`).
+    notify_policy: meshharbor_node_core::session::NotifyPolicy,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -1038,6 +1126,7 @@ impl HostCore {
             recording_session_cap_bytes: meta.recording_session_cap_bytes,
             recording_state: initial_recording_state,
             last_reported_recording_bytes: 0,
+            notify_policy: meshharbor_node_core::session::NotifyPolicy::Default,
         })
     }
 
@@ -1216,26 +1305,18 @@ impl HostCore {
     }
 
     /// Ingest raw PTY output bytes with exact `[0, N)` snapshot ordering (`I7`, `I12`),
-    /// feed the live `MhRecRecorder` (`P1 #6`), and stream real output chunks to
-    /// subscribed local viewers (`P1 #2`).
+    /// feed the live `MhRecRecorder` BEFORE feeding `data` into `profile_vt` so mandatory
+    /// rotation keyframes capture exact boundary `[0, seq)` WITH `parser_carry` (`Board A F5`),
+    /// and stream real output chunks to subscribed local viewers (`P1 #2`, `Board A F9`).
     fn ingest_pty_output(&mut self, data: Vec<u8>, now_ms: u64) {
         if let Some(prev_flushed) = self.flood_coalescer.flush_due(now_ms) {
             self.emit_coalesced(prev_flushed);
         }
         let seq = self.ring.push(&data);
-        self.vt.process(&data);
-        for blk in self.command_tracker.feed_pty_output(&data, now_ms) {
-            self.record_completed_command_block(blk);
-        }
-        if !data.is_empty() {
-            self.vt_parse_backlog.push_back(data.clone());
-            self.drain_one_vt_slice();
-        }
-        let out_gen = self.profile_vt.output_generation();
-        self.arbiter
-            .set_output_cursor(out_gen, self.ring.head_offset());
 
-        // Feed live `MhRecRecorder` governed by session opt-out & node budget (`P1 #6`).
+        // Feed live `MhRecRecorder` STRICTLY BEFORE appending `data` to `vt_parse_backlog` /
+        // `profile_vt` so any rotation keyframe captures exact boundary `[0, seq)` AND includes
+        // `parser_carry` with ZERO duplicated output (`Board A F5`).
         if !data.is_empty() && self.recorder.is_some() {
             let mut rec = self.recorder.take().unwrap();
             let append_res = rec.append_output(
@@ -1243,7 +1324,19 @@ impl HostCore {
                 now_ms,
                 seq,
                 &data,
-                Some(|_raw_off: u64| self.capture_exact_snapshot().state.to_vec()),
+                Some(|expected_off: u64| {
+                    let snap = self.capture_exact_snapshot();
+                    debug_assert_eq!(
+                        snap.at_offset, expected_off,
+                        "recording keyframe boundary must equal exact chunk start offset"
+                    );
+                    let mut raw_kf = Vec::with_capacity(
+                        snap.state.len() + snap.parser_carry.as_bytes().len(),
+                    );
+                    raw_kf.extend_from_slice(snap.state.as_ref());
+                    raw_kf.extend_from_slice(snap.parser_carry.as_bytes());
+                    raw_kf
+                }),
             );
             match append_res {
                 Ok(_) => {
@@ -1271,7 +1364,19 @@ impl HostCore {
             }
         }
 
-        // Push live output bytes to subscribed local streaming viewers (`P1 #2`).
+        self.vt.process(&data);
+        for blk in self.command_tracker.feed_pty_output(&data, now_ms) {
+            self.record_completed_command_block(blk);
+        }
+        if !data.is_empty() {
+            self.vt_parse_backlog.push_back(data.clone());
+            self.drain_one_vt_slice();
+        }
+        let out_gen = self.profile_vt.output_generation();
+        self.arbiter
+            .set_output_cursor(out_gen, self.ring.head_offset());
+
+        // Push live output bytes to subscribed local streaming viewers (`P1 #2`, `Board A F9`).
         if !data.is_empty() {
             let mut off = seq;
             for chunk in data.chunks(MAX_DATA_CHUNK) {
@@ -1289,7 +1394,35 @@ impl HostCore {
         }
     }
 
-    fn push_session_event(&self, event: SessionHostEventPush) {
+    /// Emit pending explicit `OutputOverflow` notices for any subscriber whose IPC queue
+    /// previously saturated so even a dropped final chunk triggers snapshot recovery (`Board A F9`).
+    fn flush_subscriber_overflow_notices(&mut self) {
+        let out_gen = self.profile_vt.output_generation();
+        let head_offset = self.ring.head_offset();
+        let Ok(overflow_body) = serde_json::to_vec(&SessionHostEventPush::OutputOverflow {
+            output_generation: out_gen,
+            head_offset,
+        }) else {
+            return;
+        };
+        for (&cid, st) in &mut self.session_event_subs {
+            if st.output_overflowed
+                && let Some(ch) = self.conns.get(&cid)
+                && ch
+                    .tx
+                    .try_send(OutboundIpc::Raw(
+                        IPC_SESSION_EVENT_PUSH,
+                        overflow_body.clone(),
+                    ))
+                    .is_ok()
+            {
+                st.output_overflowed = false;
+            }
+        }
+    }
+
+    fn push_session_event(&mut self, event: SessionHostEventPush) {
+        self.flush_subscriber_overflow_notices();
         let Ok(body) = serde_json::to_vec(&event) else {
             return;
         };
@@ -1303,7 +1436,8 @@ impl HostCore {
                 | SessionHostEventPush::RecordingUsage { .. }
                 | SessionHostEventPush::Exited { .. }
         );
-        for (&cid, sub) in &self.session_event_subs {
+        for (&cid, st) in &mut self.session_event_subs {
+            let sub = &st.sub;
             let want = if is_output {
                 sub.include_output
             } else if is_snapshot {
@@ -1314,14 +1448,24 @@ impl HostCore {
                 true
             };
             if want && let Some(ch) = self.conns.get(&cid) {
-                let _ = ch
+                if is_output && st.output_overflowed {
+                    // Already flagged overflowed; wait for explicit `OutputOverflow` notice
+                    // to clear before sending further stale-gap output chunks.
+                    continue;
+                }
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = ch
                     .tx
-                    .try_send(OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, body.clone()));
+                    .try_send(OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, body.clone()))
+                {
+                    if is_output {
+                        st.output_overflowed = true;
+                    }
+                }
             }
         }
     }
 
-    fn emit_viewer_delta_event(&self) {
+    fn emit_viewer_delta_event(&mut self) {
         let session_id = uuid::Uuid::from_bytes(self.descriptor.sid.0);
         let writer_device = self
             .arbiter
@@ -1448,7 +1592,7 @@ impl HostCore {
         let has_dir_sub = self
             .session_event_subs
             .values()
-            .any(|s| s.include_directory_events);
+            .any(|st| st.sub.include_directory_events);
         if has_dir_sub {
             self.push_session_event(SessionHostEventPush::CommandBlockCompleted(block));
         } else {
@@ -1548,7 +1692,7 @@ impl HostCore {
             }
             HostQueryV2::SendSignal { signal } => {
                 if let Some(tx) = &self.sig_tx {
-                    let _ = tx.try_send(signal);
+                    let _ = tx.try_send(HostProcessSignal::from(signal));
                     self.build_state_resp(true, None, None)
                 } else {
                     self.build_state_resp(false, Some("session process is not running".into()), None)
@@ -1754,7 +1898,7 @@ impl HostCore {
             let _ = ack_tx.send(InternalEvent::StdinWriterClosed).await;
         });
 
-        let (sig_tx, mut sig_rx) = mpsc::channel::<SignalKind>(16);
+        let (sig_tx, mut sig_rx) = mpsc::channel::<HostProcessSignal>(16);
         self.sig_tx = Some(sig_tx);
 
         // Spawn reader + waiter task owning `pty` so kill signal & bounded output drain work cleanly.
@@ -1797,24 +1941,30 @@ impl HostCore {
                         #[cfg(unix)]
                         {
                             let c_sig = match sig {
-                                SignalKind::Int => libc::SIGINT,
-                                SignalKind::Term => libc::SIGTERM,
-                                SignalKind::Hup => libc::SIGHUP,
-                                SignalKind::Kill => libc::SIGKILL,
+                                HostProcessSignal::Int => libc::SIGINT,
+                                HostProcessSignal::Term => libc::SIGTERM,
+                                HostProcessSignal::Hup => libc::SIGHUP,
+                                HostProcessSignal::Kill => libc::SIGKILL,
+                                HostProcessSignal::Quit => libc::SIGQUIT,
                             };
                             let _ = pty.signal_group(c_sig);
                         }
                         #[cfg(windows)]
                         {
                             match sig {
-                                SignalKind::Int => {
+                                HostProcessSignal::Int => {
                                     let _ = pty.handle().send_ctrl_c();
                                 }
-                                SignalKind::Term | SignalKind::Hup | SignalKind::Kill => {
+                                HostProcessSignal::Term
+                                | HostProcessSignal::Hup
+                                | HostProcessSignal::Kill => {
                                     break pty
                                         .terminate_and_wait()
                                         .await
                                         .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?;
+                                }
+                                HostProcessSignal::Quit => {
+                                    // SIGQUIT is unsupported on Windows; never silently map to SIGTERM (`Board A P2-C`).
                                 }
                             }
                         }
@@ -2015,11 +2165,28 @@ impl HostCore {
                 }
                 arbiter::ArbiterEffect::SendSignal { sig } => {
                     let mapped = match sig {
-                        meshharbor_node_core::session::ProcessSignal::Int => Some(SignalKind::Int),
-                        meshharbor_node_core::session::ProcessSignal::Term => Some(SignalKind::Term),
-                        meshharbor_node_core::session::ProcessSignal::Hup => Some(SignalKind::Hup),
-                        meshharbor_node_core::session::ProcessSignal::Kill => Some(SignalKind::Kill),
-                        meshharbor_node_core::session::ProcessSignal::Quit => Some(SignalKind::Term),
+                        meshharbor_node_core::session::ProcessSignal::Int => {
+                            Some(HostProcessSignal::Int)
+                        }
+                        meshharbor_node_core::session::ProcessSignal::Term => {
+                            Some(HostProcessSignal::Term)
+                        }
+                        meshharbor_node_core::session::ProcessSignal::Hup => {
+                            Some(HostProcessSignal::Hup)
+                        }
+                        meshharbor_node_core::session::ProcessSignal::Kill => {
+                            Some(HostProcessSignal::Kill)
+                        }
+                        meshharbor_node_core::session::ProcessSignal::Quit => {
+                            #[cfg(unix)]
+                            {
+                                Some(HostProcessSignal::Quit)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                None
+                            }
+                        }
                         meshharbor_node_core::session::ProcessSignal::Winch => {
                             let (cols, rows) = self.arbiter.current_dimensions();
                             if let Some(handle) = &self.pty_handle {
@@ -2049,8 +2216,16 @@ impl HostCore {
                 arbiter::ArbiterEffect::QuiescencePromoted {
                     lease,
                     is_handoff_commit,
+                    handoff_id,
+                    confirmed_input_offset,
                 } => {
-                    self.handle_quiescence_promoted(lease, is_handoff_commit, now_ms);
+                    self.handle_quiescence_promoted(
+                        lease,
+                        is_handoff_commit,
+                        handoff_id,
+                        confirmed_input_offset,
+                        now_ms,
+                    );
                 }
             }
         }
@@ -2060,11 +2235,15 @@ impl HostCore {
         &mut self,
         lease: meshharbor_node_core::session::WriterLease,
         is_handoff_commit: bool,
+        handoff_id: Option<uuid::Uuid>,
+        confirmed_input_offset: u64,
         now_ms: u64,
     ) {
         self.push_session_event(SessionHostEventPush::QuiescencePromoted {
             lease: lease.clone(),
             is_handoff_commit,
+            handoff_id,
+            confirmed_input_offset,
         });
         if let Some(pending) = self.pending_session_control_quiesce.take() {
             let outcome = if is_handoff_commit {
@@ -2083,6 +2262,7 @@ impl HostCore {
                 outcome,
                 snapshot,
                 host_incarnation: self.host_incarnation,
+                confirmed_input_offset,
             };
             if let Ok(body) = serde_json::to_vec(&resp) {
                 self.send_raw_to_conn(pending.conn_id, IPC_SESSION_CONTROL_RESP, body);
@@ -2111,6 +2291,7 @@ impl HostCore {
             },
             snapshot: None,
             host_incarnation: self.host_incarnation,
+            confirmed_input_offset: self.arbiter.active_written_offset(),
         };
         if let Ok(body) = serde_json::to_vec(&resp) {
             self.send_raw_to_conn(pending.conn_id, IPC_SESSION_CONTROL_RESP, body);
@@ -2198,6 +2379,30 @@ impl HostCore {
 
     fn handle_session_control_ipc(&mut self, conn_id: u64, req: SessionControlIpcRequest) {
         let now_ms = now_unix_ms();
+
+        // Explicit unsupported signal rejection on Windows (`Board A P2-C`):
+        // never silently execute `SIGQUIT` as `SIGTERM`.
+        #[cfg(not(unix))]
+        if matches!(
+            req.request.intent,
+            meshharbor_node_core::session::SessionControlIntent::Signal {
+                sig: meshharbor_node_core::session::ProcessSignal::Quit
+            }
+        ) {
+            let resp = SessionControlIpcResponse {
+                outcome: meshharbor_node_core::session::ControlOutcome::Conflict {
+                    detail: "SIGQUIT is unsupported on Windows".into(),
+                },
+                snapshot: None,
+                host_incarnation: self.host_incarnation,
+                confirmed_input_offset: self.arbiter.active_written_offset(),
+            };
+            if let Ok(body) = serde_json::to_vec(&resp) {
+                self.send_raw_to_conn(conn_id, IPC_SESSION_CONTROL_RESP, body);
+            }
+            return;
+        }
+
         let quiesce_wait_ms = match &req.request.intent {
             meshharbor_node_core::session::SessionControlIntent::Attach { quiesce_wait_ms }
             | meshharbor_node_core::session::SessionControlIntent::Steal {
@@ -2255,6 +2460,13 @@ impl HostCore {
             return;
         }
 
+        let confirmed_input_offset = match &outcome {
+            meshharbor_node_core::session::ControlOutcome::Granted { lease }
+            | meshharbor_node_core::session::ControlOutcome::HandoffCommitted { lease } => {
+                self.arbiter.written_offset_for(lease.input_stream_id)
+            }
+            _ => self.arbiter.active_written_offset(),
+        };
         let snapshot = req
             .include_snapshot
             .then(|| self.capture_exact_snapshot());
@@ -2262,6 +2474,7 @@ impl HostCore {
             outcome,
             snapshot,
             host_incarnation: self.host_incarnation,
+            confirmed_input_offset,
         };
         if let Ok(body) = serde_json::to_vec(&resp) {
             self.send_raw_to_conn(conn_id, IPC_SESSION_CONTROL_RESP, body);
@@ -2275,69 +2488,89 @@ impl HostCore {
         req: SessionHandoffCommitIpcRequest,
     ) {
         let now_ms = now_unix_ms();
+        let handoff_id = req.handoff_id.unwrap_or_else(uuid::Uuid::new_v4);
         let recipient_caller = arbiter::CallerIdentity {
             principal_id: req.recipient_principal_id.clone(),
             device_label: req.recipient_device_label.clone(),
         };
-        self.arbiter
-            .register_handoff_recipient(req.recipient_binding_id, recipient_caller.clone());
 
-        let handoff_req = meshharbor_node_core::session::SessionControlRequest {
-            protocol_revision: meshharbor_node_core::session::SESSION_PROTOCOL_REVISION,
-            request_id: uuid::Uuid::new_v4(),
-            issued_at_unix_ms: now_ms,
-            expires_at_unix_ms: now_ms.saturating_add(60_000),
-            request_digest: [0u8; 32],
-            session: self.arbiter.session_key(),
-            intent: meshharbor_node_core::session::SessionControlIntent::Handoff {
-                expected_writer_gen: req.expected_writer_gen,
-                deadline_ms: req.deadline_ms,
-                recipient_binding_id: req.recipient_binding_id,
-            },
-        }
-        .with_computed_digest();
-        let (ho_outcome, ho_effects) =
-            self.arbiter
-                .handle_control(&handoff_req, recipient_caller, now_ms);
-        self.execute_arbiter_effects(ho_effects, now_ms);
+        let (final_outcome, effects) = self.arbiter.commit_handoff_transaction(
+            handoff_id,
+            req.expected_writer_gen,
+            req.recipient_binding_id,
+            recipient_caller,
+            now_ms,
+        );
+        self.execute_arbiter_effects(effects, now_ms);
 
-        let final_outcome = match ho_outcome {
-            meshharbor_node_core::session::ControlOutcome::HandoffPending {
-                handoff_id,
-                incumbent_writer_gen,
-                ..
-            } => match self
-                .arbiter
-                .acknowledge_handoff(handoff_id, incumbent_writer_gen, now_ms)
-            {
-                Some((ack_outcome, ack_effects)) => {
-                    self.execute_arbiter_effects(ack_effects, now_ms);
-                    // Revoke legacy active_attach if one was holding the previous generation.
-                    if let Some((old_id, _, old_tx)) = self.active_attach.take() {
-                        let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(
-                            WireFrame::Notice(NoticeKind::Superseded),
-                        )));
-                        self.legacy_writer_lease = None;
-                        self.disconnect_conn(old_id);
-                    }
-                    ack_outcome
-                }
-                None => meshharbor_node_core::session::ControlOutcome::HandoffTimedOut {
-                    writer_gen: incumbent_writer_gen,
-                },
-            },
-            other => other,
+        let confirmed_input_offset = match &final_outcome {
+            meshharbor_node_core::session::ControlOutcome::HandoffCommitted { lease } => {
+                let offset = self.arbiter.written_offset_for(lease.input_stream_id);
+                // Immediately notify the matching recipient stream of its committed writer lease
+                // (`Board A F14`, `Board C #5`); unrelated viewers/observers ignore non-matching binding_id!
+                self.push_session_event(SessionHostEventPush::QuiescencePromoted {
+                    lease: lease.clone(),
+                    is_handoff_commit: true,
+                    handoff_id: Some(handoff_id),
+                    confirmed_input_offset: offset,
+                });
+                offset
+            }
+            _ => self.arbiter.active_written_offset(),
         };
 
         let resp = SessionControlIpcResponse {
             outcome: final_outcome,
             snapshot: None,
             host_incarnation: self.host_incarnation,
+            confirmed_input_offset,
         };
         if let Ok(body) = serde_json::to_vec(&resp) {
             self.send_raw_to_conn(conn_id, IPC_SESSION_CONTROL_RESP, body);
         }
         self.emit_viewer_delta_event();
+    }
+
+    fn handle_session_handoff_query_ipc(
+        &self,
+        conn_id: u64,
+        req: SessionHandoffQueryIpcRequest,
+    ) {
+        let outcome = self.arbiter.handoff_outcome(req.handoff_id);
+        let resp = SessionHandoffQueryIpcResponse {
+            handoff_id: req.handoff_id,
+            outcome,
+            host_incarnation: self.host_incarnation,
+        };
+        if let Ok(body) = serde_json::to_vec(&resp) {
+            self.send_raw_to_conn(conn_id, IPC_SESSION_HANDOFF_QUERY_RESP, body);
+        }
+    }
+
+    fn handle_session_notify_policy_ipc(
+        &mut self,
+        conn_id: u64,
+        req: SessionNotifyPolicyIpcRequest,
+    ) {
+        self.notify_policy = req.policy;
+        self.meta_revision = self.meta_revision.saturating_add(1);
+        let resp = SessionControlIpcResponse {
+            outcome: meshharbor_node_core::session::ControlOutcome::Ok,
+            snapshot: None,
+            host_incarnation: self.host_incarnation,
+            confirmed_input_offset: self.arbiter.active_written_offset(),
+        };
+        if let Ok(body) = serde_json::to_vec(&resp) {
+            self.send_raw_to_conn(conn_id, IPC_SESSION_CONTROL_RESP, body);
+        }
+    }
+
+    fn handle_session_recording_quota_ipc(&mut self, req: SessionRecordingQuotaIpcRequest) {
+        self.local_recording_blob_budget_bytes = req.budget_bytes;
+        if let Some(ref mut rec) = self.recorder {
+            rec.update_node_blob_budget(req.budget_bytes);
+            self.recording_state = rec.manifest().recording_state;
+        }
     }
 
     fn handle_session_input_ipc(
@@ -2435,7 +2668,13 @@ impl HostCore {
     fn handle_session_subscribe_events(&mut self, conn_id: u64, sub: SessionSubscribeEventsRequest) {
         let include_dir = sub.include_directory_events;
         let include_snap = sub.include_snapshot;
-        self.session_event_subs.insert(conn_id, sub);
+        self.session_event_subs.insert(
+            conn_id,
+            SessionSubState {
+                sub,
+                output_overflowed: false,
+            },
+        );
 
         if include_dir {
             while let Some(blk) = self.completed_command_blocks.pop_front() {
@@ -2998,7 +3237,9 @@ impl HostCore {
     }
 
     fn submit_legacy_stdin_via_arbiter(&mut self, conn_id: u64, seq: u64, bytes: &[u8]) {
-        if self.stdin_eof || self.arbiter.is_quiescence_pending() {
+        // NOTE (`Board A F15`): `self.stdin_eof` rejects NEW arrivals in `handle_wire`, NOT
+        // previously queued entries draining out of `self.pending_stdin`!
+        if self.arbiter.is_quiescence_pending() {
             self.send_to_conn(
                 conn_id,
                 IpcFrame::Wire(WireFrame::Ack {
@@ -3149,7 +3390,9 @@ impl HostCore {
                 st.ypixel = a.ypixel;
             }
             WireFrame::Data { stream, seq, bytes } if stream == STREAM_STDIN && is_active => {
-                if self.stdin_tx.is_none() {
+                // Reject NEW stdin arrivals after EOF while allowing previously queued
+                // entries in `self.pending_stdin` to drain completely (`Board A F15`).
+                if self.stdin_tx.is_none() || self.stdin_eof {
                     self.send_to_conn(
                         conn_id,
                         IpcFrame::Wire(WireFrame::Ack {
@@ -3305,17 +3548,27 @@ impl HostCore {
     }
 
     fn drain_pending_stdin(&mut self) {
-        if self.arbiter.has_in_flight_os_write() || self.arbiter.is_quiescence_pending() {
-            return;
-        }
-        if let Some((conn_id, seq, bytes)) = self.pending_stdin.pop_front() {
+        // Keep draining previously accepted entries in exact FIFO order until an OS write is
+        // in flight, quiescence is pending, or the queue empties — even after `stdin_eof` is set (`Board A F15`).
+        while !self.arbiter.has_in_flight_os_write() && !self.arbiter.is_quiescence_pending() {
+            let Some((conn_id, seq, bytes)) = self.pending_stdin.pop_front() else {
+                break;
+            };
+            let len_before = self.pending_stdin.len();
             self.submit_legacy_stdin_via_arbiter(conn_id, seq, &bytes);
+            if self.pending_stdin.len() > len_before {
+                // Re-queued because stdin channel was momentarily saturated; stop spinning.
+                break;
+            }
         }
         self.try_close_stdin_on_eof();
     }
 
     fn try_close_stdin_on_eof(&mut self) {
-        if self.stdin_eof && self.pending_stdin.is_empty() {
+        if self.stdin_eof
+            && self.pending_stdin.is_empty()
+            && !self.arbiter.has_in_flight_os_write()
+        {
             let sent = if let Some(tx) = &self.stdin_tx
                 && let Ok(permit) = tx.try_reserve()
             {
@@ -3535,6 +3788,8 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
     let mut exit_wait_budget = Duration::from_millis(2000);
     let mut flush_terminal_frame = false;
     let mut terminate_ack_tx: Option<mpsc::Sender<OutboundIpc>> = None;
+    let mut pending_shutdown_exit = false;
+    let mut pending_shutdown_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         let is_flooding = core.flood_coalescer.is_flooding();
@@ -3548,6 +3803,15 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
             .and_then(|p| p.wait_deadline);
         tokio::select! {
             biased;
+            _ = async {
+                match pending_shutdown_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if pending_shutdown_deadline.is_some() => {
+                // Bounded teardown drain window elapsed; proceed to hard reap fallback.
+                break;
+            }
             _ = async {
                 match session_quiesce_reply_deadline {
                     Some(dl) => tokio::time::sleep_until(dl).await,
@@ -3611,8 +3875,10 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                             incomplete_drain: core.incomplete_drain,
                         });
                         core.broadcast_output_frame(IpcFrame::Wire(WireFrame::Exited(status)));
-                        if core.terminating_for_client {
-                            flush_terminal_frame = true;
+                        if core.terminating_for_client || pending_shutdown_exit {
+                            if core.terminating_for_client {
+                                flush_terminal_frame = true;
+                            }
                             break;
                         }
                     }
@@ -3703,8 +3969,16 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                                 exit_wait_budget =
                                     Duration::from_millis(u64::from(t.grace_ms.min(5000)) + 1500);
                                 terminate_ack_tx = core.conn_tx(conn_id);
+                                if core.state == HostState::Exited || core.pty_task.is_none() {
+                                    break;
+                                }
+                                // Initiate PTY shutdown WITHOUT breaking out of `ev_rx` so drained
+                                // PTY output and `PtyExited { drain_status }` reach host state,
+                                // recorder, and viewers before finalization (`Board A F10`).
                                 core.terminate_child(t.grace_ms);
-                                break;
+                                pending_shutdown_exit = true;
+                                pending_shutdown_deadline =
+                                    Some(tokio::time::Instant::now() + exit_wait_budget);
                             }
                             IpcFrame::Ping { t_ms } => {
                                 core.send_to_conn(conn_id, IpcFrame::Pong { t_ms });
@@ -3776,6 +4050,27 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                                     core.handle_session_handoff_commit_ipc(conn_id, req);
                                 }
                             }
+                            IPC_SESSION_HANDOFF_QUERY => {
+                                if let Ok(req) =
+                                    serde_json::from_slice::<SessionHandoffQueryIpcRequest>(&body)
+                                {
+                                    core.handle_session_handoff_query_ipc(conn_id, req);
+                                }
+                            }
+                            IPC_SESSION_NOTIFY_POLICY => {
+                                if let Ok(req) =
+                                    serde_json::from_slice::<SessionNotifyPolicyIpcRequest>(&body)
+                                {
+                                    core.handle_session_notify_policy_ipc(conn_id, req);
+                                }
+                            }
+                            IPC_SESSION_RECORDING_QUOTA => {
+                                if let Ok(req) =
+                                    serde_json::from_slice::<SessionRecordingQuotaIpcRequest>(&body)
+                                {
+                                    core.handle_session_recording_quota_ipc(req);
+                                }
+                            }
                             IPC_SESSION_SUBSCRIBE_EVENTS => {
                                 if let Ok(sub) =
                                     serde_json::from_slice::<SessionSubscribeEventsRequest>(&body)
@@ -3792,11 +4087,13 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                 if let Some(flushed) = core.flood_coalescer.flush_due(now_unix_ms()) {
                     core.emit_coalesced(flushed);
                 }
+                core.flush_subscriber_overflow_notices();
             }
             _ = tokio::task::yield_now(), if has_vt_backlog => {
                 core.drain_one_vt_slice();
             }
             _ = tick.tick() => {
+                core.flush_subscriber_overflow_notices();
                 let _ = core.arbiter.expire_timeouts(now_unix_ms());
                 if let Some(flushed) = core.flood_coalescer.flush_due(now_unix_ms()) {
                     core.emit_coalesced(flushed);
@@ -3809,18 +4106,30 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                 {
                     core.broadcast_meta_push();
                 }
-                if core.terminating_deadline.is_some_and(|d| Instant::now() >= d) {
-                    // Client terminate grace elapsed: force-terminate & reap child
-                    // below and still deliver `WireFrame::Exited` before closing.
+                if !pending_shutdown_exit
+                    && core.terminating_deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    // Client terminate grace elapsed: force-terminate child while keeping
+                    // `ev_rx` draining until `PtyExited` arrives (`Board A F10`).
                     flush_terminal_frame = true;
                     exit_wait_budget = Duration::from_millis(1500);
+                    if core.state == HostState::Exited || core.pty_task.is_none() {
+                        break;
+                    }
                     core.terminate_child(0);
-                    break;
+                    pending_shutdown_exit = true;
+                    pending_shutdown_deadline =
+                        Some(tokio::time::Instant::now() + exit_wait_budget);
                 }
-                if core.should_expire().is_some() {
+                if !pending_shutdown_exit && core.should_expire().is_some() {
                     exit_wait_budget = Duration::from_millis(3000);
+                    if core.state == HostState::Exited || core.pty_task.is_none() {
+                        break;
+                    }
                     core.terminate_child(1500);
-                    break;
+                    pending_shutdown_exit = true;
+                    pending_shutdown_deadline =
+                        Some(tokio::time::Instant::now() + exit_wait_budget);
                 }
             }
         }
@@ -5425,5 +5734,282 @@ mod tests {
         let rec = core.recorder.as_mut().expect("live MhRecRecorder active");
         rec.finalize().unwrap();
         assert!(rec.manifest().frame_count >= 2, "MhRecRecorder must record output + command marker");
+    }
+
+    fn sample_desc() -> SessionDescriptor {
+        test_descriptor(SessionId::generate())
+    }
+
+    fn sample_meta(desc: &SessionDescriptor) -> HostBootstrapMeta {
+        HostBootstrapMeta {
+            endpoint: "/tmp/unused-test.sock".into(),
+            descriptor_json: serde_json::to_vec(desc).unwrap(),
+            seal: [7u8; 32],
+            scope_unit: None,
+            job_name: None,
+            allowed_uid: None,
+            allowed_sid: None,
+            resume_secret: Some([0x22u8; 32]),
+            sessions_dir: None,
+            v2_ttl: None,
+            v2_expires_at_ms: None,
+            windows_breakaway_ok: None,
+            host_incarnation: Some(uuid::Uuid::new_v4()),
+            windows_staging_fallback: None,
+            record_opt_out: false,
+            recording_dir: None,
+            local_recording_blob_budget_bytes: 16 * 1024 * 1024,
+            recording_session_cap_bytes: None,
+        }
+    }
+
+    #[test]
+    fn recording_rotation_keyframe_captures_exact_pre_chunk_boundary_with_parser_carry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("rec-f5");
+        let desc = sample_desc();
+        let mut meta = sample_meta(&desc);
+        meta.recording_dir = Some(rec_dir.clone());
+        meta.local_recording_blob_budget_bytes = 64 * 1024;
+        let mut core = HostCore::new(meta).unwrap();
+
+        // Configure tight rotation caps so a tail rotation happens cleanly on chunk 3!
+        let session_uuid = uuid::Uuid::from_bytes(desc.sid.0);
+        let mut cfg = crate::mhrec::MhRecConfig::standard(
+            session_uuid,
+            core.host_incarnation,
+            80,
+            24,
+            1_700_000_000_000,
+            64 * 1024,
+        );
+        cfg.session_cap_bytes = 1350;
+        cfg.head_cap_bytes = 400;
+        cfg.reserved_publication_headroom_bytes = 150;
+        cfg.tail_segment_target_bytes = 350;
+        let (rec, _) = crate::mhrec::MhRecRecorder::recover_or_open(rec_dir.clone(), cfg).unwrap();
+        core.recorder = Some(rec);
+
+        let t0 = 1_700_000_001_000u64;
+        // Fill head + multiple tail segments with incompressible pseudo-random printable lines
+        // so rotation triggers reliably, ending the chunk right before rotation with an
+        // unfinished CSI sequence (`\x1b[31`) that the rotated boundary chunk completes (`mBOUNDARY_MARKER`)!
+        for i in 0..12u64 {
+            let mut line = Vec::new();
+            for j in 0..220u64 {
+                line.push(b'A' + (((i * 37 + j * 13 + (j * j)) % 26) as u8));
+            }
+            line.extend_from_slice(b"\r\n");
+            core.ingest_pty_output(line, t0 + i * 10);
+        }
+        // Feed unfinished escape sequence `\x1b[31` right before triggering rotation.
+        core.ingest_pty_output(b"\x1b[31".to_vec(), t0 + 500);
+        let before_boundary = core.ring.head_offset();
+
+        // Trigger rotation with a boundary chunk that finishes `\x1b[31m` and prints a unique token!
+        let mut trigger = b"mUNIQUE_BOUNDARY_TOKEN_999:".to_vec();
+        for j in 0..420u64 {
+            trigger.push(b'a' + (((j * 19 + j * j * 3) % 26) as u8));
+        }
+        core.ingest_pty_output(trigger, t0 + 600);
+
+        let rec = core.recorder.as_mut().unwrap();
+        rec.finalize().unwrap();
+        assert!(
+            rec.manifest().keyframe_count >= 1,
+            "expected at least one rotation keyframe; got manifest {:?}",
+            rec.manifest()
+        );
+
+        // Verify the rotation keyframe at `before_boundary` does NOT contain `UNIQUE_BOUNDARY_TOKEN_999`
+        // AND ends with exact parser carry `\x1b[31`, so replay never duplicates the boundary chunk!
+        let mhrec_exp = crate::mhrec::export::export_mhrec(&rec_dir).unwrap();
+        let mut off = 0usize;
+        let mut boundary_kf_bytes: Option<Vec<u8>> = None;
+        let mut token_occurrences = 0usize;
+        while off < mhrec_exp.bytes.len() {
+            let (frame, consumed) =
+                crate::mhrec::SealedFrame::decode_from_slice(&mhrec_exp.bytes[off..]).unwrap();
+            off += consumed;
+            let plain = frame.decompress().unwrap();
+            if plain
+                .windows(b"UNIQUE_BOUNDARY_TOKEN_999".len())
+                .any(|w| w == b"UNIQUE_BOUNDARY_TOKEN_999")
+            {
+                token_occurrences += 1;
+            }
+            if frame.header.frame_kind == crate::mhrec::FrameKind::Keyframe
+                && frame.header.raw_offset_start == before_boundary
+            {
+                boundary_kf_bytes = Some(plain);
+            }
+        }
+        assert_eq!(
+            token_occurrences, 1,
+            "boundary output chunk MUST appear strictly once (never duplicated inside keyframe!)"
+        );
+        if let Some(kf) = boundary_kf_bytes {
+            assert!(
+                kf.ends_with(b"\x1b[31"),
+                "keyframe at boundary must include unfinished CSI parser_carry; tail={:?}",
+                &kf[kf.len().saturating_sub(16)..]
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_stdin_eof_drains_all_queued_entries_in_order_and_rejects_post_eof_arrivals() {
+        let desc = sample_desc();
+        let meta = sample_meta(&desc);
+        let mut core = HostCore::new(meta).unwrap();
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinOp>(16);
+        core.stdin_tx = Some(stdin_tx);
+
+        let (tx1, _rx1) = mpsc::channel::<OutboundIpc>(32);
+        let cancel1 = tokio_util::sync::CancellationToken::new();
+        core.conns.insert(
+            1,
+            ConnHandle {
+                tx: tx1.clone(),
+                reader_cancel: cancel1,
+                v2_capable: true,
+            },
+        );
+        let now = now_unix_ms();
+        let attach_out = core.arbiter_dispatch_internal(
+            meshharbor_node_core::session::SessionControlIntent::Attach {
+                quiesce_wait_ms: 500,
+            },
+            arbiter::CallerIdentity {
+                principal_id: desc.principal.clone(),
+                device_label: None,
+            },
+            now,
+        );
+        let lease = match attach_out {
+            meshharbor_node_core::session::ControlOutcome::Granted { lease } => lease,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        core.active_attach = Some((1, [1u8; 16], tx1));
+        core.legacy_writer_lease = Some((1, lease.clone(), 0));
+
+        // Send 3 chunks while chunk 1 is still in flight -> chunks 2 and 3 queue in `pending_stdin`.
+        core.handle_wire(
+            1,
+            WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq: 0,
+                bytes: b"aaa".to_vec(),
+            },
+        );
+        core.handle_wire(
+            1,
+            WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq: 3,
+                bytes: b"bbb".to_vec(),
+            },
+        );
+        core.handle_wire(
+            1,
+            WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq: 6,
+                bytes: b"ccc".to_vec(),
+            },
+        );
+        // Client immediately sends EOF while chunks 2 & 3 are still queued!
+        core.handle_wire(1, WireFrame::Eof { stream: STREAM_STDIN });
+        // Post-EOF new arrival MUST be rejected (not queued)!
+        core.handle_wire(
+            1,
+            WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq: 9,
+                bytes: b"ddd".to_vec(),
+            },
+        );
+
+        let mut written_ops: Vec<Vec<u8>> = Vec::new();
+        let mut saw_eof = false;
+        while let Ok(op) = stdin_rx.try_recv() {
+            match op {
+                StdinOp::Data {
+                    conn_id,
+                    is_session_input,
+                    input_stream_id,
+                    bytes,
+                    started_at,
+                    ..
+                } => {
+                    let n = bytes.len();
+                    written_ops.push(bytes);
+                    core.apply_os_write_progress(
+                        conn_id,
+                        is_session_input,
+                        input_stream_id,
+                        n,
+                        true,
+                        false,
+                        started_at,
+                    );
+                }
+                StdinOp::Eof => {
+                    saw_eof = true;
+                }
+            }
+        }
+        assert_eq!(
+            written_ops,
+            vec![b"aaa".to_vec(), b"bbb".to_vec(), b"ccc".to_vec()],
+            "all pre-EOF queued entries must drain in exact order; post-EOF 'ddd' must be rejected"
+        );
+        assert!(saw_eof, "StdinOp::Eof must be sent once pre-EOF queue drains completely");
+    }
+
+    #[test]
+    fn subscriber_ipc_overflow_emits_explicit_output_overflow_notification_when_space_opens() {
+        let desc = sample_desc();
+        let meta = sample_meta(&desc);
+        let mut core = HostCore::new(meta).unwrap();
+        // Tiny capacity-1 subscriber channel to deterministically trigger IPC overflow!
+        let (sub_tx, mut sub_rx) = mpsc::channel::<OutboundIpc>(1);
+        core.conns.insert(
+            5,
+            ConnHandle {
+                tx: sub_tx,
+                reader_cancel: tokio_util::sync::CancellationToken::new(),
+                v2_capable: true,
+            },
+        );
+        core.handle_session_subscribe_events(
+            5,
+            SessionSubscribeEventsRequest {
+                include_output: true,
+                include_snapshot: false,
+                include_directory_events: false,
+            },
+        );
+        let now = now_unix_ms();
+        // First chunk fills the 1-slot channel; second (final!) chunk overflows!
+        core.ingest_pty_output(b"chunk-1".to_vec(), now);
+        core.ingest_pty_output(b"chunk-2-final".to_vec(), now + 1);
+        assert!(core.session_event_subs.get(&5).unwrap().output_overflowed);
+
+        // Drain the 1st chunk to open capacity, then tick flush -> explicit `OutputOverflow` arrives!
+        let first = sub_rx.try_recv().unwrap();
+        assert!(matches!(first, OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, _)));
+        core.flush_subscriber_overflow_notices();
+        assert!(!core.session_event_subs.get(&5).unwrap().output_overflowed);
+        match sub_rx.try_recv().unwrap() {
+            OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, body) => {
+                let ev: SessionHostEventPush = serde_json::from_slice(&body).unwrap();
+                assert!(
+                    matches!(ev, SessionHostEventPush::OutputOverflow { head_offset, .. } if head_offset == 20),
+                    "expected OutputOverflow at head_offset 20, got {ev:?}"
+                );
+            }
+            _ => panic!("expected explicit OutputOverflow push"),
+        }
     }
 }

@@ -389,6 +389,7 @@ fn arm_retired_personal_guard(
     let mut guard = RETIRED_PERSONAL_GUARD
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    TERMINAL_SIGNED_IN_STATE.store(TERMINAL_SIGNED_IN_FALSE, Ordering::Release);
     *guard = Some(RetiredPersonalGuard {
         old_pid: old_instance.map(|(pid, _)| pid),
         old_started_at_ms: old_instance.and_then(|(_, s)| s),
@@ -1077,7 +1078,7 @@ pub async fn cmd_enroll(
     let active_profile_id = upsert_active_profile_from_desktop(None, None, None, None).await;
     purge_stale_profiles_except(active_profile_id.as_deref(), &[]).await;
     clear_reload_pending();
-    bump_auth_epoch();
+    bump_auth_epoch_synced("desktop_enroll").await;
     bump_auth_revision();
     crate::tray::wake_account_watch();
     let status = cmd_status().await;
@@ -1189,6 +1190,14 @@ struct PendingLogin {
 static AUTH_REVISION: AtomicU64 = AtomicU64::new(1);
 static AUTH_EPOCH: AtomicU64 = AtomicU64::new(1);
 static AUTH_OP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Active count of ordered account transitions currently synchronizing daemon
+/// `account_epoch` BEFORE advancing `AUTH_EPOCH` (Board C P2 #7).
+static AUTH_TRANSITION_SYNCING: AtomicU64 = AtomicU64::new(0);
+const TERMINAL_SIGNED_IN_UNKNOWN: u8 = 0;
+const TERMINAL_SIGNED_IN_TRUE: u8 = 1;
+const TERMINAL_SIGNED_IN_FALSE: u8 = 2;
+static TERMINAL_SIGNED_IN_STATE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(TERMINAL_SIGNED_IN_UNKNOWN);
 /// Monotonic operation ID of the currently valid in-flight browser login/switch
 /// operation (`0` = none). Cleared by cancel/sign-out or replaced by a newer
 /// start so a late browser approval can NEVER enroll or save after sign-out.
@@ -1213,6 +1222,57 @@ pub(crate) fn current_auth_epoch() -> u64 {
     AUTH_EPOCH.load(Ordering::Acquire)
 }
 
+pub(crate) fn set_terminal_signed_in_state(signed_in: bool) {
+    TERMINAL_SIGNED_IN_STATE.store(
+        if signed_in {
+            TERMINAL_SIGNED_IN_TRUE
+        } else {
+            TERMINAL_SIGNED_IN_FALSE
+        },
+        Ordering::Release,
+    );
+}
+
+/// True when Desktop has an active authenticated context for terminal IPC
+/// (not signing out, not mid-transition, not retired, and not observed signed-out).
+pub(crate) fn is_terminal_signed_in() -> bool {
+    if is_sign_out_in_progress()
+        || auth_transition_applying()
+        || AUTH_TRANSITION_SYNCING.load(Ordering::Acquire) > 0
+    {
+        return false;
+    }
+    if RETIRED_PERSONAL_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return false;
+    }
+    TERMINAL_SIGNED_IN_STATE.load(Ordering::Acquire) != TERMINAL_SIGNED_IN_FALSE
+}
+
+/// Strict terminal auth-epoch fencing verifier (Board C #3): requires a non-zero
+/// `desktop_auth_epoch` matching `current_auth_epoch()` while signed in.
+pub(crate) fn validate_terminal_auth_epoch(desktop_auth_epoch: u64) -> Result<(), String> {
+    if desktop_auth_epoch == 0 {
+        return Err("AccountEpochMismatch: desktop_auth_epoch must be non-zero".to_string());
+    }
+    if is_sign_out_in_progress() {
+        return Err("Sign-out is in progress".to_string());
+    }
+    if !is_terminal_signed_in() {
+        return Err("Account is signed out or transitioning".to_string());
+    }
+    let current = current_auth_epoch();
+    if desktop_auth_epoch != current {
+        return Err(format!(
+            "AccountEpochMismatch: expected active epoch {current}, got {desktop_auth_epoch}"
+        ));
+    }
+    Ok(())
+}
+
 fn current_auth_revision() -> u64 {
     AUTH_REVISION.load(Ordering::Acquire)
 }
@@ -1221,15 +1281,54 @@ fn bump_auth_revision() -> u64 {
     AUTH_REVISION.fetch_add(1, Ordering::AcqRel) + 1
 }
 
-fn bump_auth_epoch() -> u64 {
-    let next = AUTH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+fn teardown_auth_epoch_local_state() {
     invalidate_service_probe_cache();
     invalidate_consent_snapshot_cache();
     crate::native_viewer::stop_all_viewers();
     crate::safe_browser::stop_all_safe_browsers();
     crate::terminal_stream::dispose_all_streams("auth_epoch_changed");
     crate::route_b_bridge::clear_sensitive_session_caches();
-    crate::route_b_bridge::notify_local_daemon_account_transition_async("desktop_auth_epoch_changed");
+}
+
+fn bump_auth_epoch() -> u64 {
+    let next = AUTH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    teardown_auth_epoch_local_state();
+    // Record sync requirement without spawning a detached fire-and-forget task
+    // that could race a newly opened stream (Board C P2 #7).
+    crate::route_b_bridge::mark_daemon_account_transition_required(next);
+    CONSENT_WATCH_WAKE.notify_one();
+    crate::tray::wake_on_auth_epoch_bump();
+    next
+}
+
+struct TransitionSyncingGuard;
+
+impl TransitionSyncingGuard {
+    fn enter() -> Self {
+        AUTH_TRANSITION_SYNCING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for TransitionSyncingGuard {
+    fn drop(&mut self) {
+        AUTH_TRANSITION_SYNCING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Ordered account-transition boundary (Board C P2 #7):
+/// 1. Immediately fences the outgoing epoch and disposes all live streams/caches.
+/// 2. Serializes and `await`s daemon account-transition synchronization BEFORE
+///    advancing `AUTH_EPOCH` / exposing the new authenticated context.
+/// 3. Advances `AUTH_EPOCH` only after daemon synchronization completes.
+async fn bump_auth_epoch_synced(reason: &'static str) -> u64 {
+    let _syncing = TransitionSyncingGuard::enter();
+    teardown_auth_epoch_local_state();
+    let target_epoch = AUTH_EPOCH.load(Ordering::Acquire).saturating_add(1);
+    crate::route_b_bridge::sync_local_daemon_account_transition(target_epoch, reason).await;
+    let next = AUTH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    // Mark exact allocated epoch synced as well in case concurrent bumps occurred.
+    crate::route_b_bridge::sync_local_daemon_account_transition(next, reason).await;
     CONSENT_WATCH_WAKE.notify_one();
     crate::tray::wake_on_auth_epoch_bump();
     next
@@ -2180,6 +2279,7 @@ pub(crate) async fn build_account_state_snapshot() -> AccountStateSnapshot {
     )
     .await;
     set_cached_app_mode_str(&snap.mode);
+    set_terminal_signed_in_state(snap.signed_in);
     snap
 }
 
@@ -2205,7 +2305,7 @@ async fn daemon_answers() -> bool {
 /// Always tears down old auth webviews, bumps epoch & revision, and invalidates
 /// any desktop vault session that does not match the newly active identity.
 pub(crate) async fn notify_external_auth_change<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    bump_auth_epoch();
+    bump_auth_epoch_synced("external_auth_change").await;
     bump_auth_revision();
     crate::account_window::close_all_auth_windows(app);
     let live_status = cmd_status().await;
@@ -2985,7 +3085,7 @@ pub async fn cmd_invite_features(
                 clear_reload_pending();
             }
             if res.enrollment_removed || res.restart_triggered || res.restart_needed {
-                bump_auth_epoch();
+                bump_auth_epoch_synced("leave_account").await;
             }
             bump_auth_revision();
             crate::tray::wake_account_watch();
@@ -3268,7 +3368,7 @@ pub async fn cmd_join(
                     }
                 }
             }
-            bump_auth_epoch();
+            bump_auth_epoch_synced("join_invite").await;
             bump_auth_revision();
             crate::tray::wake_account_watch();
             let mut snap = build_account_state_snapshot().await;
@@ -3331,7 +3431,7 @@ pub async fn cmd_join(
     };
 
     if ok {
-        bump_auth_epoch();
+        bump_auth_epoch_synced("join_cli_ok").await;
         bump_auth_revision();
         crate::tray::wake_account_watch();
         let snap = build_account_state_snapshot().await;
@@ -3371,7 +3471,7 @@ pub async fn cmd_join(
         // The invite code was redeemed and persisted locally; ONLY service
         // startup failed. Return structured metadata so the UI never asks the
         // user to retry the spent code and binds its tracker to the exact invite.
-        bump_auth_epoch();
+        bump_auth_epoch_synced("join_cli_saved").await;
         bump_auth_revision();
         crate::tray::wake_account_watch();
         let snap = build_account_state_snapshot().await;
@@ -3664,7 +3764,7 @@ pub async fn cmd_leave(
                     clear_reload_pending();
                 }
 
-                bump_auth_epoch();
+                bump_auth_epoch_synced("leave_invite_localapi").await;
                 bump_auth_revision();
                 crate::tray::wake_account_watch();
                 let snapshot = build_account_state_snapshot().await;
@@ -3822,7 +3922,7 @@ pub async fn cmd_leave(
                         );
                     }
 
-                    bump_auth_epoch();
+                    bump_auth_epoch_synced("leave_invite_fallback_error").await;
                     bump_auth_revision();
                     crate::tray::wake_account_watch();
                     let snapshot = build_account_state_snapshot().await;
@@ -3850,7 +3950,7 @@ pub async fn cmd_leave(
     .map_err(|e| gui_text_err("leave_invite", &e.to_string()))?
     .map_err(|e| gui_text_err("leave_invite", &e))?;
 
-    bump_auth_epoch();
+    bump_auth_epoch_synced("leave_invite_cli").await;
     bump_auth_revision();
     crate::tray::wake_account_watch();
     let snapshot = build_account_state_snapshot().await;
@@ -4367,7 +4467,7 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
             ..PendingReloadExpectation::default()
         });
     }
-    let epoch = bump_auth_epoch();
+    let epoch = bump_auth_epoch_synced("desktop_sign_out").await;
     crate::account_window::close_all_auth_windows(app);
     // Single-account hygiene: clear the active profile locally if writable,
     // sign out the outgoing OS vault session, and purge ALL leftover saved
@@ -5058,6 +5158,10 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                     },
                 )
                 .await;
+                crate::route_b_bridge::ensure_daemon_account_transition_synced(
+                    "switch_commit_teardown",
+                )
+                .await;
                 bump_auth_revision();
                 let snap = build_account_state_snapshot().await;
                 emit_auth_changed(&app_commit, &snap);
@@ -5155,6 +5259,10 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                     || {
                         bump_auth_epoch();
                     },
+                )
+                .await;
+                crate::route_b_bridge::ensure_daemon_account_transition_synced(
+                    "switch_fallback_teardown",
                 )
                 .await;
             } else if outcome.reload_pending {
@@ -5258,7 +5366,7 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
 
     if let Err(err) = finalize_res {
         if commit.committed {
-            bump_auth_epoch();
+            bump_auth_epoch_synced("switch_finalize_error").await;
             crate::account_window::close_all_auth_windows(app);
         }
         let _ = op_guard.clear_now();
@@ -5288,7 +5396,7 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
     // bump revision, wake tray, and emit the committed snapshot.
     clear_retired_personal_guard();
     let _ = clear_reload_pending();
-    bump_auth_epoch();
+    bump_auth_epoch_synced("switch_committed").await;
     crate::account_window::close_all_auth_windows(app);
     let _ = op_guard.clear_now();
     bump_auth_revision();
@@ -6122,7 +6230,7 @@ async fn cmd_grant_system_inner() -> Result<StatusReport, String> {
                 expected_agent_id: committed_aid,
                 ..PendingReloadExpectation::default()
             });
-            bump_auth_epoch();
+            bump_auth_epoch_synced("grant_system_commit").await;
             bump_auth_revision();
             crate::tray::wake_account_watch();
         },
@@ -6135,7 +6243,7 @@ async fn cmd_grant_system_inner() -> Result<StatusReport, String> {
             expected_agent_id: outcome.committed_agent_id,
             ..PendingReloadExpectation::default()
         });
-        bump_auth_epoch();
+        bump_auth_epoch_synced("grant_system_reload_pending").await;
         bump_auth_revision();
         crate::tray::wake_account_watch();
         return Err(outcome.reload_error.unwrap_or_else(|| {
@@ -6143,7 +6251,7 @@ async fn cmd_grant_system_inner() -> Result<StatusReport, String> {
         }));
     }
     let _ = clear_reload_pending();
-    bump_auth_epoch();
+    bump_auth_epoch_synced("grant_system_complete").await;
     bump_auth_revision();
     crate::tray::wake_account_watch();
     Ok(cmd_status().await)

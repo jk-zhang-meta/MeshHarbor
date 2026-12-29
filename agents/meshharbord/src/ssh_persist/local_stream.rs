@@ -1,24 +1,30 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! Dedicated binary streaming LocalAPI hub (`/api/local/session/stream`).
+//! Dedicated binary streaming LocalAPI hub (`/api/local/session/stream`) and
+//! E2EE browser-to-agent remote stream bridge.
 //!
-//! Strictly isolated from HTTP request/response `localapi_pool` retry connections:
-//! - Connects directly to the live target `ssh-pty-host` over local OS-ACL IPC,
-//!   attaching through `SessionArbiter`, forwarding real PTY input frames, and
-//!   emitting `InputAck` strictly upon OS-confirmed `written_offset` (`P1 #2`).
-//! - Enforces `(account_epoch, stream_id, output_generation)` fencing on every frame.
-//! - Account switch / logout (`set_account_epoch`) terminates stale streams immediately
-//!   and clears cached local leases (`P1 #8`).
-//! - Enforces end-to-end byte-credit accounting (`credits == 0` pauses live output
-//!   without ever blocking `Control` or `Input`).
-//! - Never silently discards live output under backpressure or channel saturation:
-//!   escalates any overflow or offset gap into an authoritative `SnapshotBarrier`
-//!   (`output_generation += 1`) fetched from `ssh-pty-host` (`P1 #14`).
+//! Guarantees:
+//! - Strictly isolated from HTTP request/response `localapi_pool` retry connections.
+//! - Dedicated cancel-safe IPC reader task per connection (`Board A F12`, `Board C #8`):
+//!   `read_raw_frame` NEVER runs inside `tokio::select!`.
+//! - Bounded pending input queue with monotonic byte offsets (`Board A F1`, `Board C #9`):
+//!   serializes in-flight writes and retains/retries on `WriteInFlight`/`OutOfOrderGap`
+//!   without ever dropping accepted input bytes; reserves bytes in `NodeResourceBroker`.
+//! - Authoritative `PrepareReconnect` + `CommitReconnect` on `WriterOccupied` initializing
+//!   input offset from the host's `confirmed_input_offset` (`Board A F13`).
+//! - Targeted `SessionStreamControl::LeaseGrant` delivered ONLY to the stream owning the
+//!   matching `recipient_binding_id` or pending quiescence grant (`Board A F2`, `F14`, `Board C #5`).
+//! - Subscribe-before-snapshot ordering with overlap deduplication, explicit `OutputOverflow`
+//!   recovery, and bounded final-output drain before `Close` (`Board A F9`).
+//! - Epoch-fenced lease cache (`Board A F7`) preventing late async completions from mutating
+//!   a newer account epoch's cache.
+//! - End-to-end `P-256 ECDH + HKDF-SHA256 + AES-256-GCM` encryption on remote browser relay
+//!   streams (`Board A F16`, `Board B #7`).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
@@ -34,9 +40,20 @@ use tunnel_core::localapi::session_stream::{
 };
 use uuid::Uuid;
 
-/// Live stream telemetry signal fed into the daemon's `SessionCarrierSupervisor` (`P1 #7`).
+/// Bounded grace period waiting for the client to replenish credits / ack a barrier
+/// after PTY exit before explicitly failing final output delivery (`Board A F9`).
+const FINAL_EXIT_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// Maximum buffered pending input bytes per stream when `NodeResourceBroker` cap is larger.
+const DEFAULT_MAX_PENDING_INPUT_BYTES: usize = 256 * 1024;
+
+/// Live stream telemetry signal fed into the daemon's `SessionCarrierSupervisor` (`P1 #7`, `F6`).
 #[derive(Debug, Clone)]
 pub enum CarrierStreamSignal {
+    InputDispatched {
+        session_id: Uuid,
+        bytes: u64,
+    },
     InputAcked {
         session_id: Uuid,
         written_offset: u64,
@@ -103,6 +120,22 @@ struct SubscriberSlot {
     overflow_notify: Arc<Notify>,
 }
 
+#[derive(Debug, Clone)]
+struct PreparedHandoffBinding {
+    session_id: Uuid,
+    host_incarnation: Uuid,
+    handoff_id: Uuid,
+    recipient_binding_id: Uuid,
+    bound_stream_id: Option<Uuid>,
+}
+
+#[derive(Debug)]
+struct EpochFencedLeaseCache {
+    epoch: u64,
+    leases: HashMap<(Uuid, Uuid), WriterLease>,
+    prepared_handoff_bindings: Vec<PreparedHandoffBinding>,
+}
+
 /// Process-local hub coordinating dedicated binary `/api/local/session/stream` connections.
 pub struct LocalSessionStreamHub {
     account_epoch: AtomicU64,
@@ -110,10 +143,11 @@ pub struct LocalSessionStreamHub {
     active_streams: AtomicUsize,
     session_producers: Mutex<HashMap<Uuid, Vec<SubscriberSlot>>>,
     staged_events: Mutex<HashMap<Uuid, Vec<LocalStreamBackendEvent>>>,
-    /// Writer leases granted to this local account epoch via `/api/local/session/control`
-    /// or `/api/local/session/handoff/*/commit`, keyed by `(session_id, host_incarnation)`.
-    local_writer_leases: Mutex<HashMap<(Uuid, Uuid), WriterLease>>,
+    /// Epoch-fenced writer leases & single-claim prepared handoff recipient bindings (`Board A F7`, `F14`).
+    lease_cache: Mutex<EpochFencedLeaseCache>,
     carrier_hook: Mutex<Option<CarrierSignalHook>>,
+    /// Enrolled local `agent_id` for remote target routing detection (`Board A F6`, `Board C #2`).
+    local_agent_id: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for LocalSessionStreamHub {
@@ -134,23 +168,61 @@ impl LocalSessionStreamHub {
             active_streams: AtomicUsize::new(0),
             session_producers: Mutex::new(HashMap::new()),
             staged_events: Mutex::new(HashMap::new()),
-            local_writer_leases: Mutex::new(HashMap::new()),
+            lease_cache: Mutex::new(EpochFencedLeaseCache {
+                epoch: initial_account_epoch,
+                leases: HashMap::new(),
+                prepared_handoff_bindings: Vec::new(),
+            }),
             carrier_hook: Mutex::new(None),
+            local_agent_id: Mutex::new(None),
         })
+    }
+
+    pub fn set_local_agent_id(&self, agent_id: Option<String>) {
+        let cleaned = agent_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self
+            .local_agent_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cleaned;
+    }
+
+    pub fn local_agent_id(&self) -> Option<String> {
+        self.local_agent_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns `true` when `requested_agent_id` is non-empty, this daemon knows its own
+    /// enrolled `local_agent_id`, and the two differ (requiring authenticated remote routing).
+    pub fn is_remote_target_agent(&self, requested_agent_id: &str) -> bool {
+        let req = requested_agent_id.trim();
+        if req.is_empty() {
+            return false;
+        }
+        let Some(local) = self.local_agent_id() else {
+            return false;
+        };
+        !local.eq_ignore_ascii_case(req)
     }
 
     pub fn account_epoch(&self) -> u64 {
         self.account_epoch.load(Ordering::Acquire)
     }
 
-    /// Advance local account epoch (e.g. account switch / logout), immediately
-    /// disconnecting all live binary streams from prior epochs and purging cached leases.
+    /// Advance local account epoch (e.g. account switch / logout), atomically fencing
+    /// the lease cache, disconnecting all live streams from prior epochs, and purging
+    /// cached leases & prepared handoff bindings (`Board A F7`).
     pub fn set_account_epoch(&self, new_epoch: u64) {
-        self.account_epoch.store(new_epoch, Ordering::Release);
-        self.local_writer_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        {
+            let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.epoch = new_epoch;
+            cache.leases.clear();
+            cache.prepared_handoff_bindings.clear();
+            self.account_epoch.store(new_epoch, Ordering::Release);
+        }
         let _ = self.epoch_tx.send(new_epoch);
     }
 
@@ -158,8 +230,8 @@ impl LocalSessionStreamHub {
         self.active_streams.load(Ordering::Acquire)
     }
 
-    /// Install a callback forwarding live `InputAck` & backpressure observations into
-    /// the daemon's `SessionCarrierSupervisor` (`P1 #7`).
+    /// Install a callback forwarding live `InputDispatched` / `InputAck` & backpressure
+    /// observations into the daemon's `SessionCarrierSupervisor` (`P1 #7`, `Board A F6`).
     pub fn set_carrier_hook(&self, hook: Option<CarrierSignalHook>) {
         *self.carrier_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
@@ -175,40 +247,157 @@ impl LocalSessionStreamHub {
         }
     }
 
-    /// Record a `WriterLease` freshly granted by `ssh-pty-host` to the active local account
-    /// so a subsequent `/api/local/session/stream` attachment by the same local UI can bind it.
+    /// Atomically record a `WriterLease` ONLY IF the active account epoch still equals
+    /// `captured_epoch` under the lease-cache lock (`Board A F7`).
+    ///
+    /// Returns `false` (without mutating the cache) if an account transition occurred while
+    /// the caller was awaiting host IPC.
+    pub fn record_local_writer_lease_if_epoch(
+        &self,
+        captured_epoch: u64,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+        lease: WriterLease,
+    ) -> bool {
+        let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.epoch != captured_epoch || self.account_epoch.load(Ordering::Acquire) != captured_epoch {
+            return false;
+        }
+        cache
+            .leases
+            .insert((session_id, host_incarnation), lease);
+        true
+    }
+
+    /// Record a `WriterLease` for the current account epoch (convenience wrapper).
     pub fn record_local_writer_lease(
         &self,
         session_id: Uuid,
         host_incarnation: Uuid,
         lease: WriterLease,
     ) {
-        self.local_writer_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((session_id, host_incarnation), lease);
+        let epoch = self.account_epoch();
+        let _ = self.record_local_writer_lease_if_epoch(epoch, session_id, host_incarnation, lease);
+    }
+
+    /// Clear any cached local `WriterLease` ONLY IF the active epoch still matches `captured_epoch`.
+    pub fn clear_local_writer_lease_if_epoch(
+        &self,
+        captured_epoch: u64,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+    ) -> bool {
+        let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.epoch != captured_epoch || self.account_epoch.load(Ordering::Acquire) != captured_epoch {
+            return false;
+        }
+        cache.leases.remove(&(session_id, host_incarnation));
+        true
     }
 
     /// Clear any cached local `WriterLease` for `(session_id, host_incarnation)`.
     pub fn clear_local_writer_lease(&self, session_id: Uuid, host_incarnation: Uuid) {
-        self.local_writer_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(session_id, host_incarnation));
+        let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.leases.remove(&(session_id, host_incarnation));
     }
 
     fn lookup_local_writer_lease(
         &self,
+        captured_epoch: u64,
         session_id: Uuid,
         host_incarnation: Uuid,
         expected_writer_gen: u64,
     ) -> Option<WriterLease> {
-        self.local_writer_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.epoch != captured_epoch {
+            return None;
+        }
+        cache
+            .leases
             .get(&(session_id, host_incarnation))
             .filter(|l| l.writer_gen == expected_writer_gen)
             .cloned()
+    }
+
+    /// Register a claimed `Prepared` handoff recipient binding for single-stream association
+    /// so ONLY the one recipient stream receives `SessionStreamControl::LeaseGrant` (`Board A F14`, `Board C #5`).
+    pub fn register_prepared_handoff_binding(
+        &self,
+        captured_epoch: u64,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+        handoff_id: Uuid,
+        recipient_binding_id: Uuid,
+    ) -> bool {
+        let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.epoch != captured_epoch || self.account_epoch.load(Ordering::Acquire) != captured_epoch {
+            return false;
+        }
+        cache
+            .prepared_handoff_bindings
+            .retain(|b| b.handoff_id != handoff_id && b.recipient_binding_id != recipient_binding_id);
+        if cache.prepared_handoff_bindings.len() >= 128 {
+            cache.prepared_handoff_bindings.remove(0);
+        }
+        cache.prepared_handoff_bindings.push(PreparedHandoffBinding {
+            session_id,
+            host_incarnation,
+            handoff_id,
+            recipient_binding_id,
+            bound_stream_id: None,
+        });
+        true
+    }
+
+    /// Single-claim binding of one newly attached `Writer` stream to a prepared handoff
+    /// recipient slot for `(captured_epoch, session_id, host_incarnation)`.
+    fn claim_prepared_handoff_binding_for_stream(
+        &self,
+        captured_epoch: u64,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+        stream_id: Uuid,
+    ) -> Option<(Uuid, Uuid)> {
+        let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.epoch != captured_epoch {
+            return None;
+        }
+        // Prefer exact `stream_id == recipient_binding_id` match first.
+        if let Some(slot) = cache.prepared_handoff_bindings.iter_mut().find(|b| {
+            b.session_id == session_id
+                && b.host_incarnation == host_incarnation
+                && b.recipient_binding_id == stream_id
+                && (b.bound_stream_id.is_none() || b.bound_stream_id == Some(stream_id))
+        }) {
+            slot.bound_stream_id = Some(stream_id);
+            return Some((slot.handoff_id, slot.recipient_binding_id));
+        }
+        // Otherwise claim the oldest unbound prepared slot for this exact session incarnation.
+        if let Some(slot) = cache.prepared_handoff_bindings.iter_mut().find(|b| {
+            b.session_id == session_id
+                && b.host_incarnation == host_incarnation
+                && b.bound_stream_id.is_none()
+        }) {
+            slot.bound_stream_id = Some(stream_id);
+            return Some((slot.handoff_id, slot.recipient_binding_id));
+        }
+        None
+    }
+
+    /// Release a prepared handoff stream binding when a stream disconnects or completes promotion.
+    fn release_prepared_handoff_binding_for_stream(&self, stream_id: Uuid, consumed: bool) {
+        let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if consumed {
+            cache
+                .prepared_handoff_bindings
+                .retain(|b| b.bound_stream_id != Some(stream_id));
+        } else {
+            for b in &mut cache.prepared_handoff_bindings {
+                if b.bound_stream_id == Some(stream_id) {
+                    b.bound_stream_id = None;
+                }
+            }
+        }
     }
 
     /// Stage an event to be delivered as soon as a viewer attaches to `session_id`,
@@ -329,8 +518,282 @@ impl Drop for ViewerBrokerGuard {
     }
 }
 
+/// Bounded per-stream pending input queue enforcing zero input loss under write
+/// backpressure (`Board A F1`, `Board C #9`, `Board A F4`, `Board A F13`).
+///
+/// - Assigns strictly monotonic byte offsets starting from the host's authoritative
+///   `confirmed_input_offset`.
+/// - Serializes at most ONE in-flight chunk toward `ssh-pty-host` at a time, retaining
+///   all queued chunks in memory (reserved through `NodeResourceBroker`) until confirmed
+///   by OS `InputAck`.
+/// - On `WriteInFlight` or `OutOfOrderGap`, retains every unwritten byte and schedules
+///   retransmission without ever dropping characters.
+pub(crate) struct PendingInputQueue {
+    session_id: Uuid,
+    max_bytes: usize,
+    confirmed_offset: u64,
+    next_assign_offset: u64,
+    in_flight: Option<(u64, Vec<u8>, Instant)>,
+    queued: VecDeque<(u64, Vec<u8>, Instant)>,
+    total_retained_bytes: usize,
+    broker_reserved_bytes: u64,
+}
+
+impl PendingInputQueue {
+    pub(crate) fn new(session_id: Uuid, initial_confirmed_offset: u64) -> Self {
+        let broker_cap = crate::ssh_persist::resource_broker()
+            .envelope()
+            .max_input_queue_bytes_per_session;
+        let max_bytes = broker_cap.clamp(16 * 1024, DEFAULT_MAX_PENDING_INPUT_BYTES);
+        Self {
+            session_id,
+            max_bytes,
+            confirmed_offset: initial_confirmed_offset,
+            next_assign_offset: initial_confirmed_offset,
+            in_flight: None,
+            queued: VecDeque::new(),
+            total_retained_bytes: 0,
+            broker_reserved_bytes: 0,
+        }
+    }
+
+    pub(crate) fn reset_for_lease(&mut self, confirmed_input_offset: u64) {
+        self.release_all_broker_bytes();
+        self.in_flight = None;
+        self.queued.clear();
+        self.total_retained_bytes = 0;
+        self.confirmed_offset = confirmed_input_offset;
+        self.next_assign_offset = confirmed_input_offset;
+    }
+
+    pub(crate) fn enqueue(&mut self, bytes: Vec<u8>, recv_at: Instant) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let len = bytes.len();
+        if self.total_retained_bytes.saturating_add(len) > self.max_bytes {
+            return Err(format!(
+                "input queue full ({} + {} > {} bytes)",
+                self.total_retained_bytes, len, self.max_bytes
+            ));
+        }
+        match crate::ssh_persist::resource_broker().reserve_input_queue(self.session_id, len as u64)
+        {
+            Ok(_) => {
+                self.broker_reserved_bytes =
+                    self.broker_reserved_bytes.saturating_add(len as u64);
+            }
+            Err(crate::ssh_persist::resource_broker::ResourceAdmissionError::SessionNotRegistered(
+                _,
+            )) => {}
+            Err(e) => {
+                return Err(format!("input queue admission rejected: {e}"));
+            }
+        }
+        let offset = self.next_assign_offset;
+        self.next_assign_offset = self.next_assign_offset.saturating_add(len as u64);
+        self.total_retained_bytes = self.total_retained_bytes.saturating_add(len);
+        self.queued.push_back((offset, bytes, recv_at));
+        Ok(())
+    }
+
+    pub(crate) fn has_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    pub(crate) fn has_queued(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
+    /// Pop the next queued chunk into `in_flight` if no write is currently outstanding.
+    pub(crate) fn take_next_for_dispatch(&mut self) -> Option<(u64, Vec<u8>)> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        while let Some((mut offset, mut bytes, recv_at)) = self.queued.pop_front() {
+            let end = offset.saturating_add(bytes.len() as u64);
+            if end <= self.confirmed_offset {
+                self.release_retained_bytes(bytes.len());
+                continue;
+            }
+            if offset < self.confirmed_offset {
+                let trim = (self.confirmed_offset - offset) as usize;
+                bytes.drain(..trim);
+                self.release_retained_bytes(trim);
+                offset = self.confirmed_offset;
+            }
+            let send_copy = bytes.clone();
+            self.in_flight = Some((offset, bytes, recv_at));
+            return Some((offset, send_copy));
+        }
+        None
+    }
+
+    /// Process an OS-confirmed `InputAck { written_offset }`.
+    /// Returns `(sent_at, fully_completed)` so the caller can dispatch the next queued chunk!
+    pub(crate) fn on_ack(&mut self, written_offset: u64) -> Option<Instant> {
+        if written_offset > self.confirmed_offset {
+            self.confirmed_offset = written_offset;
+        }
+        let mut completed_at = None;
+        if let Some((start, mut bytes, recv_at)) = self.in_flight.take() {
+            let end = start.saturating_add(bytes.len() as u64);
+            if self.confirmed_offset >= end {
+                self.release_retained_bytes(bytes.len());
+                completed_at = Some(recv_at);
+            } else if self.confirmed_offset > start {
+                let written_now = (self.confirmed_offset - start) as usize;
+                bytes.drain(..written_now);
+                self.release_retained_bytes(written_now);
+                // Partial OS write: keep unwritten suffix at front of `queued` for immediate retry!
+                self.queued.push_front((self.confirmed_offset, bytes, recv_at));
+                completed_at = Some(recv_at);
+            } else {
+                // Stale/duplicate ack for an older offset; keep chunk in flight.
+                self.in_flight = Some((start, bytes, recv_at));
+            }
+        }
+        completed_at
+    }
+
+    /// Retain unwritten bytes when the host returns `WriteInFlight`, `OutOfOrderGap`,
+    /// or `QuiescencePending` — NEVER dropping accepted input!
+    pub(crate) fn on_retryable_reject(&mut self, authoritative_offset: u64, rebase_gap: bool) {
+        if authoritative_offset > self.confirmed_offset {
+            self.confirmed_offset = authoritative_offset;
+        }
+        if let Some((mut start, mut bytes, recv_at)) = self.in_flight.take() {
+            let end = start.saturating_add(bytes.len() as u64);
+            if end <= self.confirmed_offset {
+                self.release_retained_bytes(bytes.len());
+            } else {
+                if start < self.confirmed_offset {
+                    let trim = (self.confirmed_offset - start) as usize;
+                    bytes.drain(..trim);
+                    self.release_retained_bytes(trim);
+                    start = self.confirmed_offset;
+                }
+                self.queued.push_front((start, bytes, recv_at));
+            }
+        }
+        if rebase_gap {
+            // Re-number all retained unwritten chunks contiguously from `authoritative_offset`
+            // so zero bytes are lost even if an earlier offset diverged.
+            let mut cursor = authoritative_offset;
+            for (off, chunk, _) in &mut self.queued {
+                *off = cursor;
+                cursor = cursor.saturating_add(chunk.len() as u64);
+            }
+            self.confirmed_offset = authoritative_offset;
+            self.next_assign_offset = cursor;
+        }
+    }
+
+    fn release_retained_bytes(&mut self, count: usize) {
+        self.total_retained_bytes = self.total_retained_bytes.saturating_sub(count);
+        let release = (count as u64).min(self.broker_reserved_bytes);
+        if release > 0 {
+            self.broker_reserved_bytes -= release;
+            crate::ssh_persist::resource_broker().release_input_queue(self.session_id, release);
+        }
+    }
+
+    fn release_all_broker_bytes(&mut self) {
+        if self.broker_reserved_bytes > 0 {
+            let all = self.broker_reserved_bytes;
+            self.broker_reserved_bytes = 0;
+            crate::ssh_persist::resource_broker().release_input_queue(self.session_id, all);
+        }
+    }
+}
+
+impl Drop for PendingInputQueue {
+    fn drop(&mut self) {
+        self.release_all_broker_bytes();
+    }
+}
+
+/// Strictly match whether an incoming host `QuiescencePromoted` / handoff commit event
+/// belongs to THIS stream (`Board A F14`, `Board C #5`).
+///
+/// Unrelated observers and viewers NEVER match and NEVER adopt another stream's lease!
+fn should_accept_promoted_lease(
+    allow_write: bool,
+    pending_promotion_binding_id: Option<Uuid>,
+    pending_promotion_handoff_id: Option<Uuid>,
+    pending_quiescence_target: Option<(u64, u64)>,
+    lease: &WriterLease,
+    handoff_id: Option<Uuid>,
+) -> bool {
+    if !allow_write {
+        return false;
+    }
+    if let Some(expected_bid) = pending_promotion_binding_id
+        && lease.binding_id == expected_bid
+    {
+        return true;
+    }
+    if let (Some(expected_hid), Some(ev_hid)) = (pending_promotion_handoff_id, handoff_id)
+        && expected_hid == ev_hid
+    {
+        return true;
+    }
+    if let Some((exp_wg, exp_bg)) = pending_quiescence_target
+        && lease.writer_gen == exp_wg
+        && lease.binding_gen == exp_bg
+    {
+        return true;
+    }
+    false
+}
+
+/// Spawn a dedicated sequential IPC frame reader task feeding a bounded channel so
+/// `tokio::select!` NEVER cancels a multi-`read_exact` `read_raw_frame` mid-frame (`Board A F12`, `Board C #8`).
 #[cfg(feature = "ssh-server")]
-fn snapshot_frame_to_barrier_payload(
+pub(crate) fn spawn_ipc_frame_reader<R>(
+    mut rd: R,
+) -> (
+    mpsc::Receiver<Result<Option<(u8, Vec<u8>)>, String>>,
+    tokio::task::JoinHandle<()>,
+)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(128);
+    let handle = tokio::spawn(async move {
+        loop {
+            match meshharbor_node_core::pty_resume::frame::read_raw_frame(&mut rd).await {
+                Ok(Some(frame)) => {
+                    if tx.send(Ok(Some(frame))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(Ok(None)).await;
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                    break;
+                }
+            }
+        }
+    });
+    (rx, handle)
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) struct AbortHandleOnDrop(pub(crate) tokio::task::JoinHandle<()>);
+
+#[cfg(feature = "ssh-server")]
+impl Drop for AbortHandleOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) fn snapshot_frame_to_barrier_payload(
     snap: &meshharbor_node_core::session::SnapshotFrame,
 ) -> SnapshotBarrierPayload {
     SnapshotBarrierPayload {
@@ -347,7 +810,7 @@ fn snapshot_frame_to_barrier_payload(
 }
 
 #[cfg(feature = "ssh-server")]
-fn parse_process_signal(sig: &str) -> Option<meshharbor_node_core::session::ProcessSignal> {
+pub(crate) fn parse_process_signal(sig: &str) -> Option<meshharbor_node_core::session::ProcessSignal> {
     use meshharbor_node_core::session::ProcessSignal;
     match sig.trim().to_ascii_uppercase().as_str() {
         "INT" | "SIGINT" => Some(ProcessSignal::Int),
@@ -361,7 +824,7 @@ fn parse_process_signal(sig: &str) -> Option<meshharbor_node_core::session::Proc
 }
 
 #[cfg(feature = "ssh-server")]
-async fn send_ipc_control<W>(
+pub(crate) async fn send_ipc_control<W>(
     wr: &mut W,
     session: meshharbor_node_core::session::SessionKey,
     principal_id: &str,
@@ -396,6 +859,133 @@ where
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) async fn send_ipc_notify_policy<W>(
+    wr: &mut W,
+    min_duration_secs: u32,
+    on_nonzero_exit: bool,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let policy = meshharbor_node_core::session::NotifyPolicy::Custom {
+        min_duration_secs: u64::from(min_duration_secs),
+        on_nonzero_exit,
+    };
+    let body = serde_json::to_vec(&crate::ssh_pty_host::SessionNotifyPolicyIpcRequest { policy })
+        .map_err(|e| e.to_string())?;
+    meshharbor_node_core::pty_resume::frame::write_raw_frame(
+        wr,
+        crate::ssh_pty_host::IPC_SESSION_NOTIFY_POLICY,
+        &body,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) fn build_lease_grant_frame(
+    flow: &HostStreamFlowController,
+    lease: &WriterLease,
+    confirmed_input_offset: u64,
+) -> Option<SessionStreamFrame> {
+    let payload = serde_json::to_vec(&SessionStreamControl::LeaseGrant {
+        writer_gen: lease.writer_gen,
+        binding_gen: lease.binding_gen,
+        binding_id: lease.binding_id,
+        confirmed_input_offset,
+    })
+    .ok()?;
+    Some(SessionStreamFrame::new(
+        SessionStreamFrameKind::Control,
+        flow.account_epoch(),
+        flow.stream_id(),
+        flow.output_generation(),
+        payload,
+    ))
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) async fn dispatch_next_pending_input<W>(
+    ipc_wr: &mut W,
+    input_queue: &mut PendingInputQueue,
+    lease: &WriterLease,
+    session_key: meshharbor_node_core::session::SessionKey,
+    hub: Option<&LocalSessionStreamHub>,
+) -> Result<bool, String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let Some((offset, bytes)) = input_queue.take_next_for_dispatch() else {
+        return Ok(false);
+    };
+    let byte_len = bytes.len() as u64;
+    let ipc_input = meshharbor_node_core::session::InputFrame {
+        session: session_key,
+        writer_gen: lease.writer_gen,
+        binding_gen: lease.binding_gen,
+        binding_id: lease.binding_id,
+        input_stream_id: lease.input_stream_id,
+        offset,
+        bytes: bytes::Bytes::from(bytes),
+    };
+    let body = serde_json::to_vec(&ipc_input).map_err(|e| e.to_string())?;
+    meshharbor_node_core::pty_resume::frame::write_raw_frame(
+        ipc_wr,
+        crate::ssh_pty_host::IPC_SESSION_INPUT_REQ,
+        &body,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(h) = hub {
+        h.emit_carrier_signal(CarrierStreamSignal::InputDispatched {
+            session_id: session_key.session_id,
+            bytes: byte_len,
+        });
+    } else if let Some(ch) = crate::ssh_persist::session_transport::primary_carrier_hub() {
+        ch.note_input_dispatched(byte_len);
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) async fn wait_control_response_buffering_events(
+    ipc_rx: &mut mpsc::Receiver<Result<Option<(u8, Vec<u8>)>, String>>,
+    early_events: &mut Vec<crate::ssh_pty_host::SessionHostEventPush>,
+    timeout: Duration,
+) -> Result<crate::ssh_pty_host::SessionControlIpcResponse, String> {
+    use crate::ssh_pty_host::{
+        IPC_SESSION_CONTROL_RESP, IPC_SESSION_EVENT_PUSH, SessionControlIpcResponse,
+        SessionHostEventPush,
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("ssh-pty-host timed out during stream control handshake".into());
+        }
+        match tokio::time::timeout(rem, ipc_rx.recv()).await {
+            Ok(Some(Ok(Some((IPC_SESSION_CONTROL_RESP, body))))) => {
+                return serde_json::from_slice::<SessionControlIpcResponse>(&body)
+                    .map_err(|e| format!("decode control response: {e}"));
+            }
+            Ok(Some(Ok(Some((IPC_SESSION_EVENT_PUSH, body))))) => {
+                if let Ok(ev) = serde_json::from_slice::<SessionHostEventPush>(&body)
+                    && early_events.len() < 256
+                {
+                    early_events.push(ev);
+                }
+            }
+            Ok(Some(Ok(Some(_)))) => continue,
+            Ok(Some(Ok(None))) | Ok(None) => {
+                return Err("ssh-pty-host closed IPC during stream handshake".into());
+            }
+            Ok(Some(Err(e))) => return Err(format!("ssh-pty-host IPC read error: {e}")),
+            Err(_) => return Err("ssh-pty-host timed out during stream control handshake".into()),
+        }
+    }
 }
 
 /// Serve one upgraded loopback binary WebSocket session stream (`/api/local/session/stream`).
@@ -463,6 +1053,44 @@ pub async fn serve_local_session_stream<S>(
         initial_credits,
     );
 
+    // Remote target routing (`Board A F6`, `Board C #2`): if the requested `agent_id`
+    // is NOT this daemon's own enrolled `agent_id`, route over the authenticated overlay
+    // QUIC peer transport or fail closed — NEVER silently attach locally!
+    if hub.is_remote_target_agent(&hello.agent_id) {
+        #[cfg(feature = "ssh-server")]
+        {
+            if let Err(detail) = crate::ssh_persist::session_transport::proxy_local_ws_stream_to_remote_peer(
+                &mut ws,
+                &hello_frame,
+                &hello,
+                &hub,
+                &mut epoch_rx,
+            )
+            .await
+            {
+                let _ = send_error_frame(
+                    &mut ws,
+                    &flow,
+                    &SessionStreamError::InvalidPayload { detail },
+                )
+                .await;
+            }
+            return;
+        }
+        #[cfg(not(feature = "ssh-server"))]
+        {
+            let _ = send_error_frame(
+                &mut ws,
+                &flow,
+                &SessionStreamError::InvalidPayload {
+                    detail: "remote_target_unreachable: ssh-server disabled".into(),
+                },
+            )
+            .await;
+            return;
+        }
+    }
+
     #[cfg(not(feature = "ssh-server"))]
     {
         let _ = send_error_frame(
@@ -478,14 +1106,14 @@ pub async fn serve_local_session_stream<S>(
 
     #[cfg(feature = "ssh-server")]
     {
-        use meshharbor_node_core::pty_resume::frame::{read_raw_frame, write_raw_frame};
+        use meshharbor_node_core::pty_resume::frame::write_raw_frame;
         use meshharbor_node_core::session::{
-            ControlOutcome, InputFrame, SessionControlIntent, SessionKey,
+            ControlOutcome, SessionControlIntent, SessionKey,
         };
         use crate::ssh_pty_host::{
             IPC_SESSION_CONTROL_RESP, IPC_SESSION_EVENT_PUSH, IPC_SESSION_INPUT_ACK,
-            IPC_SESSION_INPUT_REQ, IPC_SESSION_SUBSCRIBE_EVENTS, SessionControlIpcResponse,
-            SessionHostEventPush, SessionInputIpcResponse, SessionSubscribeEventsRequest,
+            IPC_SESSION_SUBSCRIBE_EVENTS, SessionControlIpcResponse, SessionHostEventPush,
+            SessionInputIpcResponse, SessionSubscribeEventsRequest,
         };
 
         // 2. Connect directly to the live target `ssh-pty-host` verifying `host_incarnation` (`P1 #2`).
@@ -510,8 +1138,8 @@ pub async fn serve_local_session_stream<S>(
 
         // 3. Enforce `NodeResourceBroker::admit_viewer` BEFORE streaming (`P1 #5`).
         let broker = crate::ssh_persist::resource_broker();
-        let viewer_queue_bytes =
-            (MAX_HOST_PENDING_OUTPUT_BYTES as u64).min(broker.envelope().per_viewer_output_queue_bytes as u64);
+        let viewer_queue_bytes = (MAX_HOST_PENDING_OUTPUT_BYTES as u64)
+            .min(broker.envelope().per_viewer_output_queue_bytes as u64);
         if let Err(err) =
             broker.admit_viewer(hello.session_id, hello_frame.stream_id, viewer_queue_bytes)
         {
@@ -547,14 +1175,37 @@ pub async fn serve_local_session_stream<S>(
             entry.descriptor.principal.clone()
         };
 
-        let (mut ipc_rd, mut ipc_wr) = tokio::io::split(ipc_stream);
+        let (ipc_rd, mut ipc_wr) = tokio::io::split(ipc_stream);
+        // Dedicated cancel-safe IPC reader task (`Board A F12`, `Board C #8`)!
+        let (mut ipc_rx, reader_handle) = spawn_ipc_frame_reader(ipc_rd);
+        let _reader_abort = AbortHandleOnDrop(reader_handle);
 
-        // 4. Attach (Writer) or Watch (Observer/Replay) through live `SessionArbiter`.
-        let initial_intent = match hello.role {
-            SessionStreamRole::Writer => SessionControlIntent::Attach {
+        // 4. Subscribe to live PTY output events STRICTLY BEFORE capturing the initial
+        //    snapshot (`Board A F9`) so zero bytes can be missed in the interval!
+        let sub_req = SessionSubscribeEventsRequest {
+            include_output: true,
+            include_snapshot: false,
+            include_directory_events: false,
+        };
+        if let Ok(sub_body) = serde_json::to_vec(&sub_req)
+            && write_raw_frame(&mut ipc_wr, IPC_SESSION_SUBSCRIBE_EVENTS, &sub_body)
+                .await
+                .is_err()
+        {
+            let _ = ws.close(None).await;
+            return;
+        }
+
+        let mut early_events: Vec<SessionHostEventPush> = Vec::new();
+        let allow_write = matches!(hello.role, SessionStreamRole::Writer);
+
+        // 5. Attach (Writer) or Watch (Observer/Replay) through live `SessionArbiter`.
+        let initial_intent = if allow_write {
+            SessionControlIntent::Attach {
                 quiesce_wait_ms: 500,
-            },
-            SessionStreamRole::Observer | SessionStreamRole::Replay => SessionControlIntent::Watch,
+            }
+        } else {
+            SessionControlIntent::Watch
         };
         if let Err(detail) =
             send_ipc_control(&mut ipc_wr, session_key, &principal_id, initial_intent, true).await
@@ -568,54 +1219,54 @@ pub async fn serve_local_session_stream<S>(
             return;
         }
 
-        let attach_resp: SessionControlIpcResponse = loop {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut ipc_rd))
-                .await
-            {
-                Ok(Ok(Some((IPC_SESSION_CONTROL_RESP, body)))) => {
-                    match serde_json::from_slice::<SessionControlIpcResponse>(&body) {
-                        Ok(r) => break r,
-                        Err(e) => {
-                            let _ = send_error_frame(
-                                &mut ws,
-                                &flow,
-                                &SessionStreamError::InvalidPayload {
-                                    detail: format!("decode attach control response: {e}"),
-                                },
-                            )
-                            .await;
-                            return;
-                        }
-                    }
-                }
-                Ok(Ok(Some(_))) => continue,
-                _ => {
-                    let _ = send_error_frame(
-                        &mut ws,
-                        &flow,
-                        &SessionStreamError::InvalidPayload {
-                            detail: "ssh-pty-host closed or timed out during stream attach".into(),
-                        },
-                    )
-                    .await;
-                    return;
-                }
+        let attach_resp = match wait_control_response_buffering_events(
+            &mut ipc_rx,
+            &mut early_events,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(detail) => {
+                let _ = send_error_frame(
+                    &mut ws,
+                    &flow,
+                    &SessionStreamError::InvalidPayload { detail },
+                )
+                .await;
+                return;
             }
         };
 
         let mut writer_lease: Option<WriterLease> = None;
         let mut owns_writer_lease = false;
         let mut quiescence_pending = false;
-        let mut next_input_offset: u64 = 0;
+        let mut pending_promotion_binding_id: Option<Uuid> = None;
+        let mut pending_promotion_handoff_id: Option<Uuid> = None;
+        let mut pending_quiescence_target: Option<(u64, u64)> = None;
+        let mut initial_confirmed_input_offset: u64 = attach_resp.confirmed_input_offset;
+        let mut claimed_handoff_slot = false;
 
         match attach_resp.outcome {
             ControlOutcome::Granted { lease } | ControlOutcome::HandoffCommitted { lease } => {
-                hub.record_local_writer_lease(hello.session_id, entry.host_incarnation, lease.clone());
-                writer_lease = Some(lease);
-                owns_writer_lease = true;
+                if allow_write {
+                    let _ = hub.record_local_writer_lease_if_epoch(
+                        expected_epoch,
+                        hello.session_id,
+                        entry.host_incarnation,
+                        lease.clone(),
+                    );
+                    writer_lease = Some(lease);
+                    owns_writer_lease = true;
+                }
             }
-            ControlOutcome::QuiescencePending { .. } => {
+            ControlOutcome::QuiescencePending {
+                writer_gen,
+                binding_gen,
+                ..
+            } => {
                 quiescence_pending = true;
+                pending_quiescence_target = Some((writer_gen, binding_gen));
                 hub.emit_carrier_signal(CarrierStreamSignal::AppBackpressure {
                     session_id: hello.session_id,
                     credits_zero: flow.remaining_credit_bytes() == 0,
@@ -623,19 +1274,155 @@ pub async fn serve_local_session_stream<S>(
                 });
             }
             ControlOutcome::WriterOccupied { writer_gen, .. } => {
-                if let Some(cached) =
-                    hub.lookup_local_writer_lease(hello.session_id, entry.host_incarnation, writer_gen)
+                // First check whether this stream is the single recipient of a `Prepared`
+                // handoff transaction (`Board A F14`, `Board C #5`).
+                if allow_write
+                    && let Some((hid, rbid)) = hub.claim_prepared_handoff_binding_for_stream(
+                        expected_epoch,
+                        hello.session_id,
+                        entry.host_incarnation,
+                        hello_frame.stream_id,
+                    )
                 {
-                    writer_lease = Some(cached);
-                } else {
-                    // Register as observer so output streams while any `Input` stays rejected
-                    // until a handoff/steal promotes this stream.
+                    claimed_handoff_slot = true;
+                    pending_promotion_handoff_id = Some(hid);
+                    pending_promotion_binding_id = Some(rbid);
                     let _ = send_ipc_control(
                         &mut ipc_wr,
                         session_key,
                         &principal_id,
                         SessionControlIntent::Watch,
                         false,
+                    )
+                    .await;
+                    let _ = wait_control_response_buffering_events(
+                        &mut ipc_rx,
+                        &mut early_events,
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                } else if allow_write
+                    && let Some(cached) = hub.lookup_local_writer_lease(
+                        expected_epoch,
+                        hello.session_id,
+                        entry.host_incarnation,
+                        writer_gen,
+                    )
+                {
+                    // Authoritative binding reconnect (`Board A F13`): NEVER clone a stale
+                    // cached lease blindly at offset 0! Run `PrepareReconnect` + `CommitReconnect`
+                    // and adopt the host's authoritative `confirmed_input_offset`!
+                    let mut reconnected = false;
+                    if send_ipc_control(
+                        &mut ipc_wr,
+                        session_key,
+                        &principal_id,
+                        SessionControlIntent::PrepareReconnect {
+                            expected_writer_gen: cached.writer_gen,
+                            current_binding_gen: cached.binding_gen,
+                            current_binding_id: cached.binding_id,
+                        },
+                        false,
+                    )
+                    .await
+                    .is_ok()
+                        && let Ok(prep_resp) = wait_control_response_buffering_events(
+                            &mut ipc_rx,
+                            &mut early_events,
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        && let ControlOutcome::PreparedReconnect {
+                            writer_gen: prep_wg,
+                            prepared_binding_id,
+                            ..
+                        } = prep_resp.outcome
+                        && send_ipc_control(
+                            &mut ipc_wr,
+                            session_key,
+                            &principal_id,
+                            SessionControlIntent::CommitReconnect {
+                                expected_writer_gen: prep_wg,
+                                prepared_binding_id,
+                                quiesce_wait_ms: 500,
+                            },
+                            false,
+                        )
+                        .await
+                        .is_ok()
+                        && let Ok(commit_resp) = wait_control_response_buffering_events(
+                            &mut ipc_rx,
+                            &mut early_events,
+                            Duration::from_secs(5),
+                        )
+                        .await
+                    {
+                        match commit_resp.outcome {
+                            ControlOutcome::Granted { lease } => {
+                                initial_confirmed_input_offset = commit_resp.confirmed_input_offset;
+                                let _ = hub.record_local_writer_lease_if_epoch(
+                                    expected_epoch,
+                                    hello.session_id,
+                                    entry.host_incarnation,
+                                    lease.clone(),
+                                );
+                                writer_lease = Some(lease);
+                                owns_writer_lease = true;
+                                reconnected = true;
+                            }
+                            ControlOutcome::QuiescencePending {
+                                writer_gen: q_wg,
+                                binding_gen: q_bg,
+                                ..
+                            } => {
+                                quiescence_pending = true;
+                                pending_promotion_binding_id = Some(prepared_binding_id);
+                                pending_quiescence_target = Some((q_wg, q_bg));
+                                reconnected = true;
+                                hub.emit_carrier_signal(CarrierStreamSignal::AppBackpressure {
+                                    session_id: hello.session_id,
+                                    credits_zero: flow.remaining_credit_bytes() == 0,
+                                    quiescence_pending: true,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !reconnected {
+                        let _ = hub.clear_local_writer_lease_if_epoch(
+                            expected_epoch,
+                            hello.session_id,
+                            entry.host_incarnation,
+                        );
+                        let _ = send_ipc_control(
+                            &mut ipc_wr,
+                            session_key,
+                            &principal_id,
+                            SessionControlIntent::Watch,
+                            false,
+                        )
+                        .await;
+                        let _ = wait_control_response_buffering_events(
+                            &mut ipc_rx,
+                            &mut early_events,
+                            Duration::from_secs(3),
+                        )
+                        .await;
+                    }
+                } else {
+                    // Register as observer so output streams while any `Input` stays rejected.
+                    let _ = send_ipc_control(
+                        &mut ipc_wr,
+                        session_key,
+                        &principal_id,
+                        SessionControlIntent::Watch,
+                        false,
+                    )
+                    .await;
+                    let _ = wait_control_response_buffering_events(
+                        &mut ipc_rx,
+                        &mut early_events,
+                        Duration::from_secs(3),
                     )
                     .await;
                 }
@@ -664,23 +1451,6 @@ pub async fn serve_local_session_stream<S>(
             }
         }
 
-        // 5. Subscribe to live PTY output, quiescence promotion, and exit pushes.
-        //    (Initial snapshot was already captured on Attach, and resync snapshots are
-        //    requested explicitly via QueryStatus{include_snapshot:true}.)
-        let sub_req = SessionSubscribeEventsRequest {
-            include_output: true,
-            include_snapshot: false,
-            include_directory_events: false,
-        };
-        if let Ok(sub_body) = serde_json::to_vec(&sub_req)
-            && write_raw_frame(&mut ipc_wr, IPC_SESSION_SUBSCRIBE_EVENTS, &sub_body)
-                .await
-                .is_err()
-        {
-            let _ = ws.close(None).await;
-            return;
-        }
-
         let initial_offset = attach_resp
             .snapshot
             .as_ref()
@@ -699,31 +1469,150 @@ pub async fn serve_local_session_stream<S>(
             ready_payload,
         );
         let Ok(ready_wire) = ready.encode() else {
+            if claimed_handoff_slot {
+                hub.release_prepared_handoff_binding_for_stream(hello_frame.stream_id, false);
+            }
             return;
         };
         if ws.send(Message::Binary(ready_wire.into())).await.is_err() {
+            if claimed_handoff_slot {
+                hub.release_prepared_handoff_binding_for_stream(hello_frame.stream_id, false);
+            }
             return;
         }
 
+        // Push authoritative initial `LeaseGrant` if this stream already owns a writer lease!
+        if let Some(ref lease) = writer_lease
+            && let Some(grant_frame) =
+                build_lease_grant_frame(&flow, lease, initial_confirmed_input_offset)
+            && let Ok(wire) = grant_frame.encode()
+            && ws.send(Message::Binary(wire.into())).await.is_err()
+        {
+            if claimed_handoff_slot {
+                hub.release_prepared_handoff_binding_for_stream(hello_frame.stream_id, false);
+            }
+            return;
+        }
+
+        let mut input_queue =
+            PendingInputQueue::new(hello.session_id, initial_confirmed_input_offset);
         let (mut backend_rx, overflowed_flag, overflow_notify) =
             hub.subscribe_session(hello.session_id);
         let mut expected_next_output_offset: Option<u64> = Some(initial_offset);
         let mut resync_pending = false;
         let mut resync_requested = false;
         let mut min_output_offset: u64 = initial_offset;
-        let mut pending_input_times: VecDeque<(Instant, u64)> = VecDeque::new();
         let mut last_reported_credits_zero = false;
+        let mut input_retry_deadline: Option<tokio::time::Instant> = None;
+        let mut exit_drain_deadline: Option<tokio::time::Instant> = None;
+        let mut host_exited = false;
 
-        // If the session already produced output prior to attaching, deliver the
-        // authoritative initial SnapshotBarrier so the viewer starts from an exact cut.
+        // Deliver authoritative initial SnapshotBarrier if output already exists.
         if let Some(snap) = attach_resp.snapshot
             && snap.at_offset > 0
         {
             let payload = snapshot_frame_to_barrier_payload(&snap);
             min_output_offset = snap.at_offset;
             expected_next_output_offset = Some(snap.at_offset);
-            if !send_snapshot_barrier_frame(&mut ws, &mut flow, payload).await {
+            if !send_snapshot_barrier_frame(&mut ws, &mut flow, hello.session_id, payload).await {
+                if claimed_handoff_slot {
+                    hub.release_prepared_handoff_binding_for_stream(hello_frame.stream_id, false);
+                }
                 return;
+            }
+        }
+
+        // Replay any output/overflow/promotion/exit events captured during the initial
+        // snapshot handshake (`Board A F9`), discarding `end_offset <= initial_offset`!
+        for ev in early_events {
+            match ev {
+                SessionHostEventPush::OutputChunk {
+                    start_offset,
+                    bytes,
+                    ..
+                } => {
+                    if !ingest_live_output_chunk(
+                        &mut ws,
+                        &mut flow,
+                        start_offset,
+                        bytes,
+                        &mut resync_pending,
+                        &mut resync_requested,
+                        min_output_offset,
+                        &mut expected_next_output_offset,
+                        &mut ipc_wr,
+                        session_key,
+                        &principal_id,
+                    )
+                    .await
+                    {
+                        if claimed_handoff_slot {
+                            hub.release_prepared_handoff_binding_for_stream(
+                                hello_frame.stream_id,
+                                false,
+                            );
+                        }
+                        return;
+                    }
+                }
+                SessionHostEventPush::OutputOverflow { .. } => {
+                    trigger_snapshot_resync(
+                        &mut resync_pending,
+                        &mut resync_requested,
+                        &mut ipc_wr,
+                        session_key,
+                        &principal_id,
+                    )
+                    .await;
+                }
+                SessionHostEventPush::QuiescencePromoted {
+                    lease,
+                    handoff_id,
+                    confirmed_input_offset,
+                    ..
+                } => {
+                    if should_accept_promoted_lease(
+                        allow_write,
+                        pending_promotion_binding_id,
+                        pending_promotion_handoff_id,
+                        pending_quiescence_target,
+                        &lease,
+                        handoff_id,
+                    ) {
+                        quiescence_pending = false;
+                        pending_promotion_binding_id = None;
+                        pending_promotion_handoff_id = None;
+                        pending_quiescence_target = None;
+                        if claimed_handoff_slot {
+                            hub.release_prepared_handoff_binding_for_stream(
+                                hello_frame.stream_id,
+                                true,
+                            );
+                            claimed_handoff_slot = false;
+                        }
+                        let _ = hub.record_local_writer_lease_if_epoch(
+                            expected_epoch,
+                            hello.session_id,
+                            entry.host_incarnation,
+                            lease.clone(),
+                        );
+                        input_queue.reset_for_lease(confirmed_input_offset);
+                        if let Some(grant_frame) =
+                            build_lease_grant_frame(&flow, &lease, confirmed_input_offset)
+                            && let Ok(wire) = grant_frame.encode()
+                            && ws.send(Message::Binary(wire.into())).await.is_err()
+                        {
+                            return;
+                        }
+                        writer_lease = Some(lease);
+                        owns_writer_lease = true;
+                    }
+                }
+                SessionHostEventPush::Exited { .. } => {
+                    host_exited = true;
+                    exit_drain_deadline = Some(tokio::time::Instant::now() + FINAL_EXIT_DRAIN_GRACE);
+                }
+                _ => {}
             }
         }
 
@@ -732,6 +1621,7 @@ pub async fn serve_local_session_stream<S>(
             if !handle_backend_event(
                 &mut ws,
                 &mut flow,
+                hello.session_id,
                 ev,
                 &mut resync_pending,
                 &mut resync_requested,
@@ -743,11 +1633,34 @@ pub async fn serve_local_session_stream<S>(
             )
             .await
             {
+                if claimed_handoff_slot {
+                    hub.release_prepared_handoff_binding_for_stream(hello_frame.stream_id, false);
+                }
                 return;
             }
         }
 
         loop {
+            // If host exited and all pending output/resyncs have completely drained, close cleanly (`Board A F9`).
+            if host_exited
+                && !resync_pending
+                && flow.pending_output_bytes() == 0
+                && !flow.is_output_paused()
+            {
+                let close_frame = SessionStreamFrame::new(
+                    SessionStreamFrameKind::Close,
+                    flow.account_epoch(),
+                    flow.stream_id(),
+                    flow.output_generation(),
+                    b"session_exited".to_vec(),
+                );
+                if let Ok(wire) = close_frame.encode() {
+                    let _ = ws.send(Message::Binary(wire.into())).await;
+                }
+                let _ = ws.close(None).await;
+                break;
+            }
+
             // Check for any subscriber-channel overflow flagged by `publish_session_event`.
             if overflowed_flag.swap(false, Ordering::AcqRel) {
                 trigger_snapshot_resync(
@@ -785,6 +1698,46 @@ pub async fn serve_local_session_stream<S>(
                             let _ = ws.send(Message::Binary(wire.into())).await;
                         }
                         let _ = ws.close(None).await;
+                        break;
+                    }
+                }
+                _ = async {
+                    match exit_drain_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if exit_drain_deadline.is_some() => {
+                    // Client failed to replenish credits / ack snapshot barrier before grace
+                    // expiry -> emit explicit Error rather than silently losing final output (`Board A F9`)!
+                    let _ = send_error_frame(
+                        &mut ws,
+                        &flow,
+                        &SessionStreamError::InvalidPayload {
+                            detail: "final_output_drain_timed_out: pending output undrained before exit".into(),
+                        },
+                    )
+                    .await;
+                    break;
+                }
+                _ = async {
+                    match input_retry_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if input_retry_deadline.is_some() => {
+                    input_retry_deadline = None;
+                    if let Some(ref lease) = writer_lease
+                        && !quiescence_pending
+                        && dispatch_next_pending_input(
+                            &mut ipc_wr,
+                            &mut input_queue,
+                            lease,
+                            session_key,
+                            Some(&hub),
+                        )
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -845,27 +1798,35 @@ pub async fn serve_local_session_stream<S>(
                                         }
                                         continue;
                                     };
-                                    let payload_len = frame.payload.len() as u64;
-                                    let ipc_input = InputFrame {
-                                        session: session_key,
-                                        writer_gen: lease.writer_gen,
-                                        binding_gen: lease.binding_gen,
-                                        binding_id: lease.binding_id,
-                                        input_stream_id: lease.input_stream_id,
-                                        offset: next_input_offset,
-                                        bytes: bytes::Bytes::from(frame.payload),
-                                    };
-                                    let Ok(body) = serde_json::to_vec(&ipc_input) else {
-                                        break;
-                                    };
-                                    if write_raw_frame(&mut ipc_wr, IPC_SESSION_INPUT_REQ, &body)
-                                        .await
-                                        .is_err()
+                                    if let Err(detail) = input_queue.enqueue(frame.payload, t_recv) {
+                                        let err_payload = serde_json::to_vec(
+                                            &SessionStreamError::InvalidPayload { detail },
+                                        )
+                                        .unwrap_or_default();
+                                        let ef = SessionStreamFrame::new(
+                                            SessionStreamFrameKind::Error,
+                                            flow.account_epoch(),
+                                            flow.stream_id(),
+                                            flow.output_generation(),
+                                            err_payload,
+                                        );
+                                        if let Ok(wire) = ef.encode() {
+                                            let _ = ws.send(Message::Binary(wire.into())).await;
+                                        }
+                                        continue;
+                                    }
+                                    if dispatch_next_pending_input(
+                                        &mut ipc_wr,
+                                        &mut input_queue,
+                                        lease,
+                                        session_key,
+                                        Some(&hub),
+                                    )
+                                    .await
+                                    .is_err()
                                     {
                                         break;
                                     }
-                                    next_input_offset = next_input_offset.saturating_add(payload_len);
-                                    pending_input_times.push_back((t_recv, next_input_offset));
                                 }
                                 SessionStreamFrameKind::Control => {
                                     if let Ok(ctrl) =
@@ -934,9 +1895,21 @@ pub async fn serve_local_session_stream<S>(
                                                     .await;
                                                 }
                                             }
+                                            SessionStreamControl::NotifyPolicy {
+                                                min_duration_secs,
+                                                on_nonzero_exit,
+                                            } => {
+                                                let _ = send_ipc_notify_policy(
+                                                    &mut ipc_wr,
+                                                    min_duration_secs,
+                                                    on_nonzero_exit,
+                                                )
+                                                .await;
+                                            }
                                             SessionStreamControl::Detach => {
                                                 if let Some(lease) = writer_lease.take() {
-                                                    hub.clear_local_writer_lease(
+                                                    let _ = hub.clear_local_writer_lease_if_epoch(
+                                                        expected_epoch,
                                                         hello.session_id,
                                                         entry.host_incarnation,
                                                     );
@@ -958,7 +1931,8 @@ pub async fn serve_local_session_stream<S>(
                                                 break;
                                             }
                                             SessionStreamControl::Pong { .. }
-                                            | SessionStreamControl::LatencyTelemetry { .. } => {}
+                                            | SessionStreamControl::LatencyTelemetry { .. }
+                                            | SessionStreamControl::LeaseGrant { .. } => {}
                                         }
                                     }
                                 }
@@ -1002,17 +1976,16 @@ pub async fn serve_local_session_stream<S>(
                         _ => {}
                     }
                 }
-                ipc_raw = read_raw_frame(&mut ipc_rd) => {
+                ipc_raw = ipc_rx.recv() => {
                     match ipc_raw {
-                        Ok(Some((IPC_SESSION_INPUT_ACK, body))) => {
+                        Some(Ok(Some((IPC_SESSION_INPUT_ACK, body)))) => {
                             let Ok(ack_msg) = serde_json::from_slice::<SessionInputIpcResponse>(&body) else {
                                 continue;
                             };
                             match ack_msg {
                                 SessionInputIpcResponse::Ack { ack, pty_commit_ms } => {
-                                    let sent_at = pending_input_times
-                                        .pop_front()
-                                        .map(|(t, _)| t)
+                                    let sent_at = input_queue
+                                        .on_ack(ack.written_offset)
                                         .unwrap_or_else(Instant::now);
                                     let total_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
                                     let sched_ms = (total_ms - pty_commit_ms).max(0.0);
@@ -1034,9 +2007,24 @@ pub async fn serve_local_session_stream<S>(
                                     {
                                         break;
                                     }
+                                    // Immediately dispatch the next queued input chunk if any!
+                                    if let Some(ref lease) = writer_lease
+                                        && !quiescence_pending
+                                        && dispatch_next_pending_input(
+                                            &mut ipc_wr,
+                                            &mut input_queue,
+                                            lease,
+                                            session_key,
+                                            Some(&hub),
+                                        )
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                                 SessionInputIpcResponse::QuiescencePending { .. } => {
-                                    pending_input_times.pop_front();
+                                    input_queue.on_retryable_reject(input_queue.confirmed_offset, false);
                                     quiescence_pending = true;
                                     hub.emit_carrier_signal(CarrierStreamSignal::AppBackpressure {
                                         session_id: hello.session_id,
@@ -1063,7 +2051,8 @@ pub async fn serve_local_session_stream<S>(
                                 SessionInputIpcResponse::Fenced => {
                                     writer_lease = None;
                                     owns_writer_lease = false;
-                                    hub.clear_local_writer_lease(
+                                    let _ = hub.clear_local_writer_lease_if_epoch(
+                                        expected_epoch,
                                         hello.session_id,
                                         entry.host_incarnation,
                                     );
@@ -1081,12 +2070,16 @@ pub async fn serve_local_session_stream<S>(
                                     break;
                                 }
                                 SessionInputIpcResponse::WriteInFlight { written_offset } => {
-                                    pending_input_times.pop_front();
-                                    next_input_offset = written_offset;
+                                    // Retain unwritten bytes and schedule non-dropping retry (`Board A F1`)!
+                                    input_queue.on_retryable_reject(written_offset, false);
+                                    input_retry_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_millis(5));
                                 }
                                 SessionInputIpcResponse::OutOfOrderGap { expected_offset, .. } => {
-                                    pending_input_times.pop_front();
-                                    next_input_offset = expected_offset;
+                                    // Rebase retained unwritten bytes onto authoritative offset & retry (`Board A F1`)!
+                                    input_queue.on_retryable_reject(expected_offset, true);
+                                    input_retry_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_millis(2));
                                 }
                                 SessionInputIpcResponse::Failed { detail, .. } => {
                                     let _ = send_error_frame(
@@ -1099,21 +2092,33 @@ pub async fn serve_local_session_stream<S>(
                                 }
                             }
                         }
-                        Ok(Some((IPC_SESSION_CONTROL_RESP, body))) => {
+                        Some(Ok(Some((IPC_SESSION_CONTROL_RESP, body)))) => {
                             let Ok(resp) = serde_json::from_slice::<SessionControlIpcResponse>(&body) else {
                                 continue;
                             };
-                            if let ControlOutcome::Granted { lease }
-                            | ControlOutcome::HandoffCommitted { lease } = resp.outcome
+                            if allow_write
+                                && let ControlOutcome::Granted { lease }
+                                | ControlOutcome::HandoffCommitted { lease } = resp.outcome
                             {
                                 quiescence_pending = false;
-                                next_input_offset = 0;
-                                hub.record_local_writer_lease(
+                                input_queue.reset_for_lease(resp.confirmed_input_offset);
+                                let _ = hub.record_local_writer_lease_if_epoch(
+                                    expected_epoch,
                                     hello.session_id,
                                     entry.host_incarnation,
                                     lease.clone(),
                                 );
+                                if let Some(grant_frame) = build_lease_grant_frame(
+                                    &flow,
+                                    &lease,
+                                    resp.confirmed_input_offset,
+                                ) && let Ok(wire) = grant_frame.encode()
+                                    && ws.send(Message::Binary(wire.into())).await.is_err()
+                                {
+                                    break;
+                                }
                                 writer_lease = Some(lease);
+                                owns_writer_lease = true;
                             }
                             if let Some(snap) = resp.snapshot {
                                 let payload = snapshot_frame_to_barrier_payload(&snap);
@@ -1121,12 +2126,19 @@ pub async fn serve_local_session_stream<S>(
                                 expected_next_output_offset = Some(snap.at_offset);
                                 resync_pending = false;
                                 resync_requested = false;
-                                if !send_snapshot_barrier_frame(&mut ws, &mut flow, payload).await {
+                                if !send_snapshot_barrier_frame(
+                                    &mut ws,
+                                    &mut flow,
+                                    hello.session_id,
+                                    payload,
+                                )
+                                .await
+                                {
                                     break;
                                 }
                             }
                         }
-                        Ok(Some((IPC_SESSION_EVENT_PUSH, body))) => {
+                        Some(Ok(Some((IPC_SESSION_EVENT_PUSH, body)))) => {
                             let Ok(ev) = serde_json::from_slice::<SessionHostEventPush>(&body) else {
                                 continue;
                             };
@@ -1154,53 +2166,102 @@ pub async fn serve_local_session_stream<S>(
                                         break;
                                     }
                                 }
+                                SessionHostEventPush::OutputOverflow { .. } => {
+                                    // Explicit upstream IPC overflow -> immediate snapshot recovery (`Board A F9`)!
+                                    trigger_snapshot_resync(
+                                        &mut resync_pending,
+                                        &mut resync_requested,
+                                        &mut ipc_wr,
+                                        session_key,
+                                        &principal_id,
+                                    )
+                                    .await;
+                                }
                                 SessionHostEventPush::SnapshotReady(snap) => {
                                     let payload = snapshot_frame_to_barrier_payload(&snap);
                                     min_output_offset = snap.at_offset;
                                     expected_next_output_offset = Some(snap.at_offset);
                                     resync_pending = false;
                                     resync_requested = false;
-                                    if !send_snapshot_barrier_frame(&mut ws, &mut flow, payload).await {
+                                    if !send_snapshot_barrier_frame(
+                                        &mut ws,
+                                        &mut flow,
+                                        hello.session_id,
+                                        payload,
+                                    )
+                                    .await
+                                    {
                                         break;
                                     }
                                 }
-                                SessionHostEventPush::QuiescencePromoted { lease, .. } => {
-                                    quiescence_pending = false;
-                                    next_input_offset = 0;
-                                    hub.record_local_writer_lease(
-                                        hello.session_id,
-                                        entry.host_incarnation,
-                                        lease.clone(),
-                                    );
-                                    writer_lease = Some(lease);
-                                    hub.emit_carrier_signal(CarrierStreamSignal::AppBackpressure {
-                                        session_id: hello.session_id,
-                                        credits_zero: flow.remaining_credit_bytes() == 0,
-                                        quiescence_pending: false,
-                                    });
+                                SessionHostEventPush::QuiescencePromoted {
+                                    lease,
+                                    handoff_id,
+                                    confirmed_input_offset,
+                                    ..
+                                } => {
+                                    // Apply ONLY to the stream owning this exact recipient_binding_id /
+                                    // handoff_id / pending quiescence grant — NEVER unrelated viewers (`Board A F14`, `Board C #5`)!
+                                    if should_accept_promoted_lease(
+                                        allow_write,
+                                        pending_promotion_binding_id,
+                                        pending_promotion_handoff_id,
+                                        pending_quiescence_target,
+                                        &lease,
+                                        handoff_id,
+                                    ) {
+                                        quiescence_pending = false;
+                                        pending_promotion_binding_id = None;
+                                        pending_promotion_handoff_id = None;
+                                        pending_quiescence_target = None;
+                                        if claimed_handoff_slot {
+                                            hub.release_prepared_handoff_binding_for_stream(
+                                                hello_frame.stream_id,
+                                                true,
+                                            );
+                                            claimed_handoff_slot = false;
+                                        }
+                                        let _ = hub.record_local_writer_lease_if_epoch(
+                                            expected_epoch,
+                                            hello.session_id,
+                                            entry.host_incarnation,
+                                            lease.clone(),
+                                        );
+                                        input_queue.reset_for_lease(confirmed_input_offset);
+                                        if let Some(grant_frame) = build_lease_grant_frame(
+                                            &flow,
+                                            &lease,
+                                            confirmed_input_offset,
+                                        ) && let Ok(wire) = grant_frame.encode()
+                                            && ws.send(Message::Binary(wire.into())).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                        writer_lease = Some(lease);
+                                        owns_writer_lease = true;
+                                        hub.emit_carrier_signal(
+                                            CarrierStreamSignal::AppBackpressure {
+                                                session_id: hello.session_id,
+                                                credits_zero: flow.remaining_credit_bytes() == 0,
+                                                quiescence_pending: false,
+                                            },
+                                        );
+                                    }
                                 }
                                 SessionHostEventPush::Exited { .. } => {
                                     if !resync_pending {
                                         let _ = flush_pending_output(&mut ws, &mut flow).await;
                                     }
-                                    let close_frame = SessionStreamFrame::new(
-                                        SessionStreamFrameKind::Close,
-                                        flow.account_epoch(),
-                                        flow.stream_id(),
-                                        flow.output_generation(),
-                                        b"session_exited".to_vec(),
+                                    host_exited = true;
+                                    exit_drain_deadline = Some(
+                                        tokio::time::Instant::now() + FINAL_EXIT_DRAIN_GRACE,
                                     );
-                                    if let Ok(wire) = close_frame.encode() {
-                                        let _ = ws.send(Message::Binary(wire.into())).await;
-                                    }
-                                    let _ = ws.close(None).await;
-                                    break;
                                 }
                                 _ => {}
                             }
                         }
-                        Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => {
+                        Some(Ok(Some(_))) => {}
+                        Some(Ok(None)) | Some(Err(_)) | None => {
                             let _ = ws.close(None).await;
                             break;
                         }
@@ -1213,6 +2274,7 @@ pub async fn serve_local_session_stream<S>(
                     if !handle_backend_event(
                         &mut ws,
                         &mut flow,
+                        hello.session_id,
                         ev,
                         &mut resync_pending,
                         &mut resync_requested,
@@ -1230,7 +2292,11 @@ pub async fn serve_local_session_stream<S>(
             }
         }
 
-        // 6. Clean disconnect notification to `SessionArbiter` if this stream created its lease.
+        if claimed_handoff_slot {
+            hub.release_prepared_handoff_binding_for_stream(hello_frame.stream_id, false);
+        }
+
+        // 6. Clean disconnect notification to `SessionArbiter` if this stream owns a lease.
         if owns_writer_lease && let Some(lease) = writer_lease.take() {
             let _ = send_ipc_control(
                 &mut ipc_wr,
@@ -1347,6 +2413,7 @@ where
 async fn handle_backend_event<S, W>(
     ws: &mut WebSocketStream<S>,
     flow: &mut HostStreamFlowController,
+    session_id: Uuid,
     ev: LocalStreamBackendEvent,
     resync_pending: &mut bool,
     resync_requested: &mut bool,
@@ -1385,7 +2452,7 @@ where
             *expected_next_output_offset = Some(payload.at_offset);
             *resync_pending = false;
             *resync_requested = false;
-            send_snapshot_barrier_frame(ws, flow, payload).await
+            send_snapshot_barrier_frame(ws, flow, session_id, payload).await
         }
     }
 }
@@ -1394,11 +2461,22 @@ where
 async fn send_snapshot_barrier_frame<S>(
     ws: &mut WebSocketStream<S>,
     flow: &mut HostStreamFlowController,
+    session_id: Uuid,
     payload: SnapshotBarrierPayload,
 ) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let estimated_bytes =
+        (payload.state_b64.len() + payload.parser_carry_b64.len()).max(64) as u64;
+    let broker = crate::ssh_persist::resource_broker();
+    let _snap_guard = match broker.try_reserve_snapshot_guard(session_id, estimated_bytes) {
+        Ok(g) => Some(g),
+        Err(crate::ssh_persist::resource_broker::ResourceAdmissionError::SessionNotRegistered(
+            _,
+        )) => None,
+        Err(_) => return false,
+    };
     let Ok(frame) = flow.begin_snapshot_barrier(payload) else {
         return false;
     };
@@ -1451,15 +2529,19 @@ where
 }
 
 /// Bridge an authenticated control-plane browser WebSocket session stream directly to a
-/// live local `ssh-pty-host` IPC session over the agent signaling channel (`P1 #11`).
+/// live local `ssh-pty-host` IPC session over the opaque E2EE signaling relay (`Board A F16`, `Board B #7`).
 ///
 /// Enforces:
-/// - `NodeResourceBroker::admit_viewer` admission & RAII release via `ViewerBrokerGuard`;
-/// - strict read-only rejection for `"watch"` / `"replay"` modes (defense in depth with `P2 #14`);
-/// - real bidirectional forwarding of `Input`, `Control`, `CreditReplenish`, `SnapshotBarrierAck`,
-///   and live PTY `Output`, `SnapshotBarrier`, `InputAck`, `Control`, `Error`, `Close` frames;
-/// - automatic `SessionControlIntent::Disconnect` and `ClientMsg::SshSessionStreamClosed` on exit.
+/// - Mandatory `CipherHandshake` (`P-256 ECDH + HKDF-SHA256 + AES-256-GCM`) BEFORE exchanging
+///   ANY terminal output, snapshot barrier, input, control, or error frames!
+/// - Zero plaintext terminal frames ever sent or accepted on the outer relay wire.
+/// - Dedicated cancel-safe IPC reader task (`Board A F12`).
+/// - Bounded non-dropping pending input queue with monotonic offsets (`Board A F1`).
+/// - Subscribe-before-snapshot, explicit `OutputOverflow` recovery, and bounded final drain (`Board A F9`).
+/// - Targeted `LeaseGrant` promotion strictly matching this stream (`Board A F14`).
+/// - Strict read-only rejection for `"watch"` / `"replay"` modes on decrypted inner frames.
 #[cfg(feature = "ssh-server")]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_remote_bridge_stream(
     stream_id: Uuid,
     session_id: Uuid,
@@ -1468,17 +2550,19 @@ pub async fn run_remote_bridge_stream(
     initial_credits: u32,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
     outbound_tx: mpsc::Sender<meshharbor_remote_control::signaling::ClientMsg>,
+    device_key: Option<Arc<crate::peer_auth::DeviceKey>>,
 ) {
-    use meshharbor_node_core::pty_resume::frame::{read_raw_frame, write_raw_frame};
+    use meshharbor_node_core::pty_resume::frame::write_raw_frame;
     use meshharbor_node_core::session::{
-        ControlOutcome, InputFrame, SessionControlIntent, SessionKey,
+        ControlOutcome, SessionControlIntent, SessionKey,
     };
     use meshharbor_remote_control::signaling::ClientMsg;
 
+    use crate::ssh_persist::e2ee::SessionStreamE2eeAgent;
     use crate::ssh_pty_host::{
         IPC_SESSION_CONTROL_RESP, IPC_SESSION_EVENT_PUSH, IPC_SESSION_INPUT_ACK,
-        IPC_SESSION_INPUT_REQ, IPC_SESSION_SUBSCRIBE_EVENTS, SessionControlIpcResponse,
-        SessionHostEventPush, SessionInputIpcResponse, SessionSubscribeEventsRequest,
+        IPC_SESSION_SUBSCRIBE_EVENTS, SessionControlIpcResponse, SessionHostEventPush,
+        SessionInputIpcResponse, SessionSubscribeEventsRequest,
     };
 
     let stream_id_str = stream_id.to_string();
@@ -1489,7 +2573,7 @@ pub async fn run_remote_bridge_stream(
         principal_id
     };
 
-    let send_frame = |tx: &mpsc::Sender<ClientMsg>, frame: &SessionStreamFrame| -> bool {
+    let send_outer_frame = |tx: &mpsc::Sender<ClientMsg>, frame: &SessionStreamFrame| -> bool {
         let Ok(wire) = frame.encode() else {
             return false;
         };
@@ -1501,11 +2585,91 @@ pub async fn run_remote_bridge_stream(
         .is_ok()
     };
 
+    let send_encrypted_frame = |tx: &mpsc::Sender<ClientMsg>,
+                                cipher: &mut SessionStreamE2eeAgent,
+                                account_epoch: u64,
+                                inner: &SessionStreamFrame|
+     -> bool {
+        let Ok(outer) = cipher.encrypt_agent_frame(inner, account_epoch) else {
+            return false;
+        };
+        send_outer_frame(tx, &outer)
+    };
+
     let notify_closed = |tx: &mpsc::Sender<ClientMsg>, reason: &str| {
         let _ = tx.try_send(ClientMsg::SshSessionStreamClosed {
             stream_id: stream_id_str.clone(),
             reason: reason.to_string(),
         });
+    };
+
+    // 1. Complete mandatory end-to-end `CipherHandshake` BEFORE sending ANY terminal data (`Board A F16`, `Board B #7`)!
+    let mut e2ee = loop {
+        match tokio::time::timeout(Duration::from_secs(10), inbound_rx.recv()).await {
+            Ok(Some(raw)) => {
+                let Ok(outer) = SessionStreamFrame::decode(&raw) else {
+                    notify_closed(&outbound_tx, "invalid_e2ee_handshake_frame");
+                    return;
+                };
+                if outer.stream_id != stream_id {
+                    notify_closed(&outbound_tx, "stream_id_mismatch");
+                    return;
+                }
+                match outer.kind {
+                    SessionStreamFrameKind::CipherHandshake => {
+                        let Ok(client_hs) = outer.decode_cipher_handshake() else {
+                            notify_closed(&outbound_tx, "invalid_cipher_handshake_payload");
+                            return;
+                        };
+                        match SessionStreamE2eeAgent::accept_client_handshake(
+                            &client_hs,
+                            stream_id,
+                            session_id,
+                            &mode,
+                            device_key.as_deref(),
+                        ) {
+                            Ok((agent_cipher, agent_hs)) => {
+                                let Ok(hs_frame) = SessionStreamFrame::cipher_handshake(
+                                    outer.account_epoch,
+                                    stream_id,
+                                    &agent_hs,
+                                ) else {
+                                    notify_closed(&outbound_tx, "encode_agent_handshake_failed");
+                                    return;
+                                };
+                                if !send_outer_frame(&outbound_tx, &hs_frame) {
+                                    notify_closed(&outbound_tx, "outbound_closed");
+                                    return;
+                                }
+                                break agent_cipher;
+                            }
+                            Err(e) => {
+                                notify_closed(&outbound_tx, &format!("e2ee_handshake_failed: {e}"));
+                                return;
+                            }
+                        }
+                    }
+                    SessionStreamFrameKind::Close => {
+                        notify_closed(&outbound_tx, "client_close");
+                        return;
+                    }
+                    SessionStreamFrameKind::CreditReplenish => continue,
+                    _ => {
+                        // Fail closed: NEVER accept plaintext Input/Control before E2EE handshake!
+                        notify_closed(&outbound_tx, "e2ee_handshake_required");
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {
+                notify_closed(&outbound_tx, "upstream_closed_before_e2ee_handshake");
+                return;
+            }
+            Err(_) => {
+                notify_closed(&outbound_tx, "e2ee_handshake_timeout");
+                return;
+            }
+        }
     };
 
     let Some(entry) = crate::ssh_persist::lookup_session_entry_by_uuid(session_id) else {
@@ -1546,8 +2710,26 @@ pub async fn run_remote_bridge_stream(
         host_incarnation: entry.host_incarnation,
     };
     let mut flow = HostStreamFlowController::new(1, stream_id, initial_credits);
-    let (mut ipc_rd, mut ipc_wr) = tokio::io::split(ipc_stream);
+    let (ipc_rd, mut ipc_wr) = tokio::io::split(ipc_stream);
+    let (mut ipc_rx, reader_handle) = spawn_ipc_frame_reader(ipc_rd);
+    let _reader_abort = AbortHandleOnDrop(reader_handle);
 
+    // Subscribe STRICTLY BEFORE capturing initial snapshot (`Board A F9`)!
+    let sub_req = SessionSubscribeEventsRequest {
+        include_output: true,
+        include_snapshot: false,
+        include_directory_events: false,
+    };
+    if let Ok(sub_body) = serde_json::to_vec(&sub_req)
+        && write_raw_frame(&mut ipc_wr, IPC_SESSION_SUBSCRIBE_EVENTS, &sub_body)
+            .await
+            .is_err()
+    {
+        notify_closed(&outbound_tx, "ipc_subscribe_failed");
+        return;
+    }
+
+    let mut early_events: Vec<SessionHostEventPush> = Vec::new();
     let initial_intent = if allow_write {
         SessionControlIntent::Attach {
             quiesce_wait_ms: 500,
@@ -1568,31 +2750,25 @@ pub async fn run_remote_bridge_stream(
         return;
     }
 
-    let attach_resp: SessionControlIpcResponse = loop {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut ipc_rd))
-            .await
-        {
-            Ok(Ok(Some((IPC_SESSION_CONTROL_RESP, body)))) => {
-                match serde_json::from_slice::<SessionControlIpcResponse>(&body) {
-                    Ok(r) => break r,
-                    Err(e) => {
-                        notify_closed(&outbound_tx, &format!("decode_attach_response: {e}"));
-                        return;
-                    }
-                }
-            }
-            Ok(Ok(Some(_))) => continue,
-            _ => {
-                notify_closed(&outbound_tx, "ipc_attach_timeout_or_closed");
-                return;
-            }
+    let attach_resp = match wait_control_response_buffering_events(
+        &mut ipc_rx,
+        &mut early_events,
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(detail) => {
+            notify_closed(&outbound_tx, &detail);
+            return;
         }
     };
 
     let mut writer_lease: Option<WriterLease> = None;
     let mut owns_writer_lease = false;
     let mut quiescence_pending = false;
-    let mut next_input_offset: u64 = 0;
+    let mut pending_quiescence_target: Option<(u64, u64)> = None;
+    let initial_confirmed_input_offset: u64 = attach_resp.confirmed_input_offset;
 
     match attach_resp.outcome {
         ControlOutcome::Granted { lease } | ControlOutcome::HandoffCommitted { lease } => {
@@ -1601,8 +2777,13 @@ pub async fn run_remote_bridge_stream(
                 owns_writer_lease = true;
             }
         }
-        ControlOutcome::QuiescencePending { .. } => {
+        ControlOutcome::QuiescencePending {
+            writer_gen,
+            binding_gen,
+            ..
+        } => {
             quiescence_pending = true;
+            pending_quiescence_target = Some((writer_gen, binding_gen));
         }
         ControlOutcome::WriterOccupied { .. } => {
             let _ = send_ipc_control(
@@ -1611,6 +2792,12 @@ pub async fn run_remote_bridge_stream(
                 &effective_principal,
                 SessionControlIntent::Watch,
                 false,
+            )
+            .await;
+            let _ = wait_control_response_buffering_events(
+                &mut ipc_rx,
+                &mut early_events,
+                Duration::from_secs(3),
             )
             .await;
         }
@@ -1625,20 +2812,7 @@ pub async fn run_remote_bridge_stream(
         }
     }
 
-    let sub_req = SessionSubscribeEventsRequest {
-        include_output: true,
-        include_snapshot: false,
-        include_directory_events: false,
-    };
-    if let Ok(sub_body) = serde_json::to_vec(&sub_req)
-        && write_raw_frame(&mut ipc_wr, IPC_SESSION_SUBSCRIBE_EVENTS, &sub_body)
-            .await
-            .is_err()
-    {
-        notify_closed(&outbound_tx, "ipc_subscribe_failed");
-        return;
-    }
-
+    let mut input_queue = PendingInputQueue::new(session_id, initial_confirmed_input_offset);
     let initial_offset = attach_resp
         .snapshot
         .as_ref()
@@ -1648,39 +2822,255 @@ pub async fn run_remote_bridge_stream(
     let mut resync_pending = false;
     let mut resync_requested = false;
     let mut min_output_offset: u64 = initial_offset;
-    let mut pending_input_times: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut close_reason = "stream_closed";
+    let mut input_retry_deadline: Option<tokio::time::Instant> = None;
+    let mut exit_drain_deadline: Option<tokio::time::Instant> = None;
+    let mut host_exited = false;
 
-    if let Some(snap) = attach_resp.snapshot
+    // Push encrypted `LeaseGrant` if this remote attach already owns the writer lease!
+    if let Some(ref lease) = writer_lease
+        && let Some(grant_frame) =
+            build_lease_grant_frame(&flow, lease, initial_confirmed_input_offset)
+        && !send_encrypted_frame(&outbound_tx, &mut e2ee, flow.account_epoch(), &grant_frame)
+    {
+        close_reason = "outbound_closed";
+    }
+
+    if close_reason == "stream_closed"
+        && let Some(snap) = attach_resp.snapshot
         && snap.at_offset > 0
     {
         let payload = snapshot_frame_to_barrier_payload(&snap);
+        let snap_bytes = (payload.state_b64.len() + payload.parser_carry_b64.len()).max(64) as u64;
+        let _snap_guard = broker.try_reserve_snapshot_guard(session_id, snap_bytes).ok();
         min_output_offset = snap.at_offset;
         expected_next_output_offset = Some(snap.at_offset);
         if let Ok(frame) = flow.begin_snapshot_barrier(payload)
-            && !send_frame(&outbound_tx, &frame)
+            && !send_encrypted_frame(&outbound_tx, &mut e2ee, flow.account_epoch(), &frame)
         {
             close_reason = "outbound_closed";
         }
     }
 
+    // Replay events buffered during initial snapshot capture (`Board A F9`).
+    if close_reason == "stream_closed" {
+        for ev in early_events {
+            match ev {
+                SessionHostEventPush::OutputChunk {
+                    mut start_offset,
+                    mut bytes,
+                    ..
+                } => {
+                    if bytes.is_empty() || resync_pending {
+                        continue;
+                    }
+                    let end_offset = start_offset.saturating_add(bytes.len() as u64);
+                    if end_offset <= min_output_offset {
+                        continue;
+                    }
+                    if start_offset < min_output_offset {
+                        let trim = (min_output_offset - start_offset) as usize;
+                        bytes.drain(..trim);
+                        start_offset = min_output_offset;
+                    }
+                    let gap = expected_next_output_offset.is_some_and(|exp| start_offset > exp);
+                    if gap || !flow.enqueue_live_output(start_offset, bytes) {
+                        trigger_snapshot_resync(
+                            &mut resync_pending,
+                            &mut resync_requested,
+                            &mut ipc_wr,
+                            session_key,
+                            &effective_principal,
+                        )
+                        .await;
+                        continue;
+                    }
+                    expected_next_output_offset = Some(end_offset);
+                    while let Some(out_frame) = flow.pop_outbound_output() {
+                        if !send_encrypted_frame(
+                            &outbound_tx,
+                            &mut e2ee,
+                            flow.account_epoch(),
+                            &out_frame,
+                        ) {
+                            close_reason = "outbound_closed";
+                            break;
+                        }
+                    }
+                }
+                SessionHostEventPush::OutputOverflow { .. } => {
+                    trigger_snapshot_resync(
+                        &mut resync_pending,
+                        &mut resync_requested,
+                        &mut ipc_wr,
+                        session_key,
+                        &effective_principal,
+                    )
+                    .await;
+                }
+                SessionHostEventPush::QuiescencePromoted {
+                    lease,
+                    handoff_id,
+                    confirmed_input_offset,
+                    ..
+                } => {
+                    if should_accept_promoted_lease(
+                        allow_write,
+                        None,
+                        None,
+                        pending_quiescence_target,
+                        &lease,
+                        handoff_id,
+                    ) {
+                        quiescence_pending = false;
+                        pending_quiescence_target = None;
+                        input_queue.reset_for_lease(confirmed_input_offset);
+                        if let Some(grant_frame) =
+                            build_lease_grant_frame(&flow, &lease, confirmed_input_offset)
+                            && !send_encrypted_frame(
+                                &outbound_tx,
+                                &mut e2ee,
+                                flow.account_epoch(),
+                                &grant_frame,
+                            )
+                        {
+                            close_reason = "outbound_closed";
+                            break;
+                        }
+                        writer_lease = Some(lease);
+                        owns_writer_lease = true;
+                    }
+                }
+                SessionHostEventPush::Exited { .. } => {
+                    host_exited = true;
+                    exit_drain_deadline =
+                        Some(tokio::time::Instant::now() + FINAL_EXIT_DRAIN_GRACE);
+                }
+                _ => {}
+            }
+            if close_reason != "stream_closed" {
+                break;
+            }
+        }
+    }
+
     if close_reason == "stream_closed" {
         loop {
+            if host_exited
+                && !resync_pending
+                && flow.pending_output_bytes() == 0
+                && !flow.is_output_paused()
+            {
+                close_reason = "session_exited";
+                break;
+            }
+
             tokio::select! {
                 biased;
+                _ = async {
+                    match exit_drain_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if exit_drain_deadline.is_some() => {
+                    let err_payload = serde_json::to_vec(&SessionStreamError::InvalidPayload {
+                        detail: "final_output_drain_timed_out".into(),
+                    })
+                    .unwrap_or_default();
+                    let ef = SessionStreamFrame::new(
+                        SessionStreamFrameKind::Error,
+                        flow.account_epoch(),
+                        stream_id,
+                        flow.output_generation(),
+                        err_payload,
+                    );
+                    let _ = send_encrypted_frame(&outbound_tx, &mut e2ee, flow.account_epoch(), &ef);
+                    close_reason = "final_output_drain_timed_out";
+                    break;
+                }
+                _ = async {
+                    match input_retry_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if input_retry_deadline.is_some() => {
+                    input_retry_deadline = None;
+                    if let Some(ref lease) = writer_lease
+                        && !quiescence_pending
+                        && dispatch_next_pending_input(
+                            &mut ipc_wr,
+                            &mut input_queue,
+                            lease,
+                            session_key,
+                            None,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        close_reason = "ipc_write_failed";
+                        break;
+                    }
+                }
                 maybe_raw = inbound_rx.recv() => {
                     let Some(raw) = maybe_raw else {
                         close_reason = "upstream_closed";
                         break;
                     };
-                    let Ok(frame) = SessionStreamFrame::decode(&raw) else {
+                    let Ok(outer) = SessionStreamFrame::decode(&raw) else {
                         close_reason = "invalid_inbound_frame";
                         break;
                     };
-                    if frame.stream_id != stream_id {
+                    if outer.stream_id != stream_id {
                         close_reason = "stream_id_mismatch";
                         break;
                     }
+
+                    // Outer metadata-only frames allowed unencrypted: CreditReplenish & Close.
+                    // ALL terminal content/control frames MUST arrive inside `CipherPayload` (`Board A F16`, `Board B #7`)!
+                    let frame = match outer.kind {
+                        SessionStreamFrameKind::CreditReplenish => {
+                            if flow.apply_credit_replenish(&outer).is_err() {
+                                close_reason = "invalid_credit_replenish";
+                                break;
+                            }
+                            if !resync_pending {
+                                while let Some(out_frame) = flow.pop_outbound_output() {
+                                    if !send_encrypted_frame(
+                                        &outbound_tx,
+                                        &mut e2ee,
+                                        flow.account_epoch(),
+                                        &out_frame,
+                                    ) {
+                                        close_reason = "outbound_closed";
+                                        break;
+                                    }
+                                }
+                                if close_reason == "outbound_closed" {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        SessionStreamFrameKind::Close => {
+                            close_reason = "client_close";
+                            break;
+                        }
+                        SessionStreamFrameKind::CipherPayload => {
+                            match e2ee.decrypt_client_frame(&outer) {
+                                Ok(inner) => inner,
+                                Err(_) => {
+                                    close_reason = "e2ee_decrypt_failed";
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            // Reject unencrypted plaintext frames on the opaque relay!
+                            close_reason = "plaintext_frame_rejected";
+                            break;
+                        }
+                    };
+
                     match frame.kind {
                         SessionStreamFrameKind::Input => {
                             if !allow_write {
@@ -1697,7 +3087,12 @@ pub async fn run_remote_bridge_stream(
                                     flow.output_generation(),
                                     err_payload,
                                 );
-                                let _ = send_frame(&outbound_tx, &ef);
+                                let _ = send_encrypted_frame(
+                                    &outbound_tx,
+                                    &mut e2ee,
+                                    flow.account_epoch(),
+                                    &ef,
+                                );
                                 continue;
                             }
                             let Some(ref lease) = writer_lease else {
@@ -1719,31 +3114,47 @@ pub async fn run_remote_bridge_stream(
                                     flow.output_generation(),
                                     err_payload,
                                 );
-                                let _ = send_frame(&outbound_tx, &ef);
+                                let _ = send_encrypted_frame(
+                                    &outbound_tx,
+                                    &mut e2ee,
+                                    flow.account_epoch(),
+                                    &ef,
+                                );
                                 continue;
                             };
-                            let payload_len = frame.payload.len() as u64;
-                            let ipc_input = InputFrame {
-                                session: session_key,
-                                writer_gen: lease.writer_gen,
-                                binding_gen: lease.binding_gen,
-                                binding_id: lease.binding_id,
-                                input_stream_id: lease.input_stream_id,
-                                offset: next_input_offset,
-                                bytes: bytes::Bytes::from(frame.payload),
-                            };
-                            let Ok(body) = serde_json::to_vec(&ipc_input) else {
-                                break;
-                            };
-                            if write_raw_frame(&mut ipc_wr, IPC_SESSION_INPUT_REQ, &body)
-                                .await
-                                .is_err()
+                            if let Err(detail) = input_queue.enqueue(frame.payload, Instant::now()) {
+                                let err_payload = serde_json::to_vec(
+                                    &SessionStreamError::InvalidPayload { detail },
+                                )
+                                .unwrap_or_default();
+                                let ef = SessionStreamFrame::new(
+                                    SessionStreamFrameKind::Error,
+                                    flow.account_epoch(),
+                                    stream_id,
+                                    flow.output_generation(),
+                                    err_payload,
+                                );
+                                let _ = send_encrypted_frame(
+                                    &outbound_tx,
+                                    &mut e2ee,
+                                    flow.account_epoch(),
+                                    &ef,
+                                );
+                                continue;
+                            }
+                            if dispatch_next_pending_input(
+                                &mut ipc_wr,
+                                &mut input_queue,
+                                lease,
+                                session_key,
+                                None,
+                            )
+                            .await
+                            .is_err()
                             {
                                 close_reason = "ipc_write_failed";
                                 break;
                             }
-                            next_input_offset = next_input_offset.saturating_add(payload_len);
-                            pending_input_times.push_back((Instant::now(), next_input_offset));
                         }
                         SessionStreamFrameKind::Control => {
                             if let Ok(ctrl) = serde_json::from_slice::<SessionStreamControl>(&frame.payload) {
@@ -1759,7 +3170,12 @@ pub async fn run_remote_bridge_stream(
                                             flow.output_generation(),
                                             pong_payload,
                                         );
-                                        if !send_frame(&outbound_tx, &pong) {
+                                        if !send_encrypted_frame(
+                                            &outbound_tx,
+                                            &mut e2ee,
+                                            flow.account_epoch(),
+                                            &pong,
+                                        ) {
                                             close_reason = "outbound_closed";
                                             break;
                                         }
@@ -1809,6 +3225,17 @@ pub async fn run_remote_bridge_stream(
                                             .await;
                                         }
                                     }
+                                    SessionStreamControl::NotifyPolicy {
+                                        min_duration_secs,
+                                        on_nonzero_exit,
+                                    } if allow_write => {
+                                        let _ = send_ipc_notify_policy(
+                                            &mut ipc_wr,
+                                            min_duration_secs,
+                                            on_nonzero_exit,
+                                        )
+                                        .await;
+                                    }
                                     SessionStreamControl::Detach if allow_write => {
                                         if let Some(lease) = writer_lease.take() {
                                             let _ = send_ipc_control(
@@ -1828,24 +3255,32 @@ pub async fn run_remote_bridge_stream(
                                         close_reason = "detached";
                                         break;
                                     }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        SessionStreamFrameKind::CreditReplenish => {
-                            if flow.apply_credit_replenish(&frame).is_err() {
-                                close_reason = "invalid_credit_replenish";
-                                break;
-                            }
-                            if !resync_pending {
-                                while let Some(out_frame) = flow.pop_outbound_output() {
-                                    if !send_frame(&outbound_tx, &out_frame) {
-                                        close_reason = "outbound_closed";
-                                        break;
+                                    SessionStreamControl::Resize { .. }
+                                    | SessionStreamControl::Signal { .. }
+                                    | SessionStreamControl::Detach
+                                    | SessionStreamControl::NotifyPolicy { .. } => {
+                                        // Explicitly reject write-affecting controls in Watch/Replay mode!
+                                        let err_payload = serde_json::to_vec(
+                                            &SessionStreamError::InvalidPayload {
+                                                detail: "write control rejected in read-only mode".into(),
+                                            },
+                                        )
+                                        .unwrap_or_default();
+                                        let ef = SessionStreamFrame::new(
+                                            SessionStreamFrameKind::Error,
+                                            flow.account_epoch(),
+                                            stream_id,
+                                            flow.output_generation(),
+                                            err_payload,
+                                        );
+                                        let _ = send_encrypted_frame(
+                                            &outbound_tx,
+                                            &mut e2ee,
+                                            flow.account_epoch(),
+                                            &ef,
+                                        );
                                     }
-                                }
-                                if close_reason == "outbound_closed" {
-                                    break;
+                                    _ => {}
                                 }
                             }
                         }
@@ -1856,7 +3291,12 @@ pub async fn run_remote_bridge_stream(
                             }
                             if !resync_pending {
                                 while let Some(out_frame) = flow.pop_outbound_output() {
-                                    if !send_frame(&outbound_tx, &out_frame) {
+                                    if !send_encrypted_frame(
+                                        &outbound_tx,
+                                        &mut e2ee,
+                                        flow.account_epoch(),
+                                        &out_frame,
+                                    ) {
                                         close_reason = "outbound_closed";
                                         break;
                                     }
@@ -1873,20 +3313,28 @@ pub async fn run_remote_bridge_stream(
                         _ => {}
                     }
                 }
-                ipc_raw = read_raw_frame(&mut ipc_rd) => {
+                ipc_raw = ipc_rx.recv() => {
                     match ipc_raw {
-                        Ok(Some((IPC_SESSION_INPUT_ACK, body))) => {
+                        Some(Ok(Some((IPC_SESSION_INPUT_ACK, body)))) => {
                             let Ok(ack_msg) = serde_json::from_slice::<SessionInputIpcResponse>(&body) else {
                                 continue;
                             };
                             match ack_msg {
                                 SessionInputIpcResponse::Ack { ack, pty_commit_ms } => {
-                                    let sent_at = pending_input_times
-                                        .pop_front()
-                                        .map(|(t, _)| t)
+                                    let sent_at = input_queue
+                                        .on_ack(ack.written_offset)
                                         .unwrap_or_else(Instant::now);
                                     let total_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
                                     let sched_ms = (total_ms - pty_commit_ms).max(0.0);
+                                    if let Some(ch) =
+                                        crate::ssh_persist::session_transport::primary_carrier_hub()
+                                    {
+                                        ch.observe_stream_signal(CarrierStreamSignal::InputAcked {
+                                            session_id,
+                                            written_offset: ack.written_offset,
+                                            rtt_ms: total_ms,
+                                        });
+                                    }
                                     let ack_frame = SessionStreamFrame::input_ack(
                                         flow.account_epoch(),
                                         stream_id,
@@ -1895,13 +3343,33 @@ pub async fn run_remote_bridge_stream(
                                         pty_commit_ms,
                                         sched_ms,
                                     );
-                                    if !send_frame(&outbound_tx, &ack_frame) {
+                                    if !send_encrypted_frame(
+                                        &outbound_tx,
+                                        &mut e2ee,
+                                        flow.account_epoch(),
+                                        &ack_frame,
+                                    ) {
                                         close_reason = "outbound_closed";
+                                        break;
+                                    }
+                                    if let Some(ref lease) = writer_lease
+                                        && !quiescence_pending
+                                        && dispatch_next_pending_input(
+                                            &mut ipc_wr,
+                                            &mut input_queue,
+                                            lease,
+                                            session_key,
+                                            None,
+                                        )
+                                        .await
+                                        .is_err()
+                                    {
+                                        close_reason = "ipc_write_failed";
                                         break;
                                     }
                                 }
                                 SessionInputIpcResponse::QuiescencePending { .. } => {
-                                    pending_input_times.pop_front();
+                                    input_queue.on_retryable_reject(input_queue.confirmed_offset, false);
                                     quiescence_pending = true;
                                 }
                                 SessionInputIpcResponse::Fenced => {
@@ -1911,12 +3379,14 @@ pub async fn run_remote_bridge_stream(
                                     break;
                                 }
                                 SessionInputIpcResponse::WriteInFlight { written_offset } => {
-                                    pending_input_times.pop_front();
-                                    next_input_offset = written_offset;
+                                    input_queue.on_retryable_reject(written_offset, false);
+                                    input_retry_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_millis(5));
                                 }
                                 SessionInputIpcResponse::OutOfOrderGap { expected_offset, .. } => {
-                                    pending_input_times.pop_front();
-                                    next_input_offset = expected_offset;
+                                    input_queue.on_retryable_reject(expected_offset, true);
+                                    input_retry_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_millis(2));
                                 }
                                 SessionInputIpcResponse::Failed { .. } => {
                                     close_reason = "ipc_input_failed";
@@ -1924,7 +3394,7 @@ pub async fn run_remote_bridge_stream(
                                 }
                             }
                         }
-                        Ok(Some((IPC_SESSION_CONTROL_RESP, body))) => {
+                        Some(Ok(Some((IPC_SESSION_CONTROL_RESP, body)))) => {
                             let Ok(resp) = serde_json::from_slice::<SessionControlIpcResponse>(&body) else {
                                 continue;
                             };
@@ -1933,25 +3403,48 @@ pub async fn run_remote_bridge_stream(
                                 | ControlOutcome::HandoffCommitted { lease } = resp.outcome
                             {
                                 quiescence_pending = false;
-                                next_input_offset = 0;
+                                input_queue.reset_for_lease(resp.confirmed_input_offset);
+                                if let Some(grant_frame) = build_lease_grant_frame(
+                                    &flow,
+                                    &lease,
+                                    resp.confirmed_input_offset,
+                                ) && !send_encrypted_frame(
+                                    &outbound_tx,
+                                    &mut e2ee,
+                                    flow.account_epoch(),
+                                    &grant_frame,
+                                ) {
+                                    close_reason = "outbound_closed";
+                                    break;
+                                }
                                 writer_lease = Some(lease);
                                 owns_writer_lease = true;
                             }
                             if let Some(snap) = resp.snapshot {
                                 let payload = snapshot_frame_to_barrier_payload(&snap);
+                                let snap_bytes =
+                                    (payload.state_b64.len() + payload.parser_carry_b64.len())
+                                        .max(64) as u64;
+                                let _snap_guard =
+                                    broker.try_reserve_snapshot_guard(session_id, snap_bytes).ok();
                                 min_output_offset = snap.at_offset;
                                 expected_next_output_offset = Some(snap.at_offset);
                                 resync_pending = false;
                                 resync_requested = false;
                                 if let Ok(frame) = flow.begin_snapshot_barrier(payload)
-                                    && !send_frame(&outbound_tx, &frame)
+                                    && !send_encrypted_frame(
+                                        &outbound_tx,
+                                        &mut e2ee,
+                                        flow.account_epoch(),
+                                        &frame,
+                                    )
                                 {
                                     close_reason = "outbound_closed";
                                     break;
                                 }
                             }
                         }
-                        Ok(Some((IPC_SESSION_EVENT_PUSH, body))) => {
+                        Some(Ok(Some((IPC_SESSION_EVENT_PUSH, body)))) => {
                             let Ok(ev) = serde_json::from_slice::<SessionHostEventPush>(&body) else {
                                 continue;
                             };
@@ -1988,7 +3481,12 @@ pub async fn run_remote_bridge_stream(
                                     }
                                     expected_next_output_offset = Some(end_offset);
                                     while let Some(out_frame) = flow.pop_outbound_output() {
-                                        if !send_frame(&outbound_tx, &out_frame) {
+                                        if !send_encrypted_frame(
+                                            &outbound_tx,
+                                            &mut e2ee,
+                                            flow.account_epoch(),
+                                            &out_frame,
+                                        ) {
                                             close_reason = "outbound_closed";
                                             break;
                                         }
@@ -1997,23 +3495,71 @@ pub async fn run_remote_bridge_stream(
                                         break;
                                     }
                                 }
+                                SessionHostEventPush::OutputOverflow { .. } => {
+                                    trigger_snapshot_resync(
+                                        &mut resync_pending,
+                                        &mut resync_requested,
+                                        &mut ipc_wr,
+                                        session_key,
+                                        &effective_principal,
+                                    )
+                                    .await;
+                                }
                                 SessionHostEventPush::SnapshotReady(snap) => {
                                     let payload = snapshot_frame_to_barrier_payload(&snap);
+                                    let snap_bytes =
+                                        (payload.state_b64.len() + payload.parser_carry_b64.len())
+                                            .max(64) as u64;
+                                    let _snap_guard = broker
+                                        .try_reserve_snapshot_guard(session_id, snap_bytes)
+                                        .ok();
                                     min_output_offset = snap.at_offset;
                                     expected_next_output_offset = Some(snap.at_offset);
                                     resync_pending = false;
                                     resync_requested = false;
                                     if let Ok(frame) = flow.begin_snapshot_barrier(payload)
-                                        && !send_frame(&outbound_tx, &frame)
+                                        && !send_encrypted_frame(
+                                            &outbound_tx,
+                                            &mut e2ee,
+                                            flow.account_epoch(),
+                                            &frame,
+                                        )
                                     {
                                         close_reason = "outbound_closed";
                                         break;
                                     }
                                 }
-                                SessionHostEventPush::QuiescencePromoted { lease, .. } => {
-                                    if allow_write {
+                                SessionHostEventPush::QuiescencePromoted {
+                                    lease,
+                                    handoff_id,
+                                    confirmed_input_offset,
+                                    ..
+                                } => {
+                                    // ONLY adopt if this stream owns the exact pending quiescence grant (`Board A F14`)!
+                                    if should_accept_promoted_lease(
+                                        allow_write,
+                                        None,
+                                        None,
+                                        pending_quiescence_target,
+                                        &lease,
+                                        handoff_id,
+                                    ) {
                                         quiescence_pending = false;
-                                        next_input_offset = 0;
+                                        pending_quiescence_target = None;
+                                        input_queue.reset_for_lease(confirmed_input_offset);
+                                        if let Some(grant_frame) = build_lease_grant_frame(
+                                            &flow,
+                                            &lease,
+                                            confirmed_input_offset,
+                                        ) && !send_encrypted_frame(
+                                            &outbound_tx,
+                                            &mut e2ee,
+                                            flow.account_epoch(),
+                                            &grant_frame,
+                                        ) {
+                                            close_reason = "outbound_closed";
+                                            break;
+                                        }
                                         writer_lease = Some(lease);
                                         owns_writer_lease = true;
                                     }
@@ -2021,17 +3567,24 @@ pub async fn run_remote_bridge_stream(
                                 SessionHostEventPush::Exited { .. } => {
                                     if !resync_pending {
                                         while let Some(out_frame) = flow.pop_outbound_output() {
-                                            let _ = send_frame(&outbound_tx, &out_frame);
+                                            let _ = send_encrypted_frame(
+                                                &outbound_tx,
+                                                &mut e2ee,
+                                                flow.account_epoch(),
+                                                &out_frame,
+                                            );
                                         }
                                     }
-                                    close_reason = "session_exited";
-                                    break;
+                                    host_exited = true;
+                                    exit_drain_deadline = Some(
+                                        tokio::time::Instant::now() + FINAL_EXIT_DRAIN_GRACE,
+                                    );
                                 }
                                 _ => {}
                             }
                         }
-                        Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => {
+                        Some(Ok(Some(_))) => {}
+                        Some(Ok(None)) | Some(Err(_)) | None => {
                             close_reason = "ipc_closed";
                             break;
                         }
@@ -2057,4 +3610,152 @@ pub async fn run_remote_bridge_stream(
     }
 
     notify_closed(&outbound_tx, close_reason);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshharbor_node_core::session::OpaqueRevocableToken;
+
+    fn sample_lease(writer_gen: u64, binding_gen: u64, binding_id: Uuid) -> WriterLease {
+        WriterLease {
+            writer_id: Uuid::new_v4(),
+            writer_gen,
+            binding_gen,
+            binding_id,
+            principal_id: "alice".into(),
+            device_label: Some("cli".into()),
+            input_stream_id: Uuid::new_v4(),
+            capability_token: OpaqueRevocableToken::new("tok"),
+        }
+    }
+
+    #[test]
+    fn pending_input_queue_serializes_and_retains_bytes_across_write_in_flight_and_gap() {
+        let sid = Uuid::new_v4();
+        let mut q = PendingInputQueue::new(sid, 100);
+        let t0 = Instant::now();
+
+        q.enqueue(b"hello ".to_vec(), t0).unwrap();
+        q.enqueue(b"world!".to_vec(), t0).unwrap();
+
+        // Dispatch strictly one chunk at a time starting from authoritative offset 100.
+        let (off1, b1) = q.take_next_for_dispatch().expect("first chunk");
+        assert_eq!(off1, 100);
+        assert_eq!(b1, b"hello ");
+        assert!(q.take_next_for_dispatch().is_none(), "second chunk waits while first in flight");
+
+        // Simulate WriteInFlight after partial 2 bytes written -> retains "llo " + "world!" with ZERO drops!
+        q.on_retryable_reject(102, false);
+        let (off_retry, b_retry) = q.take_next_for_dispatch().expect("unwritten suffix retained");
+        assert_eq!(off_retry, 102);
+        assert_eq!(b_retry, b"llo ");
+
+        // Ack first chunk fully -> second chunk dispatches seamlessly at offset 106!
+        assert!(q.on_ack(106).is_some());
+        let (off2, b2) = q.take_next_for_dispatch().expect("second chunk");
+        assert_eq!(off2, 106);
+        assert_eq!(b2, b"world!");
+
+        // Simulate OutOfOrderGap rebasing back to 106 -> retains "world!" without dropping!
+        q.on_retryable_reject(106, true);
+        let (off2_retry, b2_retry) = q.take_next_for_dispatch().expect("rebased chunk");
+        assert_eq!(off2_retry, 106);
+        assert_eq!(b2_retry, b"world!");
+        assert!(q.on_ack(112).is_some());
+        assert!(!q.has_in_flight() && !q.has_queued());
+    }
+
+    #[test]
+    fn targeted_lease_promotion_rejects_observers_and_unrelated_writers() {
+        let target_bid = Uuid::new_v4();
+        let other_bid = Uuid::new_v4();
+        let hid = Uuid::new_v4();
+        let lease = sample_lease(3, 4, target_bid);
+
+        // Observer NEVER receives promoted lease!
+        assert!(!should_accept_promoted_lease(
+            false,
+            Some(target_bid),
+            Some(hid),
+            Some((3, 4)),
+            &lease,
+            Some(hid),
+        ));
+        // Unrelated writer without matching binding/handoff/quiesce target NEVER receives it!
+        assert!(!should_accept_promoted_lease(
+            true,
+            Some(other_bid),
+            None,
+            None,
+            &lease,
+            Some(hid),
+        ));
+        assert!(!should_accept_promoted_lease(
+            true,
+            None,
+            None,
+            None,
+            &lease,
+            Some(hid),
+        ));
+        // Matching recipient binding ID succeeds!
+        assert!(should_accept_promoted_lease(
+            true,
+            Some(target_bid),
+            Some(hid),
+            None,
+            &lease,
+            Some(hid),
+        ));
+    }
+
+    #[test]
+    fn epoch_fenced_lease_cache_rejects_stale_async_insertions_after_account_switch() {
+        let hub = LocalSessionStreamHub::new(5);
+        let sid = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+        let lease = sample_lease(1, 1, Uuid::new_v4());
+
+        assert!(hub.record_local_writer_lease_if_epoch(5, sid, inc, lease.clone()));
+        hub.set_account_epoch(6);
+        assert!(hub.lookup_local_writer_lease(6, sid, inc, 1).is_none());
+        // Late completion from epoch 5 MUST be rejected atomically!
+        assert!(!hub.record_local_writer_lease_if_epoch(5, sid, inc, lease));
+        assert!(hub.lookup_local_writer_lease(6, sid, inc, 1).is_none());
+    }
+
+    #[cfg(feature = "ssh-server")]
+    #[tokio::test]
+    async fn dedicated_ipc_frame_reader_is_cancel_safe_across_select_preemption() {
+        let (mut wr, rd) = tokio::io::duplex(64);
+        let (mut rx, handle) = spawn_ipc_frame_reader(rd);
+
+        let writer = tokio::spawn(async move {
+            for i in 0..20u8 {
+                let body = vec![i; 128];
+                meshharbor_node_core::pty_resume::frame::write_raw_frame(&mut wr, 0x9A, &body)
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut received = 0u8;
+        let mut tick = tokio::time::interval(Duration::from_micros(50));
+        while received < 20 {
+            tokio::select! {
+                _ = tick.tick() => {}
+                item = rx.recv() => {
+                    let (ty, body) = item.unwrap().unwrap().unwrap();
+                    assert_eq!(ty, 0x9A);
+                    assert_eq!(body.len(), 128);
+                    assert!(body.iter().all(|&b| b == received));
+                    received += 1;
+                }
+            }
+        }
+        writer.await.unwrap();
+        handle.abort();
+    }
 }

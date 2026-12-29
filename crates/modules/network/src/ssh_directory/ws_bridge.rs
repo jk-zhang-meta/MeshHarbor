@@ -33,13 +33,14 @@ use base64::Engine as _;
 use dashmap::DashMap;
 use meshharbor_core::{ApiError, control_cache::RevocationEvent, extractors::auth::AuthUser};
 use meshharbor_id::ObjectId;
+use meshharbor_mod_fleet::hub::TerminalRelayReservation;
 use meshharbor_remote_control::signaling::ServerMsg;
 use meshharbor_services::auth::Claims;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 use tunnel_core::localapi::session_stream::{
-    SessionStreamControl, SessionStreamError, SessionStreamFrame, SessionStreamFrameKind,
-    SessionStreamReady, SnapshotBarrierPayload,
+    MAX_SESSION_STREAM_FRAME_BYTES, SESSION_STREAM_HEADER_LEN, SESSION_STREAM_MAGIC,
+    SessionStreamError, SessionStreamFrame, SessionStreamFrameKind, SessionStreamReady,
 };
 use uuid::Uuid;
 
@@ -58,11 +59,81 @@ const MAX_BRIDGE_WS_FRAME_BYTES: usize = PER_STREAM_BUFFER_CAP_BYTES;
 /// Dedicated bounded control/input queue depth isolated from `fleet::Hub`.
 const CONTROL_LANE_CAP: usize = 32;
 
+/// Fixed JSON envelope overhead for `ServerMsg::SshSessionStreamFrame { stream_id, payload_b64 }`.
+const UPSTREAM_JSON_ENVELOPE_OVERHEAD_BYTES: usize = 128;
+
+/// Compute the ACTUAL allocated wire bytes for forwarding a raw binary frame to
+/// the target agent as `ServerMsg::SshSessionStreamFrame` (base64 4/3 expansion +
+/// JSON envelope overhead), ensuring transport queues NEVER escape byte accounting (`P1 #8`).
+pub const fn estimated_upstream_wire_bytes(raw_frame_len: usize) -> usize {
+    let b64_len = raw_frame_len.div_ceil(3).saturating_mul(4);
+    b64_len.saturating_add(UPSTREAM_JSON_ENVELOPE_OVERHEAD_BYTES)
+}
+
+/// Validated 44-byte outer `SessionStreamFrame` header parsed strictly without
+/// inspecting or decoding any inner terminal/recording payload bytes (`Board B #7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpaqueRelayFrameHeader {
+    pub kind: SessionStreamFrameKind,
+    pub account_epoch: u64,
+    pub stream_id: Uuid,
+    pub output_generation: u64,
+    pub payload_len: usize,
+}
+
+/// Validate ONLY the 44-byte `SessionStreamFrame` binary header and frame length.
+/// Never parses or inspects plaintext payloads.
+pub fn parse_opaque_relay_header(raw: &[u8]) -> Result<OpaqueRelayFrameHeader, SessionStreamError> {
+    if raw.len() < SESSION_STREAM_HEADER_LEN {
+        return Err(SessionStreamError::TruncatedHeader { got: raw.len() });
+    }
+    if raw[0..4] != SESSION_STREAM_MAGIC {
+        return Err(SessionStreamError::InvalidMagic);
+    }
+    let kind = SessionStreamFrameKind::from_u8(raw[4])
+        .ok_or(SessionStreamError::UnknownFrameKind { kind: raw[4] })?;
+    let account_epoch = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+    let stream_id = Uuid::from_bytes(raw[16..32].try_into().unwrap());
+    let output_generation = u64::from_be_bytes(raw[32..40].try_into().unwrap());
+    let payload_len = u32::from_be_bytes(raw[40..44].try_into().unwrap()) as usize;
+    if payload_len > MAX_SESSION_STREAM_FRAME_BYTES {
+        return Err(SessionStreamError::PayloadTooLarge {
+            len: payload_len,
+            max: MAX_SESSION_STREAM_FRAME_BYTES,
+        });
+    }
+    let got_payload = raw.len() - SESSION_STREAM_HEADER_LEN;
+    if got_payload != payload_len {
+        return Err(SessionStreamError::TruncatedPayload {
+            expected: payload_len,
+            got: got_payload,
+        });
+    }
+    Ok(OpaqueRelayFrameHeader {
+        kind,
+        account_epoch,
+        stream_id,
+        output_generation,
+        payload_len,
+    })
+}
+
+/// True iff `kind` is an allowed opaque outer relay frame permitted to traverse
+/// between browser and target agent (`CipherHandshake`, `CipherPayload`,
+/// `CreditReplenish`, `Close`). Plaintext frame kinds (`Output`, `Input`,
+/// `Control`, `SnapshotBarrier`, `InputAck`, etc.) ALWAYS return `false`!
+pub const fn is_allowed_opaque_relay_kind(kind: SessionStreamFrameKind) -> bool {
+    kind.is_opaque_relay_outer_kind() && !matches!(kind, SessionStreamFrameKind::Ready)
+}
+
 /// Periodic DB re-authorization interval backing event-driven revocation pushes.
 const LIVE_REAUTH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// WebSocket application close code emitted on live authorization revocation.
 pub const WS_CLOSE_CODE_REVOKED: u16 = 4403;
+
+/// WebSocket application close code emitted when a peer violates ciphertext-only relay framing.
+pub const WS_CLOSE_CODE_PROTOCOL_VIOLATION: u16 = 4400;
 
 /// Requested browser streaming mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,35 +279,23 @@ impl Drop for StreamProxyBudgetLease {
     }
 }
 
-/// Upstream chunk delivered into a single browser stream relay (zero disk buffering).
+/// Opaque encrypted frame delivered from the target agent into a browser stream relay
+/// (zero disk buffering, zero plaintext inspection).
 #[derive(Debug, Clone)]
-pub enum BridgeUpstreamItem {
-    Output {
-        start_offset: u64,
-        bytes: Vec<u8>,
-    },
-    SnapshotBarrier {
-        payload: SnapshotBarrierPayload,
-        accounted_bytes: usize,
-    },
-    Passthrough {
-        frame: SessionStreamFrame,
-        accounted_bytes: usize,
-    },
+pub struct BridgeOpaqueOutbound {
+    pub raw_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Default)]
 struct CreditRingState {
     closed: bool,
-    output_generation: u64,
     output_queued_bytes: usize,
     control_queued_bytes: usize,
     inflight_bytes: usize,
     client_credits: usize,
-    pending_barrier_seq: Option<u64>,
-    next_barrier_seq: u64,
-    queue: VecDeque<BridgeUpstreamItem>,
-    control_queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<BridgeOpaqueOutbound>,
+    /// Queued browser -> agent opaque frames paired with their wire-expanded byte charge.
+    control_queue: VecDeque<(Vec<u8>, usize)>,
     budget_lease: Option<Arc<StreamProxyBudgetLease>>,
 }
 
@@ -365,13 +424,10 @@ impl BoundedStreamRelay {
             output_cap_bytes: output_cap,
             state: Mutex::new(CreditRingState {
                 closed: false,
-                output_generation: 1,
                 output_queued_bytes: 0,
                 control_queued_bytes: 0,
                 inflight_bytes: 0,
                 client_credits: init_credits,
-                pending_barrier_seq: None,
-                next_barrier_seq: 1,
                 queue: VecDeque::new(),
                 control_queue: VecDeque::new(),
                 budget_lease,
@@ -449,52 +505,55 @@ impl BoundedStreamRelay {
         self.control_notify.notify_waiters();
     }
 
-    /// Forward an inbound browser Input/Control frame on the byte-accounted
-    /// control lane, strictly enforcing BOTH `CONTROL_LANE_CAP` AND
-    /// `total_buffered_bytes() + frame_bytes.len() <= max_buffer_bytes` (`P1 #8`).
-    pub fn try_forward_control_or_input(&self, frame_bytes: Vec<u8>) -> bool {
-        let len = frame_bytes.len();
-        if len > self.max_buffer_bytes {
+    /// Forward an inbound browser opaque frame (`CipherHandshake` / `CipherPayload` /
+    /// `CreditReplenish`) on the byte-accounted upstream lane, strictly enforcing BOTH
+    /// `CONTROL_LANE_CAP` AND `total_buffered_bytes() + estimated_upstream_wire_bytes(len) <= max_buffer_bytes`
+    /// so base64 + JSON wire expansion NEVER escapes stream or global accounting (`Board B #2 / P1 #8`).
+    pub fn try_forward_upstream_opaque(&self, frame_bytes: Vec<u8>) -> bool {
+        let accounted = estimated_upstream_wire_bytes(frame_bytes.len());
+        if accounted > self.max_buffer_bytes {
             return false;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed || st.control_queue.len() >= CONTROL_LANE_CAP {
             return false;
         }
-        if st.total_buffered_bytes().saturating_add(len) > self.max_buffer_bytes {
+        if st.total_buffered_bytes().saturating_add(accounted) > self.max_buffer_bytes {
             return false;
         }
-        st.control_queued_bytes = st.control_queued_bytes.saturating_add(len);
-        st.control_queue.push_back(frame_bytes);
+        st.control_queued_bytes = st.control_queued_bytes.saturating_add(accounted);
+        st.control_queue.push_back((frame_bytes, accounted));
         drop(st);
         self.control_notify.notify_one();
         true
     }
 
-    /// Non-blocking pop of one byte-accounted browser Input/Control frame,
-    /// transferring its byte reservation into an RAII [`InflightByteGuard`]
-    /// held until the upstream send completes and drops the buffer.
-    pub fn try_pop_control_frame(self: &Arc<Self>) -> Option<(Vec<u8>, InflightByteGuard)> {
+    /// Non-blocking pop of one byte-accounted browser -> agent opaque frame,
+    /// transferring its wire-expanded byte reservation into an RAII [`InflightByteGuard`]
+    /// carried all the way through the Hub's dedicated terminal lane until transport
+    /// drain or drop!
+    pub fn try_pop_upstream_opaque(self: &Arc<Self>) -> Option<(Vec<u8>, InflightByteGuard)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = st.control_queue.pop_front()?;
-        let len = bytes.len();
-        st.control_queued_bytes = st.control_queued_bytes.saturating_sub(len);
-        st.inflight_bytes = st.inflight_bytes.saturating_add(len);
+        let (bytes, accounted) = st.control_queue.pop_front()?;
+        st.control_queued_bytes = st.control_queued_bytes.saturating_sub(accounted);
+        st.inflight_bytes = st.inflight_bytes.saturating_add(accounted);
         drop(st);
         Some((
             bytes,
             InflightByteGuard {
                 relay: Arc::clone(self),
-                bytes: len,
+                bytes: accounted,
             },
         ))
     }
 
-    /// Await the next byte-accounted browser Input/Control frame for upstream forwarding.
-    pub async fn next_control_frame(self: &Arc<Self>) -> Option<(Vec<u8>, InflightByteGuard)> {
+    /// Await the next byte-accounted browser -> agent opaque frame for upstream forwarding.
+    pub async fn next_upstream_opaque(self: &Arc<Self>) -> Option<(Vec<u8>, InflightByteGuard)> {
         loop {
             let notified = self.control_notify.notified();
-            if let Some(item) = self.try_pop_control_frame() {
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.try_pop_upstream_opaque() {
                 return Some(item);
             }
             if self.is_closed() {
@@ -504,15 +563,17 @@ impl BoundedStreamRelay {
         }
     }
 
-    /// Non-blocking bounded enqueue strictly honoring BOTH `output_cap_bytes`
-    /// AND aggregate `total_buffered_bytes <= max_buffer_bytes` (`<= 512 KiB`).
-    pub fn try_push_output(&self, start_offset: u64, bytes: Vec<u8>) -> Result<(), RelayPushError> {
-        if bytes.is_empty() {
+    /// Non-blocking bounded enqueue of an opaque agent -> browser frame (`CipherHandshake`,
+    /// `CipherPayload`, or `CreditReplenish`), accounting the exact full wire frame length
+    /// against BOTH `output_cap_bytes` AND aggregate `total_buffered_bytes <= max_buffer_bytes`.
+    pub fn try_push_opaque_frame(&self, raw_bytes: Vec<u8>) -> Result<(), RelayPushError> {
+        let len = raw_bytes.len();
+        if len == 0 {
             return Ok(());
         }
-        if bytes.len() > self.output_cap_bytes {
+        if len > self.output_cap_bytes {
             return Err(RelayPushError::ChunkExceedsStreamCap {
-                chunk_bytes: bytes.len(),
+                chunk_bytes: len,
                 max_buffer_bytes: self.output_cap_bytes,
             });
         }
@@ -520,293 +581,53 @@ impl BoundedStreamRelay {
         if st.closed {
             return Err(RelayPushError::Closed);
         }
-        if st.output_queued_bytes.saturating_add(bytes.len()) > self.output_cap_bytes
-            || st.total_buffered_bytes().saturating_add(bytes.len()) > self.max_buffer_bytes
+        if st.output_queued_bytes.saturating_add(len) > self.output_cap_bytes
+            || st.total_buffered_bytes().saturating_add(len) > self.max_buffer_bytes
         {
-            return Err(RelayPushError::BufferFull {
-                queued_bytes: st.total_buffered_bytes(),
-                max_buffer_bytes: self.max_buffer_bytes,
-            });
-        }
-        st.output_queued_bytes = st.output_queued_bytes.saturating_add(bytes.len());
-        st.queue.push_back(BridgeUpstreamItem::Output {
-            start_offset,
-            bytes,
-        });
-        drop(st);
-        self.data_notify.notify_one();
-        Ok(())
-    }
-
-    /// Enqueue a bounded passthrough control/ack/error frame from the target agent
-    /// charged against the same `<= 512 KiB` per-stream byte budget.
-    pub fn try_push_passthrough(&self, frame: SessionStreamFrame) -> Result<(), RelayPushError> {
-        let len = frame.payload.len().max(1);
-        if len > self.max_buffer_bytes {
-            return Err(RelayPushError::ChunkExceedsStreamCap {
-                chunk_bytes: len,
-                max_buffer_bytes: self.max_buffer_bytes,
-            });
-        }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed {
-            return Err(RelayPushError::Closed);
-        }
-        if st.total_buffered_bytes().saturating_add(len) > self.max_buffer_bytes {
             return Err(RelayPushError::BufferFull {
                 queued_bytes: st.total_buffered_bytes(),
                 max_buffer_bytes: self.max_buffer_bytes,
             });
         }
         st.output_queued_bytes = st.output_queued_bytes.saturating_add(len);
-        st.queue.push_back(BridgeUpstreamItem::Passthrough {
-            frame,
-            accounted_bytes: len,
-        });
+        st.queue.push_back(BridgeOpaqueOutbound { raw_bytes });
         drop(st);
         self.data_notify.notify_one();
         Ok(())
     }
 
-    /// Backpressured async enqueue waiting for browser credit drain when at cap.
-    pub async fn push_output_backpressured(
-        &self,
-        start_offset: u64,
-        bytes: Vec<u8>,
-    ) -> Result<(), RelayPushError> {
-        if bytes.len() > self.output_cap_bytes {
-            return Err(RelayPushError::ChunkExceedsStreamCap {
-                chunk_bytes: bytes.len(),
-                max_buffer_bytes: self.output_cap_bytes,
-            });
-        }
-        loop {
-            let notified = self.space_notify.notified();
-            match self.try_push_output(start_offset, bytes.clone()) {
-                Ok(()) => return Ok(()),
-                Err(RelayPushError::BufferFull { .. }) => notified.await,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    /// Enqueue an atomic `SnapshotBarrier`, dropping pre-barrier buffered output immediately
-    /// and accounting the snapshot payload bytes against `max_buffer_bytes`.
-    pub fn push_snapshot_barrier(
-        &self,
-        payload: SnapshotBarrierPayload,
-    ) -> Result<(), RelayPushError> {
-        let estimated = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0);
-        if estimated > self.max_buffer_bytes {
-            return Err(RelayPushError::ChunkExceedsStreamCap {
-                chunk_bytes: estimated,
-                max_buffer_bytes: self.max_buffer_bytes,
-            });
-        }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed {
-            return Err(RelayPushError::Closed);
-        }
-        st.queue.clear();
-        st.output_queued_bytes = 0;
-        if st.total_buffered_bytes().saturating_add(estimated) > self.max_buffer_bytes {
-            return Err(RelayPushError::BufferFull {
-                queued_bytes: st.total_buffered_bytes(),
-                max_buffer_bytes: self.max_buffer_bytes,
-            });
-        }
-        st.output_queued_bytes = estimated;
-        st.queue.push_back(BridgeUpstreamItem::SnapshotBarrier {
-            payload,
-            accounted_bytes: estimated,
-        });
-        drop(st);
-        self.space_notify.notify_waiters();
-        self.data_notify.notify_one();
-        Ok(())
-    }
-
-    /// Replenish client byte credits (clamped to `max_buffer_bytes`) and wake sender.
-    pub fn replenish_credits(&self, delta: u32) -> Result<usize, SessionStreamError> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let next = st.client_credits.saturating_add(delta as usize);
-        if next > self.max_buffer_bytes {
-            return Err(SessionStreamError::CreditWindowOverflow {
-                current: st.client_credits,
-                delta,
-                max: self.max_buffer_bytes,
-            });
-        }
-        st.client_credits = next;
-        let credits = st.client_credits;
-        drop(st);
-        self.data_notify.notify_one();
-        Ok(credits)
-    }
-
-    pub fn ack_snapshot_barrier(&self, barrier_seq: u64, output_generation: u64) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.pending_barrier_seq == Some(barrier_seq) && st.output_generation == output_generation
-        {
-            st.pending_barrier_seq = None;
-            drop(st);
-            self.data_notify.notify_one();
-        }
-    }
-
-    /// Pop the next fenced binary frame along with an [`InflightByteGuard`] keeping
-    /// its bytes charged against the per-stream and global budgets until written and dropped.
-    pub fn try_pop_outbound_frame_guarded(
+    /// Pop the next opaque agent -> browser frame along with an [`InflightByteGuard`]
+    /// keeping its exact bytes charged against the per-stream and global budgets until
+    /// `socket.send(...).await` finishes and drops the guard.
+    pub fn try_pop_opaque_outbound_guarded(
         self: &Arc<Self>,
-        account_epoch: u64,
-        stream_id: Uuid,
-    ) -> Option<(SessionStreamFrame, InflightByteGuard)> {
+    ) -> Option<(Vec<u8>, InflightByteGuard)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return None;
         }
-        match st.queue.front() {
-            Some(BridgeUpstreamItem::SnapshotBarrier { .. }) => {
-                let Some(BridgeUpstreamItem::SnapshotBarrier {
-                    mut payload,
-                    accounted_bytes,
-                }) = st.queue.pop_front()
-                else {
-                    return None;
-                };
-                st.output_queued_bytes = st.output_queued_bytes.saturating_sub(accounted_bytes);
-                st.output_generation = st.output_generation.saturating_add(1);
-                let bseq = st.next_barrier_seq;
-                st.next_barrier_seq = st.next_barrier_seq.saturating_add(1);
-                payload.barrier_seq = bseq;
-                st.pending_barrier_seq = Some(bseq);
-                let out_gen = st.output_generation;
-                let encoded = match serde_json::to_vec(&payload) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        drop(st);
-                        self.space_notify.notify_waiters();
-                        return None;
-                    }
-                };
-                let inflight_len = accounted_bytes.min(self.max_buffer_bytes);
-                st.inflight_bytes = st.inflight_bytes.saturating_add(inflight_len);
-                drop(st);
-                let frame = SessionStreamFrame::new(
-                    SessionStreamFrameKind::SnapshotBarrier,
-                    account_epoch,
-                    stream_id,
-                    out_gen,
-                    encoded,
-                );
-                Some((
-                    frame,
-                    InflightByteGuard {
-                        relay: Arc::clone(self),
-                        bytes: inflight_len,
-                    },
-                ))
-            }
-            Some(BridgeUpstreamItem::Passthrough { .. }) => {
-                let Some(BridgeUpstreamItem::Passthrough {
-                    mut frame,
-                    accounted_bytes,
-                }) = st.queue.pop_front()
-                else {
-                    return None;
-                };
-                st.output_queued_bytes = st.output_queued_bytes.saturating_sub(accounted_bytes);
-                st.inflight_bytes = st.inflight_bytes.saturating_add(accounted_bytes);
-                frame.account_epoch = account_epoch;
-                frame.stream_id = stream_id;
-                drop(st);
-                Some((
-                    frame,
-                    InflightByteGuard {
-                        relay: Arc::clone(self),
-                        bytes: accounted_bytes,
-                    },
-                ))
-            }
-            Some(BridgeUpstreamItem::Output { .. }) => {
-                if st.pending_barrier_seq.is_some() || st.client_credits == 0 {
-                    return None;
-                }
-                let Some(BridgeUpstreamItem::Output {
-                    start_offset,
-                    mut bytes,
-                }) = st.queue.pop_front()
-                else {
-                    return None;
-                };
-                let allowed = st.client_credits;
-                let (frame, popped_len) = if bytes.len() <= allowed {
-                    let len = bytes.len();
-                    st.output_queued_bytes = st.output_queued_bytes.saturating_sub(len);
-                    st.client_credits = st.client_credits.saturating_sub(len);
-                    st.inflight_bytes = st.inflight_bytes.saturating_add(len);
-                    (
-                        SessionStreamFrame::output(
-                            account_epoch,
-                            stream_id,
-                            st.output_generation,
-                            start_offset,
-                            &bytes,
-                        ),
-                        len,
-                    )
-                } else {
-                    let tail = bytes.split_off(allowed);
-                    let next_off = start_offset.saturating_add(allowed as u64);
-                    st.output_queued_bytes = st.output_queued_bytes.saturating_sub(allowed);
-                    st.client_credits = 0;
-                    st.inflight_bytes = st.inflight_bytes.saturating_add(allowed);
-                    st.queue.push_front(BridgeUpstreamItem::Output {
-                        start_offset: next_off,
-                        bytes: tail,
-                    });
-                    (
-                        SessionStreamFrame::output(
-                            account_epoch,
-                            stream_id,
-                            st.output_generation,
-                            start_offset,
-                            &bytes,
-                        ),
-                        allowed,
-                    )
-                };
-                drop(st);
-                Some((
-                    frame,
-                    InflightByteGuard {
-                        relay: Arc::clone(self),
-                        bytes: popped_len,
-                    },
-                ))
-            }
-            None => None,
-        }
+        let item = st.queue.pop_front()?;
+        let len = item.raw_bytes.len();
+        st.output_queued_bytes = st.output_queued_bytes.saturating_sub(len);
+        st.inflight_bytes = st.inflight_bytes.saturating_add(len);
+        drop(st);
+        Some((
+            item.raw_bytes,
+            InflightByteGuard {
+                relay: Arc::clone(self),
+                bytes: len,
+            },
+        ))
     }
 
-    /// Convenience non-guarded pop for tests (releases in-flight reservation immediately).
-    pub fn try_pop_outbound_frame(
+    pub async fn next_opaque_outbound_guarded(
         self: &Arc<Self>,
-        account_epoch: u64,
-        stream_id: Uuid,
-    ) -> Option<SessionStreamFrame> {
-        self.try_pop_outbound_frame_guarded(account_epoch, stream_id)
-            .map(|(frame, _guard)| frame)
-    }
-
-    pub async fn next_outbound_frame_guarded(
-        self: &Arc<Self>,
-        account_epoch: u64,
-        stream_id: Uuid,
-    ) -> Option<(SessionStreamFrame, InflightByteGuard)> {
+    ) -> Option<(Vec<u8>, InflightByteGuard)> {
         loop {
             let notified = self.data_notify.notified();
-            if let Some(pair) = self.try_pop_outbound_frame_guarded(account_epoch, stream_id) {
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(pair) = self.try_pop_opaque_outbound_guarded() {
                 return Some(pair);
             }
             if self.is_closed() {
@@ -1003,8 +824,13 @@ impl WebSessionStreamBridge {
         count
     }
 
-    /// Deliver one authenticated target-agent `SessionStreamFrame` into the matching
-    /// browser relay, strictly enforcing `(tenant_id, agent_id)` ownership (`P1 #11`).
+    /// Deliver one authenticated target-agent opaque `SessionStreamFrame` into the
+    /// matching browser relay, strictly enforcing:
+    /// 1. `(tenant_id, agent_id)` ownership (`P1 #11`);
+    /// 2. 44-byte header-only validation with ZERO plaintext parsing (`Board B #7`):
+    ///    accepts ONLY `CipherHandshake`, `CipherPayload`, `CreditReplenish`, and `Close`,
+    ///    rejecting ANY plaintext frame kind (`Output`, `SnapshotBarrier`, `Input`,
+    ///    `Control`, `InputAck`, etc.) so terminal plaintext NEVER traverses the server!
     pub fn deliver_agent_stream_frame(
         &self,
         tenant_id: ObjectId,
@@ -1018,29 +844,21 @@ impl WebSessionStreamBridge {
         }) else {
             return false;
         };
-        let Ok(frame) = SessionStreamFrame::decode(raw_frame_bytes) else {
+        let Ok(hdr) = parse_opaque_relay_header(raw_frame_bytes) else {
             return false;
         };
-        match frame.kind {
-            SessionStreamFrameKind::Output => {
-                let Ok((start_offset, data)) = frame.decode_output() else {
-                    return false;
-                };
-                relay.try_push_output(start_offset, data.to_vec()).is_ok()
-            }
-            SessionStreamFrameKind::SnapshotBarrier => {
-                let Ok(payload) = serde_json::from_slice::<SnapshotBarrierPayload>(&frame.payload)
-                else {
-                    return false;
-                };
-                relay.push_snapshot_barrier(payload).is_ok()
-            }
-            SessionStreamFrameKind::InputAck
-            | SessionStreamFrameKind::Control
-            | SessionStreamFrameKind::Error => relay.try_push_passthrough(frame).is_ok(),
+        if hdr.stream_id != stream_id || !is_allowed_opaque_relay_kind(hdr.kind) {
+            return false;
+        }
+        match hdr.kind {
             SessionStreamFrameKind::Close => {
                 relay.close();
                 true
+            }
+            SessionStreamFrameKind::CipherHandshake
+            | SessionStreamFrameKind::CipherPayload
+            | SessionStreamFrameKind::CreditReplenish => {
+                relay.try_push_opaque_frame(raw_frame_bytes.to_vec()).is_ok()
             }
             _ => false,
         }
@@ -1150,30 +968,30 @@ fn core_revocation_matches(
     }
 }
 
-/// Enforce read-only stream discipline (`P2 #14`): in `Watch` / `Replay` mode,
-/// strictly reject ALL write-affecting frames (`Input`, `Resize`, `Signal`,
-/// `Detach`, kill/writer transitions, or unrecognized control payloads).
-pub fn validate_inbound_frame_for_mode(
+/// Enforce ciphertext-only + read-only stream discipline strictly from the outer
+/// 44-byte header WITHOUT decrypting or inspecting payload bytes (`Board B #7`, `P2 #14`):
+/// - In ALL modes, reject every plaintext outer kind (`Output`, `Input`, `Control`,
+///   `SnapshotBarrier`, `InputAck`, `Hello`, `Ready`, `Error`, `SnapshotBarrierAck`).
+/// - In `Watch` / `Replay` mode, ALSO reject browser-sent `CipherPayload` (allowing
+///   ONLY `CipherHandshake`, `CreditReplenish`, and `Close` from browser -> agent).
+pub fn validate_inbound_header_for_mode(
     mode: BrowserStreamMode,
-    frame: &SessionStreamFrame,
+    header: &OpaqueRelayFrameHeader,
 ) -> Result<(), &'static str> {
-    if matches!(mode, BrowserStreamMode::Attach) {
-        return Ok(());
+    if !is_allowed_opaque_relay_kind(header.kind) {
+        return Err(
+            "plaintext frame kinds are forbidden on the opaque E2EE relay; use CipherHandshake/CipherPayload",
+        );
     }
-    match frame.kind {
-        SessionStreamFrameKind::Input => {
-            Err("input frames are forbidden in watch/replay stream mode")
-        }
-        SessionStreamFrameKind::Control => {
-            match serde_json::from_slice::<SessionStreamControl>(&frame.payload) {
-                Ok(SessionStreamControl::Ping { .. } | SessionStreamControl::Pong { .. }) => Ok(()),
-                Ok(_) | Err(_) => {
-                    Err("write-affecting control frames are forbidden in watch/replay stream mode")
-                }
-            }
-        }
-        _ => Ok(()),
+    if header.kind == SessionStreamFrameKind::CreditReplenish && header.payload_len != 4 {
+        return Err("CreditReplenish requires exact 4-byte payload");
     }
+    if matches!(mode, BrowserStreamMode::Watch | BrowserStreamMode::Replay)
+        && header.kind == SessionStreamFrameKind::CipherPayload
+    {
+        return Err("CipherPayload frames from browser are forbidden in watch/replay stream mode");
+    }
+    Ok(())
 }
 
 /// Axum WebSocket bridge handler mounted at:
@@ -1392,15 +1210,19 @@ async fn run_authenticated_browser_stream(
                     .is_ok()
             }
         },
-        move |raw_frame: Vec<u8>| {
+        move |raw_frame: Vec<u8>, reservation: TerminalRelayReservation| {
+            let wire_bytes = estimated_upstream_wire_bytes(raw_frame.len());
             let payload_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_frame);
             hub_forward
-                .send_to_agent(
+                .send_terminal_relay_to_agent_in_tenant(
                     agent_id,
+                    tenant_id,
                     ServerMsg::SshSessionStreamFrame {
                         stream_id: sid_forward.clone(),
                         payload_b64,
                     },
+                    wire_bytes,
+                    reservation,
                 )
                 .is_ok()
         },
@@ -1408,11 +1230,14 @@ async fn run_authenticated_browser_stream(
     .await;
 }
 
-/// Reusable zero-disk browser WebSocket pump enforcing:
-/// - unified output + control/input + in-flight `<= 512 KiB` & global `<= 16 MiB` accounting (`P1 #8`);
-/// - bidirectional live forwarding to the authorized target node session (`P1 #11`);
+/// Reusable zero-disk opaque E2EE browser WebSocket pump enforcing:
+/// - unified wire-expanded (`base64 + JSON`) `<= 512 KiB` per-stream & `<= 16 MiB` global
+///   accounting carried via RAII `TerminalRelayReservation` all the way through `Hub`'s
+///   dedicated terminal outbound lane until transport drain or drop (`Board B #2 / P1 #8`);
+/// - 100% opaque ciphertext-only relay validating ONLY the 44-byte header (`CipherHandshake`,
+///   `CipherPayload`, `CreditReplenish`, `Close`), rejecting ALL plaintext frame kinds (`Board B #7`);
+/// - read-only enforcement in `Watch`/`Replay` modes without decryption (rejecting browser `CipherPayload`);
 /// - immediate live revocation disconnect for BOTH login/native-session AND share/device revocations (`P1 #2`);
-/// - strict read-only rejection of all write-affecting frames in `Watch` / `Replay` modes (`P2 #14`);
 /// - RAII teardown guard releasing relay registration, upstream stream, and budget lease on exit/cancel/panic (`P2 #15`).
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_browser_ws_loop<F, Fut, U>(
@@ -1433,7 +1258,7 @@ pub async fn serve_browser_ws_loop<F, Fut, U>(
 ) where
     F: Fn() -> Fut + Send + Sync,
     Fut: std::future::Future<Output = bool> + Send,
-    U: Fn(Vec<u8>) -> bool + Send + Sync,
+    U: Fn(Vec<u8>, TerminalRelayReservation) -> bool + Send + Sync,
 {
     let relay = Arc::clone(guard.relay());
 
@@ -1498,25 +1323,25 @@ pub async fn serve_browser_ws_loop<F, Fut, U>(
                     break;
                 }
             }
-            maybe_ctrl = relay.next_control_frame() => {
-                let Some((raw_bytes, _inflight_guard)) = maybe_ctrl else {
+            maybe_up = relay.next_upstream_opaque() => {
+                let Some((raw_bytes, inflight_guard)) = maybe_up else {
                     let _ = socket.send(Message::Close(None)).await;
                     break;
                 };
-                if !forward_to_upstream(raw_bytes) {
+                // Transfer RAII byte-budget guard directly into the agent transport lane
+                // (NEVER drop it right after try_send!).
+                let reservation: TerminalRelayReservation = Arc::new(inflight_guard);
+                if !forward_to_upstream(raw_bytes, reservation) {
                     let _ = socket.send(Message::Close(None)).await;
                     break;
                 }
             }
-            maybe_out = relay.next_outbound_frame_guarded(account_epoch, stream_id) => {
-                let Some((frame, _inflight_guard)) = maybe_out else {
+            maybe_out = relay.next_opaque_outbound_guarded() => {
+                let Some((raw_bytes, _inflight_guard)) = maybe_out else {
                     let _ = socket.send(Message::Close(None)).await;
                     break;
                 };
-                let Ok(wire) = frame.encode() else {
-                    break;
-                };
-                if socket.send(Message::Binary(wire.into())).await.is_err() {
+                if socket.send(Message::Binary(raw_bytes.into())).await.is_err() {
                     break;
                 }
             }
@@ -1526,15 +1351,20 @@ pub async fn serve_browser_ws_loop<F, Fut, U>(
                 };
                 match msg {
                     Message::Binary(raw) => {
-                        let Ok(frame) = SessionStreamFrame::decode(&raw) else {
+                        let Ok(hdr) = parse_opaque_relay_header(&raw) else {
+                            let _ = socket
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: WS_CLOSE_CODE_PROTOCOL_VIOLATION,
+                                    reason: "invalid session stream frame header".into(),
+                                })))
+                                .await;
                             break;
                         };
-                        if frame.account_epoch != account_epoch || frame.stream_id != stream_id {
+                        if hdr.account_epoch != account_epoch || hdr.stream_id != stream_id {
                             send_revoked_close(&mut socket).await;
                             break;
                         }
-                        // Strict read-only guard in Watch/Replay modes (`P2 #14`).
-                        if let Err(detail) = validate_inbound_frame_for_mode(mode, &frame) {
+                        if let Err(detail) = validate_inbound_header_for_mode(mode, &hdr) {
                             let err_payload = serde_json::to_vec(
                                 &SessionStreamError::InvalidPayload {
                                     detail: detail.to_string(),
@@ -1545,35 +1375,35 @@ pub async fn serve_browser_ws_loop<F, Fut, U>(
                                 SessionStreamFrameKind::Error,
                                 account_epoch,
                                 stream_id,
-                                frame.output_generation,
+                                hdr.output_generation,
                                 err_payload,
                             );
                             if let Ok(wire) = err_frame.encode() {
                                 let _ = socket.send(Message::Binary(wire.into())).await;
                             }
+                            if !is_allowed_opaque_relay_kind(hdr.kind) {
+                                let _ = socket
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: WS_CLOSE_CODE_PROTOCOL_VIOLATION,
+                                        reason: detail.into(),
+                                    })))
+                                    .await;
+                                break;
+                            }
                             continue;
                         }
-                        match frame.kind {
-                            SessionStreamFrameKind::CreditReplenish => {
-                                let Ok(delta) = frame.decode_credit_replenish() else {
-                                    break;
-                                };
-                                if relay.replenish_credits(delta).is_err() {
-                                    break;
-                                }
-                                let _ = relay.try_forward_control_or_input(raw.to_vec());
+                        match hdr.kind {
+                            SessionStreamFrameKind::Close => {
+                                let _ = socket.send(Message::Close(None)).await;
+                                break;
                             }
-                            SessionStreamFrameKind::SnapshotBarrierAck => {
-                                if let Ok(seq) = frame.decode_snapshot_barrier_ack() {
-                                    relay.ack_snapshot_barrier(seq, frame.output_generation);
-                                }
-                                let _ = relay.try_forward_control_or_input(raw.to_vec());
-                            }
-                            SessionStreamFrameKind::Input | SessionStreamFrameKind::Control => {
-                                if !relay.try_forward_control_or_input(raw.to_vec()) {
+                            SessionStreamFrameKind::CipherHandshake
+                            | SessionStreamFrameKind::CipherPayload
+                            | SessionStreamFrameKind::CreditReplenish => {
+                                if !relay.try_forward_upstream_opaque(raw.to_vec()) {
                                     let err_payload = serde_json::to_vec(
                                         &SessionStreamError::InvalidPayload {
-                                            detail: "stream buffer cap (512 KiB) reached; control/input frame rejected".into(),
+                                            detail: "stream wire buffer cap (512 KiB) reached; frame rejected".into(),
                                         },
                                     )
                                     .unwrap_or_default();
@@ -1581,17 +1411,13 @@ pub async fn serve_browser_ws_loop<F, Fut, U>(
                                         SessionStreamFrameKind::Error,
                                         account_epoch,
                                         stream_id,
-                                        frame.output_generation,
+                                        hdr.output_generation,
                                         err_payload,
                                     );
                                     if let Ok(wire) = err_frame.encode() {
                                         let _ = socket.send(Message::Binary(wire.into())).await;
                                     }
                                 }
-                            }
-                            SessionStreamFrameKind::Close => {
-                                let _ = socket.send(Message::Close(None)).await;
-                                break;
                             }
                             _ => {}
                         }
@@ -1627,93 +1453,165 @@ mod tests {
     use futures::StreamExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tunnel_core::localapi::session_stream::{
+        CipherDirection, CipherHandshakePayload, SessionStreamControl,
+    };
+
+    fn make_cipher_payload_wire(
+        epoch: u64,
+        stream_id: Uuid,
+        dir: CipherDirection,
+        seq: u64,
+        ciphertext: &[u8],
+    ) -> Vec<u8> {
+        SessionStreamFrame::cipher_payload(epoch, stream_id, dir, seq, ciphertext)
+            .encode()
+            .unwrap()
+    }
+
+    fn make_cipher_handshake_wire(epoch: u64, stream_id: Uuid, role: &str) -> Vec<u8> {
+        SessionStreamFrame::cipher_handshake(
+            epoch,
+            stream_id,
+            &CipherHandshakePayload {
+                role: role.into(),
+                pub_key_b64: base64::engine::general_purpose::STANDARD.encode([4u8; 65]),
+                nonce_b64: base64::engine::general_purpose::STANDARD.encode([7u8; 16]),
+                peer_auth_sig_b64: None,
+            },
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    }
 
     #[tokio::test]
-    async fn enforces_per_stream_512kib_backpressure_and_credit_drain() {
+    async fn enforces_per_stream_512kib_backpressure_and_wire_expanded_accounting() {
         let relay = BoundedStreamRelay::new(PER_STREAM_BUFFER_CAP_BYTES, 64 * 1024);
-        let stream_id = Uuid::new_v4();
 
-        // Fill output up to its exact cap (`448 KiB`, reserving `64 KiB` for control inside `512 KiB`).
+        // Fill outbound queue up to its exact `448 KiB` cap (reserving `64 KiB` for upstream inside `512 KiB`).
         assert_eq!(relay.output_cap_bytes(), 448 * 1024);
-        for i in 0..7u64 {
+        for _ in 0..7 {
             relay
-                .try_push_output(i * 65_536, vec![b'x'; 65_536])
+                .try_push_opaque_frame(vec![b'x'; 65_536])
                 .expect("within output cap");
         }
         assert_eq!(relay.queued_bytes(), 448 * 1024);
 
-        // Next output byte past output_cap MUST fail with BufferFull (never exceeds 512 KiB!).
+        // Next outbound byte past output_cap MUST fail with BufferFull (never exceeds 512 KiB!).
         assert_eq!(
-            relay.try_push_output(448 * 1024, vec![b'z'; 1]),
+            relay.try_push_opaque_frame(vec![b'z'; 1]),
             Err(RelayPushError::BufferFull {
                 queued_bytes: 448 * 1024,
                 max_buffer_bytes: PER_STREAM_BUFFER_CAP_BYTES,
             })
         );
 
-        // Control/Input lane remains unblocked within the reserved 64 KiB slice AND is strictly byte-accounted!
-        assert!(relay.try_forward_control_or_input(b"ctrl-c".to_vec()));
-        assert_eq!(relay.control_queued_bytes(), 6);
-        assert_eq!(relay.total_buffered_bytes(), 448 * 1024 + 6);
+        // Upstream lane remains unblocked within the reserved 64 KiB slice AND charges
+        // ACTUAL wire-expanded bytes (base64 + JSON envelope overhead), NOT raw pre-encoded bytes!
+        let small = vec![b'c'; 60];
+        let small_wire = estimated_upstream_wire_bytes(small.len());
+        assert!(small_wire > small.len());
+        assert!(relay.try_forward_upstream_opaque(small));
+        assert_eq!(relay.control_queued_bytes(), small_wire);
+        assert_eq!(relay.total_buffered_bytes(), 448 * 1024 + small_wire);
 
-        // Trying to push > remaining control budget (64 KiB) MUST fail closed (`P1 #8`)!
-        assert!(!relay.try_forward_control_or_input(vec![b'c'; 64 * 1024]));
+        // Trying to push a raw 52 KiB frame whose base64+JSON wire expansion (~69 KiB) exceeds
+        // the remaining 64 KiB slice MUST fail closed (`Board B #2 / P1 #8`)!
+        assert!(!relay.try_forward_upstream_opaque(vec![b'c'; 52 * 1024]));
 
-        // Popping control transfers bytes to in-flight until guard drops!
-        let (ctrl_bytes, ctrl_guard) = relay.try_pop_control_frame().unwrap();
-        assert_eq!(ctrl_bytes, b"ctrl-c");
+        // Popping upstream transfers wire-expanded bytes to in-flight until guard drops!
+        let (up_bytes, up_guard) = relay.try_pop_upstream_opaque().unwrap();
+        assert_eq!(up_bytes.len(), 60);
         assert_eq!(relay.control_queued_bytes(), 0);
-        assert_eq!(relay.inflight_bytes(), 6);
-        assert_eq!(relay.total_buffered_bytes(), 448 * 1024 + 6);
-        drop(ctrl_guard);
+        assert_eq!(relay.inflight_bytes(), small_wire);
+        assert_eq!(relay.total_buffered_bytes(), 448 * 1024 + small_wire);
+        drop(up_guard);
         assert_eq!(relay.inflight_bytes(), 0);
 
-        // Consumer receives ONLY initial 64 KiB credits, then pauses at 0 credits!
-        let f1 = relay.try_pop_outbound_frame(1, stream_id).unwrap();
-        let (_, data1) = f1.decode_output().unwrap();
-        assert_eq!(data1.len(), 65_536);
-        assert_eq!(relay.client_credits(), 0);
-        assert!(relay.try_pop_outbound_frame(1, stream_id).is_none());
-
-        // Now there is 64 KiB of headroom -> producer can enqueue another 64 KiB!
+        // Popping outbound holds in-flight guard until dropped, freeing headroom afterwards.
+        let (f1, out_guard) = relay.try_pop_opaque_outbound_guarded().unwrap();
+        assert_eq!(f1.len(), 65_536);
+        assert_eq!(relay.inflight_bytes(), 65_536);
+        drop(out_guard);
+        assert_eq!(relay.inflight_bytes(), 0);
         relay
-            .try_push_output(448 * 1024, vec![b'y'; 65_536])
-            .expect("headroom freed after consumer drained");
-        assert_eq!(relay.queued_bytes(), 448 * 1024);
-
-        // Explicit credit replenishment resumes delivery!
-        relay.replenish_credits(65_536).unwrap();
-        let f2 = relay.try_pop_outbound_frame(1, stream_id).unwrap();
-        assert_eq!(f2.decode_output().unwrap().1.len(), 65_536);
+            .try_push_opaque_frame(vec![b'y'; 65_536])
+            .expect("headroom freed after outbound guard dropped");
     }
 
-    #[test]
-    fn control_queue_and_inflight_allocations_are_bounded_against_both_stream_and_global_budgets() {
+    #[tokio::test]
+    async fn stalled_hub_agent_writer_holds_stream_and_global_budget_until_drained_or_dropped() {
+        use meshharbor_mod_fleet::hub::Hub;
+        use meshharbor_remote_control::audit::AuditSink;
+        use meshharbor_remote_control::models::OsKind;
+
+        let (audit, _audit_rx) = AuditSink::channel_for_tests();
+        let hub = Arc::new(Hub::new(audit, None));
+        let tenant = ObjectId::new();
+        let owner = ObjectId::new();
+        let agent = ObjectId::new();
+        let (_tx, _cancel, mut agent_rx) =
+            hub.register_agent(agent, tenant, owner, OsKind::Linux, 4, false, true);
+
         let budget = GlobalStreamProxyBudget::new(PER_STREAM_BUFFER_CAP_BYTES);
         let lease = Arc::new(budget.try_acquire(PER_STREAM_BUFFER_CAP_BYTES).unwrap());
         let relay = BoundedStreamRelay::with_lease(Arc::clone(&lease), PER_STREAM_BUFFER_CAP_BYTES);
         drop(lease); // relay now exclusively owns the global lease!
 
-        // Two 256 KiB control frames fill the exact 512 KiB stream cap; a third MUST be rejected!
-        assert!(relay.try_forward_control_or_input(vec![1u8; 256 * 1024]));
-        assert!(relay.try_forward_control_or_input(vec![2u8; 256 * 1024]));
-        assert_eq!(relay.total_buffered_bytes(), PER_STREAM_BUFFER_CAP_BYTES);
+        // Two 160 KiB raw frames expand to ~213.5 KiB wire bytes each (~427 KiB <= 512 KiB).
+        // A third 160 KiB frame expands to ~640 KiB > 512 KiB and MUST be rejected!
+        let chunk_raw = vec![0xABu8; 160 * 1024];
+        let chunk_wire = estimated_upstream_wire_bytes(chunk_raw.len());
+        assert!(chunk_wire * 2 <= PER_STREAM_BUFFER_CAP_BYTES);
+        assert!(chunk_wire * 3 > PER_STREAM_BUFFER_CAP_BYTES);
+
+        for idx in 0..2 {
+            assert!(relay.try_forward_upstream_opaque(chunk_raw.clone()));
+            let (raw, inflight_guard) = relay.try_pop_upstream_opaque().unwrap();
+            let reservation: TerminalRelayReservation = Arc::new(inflight_guard);
+            let payload_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+            hub.send_terminal_relay_to_agent_in_tenant(
+                agent,
+                tenant,
+                ServerMsg::SshSessionStreamFrame {
+                    stream_id: format!("stalled-{idx}"),
+                    payload_b64,
+                },
+                chunk_wire,
+                reservation,
+            )
+            .expect("within terminal lane");
+        }
+        // Let the terminal lane pump stage frame #0 while `agent_rx` stays unread (stalled!).
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // BOTH reservations MUST stay held inside `relay.inflight_bytes()` and reject excess!
+        assert_eq!(relay.inflight_bytes(), chunk_wire * 2);
         assert!(
-            !relay.try_forward_control_or_input(vec![3u8; 1]),
-            "control queue MUST NOT exceed 512 KiB per-stream cap"
+            !relay.try_forward_upstream_opaque(chunk_raw.clone()),
+            "excess frame past 512 KiB wire-expanded cap MUST be rejected while agent writer is stalled"
         );
 
-        // Pop one frame -> stays charged as inflight AND keeps global budget reserved even after relay drop!
-        let (_bytes, inflight) = relay.try_pop_control_frame().unwrap();
-        assert_eq!(relay.inflight_bytes(), 256 * 1024);
-        assert_eq!(relay.total_buffered_bytes(), PER_STREAM_BUFFER_CAP_BYTES);
+        // Even after closing/dropping the relay handle, the global 16 MiB budget MUST stay
+        // reserved until the stalled agent writer drains or disconnects!
+        relay.close();
         drop(relay);
         assert_eq!(
             budget.snapshot().reserved_bytes,
             PER_STREAM_BUFFER_CAP_BYTES,
-            "global budget reservation MUST remain held until in-flight byte guard drops"
+            "global budget reservation MUST remain held while stalled agent writer holds reservations"
         );
-        drop(inflight);
+
+        // Now drain the 2 frames from `agent_rx` -> reservations drop and global budget returns to 0!
+        for _ in 0..2 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), agent_rx.recv())
+                .await
+                .expect("frame drained")
+                .expect("channel open");
+            assert!(matches!(msg, ServerMsg::SshSessionStreamFrame { .. }));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
         assert_eq!(budget.snapshot().reserved_bytes, 0);
         assert_eq!(budget.snapshot().active_streams, 0);
     }
@@ -1723,7 +1621,6 @@ mod tests {
         let budget = GlobalStreamProxyBudget::production_default();
         assert_eq!(budget.snapshot().global_cap_bytes, 16 * 1024 * 1024);
 
-        // 32 streams x 512 KiB = exact 16 MiB cap.
         let mut leases = Vec::new();
         for _ in 0..32 {
             leases.push(
@@ -1735,7 +1632,6 @@ mod tests {
         assert_eq!(budget.snapshot().reserved_bytes, 16 * 1024 * 1024);
         assert_eq!(budget.snapshot().active_streams, 32);
 
-        // 33rd concurrent stream MUST fail closed (mapped to 503 Service Unavailable).
         let err = budget.try_acquire(PER_STREAM_BUFFER_CAP_BYTES).unwrap_err();
         assert_eq!(err.reserved_bytes, 16 * 1024 * 1024);
         assert_eq!(err.global_cap_bytes, 16 * 1024 * 1024);
@@ -1760,7 +1656,6 @@ mod tests {
             Some("no-store")
         );
 
-        // Dropping 1 lease immediately frees 512 KiB -> new stream admitted!
         leases.pop();
         assert_eq!(
             budget.snapshot().reserved_bytes,
@@ -1776,7 +1671,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_revocation_disconnects_active_browser_wss_stream_and_writes_zero_disk_files() {
+    async fn live_revocation_disconnects_opaque_e2ee_browser_wss_stream_and_writes_zero_disk_files() {
         let temp_probe_dir = tempfile::tempdir().unwrap();
         let before_entries: Vec<_> = std::fs::read_dir(temp_probe_dir.path())
             .unwrap()
@@ -1831,7 +1726,7 @@ mod tests {
                             brx,
                             crx,
                             || async { true },
-                            |_| true,
+                            |_, _| true,
                         )
                         .await;
                     });
@@ -1867,20 +1762,18 @@ mod tests {
         let WsMessage::Binary(ready_raw) = ws.next().await.unwrap().unwrap() else {
             panic!("expected binary Ready");
         };
-        let ready = SessionStreamFrame::decode(&ready_raw).unwrap();
+        let ready = parse_opaque_relay_header(&ready_raw).unwrap();
         assert_eq!(ready.kind, SessionStreamFrameKind::Ready);
 
-        // Stream live output through bounded relay without touching fleet::Hub!
-        let relays = bridge.relays_for_session(tenant_id, session_id);
-        assert_eq!(relays.len(), 1);
-        relays[0]
-            .try_push_output(0, b"live-browser-output".to_vec())
-            .unwrap();
+        // Deliver opaque CipherPayload from target agent -> browser verbatim without decryption!
+        let opaque_ct = [0xDEu8; 48];
+        let raw_cipher =
+            make_cipher_payload_wire(1, stream_id, CipherDirection::AgentToClient, 1, &opaque_ct);
+        assert!(bridge.deliver_agent_stream_frame(tenant_id, agent_id, stream_id, &raw_cipher));
         let WsMessage::Binary(out_raw) = ws.next().await.unwrap().unwrap() else {
-            panic!("expected binary Output");
+            panic!("expected binary CipherPayload");
         };
-        let out = SessionStreamFrame::decode(&out_raw).unwrap();
-        assert_eq!(out.decode_output().unwrap().1, b"live-browser-output");
+        assert_eq!(out_raw.as_ref(), raw_cipher.as_slice());
 
         // Trigger live share revocation -> active WebSocket MUST disconnect immediately with code 4403!
         bridge.notify_share_revoked(tenant_id, user_id, agent_id);
@@ -1896,7 +1789,6 @@ mod tests {
             other => panic!("expected Close(4403), got {other:?}"),
         }
 
-        // Wait briefly for server task Drop cleanup and verify budget returned to 0 & zero files written!
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(bridge.budget().snapshot().reserved_bytes, 0);
         assert_eq!(bridge.budget().snapshot().active_streams, 0);
@@ -1909,10 +1801,15 @@ mod tests {
         srv.abort();
     }
 
+    /// Board B #7 + P2 #14 + P1 #2 + P2 #15:
+    /// - Watch mode allows `CipherHandshake` + `CreditReplenish` and REJECTS browser `CipherPayload`
+    ///   without decrypting a single byte;
+    /// - Plaintext frames (`Input`, `Control`) are REJECTED with protocol violation;
+    /// - Native-session revocation disconnects immediately with 4403 and releases RAII guard!
     #[tokio::test]
-    async fn watch_mode_rejects_write_frames_and_native_session_revocation_disconnects_and_drop_guard_cleans_up() {
+    async fn watch_mode_rejects_browser_cipher_payload_and_plaintext_and_native_revocation_cleans_up() {
         use futures::SinkExt;
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::atomic::AtomicBool;
 
         let bridge = WebSessionStreamBridge::production_default();
         let (core_rev_tx, _) = broadcast::channel::<RevocationEvent>(32);
@@ -1923,13 +1820,13 @@ mod tests {
         let session_id = Uuid::new_v4();
         let stream_id = Uuid::new_v4();
 
-        let forwarded = Arc::new(AtomicUsize::new(0));
+        let forwarded_kinds: Arc<Mutex<Vec<SessionStreamFrameKind>>> = Arc::new(Mutex::new(Vec::new()));
         let auth_valid = Arc::new(AtomicBool::new(true));
         let close_hook_fired = Arc::new(AtomicBool::new(false));
 
         let bridge_srv = Arc::clone(&bridge);
         let core_rev_srv = core_rev_tx.clone();
-        let fwd_srv = Arc::clone(&forwarded);
+        let fwd_srv = Arc::clone(&forwarded_kinds);
         let auth_srv = Arc::clone(&auth_valid);
         let hook_srv = Arc::clone(&close_hook_fired);
 
@@ -1979,8 +1876,10 @@ mod tests {
                                 let ok = av.load(Ordering::SeqCst);
                                 async move { ok }
                             },
-                            move |_| {
-                                fwd.fetch_add(1, Ordering::SeqCst);
+                            move |raw, _| {
+                                if let Ok(hdr) = parse_opaque_relay_header(&raw) {
+                                    fwd.lock().unwrap().push(hdr.kind);
+                                }
                                 true
                             },
                         )
@@ -2001,13 +1900,57 @@ mod tests {
         let url = format!("ws://127.0.0.1:{}/stream", addr.port());
         let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
 
-        // Drain Ready frame.
         let WsMessage::Binary(_) = ws.next().await.unwrap().unwrap() else {
             panic!("expected Ready");
         };
 
-        // 1. Watch mode MUST reject Input and write-affecting Control (`Resize`, `Signal`, `Detach`) (`P2 #14`)!
-        let input_frame = SessionStreamFrame::new(
+        // 1. Watch mode ALLOWS CipherHandshake and CreditReplenish!
+        let hs_wire = make_cipher_handshake_wire(1, stream_id, "client");
+        ws.send(WsMessage::Binary(hs_wire.into())).await.unwrap();
+        let credit_wire = SessionStreamFrame::credit_replenish(1, stream_id, 1, 4096)
+            .encode()
+            .unwrap();
+        ws.send(WsMessage::Binary(credit_wire.into()))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while forwarded_kinds.lock().unwrap().len() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *forwarded_kinds.lock().unwrap(),
+            vec![
+                SessionStreamFrameKind::CipherHandshake,
+                SessionStreamFrameKind::CreditReplenish,
+            ]
+        );
+
+        // 2. Watch mode MUST reject browser-sent CipherPayload WITHOUT decryption!
+        let browser_cipher = make_cipher_payload_wire(
+            1,
+            stream_id,
+            CipherDirection::ClientToAgent,
+            1,
+            &[0xCCu8; 32],
+        );
+        ws.send(WsMessage::Binary(browser_cipher.into()))
+            .await
+            .unwrap();
+        let WsMessage::Binary(err_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected Error frame for browser CipherPayload in Watch mode");
+        };
+        assert_eq!(
+            parse_opaque_relay_header(&err_raw).unwrap().kind,
+            SessionStreamFrameKind::Error
+        );
+        assert_eq!(
+            forwarded_kinds.lock().unwrap().len(),
+            2,
+            "browser CipherPayload MUST NEVER be forwarded in Watch/Replay mode"
+        );
+
+        // 3. Plaintext Input/Control frames MUST be rejected by header validation in ALL modes!
+        let plaintext_input = SessionStreamFrame::new(
             SessionStreamFrameKind::Input,
             1,
             stream_id,
@@ -2016,72 +1959,21 @@ mod tests {
         )
         .encode()
         .unwrap();
-        ws.send(WsMessage::Binary(input_frame.into())).await.unwrap();
-        let WsMessage::Binary(err1_raw) = ws.next().await.unwrap().unwrap() else {
-            panic!("expected Error frame for Input in Watch mode");
-        };
-        assert_eq!(
-            SessionStreamFrame::decode(&err1_raw).unwrap().kind,
-            SessionStreamFrameKind::Error
-        );
-
-        let resize_frame = SessionStreamFrame::new(
+        let hdr_in = parse_opaque_relay_header(&plaintext_input).unwrap();
+        assert!(validate_inbound_header_for_mode(BrowserStreamMode::Attach, &hdr_in).is_err());
+        let plaintext_ctrl = SessionStreamFrame::new(
             SessionStreamFrameKind::Control,
             1,
             stream_id,
             1,
-            serde_json::to_vec(&SessionStreamControl::Resize {
-                writer_gen: 1,
-                binding_gen: 1,
-                binding_id: Uuid::new_v4(),
-                resize_seq: 1,
-                cols: 120,
-                rows: 40,
-            })
-            .unwrap(),
+            serde_json::to_vec(&SessionStreamControl::Signal { sig: "KILL".into() }).unwrap(),
         )
         .encode()
         .unwrap();
-        ws.send(WsMessage::Binary(resize_frame.into()))
-            .await
-            .unwrap();
-        let WsMessage::Binary(err2_raw) = ws.next().await.unwrap().unwrap() else {
-            panic!("expected Error frame for Resize in Watch mode");
-        };
-        assert_eq!(
-            SessionStreamFrame::decode(&err2_raw).unwrap().kind,
-            SessionStreamFrameKind::Error
-        );
+        let hdr_ctrl = parse_opaque_relay_header(&plaintext_ctrl).unwrap();
+        assert!(validate_inbound_header_for_mode(BrowserStreamMode::Attach, &hdr_ctrl).is_err());
 
-        let signal_frame = SessionStreamFrame::new(
-            SessionStreamFrameKind::Control,
-            1,
-            stream_id,
-            1,
-            serde_json::to_vec(&SessionStreamControl::Signal {
-                sig: "KILL".into(),
-            })
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        ws.send(WsMessage::Binary(signal_frame.into()))
-            .await
-            .unwrap();
-        let WsMessage::Binary(err3_raw) = ws.next().await.unwrap().unwrap() else {
-            panic!("expected Error frame for Signal in Watch mode");
-        };
-        assert_eq!(
-            SessionStreamFrame::decode(&err3_raw).unwrap().kind,
-            SessionStreamFrameKind::Error
-        );
-        assert_eq!(
-            forwarded.load(Ordering::SeqCst),
-            0,
-            "ZERO write-affecting frames may reach upstream in Watch mode"
-        );
-
-        // 2. Native-session login revocation MUST immediately disconnect with 4403 (`P1 #2`)!
+        // 4. Native-session login revocation MUST immediately disconnect with 4403 (`P1 #2`)!
         auth_valid.store(false, Ordering::SeqCst);
         let _ = core_rev_tx.send(RevocationEvent::NativeSessionRevoked {
             user_id,
@@ -2099,7 +1991,6 @@ mod tests {
             other => panic!("expected Close(4403), got {other:?}"),
         }
 
-        // 3. RAII guard MUST unregister relay, close it, run upstream close hook, and release global budget (`P2 #15`)!
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(close_hook_fired.load(Ordering::SeqCst));
         assert!(bridge.relays_for_session(tenant_id, session_id).is_empty());
@@ -2128,7 +2019,7 @@ mod tests {
         );
         let relay = BoundedStreamRelay::with_lease(Arc::clone(&lease), lease.reserved_bytes());
         drop(lease);
-        relay.try_push_output(0, vec![b'a'; 1024]).unwrap();
+        relay.try_push_opaque_frame(vec![b'a'; 1024]).unwrap();
 
         let guard = bridge.register_guarded_relay(
             stream_id,
@@ -2141,9 +2032,11 @@ mod tests {
             })),
         );
         assert_eq!(bridge.relays_for_session(tid, sid).len(), 1);
-        assert_eq!(bridge.budget().snapshot().reserved_bytes, PER_STREAM_BUFFER_CAP_BYTES);
+        assert_eq!(
+            bridge.budget().snapshot().reserved_bytes,
+            PER_STREAM_BUFFER_CAP_BYTES
+        );
 
-        // Simulate abrupt task cancellation / drop without normal loop exit!
         drop(guard);
         assert!(closed_cb.load(Ordering::SeqCst));
         assert!(relay.is_closed());
@@ -2154,10 +2047,11 @@ mod tests {
         assert_eq!(bridge.budget().snapshot().active_streams, 0);
     }
 
-    /// P1 #11: Agent-to-browser stream delivery MUST enforce `(tenant_id, agent_id)` ownership,
-    /// deliver live `Output` frames into the bounded relay, and tear down on agent stream close.
+    /// Board B #7 + P1 #11: Agent-to-browser delivery MUST enforce `(tenant_id, agent_id)`
+    /// ownership, REJECT plaintext `Output` / `SnapshotBarrier` frames, and forward opaque
+    /// `CipherHandshake` + `CipherPayload` verbatim while closing on `Close`.
     #[test]
-    fn deliver_agent_stream_frame_enforces_agent_ownership_and_bridges_output_and_close() {
+    fn deliver_agent_stream_frame_rejects_plaintext_and_relays_opaque_ciphertext_verbatim() {
         let bridge = WebSessionStreamBridge::production_default();
         let tid = ObjectId::new();
         let agent_ok = ObjectId::new();
@@ -2183,22 +2077,32 @@ mod tests {
             None,
         );
 
-        let raw_output = SessionStreamFrame::output(1, stream_id, 1, 0, b"hello pty\r\n")
+        // Plaintext Output MUST be REJECTED even from the authentic agent!
+        let plaintext_output = SessionStreamFrame::output(1, stream_id, 1, 0, b"secret-plaintext")
             .encode()
             .unwrap();
+        assert!(
+            !bridge.deliver_agent_stream_frame(tid, agent_ok, stream_id, &plaintext_output),
+            "plaintext Output frame MUST NEVER traverse the opaque Control Plane relay"
+        );
+        assert!(relay.try_pop_opaque_outbound_guarded().is_none());
 
-        // Spoofed frame from another agent MUST be rejected!
-        assert!(!bridge.deliver_agent_stream_frame(tid, agent_wrong, stream_id, &raw_output));
-        assert!(relay.try_pop_outbound_frame(1, stream_id).is_none());
+        // Authentic opaque CipherHandshake + CipherPayload MUST be relayed byte-for-byte!
+        let hs_wire = make_cipher_handshake_wire(1, stream_id, "agent");
+        let ct_wire =
+            make_cipher_payload_wire(1, stream_id, CipherDirection::AgentToClient, 1, &[0x5Au8; 40]);
 
-        // Authentic frame from bound agent MUST land in relay and decode verbatim!
-        assert!(bridge.deliver_agent_stream_frame(tid, agent_ok, stream_id, &raw_output));
-        let popped = relay
-            .try_pop_outbound_frame(1, stream_id)
-            .expect("output frame bridged");
-        let (off, bytes) = popped.decode_output().unwrap();
-        assert_eq!(off, 0);
-        assert_eq!(bytes, b"hello pty\r\n");
+        // Wrong agent MUST be rejected!
+        assert!(!bridge.deliver_agent_stream_frame(tid, agent_wrong, stream_id, &ct_wire));
+        assert!(relay.try_pop_opaque_outbound_guarded().is_none());
+
+        assert!(bridge.deliver_agent_stream_frame(tid, agent_ok, stream_id, &hs_wire));
+        assert!(bridge.deliver_agent_stream_frame(tid, agent_ok, stream_id, &ct_wire));
+
+        let (popped_hs, _g1) = relay.try_pop_opaque_outbound_guarded().expect("handshake");
+        assert_eq!(popped_hs, hs_wire);
+        let (popped_ct, _g2) = relay.try_pop_opaque_outbound_guarded().expect("ciphertext");
+        assert_eq!(popped_ct, ct_wire);
 
         // Wrong agent cannot close the stream; bound agent close terminates relay immediately!
         assert!(!bridge.handle_agent_stream_closed(tid, agent_wrong, stream_id));

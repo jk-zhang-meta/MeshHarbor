@@ -13,7 +13,7 @@ pub mod snippet;
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use base64::Engine as _;
@@ -23,7 +23,7 @@ use self::render::{
     FleetHostRunView, FleetJobView, render_job_report, render_progress_rail,
     write_clean_single_host_output,
 };
-use crate::ssh_session::api::{ControlPlaneClient, is_auth_failure};
+use crate::ssh_session::api::{ControlPlaneClient, DEFAULT_SSE_IDLE_TIMEOUT, is_auth_failure};
 use crate::ssh_session::current_cols;
 use crate::ui_kit::frame::TuiFrameWriter;
 use crate::ui_kit::theme::Theme;
@@ -142,6 +142,27 @@ impl AttemptOutputAccumulator {
             .get(&(attempt_id.to_string(), stream.to_string()))
             .map(|(_, b)| b.clone())
             .unwrap_or_default()
+    }
+
+    pub fn last_offset(&self, attempt_id: &str, stream: &str) -> i64 {
+        self.buffers
+            .get(&(attempt_id.to_string(), stream.to_string()))
+            .map(|(off, _)| *off)
+            .unwrap_or(0)
+    }
+
+    /// Last-seen `(stdout_offset, stderr_offset)` per attempt for SSE reconnect resume.
+    pub fn attempt_stream_offsets(&self) -> BTreeMap<String, (i64, i64)> {
+        let mut out: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        for ((aid, stream), (off, _)) in &self.buffers {
+            let entry = out.entry(aid.clone()).or_insert((0, 0));
+            if stream == "stderr" {
+                entry.1 = entry.1.max(*off);
+            } else {
+                entry.0 = entry.0.max(*off);
+            }
+        }
+        out
     }
 }
 
@@ -366,15 +387,74 @@ pub async fn try_cmd_cancel_fleet(job_id: &str, json: bool) -> Result<Option<i32
     Ok(Some(0))
 }
 
+const SNAPSHOT_BACKLOG_IDLE_CUTOFF: Duration = Duration::from_millis(150);
+const SNAPSHOT_BACKLOG_MAX_DRAIN: Duration = Duration::from_secs(5);
+const MAX_CONSECUTIVE_SSE_RECONNECTS: u32 = 12;
+
+fn is_job_detail_terminal(detail: &serde_json::Value) -> bool {
+    let job = detail.get("job").unwrap_or(detail);
+    if job
+        .get("finished_at")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+    {
+        return true;
+    }
+    if let Some(runs) = detail.get("runs").and_then(|v| v.as_array())
+        && !runs.is_empty()
+    {
+        return runs.iter().all(|r| {
+            matches!(
+                r.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                "succeeded" | "failed" | "cancelled" | "timed_out" | "unknown" | "errored"
+            )
+        });
+    }
+    false
+}
+
 /// Consume `/exec/jobs/{job_id}/stream` SSE channel accumulating `OutputChunk.data_b64`
-/// with monotonic offsets and updating live TTY progress rail until `JobFinished`
-/// (Board C P1 #17).
+/// with monotonic offsets and updating live TTY progress rail.
+///
+/// - When `stop_after_initial_if_running == true` (`mh exec show`): drains the initial
+///   `job_snapshot` + stored backlog chunks with a bounded post-event idle cutoff and
+///   returns immediately without blocking for live job termination (Board C P2 #5).
+/// - When `stop_after_initial_if_running == false` (foreground follow): uses the
+///   no-total-timeout SSE client and automatically reconnects on mid-stream drops,
+///   reconciling authoritative job state (`GET /exec/jobs/{job_id}`) and resuming
+///   output seamlessly from last-seen per-attempt `(stdout_offset, stderr_offset)`
+///   without losing or duplicating collected bytes (Board C #11).
 async fn collect_job_with_output_stream(
     cp: &ControlPlaneClient,
     job_id: &str,
     paint_tty_rail: bool,
     cjk_width: CjkWidthMode,
     stop_after_initial_if_running: bool,
+) -> Result<(serde_json::Value, AttemptOutputAccumulator)> {
+    collect_job_with_output_stream_tuned(
+        cp,
+        job_id,
+        paint_tty_rail,
+        cjk_width,
+        stop_after_initial_if_running,
+        DEFAULT_SSE_IDLE_TIMEOUT,
+        SNAPSHOT_BACKLOG_IDLE_CUTOFF,
+        SNAPSHOT_BACKLOG_MAX_DRAIN,
+        Duration::from_millis(250),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_job_with_output_stream_tuned(
+    cp: &ControlPlaneClient,
+    job_id: &str,
+    paint_tty_rail: bool,
+    cjk_width: CjkWidthMode,
+    stop_after_initial_if_running: bool,
+    sse_idle_timeout: Duration,
+    snapshot_idle_cutoff: Duration,
+    snapshot_max_drain: Duration,
+    reconnect_base_delay: Duration,
 ) -> Result<(serde_json::Value, AttemptOutputAccumulator)> {
     let started = Instant::now();
     let theme = Theme::detect_fast();
@@ -386,56 +466,174 @@ async fn collect_job_with_output_stream(
     let mut latest_snapshot: Option<serde_json::Value> = None;
     let mut acc = AttemptOutputAccumulator::default();
     let mut saw_finished = false;
+    let mut consecutive_failures: u32 = 0;
 
-    cp.stream_sse_json(&stream_path, |ev| {
-        match ev.get("event").and_then(|v| v.as_str()) {
-            Some("job_snapshot") => {
-                latest_snapshot = Some(ev.clone());
-                if paint_tty_rail {
-                    let mut view = parse_job_detail_with_output(&ev, &acc);
-                    view.total_elapsed_ms = started.elapsed().as_millis() as u64;
-                    let rail = render_progress_rail(&view, current_cols(), &theme, cjk_width);
-                    prev_rail_lines = rail_writer.paint_inline_block(&rail, prev_rail_lines)?;
-                }
-            }
-            Some("output_chunk") => {
-                acc.ingest_chunk_event(&ev);
-                if paint_tty_rail && let Some(ref snap) = latest_snapshot {
-                    let mut view = parse_job_detail_with_output(snap, &acc);
-                    view.total_elapsed_ms = started.elapsed().as_millis() as u64;
-                    let rail = render_progress_rail(&view, current_cols(), &theme, cjk_width);
-                    prev_rail_lines = rail_writer.paint_inline_block(&rail, prev_rail_lines)?;
-                }
-            }
-            Some("run_status") => {
-                if let Some(ref mut snap) = latest_snapshot {
-                    apply_run_status_update(snap, &ev);
-                    if paint_tty_rail {
-                        let mut view = parse_job_detail_with_output(snap, &acc);
-                        view.total_elapsed_ms = started.elapsed().as_millis() as u64;
-                        let rail = render_progress_rail(&view, current_cols(), &theme, cjk_width);
-                        prev_rail_lines = rail_writer.paint_inline_block(&rail, prev_rail_lines)?;
+    loop {
+        let mut received_any_event_this_attempt = false;
+        let (post_idle, max_drain) = if stop_after_initial_if_running {
+            (Some(snapshot_idle_cutoff), Some(snapshot_max_drain))
+        } else {
+            (None, None)
+        };
+
+        let stream_res = cp
+            .stream_sse_json_with_timeouts(
+                &stream_path,
+                sse_idle_timeout,
+                post_idle,
+                max_drain,
+                |ev| {
+                    received_any_event_this_attempt = true;
+                    match ev.get("event").and_then(|v| v.as_str()) {
+                        Some("job_snapshot") => {
+                            latest_snapshot = Some(ev.clone());
+                            if paint_tty_rail {
+                                let mut view = parse_job_detail_with_output(&ev, &acc);
+                                view.total_elapsed_ms = started.elapsed().as_millis() as u64;
+                                let rail =
+                                    render_progress_rail(&view, current_cols(), &theme, cjk_width);
+                                prev_rail_lines =
+                                    rail_writer.paint_inline_block(&rail, prev_rail_lines)?;
+                            }
+                        }
+                        Some("output_chunk") => {
+                            acc.ingest_chunk_event(&ev);
+                            if paint_tty_rail
+                                && let Some(ref snap) = latest_snapshot
+                            {
+                                let mut view = parse_job_detail_with_output(snap, &acc);
+                                view.total_elapsed_ms = started.elapsed().as_millis() as u64;
+                                let rail =
+                                    render_progress_rail(&view, current_cols(), &theme, cjk_width);
+                                prev_rail_lines =
+                                    rail_writer.paint_inline_block(&rail, prev_rail_lines)?;
+                            }
+                        }
+                        Some("run_status") => {
+                            if let Some(ref mut snap) = latest_snapshot {
+                                apply_run_status_update(snap, &ev);
+                                if paint_tty_rail {
+                                    let mut view = parse_job_detail_with_output(snap, &acc);
+                                    view.total_elapsed_ms = started.elapsed().as_millis() as u64;
+                                    let rail = render_progress_rail(
+                                        &view,
+                                        current_cols(),
+                                        &theme,
+                                        cjk_width,
+                                    );
+                                    prev_rail_lines =
+                                        rail_writer.paint_inline_block(&rail, prev_rail_lines)?;
+                                }
+                            }
+                        }
+                        Some("job_finished") => {
+                            saw_finished = true;
+                            return Ok(false);
+                        }
+                        _ => {}
                     }
+                    Ok(true)
+                },
+            )
+            .await;
+
+        if stop_after_initial_if_running {
+            if let Err(err) = stream_res
+                && is_auth_failure(&err)
+            {
+                return Err(err);
+            }
+            break;
+        }
+
+        if saw_finished {
+            break;
+        }
+
+        if let Err(ref err) = stream_res
+            && is_auth_failure(err)
+        {
+            return Err(anyhow::anyhow!("{err}"));
+        }
+
+        if received_any_event_this_attempt {
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+        }
+
+        // Mid-stream SSE drop before `job_finished`: reconcile authoritative job state
+        // from Control Plane and resume output from last-seen `(stdout_offset, stderr_offset)`.
+        match cp.get_json::<serde_json::Value>(&detail_path).await {
+            Ok(fresh) => {
+                consecutive_failures = 0;
+                let terminal = is_job_detail_terminal(&fresh);
+                latest_snapshot = Some(fresh);
+                let offsets = acc.attempt_stream_offsets();
+                tracing::debug!(
+                    job_id,
+                    terminal,
+                    tracked_attempts = offsets.len(),
+                    "SSE stream dropped mid-job; reconciling state and resuming from last offsets"
+                );
+                if terminal {
+                    // Drain any final stored chunks that landed right as the job finished.
+                    let _ = cp
+                        .stream_sse_json_with_timeouts(
+                            &stream_path,
+                            sse_idle_timeout,
+                            Some(snapshot_idle_cutoff),
+                            Some(snapshot_max_drain),
+                            |ev| {
+                                if ev.get("event").and_then(|v| v.as_str()) == Some("output_chunk") {
+                                    acc.ingest_chunk_event(&ev);
+                                } else if ev.get("event").and_then(|v| v.as_str())
+                                    == Some("job_finished")
+                                {
+                                    return Ok(false);
+                                }
+                                Ok(true)
+                            },
+                        )
+                        .await;
+                    break;
                 }
             }
-            Some("job_finished") => {
-                saw_finished = true;
-                return Ok(false);
+            Err(err) => {
+                if is_auth_failure(&err) {
+                    return Err(err);
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= MAX_CONSECUTIVE_SSE_RECONNECTS {
+                    if let Err(sse_err) = stream_res {
+                        return Err(sse_err);
+                    }
+                    return Err(err);
+                }
             }
-            _ => {}
         }
-        if stop_after_initial_if_running
-            && saw_finished
-        {
-            return Ok(false);
+
+        if consecutive_failures >= MAX_CONSECUTIVE_SSE_RECONNECTS {
+            if let Err(sse_err) = stream_res {
+                return Err(sse_err);
+            }
+            bail!("SSE stream for Fleet Exec job {job_id} disconnected repeatedly before completion");
         }
-        Ok(true)
-    })
-    .await?;
+
+        let backoff = reconnect_base_delay
+            .saturating_mul(1u32.checked_shl(consecutive_failures.min(3)).unwrap_or(8))
+            .min(Duration::from_secs(2));
+        tokio::time::sleep(backoff).await;
+    }
 
     let final_raw = match cp.get_json::<serde_json::Value>(&detail_path).await {
         Ok(fresh) => fresh,
-        Err(_) => latest_snapshot.unwrap_or_else(|| serde_json::json!({})),
+        Err(err) => {
+            if is_auth_failure(&err) {
+                return Err(err);
+            }
+            latest_snapshot.ok_or(err)?
+        }
     };
     Ok((final_raw, acc))
 }
@@ -828,6 +1026,299 @@ mod tests {
         write_clean_single_host_output(&view.runs[0], &mut out, &mut err).unwrap();
         assert_eq!(out, raw_stdout);
         assert_eq!(err, raw_stderr);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exec_show_returns_immediately_after_snapshot_and_backlog_for_running_job() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let job_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let backlog_b64 = base64::engine::general_purpose::STANDARD.encode(b"still-running\n");
+
+        let running_detail = serde_json::json!({
+            "job": {
+                "job_id": job_id,
+                "command_display": "sleep 600",
+                "target_selector": "box-1",
+                "finished_at": null,
+            },
+            "runs": [{
+                "run_id": run_id,
+                "agent_id": "0123456789abcdef01234567",
+                "agent_name": "box-1",
+                "active_attempt_id": attempt_id,
+                "status": "running",
+            }],
+            "attempts": [{
+                "attempt_id": attempt_id,
+                "run_id": run_id,
+                "process_outcome": "running",
+            }],
+        });
+        let detail_clone = running_detail.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/stream") {
+                    let snap_frame = serde_json::json!({
+                        "event": "job_snapshot",
+                        "job": detail_clone["job"],
+                        "runs": detail_clone["runs"],
+                        "attempts": detail_clone["attempts"],
+                    });
+                    let chunk_frame = serde_json::json!({
+                        "event": "output_chunk",
+                        "job_id": job_id,
+                        "run_id": run_id,
+                        "attempt_id": attempt_id,
+                        "stream": "stdout",
+                        "stream_offset": 0,
+                        "data_b64": backlog_b64,
+                    });
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+                    let payload = format!("data: {snap_frame}\n\ndata: {chunk_frame}\n\n");
+                    let _ = s.write_all(header.as_bytes()).await;
+                    let _ = s.write_all(payload.as_bytes()).await;
+                    // Intentionally keep the live SSE stream open for 30s (never finishing!).
+                    tokio::spawn(async move {
+                        let _keep = s;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    });
+                } else {
+                    let body = detail_clone.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cp = ControlPlaneClient::new(
+            format!("http://127.0.0.1:{port}"),
+            "0123456789abcdef01234567",
+            "tok",
+        )
+        .unwrap();
+
+        let (raw, acc) = tokio::time::timeout(
+            Duration::from_secs(2),
+            collect_job_with_output_stream_tuned(
+                &cp,
+                &job_id.to_string(),
+                false,
+                CjkWidthMode::Narrow,
+                true,
+                Duration::from_secs(5),
+                Duration::from_millis(80),
+                Duration::from_secs(1),
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("mh exec show MUST return immediately for an in-progress job")
+        .unwrap();
+
+        let view = parse_job_detail_with_output(&raw, &acc);
+        assert_eq!(view.runs.len(), 1);
+        assert_eq!(view.runs[0].status, "running");
+        assert_eq!(view.runs[0].stdout_bytes, b"still-running\n");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn exec_follow_recovers_mid_stream_drop_preserving_offsets_without_loss() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let job_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+
+        let running_detail = serde_json::json!({
+            "job": {
+                "job_id": job_id,
+                "command_display": "long-job",
+                "target_selector": "box-1",
+                "finished_at": null,
+            },
+            "runs": [{
+                "run_id": run_id,
+                "agent_id": "0123456789abcdef01234567",
+                "agent_name": "box-1",
+                "active_attempt_id": attempt_id,
+                "status": "running",
+            }],
+            "attempts": [{
+                "attempt_id": attempt_id,
+                "run_id": run_id,
+                "process_outcome": "running",
+            }],
+        });
+        let finished_detail = serde_json::json!({
+            "job": {
+                "job_id": job_id,
+                "command_display": "long-job",
+                "target_selector": "box-1",
+                "finished_at": "2026-12-29T16:00:00Z",
+            },
+            "runs": [{
+                "run_id": run_id,
+                "agent_id": "0123456789abcdef01234567",
+                "agent_name": "box-1",
+                "active_attempt_id": attempt_id,
+                "status": "succeeded",
+            }],
+            "attempts": [{
+                "attempt_id": attempt_id,
+                "run_id": run_id,
+                "process_outcome": "exited",
+                "exit_code": 0,
+            }],
+        });
+
+        let stream_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_hits_srv = std::sync::Arc::clone(&stream_hits);
+
+        let srv = tokio::spawn(async move {
+            let mut detail_calls = 0usize;
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/stream") {
+                    let hit = stream_hits_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    if hit == 1 {
+                        // Connection 1 sends part 1 of stdout/stderr then drops mid-job!
+                        let snap = serde_json::json!({
+                            "event": "job_snapshot",
+                            "job": running_detail["job"],
+                            "runs": running_detail["runs"],
+                            "attempts": running_detail["attempts"],
+                        });
+                        let out1 = serde_json::json!({
+                            "event": "output_chunk",
+                            "attempt_id": attempt_id,
+                            "stream": "stdout",
+                            "stream_offset": 0,
+                            "data_b64": b64(b"part1\n"),
+                        });
+                        let err1 = serde_json::json!({
+                            "event": "output_chunk",
+                            "attempt_id": attempt_id,
+                            "stream": "stderr",
+                            "stream_offset": 0,
+                            "data_b64": b64(b"err1\n"),
+                        });
+                        let body = format!("data: {snap}\n\ndata: {out1}\n\ndata: {err1}\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        // Connection 2 replays offset 0 + streams new tail chunks + job_finished!
+                        let snap = serde_json::json!({
+                            "event": "job_snapshot",
+                            "job": finished_detail["job"],
+                            "runs": finished_detail["runs"],
+                            "attempts": finished_detail["attempts"],
+                        });
+                        let out1 = serde_json::json!({
+                            "event": "output_chunk",
+                            "attempt_id": attempt_id,
+                            "stream": "stdout",
+                            "stream_offset": 0,
+                            "data_b64": b64(b"part1\n"),
+                        });
+                        let out2 = serde_json::json!({
+                            "event": "output_chunk",
+                            "attempt_id": attempt_id,
+                            "stream": "stdout",
+                            "stream_offset": 6,
+                            "data_b64": b64(b"part2\n"),
+                        });
+                        let err2 = serde_json::json!({
+                            "event": "output_chunk",
+                            "attempt_id": attempt_id,
+                            "stream": "stderr",
+                            "stream_offset": 5,
+                            "data_b64": b64(b"err2\n"),
+                        });
+                        let done = serde_json::json!({
+                            "event": "job_finished",
+                            "job_id": job_id,
+                        });
+                        let body = format!(
+                            "data: {snap}\n\ndata: {out1}\n\ndata: {out2}\n\ndata: {err2}\n\ndata: {done}\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                } else {
+                    detail_calls += 1;
+                    let body = if detail_calls == 1 {
+                        running_detail.to_string()
+                    } else {
+                        finished_detail.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cp = ControlPlaneClient::new(
+            format!("http://127.0.0.1:{port}"),
+            "0123456789abcdef01234567",
+            "tok",
+        )
+        .unwrap();
+
+        let (raw, acc) = collect_job_with_output_stream_tuned(
+            &cp,
+            &job_id.to_string(),
+            false,
+            CjkWidthMode::Narrow,
+            false,
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+            Duration::from_secs(1),
+            Duration::from_millis(15),
+        )
+        .await
+        .expect("mid-stream SSE drop must recover cleanly without aborting remote job");
+
+        assert_eq!(stream_hits.load(std::sync::atomic::Ordering::Acquire), 2);
+        let view = parse_job_detail_with_output(&raw, &acc);
+        assert_eq!(view.runs[0].status, "succeeded");
+        assert_eq!(view.runs[0].stdout_bytes, b"part1\npart2\n");
+        assert_eq!(view.runs[0].stderr_bytes, b"err1\nerr2\n");
+        assert_eq!(
+            acc.last_offset(&attempt_id.to_string(), "stdout"),
+            12
+        );
+        assert_eq!(
+            acc.last_offset(&attempt_id.to_string(), "stderr"),
+            10
+        );
         srv.await.unwrap();
     }
 }

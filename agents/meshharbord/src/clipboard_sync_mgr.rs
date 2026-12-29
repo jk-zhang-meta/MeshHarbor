@@ -177,6 +177,11 @@ struct SyncInner {
     direct_secret: Option<String>,
     advertised_addr_override: Option<SocketAddr>,
     outbound_sources: HashMap<String, OutboundClipboardSource>,
+    /// Items whose initial auto-fetch failed while sender relay upload was still in flight;
+    /// auto-resumed upon receiving the sender's `transport = "relay_ready"` notification (`Board B P2 #1`).
+    pending_relay_items: HashMap<String, u64>,
+    /// Active waiters currently inside relay backoff retry loop, woken immediately on `"relay_ready"`.
+    relay_ready_waiters: HashMap<String, Arc<tokio::sync::Notify>>,
 }
 
 pub struct ClipboardSyncManager {
@@ -190,6 +195,9 @@ pub struct ClipboardSyncManager {
     /// Serializes ALL OS clipboard reads/writes and loop-guard stamp updates so
     /// observer ticks never race remote writes or stamp failed writes.
     os_clipboard_lock: tokio::sync::Mutex<()>,
+    /// Shared logout/commit fence lock serializing `clear_on_logout` against outbound
+    /// source publication and staged Downloads commits (`Board B #4`).
+    logout_commit_lock: tokio::sync::Mutex<()>,
     /// Cancellable desktop monitor lifecycle.
     monitor_cancel_tx: watch::Sender<bool>,
     monitor_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -238,8 +246,11 @@ impl ClipboardSyncManager {
                 direct_secret: None,
                 advertised_addr_override: None,
                 outbound_sources: HashMap::new(),
+                pending_relay_items: HashMap::new(),
+                relay_ready_waiters: HashMap::new(),
             }),
             os_clipboard_lock: tokio::sync::Mutex::new(()),
+            logout_commit_lock: tokio::sync::Mutex::new(()),
             monitor_cancel_tx,
             monitor_task: tokio::sync::Mutex::new(None),
             account_generation: AtomicU64::new(1),
@@ -426,13 +437,19 @@ impl ClipboardSyncManager {
                 tracing::warn!("clipboard-sync: monitor task did not exit within 3s during logout");
             }
         }
+        let _commit_guard = self.logout_commit_lock.lock().await;
         let _os_guard = self.os_clipboard_lock.lock().await;
-        {
+        let waiters: Vec<Arc<tokio::sync::Notify>> = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.ring.clear_on_logout();
             g.outbound_sources.clear();
+            g.pending_relay_items.clear();
             g.last_seen_sha = None;
             g.last_seen_files_fp = None;
+            g.relay_ready_waiters.drain().map(|(_, n)| n).collect()
+        };
+        for n in waiters {
+            n.notify_waiters();
         }
         let _ = std::fs::remove_dir_all(&self.cache_dir);
     }
@@ -656,6 +673,12 @@ impl ClipboardSyncManager {
         req: ClipboardPushRequest,
         cfg: &ClipboardSyncConfig,
     ) -> Result<ClipboardItem, ClipboardMgrError> {
+        let start_gen = self.current_generation();
+        if !self.is_generation_current(start_gen) {
+            return Err(ClipboardMgrError::Validation(
+                "clipboard sync stopped during logout".into(),
+            ));
+        }
         let cap = match req.kind {
             ClipboardItemKind::ImagePng => cfg.max_bytes.min(CLIPBOARD_IMAGE_MAX_BYTES),
             ClipboardItemKind::Text => cfg.max_bytes.min(CLIPBOARD_INLINE_RELAY_MAX_BYTES),
@@ -685,49 +708,6 @@ impl ClipboardSyncManager {
         let item_id = new_uuid_v4();
         let is_large_p2p_image =
             req.kind == ClipboardItemKind::ImagePng && raw.len() > CLIPBOARD_INLINE_RELAY_MAX_BYTES;
-        let transfer_source = if is_large_p2p_image {
-            let token = random_hex_token();
-            let expires_at_ms = now.saturating_add(OUTBOUND_LEASE_TTL_MS);
-            let overlay_addr = self.advertised_direct_addr().map(|a| a.to_string());
-            let ext = match image_mime.as_deref() {
-                Some("image/jpeg") => "jpg",
-                Some("image/webp") => "webp",
-                Some("image/gif") => "gif",
-                Some("image/bmp") => "bmp",
-                _ => "png",
-            };
-            let desc = ClipboardFileDescriptor {
-                name: format!("clipboard-image.{ext}"),
-                size_bytes: raw.len() as u64,
-                sha256: sha256.clone(),
-                mime: image_mime.clone(),
-                relative_path: None,
-            };
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.outbound_sources.retain(|_, s| s.expires_at_ms > now);
-            g.outbound_sources.insert(
-                item_id.clone(),
-                OutboundClipboardSource {
-                    files: vec![OutboundFileEntry {
-                        descriptor: desc,
-                        data: OutboundDataSource::Memory(Arc::new(raw.clone())),
-                    }],
-                    fetch_token: token.clone(),
-                    expires_at_ms,
-                },
-            );
-            let relay_configured = !self.server_url.is_empty() && !self.agent_token.is_empty();
-            Some(ClipboardTransferSource {
-                source_overlay_addr: overlay_addr,
-                fetch_token: Some(token),
-                expires_at_ms: Some(expires_at_ms),
-                relay_blob_id: relay_configured.then(|| item_id.clone()),
-            })
-        } else {
-            None
-        };
-
-        let start_gen = self.current_generation();
         let inline_history_b64 = match req.kind {
             ClipboardItemKind::Text if raw.len() <= INLINE_HISTORY_TEXT_MAX_BYTES => {
                 Some(req.content_b64.trim().to_string())
@@ -738,34 +718,80 @@ impl ClipboardSyncManager {
             _ => None,
         };
 
-        let item = ClipboardItem {
-            id: item_id.clone(),
-            source_device_id: self.device_id.clone(),
-            source_device_name: self.device_name.clone(),
-            kind: req.kind,
-            preview,
-            size_bytes: raw.len(),
-            sha256: sha256.clone(),
-            created_at_ms: now,
-            image_mime: image_mime.clone(),
-            content_b64: inline_history_b64,
-            thumbnail_b64: None,
-            files: Vec::new(),
-            transfer_source: transfer_source.clone(),
-            fetch_state: Some("ready".to_string()),
-            transport: Some(if is_large_p2p_image { "p2p" } else { "local" }.to_string()),
-            local_paths: Vec::new(),
-        };
-
-        {
+        let (item, transfer_source) = {
+            let _commit_guard = self.logout_commit_lock.lock().await;
+            let overlay_addr = if is_large_p2p_image {
+                self.advertised_direct_addr().map(|a| a.to_string())
+            } else {
+                None
+            };
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !self.is_generation_current(start_gen) {
                 return Err(ClipboardMgrError::Validation(
                     "clipboard sync stopped during logout".into(),
                 ));
             }
+            let transfer_source = if is_large_p2p_image {
+                let token = random_hex_token();
+                let expires_at_ms = now.saturating_add(OUTBOUND_LEASE_TTL_MS);
+                let ext = match image_mime.as_deref() {
+                    Some("image/jpeg") => "jpg",
+                    Some("image/webp") => "webp",
+                    Some("image/gif") => "gif",
+                    Some("image/bmp") => "bmp",
+                    _ => "png",
+                };
+                let desc = ClipboardFileDescriptor {
+                    name: format!("clipboard-image.{ext}"),
+                    size_bytes: raw.len() as u64,
+                    sha256: sha256.clone(),
+                    mime: image_mime.clone(),
+                    relative_path: None,
+                };
+                g.outbound_sources.retain(|_, s| s.expires_at_ms > now);
+                g.outbound_sources.insert(
+                    item_id.clone(),
+                    OutboundClipboardSource {
+                        files: vec![OutboundFileEntry {
+                            descriptor: desc,
+                            data: OutboundDataSource::Memory(Arc::new(raw.clone())),
+                        }],
+                        fetch_token: token.clone(),
+                        expires_at_ms,
+                    },
+                );
+                let relay_configured = !self.server_url.is_empty() && !self.agent_token.is_empty();
+                Some(ClipboardTransferSource {
+                    source_overlay_addr: overlay_addr,
+                    fetch_token: Some(token),
+                    expires_at_ms: Some(expires_at_ms),
+                    relay_blob_id: relay_configured.then(|| item_id.clone()),
+                })
+            } else {
+                None
+            };
+
+            let item = ClipboardItem {
+                id: item_id.clone(),
+                source_device_id: self.device_id.clone(),
+                source_device_name: self.device_name.clone(),
+                kind: req.kind,
+                preview,
+                size_bytes: raw.len(),
+                sha256: sha256.clone(),
+                created_at_ms: now,
+                image_mime: image_mime.clone(),
+                content_b64: inline_history_b64,
+                thumbnail_b64: None,
+                files: Vec::new(),
+                transfer_source: transfer_source.clone(),
+                fetch_state: Some("ready".to_string()),
+                transport: Some(if is_large_p2p_image { "p2p" } else { "local" }.to_string()),
+                local_paths: Vec::new(),
+            };
             g.ring.record(item.clone(), raw.clone());
-        }
+            (item, transfer_source)
+        };
 
         if !self.server_url.is_empty() && !self.agent_token.is_empty() {
             let has_p2p = transfer_source
@@ -803,12 +829,12 @@ impl ClipboardSyncManager {
                     req.content_b64
                 },
                 size_bytes: item.size_bytes,
-                sha256,
+                sha256: sha256.clone(),
                 created_at_ms: now,
-                image_mime,
+                image_mime: image_mime.clone(),
                 thumbnail_b64: None,
                 files: Vec::new(),
-                transfer_source,
+                transfer_source: transfer_source.clone(),
                 transport: Some(
                     if is_large_p2p_image {
                         if has_p2p { "p2p" } else { "relay" }
@@ -823,9 +849,27 @@ impl ClipboardSyncManager {
                 let server = self.server_url.clone();
                 let token = self.agent_token.clone();
                 let id_c = item.id.clone();
+                let ready_env = ClipboardSyncEnvelope {
+                    id: item.id.clone(),
+                    source_device_id: self.device_id.clone(),
+                    source_device_name: self.device_name.clone(),
+                    kind: req.kind,
+                    content_b64: String::new(),
+                    size_bytes: item.size_bytes,
+                    sha256,
+                    created_at_ms: now,
+                    image_mime,
+                    thumbnail_b64: None,
+                    files: Vec::new(),
+                    transfer_source: transfer_source.map(|mut ts| {
+                        ts.source_overlay_addr = None;
+                        ts
+                    }),
+                    transport: Some("relay_ready".to_string()),
+                };
                 let mut cancel_rx = self.transfer_cancel_tx.subscribe();
                 tokio::spawn(async move {
-                    let _ = upload_relay_blob_from_source(
+                    if upload_relay_blob_from_source(
                         &server,
                         &token,
                         &id_c,
@@ -834,7 +878,12 @@ impl ClipboardSyncManager {
                         start_gen,
                         &mut cancel_rx,
                     )
-                    .await;
+                    .await
+                    .is_ok()
+                        && *cancel_rx.borrow() == start_gen
+                    {
+                        post_envelope_best_effort(&server, &token, &ready_env).await;
+                    }
                 });
             }
         }
@@ -846,6 +895,12 @@ impl ClipboardSyncManager {
         &self,
         req: ClipboardPushRequest,
     ) -> Result<ClipboardItem, ClipboardMgrError> {
+        let start_gen = self.current_generation();
+        if !self.is_generation_current(start_gen) {
+            return Err(ClipboardMgrError::Validation(
+                "clipboard sync stopped during logout".into(),
+            ));
+        }
         let now = now_unix_ms();
         let mut outbound_entries: Vec<OutboundFileEntry> = Vec::new();
         let mut local_paths: Vec<String> = Vec::new();
@@ -931,7 +986,6 @@ impl ClipboardSyncManager {
             }
         }
 
-        let start_gen = self.current_generation();
         let item_id = new_uuid_v4();
         let fetch_token = random_hex_token();
         let expires_at_ms = now.saturating_add(OUTBOUND_LEASE_TTL_MS);
@@ -984,6 +1038,7 @@ impl ClipboardSyncManager {
         };
 
         {
+            let _commit_guard = self.logout_commit_lock.lock().await;
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !self.is_generation_current(start_gen) {
                 let _ = std::fs::remove_dir_all(self.cache_dir.join(sanitize_cache_segment(&item_id)));
@@ -1038,25 +1093,44 @@ impl ClipboardSyncManager {
                 kind: ClipboardItemKind::Files,
                 content_b64: String::new(),
                 size_bytes: validated_total as usize,
-                sha256: manifest_sha,
+                sha256: manifest_sha.clone(),
                 created_at_ms: now,
                 image_mime: None,
                 thumbnail_b64: None,
-                files: descriptors,
-                transfer_source: Some(transfer_source),
+                files: descriptors.clone(),
+                transfer_source: Some(transfer_source.clone()),
                 transport: Some(if has_p2p { "p2p" } else { "relay" }.to_string()),
             };
             self.broadcast_envelope_best_effort(&envelope).await?;
 
             // Bounded streaming chunked relay fallback upload across the FULL supported
             // <= 512 MiB file range (2 MiB chunks, zero full-file RAM buffering, cancelled
-            // immediately on logout) so advertised `relay_blob_id` works for > 20 MiB copies (`P2 #8`, `P2 #9`).
+            // immediately on logout). On completion, broadcast lightweight `transport = "relay_ready"`
+            // so receivers whose initial P2P/retry window timed out auto-resume (`Board B P2 #1`).
             if !sync_upload_before_broadcast {
                 let server = self.server_url.clone();
                 let token = self.agent_token.clone();
                 let id_c = item.id.clone();
+                let mut ready_source = transfer_source;
+                ready_source.source_overlay_addr = None;
+                let ready_env = ClipboardSyncEnvelope {
+                    id: item.id.clone(),
+                    source_device_id: self.device_id.clone(),
+                    source_device_name: self.device_name.clone(),
+                    kind: ClipboardItemKind::Files,
+                    content_b64: String::new(),
+                    size_bytes: validated_total as usize,
+                    sha256: manifest_sha,
+                    created_at_ms: now,
+                    image_mime: None,
+                    thumbnail_b64: None,
+                    files: descriptors,
+                    transfer_source: Some(ready_source),
+                    transport: Some("relay_ready".to_string()),
+                };
                 let mut cancel_rx = self.transfer_cancel_tx.subscribe();
                 tokio::spawn(async move {
+                    let mut all_ok = true;
                     for (idx, entry) in outbound_entries.into_iter().enumerate() {
                         if upload_relay_blob_from_source(
                             &server,
@@ -1070,8 +1144,12 @@ impl ClipboardSyncManager {
                         .await
                         .is_err()
                         {
+                            all_ok = false;
                             break;
                         }
+                    }
+                    if all_ok && *cancel_rx.borrow() == start_gen {
+                        post_envelope_best_effort(&server, &token, &ready_env).await;
                     }
                 });
             }
@@ -1084,34 +1162,32 @@ impl ClipboardSyncManager {
         &self,
         envelope: &ClipboardSyncEnvelope,
     ) -> Result<(), ClipboardMgrError> {
-        let url = format!("{}/api/account/clipboard/push", self.server_url);
-        let client = meshharbor_node_core::http_client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|e| {
-                ClipboardMgrError::OsClipboardUnavailable(format!(
-                    "build clipboard relay http client: {e}"
-                ))
-            })?;
-        match client
-            .post(&url)
-            .bearer_auth(&self.agent_token)
-            .json(envelope)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {}
-            Ok(resp) => {
-                tracing::warn!(
-                    status = resp.status().as_u16(),
-                    "clipboard-sync: central relay rejected push"
-                );
-            }
-            Err(e) => {
-                tracing::debug!(%e, "clipboard-sync: central relay unreachable (kept in local ring)");
-            }
-        }
+        post_envelope_best_effort(&self.server_url, &self.agent_token, envelope).await;
         Ok(())
+    }
+
+    fn notify_relay_ready_waiter(&self, item_id: &str) {
+        let waiter = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.relay_ready_waiters.get(item_id).cloned()
+        };
+        if let Some(n) = waiter {
+            n.notify_waiters();
+        }
+    }
+
+    fn register_relay_ready_waiter(&self, item_id: &str) -> Arc<tokio::sync::Notify> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            g.relay_ready_waiters
+                .entry(item_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Notify::new())),
+        )
+    }
+
+    fn unregister_relay_ready_waiter(&self, item_id: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.relay_ready_waiters.remove(item_id);
     }
 
     /// Receive an incoming encrypted Universal Clipboard sync broadcast from another own device.
@@ -1286,8 +1362,26 @@ impl ClipboardSyncManager {
             )));
         }
 
-        let should_auto_fetch =
-            total_bytes <= cfg.auto_fetch_max_bytes && env.transfer_source.is_some();
+        let is_relay_ready = env.transport.as_deref() == Some("relay_ready");
+        if is_relay_ready {
+            self.notify_relay_ready_waiter(&env.id);
+            let already_ready = {
+                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.ring
+                    .get_payload(&env.id)
+                    .is_some_and(|(it, _)| it.fetch_state.as_deref() == Some("ready"))
+            };
+            if already_ready {
+                return Ok(None);
+            }
+        }
+
+        let was_pending_relay = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending_relay_items.get(&env.id).copied() == Some(start_gen)
+        };
+        let should_auto_fetch = (total_bytes <= cfg.auto_fetch_max_bytes || (is_relay_ready && was_pending_relay))
+            && env.transfer_source.is_some();
 
         if !should_auto_fetch {
             let item = ClipboardItem {
@@ -1323,6 +1417,10 @@ impl ClipboardSyncManager {
             .await
         {
             Ok((paths, transport)) => {
+                {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.pending_relay_items.remove(&env.id);
+                }
                 let local_paths: Vec<String> = paths
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
@@ -1382,9 +1480,9 @@ impl ClipboardSyncManager {
                 if !self.is_generation_current(start_gen) {
                     return Ok(None);
                 }
-                tracing::warn!(error = %e, item_id = %env.id, "clipboard-sync: auto-fetch failed; keeping card available for manual retry");
+                tracing::warn!(error = %e, item_id = %env.id, "clipboard-sync: auto-fetch failed; tracking for relay_ready auto-resume");
                 let item = ClipboardItem {
-                    id: env.id,
+                    id: env.id.clone(),
                     source_device_id: env.source_device_id,
                     source_device_name: env.source_device_name,
                     kind: ClipboardItemKind::Files,
@@ -1404,6 +1502,9 @@ impl ClipboardSyncManager {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if !self.is_generation_current(start_gen) {
                     return Ok(None);
+                }
+                if !is_relay_ready {
+                    g.pending_relay_items.insert(env.id, start_gen);
                 }
                 g.ring.record(item.clone(), Vec::new());
                 Ok(Some(item))
@@ -1440,8 +1541,27 @@ impl ClipboardSyncManager {
             relative_path: None,
         };
 
-        let should_auto_fetch =
-            (env.size_bytes as u64) <= cfg.auto_fetch_max_bytes && env.transfer_source.is_some();
+        let is_relay_ready = env.transport.as_deref() == Some("relay_ready");
+        if is_relay_ready {
+            self.notify_relay_ready_waiter(&env.id);
+            let already_ready = {
+                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.ring
+                    .get_payload(&env.id)
+                    .is_some_and(|(it, _)| it.fetch_state.as_deref() == Some("ready"))
+            };
+            if already_ready {
+                return Ok(None);
+            }
+        }
+
+        let was_pending_relay = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending_relay_items.get(&env.id).copied() == Some(start_gen)
+        };
+        let should_auto_fetch = ((env.size_bytes as u64) <= cfg.auto_fetch_max_bytes
+            || (is_relay_ready && was_pending_relay))
+            && env.transfer_source.is_some();
         if should_auto_fetch {
             let src = env.transfer_source.as_ref().unwrap();
             if let Ok((paths, transport)) = self
@@ -1450,6 +1570,10 @@ impl ClipboardSyncManager {
                 && let Some(path) = paths.first()
                 && let Ok(raw) = tokio::fs::read(path).await
             {
+                {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.pending_relay_items.remove(&env.id);
+                }
                 let preview = build_preview(ClipboardItemKind::ImagePng, &raw);
                 let item = ClipboardItem {
                     id: env.id,
@@ -1507,7 +1631,7 @@ impl ClipboardSyncManager {
         }
 
         let item = ClipboardItem {
-            id: env.id,
+            id: env.id.clone(),
             source_device_id: env.source_device_id,
             source_device_name: env.source_device_name,
             kind: ClipboardItemKind::ImagePng,
@@ -1530,6 +1654,9 @@ impl ClipboardSyncManager {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_generation_current(start_gen) {
             return Ok(None);
+        }
+        if should_auto_fetch && !is_relay_ready {
+            g.pending_relay_items.insert(env.id, start_gen);
         }
         g.ring.record(item.clone(), Vec::new());
         Ok(Some(item))
@@ -1653,16 +1780,18 @@ impl ClipboardSyncManager {
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(item_id);
+                let ready_notify = self.register_relay_ready_waiter(item_id);
                 let relay_res = tokio::select! {
                     biased;
                     _ = wait_for_generation_change(&mut cancel_rx, expected_gen) => {
+                        self.unregister_relay_ready_waiter(item_id);
                         let _ = tokio::fs::remove_file(&part_path).await;
                         let _ = tokio::fs::remove_dir_all(&item_dir).await;
                         return Err(ClipboardMgrError::Validation(
                             "clipboard transfer cancelled by logout".into(),
                         ));
                     }
-                    res = pull_file_relay_fallback(
+                    res = pull_file_relay_fallback_notified(
                         &self.server_url,
                         &self.agent_token,
                         blob_id,
@@ -1670,8 +1799,10 @@ impl ClipboardSyncManager {
                         desc.size_bytes,
                         &desc.sha256,
                         &part_path,
+                        Some(ready_notify),
                     ) => res,
                 };
+                self.unregister_relay_ready_waiter(item_id);
                 if let Err(e) = relay_res {
                     let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(e);
@@ -1772,12 +1903,8 @@ impl ClipboardSyncManager {
             }
 
             let saved_paths = if req.save_to_downloads {
-                if !self.is_generation_current(start_gen) {
-                    return Err(ClipboardMgrError::Validation(
-                        "clipboard apply cancelled by logout".into(),
-                    ));
-                }
-                copy_files_to_downloads(&meta.local_paths)?
+                self.save_files_to_downloads_fenced(&meta.local_paths, start_gen, None)
+                    .await?
             } else {
                 Vec::new()
             };
@@ -2421,8 +2548,10 @@ async fn upload_relay_blob_from_source(
 
 /// Download a file from the Central Relay chunked blob fallback endpoint, retrying bounded
 /// transient `404`/`425`/`503` responses while the sender's chunked upload is still in flight
-/// (`P2 #8`), cleaning up `dest_part` on failure, and verifying exact byte count and SHA-256.
-async fn pull_file_relay_fallback(
+/// (`P2 #8`), waking immediately on explicit `"relay_ready"` notification (`Board B P2 #1`),
+/// cleaning up `dest_part` on failure, and verifying exact byte count and SHA-256.
+#[allow(clippy::too_many_arguments)]
+async fn pull_file_relay_fallback_notified(
     server_url: &str,
     agent_token: &str,
     item_id: &str,
@@ -2430,8 +2559,9 @@ async fn pull_file_relay_fallback(
     expected_size: u64,
     expected_sha256: &str,
     dest_part: &Path,
+    relay_ready_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<(), ClipboardMgrError> {
-    pull_file_relay_fallback_with_retry_delays(
+    pull_file_relay_fallback_with_retry_delays_notified(
         server_url,
         agent_token,
         item_id,
@@ -2440,6 +2570,7 @@ async fn pull_file_relay_fallback(
         expected_sha256,
         dest_part,
         RELAY_FALLBACK_RETRY_DELAYS_MS,
+        relay_ready_notify,
     )
     .await
 }
@@ -2449,6 +2580,7 @@ async fn fetch_relay_chunk_with_retries(
     url: &str,
     agent_token: &str,
     retry_delays_ms: &[u64],
+    relay_ready_notify: Option<&tokio::sync::Notify>,
 ) -> Result<reqwest::Response, ClipboardMgrError> {
     let mut attempt = 0usize;
     loop {
@@ -2466,7 +2598,15 @@ async fn fetch_relay_chunk_with_retries(
         }
         let retryable = matches!(status.as_u16(), 404 | 425 | 503);
         if retryable && attempt < retry_delays_ms.len() {
-            tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+            let sleep_fut = tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt]));
+            if let Some(notify) = relay_ready_notify {
+                tokio::select! {
+                    _ = sleep_fut => {}
+                    _ = notify.notified() => {}
+                }
+            } else {
+                sleep_fut.await;
+            }
             attempt += 1;
             continue;
         }
@@ -2477,6 +2617,7 @@ async fn fetch_relay_chunk_with_retries(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn pull_file_relay_fallback_with_retry_delays(
     server_url: &str,
@@ -2487,6 +2628,32 @@ async fn pull_file_relay_fallback_with_retry_delays(
     expected_sha256: &str,
     dest_part: &Path,
     retry_delays_ms: &[u64],
+) -> Result<(), ClipboardMgrError> {
+    pull_file_relay_fallback_with_retry_delays_notified(
+        server_url,
+        agent_token,
+        item_id,
+        file_index,
+        expected_size,
+        expected_sha256,
+        dest_part,
+        retry_delays_ms,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_file_relay_fallback_with_retry_delays_notified(
+    server_url: &str,
+    agent_token: &str,
+    item_id: &str,
+    file_index: u32,
+    expected_size: u64,
+    expected_sha256: &str,
+    dest_part: &Path,
+    retry_delays_ms: &[u64],
+    relay_ready_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<(), ClipboardMgrError> {
     let client = meshharbor_node_core::http_client::builder()
         .timeout(Duration::from_secs(60))
@@ -2505,9 +2672,14 @@ async fn pull_file_relay_fallback_with_retry_delays(
         let first_url = format!(
             "{server_url}/api/account/clipboard/blobs/{item_id}/{file_index}?chunk_index=0"
         );
-        let resp0 =
-            fetch_relay_chunk_with_retries(&client, &first_url, agent_token, retry_delays_ms)
-                .await?;
+        let resp0 = fetch_relay_chunk_with_retries(
+            &client,
+            &first_url,
+            agent_token,
+            retry_delays_ms,
+            relay_ready_notify.as_deref(),
+        )
+        .await?;
         let total_chunks: usize = resp0
             .headers()
             .get("x-meshharbor-total-chunks")
@@ -2529,9 +2701,14 @@ async fn pull_file_relay_fallback_with_retry_delays(
             let url = format!(
                 "{server_url}/api/account/clipboard/blobs/{item_id}/{file_index}?chunk_index={chunk_idx}"
             );
-            let resp =
-                fetch_relay_chunk_with_retries(&client, &url, agent_token, retry_delays_ms)
-                    .await?;
+            let resp = fetch_relay_chunk_with_retries(
+                &client,
+                &url,
+                agent_token,
+                retry_delays_ms,
+                relay_ready_notify.as_deref(),
+            )
+            .await?;
             let bytes = resp.bytes().await.map_err(|e| {
                 ClipboardMgrError::OsClipboardUnavailable(format!("relay chunk read: {e}"))
             })?;
@@ -2665,51 +2842,135 @@ fn compute_paths_quick_fingerprint(paths: &[PathBuf]) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
-fn copy_files_to_downloads(local_paths: &[String]) -> Result<Vec<String>, ClipboardMgrError> {
-    let dl_dir = directories::UserDirs::new()
-        .and_then(|u| u.download_dir().map(Path::to_path_buf))
-        .unwrap_or_else(|| std::env::temp_dir().join("MeshHarborDownloads"));
-    std::fs::create_dir_all(&dl_dir).map_err(|e| {
-        ClipboardMgrError::Persistence(format!("create Downloads directory: {e}"))
-    })?;
-    let mut saved = Vec::with_capacity(local_paths.len());
-    for (idx, src_str) in local_paths.iter().enumerate() {
-        let src = Path::new(src_str);
-        if !src.is_file() {
-            continue;
+async fn post_envelope_best_effort(
+    server_url: &str,
+    agent_token: &str,
+    envelope: &ClipboardSyncEnvelope,
+) {
+    if server_url.is_empty() || agent_token.is_empty() {
+        return;
+    }
+    let url = format!("{server_url}/api/account/clipboard/push");
+    let Ok(client) = meshharbor_node_core::http_client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+    else {
+        return;
+    };
+    match client
+        .post(&url)
+        .bearer_auth(agent_token)
+        .json(envelope)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            tracing::warn!(
+                status = resp.status().as_u16(),
+                "clipboard-sync: central relay rejected push"
+            );
         }
-        let raw_name = src
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("clipboard-file");
-        let base_name = sanitize_cache_filename(raw_name, idx);
-        let mut dest = dl_dir.join(&base_name);
-        if dest.exists() {
-            let stem = Path::new(&base_name)
-                .file_stem()
+        Err(e) => {
+            tracing::debug!(%e, "clipboard-sync: central relay unreachable (kept in local ring)");
+        }
+    }
+}
+
+impl ClipboardSyncManager {
+    /// Stage Downloads copies into hidden temp files, then acquire `logout_commit_lock`,
+    /// re-verify `account_generation`, and atomically rename into Downloads (deleting all
+    /// staged temp files immediately if logout occurred — `Board B #4`).
+    async fn save_files_to_downloads_fenced(
+        &self,
+        local_paths: &[String],
+        expected_gen: u64,
+        dl_dir_override: Option<PathBuf>,
+    ) -> Result<Vec<String>, ClipboardMgrError> {
+        let dl_dir = dl_dir_override.unwrap_or_else(|| {
+            directories::UserDirs::new()
+                .and_then(|u| u.download_dir().map(Path::to_path_buf))
+                .unwrap_or_else(|| std::env::temp_dir().join("MeshHarborDownloads"))
+        });
+        std::fs::create_dir_all(&dl_dir).map_err(|e| {
+            ClipboardMgrError::Persistence(format!("create Downloads directory: {e}"))
+        })?;
+
+        let mut staged: Vec<(PathBuf, String)> = Vec::with_capacity(local_paths.len());
+        let cleanup_staged = |items: &[(PathBuf, String)]| {
+            for (tmp, _) in items {
+                let _ = std::fs::remove_file(tmp);
+            }
+        };
+
+        for (idx, src_str) in local_paths.iter().enumerate() {
+            if !self.is_generation_current(expected_gen) {
+                cleanup_staged(&staged);
+                return Err(ClipboardMgrError::Validation(
+                    "clipboard apply cancelled by logout".into(),
+                ));
+            }
+            let src = Path::new(src_str);
+            if !src.is_file() {
+                continue;
+            }
+            let raw_name = src
+                .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("file");
-            let ext = Path::new(&base_name)
-                .extension()
-                .and_then(|s| s.to_str());
-            for n in 1..=999u32 {
-                let candidate = match ext {
-                    Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
-                    _ => format!("{stem} ({n})"),
-                };
-                let cand_path = dl_dir.join(candidate);
-                if !cand_path.exists() {
-                    dest = cand_path;
-                    break;
+                .unwrap_or("clipboard-file");
+            let base_name = sanitize_cache_filename(raw_name, idx);
+            let tmp_path = dl_dir.join(format!(".meshharbor-dl-stage-{}.tmp", new_uuid_v4()));
+            if let Err(e) = std::fs::copy(src, &tmp_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                cleanup_staged(&staged);
+                return Err(ClipboardMgrError::Persistence(format!(
+                    "stage clipboard file for Downloads: {e}"
+                )));
+            }
+            staged.push((tmp_path, base_name));
+        }
+
+        let _commit_guard = self.logout_commit_lock.lock().await;
+        if !self.is_generation_current(expected_gen) {
+            cleanup_staged(&staged);
+            return Err(ClipboardMgrError::Validation(
+                "clipboard apply cancelled by logout".into(),
+            ));
+        }
+
+        let mut saved = Vec::with_capacity(staged.len());
+        for (i, (tmp_path, base_name)) in staged.iter().enumerate() {
+            let mut dest = dl_dir.join(base_name);
+            if dest.exists() {
+                let stem = Path::new(base_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file");
+                let ext = Path::new(base_name)
+                    .extension()
+                    .and_then(|s| s.to_str());
+                for n in 1..=999u32 {
+                    let candidate = match ext {
+                        Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+                        _ => format!("{stem} ({n})"),
+                    };
+                    let cand_path = dl_dir.join(candidate);
+                    if !cand_path.exists() {
+                        dest = cand_path;
+                        break;
+                    }
                 }
             }
+            if let Err(e) = std::fs::rename(tmp_path, &dest) {
+                cleanup_staged(&staged[i..]);
+                return Err(ClipboardMgrError::Persistence(format!(
+                    "commit staged clipboard file to Downloads: {e}"
+                )));
+            }
+            saved.push(dest.to_string_lossy().into_owned());
         }
-        std::fs::copy(src, &dest).map_err(|e| {
-            ClipboardMgrError::Persistence(format!("save clipboard file to Downloads: {e}"))
-        })?;
-        saved.push(dest.to_string_lossy().into_owned());
+        Ok(saved)
     }
-    Ok(saved)
 }
 
 fn sanitize_cache_segment(raw: &str) -> String {
@@ -3838,6 +4099,165 @@ mod tests {
             !part_path.exists(),
             "partial .part file MUST be deleted on stalled transfer failure"
         );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn logout_fences_large_image_outbound_sources_and_staged_downloads_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            tmp.path().to_path_buf(),
+            "dev-a".into(),
+            "Mac".into(),
+            String::new(),
+            String::new(),
+        );
+        let gen_before = mgr.current_generation();
+        let src_file = tmp.path().join("secret.txt");
+        std::fs::write(&src_file, b"account-a-secret").unwrap();
+        let dl_dir = tmp.path().join("downloads");
+
+        // Trigger logout BEFORE staged Downloads commit completes -> MUST reject and leave 0 files!
+        mgr.clear_on_logout().await;
+        let dl_res = mgr
+            .save_files_to_downloads_fenced(
+                &[src_file.to_string_lossy().into_owned()],
+                gen_before,
+                Some(dl_dir.clone()),
+            )
+            .await;
+        assert!(dl_res.is_err(), "stale generation Downloads commit must fail");
+        let entries: Vec<_> = std::fs::read_dir(&dl_dir)
+            .map(|rd| rd.flatten().collect())
+            .unwrap_or_default();
+        assert!(entries.is_empty(), "Downloads directory must contain 0 committed or temp files after logout");
+
+        // Pushing a large image after logout must reject and NEVER insert into outbound_sources!
+        let mut fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        fake_png.resize(CLIPBOARD_INLINE_RELAY_MAX_BYTES + 1024, 0x42);
+        let push_err = mgr
+            .push(
+                ClipboardPushRequest {
+                    kind: ClipboardItemKind::ImagePng,
+                    content_b64: B64.encode(&fake_png),
+                    image_mime: Some("image/png".into()),
+                    file_paths: Vec::new(),
+                    files: Vec::new(),
+                    inline_files_b64: Vec::new(),
+                },
+                None,
+                &[],
+            )
+            .await;
+        assert!(push_err.is_err());
+        assert!(
+            mgr.inner.lock().unwrap().outbound_sources.is_empty(),
+            "logged-out large image push must never populate outbound_sources"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_ready_broadcast_auto_resumes_pending_receiver_after_initial_retry_window() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let payload = b"delayed-relay-file-payload-content".to_vec();
+        let sha = sha256_hex(&payload);
+        let payload_len = payload.len();
+        let blob_ready = Arc::new(AtomicBool::new(false));
+        let ready_srv = Arc::clone(&blob_ready);
+        let payload_srv = payload.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let ready_c = Arc::clone(&ready_srv);
+                let data_c = payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 2048];
+                    let _ = sock.read(&mut req).await;
+                    if ready_c.load(Ordering::SeqCst) {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-MeshHarbor-Total-Chunks: 1\r\nConnection: close\r\n\r\n",
+                            data_c.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&data_c).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            tmp.path().to_path_buf(),
+            "dev-b".into(),
+            "Linux".into(),
+            format!("http://{addr}"),
+            "tok".into(),
+        );
+
+        let desc = ClipboardFileDescriptor {
+            name: "notes.txt".into(),
+            size_bytes: payload_len as u64,
+            sha256: sha.clone(),
+            mime: Some("text/plain".into()),
+            relative_path: None,
+        };
+        let (_, manifest_sha, _) = validate_file_descriptors(std::slice::from_ref(&desc)).unwrap();
+        let item_id = new_uuid_v4();
+
+        // Simulate initial broadcast where relay is NOT uploaded yet (returns 404 across retry window).
+        // Use a short direct-only-absent envelope -> initially marks item pending_relay_items.
+        let initial_env = ClipboardSyncEnvelope {
+            id: item_id.clone(),
+            source_device_id: "dev-a".into(),
+            source_device_name: "Mac".into(),
+            kind: ClipboardItemKind::Files,
+            content_b64: String::new(),
+            size_bytes: payload_len,
+            sha256: manifest_sha.clone(),
+            created_at_ms: now_unix_ms(),
+            image_mime: None,
+            thumbnail_b64: None,
+            files: vec![desc.clone()],
+            transfer_source: Some(ClipboardTransferSource {
+                source_overlay_addr: None,
+                fetch_token: None,
+                expires_at_ms: Some(now_unix_ms() + 60_000),
+                relay_blob_id: Some(item_id.clone()),
+            }),
+            transport: Some("p2p".into()),
+        };
+        // Pre-record as pending_relay_items (simulating post-6.2s expiry without waiting 6.2s in test).
+        {
+            let gen_now = mgr.current_generation();
+            let mut g = mgr.inner.lock().unwrap();
+            g.pending_relay_items.insert(item_id.clone(), gen_now);
+        }
+
+        // Now sender finishes upload and sends `transport: "relay_ready"`!
+        blob_ready.store(true, Ordering::SeqCst);
+        let mut ready_env = initial_env;
+        ready_env.transport = Some("relay_ready".into());
+        let resumed = mgr
+            .handle_remote_sync(serde_json::to_value(&ready_env).unwrap())
+            .await
+            .expect("relay_ready handle")
+            .expect("must auto-resume pending download");
+        assert_eq!(resumed.fetch_state.as_deref(), Some("ready"));
+        assert_eq!(resumed.transport.as_deref(), Some("relay"));
+        assert_eq!(resumed.local_paths.len(), 1);
+        assert_eq!(std::fs::read(&resumed.local_paths[0]).unwrap(), payload);
+        assert!(!mgr.inner.lock().unwrap().pending_relay_items.contains_key(&item_id));
         srv.abort();
     }
 }

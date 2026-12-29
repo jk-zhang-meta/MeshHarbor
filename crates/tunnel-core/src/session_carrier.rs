@@ -879,7 +879,11 @@ impl SessionCarrierSupervisor {
 }
 
 #[cfg(feature = "overlay")]
-pub use quinn::Endpoint as SessionQuicEndpoint;
+pub use quinn::{
+    Connection as SessionQuicConnection, Endpoint as SessionQuicEndpoint,
+    ReadExactError as SessionQuicReadExactError, RecvStream as SessionQuicRecvStream,
+    SendStream as SessionQuicSendStream,
+};
 
 /// Helper wiring an existing `quinn::Endpoint` onto `ServiceUdpDemux` using the
 /// hardened `VirtualUdpSocket` + `SessionQuicEndpointBuilder` (zero duplicate QUIC stack!).

@@ -42,6 +42,10 @@ const ENV_LOCAL_API_TOKEN: &str = "MESHHARBOR_LOCAL_API_TOKEN";
 const LOCAL_HTTP_ENDPOINT_FILE: &str = "local-http-api.json";
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+static DAEMON_ACCOUNT_TRANSITION_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+static DAEMON_TRANSITION_REQUIRED_EPOCH: AtomicU64 = AtomicU64::new(1);
+static DAEMON_TRANSITION_SYNCED_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 const STATE_KEY_APP_RULES: &str = "vpn_app_rules_v8";
 const STATE_KEY_QUICK_DROP_CFG: &str = "quick_drop_config_v8";
@@ -570,6 +574,44 @@ pub(crate) async fn daemon_local_http_strict(
     .await
 }
 
+/// Auth-epoch-fenced authenticated loopback HTTP request to local `meshharbord` `/api/local/*`.
+///
+/// Revalidates `desktop_auth_epoch` (and signed-in state) BEFORE async daemon endpoint
+/// discovery, AFTER async discovery (including any cache-miss retry discovery), and
+/// BEFORE dispatching the HTTP request so a delayed operation initiated under an older
+/// epoch or before sign-out can NEVER execute against the daemon's newer identity.
+pub(crate) async fn daemon_local_http_strict_for_epoch(
+    desktop_auth_epoch: u64,
+    method: reqwest::Method,
+    path_and_query: &str,
+    body: Option<&Value>,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    crate::commands::validate_terminal_auth_epoch(desktop_auth_epoch)?;
+    let path_owned = path_and_query.to_string();
+    let body_owned = body.cloned();
+    let result = run_with_cached_local_endpoint_retry(move |ep| {
+        let method_c = method.clone();
+        let path_c = path_owned.clone();
+        let body_c = body_owned.clone();
+        async move {
+            // Revalidate right AFTER async daemon discovery and strictly BEFORE HTTP send!
+            crate::commands::validate_terminal_auth_epoch(desktop_auth_epoch)?;
+            request_local_daemon_http_strict(
+                ep.as_ref(),
+                method_c,
+                &path_c,
+                body_c.as_ref(),
+                timeout_secs,
+            )
+            .await
+        }
+    })
+    .await?;
+    crate::commands::validate_terminal_auth_epoch(desktop_auth_epoch)?;
+    Ok(result)
+}
+
 /// Authenticated loopback HTTP request to local `meshharbord` `/api/local/*` with explicit
 /// timeout, failing closed with descriptive errors on transport or HTTP failures.
 async fn request_local_daemon_http_strict(
@@ -612,15 +654,27 @@ async fn request_local_daemon_http_strict(
         return Err("Local daemon response exceeded size cap".to_string());
     }
     if !status.is_success() {
-        let msg = serde_json::from_slice::<Value>(&bytes)
-            .ok()
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.get("code").and_then(|c| c.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let detail = parsed
+            .as_ref()
             .and_then(|v| {
                 v.get("message")
                     .or_else(|| v.get("error"))
                     .and_then(|m| m.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| format!("Local daemon returned HTTP {}", status.as_u16()));
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let msg = match (code, detail) {
+            (Some(c), Some(d)) if !d.contains(c) => format!("{c}: {d}"),
+            (Some(_), Some(d)) | (None, Some(d)) => d.to_string(),
+            (Some(c), None) => c.to_string(),
+            (None, None) => format!("Local daemon returned HTTP {}", status.as_u16()),
+        };
         return Err(msg);
     }
     serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())
@@ -2653,21 +2707,44 @@ pub async fn cmd_clipboard_pick_files(app: tauri::AppHandle) -> Result<Vec<Value
     .map_err(|e| format!("task join: {e}"))?
 }
 
-/// Notify the local daemon (best-effort) when Desktop advances its auth epoch so
-/// daemon `account_epoch` stays synchronized on sign-out / account switch (Board C P1 #6).
-pub(crate) fn notify_local_daemon_account_transition_async(reason: &'static str) {
-    if tokio::runtime::Handle::try_current().is_err() {
+/// Record that local daemon `account_epoch` must be synchronized at least up to
+/// `target_epoch` before exposing any new authenticated context (Board C P2 #7).
+/// NEVER spawns a detached background task that could race a newly opened stream!
+pub(crate) fn mark_daemon_account_transition_required(target_epoch: u64) {
+    DAEMON_TRANSITION_REQUIRED_EPOCH.fetch_max(target_epoch, Ordering::AcqRel);
+}
+
+/// Serialize and `await` local daemon account-transition synchronization strictly
+/// BEFORE advancing/exposing a new `desktop_auth_epoch` so a delayed transition
+/// request can NEVER race and close a newly opened stream (Board C P2 #7).
+pub(crate) async fn sync_local_daemon_account_transition(target_epoch: u64, reason: &'static str) {
+    DAEMON_TRANSITION_REQUIRED_EPOCH.fetch_max(target_epoch, Ordering::AcqRel);
+    let _guard = DAEMON_ACCOUNT_TRANSITION_LOCK.lock().await;
+    let required = DAEMON_TRANSITION_REQUIRED_EPOCH
+        .load(Ordering::Acquire)
+        .max(target_epoch);
+    if DAEMON_TRANSITION_SYNCED_EPOCH.load(Ordering::Acquire) >= required {
         return;
     }
-    tokio::spawn(async move {
-        let body = json!({ "principal_id": "", "reason": reason });
-        let _ = try_local_daemon_http(
-            reqwest::Method::POST,
-            "/api/local/session/account-epoch/transition",
-            Some(&body),
-        )
-        .await;
-    });
+    let body = json!({ "principal_id": "", "reason": reason });
+    let _ = try_local_daemon_http(
+        reqwest::Method::POST,
+        "/api/local/session/account-epoch/transition",
+        Some(&body),
+    )
+    .await;
+    DAEMON_TRANSITION_SYNCED_EPOCH.fetch_max(required, Ordering::AcqRel);
+}
+
+/// Drain any pending daemon account-transition synchronization synchronously
+/// under `DAEMON_ACCOUNT_TRANSITION_LOCK` before reading or exposing wire auth
+/// context (`cmd_terminal_wire_auth_context`, open/control/stream, Board C P2 #7).
+pub(crate) async fn ensure_daemon_account_transition_synced(reason: &'static str) {
+    let required = DAEMON_TRANSITION_REQUIRED_EPOCH.load(Ordering::Acquire);
+    if DAEMON_TRANSITION_SYNCED_EPOCH.load(Ordering::Acquire) >= required {
+        return;
+    }
+    sync_local_daemon_account_transition(required, reason).await;
 }
 
 /// Pure decision helper verifying whether a macOS remote clipboard history item

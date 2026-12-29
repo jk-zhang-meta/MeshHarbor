@@ -1220,6 +1220,12 @@ async fn delete_session_v2_in_dir(
     if let Ok(cat) = open_host_catalog_in_dir(base_dir) {
         let _ = cat.remove(&meta.session_id);
     }
+    let sid_uuid = uuid::Uuid::from_bytes(meta.session_id.0);
+    let rec_dir = super::recordings_dir_for(base_dir).join(sid_uuid.to_string());
+    if rec_dir.is_dir() {
+        let _ = std::fs::remove_dir_all(&rec_dir);
+    }
+    super::resource_broker().release_retained_recording(sid_uuid);
     Ok(meta.session_id)
 }
 
@@ -1242,6 +1248,12 @@ pub async fn forget_session_v2_in_dir(
     if let Ok(cat) = open_host_catalog_in_dir(base_dir) {
         let _ = cat.remove(&meta.session_id);
     }
+    let sid_uuid = uuid::Uuid::from_bytes(meta.session_id.0);
+    let rec_dir = super::recordings_dir_for(base_dir).join(sid_uuid.to_string());
+    if rec_dir.is_dir() {
+        let _ = std::fs::remove_dir_all(&rec_dir);
+    }
+    super::resource_broker().release_retained_recording(sid_uuid);
     Ok(meta.session_id)
 }
 
@@ -1308,6 +1320,12 @@ async fn delete_ended_session_v2_in_dir(
         let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
         g.sessions.remove(&meta.session_id);
     }
+    let sid_uuid = uuid::Uuid::from_bytes(meta.session_id.0);
+    let rec_dir = super::recordings_dir_for(base_dir).join(sid_uuid.to_string());
+    if rec_dir.is_dir() {
+        let _ = std::fs::remove_dir_all(&rec_dir);
+    }
+    super::resource_broker().release_retained_recording(sid_uuid);
     Ok(meta.session_id)
 }
 

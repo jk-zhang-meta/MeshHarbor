@@ -1158,7 +1158,7 @@ pub async fn run_open_with_forwards(
     // selected legacy-compatible transport (`force_legacy_compat`), falling back
     // cleanly to legacy `meshharbor-pty@v1` on older targets BEFORE any mutating
     // `Open` (Board C P1 #22).
-    let mut negotiated_v2 = if params.force_legacy_compat {
+    let mut negotiated_session_proto = if params.force_legacy_compat {
         false
     } else {
         match channel.request_subsystem(true, SUBSYSTEM_NAME_V2).await {
@@ -1167,7 +1167,7 @@ pub async fn run_open_with_forwards(
         }
     };
 
-    let subsystem_ok = if negotiated_v2 {
+    let subsystem_ok = if negotiated_session_proto {
         true
     } else {
         if !params.force_legacy_compat {
@@ -1245,13 +1245,13 @@ pub async fn run_open_with_forwards(
             other => bail!("unexpected initial frame from target: {other:?}"),
         };
     let server_supports_resize_px = hello.caps.iter().any(|c| c == "resize_px");
-    if negotiated_v2 && hello.proto_max < 2 {
-        negotiated_v2 = false;
+    if negotiated_session_proto && hello.proto_max < 2 {
+        negotiated_session_proto = false;
     }
 
     // Board C P1 #21: fail closed before mutating `Open` when `--no-record`
     // is requested against a legacy target that cannot honor recording opt-out.
-    if params.no_record && !negotiated_v2 {
+    if params.no_record && !negotiated_session_proto {
         forward_control.pause().await;
         for t in forward_tasks {
             t.abort();
@@ -1276,7 +1276,7 @@ pub async fn run_open_with_forwards(
         opened_epoch,
         opened_meta_v2,
         opened_candidate_id,
-    ) = if negotiated_v2 {
+    ) = if negotiated_session_proto {
         let mut client_nonce = [0u8; 32];
         rand::rng().fill_bytes(&mut client_nonce);
         let open_v2 = OpenRequestV2 {
@@ -1564,7 +1564,7 @@ pub async fn run_open_with_forwards(
         name: params.name.clone(),
         tags: params.tags.clone(),
         ttl: params.ttl.or(Some(SessionTtl::default())),
-        protocol_v2: negotiated_v2,
+        protocol_v2: negotiated_session_proto,
         attach_epoch: opened_epoch,
     };
     if !params.ephemeral {
@@ -2869,6 +2869,80 @@ async fn present_interactive_palette(
     (choice, plan)
 }
 
+/// Authoritatively persist a notification-policy toggle (`~n` / palette) via
+/// `POST /api/tenant/{tid}/ssh-directory/sessions/{sid}/control` (`action: "notify_policy"`).
+///
+/// Returns `Ok(target_enabled)` ONLY after the host confirms persistence (`ok == true`);
+/// caller MUST keep local `notify_enabled` unchanged on any error (Board C P2 #4).
+async fn persist_notify_policy_toggle(
+    cp: &crate::ssh_session::api::ControlPlaneClient,
+    session_uuid: uuid::Uuid,
+    current_enabled: bool,
+) -> Result<bool> {
+    let target_enabled = !current_enabled;
+    let notify_min_secs: u32 = if target_enabled { 60 } else { 0 };
+    let path = cp.tenant_path(&format!("ssh-directory/sessions/{session_uuid}/control"));
+    let body = serde_json::json!({
+        "action": "notify_policy",
+        "notify_min_secs": notify_min_secs,
+        "notify_on_nonzero": target_enabled,
+        "device_label": "mh-cli",
+    });
+    let resp: serde_json::Value = cp.post_json(&path, &body).await?;
+    if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let detail = resp
+            .get("message")
+            .or_else(|| resp.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("host rejected notify_policy update");
+        bail!("{detail}");
+    }
+    Ok(target_enabled)
+}
+
+async fn apply_authoritative_notify_toggle(
+    stored: &StoredSession,
+    notify_enabled: &mut bool,
+    zh: bool,
+) {
+    let session_uuid = uuid::Uuid::from_bytes(stored.sid.0);
+    let persisted = match crate::ssh_session::api::ControlPlaneClient::discover().await {
+        Ok(cp) => persist_notify_policy_toggle(&cp, session_uuid, *notify_enabled).await,
+        Err(err) => Err(err),
+    };
+    match persisted {
+        Ok(next_enabled) => {
+            *notify_enabled = next_enabled;
+            let notice = if zh {
+                format!(
+                    "\r\n\x1b[2m[meshharbor: 命令完成提醒已{}]\x1b[0m\r\n",
+                    if *notify_enabled { "开启" } else { "关闭" }
+                )
+            } else {
+                format!(
+                    "\r\n\x1b[2m[meshharbor: completion alerts {}]\x1b[0m\r\n",
+                    if *notify_enabled { "enabled" } else { "disabled" }
+                )
+            };
+            let _ = std::io::stderr().write_all(notice.as_bytes());
+        }
+        Err(err) => {
+            let notice = if zh {
+                format!(
+                    "\r\n\x1b[2m[meshharbor: 命令完成提醒策略同步失败（{err}）；保持为{}]\x1b[0m\r\n",
+                    if *notify_enabled { "开启" } else { "关闭" }
+                )
+            } else {
+                format!(
+                    "\r\n\x1b[2m[meshharbor: failed to persist completion alert policy ({err}); remains {}]\x1b[0m\r\n",
+                    if *notify_enabled { "enabled" } else { "disabled" }
+                )
+            };
+            let _ = std::io::stderr().write_all(notice.as_bytes());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_interactive_loop(
     mut stored: StoredSession,
@@ -3618,19 +3692,12 @@ async fn run_interactive_loop(
                                             break;
                                         }
                                         PaletteChoice::ToggleNotify => {
-                                            notify_enabled = !notify_enabled;
-                                            let notice = if zh {
-                                                format!(
-                                                    "\r\n\x1b[2m[meshharbor: 命令完成提醒已{}]\x1b[0m\r\n",
-                                                    if notify_enabled { "开启" } else { "关闭" }
-                                                )
-                                            } else {
-                                                format!(
-                                                    "\r\n\x1b[2m[meshharbor: completion alerts {}]\x1b[0m\r\n",
-                                                    if notify_enabled { "enabled" } else { "disabled" }
-                                                )
-                                            };
-                                            let _ = std::io::stderr().write_all(notice.as_bytes());
+                                            apply_authoritative_notify_toggle(
+                                                &stored,
+                                                &mut notify_enabled,
+                                                zh,
+                                            )
+                                            .await;
                                         }
                                         PaletteChoice::Terminate => {
                                             if is_watch {
@@ -3655,19 +3722,12 @@ async fn run_interactive_loop(
                                     }
                                 }
                                 FilterAction::ToggleNotify => {
-                                    notify_enabled = !notify_enabled;
-                                    let notice = if zh {
-                                        format!(
-                                            "\r\n\x1b[2m[meshharbor: 命令完成提醒已{}]\x1b[0m\r\n",
-                                            if notify_enabled { "开启" } else { "关闭" }
-                                        )
-                                    } else {
-                                        format!(
-                                            "\r\n\x1b[2m[meshharbor: completion alerts {}]\x1b[0m\r\n",
-                                            if notify_enabled { "enabled" } else { "disabled" }
-                                        )
-                                    };
-                                    let _ = std::io::stderr().write_all(notice.as_bytes());
+                                    apply_authoritative_notify_toggle(
+                                        &stored,
+                                        &mut notify_enabled,
+                                        zh,
+                                    )
+                                    .await;
                                 }
                                 FilterAction::CtrlCFirstQueued | FilterAction::CtrlCDoubleDetach => {}
                             }
@@ -4157,12 +4217,12 @@ async fn run_interactive_loop(
                                             break;
                                         }
                                         PaletteChoice::ToggleNotify => {
-                                            notify_enabled = !notify_enabled;
-                                            let notice = format!(
-                                                "\r\n\x1b[2m[meshharbor: completion alerts {}]\x1b[0m\r\n",
-                                                if notify_enabled { "enabled" } else { "disabled" }
-                                            );
-                                            let _ = std::io::stderr().write_all(notice.as_bytes());
+                                            apply_authoritative_notify_toggle(
+                                                &stored,
+                                                &mut notify_enabled,
+                                                zh,
+                                            )
+                                            .await;
                                         }
                                         PaletteChoice::Terminate => {
                                             if !ephemeral {
@@ -4183,12 +4243,12 @@ async fn run_interactive_loop(
                                     }
                                 }
                                 FilterAction::ToggleNotify => {
-                                    notify_enabled = !notify_enabled;
-                                    let notice = format!(
-                                        "\r\n\x1b[2m[meshharbor: completion alerts {}]\x1b[0m\r\n",
-                                        if notify_enabled { "enabled" } else { "disabled" }
-                                    );
-                                    let _ = std::io::stderr().write_all(notice.as_bytes());
+                                    apply_authoritative_notify_toggle(
+                                        &stored,
+                                        &mut notify_enabled,
+                                        zh,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -5845,5 +5905,77 @@ mod tests {
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await;
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn notify_policy_toggle_persists_authoritatively_and_preserves_state_on_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sid = uuid::Uuid::new_v4();
+        let seen_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen_bodies);
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body_str)) = raw.split_once("\r\n\r\n")
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(body_str)
+                {
+                    seen_srv.lock().unwrap().push(val);
+                }
+                let (status, body) = if idx == 0 {
+                    ("200 OK", r#"{"ok":true,"status":"ok"}"#.to_string())
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"ok":false,"status":"failed","message":"target host offline"}"#
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cp = crate::ssh_session::api::ControlPlaneClient::new(
+            format!("http://127.0.0.1:{port}"),
+            "0123456789abcdef01234567",
+            "tok",
+        )
+        .unwrap();
+
+        let mut notify_enabled = true;
+        // 1. Successful persistence flips state to false and transmits notify_policy action.
+        let next = persist_notify_policy_toggle(&cp, sid, notify_enabled)
+            .await
+            .unwrap();
+        notify_enabled = next;
+        assert!(!notify_enabled);
+
+        // 2. Rejected persistence returns Err and leaves local notify_enabled unchanged!
+        let err = persist_notify_policy_toggle(&cp, sid, notify_enabled)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("target host offline"));
+        assert!(!notify_enabled, "local notify_enabled MUST remain unchanged on persistence error");
+
+        srv.await.unwrap();
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["action"], "notify_policy");
+        assert_eq!(bodies[0]["notify_min_secs"], 0);
+        assert_eq!(bodies[0]["notify_on_nonzero"], false);
+        assert_eq!(bodies[1]["action"], "notify_policy");
+        assert_eq!(bodies[1]["notify_min_secs"], 60);
+        assert_eq!(bodies[1]["notify_on_nonzero"], true);
     }
 }

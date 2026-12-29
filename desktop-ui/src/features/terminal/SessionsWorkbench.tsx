@@ -273,6 +273,32 @@ export function SessionsWorkbench({
             'Host is offline; live control stream unavailable while retained metadata and recordings remain readable.',
           ),
       },
+      remote_target_unreachable: {
+        tone: 'error',
+        title: tr(
+          'remote_target_unreachable · 远端目标主机不可达',
+          'remote_target_unreachable · Selected remote device is unreachable',
+        ),
+        body:
+          activeBanner.detail ||
+          tr(
+            '无法通过已认证传输连接到所选远端代理，已拒绝在控制端本机替代执行。',
+            'Unable to reach the selected remote agent over authenticated transport; refused local fallback.',
+          ),
+      },
+      remote_target_unsupported: {
+        tone: 'error',
+        title: tr(
+          'remote_target_unsupported · 远端目标不支持该会话操作',
+          'remote_target_unsupported · Selected remote device does not support this session operation',
+        ),
+        body:
+          activeBanner.detail ||
+          tr(
+            '目标代理版本或策略不支持远程持久化终端创建/控制，已拒绝在控制端本机替代执行。',
+            'The target agent or policy does not support remote durable session open/control; refused local fallback.',
+          ),
+      },
       zero_local_blob_budget: {
         tone: 'warning',
         title: tr('zero_local_blob_budget · 该节点禁止本地录制落盘', 'zero_local_blob_budget · Local recording spooling disabled'),

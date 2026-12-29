@@ -5437,6 +5437,7 @@
       "live": "Live",
       "tabSessions": "Sessions",
       "tabExec": "Exec Studio",
+      "execHistory": "Execution History",
       "tabRecordings": "Recordings & Search",
       "writer": "Writer",
       "watcher": "Watcher · Read-Only",

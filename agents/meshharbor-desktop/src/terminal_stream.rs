@@ -87,8 +87,12 @@ pub struct WireAuthContext {
 /// Request payload for `cmd_terminal_stream_open`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenTerminalStreamInput {
-    /// Desktop native `current_auth_epoch()` captured by UI (distinct from UI cache counter).
-    pub account_epoch: u64,
+    /// Required desktop native `current_auth_epoch()` captured by UI (`> 0`).
+    #[serde(default)]
+    pub desktop_auth_epoch: Option<u64>,
+    /// Legacy/dual wire alias carrying the same desktop auth epoch (validated for agreement if both present).
+    #[serde(default)]
+    pub account_epoch: Option<u64>,
     /// Optional daemon `account_epoch` fetched from `/api/local/session/account-epoch`.
     #[serde(default)]
     pub daemon_account_epoch: Option<u64>,
@@ -98,6 +102,23 @@ pub struct OpenTerminalStreamInput {
     pub role: SessionStreamRole,
     #[serde(default)]
     pub initial_credit_bytes: Option<u32>,
+}
+
+impl OpenTerminalStreamInput {
+    /// Extract and validate the REQUIRED non-zero desktop auth epoch.
+    /// Rejects missing, zero, or conflicting `(desktop_auth_epoch, account_epoch)`.
+    pub fn require_desktop_auth_epoch(&self) -> Result<u64, String> {
+        match (self.desktop_auth_epoch, self.account_epoch) {
+            (Some(a), Some(b)) if a != b => Err(format!(
+                "AccountEpochMismatch: conflicting desktop_auth_epoch ({a}) and account_epoch ({b})"
+            )),
+            (Some(ep), _) | (None, Some(ep)) if ep > 0 => Ok(ep),
+            _ => Err(
+                "AccountEpochMismatch: desktop_auth_epoch is required for terminal stream open"
+                    .to_string(),
+            ),
+        }
+    }
 }
 
 /// Reply returned by `cmd_terminal_stream_open`.
@@ -149,48 +170,86 @@ pub struct TerminalStreamDisposedPayload {
     pub active_auth_epoch: u64,
 }
 
-/// Query authoritative `(account_epoch, principal_id)` from local `meshharbord`
-/// (`GET /api/local/session/account-epoch`, Board C P1 #6).
-pub(crate) async fn resolve_daemon_account_epoch() -> (u64, String) {
-    match crate::route_b_bridge::daemon_local_http_strict(
+/// Query authoritative `(account_epoch, principal_id)` strictly from local `meshharbord`
+/// (`GET /api/local/session/account-epoch`), failing closed when the daemon is unreachable.
+pub(crate) async fn resolve_daemon_account_epoch_strict() -> Result<(u64, String), String> {
+    let val = crate::route_b_bridge::daemon_local_http_strict(
         reqwest::Method::GET,
         "/api/local/session/account-epoch",
         None,
         3,
     )
-    .await
-    {
-        Ok(val) => {
-            let epoch = val
-                .get("account_epoch")
-                .and_then(|v| v.as_u64())
-                .filter(|&e| e > 0)
-                .unwrap_or(1);
-            let principal = val
-                .get("principal_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            (epoch, principal)
-        }
-        Err(_) => (1, String::new()),
-    }
+    .await?;
+    let epoch = val
+        .get("account_epoch")
+        .and_then(|v| v.as_u64())
+        .filter(|&e| e > 0)
+        .ok_or_else(|| "Local daemon returned invalid account_epoch".to_string())?;
+    let principal = val
+        .get("principal_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok((epoch, principal))
 }
 
-/// Expose synchronized wire auth context (`desktop_auth_epoch` + `daemon_account_epoch`)
-/// so WebView reloads after native auth never mismatch wire fencing (Board C P1 #6).
-#[tauri::command]
-pub async fn cmd_terminal_wire_auth_context() -> Result<WireAuthContext, String> {
-    if crate::commands::is_sign_out_in_progress() {
-        return Err("Sign-out is in progress".to_string());
+/// Ordered wire auth context resolution helper (testable independently of Tauri):
+/// awaits any pending daemon account-transition synchronization BEFORE reading
+/// `desktop_auth_epoch` and daemon identity, and revalidates `(epoch, signed_in)`
+/// after the async daemon query so a delayed transition can NEVER race and close
+/// a newly opened stream (Board C P2 #7).
+async fn resolve_wire_auth_context_ordered<SyncF, SyncFut, ReadEpoch, IsSignedIn, ReadDaemon, ReadDaemonFut>(
+    sync_transition: SyncF,
+    read_epoch: ReadEpoch,
+    is_signed_in: IsSignedIn,
+    read_daemon: ReadDaemon,
+) -> Result<WireAuthContext, String>
+where
+    SyncF: FnOnce() -> SyncFut,
+    SyncFut: std::future::Future<Output = ()>,
+    ReadEpoch: Fn() -> u64,
+    IsSignedIn: Fn() -> bool,
+    ReadDaemon: FnOnce() -> ReadDaemonFut,
+    ReadDaemonFut: std::future::Future<Output = Result<(u64, String), String>>,
+{
+    sync_transition().await;
+    if !is_signed_in() {
+        return Err("Account is signed out or transitioning".to_string());
     }
-    let desktop_auth_epoch = crate::commands::current_auth_epoch();
-    let (daemon_account_epoch, daemon_principal_id) = resolve_daemon_account_epoch().await;
+    let desktop_auth_epoch = read_epoch();
+    if desktop_auth_epoch == 0 {
+        return Err("AccountEpochMismatch: invalid desktop_auth_epoch".to_string());
+    }
+    let (daemon_account_epoch, daemon_principal_id) = read_daemon().await?;
+    if !is_signed_in() {
+        return Err("Account signed out while resolving wire auth context".to_string());
+    }
+    let after_epoch = read_epoch();
+    if after_epoch != desktop_auth_epoch {
+        return Err(format!(
+            "AccountEpochMismatch: epoch advanced from {desktop_auth_epoch} to {after_epoch} during wire auth sync"
+        ));
+    }
     Ok(WireAuthContext {
         desktop_auth_epoch,
         daemon_account_epoch,
         daemon_principal_id,
     })
+}
+
+/// Expose synchronized wire auth context (`desktop_auth_epoch` + `daemon_account_epoch`)
+/// strictly AFTER any pending daemon account-transition synchronization completes
+/// so a delayed transition can NEVER race and close a newly opened stream (Board C P2 #7).
+#[tauri::command]
+pub async fn cmd_terminal_wire_auth_context() -> Result<WireAuthContext, String> {
+    resolve_wire_auth_context_ordered(
+        || crate::route_b_bridge::ensure_daemon_account_transition_synced("wire_auth_context"),
+        crate::commands::current_auth_epoch,
+        crate::commands::is_terminal_signed_in,
+        resolve_daemon_account_epoch_strict,
+    )
+    .await
 }
 
 /// Immediately abort and drop ALL live terminal binary streams and pending reservations.
@@ -219,16 +278,7 @@ pub fn dispose_all_streams(reason: &str) -> usize {
 }
 
 fn validate_live_epoch(desktop_auth_epoch: u64) -> Result<(), String> {
-    if crate::commands::is_sign_out_in_progress() {
-        return Err("Sign-out is in progress".to_string());
-    }
-    let current = crate::commands::current_auth_epoch();
-    if desktop_auth_epoch != current {
-        return Err(format!(
-            "AccountEpochMismatch: expected active epoch {current}, got {desktop_auth_epoch}"
-        ));
-    }
-    Ok(())
+    crate::commands::validate_terminal_auth_epoch(desktop_auth_epoch)
 }
 
 /// Atomically check capacity and reserve a slot in a registry BEFORE opening any
@@ -450,7 +500,9 @@ fn translate_inbound_frame(
         SessionStreamFrameKind::Hello
         | SessionStreamFrameKind::Input
         | SessionStreamFrameKind::CreditReplenish
-        | SessionStreamFrameKind::SnapshotBarrierAck => None,
+        | SessionStreamFrameKind::SnapshotBarrierAck
+        | SessionStreamFrameKind::CipherHandshake
+        | SessionStreamFrameKind::CipherPayload => None,
     }
 }
 
@@ -546,7 +598,8 @@ pub async fn cmd_terminal_stream_open(
     app: tauri::AppHandle,
     input: OpenTerminalStreamInput,
 ) -> Result<OpenTerminalStreamOutput, String> {
-    validate_live_epoch(input.account_epoch)?;
+    let desktop_auth_epoch = input.require_desktop_auth_epoch()?;
+    validate_live_epoch(desktop_auth_epoch)?;
     let session_id = Uuid::parse_str(input.session_id.trim())
         .map_err(|_| "Invalid session_id UUID".to_string())?;
     let host_incarnation = Uuid::parse_str(input.host_incarnation.trim())
@@ -564,12 +617,16 @@ pub async fn cmd_terminal_stream_open(
     try_reserve_slot(
         &ACTIVE_STREAMS,
         stream_id,
-        input.account_epoch,
+        desktop_auth_epoch,
         MAX_ACTIVE_DESKTOP_STREAMS,
     )?;
     let mut reserve_guard = ReservationCleanupGuard::new(stream_id);
 
-    let (daemon_epoch, _) = resolve_daemon_account_epoch().await;
+    crate::route_b_bridge::ensure_daemon_account_transition_synced("terminal_stream_open").await;
+    validate_live_epoch(desktop_auth_epoch)?;
+
+    let (daemon_epoch, _) = resolve_daemon_account_epoch_strict().await?;
+    validate_live_epoch(desktop_auth_epoch)?;
     if let Some(expected_daemon_ep) = input.daemon_account_epoch
         && expected_daemon_ep != daemon_epoch
     {
@@ -577,14 +634,14 @@ pub async fn cmd_terminal_stream_open(
             "AccountEpochMismatch: daemon epoch is {daemon_epoch}, caller passed {expected_daemon_ep}"
         ));
     }
-    validate_live_epoch(input.account_epoch)?;
 
     let (port, token) = crate::route_b_bridge::resolve_local_daemon_http_endpoint(false)
         .await
         .ok_or_else(|| "Local MeshHarbor daemon streaming endpoint unavailable".to_string())?;
+    validate_live_epoch(desktop_auth_epoch)?;
 
     let mut ws = connect_local_session_ws(port, &token).await?;
-    validate_live_epoch(input.account_epoch)?;
+    validate_live_epoch(desktop_auth_epoch)?;
 
     let initial_output_gen: u64 = 1;
     let hello = SessionStreamHello {
@@ -609,11 +666,11 @@ pub async fn cmd_terminal_stream_open(
     ws.send(WsMessage::Binary(encoded_hello.into()))
         .await
         .map_err(|e| format!("Failed sending stream Hello: {e}"))?;
+    validate_live_epoch(desktop_auth_epoch)?;
 
     let (outbound_tx, outbound_rx) = mpsc::channel::<SessionStreamFrame>(OUTBOUND_QUEUE_CAP);
     let min_output_generation = Arc::new(AtomicU64::new(initial_output_gen));
     let min_gen_task = Arc::clone(&min_output_generation);
-    let desktop_auth_epoch = input.account_epoch;
     let app_for_task = app.clone();
 
     // Start gate guarantees the Active handle is ALWAYS registered in ACTIVE_STREAMS
@@ -631,7 +688,7 @@ pub async fn cmd_terminal_stream_open(
             daemon_epoch,
             Arc::clone(&min_gen_task),
             outbound_rx,
-            || crate::commands::current_auth_epoch() == desktop_auth_epoch,
+            || crate::commands::validate_terminal_auth_epoch(desktop_auth_epoch).is_ok(),
             |ev| {
                 let _ = app_for_task.emit(EVENT_TERMINAL_STREAM_FRAME, ev);
             },
@@ -644,7 +701,7 @@ pub async fn cmd_terminal_stream_open(
             .remove(&stream_id);
 
         if let Some(reason) = close_reason
-            && crate::commands::current_auth_epoch() == desktop_auth_epoch
+            && crate::commands::validate_terminal_auth_epoch(desktop_auth_epoch).is_ok()
         {
             let _ = app_for_task.emit(
                 EVENT_TERMINAL_STREAM_FRAME,
@@ -773,11 +830,22 @@ pub fn cmd_terminal_stream_close(
     account_epoch: u64,
     stream_id: String,
 ) -> Result<(), String> {
+    validate_live_epoch(account_epoch)?;
     let parsed =
         Uuid::parse_str(stream_id.trim()).map_err(|_| "Invalid stream_id UUID".to_string())?;
     let removed = {
         let mut guard = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&parsed)
+        match guard.get(&parsed) {
+            Some(StreamSlot::Active(h)) if h.desktop_auth_epoch != account_epoch => {
+                return Err("Stream fence mismatch".to_string());
+            }
+            Some(StreamSlot::Reserving { desktop_auth_epoch })
+                if *desktop_auth_epoch != account_epoch =>
+            {
+                return Err("Stream fence mismatch".to_string());
+            }
+            _ => guard.remove(&parsed),
+        }
     };
     if let Some(StreamSlot::Active(handle)) = removed {
         let _ = handle.outbound_tx.try_send(SessionStreamFrame::new(
@@ -787,7 +855,6 @@ pub fn cmd_terminal_stream_close(
             handle.min_output_generation.load(Ordering::Acquire),
             b"client_close".to_vec(),
         ));
-        let _ = account_epoch;
         handle.abort_handle.abort();
     }
     Ok(())
@@ -1021,5 +1088,108 @@ mod tests {
         assert_eq!(ev.kind, "snapshot_barrier");
         assert_eq!(ev.account_epoch, 11);
         assert_eq!(min_gen.load(Ordering::Acquire), 4);
+    }
+
+    #[tokio::test]
+    async fn wire_auth_context_awaits_ordered_transition_before_exposing_new_epoch() {
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let daemon_epoch = Arc::new(AtomicU64::new(1));
+
+        let log_sync = Arc::clone(&log);
+        let ep_sync = Arc::clone(&epoch);
+        let dep_sync = Arc::clone(&daemon_epoch);
+
+        let log_daemon = Arc::clone(&log);
+        let dep_read = Arc::clone(&daemon_epoch);
+
+        let ctx = resolve_wire_auth_context_ordered(
+            move || async move {
+                log_sync.lock().unwrap().push("daemon_transition_start");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                dep_sync.store(2, Ordering::Release);
+                log_sync.lock().unwrap().push("daemon_transition_complete");
+                ep_sync.store(2, Ordering::Release);
+                log_sync.lock().unwrap().push("desktop_epoch_exposed");
+            },
+            || epoch.load(Ordering::Acquire),
+            || true,
+            move || async move {
+                log_daemon.lock().unwrap().push("read_daemon_context");
+                Ok((dep_read.load(Ordering::Acquire), "user-b".to_string()))
+            },
+        )
+        .await
+        .expect("wire auth context must resolve after transition sync");
+
+        assert_eq!(ctx.desktop_auth_epoch, 2);
+        assert_eq!(ctx.daemon_account_epoch, 2);
+        assert_eq!(ctx.daemon_principal_id, "user-b");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "daemon_transition_start",
+                "daemon_transition_complete",
+                "desktop_epoch_exposed",
+                "read_daemon_context"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_auth_context_rejects_sign_out_or_epoch_bump_during_async_daemon_query() {
+        let epoch = Arc::new(AtomicU64::new(4));
+        let ep_mut = Arc::clone(&epoch);
+        let err = resolve_wire_auth_context_ordered(
+            || async {},
+            || epoch.load(Ordering::Acquire),
+            || true,
+            move || async move {
+                ep_mut.store(5, Ordering::Release);
+                Ok((5, "user-b".to_string()))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("AccountEpochMismatch"));
+
+        let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let signed_mut = Arc::clone(&signed_in);
+        let err2 = resolve_wire_auth_context_ordered(
+            || async {},
+            || 4,
+            || signed_in.load(Ordering::Acquire),
+            move || async move {
+                signed_mut.store(false, Ordering::Release);
+                Ok((4, "user-a".to_string()))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err2.contains("signed out"));
+    }
+
+    #[test]
+    fn open_stream_input_accepts_dual_epoch_fields_and_rejects_missing_or_conflicting() {
+        let base = serde_json::json!({
+            "agent_id": "507f1f77bcf86cd799439011",
+            "session_id": Uuid::new_v4().to_string(),
+            "host_incarnation": Uuid::new_v4().to_string(),
+            "role": "writer"
+        });
+        let missing: OpenTerminalStreamInput = serde_json::from_value(base.clone()).unwrap();
+        assert!(missing.require_desktop_auth_epoch().is_err());
+
+        let mut both = base.clone();
+        both["desktop_auth_epoch"] = serde_json::json!(5);
+        both["account_epoch"] = serde_json::json!(5);
+        let ok: OpenTerminalStreamInput = serde_json::from_value(both).unwrap();
+        assert_eq!(ok.require_desktop_auth_epoch().unwrap(), 5);
+
+        let mut conflict = base;
+        conflict["desktop_auth_epoch"] = serde_json::json!(5);
+        conflict["account_epoch"] = serde_json::json!(6);
+        let bad: OpenTerminalStreamInput = serde_json::from_value(conflict).unwrap();
+        assert!(bad.require_desktop_auth_epoch().is_err());
     }
 }

@@ -16,6 +16,11 @@ import { computeGpuFleetSummary, normalizeDesktopInvitations } from '@/lib/forma
 import { mockDesktopApi, readMockOsOverride } from './mockAdapter'
 import { queryClient } from './queryClient'
 import {
+  decryptOneShotRecordingJson,
+  extractOneShotEnvelope,
+  generateEphemeralE2eeKeypair,
+} from './sessionE2ee'
+import {
   adaptDirectorySessionList,
   adaptDirectorySessionRow,
   adaptExecJobDetail,
@@ -672,10 +677,11 @@ export interface DesktopApi {
       principalId?: string,
     ): Promise<HandoffTransactionView>
     listExecJobs(tenantId?: string): Promise<ExecJobView[]>
+    getExecJobDetail(jobId: string, tenantId?: string): Promise<ExecJobView>
     createExecJob(input: CreateExecJobInput, tenantId?: string): Promise<ExecJobView>
     cancelExecJob(jobId: string, tenantId?: string): Promise<ExecJobView>
     rerunExecJob(input: RerunExecJobInput, tenantId?: string): Promise<ExecJobView>
-    getExecJobOutput?(jobId: string, tenantId?: string): Promise<ExecJobSseOutputEvent[]>
+    getExecJobOutput(jobId: string, tenantId?: string): Promise<ExecJobSseOutputEvent[]>
     listSnippets(tenantId?: string): Promise<ExecSnippet[]>
     saveSnippet(
       snippet: Omit<ExecSnippet, 'id' | 'updated_at_ms'> & { id?: string },
@@ -2254,11 +2260,92 @@ function createTauriDesktopApi(): DesktopApi {
         }
       },
       async openSession(input) {
-        const res = await invokeTauri<unknown>('cmd_ssh_session_open', { payload: input })
+        // Board C P1 #2 & #3: ALWAYS attach current `desktop_auth_epoch`, fence
+        // async responses against epoch changes, and surface real remote target errors!
+        const startUiEpoch = getAccountEpoch()
+        const ctx = await syncWireAuthContext()
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch during session open')
+        }
+        const fencedPayload: Record<string, unknown> = {
+          ...input,
+          desktop_auth_epoch: ctx.desktop_auth_epoch,
+          account_epoch: ctx.daemon_account_epoch,
+          ...(ctx.daemon_principal_id ? { principal_id: ctx.daemon_principal_id } : {}),
+        }
+        const res = await invokeTauri<unknown>('cmd_ssh_session_open', {
+          payload: fencedPayload,
+        })
+        if (
+          getAccountEpoch() !== startUiEpoch ||
+          getWireAuthEpoch() !== ctx.desktop_auth_epoch
+        ) {
+          throw new Error('AccountEpochMismatch: discarded stale session open response')
+        }
+        if (res && typeof res === 'object') {
+          const rec = res as Record<string, unknown>
+          const code = typeof rec.code === 'string' ? rec.code.trim() : ''
+          const errText =
+            typeof rec.error === 'string'
+              ? rec.error.trim()
+              : typeof rec.message === 'string'
+                ? rec.message.trim()
+                : ''
+          if (
+            code === 'remote_target_unreachable' ||
+            code === 'remote_target_unsupported' ||
+            rec.ok === false
+          ) {
+            const err = new Error(
+              code && errText && !errText.includes(code)
+                ? `${code}: ${errText}`
+                : errText || code || 'Failed to open remote terminal session',
+            ) as Error & { code?: string }
+            if (code) err.code = code
+            throw err
+          }
+        }
         return adaptDirectorySessionRow(res)
       },
       async controlSession(input) {
-        return invokeTauri<SessionControlOutcome>('cmd_ssh_session_control', { payload: input })
+        const startUiEpoch = getAccountEpoch()
+        const ctx = await syncWireAuthContext()
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch during session control')
+        }
+        const fencedPayload: Record<string, unknown> = {
+          ...input,
+          desktop_auth_epoch: ctx.desktop_auth_epoch,
+          account_epoch: ctx.daemon_account_epoch,
+          ...(ctx.daemon_principal_id ? { principal_id: ctx.daemon_principal_id } : {}),
+        }
+        const res = await invokeTauri<SessionControlOutcome>('cmd_ssh_session_control', {
+          payload: fencedPayload,
+        })
+        if (
+          getAccountEpoch() !== startUiEpoch ||
+          getWireAuthEpoch() !== ctx.desktop_auth_epoch
+        ) {
+          throw new Error('AccountEpochMismatch: discarded stale session control response')
+        }
+        if (res && typeof res === 'object') {
+          const rec = res as unknown as Record<string, unknown>
+          const code = typeof rec.code === 'string' ? rec.code.trim() : ''
+          if (code === 'remote_target_unreachable' || code === 'remote_target_unsupported') {
+            const errText =
+              typeof rec.error === 'string'
+                ? rec.error.trim()
+                : typeof rec.message === 'string'
+                  ? rec.message.trim()
+                  : ''
+            const err = new Error(
+              errText && !errText.includes(code) ? `${code}: ${errText}` : errText || code,
+            ) as Error & { code?: string }
+            err.code = code
+            throw err
+          }
+        }
+        return res
       },
       async renameSession(sessionId, name, tenantId = '') {
         const res = await invokeTauri<unknown>('cmd_ssh_session_rename', {
@@ -2292,16 +2379,31 @@ function createTauriDesktopApi(): DesktopApi {
         return invokeTauri<SessionDirectoryUsage>('cmd_ssh_directory_usage', { tenantId })
       },
       async getReplay(sessionId, tenantId = '') {
-        // Board C P1 #15: retrieve real timed recording events via zero-disk
-        // bounded endpoint (`GET .../recording/events`) with inspect/manifest enrichment.
+        // Retrieve real timed recording events via zero-disk E2EE Control Plane proxy
+        // (`GET .../recording/events?client_pub_b64=...&client_nonce_b64=...`) or local daemon.
         try {
-          const eventsResp = await invokeTauri<unknown>('cmd_ssh_recording_events', {
+          const clientKeypair = await generateEphemeralE2eeKeypair()
+          const rawResp = await invokeTauri<unknown>('cmd_ssh_recording_events', {
             tenantId,
             sessionId,
-            maxEvents: 4000,
-            maxBytes: 2 * 1024 * 1024,
+            clientPubB64: clientKeypair.pubKeyB64,
+            clientNonceB64: clientKeypair.nonceB64,
           })
-          return adaptReplayBundle(eventsResp)
+          let merged: unknown = rawResp
+          const env = extractOneShotEnvelope(rawResp)
+          if (env) {
+            const rec = rawResp as Record<string, unknown>
+            const reqId = env.request_id ?? ''
+            const peerAuthKey = typeof rec.peer_auth_key === 'string' ? rec.peer_auth_key : null
+            const decrypted = await decryptOneShotRecordingJson<Record<string, unknown>>({
+              clientKeypair,
+              envelope: env,
+              context: `${reqId}:${sessionId}:events`,
+              peerAuthKey,
+            })
+            merged = { ...rec, ...decrypted }
+          }
+          return adaptReplayBundle(merged)
         } catch {
           const [inspectRaw, manifestRaw] = await Promise.all([
             invokeTauri<unknown>('cmd_ssh_session_inspect', { tenantId, sessionId }),
@@ -2313,61 +2415,168 @@ function createTauriDesktopApi(): DesktopApi {
         }
       },
       async exportRecording(sessionId, format, tenantId = '') {
-        const res = await invokeTauri<unknown>('cmd_ssh_recording_export', {
+        const clientKeypair = await generateEphemeralE2eeKeypair()
+        const rawResp = await invokeTauri<unknown>('cmd_ssh_recording_export', {
           tenantId,
           sessionId,
           format,
+          clientPubB64: clientKeypair.pubKeyB64,
+          clientNonceB64: clientKeypair.nonceB64,
         })
-        return adaptExportRecordingResult(res, sessionId, format)
+        let merged: unknown = rawResp
+        const env = extractOneShotEnvelope(rawResp)
+        if (env) {
+          const rec = rawResp as Record<string, unknown>
+          const reqId = env.request_id ?? ''
+          const peerAuthKey = typeof rec.peer_auth_key === 'string' ? rec.peer_auth_key : null
+          const decrypted = await decryptOneShotRecordingJson<Record<string, unknown>>({
+            clientKeypair,
+            envelope: env,
+            context: `${reqId}:${sessionId}:${format}`,
+            peerAuthKey,
+          })
+          merged = { ...rec, ...decrypted }
+        }
+        return adaptExportRecordingResult(merged, sessionId, format)
       },
       async searchSessions(query, tenantId = '') {
-        const res = await invokeTauri<unknown>('cmd_ssh_sessions_search', {
+        const clientKeypair = await generateEphemeralE2eeKeypair()
+        const rawResp = await invokeTauri<unknown>('cmd_ssh_sessions_search', {
           tenantId,
-          payload: { query },
+          payload: {
+            query,
+            client_pub_b64: clientKeypair.pubKeyB64,
+            client_nonce_b64: clientKeypair.nonceB64,
+          },
         })
-        return adaptTwoTierSearchResponse(res, query)
+        const rec =
+          rawResp && typeof rawResp === 'object' ? (rawResp as Record<string, unknown>) : {}
+        const decryptedHits: unknown[] = []
+        if (Array.isArray(rec.encrypted_agent_hits)) {
+          for (const item of rec.encrypted_agent_hits) {
+            const env = extractOneShotEnvelope(item)
+            if (!env) continue
+            const itemRec = item as Record<string, unknown>
+            const reqId = env.request_id ?? (typeof rec.request_id === 'string' ? rec.request_id : '')
+            const peerAuthKey =
+              typeof itemRec.peer_auth_key === 'string' ? itemRec.peer_auth_key : null
+            try {
+              const dec = await decryptOneShotRecordingJson<{ hits?: unknown[] }>({
+                clientKeypair,
+                envelope: env,
+                context: `${reqId}:search`,
+                peerAuthKey,
+              })
+              if (Array.isArray(dec.hits)) decryptedHits.push(...dec.hits)
+            } catch {
+              // Skip unverifiable agent hit envelope without dropping Tier-1 metadata hits
+            }
+          }
+        }
+        const combined =
+          decryptedHits.length > 0
+            ? {
+                ...rec,
+                hits: [...(Array.isArray(rec.hits) ? rec.hits : []), ...decryptedHits],
+              }
+            : rawResp
+        return adaptTwoTierSearchResponse(combined, query)
       },
       async listNativeApps() {
         return invokeTauri<NativeTerminalAppOption[]>('cmd_terminal_native_apps')
       },
       async createNativeHandoff(sessionId, expectedWriterGen, meta) {
+        const startUiEpoch = getAccountEpoch()
         const ctx = await syncWireAuthContext()
-        const res = await invokeTauri<{ transaction?: HandoffTransactionView }>('cmd_terminal_handoff_create', {
-          input: {
-            account_epoch: ctx.desktop_auth_epoch,
-            principal_id: meta?.principalId ?? ctx.daemon_principal_id ?? null,
-            agent_id: meta?.agentId ?? '',
-            session_id: sessionId,
-            host_incarnation: meta?.hostIncarnation ?? '',
-            expected_writer_gen: expectedWriterGen,
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch during native handoff create')
+        }
+        const res = await invokeTauri<{ transaction?: HandoffTransactionView }>(
+          'cmd_terminal_handoff_create',
+          {
+            input: {
+              desktop_auth_epoch: ctx.desktop_auth_epoch,
+              account_epoch: ctx.desktop_auth_epoch,
+              daemon_account_epoch: ctx.daemon_account_epoch,
+              principal_id: meta?.principalId ?? ctx.daemon_principal_id ?? null,
+              agent_id: meta?.agentId ?? '',
+              session_id: sessionId,
+              host_incarnation: meta?.hostIncarnation ?? '',
+              expected_writer_gen: expectedWriterGen,
+            },
           },
-        })
+        )
+        if (
+          getAccountEpoch() !== startUiEpoch ||
+          getWireAuthEpoch() !== ctx.desktop_auth_epoch
+        ) {
+          throw new Error('AccountEpochMismatch: discarded stale handoff create response')
+        }
         if (res?.transaction) return res.transaction
         return res as unknown as HandoffTransactionView
       },
       async launchNativeHandoff(handoffId, preferredApp = 'auto') {
+        const startUiEpoch = getAccountEpoch()
         const ctx = await syncWireAuthContext()
-        return invokeTauri<LaunchNativeHandoffResult>('cmd_terminal_handoff_launch', {
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch during native handoff launch')
+        }
+        const res = await invokeTauri<LaunchNativeHandoffResult>('cmd_terminal_handoff_launch', {
           input: {
+            desktop_auth_epoch: ctx.desktop_auth_epoch,
             account_epoch: ctx.desktop_auth_epoch,
             handoff_id: handoffId,
             preferred_app: preferredApp,
           },
         })
+        if (
+          getAccountEpoch() !== startUiEpoch ||
+          getWireAuthEpoch() !== ctx.desktop_auth_epoch
+        ) {
+          throw new Error('AccountEpochMismatch: discarded stale handoff launch response')
+        }
+        return res
       },
       async queryNativeHandoffStatus(handoffId, principalId) {
+        const startUiEpoch = getAccountEpoch()
         const ctx = await syncWireAuthContext()
-        const res = await invokeTauri<{ transaction?: HandoffTransactionView }>('cmd_terminal_handoff_status', {
-          accountEpoch: ctx.desktop_auth_epoch,
-          handoffId,
-          principalId: principalId ?? ctx.daemon_principal_id ?? null,
-        })
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch during native handoff status query')
+        }
+        const res = await invokeTauri<{ transaction?: HandoffTransactionView }>(
+          'cmd_terminal_handoff_status',
+          {
+            desktopAuthEpoch: ctx.desktop_auth_epoch,
+            desktop_auth_epoch: ctx.desktop_auth_epoch,
+            accountEpoch: ctx.desktop_auth_epoch,
+            handoffId,
+            principalId: principalId ?? ctx.daemon_principal_id ?? null,
+          },
+        )
+        if (
+          getAccountEpoch() !== startUiEpoch ||
+          getWireAuthEpoch() !== ctx.desktop_auth_epoch
+        ) {
+          throw new Error('AccountEpochMismatch: discarded stale handoff status response')
+        }
         if (res?.transaction) return res.transaction
         return res as unknown as HandoffTransactionView
       },
       async listExecJobs(tenantId = '') {
+        const startUiEpoch = getAccountEpoch()
         const res = await invokeTauri<unknown>('cmd_exec_jobs_list', { tenantId, limit: 50 })
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch: discarded stale exec job list')
+        }
         return adaptExecJobList(res)
+      },
+      async getExecJobDetail(jobId, tenantId = '') {
+        const startUiEpoch = getAccountEpoch()
+        const res = await invokeTauri<unknown>('cmd_exec_job_get', { tenantId, jobId })
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch: discarded stale exec job detail')
+        }
+        return adaptExecJobDetail(res)
       },
       async createExecJob(input, tenantId = '') {
         const payload = toServerCreateExecJobPayload(input)
@@ -2434,42 +2643,88 @@ function createTauriDesktopApi(): DesktopApi {
         return syncWireAuthContext()
       },
       async openStream(input) {
-        return invokeTauri<TerminalStreamOpenResult>('cmd_terminal_stream_open', { input })
+        const startUiEpoch = getAccountEpoch()
+        const ctx = await syncWireAuthContext()
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch before terminal stream open')
+        }
+        const desktopEpoch = input.desktop_auth_epoch ?? ctx.desktop_auth_epoch
+        const fencedInput: TerminalStreamOpenInput = {
+          ...input,
+          account_epoch: desktopEpoch,
+          desktop_auth_epoch: desktopEpoch,
+          daemon_account_epoch: input.daemon_account_epoch ?? ctx.daemon_account_epoch,
+        }
+        const res = await invokeTauri<TerminalStreamOpenResult>('cmd_terminal_stream_open', {
+          input: fencedInput,
+        })
+        if (
+          getAccountEpoch() !== startUiEpoch ||
+          getWireAuthEpoch() !== desktopEpoch
+        ) {
+          void invokeTauri('cmd_terminal_stream_close', {
+            accountEpoch: desktopEpoch,
+            desktop_auth_epoch: desktopEpoch,
+            streamId: res.stream_id,
+          }).catch(() => {})
+          throw new Error('AccountEpochMismatch: discarded stale terminal stream open')
+        }
+        return res
       },
       async sendStreamInput(accountEpoch, streamId, outputGeneration, dataB64) {
+        if (accountEpoch !== getWireAuthEpoch()) {
+          throw new Error('AccountEpochMismatch during stream input')
+        }
         await invokeTauri('cmd_terminal_stream_send_input', {
           accountEpoch,
+          desktop_auth_epoch: accountEpoch,
           streamId,
           outputGeneration,
           dataB64,
         })
       },
       async ackStreamBytes(accountEpoch, streamId, outputGeneration, creditBytes) {
+        if (accountEpoch !== getWireAuthEpoch()) {
+          throw new Error('AccountEpochMismatch during stream byte ack')
+        }
         await invokeTauri('cmd_terminal_stream_ack_bytes', {
           accountEpoch,
+          desktop_auth_epoch: accountEpoch,
           streamId,
           outputGeneration,
           creditBytes,
         })
       },
       async ackSnapshotBarrier(accountEpoch, streamId, outputGeneration, barrierSeq) {
+        if (accountEpoch !== getWireAuthEpoch()) {
+          throw new Error('AccountEpochMismatch during snapshot barrier ack')
+        }
         await invokeTauri('cmd_terminal_stream_ack_barrier', {
           accountEpoch,
+          desktop_auth_epoch: accountEpoch,
           streamId,
           outputGeneration,
           barrierSeq,
         })
       },
       async sendStreamControl(accountEpoch, streamId, outputGeneration, control) {
+        if (accountEpoch !== getWireAuthEpoch()) {
+          throw new Error('AccountEpochMismatch during stream control')
+        }
         await invokeTauri('cmd_terminal_stream_control', {
           accountEpoch,
+          desktop_auth_epoch: accountEpoch,
           streamId,
           outputGeneration,
           control,
         })
       },
       async closeStream(accountEpoch, streamId) {
-        await invokeTauri('cmd_terminal_stream_close', { accountEpoch, streamId })
+        await invokeTauri('cmd_terminal_stream_close', {
+          accountEpoch,
+          desktop_auth_epoch: accountEpoch,
+          streamId,
+        })
       },
       async disposeStreamEpoch(reason) {
         return invokeTauri<number>('cmd_terminal_stream_dispose_epoch', {

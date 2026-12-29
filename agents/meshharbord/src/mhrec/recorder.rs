@@ -553,6 +553,23 @@ impl MhRecRecorder {
         &self.manifest
     }
 
+    /// Dynamically tighten or adjust this recorder's allocated node-wide blob budget slice
+    /// (`Board A F4`), enforcing fail-closed pause if current bytes already exceed the new cap.
+    pub fn update_node_blob_budget(&mut self, new_budget_bytes: u64) {
+        self.config.node_local_blob_budget_bytes = new_budget_bytes;
+        if new_budget_bytes == 0 || self.config.effective_active_cap_bytes() == 0 {
+            self.manifest.paused = true;
+            if self.manifest.frame_count == 0 {
+                self.manifest.recording_state = RecordingState::Unavailable;
+                self.manifest.completeness = RecordingCompleteness::Unavailable;
+            } else {
+                self.manifest.recording_state = RecordingState::Interrupted;
+                self.manifest.completeness = RecordingCompleteness::Interrupted;
+            }
+            let _ = self.publish_manifest_atomic(&[]);
+        }
+    }
+
     pub fn index(&self) -> &[FrameIndexEntry] {
         &self.index
     }
@@ -594,6 +611,9 @@ impl MhRecRecorder {
             });
         }
 
+        let _worker_guard = crate::ssh_persist::resource_broker()
+            .try_acquire_worker_guard()
+            .map_err(|e| MhRecError::Unavailable(format!("compression worker cap reached: {e}")))?;
         let raw_offset_end = raw_offset_start.saturating_add(raw_bytes.len() as u64);
         let frame = SealedFrame::seal(
             self.manifest.next_frame_seq,
@@ -625,6 +645,9 @@ impl MhRecRecorder {
         if self.manifest.paused {
             return Ok(AppendOutcome::SkippedPaused);
         }
+        let _worker_guard = crate::ssh_persist::resource_broker()
+            .try_acquire_worker_guard()
+            .map_err(|e| MhRecError::Unavailable(format!("compression worker cap reached: {e}")))?;
         let frame = SealedFrame::seal(
             self.manifest.next_frame_seq,
             ts_start_ms,

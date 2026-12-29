@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -37,7 +37,7 @@ use meshharbor_services::dao::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, broadcast};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{FleetState, agent_exec};
@@ -45,6 +45,142 @@ use crate::{FleetState, agent_exec};
 use super::snippets::{FrozenExecSpec, ResolvedRuntimePayload, hydrate_runtime_payload};
 
 const BROKER_CHANNEL_CAPACITY: usize = 256;
+const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const LEASE_EXTEND_MS: i64 = 60_000;
+const TERMINAL_PERSIST_MAX_ATTEMPTS: u32 = 6;
+
+static TERMINAL_PERSIST_UNRECOVERABLE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Count of unrecoverable terminal-outcome persistence failures observed across
+/// the process after bounded retry exhaustion (Board B #6 telemetry).
+pub fn terminal_persist_unrecoverable_failures() -> u64 {
+    TERMINAL_PERSIST_UNRECOVERABLE_FAILURES.load(Ordering::Relaxed)
+}
+
+fn is_retryable_exec_error(err: &ExecJobsError) -> bool {
+    matches!(err, ExecJobsError::Dao(_))
+}
+
+fn retry_backoff_delay(attempt_id: Uuid, attempt_idx: u32) -> Duration {
+    let exp_ms = 25u64.saturating_mul(1u64 << attempt_idx.min(5));
+    let jitter_ms = ((attempt_id.as_u128() as u64).wrapping_add(u64::from(attempt_idx) * 19)) % 29;
+    Duration::from_millis(exp_ms.saturating_add(jitter_ms))
+}
+
+/// RAII handle driving periodic renewable attempt-lease heartbeats every ~15s
+/// while an active worker task is executing (Board B #5), aborting immediately
+/// on completion, cancellation, or drop.
+struct AttemptLeaseHeartbeat {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl AttemptLeaseHeartbeat {
+    fn start(
+        dao: ExecJobsDao,
+        tenant_id: ObjectId,
+        attempt_id: Uuid,
+        lease_owner: Option<String>,
+    ) -> Self {
+        let Some(owner) = lease_owner.filter(|s| !s.trim().is_empty()) else {
+            return Self { handle: None };
+        };
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(LEASE_HEARTBEAT_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                match dao
+                    .renew_attempt_lease(tenant_id, attempt_id, &owner, LEASE_EXTEND_MS, Utc::now())
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        warn!(%attempt_id, %e, "fleet-exec: lease renewal failed; will retry on next heartbeat");
+                    }
+                }
+            }
+        });
+        Self {
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for AttemptLeaseHeartbeat {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Persist terminal attempt outcome with bounded jittered exponential backoff on
+/// transient PG serialization/deadlock/connection errors so known terminal
+/// results are NEVER silently discarded (Board B #6).
+#[allow(clippy::too_many_arguments)]
+pub async fn settle_attempt_outcome_with_retry(
+    dao: &ExecJobsDao,
+    audit_dao: Option<&ExecAuditDao>,
+    broker: Option<&ExecJobBroker>,
+    tenant_id: ObjectId,
+    attempt_id: Uuid,
+    caller_user_id: Option<ObjectId>,
+    outcome: &ExecOutcome,
+    secret_values_to_scrub: &[String],
+) -> Result<Option<meshharbor_services::dao::exec_jobs::CompleteAttemptResult>, ExecJobsError> {
+    let mut last_err: Option<ExecJobsError> = None;
+    for attempt_idx in 0..TERMINAL_PERSIST_MAX_ATTEMPTS {
+        match settle_attempt_outcome(
+            dao,
+            audit_dao,
+            broker,
+            tenant_id,
+            attempt_id,
+            caller_user_id,
+            outcome,
+            secret_values_to_scrub,
+            Utc::now(),
+        )
+        .await
+        {
+            Ok(res) => return Ok(res),
+            Err(err) => {
+                let retryable = is_retryable_exec_error(&err);
+                if retryable && attempt_idx + 1 < TERMINAL_PERSIST_MAX_ATTEMPTS {
+                    let delay = retry_backoff_delay(attempt_id, attempt_idx);
+                    warn!(
+                        %attempt_id,
+                        retry = attempt_idx + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        %err,
+                        "fleet-exec: transient error persisting terminal attempt outcome; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    last_err = Some(err);
+                    continue;
+                }
+                TERMINAL_PERSIST_UNRECOVERABLE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                error!(
+                    %attempt_id,
+                    attempts = attempt_idx + 1,
+                    %err,
+                    "fleet-exec: unrecoverable failure persisting terminal attempt outcome"
+                );
+                return Err(err);
+            }
+        }
+    }
+    let err = last_err.unwrap_or_else(|| ExecJobsError::InvalidInput("retry exhausted".into()));
+    TERMINAL_PERSIST_UNRECOVERABLE_FAILURES.fetch_add(1, Ordering::Relaxed);
+    error!(
+        %attempt_id,
+        %err,
+        "fleet-exec: terminal attempt outcome persistence exhausted retries"
+    );
+    Err(err)
+}
 
 /// Real-time SSE event pushed to `/tenant/{tenant_id}/exec/jobs/{job_id}/stream`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -545,11 +681,29 @@ pub async fn execute_attempts_with_transport<T: ExecAttemptTransport + 'static>(
             let Ok(_permit) = sem.acquire_owned().await else {
                 return;
             };
+            let _lease_heartbeat = AttemptLeaseHeartbeat::start(
+                dao.clone(),
+                tenant_id,
+                attempt.attempt_id,
+                attempt.lease_owner.clone(),
+            );
             let now = Utc::now();
             if fail_fast && failed_flag.load(Ordering::Acquire) {
-                let _ = dao
-                    .mark_run_skipped(tenant_id, attempt.run_id, attempt.attempt_id, now)
-                    .await;
+                for retry in 0..4u32 {
+                    match dao
+                        .mark_run_skipped(tenant_id, attempt.run_id, attempt.attempt_id, Utc::now())
+                        .await
+                    {
+                        Ok(_) => break,
+                        Err(e) if is_retryable_exec_error(&e) && retry < 3 => {
+                            tokio::time::sleep(retry_backoff_delay(attempt.attempt_id, retry)).await;
+                        }
+                        Err(e) => {
+                            error!(attempt_id = %attempt.attempt_id, %e, "fleet-exec: failed to mark run skipped");
+                            break;
+                        }
+                    }
+                }
                 return;
             }
 
@@ -571,9 +725,21 @@ pub async fn execute_attempts_with_transport<T: ExecAttemptTransport + 'static>(
                         .await;
                     return;
                 }
-                let _ = dao
-                    .mark_run_unreachable(tenant_id, attempt.run_id, attempt.attempt_id, now)
-                    .await;
+                for retry in 0..4u32 {
+                    match dao
+                        .mark_run_unreachable(tenant_id, attempt.run_id, attempt.attempt_id, Utc::now())
+                        .await
+                    {
+                        Ok(_) => break,
+                        Err(e) if is_retryable_exec_error(&e) && retry < 3 => {
+                            tokio::time::sleep(retry_backoff_delay(attempt.attempt_id, retry)).await;
+                        }
+                        Err(e) => {
+                            error!(attempt_id = %attempt.attempt_id, %e, "fleet-exec: failed to mark run unreachable");
+                            break;
+                        }
+                    }
+                }
                 if let Some(ref b) = broker
                     && let Ok(detail) = dao.get_job_detail(tenant_id, job_id).await
                 {
@@ -618,20 +784,37 @@ pub async fn execute_attempts_with_transport<T: ExecAttemptTransport + 'static>(
                     let payload = match hydrate_runtime_payload(&spec, &secrets, target_os) {
                         Ok(p) => p,
                         Err(ExecJobsError::SecretExpired) => {
-                            let _ = dao
-                                .complete_attempt(&CompleteAttemptInput {
-                                    tenant_id,
-                                    attempt_id: attempt.attempt_id,
-                                    process_outcome: ExecProcessOutcome::SecretExpired,
-                                    exit_code: None,
-                                    containment_status: ExecContainmentStatus::ConfirmedClean,
-                                    output_drain_status: ExecOutputDrainStatus::Complete,
-                                    truncated_stdout_bytes: 0,
-                                    truncated_stderr_bytes: 0,
-                                    audit_id: None,
-                                    now: Utc::now(),
-                                })
-                                .await;
+                            for retry in 0..4u32 {
+                                match dao
+                                    .complete_attempt(&CompleteAttemptInput {
+                                        tenant_id,
+                                        attempt_id: attempt.attempt_id,
+                                        process_outcome: ExecProcessOutcome::SecretExpired,
+                                        exit_code: None,
+                                        containment_status: ExecContainmentStatus::ConfirmedClean,
+                                        output_drain_status: ExecOutputDrainStatus::Complete,
+                                        truncated_stdout_bytes: 0,
+                                        truncated_stderr_bytes: 0,
+                                        audit_id: None,
+                                        now: Utc::now(),
+                                    })
+                                    .await
+                                {
+                                    Ok(_) => break,
+                                    Err(e) if is_retryable_exec_error(&e) && retry < 3 => {
+                                        tokio::time::sleep(retry_backoff_delay(
+                                            attempt.attempt_id,
+                                            retry,
+                                        ))
+                                        .await;
+                                    }
+                                    Err(e) => {
+                                        error!(attempt_id = %attempt.attempt_id, %e, "fleet-exec: failed to persist secret_expired completion");
+                                        break;
+                                    }
+                                }
+                            }
+                            failed_flag.store(true, Ordering::Release);
                             return;
                         }
                         Err(e) => {
@@ -677,7 +860,7 @@ pub async fn execute_attempts_with_transport<T: ExecAttemptTransport + 'static>(
                         },
                     };
 
-                    if let Ok(Some(settled)) = settle_attempt_outcome(
+                    match settle_attempt_outcome_with_retry(
                         &dao,
                         audit_dao.as_ref(),
                         broker.as_deref(),
@@ -686,18 +869,29 @@ pub async fn execute_attempts_with_transport<T: ExecAttemptTransport + 'static>(
                         caller_user_id,
                         &outcome,
                         &payload.secret_values,
-                        Utc::now(),
                     )
                     .await
-                        && matches!(
-                            settled.derived_status,
-                            ExecRunStatus::Failed
-                                | ExecRunStatus::TimedOut
-                                | ExecRunStatus::Unknown
-                                | ExecRunStatus::SecretExpired
-                        )
                     {
-                        failed_flag.store(true, Ordering::Release);
+                        Ok(Some(settled))
+                            if matches!(
+                                settled.derived_status,
+                                ExecRunStatus::Failed
+                                    | ExecRunStatus::TimedOut
+                                    | ExecRunStatus::Unknown
+                                    | ExecRunStatus::SecretExpired
+                            ) =>
+                        {
+                            failed_flag.store(true, Ordering::Release);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            error!(
+                                attempt_id = %attempt.attempt_id,
+                                %e,
+                                "fleet-exec: terminal outcome persistence failed after retries"
+                            );
+                            failed_flag.store(true, Ordering::Release);
+                        }
                     }
                 }
                 Ok(AttemptDispatchGate::CancelledBeforeStart { run, attempt }) => {
@@ -1052,12 +1246,21 @@ where
 }
 
 /// Dispatch one production outbox batch directly from PostgreSQL via `FleetState`.
+/// Only immediately runnable attempts within each job's SQL-enforced `parallelism`
+/// ceiling are claimed (with renewable 60s leases renewed every 15s while live).
+/// Each spawned job slice notifies `exec_outbox_notify` on completion so subsequent
+/// batches advance immediately while preserving job-wide `parallelism` & `fail_fast`.
 pub async fn run_production_outbox_cycle(state: &FleetState) -> usize {
     let now = Utc::now();
-    let claimed = match state.exec_jobs.claim_pending_outbox_attempts(64, now).await {
+    let lease_owner = format!("outbox-{}", Uuid::new_v4());
+    let claimed = match state
+        .exec_jobs
+        .claim_pending_outbox_attempts_with_lease(64, &lease_owner, LEASE_EXTEND_MS, now)
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => {
-            warn!(%e, "fleet-exec outbox: claim_pending_outbox_attempts failed");
+            warn!(%e, "fleet-exec outbox: claim_pending_outbox_attempts_with_lease failed");
             return 0;
         }
     };
@@ -1102,34 +1305,37 @@ pub async fn run_production_outbox_cycle(state: &FleetState) -> usize {
                     }
                 }
             }
-            if attempts_with_os.is_empty() {
-                return;
+            if !attempts_with_os.is_empty() {
+                let transport = Arc::new(FleetHubTransport {
+                    state: st.clone(),
+                    tenant_id: tid,
+                    caller_user_id: job.created_by_user_id,
+                    caller_display,
+                    agents_by_id,
+                });
+                let dao = (*st.exec_jobs).clone();
+                let audit_dao = Some(ExecAuditDao::new(&st.core.db));
+                let cipher = (*st.exec_secret_cipher).clone();
+                let broker = Some(Arc::clone(&st.exec_job_broker));
+                execute_attempts_with_transport(
+                    dao,
+                    audit_dao,
+                    cipher,
+                    broker,
+                    transport,
+                    tid,
+                    job_id,
+                    attempts_with_os,
+                    job.parallelism.max(1) as usize,
+                    job.fail_fast,
+                    Some(job.created_by_user_id),
+                )
+                .await;
             }
-            let transport = Arc::new(FleetHubTransport {
-                state: st.clone(),
-                tenant_id: tid,
-                caller_user_id: job.created_by_user_id,
-                caller_display,
-                agents_by_id,
-            });
-            let dao = (*st.exec_jobs).clone();
-            let audit_dao = Some(ExecAuditDao::new(&st.core.db));
-            let cipher = (*st.exec_secret_cipher).clone();
-            let broker = Some(Arc::clone(&st.exec_job_broker));
-            execute_attempts_with_transport(
-                dao,
-                audit_dao,
-                cipher,
-                broker,
-                transport,
-                tid,
-                job_id,
-                attempts_with_os,
-                job.parallelism.max(1) as usize,
-                job.fail_fast,
-                Some(job.created_by_user_id),
-            )
-            .await;
+            // Immediately wake the outbox loop so the next runnable slot(s) of
+            // multi-batch jobs (e.g. >64 targets with parallelism=1) or fail_fast
+            // skip sweeps execute without waiting for the 5s dispatch tick!
+            st.exec_outbox_notify.notify_one();
         });
     }
     count

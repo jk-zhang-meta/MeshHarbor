@@ -2784,40 +2784,45 @@ pub enum ClientMsg {
     },
 
     /// Agent -> Control Plane correlated reply to [`ServerMsg::SshRecordingSearchRequest`].
+    ///
+    /// When the caller provided an ephemeral E2EE key (`client_pub_b64` + `client_nonce_b64`),
+    /// `hits` MUST be empty and matching snippets are carried solely inside `ciphertext_b64`.
     #[serde(rename = "rc:ssh.recording_search_resp")]
     SshRecordingSearchResponse {
         request_id: String,
+        #[serde(default)]
         hits: Vec<serde_json::Value>,
         scanned_decompressed_bytes: u64,
         elapsed_ms: u64,
         truncated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_pub_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_nonce_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_auth_sig_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ciphertext_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
 
-    /// Agent -> Control Plane correlated reply to [`ServerMsg::SshRecordingEventsRequest`].
+    /// Agent -> Control Plane correlated opaque E2EE reply to [`ServerMsg::SshRecordingEventsRequest`].
+    ///
+    /// Carries ONLY ciphertext encrypted directly to the requesting client's ephemeral P-256 key;
+    /// zero recording bytes or replay events ever cross the Control Plane in plaintext.
     #[serde(rename = "rc:ssh.recording_events_resp")]
     SshRecordingEventsResponse {
         request_id: String,
         ok: bool,
-        #[serde(default)]
-        events: Vec<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        content_text: Option<String>,
+        agent_pub_b64: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        content_b64: Option<String>,
-        #[serde(default)]
-        cols: u16,
-        #[serde(default)]
-        rows: u16,
-        #[serde(default)]
-        duration_ms: u64,
-        #[serde(default)]
-        replaced_non_utf8_bytes: u64,
-        #[serde(default)]
-        compaction_gaps: u64,
-        #[serde(default)]
-        truncated: bool,
+        agent_nonce_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_auth_sig_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ciphertext_b64: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -2836,6 +2841,8 @@ pub enum ClientMsg {
         binding_gen: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binding_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed_input_offset: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5449,18 +5456,24 @@ pub enum ServerMsg {
         max_decompressed_bytes: u64,
         max_cpu_wall_ms: u64,
         max_hits: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_pub_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_nonce_b64: Option<String>,
     },
 
-    /// Control Plane -> Agent bounded zero-disk recording replay events / export RPC.
+    /// Control Plane -> Agent bounded zero-disk E2EE recording replay events / export RPC.
     #[serde(rename = "rc:ssh.recording_events_req")]
     SshRecordingEventsRequest {
         request_id: String,
         session_id: String,
         format: String,
         max_bytes: u64,
+        client_pub_b64: String,
+        client_nonce_b64: String,
     },
 
-    /// Control Plane -> Agent authoritative session control transition (`handoff` / `steal` / `watch` / `attach` / `detach` / `kill`).
+    /// Control Plane -> Agent authoritative session control transition (`handoff` / `steal` / `watch` / `attach` / `detach` / `kill` / `notify_policy`).
     #[serde(rename = "rc:ssh.session_control_req")]
     SshSessionControlRequest {
         request_id: String,
@@ -5472,6 +5485,10 @@ pub enum ServerMsg {
         expected_writer_gen: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify_min_secs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify_on_nonzero: Option<bool>,
     },
 }
 

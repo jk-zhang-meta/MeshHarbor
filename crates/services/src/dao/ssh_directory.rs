@@ -294,6 +294,12 @@ pub struct SshSessionRow {
     pub pinned: bool,
     pub exit_code: Option<i32>,
     pub attached_viewers: i32,
+    pub writer_gen: u64,
+    pub binding_gen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_min_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_on_nonzero: Option<bool>,
     pub last_activity_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub exited_at: Option<DateTime<Utc>>,
@@ -788,6 +794,10 @@ fn row_to_session(row: &PgRow) -> Result<SshSessionRow, SshDirectoryError> {
     let conn_str: String = row.try_get("connectivity_state").map_err(map_pg_err)?;
     let attach_str: String = row.try_get("attachment_state").map_err(map_pg_err)?;
     let rec_str: String = row.try_get("recording_state").map_err(map_pg_err)?;
+    let writer_gen_raw: i64 = row.try_get("writer_gen").map_err(map_pg_err)?;
+    let binding_gen_raw: i64 = row.try_get("binding_gen").map_err(map_pg_err)?;
+    let notify_min_secs_raw: Option<i32> = row.try_get("notify_min_secs").map_err(map_pg_err)?;
+    let notify_on_nonzero: Option<bool> = row.try_get("notify_on_nonzero").map_err(map_pg_err)?;
     Ok(SshSessionRow {
         session_id: row.try_get("session_id").map_err(map_pg_err)?,
         tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
@@ -808,6 +818,10 @@ fn row_to_session(row: &PgRow) -> Result<SshSessionRow, SshDirectoryError> {
         pinned: row.try_get("pinned").map_err(map_pg_err)?,
         exit_code: row.try_get("exit_code").map_err(map_pg_err)?,
         attached_viewers: row.try_get("attached_viewers").map_err(map_pg_err)?,
+        writer_gen: u64::try_from(writer_gen_raw).unwrap_or(0),
+        binding_gen: u64::try_from(binding_gen_raw).unwrap_or(0),
+        notify_min_secs: notify_min_secs_raw.and_then(|v| u32::try_from(v).ok()),
+        notify_on_nonzero,
         last_activity_at: row.try_get("last_activity_at").map_err(map_pg_err)?,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         exited_at: row.try_get("exited_at").map_err(map_pg_err)?,
@@ -840,7 +854,8 @@ const SESSION_SELECT_COLS: &str = "\
     session_id, tenant_id, agent_id, host_incarnation, owner_principal_id, \
     process_state, connectivity_state, attachment_state, recording_state, \
     name, tags_serialized, cwd, fg_process, writer_device, persistence_caps_json, \
-    metadata_revision, pinned, exit_code, attached_viewers, last_activity_at, \
+    metadata_revision, pinned, exit_code, attached_viewers, writer_gen, \
+    binding_gen, notify_min_secs, notify_on_nonzero, last_activity_at, \
     created_at, exited_at";
 
 const MANIFEST_SELECT_COLS: &str = "\
@@ -2462,6 +2477,66 @@ impl SshDirectoryDao {
         } else {
             Ok(None)
         }
+    }
+
+    /// Persist authoritative live `writer_gen` and `binding_gen` observed from the
+    /// target host's `SessionArbiter` (fixed-width columns — zero variable byte delta).
+    pub async fn update_session_writer_lease(
+        &self,
+        tenant_id: ObjectId,
+        session_id: Uuid,
+        writer_gen: Option<u64>,
+        binding_gen: Option<u64>,
+    ) -> Result<bool, SshDirectoryError> {
+        if writer_gen.is_none() && binding_gen.is_none() {
+            return Ok(false);
+        }
+        let wg = writer_gen.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        let bg = binding_gen.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        let res = sqlx::query(
+            "UPDATE ssh_sessions \
+             SET writer_gen = COALESCE($3, writer_gen), \
+                 binding_gen = COALESCE($4, binding_gen), \
+                 updated_at = now() \
+             WHERE tenant_id = $1 AND session_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .bind(wg)
+        .bind(bg)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Persist authoritative session notification policy (`notify_min_secs` and
+    /// `notify_on_nonzero`) after the target host acknowledges `notify_policy`.
+    pub async fn update_session_notify_policy(
+        &self,
+        tenant_id: ObjectId,
+        session_id: Uuid,
+        notify_min_secs: Option<u32>,
+        notify_on_nonzero: Option<bool>,
+    ) -> Result<Option<SshSessionRow>, SshDirectoryError> {
+        let min_secs = notify_min_secs.map(|v| i32::try_from(v).unwrap_or(i32::MAX));
+        let sql = format!(
+            "UPDATE ssh_sessions \
+             SET notify_min_secs = COALESCE($3, notify_min_secs), \
+                 notify_on_nonzero = COALESCE($4, notify_on_nonzero), \
+                 updated_at = now() \
+             WHERE tenant_id = $1 AND session_id = $2 \
+             RETURNING {SESSION_SELECT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(session_id)
+            .bind(min_secs)
+            .bind(notify_on_nonzero)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_session).transpose()
     }
 
     /// Mark all sessions for an agent `connectivity_state = 'offline'` without

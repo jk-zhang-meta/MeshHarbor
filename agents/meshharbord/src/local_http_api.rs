@@ -401,6 +401,10 @@ struct LocalSessionControlRequest {
     account_epoch: Option<u64>,
     #[serde(default)]
     device_label: Option<String>,
+    #[serde(default)]
+    notify_min_secs: Option<u32>,
+    #[serde(default)]
+    notify_on_nonzero: Option<bool>,
 }
 
 fn verify_local_session_caller(
@@ -1269,13 +1273,28 @@ pub async fn dispatch_local_api(
                     .handoff
                     .claim_recipient(handoff_id, &caller, req.recipient_pid, now)
                 {
-                    Ok(tx) => (
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "ok": true,
-                            "transaction": tx,
-                        }),
-                    ),
+                    Ok(tx) => {
+                        if let meshharbor_node_core::session::HandoffState::Prepared {
+                            recipient_binding_id,
+                            ..
+                        } = &tx.state
+                        {
+                            let _ = hub.session_stream.register_prepared_handoff_binding(
+                                caller.account_epoch,
+                                tx.session_key.session_id,
+                                tx.session_key.host_incarnation,
+                                tx.handoff_id,
+                                *recipient_binding_id,
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "ok": true,
+                                "transaction": tx,
+                            }),
+                        )
+                    }
                     Err(e) => map_handoff_err(e),
                 };
             }
@@ -1297,10 +1316,12 @@ pub async fn dispatch_local_api(
                     }
                 };
                 let caller = resolve_handoff_caller(hub, req.principal_id, req.account_epoch);
+                let captured_epoch = caller.account_epoch;
                 let now = req.now_ms.unwrap_or_else(handoff_now_unix_ms);
                 let device_label = req.device_label.clone();
                 let caller_principal = caller.principal_id.clone();
                 let stream_hub = Arc::clone(&hub.session_stream);
+                let handoff_mgr = Arc::clone(&hub.handoff);
                 return match hub
                     .handoff
                     .commit_handoff_async(
@@ -1308,41 +1329,123 @@ pub async fn dispatch_local_api(
                         &caller,
                         req.recipient_binding_id,
                         now,
-                        move |skey, expected_gen, rbid| async move {
+                        move |hid, skey, expected_gen, rbid| async move {
                             #[cfg(feature = "ssh-server")]
                             {
-                                let lease = crate::ssh_persist::commit_session_handoff(
+                                use crate::ssh_persist::SessionHandoffCommitResult;
+                                use crate::ssh_persist::handoff::HostCommitHandoffOutcome;
+                                match crate::ssh_persist::commit_session_handoff(
+                                    hid,
+                                    skey,
+                                    expected_gen,
+                                    rbid,
+                                    caller_principal.clone(),
+                                    device_label,
+                                )
+                                .await?
+                                {
+                                    SessionHandoffCommitResult::Committed {
+                                        lease,
+                                        confirmed_input_offset,
+                                    } => {
+                                        if !stream_hub.record_local_writer_lease_if_epoch(
+                                            captured_epoch,
+                                            skey.session_id,
+                                            skey.host_incarnation,
+                                            lease.clone(),
+                                        ) {
+                                            rollback_writer_lease_on_host(
+                                                skey,
+                                                &lease,
+                                                &caller_principal,
+                                            )
+                                            .await;
+                                            return Err(
+                                                "account_epoch_changed: account epoch changed while handoff commit IPC was in flight"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        let new_gen = lease.writer_gen;
+                                        handoff_mgr.record_committed_lease(
+                                            hid,
+                                            lease,
+                                            confirmed_input_offset,
+                                        );
+                                        Ok(HostCommitHandoffOutcome::Committed {
+                                            new_writer_gen: new_gen,
+                                        })
+                                    }
+                                    SessionHandoffCommitResult::QuiescencePending {
+                                        writer_gen,
+                                        binding_gen,
+                                        blocked_since_ms,
+                                    } => {
+                                        if stream_hub.account_epoch() != captured_epoch {
+                                            return Err(
+                                                "account_epoch_changed: account epoch changed while handoff entered quiescence"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        Ok(HostCommitHandoffOutcome::PendingQuiescence {
+                                            writer_gen,
+                                            binding_gen,
+                                            blocked_since_ms,
+                                        })
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "ssh-server"))]
+                            {
+                                let _ = (
+                                    hid,
                                     skey,
                                     expected_gen,
                                     rbid,
                                     caller_principal,
                                     device_label,
-                                )
-                                .await?;
-                                let new_gen = lease.writer_gen;
-                                stream_hub.record_local_writer_lease(
-                                    skey.session_id,
-                                    skey.host_incarnation,
-                                    lease,
+                                    stream_hub,
+                                    handoff_mgr,
+                                    captured_epoch,
                                 );
-                                Ok(new_gen)
-                            }
-                            #[cfg(not(feature = "ssh-server"))]
-                            {
-                                let _ = (skey, expected_gen, rbid, caller_principal, device_label, stream_hub);
                                 Err("ssh-server feature is disabled on this daemon".to_string())
                             }
                         },
                     )
                     .await
                 {
-                    Ok(tx) => (
-                        StatusCode::OK,
-                        serde_json::json!({
+                    Ok((tx, quiescence_pending)) => {
+                        let lease_json = hub.handoff.committed_lease(handoff_id).map(
+                            |(lease, confirmed_input_offset)| {
+                                serde_json::json!({
+                                    "writer_gen": lease.writer_gen,
+                                    "binding_gen": lease.binding_gen,
+                                    "binding_id": lease.binding_id,
+                                    "confirmed_input_offset": confirmed_input_offset,
+                                })
+                            },
+                        );
+                        let mut resp_json = serde_json::json!({
                             "ok": true,
+                            "quiescence_pending": quiescence_pending,
                             "transaction": tx,
-                        }),
-                    ),
+                        });
+                        if let Some(lj) = lease_json {
+                            resp_json["lease"] = lj;
+                        }
+                        (StatusCode::OK, resp_json)
+                    }
+                    Err(HandoffError::InvalidState(ref msg))
+                        if msg.contains("account_epoch_changed") =>
+                    {
+                        (
+                            StatusCode::CONFLICT,
+                            serde_json::json!({
+                                "ok": false,
+                                "code": "account_epoch_changed",
+                                "error": msg,
+                            }),
+                        )
+                    }
                     Err(e) => map_handoff_err(e),
                 };
             }
@@ -1399,14 +1502,67 @@ pub async fn dispatch_local_api(
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or_else(handoff_now_unix_ms);
             let caller = resolve_handoff_caller(hub, q_principal, q_epoch);
+            let captured_epoch = caller.account_epoch;
+            #[cfg(feature = "ssh-server")]
+            if hub.handoff.is_quiescence_pending(handoff_id).is_some()
+                && let Ok(pending_tx) = hub.handoff.query_status(handoff_id, &caller, q_now)
+            {
+                let skey = pending_tx.session_key;
+                if let Ok(outcome) =
+                    crate::ssh_persist::query_session_handoff_outcome(skey, handoff_id).await
+                {
+                    match outcome {
+                        crate::ssh_pty_host::arbiter::HostHandoffOutcome::Committed {
+                            lease,
+                            confirmed_input_offset,
+                        } => {
+                            let _ = hub.session_stream.record_local_writer_lease_if_epoch(
+                                captured_epoch,
+                                skey.session_id,
+                                skey.host_incarnation,
+                                lease.clone(),
+                            );
+                            let wg = lease.writer_gen;
+                            hub.handoff
+                                .record_committed_lease(handoff_id, lease, confirmed_input_offset);
+                            hub.handoff
+                                .apply_reconciled_host_outcome(handoff_id, q_now, Some(wg), None);
+                        }
+                        crate::ssh_pty_host::arbiter::HostHandoffOutcome::Rejected { reason } => {
+                            hub.handoff.apply_reconciled_host_outcome(
+                                handoff_id,
+                                q_now,
+                                None,
+                                Some(reason),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
             return match hub.handoff.query_status(handoff_id, &caller, q_now) {
-                Ok(tx) => (
-                    StatusCode::OK,
-                    serde_json::json!({
+                Ok(tx) => {
+                    let quiescence_pending = hub.handoff.is_quiescence_pending(handoff_id).is_some();
+                    let lease_json = hub.handoff.committed_lease(handoff_id).map(
+                        |(lease, confirmed_input_offset)| {
+                            serde_json::json!({
+                                "writer_gen": lease.writer_gen,
+                                "binding_gen": lease.binding_gen,
+                                "binding_id": lease.binding_id,
+                                "confirmed_input_offset": confirmed_input_offset,
+                            })
+                        },
+                    );
+                    let mut resp_json = serde_json::json!({
                         "ok": true,
+                        "quiescence_pending": quiescence_pending,
                         "transaction": tx,
-                    }),
-                ),
+                    });
+                    if let Some(lj) = lease_json {
+                        resp_json["lease"] = lj;
+                    }
+                    (StatusCode::OK, resp_json)
+                }
                 Err(e) => map_handoff_err(e),
             };
         }
@@ -1418,10 +1574,83 @@ pub async fn dispatch_local_api(
     )
 }
 
-#[cfg(not(feature = "ssh-server"))]
+/// Entrypoint invoked by `session_transport.rs` when handling an accepted authenticated
+/// overlay QUIC `Open` RPC targeting THIS daemon (strictly local-only, never re-routed).
+pub(crate) async fn execute_local_session_open_on_primary(
+    body_json: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let Some(hub) = primary_hub() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "primary local services hub is not initialized" }),
+        );
+    };
+    let bytes = serde_json::to_vec(&body_json).unwrap_or_default();
+    handle_local_session_open_inner(&hub, &bytes, false).await
+}
+
+/// Entrypoint invoked by `session_transport.rs` when handling an accepted authenticated
+/// overlay QUIC `Control` RPC targeting THIS daemon (strictly local-only, never re-routed).
+pub(crate) async fn execute_local_session_control_on_primary(
+    body_json: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let Some(hub) = primary_hub() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "primary local services hub is not initialized" }),
+        );
+    };
+    let bytes = serde_json::to_vec(&body_json).unwrap_or_default();
+    handle_local_session_control_inner(&hub, &bytes, false).await
+}
+
+#[cfg(feature = "ssh-server")]
+async fn rollback_writer_lease_on_host(
+    session_key: SessionKey,
+    lease: &meshharbor_node_core::session::WriterLease,
+    principal_id: &str,
+) {
+    use meshharbor_node_core::pty_resume::now_unix_ms;
+    use meshharbor_node_core::session::{
+        SESSION_PROTOCOL_REVISION, SessionControlIntent, SessionControlRequest,
+    };
+    let now = now_unix_ms();
+    let rb_req = SessionControlRequest {
+        protocol_revision: SESSION_PROTOCOL_REVISION,
+        request_id: Uuid::new_v4(),
+        issued_at_unix_ms: now,
+        expires_at_unix_ms: now.saturating_add(30_000),
+        request_digest: [0u8; 32],
+        session: session_key,
+        intent: SessionControlIntent::Disconnect {
+            writer_gen: lease.writer_gen,
+            binding_gen: lease.binding_gen,
+            binding_id: lease.binding_id,
+        },
+    }
+    .with_computed_digest();
+    let _ = crate::ssh_persist::send_session_control(
+        session_key,
+        rb_req,
+        principal_id.to_string(),
+        Some("epoch-fence-rollback".to_string()),
+        false,
+    )
+    .await;
+}
+
 async fn handle_local_session_open(
+    hub: &LocalServicesHub,
+    body: &[u8],
+) -> (StatusCode, serde_json::Value) {
+    handle_local_session_open_inner(hub, body, true).await
+}
+
+#[cfg(not(feature = "ssh-server"))]
+async fn handle_local_session_open_inner(
     _hub: &LocalServicesHub,
     _body: &[u8],
+    _allow_remote_route: bool,
 ) -> (StatusCode, serde_json::Value) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1430,9 +1659,10 @@ async fn handle_local_session_open(
 }
 
 #[cfg(feature = "ssh-server")]
-async fn handle_local_session_open(
+async fn handle_local_session_open_inner(
     hub: &LocalServicesHub,
     body: &[u8],
+    allow_remote_route: bool,
 ) -> (StatusCode, serde_json::Value) {
     use meshharbor_node_core::pty_resume::{
         DEFAULT_RING_BYTES, RunAsDescriptor, SessionDescriptor, SessionId, SessionMode,
@@ -1454,6 +1684,21 @@ async fn handle_local_session_open(
         Err(resp) => return resp,
     };
 
+    // Remote target routing (`Board A F6`, `Board C #2`): compare requested `agent_id`
+    // against this daemon's own enrolled `agent_id`. NEVER silently spawn locally when
+    // targeting a remote peer — route over authenticated overlay QUIC or fail closed 502!
+    if allow_remote_route
+        && let Some(ref requested_aid) = req.agent_id
+        && hub.session_stream.is_remote_target_agent(requested_aid)
+    {
+        let raw_json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        return crate::ssh_persist::session_transport::remote_session_open(
+            requested_aid.trim(),
+            raw_json,
+        )
+        .await;
+    }
+
     let cols = req.initial_cols.unwrap_or(120);
     let rows = req.initial_rows.unwrap_or(36);
     if let Err(e) = crate::ssh_persist::resource_broker().validate_geometry(cols, rows) {
@@ -1470,6 +1715,7 @@ async fn handle_local_session_open(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| hub.session_stream.local_agent_id())
         .unwrap_or_else(|| meshharbor_id::ObjectId::new().to_hex());
     let sid = SessionId::generate();
     let remote_user = req
@@ -1756,10 +2002,18 @@ async fn handle_local_session_open(
     )
 }
 
-#[cfg(not(feature = "ssh-server"))]
 async fn handle_local_session_control(
+    hub: &LocalServicesHub,
+    body: &[u8],
+) -> (StatusCode, serde_json::Value) {
+    handle_local_session_control_inner(hub, body, true).await
+}
+
+#[cfg(not(feature = "ssh-server"))]
+async fn handle_local_session_control_inner(
     _hub: &LocalServicesHub,
     _body: &[u8],
+    _allow_remote_route: bool,
 ) -> (StatusCode, serde_json::Value) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1768,14 +2022,15 @@ async fn handle_local_session_control(
 }
 
 #[cfg(feature = "ssh-server")]
-async fn handle_local_session_control(
+async fn handle_local_session_control_inner(
     hub: &LocalServicesHub,
     body: &[u8],
+    allow_remote_route: bool,
 ) -> (StatusCode, serde_json::Value) {
     use meshharbor_node_core::pty_resume::now_unix_ms;
     use meshharbor_node_core::session::{
-        ControlOutcome, DEFAULT_HANDOFF_DEADLINE_MS, DEFAULT_QUIESCE_WAIT_MS, ProcessSignal,
-        SESSION_PROTOCOL_REVISION, SessionControlIntent, SessionControlRequest,
+        ControlOutcome, DEFAULT_HANDOFF_DEADLINE_MS, DEFAULT_QUIESCE_WAIT_MS, NotifyPolicy,
+        ProcessSignal, SESSION_PROTOCOL_REVISION, SessionControlIntent, SessionControlRequest,
     };
 
     let req: LocalSessionControlRequest = match serde_json::from_slice(body) {
@@ -1791,6 +2046,18 @@ async fn handle_local_session_control(
         Ok(c) => c,
         Err(resp) => return resp,
     };
+
+    // Remote target routing (`Board A F6`, `Board C #2`): route to authenticated overlay
+    // peer or fail closed 502 — NEVER fall through to local sessions.
+    if allow_remote_route && hub.session_stream.is_remote_target_agent(&req.agent_id) {
+        let raw_json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        return crate::ssh_persist::session_transport::remote_session_control(
+            req.agent_id.trim(),
+            raw_json,
+        )
+        .await;
+    }
+
     let Ok(agent_oid) = req.agent_id.trim().parse::<meshharbor_id::ObjectId>() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1802,6 +2069,37 @@ async fn handle_local_session_control(
         session_id: req.session_id,
         host_incarnation: req.host_incarnation,
     };
+    // Capture account epoch BEFORE awaiting any host IPC (`Board A F7`).
+    let captured_epoch = caller.account_epoch;
+
+    if req.action.trim().eq_ignore_ascii_case("notify_policy") {
+        let policy = NotifyPolicy::Custom {
+            min_duration_secs: u64::from(req.notify_min_secs.unwrap_or(60)),
+            on_nonzero_exit: req.notify_on_nonzero.unwrap_or(true),
+        };
+        return match crate::ssh_persist::update_session_notify_policy(session_key, policy).await {
+            Ok(()) => {
+                if hub.session_stream.account_epoch() != captured_epoch {
+                    return (
+                        StatusCode::CONFLICT,
+                        serde_json::json!({
+                            "ok": false,
+                            "code": "account_epoch_changed",
+                            "error": "account epoch changed while notify_policy IPC was in flight",
+                        }),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": true, "status": "ok" }),
+                )
+            }
+            Err(detail) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "error": detail }),
+            ),
+        };
+    }
 
     let intent = match req.action.trim().to_ascii_lowercase().as_str() {
         "attach" => SessionControlIntent::Attach {
@@ -1910,6 +2208,7 @@ async fn handle_local_session_control(
     }
     .with_computed_digest();
 
+    let caller_principal_for_rb = caller.principal_id.clone();
     let resp = match crate::ssh_persist::send_session_control(
         session_key,
         ctrl_req,
@@ -1934,11 +2233,25 @@ async fn handle_local_session_control(
 
     match &resp.outcome {
         ControlOutcome::Granted { lease } | ControlOutcome::HandoffCommitted { lease } => {
-            hub.session_stream.record_local_writer_lease(
+            // Fence against account disposal during async host IPC (`Board A F7`):
+            // verify `current_account_epoch == captured_epoch` under the lease-cache lock
+            // before recording; on transition, roll back the host lease and return 409!
+            if !hub.session_stream.record_local_writer_lease_if_epoch(
+                captured_epoch,
                 session_key.session_id,
                 session_key.host_incarnation,
                 lease.clone(),
-            );
+            ) {
+                rollback_writer_lease_on_host(session_key, lease, &caller_principal_for_rb).await;
+                return (
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "ok": false,
+                        "code": "account_epoch_changed",
+                        "error": "account epoch changed while session control IPC was in flight",
+                    }),
+                );
+            }
             (
                 StatusCode::OK,
                 serde_json::json!({
@@ -1947,6 +2260,7 @@ async fn handle_local_session_control(
                     "writer_gen": lease.writer_gen,
                     "binding_gen": lease.binding_gen,
                     "binding_id": lease.binding_id.to_string(),
+                    "confirmed_input_offset": resp.confirmed_input_offset,
                     "outcome": resp.outcome,
                 }),
             )
@@ -1956,6 +2270,7 @@ async fn handle_local_session_control(
             serde_json::json!({
                 "ok": true,
                 "status": "watching",
+                "confirmed_input_offset": resp.confirmed_input_offset,
                 "outcome": resp.outcome,
             }),
         ),
@@ -1971,6 +2286,7 @@ async fn handle_local_session_control(
                 "ok": false,
                 "status": "writer_occupied",
                 "writer_gen": writer_gen,
+                "confirmed_input_offset": resp.confirmed_input_offset,
                 "conflict": {
                     "session_id": session_key.session_id.to_string(),
                     "holder_device": holder_device.clone().unwrap_or_else(|| "unknown".to_string()),
@@ -1994,6 +2310,7 @@ async fn handle_local_session_control(
                 "writer_gen": writer_gen,
                 "binding_gen": binding_gen,
                 "blocked_since_ms": blocked_since_ms,
+                "confirmed_input_offset": resp.confirmed_input_offset,
                 "outcome": resp.outcome,
             }),
         ),
@@ -2008,17 +2325,37 @@ async fn handle_local_session_control(
         ControlOutcome::Ok => {
             let status_str = match intent {
                 SessionControlIntent::Detach { .. } | SessionControlIntent::Disconnect { .. } => {
-                    hub.session_stream.clear_local_writer_lease(
+                    if !hub.session_stream.clear_local_writer_lease_if_epoch(
+                        captured_epoch,
                         session_key.session_id,
                         session_key.host_incarnation,
-                    );
+                    ) {
+                        return (
+                            StatusCode::CONFLICT,
+                            serde_json::json!({
+                                "ok": false,
+                                "code": "account_epoch_changed",
+                                "error": "account epoch changed while detach IPC was in flight",
+                            }),
+                        );
+                    }
                     "detached"
                 }
                 SessionControlIntent::Kill { .. } => {
-                    hub.session_stream.clear_local_writer_lease(
+                    if !hub.session_stream.clear_local_writer_lease_if_epoch(
+                        captured_epoch,
                         session_key.session_id,
                         session_key.host_incarnation,
-                    );
+                    ) {
+                        return (
+                            StatusCode::CONFLICT,
+                            serde_json::json!({
+                                "ok": false,
+                                "code": "account_epoch_changed",
+                                "error": "account epoch changed while kill IPC was in flight",
+                            }),
+                        );
+                    }
                     "killed"
                 }
                 _ => "active",
@@ -2028,6 +2365,7 @@ async fn handle_local_session_control(
                 serde_json::json!({
                     "ok": true,
                     "status": status_str,
+                    "confirmed_input_offset": resp.confirmed_input_offset,
                     "outcome": resp.outcome,
                 }),
             )
@@ -3689,12 +4027,35 @@ mod tests {
             .await
             .unwrap();
 
-        // Expect Ready.
+        // Expect Ready, followed by targeted LeaseGrant for this Writer stream (`Board A F14`).
         let Message::Binary(ready_raw) = ws.next().await.unwrap().unwrap() else {
             panic!("expected binary Ready");
         };
         let ready = SessionStreamFrame::decode(&ready_raw).unwrap();
         assert_eq!(ready.kind, SessionStreamFrameKind::Ready);
+
+        let Message::Binary(lg_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected binary LeaseGrant Control frame");
+        };
+        let lg_frame = SessionStreamFrame::decode(&lg_raw).unwrap();
+        match client_fence.accept_frame(lg_frame).unwrap() {
+            ClientFenceAction::DeliverControl(cf) => {
+                let ctrl: SessionStreamControl = serde_json::from_slice(&cf.payload).unwrap();
+                assert!(
+                    matches!(
+                        ctrl,
+                        SessionStreamControl::LeaseGrant {
+                            writer_gen: 1,
+                            binding_gen: 1,
+                            confirmed_input_offset: 0,
+                            ..
+                        }
+                    ),
+                    "expected LeaseGrant(wg=1,bg=1,off=0), got {ctrl:?}"
+                );
+            }
+            other => panic!("expected LeaseGrant DeliverControl, got {other:?}"),
+        }
 
         // Publish 14 bytes of live output -> host emits ONLY first 8 bytes and pauses!
         hub.session_stream.publish_session_event(
@@ -4206,5 +4567,94 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{detached}");
         assert_eq!(detached["ok"], true);
         assert_eq!(detached["status"], "detached");
+    }
+
+    #[cfg(feature = "ssh-server")]
+    #[tokio::test]
+    async fn remote_target_agent_open_and_control_fail_closed_502_never_spawn_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        let local_agent_id = meshharbor_id::ObjectId::new().to_hex();
+        let remote_agent_id = meshharbor_id::ObjectId::new().to_hex();
+        hub.session_stream
+            .set_local_agent_id(Some(local_agent_id.clone()));
+
+        // Open targeting a DIFFERENT agent_id MUST NOT spawn locally; must fail closed 502!
+        let open_body = serde_json::to_vec(&serde_json::json!({
+            "agent_id": remote_agent_id,
+            "command": "echo should_never_run_locally",
+        }))
+        .unwrap();
+        let (st, resp) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/open",
+            None,
+            &open_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY, "{resp}");
+        assert_eq!(resp["code"], "remote_target_unreachable");
+
+        // Control targeting a DIFFERENT agent_id MUST ALSO fail closed 502!
+        let ctrl_body = serde_json::to_vec(&serde_json::json!({
+            "agent_id": remote_agent_id,
+            "session_id": Uuid::new_v4(),
+            "host_incarnation": Uuid::new_v4(),
+            "action": "query_status",
+        }))
+        .unwrap();
+        let (ctrl_st, ctrl_resp) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/control",
+            None,
+            &ctrl_body,
+        )
+        .await;
+        assert_eq!(ctrl_st, StatusCode::BAD_GATEWAY, "{ctrl_resp}");
+        assert_eq!(ctrl_resp["code"], "remote_target_unreachable");
+    }
+
+    #[tokio::test]
+    async fn account_epoch_disposal_fences_lease_cache_against_late_async_completions() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        let captured_epoch = hub.session_stream.account_epoch();
+        let sid = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+        let lease = meshharbor_node_core::session::WriterLease {
+            writer_id: Uuid::new_v4(),
+            writer_gen: 7,
+            binding_gen: 1,
+            binding_id: Uuid::new_v4(),
+            principal_id: "alice".to_string(),
+            device_label: Some("desktop".to_string()),
+            input_stream_id: Uuid::new_v4(),
+            capability_token: meshharbor_node_core::session::OpaqueRevocableToken::new(
+                "tok-epoch-test",
+            ),
+        };
+
+        // Simulate account logout / switch while an async host IPC was in flight.
+        let next_epoch = hub.on_account_transition("other-account", "test_logout");
+        assert!(next_epoch > captured_epoch);
+
+        // Late completion captured under the old epoch MUST be rejected and NEVER mutate new epoch!
+        assert!(
+            !hub.session_stream
+                .record_local_writer_lease_if_epoch(captured_epoch, sid, inc, lease.clone()),
+            "stale epoch lease write must be fenced out after account disposal"
+        );
+        assert!(
+            !hub.session_stream
+                .clear_local_writer_lease_if_epoch(captured_epoch, sid, inc),
+            "stale epoch lease clear must be fenced out after account disposal"
+        );
+        // Active new epoch writes still succeed cleanly.
+        assert!(
+            hub.session_stream
+                .record_local_writer_lease_if_epoch(next_epoch, sid, inc, lease)
+        );
     }
 }

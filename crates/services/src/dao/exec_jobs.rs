@@ -522,6 +522,8 @@ pub struct ExecJobRow {
     pub timeout_secs: i32,
     pub parallelism: i32,
     pub fail_fast: bool,
+    #[serde(default)]
+    pub has_guest_target: bool,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }
@@ -561,6 +563,10 @@ pub struct ExecJobAttemptRow {
     pub truncated_stderr_bytes: i64,
     pub cancel_tombstone: bool,
     pub audit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -1087,11 +1093,24 @@ impl ExecJobsDao {
             return Ok(CreateJobOutcome::Replayed(detail));
         }
 
-        // 3. Insert frozen `exec_jobs` row.
+        // 3. Insert frozen `exec_jobs` row (persisting durable `has_guest_target`
+        //    so deleted or purged guest targets can never fail open on audit reads).
         let job_id = Uuid::new_v4();
         let frozen_ids: Vec<String> = input.runs.iter().map(|r| r.agent_id.to_hex()).collect();
         let frozen_ids_json = serde_json::to_value(&frozen_ids)
             .map_err(|e| ExecJobsError::InvalidInput(format!("frozen target ids: {e}")))?;
+        let run_agent_ids: Vec<ObjectId> = input.runs.iter().map(|r| r.agent_id).collect();
+        let has_guest_target: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 FROM agents \
+                WHERE tenant_id = $1 AND id = ANY($2::text[]) AND is_guest = TRUE \
+             )",
+        )
+        .bind(input.tenant_id)
+        .bind(&run_agent_ids)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
 
         let all_terminal = input.runs.iter().all(|r| r.initial_status.is_terminal());
         let finished_at = all_terminal.then_some(input.now);
@@ -1102,10 +1121,10 @@ impl ExecJobsDao {
                 issued_at_unix_ms, expires_at_unix_ms, target_selector, \
                 frozen_target_agent_ids_json, snippet_id, snippet_version, \
                 execution_mode, command_display, frozen_spec_json, public_params_json, \
-                shell, timeout_secs, parallelism, fail_fast, created_at, finished_at \
+                shell, timeout_secs, parallelism, fail_fast, has_guest_target, created_at, finished_at \
              ) VALUES ( \
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
-                $12, $13, $14, $15, $16, $17, $18, $19, $20, $21 \
+                $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22 \
              )",
         )
         .bind(job_id)
@@ -1127,6 +1146,7 @@ impl ExecJobsDao {
         .bind(input.timeout_secs.max(1))
         .bind(input.parallelism.max(1))
         .bind(input.fail_fast)
+        .bind(has_guest_target)
         .bind(input.now)
         .bind(finished_at)
         .execute(&mut *tx)
@@ -1591,7 +1611,8 @@ impl ExecJobsDao {
         })
     }
 
-    /// Conditionally mark a run `running` (`WHERE active_attempt_id = $attempt_id`).
+    /// Conditionally mark a run `running` (`WHERE active_attempt_id = $attempt_id`)
+    /// following canonical lock order: `exec_jobs` -> `exec_job_runs` -> `exec_job_attempts`.
     pub async fn mark_run_running(
         &self,
         tenant_id: ObjectId,
@@ -1600,6 +1621,20 @@ impl ExecJobsDao {
         now: DateTime<Utc>,
     ) -> Result<bool, ExecJobsError> {
         let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let job_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT job_id FROM exec_job_runs WHERE tenant_id = $1 AND run_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        let Some(jid) = job_id else {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(false);
+        };
+        Self::lock_job_tx(&mut tx, tenant_id, jid).await?;
+
         let res = sqlx::query(
             "UPDATE exec_job_runs \
              SET status = 'running', updated_at = $4 \
@@ -1862,6 +1897,8 @@ impl ExecJobsDao {
                  truncated_stdout_bytes = $7, \
                  truncated_stderr_bytes = $8, \
                  audit_id = COALESCE($9, audit_id), \
+                 lease_owner = NULL, \
+                 lease_expires_at = NULL, \
                  finished_at = COALESCE(finished_at, $10) \
              WHERE tenant_id = $1 AND attempt_id = $2",
         )
@@ -1937,6 +1974,7 @@ impl ExecJobsDao {
              FROM exec_job_runs r \
              JOIN exec_job_attempts a ON a.attempt_id = r.active_attempt_id \
              WHERE r.tenant_id = $1 AND r.job_id = $2 \
+             ORDER BY r.run_id ASC \
              FOR UPDATE OF r, a",
         )
         .bind(tenant_id)
@@ -1979,17 +2017,6 @@ impl ExecJobsDao {
             }
 
             sqlx::query(
-                "UPDATE exec_job_attempts \
-                 SET cancel_tombstone = TRUE \
-                 WHERE tenant_id = $1 AND attempt_id = $2",
-            )
-            .bind(tenant_id)
-            .bind(attempt_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_pg_err)?;
-
-            sqlx::query(
                 "UPDATE exec_job_runs \
                  SET status = 'cancel_requested', \
                      cancel_requested_at = COALESCE(cancel_requested_at, $3), \
@@ -1999,6 +2026,17 @@ impl ExecJobsDao {
             .bind(run_id)
             .bind(attempt_id)
             .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            sqlx::query(
+                "UPDATE exec_job_attempts \
+                 SET cancel_tombstone = TRUE \
+                 WHERE tenant_id = $1 AND attempt_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(attempt_id)
             .execute(&mut *tx)
             .await
             .map_err(map_pg_err)?;
@@ -2058,7 +2096,7 @@ impl ExecJobsDao {
              FROM exec_job_runs r \
              JOIN exec_job_attempts a ON a.attempt_id = r.active_attempt_id \
              WHERE r.tenant_id = $1 AND r.job_id = $2 \
-             ORDER BY r.created_at ASC, r.run_id ASC \
+             ORDER BY r.run_id ASC \
              FOR UPDATE OF r, a",
         )
         .bind(input.tenant_id)
@@ -2323,90 +2361,360 @@ impl ExecJobsDao {
     // Transactional Outbox Recovery & Conservative Interrupted Reconciliation
     // ────────────────────────────────────────────────────────────────────────
 
-    /// Atomically claim a bounded batch of persisted `queued` attempts from the
-    /// transactional outbox (`FOR UPDATE SKIP LOCKED`), marking their runs
-    /// `dispatching` so concurrent workers never double-claim the same attempt.
+    /// Atomically claim a bounded batch of immediately runnable `queued` attempts
+    /// from PostgreSQL's transactional outbox using the canonical lock order
+    /// (`exec_jobs` -> `exec_job_runs` -> `exec_job_attempts`), enforcing job-wide
+    /// `parallelism` AND `fail_fast` across ALL workers and batches.
     pub async fn claim_pending_outbox_attempts(
         &self,
         limit: i64,
         now: DateTime<Utc>,
     ) -> Result<Vec<(ExecJobRow, ExecJobRunRow, ExecJobAttemptRow)>, ExecJobsError> {
+        let owner = format!("worker-{}", Uuid::new_v4());
+        self.claim_pending_outbox_attempts_with_lease(limit, &owner, 60_000, now)
+            .await
+    }
+
+    /// Atomically claim up to `limit` immediately runnable `queued` attempts
+    /// across jobs, assigning renewable lease `(lease_owner, now + lease_ttl_ms)`
+    /// on each claimed attempt:
+    /// - Enforces `GREATEST(0, job.parallelism - currently_active_count)` per job
+    ///   across ALL workers and batches so a >64-target `parallelism = 1` job can
+    ///   NEVER execute two targets concurrently;
+    /// - Enforces job-wide `fail_fast`: when `job.fail_fast == true` and any run
+    ///   of that job has already failed (`failed`, `timed_out`, `unknown`,
+    ///   `secret_expired`), refuses to claim further attempts and marks remaining
+    ///   `queued` runs `skipped` (`process_outcome = 'cancelled_before_start'`);
+    /// - Strictly preserves canonical lock order:
+    ///   `exec_jobs (ORDER BY job_id FOR UPDATE SKIP LOCKED)` ->
+    ///   `exec_job_runs (ORDER BY run_id FOR UPDATE)` ->
+    ///   `exec_job_attempts (ORDER BY attempt_id FOR UPDATE)`.
+    pub async fn claim_pending_outbox_attempts_with_lease(
+        &self,
+        limit: i64,
+        lease_owner: &str,
+        lease_ttl_ms: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(ExecJobRow, ExecJobRunRow, ExecJobAttemptRow)>, ExecJobsError> {
+        let max_limit = usize::try_from(limit.clamp(1, 200)).unwrap_or(64);
+        let lease_expires_at = now + Duration::milliseconds(lease_ttl_ms.max(5_000));
+
         let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
 
-        let picked = sqlx::query(
-            "SELECT r.run_id, r.job_id, r.tenant_id, a.attempt_id \
+        // Step 1: Unlocked peek to discover candidate job IDs with queued attempts.
+        let candidate_job_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT r.job_id \
              FROM exec_job_runs r \
              JOIN exec_job_attempts a ON a.attempt_id = r.active_attempt_id \
              WHERE r.status = 'queued' \
                AND a.finished_at IS NULL \
-             ORDER BY a.created_at ASC, a.attempt_id ASC \
-             LIMIT $1 \
-             FOR UPDATE OF r, a SKIP LOCKED",
+             ORDER BY r.job_id ASC \
+             LIMIT 128",
         )
-        .bind(limit.clamp(1, 200))
         .fetch_all(&mut *tx)
         .await
         .map_err(map_pg_err)?;
 
-        let mut claimed = Vec::with_capacity(picked.len());
-        for row in picked {
-            let run_id: Uuid = row.try_get("run_id").map_err(map_pg_err)?;
-            let job_id: Uuid = row.try_get("job_id").map_err(map_pg_err)?;
-            let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
-            let attempt_id: Uuid = row.try_get("attempt_id").map_err(map_pg_err)?;
+        if candidate_job_ids.is_empty() {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(Vec::new());
+        }
 
-            let updated_run_pg = sqlx::query(
-                "UPDATE exec_job_runs \
-                 SET status = 'dispatching', updated_at = $3 \
-                 WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $4 AND status = 'queued' \
-                 RETURNING *",
+        // Step 2: Lock parent `exec_jobs` rows FIRST in strict ascending `job_id` order.
+        let locked_jobs = sqlx::query(
+            "SELECT * FROM exec_jobs \
+             WHERE job_id = ANY($1::uuid[]) \
+             ORDER BY job_id ASC \
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(&candidate_job_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut claimed = Vec::new();
+
+        for job_pg in locked_jobs {
+            let job = row_to_job(&job_pg)?;
+
+            // Step 3: Lock child `exec_job_runs` in strict ascending `run_id` order.
+            let run_rows = sqlx::query(
+                "SELECT r.run_id, r.active_attempt_id, r.status, \
+                        a.started_at, a.finished_at, a.lease_expires_at, \
+                        a.created_at AS attempt_created_at \
+                 FROM exec_job_runs r \
+                 JOIN exec_job_attempts a ON a.attempt_id = r.active_attempt_id \
+                 WHERE r.tenant_id = $1 AND r.job_id = $2 \
+                 ORDER BY r.run_id ASC \
+                 FOR UPDATE OF r",
             )
-            .bind(tenant_id)
-            .bind(run_id)
-            .bind(now)
-            .bind(attempt_id)
-            .fetch_optional(&mut *tx)
+            .bind(job.tenant_id)
+            .bind(job.job_id)
+            .fetch_all(&mut *tx)
             .await
             .map_err(map_pg_err)?;
 
-            let Some(run_pg) = updated_run_pg else {
+            let mut currently_active = 0usize;
+            let mut has_failed = false;
+            let mut queued_candidates: Vec<(DateTime<Utc>, Uuid, Uuid)> = Vec::new();
+
+            for row in run_rows {
+                let run_id: Uuid = row.try_get("run_id").map_err(map_pg_err)?;
+                let attempt_id: Uuid = row.try_get("active_attempt_id").map_err(map_pg_err)?;
+                let status_raw: String = row.try_get("status").map_err(map_pg_err)?;
+                let started_at: Option<DateTime<Utc>> =
+                    row.try_get("started_at").map_err(map_pg_err)?;
+                let finished_at: Option<DateTime<Utc>> =
+                    row.try_get("finished_at").map_err(map_pg_err)?;
+                let existing_lease_exp: Option<DateTime<Utc>> =
+                    row.try_get("lease_expires_at").map_err(map_pg_err)?;
+                let attempt_created_at: DateTime<Utc> =
+                    row.try_get("attempt_created_at").map_err(map_pg_err)?;
+
+                match status_raw.as_str() {
+                    "failed" | "timed_out" | "unknown" | "secret_expired" => {
+                        has_failed = true;
+                    }
+                    "dispatching" | "running" | "cancel_requested" => {
+                        if finished_at.is_none()
+                            && (started_at.is_some()
+                                || existing_lease_exp.is_none()
+                                || existing_lease_exp > Some(now))
+                        {
+                            currently_active += 1;
+                        }
+                    }
+                    "queued" if finished_at.is_none() => {
+                        queued_candidates.push((attempt_created_at, attempt_id, run_id));
+                    }
+                    _ => {}
+                }
+            }
+
+            if queued_candidates.is_empty() {
                 continue;
-            };
+            }
 
-            let job_pg = sqlx::query(
-                "SELECT * FROM exec_jobs WHERE tenant_id = $1 AND job_id = $2",
+            // Job-wide `fail_fast`: if ANY run of this job already failed, skip all
+            // remaining queued runs atomically instead of claiming new attempts!
+            if job.fail_fast && has_failed {
+                let mut skip_attempt_ids: Vec<Uuid> =
+                    queued_candidates.iter().map(|(_, aid, _)| *aid).collect();
+                skip_attempt_ids.sort();
+
+                // Lock attempts in ascending `attempt_id` order after `exec_job_runs`.
+                let _ = sqlx::query_scalar::<_, Uuid>(
+                    "SELECT attempt_id FROM exec_job_attempts \
+                     WHERE tenant_id = $1 AND attempt_id = ANY($2::uuid[]) \
+                     ORDER BY attempt_id ASC \
+                     FOR UPDATE",
+                )
+                .bind(job.tenant_id)
+                .bind(&skip_attempt_ids)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+
+                for (_, attempt_id, run_id) in &queued_candidates {
+                    sqlx::query(
+                        "UPDATE exec_job_runs \
+                         SET status = 'skipped', updated_at = $3 \
+                         WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $4 \
+                           AND status = 'queued'",
+                    )
+                    .bind(job.tenant_id)
+                    .bind(*run_id)
+                    .bind(now)
+                    .bind(*attempt_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+
+                    sqlx::query(
+                        "UPDATE exec_job_attempts \
+                         SET process_outcome = 'cancelled_before_start', \
+                             containment_status = 'confirmed_clean', \
+                             output_drain_status = 'complete', \
+                             lease_owner = NULL, \
+                             lease_expires_at = NULL, \
+                             finished_at = COALESCE(finished_at, $3) \
+                         WHERE tenant_id = $1 AND attempt_id = $2",
+                    )
+                    .bind(job.tenant_id)
+                    .bind(*attempt_id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+
+                    Self::zeroize_secret_tx(&mut tx, job.tenant_id, *attempt_id).await?;
+                }
+                let _ = Self::refresh_job_finished_tx(&mut tx, job.tenant_id, job.job_id, now)
+                    .await?;
+                continue;
+            }
+
+            if claimed.len() >= max_limit {
+                continue;
+            }
+
+            // Job-wide `parallelism`: claim ONLY up to `GREATEST(0, parallelism - currently_active)`.
+            let job_capacity = usize::try_from(job.parallelism.max(1)).unwrap_or(1);
+            let available_slots = job_capacity.saturating_sub(currently_active);
+            let remaining_batch = max_limit.saturating_sub(claimed.len());
+            let take = available_slots.min(remaining_batch).min(queued_candidates.len());
+            if take == 0 {
+                continue;
+            }
+
+            queued_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let chosen = &queued_candidates[..take];
+
+            // Lock chosen `exec_job_attempts` in strict ascending `attempt_id` order.
+            let mut chosen_attempt_ids: Vec<Uuid> = chosen.iter().map(|(_, aid, _)| *aid).collect();
+            chosen_attempt_ids.sort();
+            let _ = sqlx::query_scalar::<_, Uuid>(
+                "SELECT attempt_id FROM exec_job_attempts \
+                 WHERE tenant_id = $1 AND attempt_id = ANY($2::uuid[]) \
+                 ORDER BY attempt_id ASC \
+                 FOR UPDATE",
             )
-            .bind(tenant_id)
-            .bind(job_id)
-            .fetch_one(&mut *tx)
+            .bind(job.tenant_id)
+            .bind(&chosen_attempt_ids)
+            .fetch_all(&mut *tx)
             .await
             .map_err(map_pg_err)?;
 
-            let attempt_pg = sqlx::query(
-                "SELECT * FROM exec_job_attempts WHERE tenant_id = $1 AND attempt_id = $2",
-            )
-            .bind(tenant_id)
-            .bind(attempt_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_pg_err)?;
+            for (_, attempt_id, run_id) in chosen {
+                let updated_run_pg = sqlx::query(
+                    "UPDATE exec_job_runs \
+                     SET status = 'dispatching', updated_at = $3 \
+                     WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $4 AND status = 'queued' \
+                     RETURNING *",
+                )
+                .bind(job.tenant_id)
+                .bind(*run_id)
+                .bind(now)
+                .bind(*attempt_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
 
-            claimed.push((
-                row_to_job(&job_pg)?,
-                row_to_run(&run_pg)?,
-                row_to_attempt(&attempt_pg)?,
-            ));
+                let Some(run_pg) = updated_run_pg else {
+                    continue;
+                };
+
+                let attempt_pg = sqlx::query(
+                    "UPDATE exec_job_attempts \
+                     SET lease_owner = $3, lease_expires_at = $4 \
+                     WHERE tenant_id = $1 AND attempt_id = $2 \
+                     RETURNING *",
+                )
+                .bind(job.tenant_id)
+                .bind(*attempt_id)
+                .bind(lease_owner)
+                .bind(lease_expires_at)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+
+                claimed.push((job.clone(), row_to_run(&run_pg)?, row_to_attempt(&attempt_pg)?));
+            }
         }
 
         tx.commit().await.map_err(map_pg_err)?;
         Ok(claimed)
     }
 
+    /// Renew an active worker's ownership lease on an unfinished attempt so
+    /// reconciliation never reclaims or double-claims a live running task.
+    /// Strictly follows canonical lock order:
+    /// `exec_jobs` -> `exec_job_runs` -> `exec_job_attempts`.
+    pub async fn renew_attempt_lease(
+        &self,
+        tenant_id: ObjectId,
+        attempt_id: Uuid,
+        lease_owner: &str,
+        extend_ms: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+
+        let ids_pg = sqlx::query(
+            "SELECT job_id, run_id FROM exec_job_attempts \
+             WHERE tenant_id = $1 AND attempt_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        let Some(ids_pg) = ids_pg else {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(false);
+        };
+        let job_id: Uuid = ids_pg.try_get("job_id").map_err(map_pg_err)?;
+        let run_id: Uuid = ids_pg.try_get("run_id").map_err(map_pg_err)?;
+
+        // Canonical lock hierarchy: `exec_jobs` -> `exec_job_runs` -> `exec_job_attempts`.
+        Self::lock_job_tx(&mut tx, tenant_id, job_id).await?;
+        let _ = sqlx::query_scalar::<_, Uuid>(
+            "SELECT run_id FROM exec_job_runs \
+             WHERE tenant_id = $1 AND run_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let next_expiry = now + Duration::milliseconds(extend_ms.max(5_000));
+        let att_res = sqlx::query(
+            "UPDATE exec_job_attempts \
+             SET lease_expires_at = $4 \
+             WHERE tenant_id = $1 AND attempt_id = $2 \
+               AND finished_at IS NULL \
+               AND lease_owner = $3",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .bind(lease_owner)
+        .bind(next_expiry)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        if att_res.rows_affected() > 0 {
+            sqlx::query(
+                "UPDATE exec_job_runs \
+                 SET updated_at = $4 \
+                 WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $3 \
+                   AND status IN ('dispatching', 'running', 'cancel_requested')",
+            )
+            .bind(tenant_id)
+            .bind(run_id)
+            .bind(attempt_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        }
+
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(att_res.rows_affected() > 0)
+    }
+
     /// Conservatively reconcile interrupted or stalled attempts across restarts:
+    /// - Strictly preserves canonical lock hierarchy (`exec_jobs ORDER BY job_id FOR UPDATE SKIP LOCKED`
+    ///   -> `exec_job_runs ORDER BY run_id FOR UPDATE` -> `exec_job_attempts ORDER BY attempt_id FOR UPDATE`)
+    ///   so concurrent terminal completions NEVER deadlock against reconciliation;
+    /// - Respects unexpired worker leases (`lease_expires_at > now`) so live tasks renewing
+    ///   their heartbeat lease are NEVER double-claimed or prematurely settled;
     /// - Stale `dispatching` runs with `started_at IS NULL`:
     ///   - if `cancel_tombstone` -> `cancelled_before_start`;
     ///   - else if `redelivery_expires_at <= now` -> explicit `unknown` (`unconfirmed`);
-    ///   - else -> return to `queued` for idempotent worker pickup.
+    ///   - else -> return to `queued` (clearing lease) for idempotent worker pickup.
     /// - Stale `running` / `cancel_requested` runs past `started_at + timeout_secs + grace`
     ///   (or interrupted `dispatching` with `started_at IS NOT NULL`):
     ///   - NEVER blindly auto-replayed! Settled conservatively to explicit `unknown`
@@ -2418,86 +2726,251 @@ impl ExecJobsDao {
         now: DateTime<Utc>,
     ) -> Result<(u64, u64), ExecJobsError> {
         let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
-        let rows = sqlx::query(
-            "SELECT r.run_id, r.job_id, r.tenant_id, r.status, r.updated_at, \
-                    a.attempt_id, a.started_at, a.cancel_tombstone, a.redelivery_expires_at, \
-                    j.timeout_secs \
+
+        // Step 1: Unlocked peek to discover candidate job IDs with active unfinished runs.
+        let candidate_job_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT r.job_id \
              FROM exec_job_runs r \
              JOIN exec_job_attempts a ON a.attempt_id = r.active_attempt_id \
-             JOIN exec_jobs j ON j.job_id = r.job_id \
              WHERE a.finished_at IS NULL \
                AND r.status IN ('dispatching', 'running', 'cancel_requested') \
-             FOR UPDATE OF r, a SKIP LOCKED",
+             ORDER BY r.job_id ASC",
         )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        if candidate_job_ids.is_empty() {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok((0, 0));
+        }
+
+        // Step 2: Lock parent `exec_jobs` FIRST in strict ascending `job_id` order.
+        let locked_jobs = sqlx::query(
+            "SELECT job_id, tenant_id, timeout_secs \
+             FROM exec_jobs \
+             WHERE job_id = ANY($1::uuid[]) \
+             ORDER BY job_id ASC \
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(&candidate_job_ids)
         .fetch_all(&mut *tx)
         .await
         .map_err(map_pg_err)?;
 
         let mut requeued = 0u64;
         let mut settled_terminal = 0u64;
-        let mut touched_jobs: Vec<(ObjectId, Uuid)> = Vec::new();
 
-        for row in rows {
-            let run_id: Uuid = row.try_get("run_id").map_err(map_pg_err)?;
-            let job_id: Uuid = row.try_get("job_id").map_err(map_pg_err)?;
-            let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
-            let status_raw: String = row.try_get("status").map_err(map_pg_err)?;
-            let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_pg_err)?;
-            let attempt_id: Uuid = row.try_get("attempt_id").map_err(map_pg_err)?;
-            let started_at: Option<DateTime<Utc>> = row.try_get("started_at").map_err(map_pg_err)?;
-            let cancel_tombstone: bool = row.try_get("cancel_tombstone").map_err(map_pg_err)?;
-            let redelivery_expires_at: DateTime<Utc> =
-                row.try_get("redelivery_expires_at").map_err(map_pg_err)?;
-            let timeout_secs: i32 = row.try_get("timeout_secs").map_err(map_pg_err)?;
+        for job_row in locked_jobs {
+            let job_id: Uuid = job_row.try_get("job_id").map_err(map_pg_err)?;
+            let tenant_id: ObjectId = job_row.try_get("tenant_id").map_err(map_pg_err)?;
+            let timeout_secs: i32 = job_row.try_get("timeout_secs").map_err(map_pg_err)?;
 
-            if status_raw == "dispatching" && started_at.is_none() {
-                if updated_at > dispatch_stale_before {
+            // Step 3: Lock child `exec_job_runs` in strict ascending `run_id` order.
+            let run_rows = sqlx::query(
+                "SELECT run_id, active_attempt_id, status, updated_at \
+                 FROM exec_job_runs \
+                 WHERE tenant_id = $1 AND job_id = $2 \
+                   AND status IN ('dispatching', 'running', 'cancel_requested') \
+                 ORDER BY run_id ASC \
+                 FOR UPDATE",
+            )
+            .bind(tenant_id)
+            .bind(job_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            if run_rows.is_empty() {
+                continue;
+            }
+
+            // Step 4: Lock active `exec_job_attempts` in strict ascending `attempt_id` order.
+            let mut attempt_ids: Vec<Uuid> = run_rows
+                .iter()
+                .filter_map(|r| r.try_get::<Uuid, _>("active_attempt_id").ok())
+                .collect();
+            attempt_ids.sort();
+            attempt_ids.dedup();
+
+            let attempt_rows = sqlx::query(
+                "SELECT attempt_id, started_at, finished_at, cancel_tombstone, \
+                        redelivery_expires_at, lease_expires_at \
+                 FROM exec_job_attempts \
+                 WHERE tenant_id = $1 AND attempt_id = ANY($2::uuid[]) \
+                 ORDER BY attempt_id ASC \
+                 FOR UPDATE",
+            )
+            .bind(tenant_id)
+            .bind(&attempt_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            let mut attempts_by_id: BTreeMap<
+                Uuid,
+                (
+                    Option<DateTime<Utc>>,
+                    Option<DateTime<Utc>>,
+                    bool,
+                    DateTime<Utc>,
+                    Option<DateTime<Utc>>,
+                ),
+            > = BTreeMap::new();
+            for arow in attempt_rows {
+                let aid: Uuid = arow.try_get("attempt_id").map_err(map_pg_err)?;
+                let started_at: Option<DateTime<Utc>> =
+                    arow.try_get("started_at").map_err(map_pg_err)?;
+                let finished_at: Option<DateTime<Utc>> =
+                    arow.try_get("finished_at").map_err(map_pg_err)?;
+                let cancel_tombstone: bool =
+                    arow.try_get("cancel_tombstone").map_err(map_pg_err)?;
+                let redelivery_expires_at: DateTime<Utc> =
+                    arow.try_get("redelivery_expires_at").map_err(map_pg_err)?;
+                let lease_expires_at: Option<DateTime<Utc>> =
+                    arow.try_get("lease_expires_at").map_err(map_pg_err)?;
+                attempts_by_id.insert(
+                    aid,
+                    (
+                        started_at,
+                        finished_at,
+                        cancel_tombstone,
+                        redelivery_expires_at,
+                        lease_expires_at,
+                    ),
+                );
+            }
+
+            let mut job_touched = false;
+
+            for rrow in run_rows {
+                let run_id: Uuid = rrow.try_get("run_id").map_err(map_pg_err)?;
+                let attempt_id: Uuid = rrow.try_get("active_attempt_id").map_err(map_pg_err)?;
+                let status_raw: String = rrow.try_get("status").map_err(map_pg_err)?;
+                let updated_at: DateTime<Utc> = rrow.try_get("updated_at").map_err(map_pg_err)?;
+
+                let Some((
+                    started_at,
+                    finished_at,
+                    cancel_tombstone,
+                    redelivery_expires_at,
+                    lease_expires_at,
+                )) = attempts_by_id.get(&attempt_id).copied()
+                else {
+                    continue;
+                };
+
+                if finished_at.is_some() {
                     continue;
                 }
-                if cancel_tombstone {
-                    sqlx::query(
-                        "UPDATE exec_job_attempts \
-                         SET process_outcome = 'cancelled_before_start', \
-                             containment_status = 'confirmed_clean', \
-                             output_drain_status = 'complete', \
-                             finished_at = COALESCE(finished_at, $3) \
-                         WHERE tenant_id = $1 AND attempt_id = $2",
-                    )
-                    .bind(tenant_id)
-                    .bind(attempt_id)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_pg_err)?;
-                    sqlx::query(
-                        "UPDATE exec_job_runs \
-                         SET status = 'cancelled', updated_at = $3 \
-                         WHERE run_id = $1 AND active_attempt_id = $2",
-                    )
-                    .bind(run_id)
-                    .bind(attempt_id)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_pg_err)?;
-                    Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
-                    touched_jobs.push((tenant_id, job_id));
-                    settled_terminal += 1;
-                } else if redelivery_expires_at <= now {
-                    sqlx::query(
-                        "UPDATE exec_job_attempts \
-                         SET process_outcome = 'unknown', \
-                             containment_status = 'unconfirmed', \
-                             output_drain_status = 'pending', \
-                             finished_at = COALESCE(finished_at, $3) \
-                         WHERE tenant_id = $1 AND attempt_id = $2",
-                    )
-                    .bind(tenant_id)
-                    .bind(attempt_id)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_pg_err)?;
+
+                // Active renewed worker lease protects a live task from reclaim!
+                if lease_expires_at.is_some_and(|exp| exp > now) {
+                    continue;
+                }
+
+                if status_raw == "dispatching" && started_at.is_none() {
+                    if lease_expires_at.is_none() && updated_at > dispatch_stale_before {
+                        continue;
+                    }
+                    if cancel_tombstone {
+                        sqlx::query(
+                            "UPDATE exec_job_runs \
+                             SET status = 'cancelled', updated_at = $3 \
+                             WHERE run_id = $1 AND active_attempt_id = $2",
+                        )
+                        .bind(run_id)
+                        .bind(attempt_id)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_pg_err)?;
+                        sqlx::query(
+                            "UPDATE exec_job_attempts \
+                             SET process_outcome = 'cancelled_before_start', \
+                                 containment_status = 'confirmed_clean', \
+                                 output_drain_status = 'complete', \
+                                 lease_owner = NULL, \
+                                 lease_expires_at = NULL, \
+                                 finished_at = COALESCE(finished_at, $3) \
+                             WHERE tenant_id = $1 AND attempt_id = $2",
+                        )
+                        .bind(tenant_id)
+                        .bind(attempt_id)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_pg_err)?;
+                        Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
+                        job_touched = true;
+                        settled_terminal += 1;
+                    } else if redelivery_expires_at <= now {
+                        sqlx::query(
+                            "UPDATE exec_job_runs \
+                             SET status = 'unknown', updated_at = $3 \
+                             WHERE run_id = $1 AND active_attempt_id = $2",
+                        )
+                        .bind(run_id)
+                        .bind(attempt_id)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_pg_err)?;
+                        sqlx::query(
+                            "UPDATE exec_job_attempts \
+                             SET process_outcome = 'unknown', \
+                                 containment_status = 'unconfirmed', \
+                                 output_drain_status = 'pending', \
+                                 lease_owner = NULL, \
+                                 lease_expires_at = NULL, \
+                                 finished_at = COALESCE(finished_at, $3) \
+                             WHERE tenant_id = $1 AND attempt_id = $2",
+                        )
+                        .bind(tenant_id)
+                        .bind(attempt_id)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_pg_err)?;
+                        Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
+                        job_touched = true;
+                        settled_terminal += 1;
+                    } else {
+                        sqlx::query(
+                            "UPDATE exec_job_runs \
+                             SET status = 'queued', updated_at = $3 \
+                             WHERE run_id = $1 AND active_attempt_id = $2 AND status = 'dispatching'",
+                        )
+                        .bind(run_id)
+                        .bind(attempt_id)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_pg_err)?;
+                        sqlx::query(
+                            "UPDATE exec_job_attempts \
+                             SET lease_owner = NULL, lease_expires_at = NULL \
+                             WHERE tenant_id = $1 AND attempt_id = $2",
+                        )
+                        .bind(tenant_id)
+                        .bind(attempt_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_pg_err)?;
+                        requeued += 1;
+                    }
+                } else {
+                    // Already started (`running`, `cancel_requested`, or `dispatching` with `started_at`).
+                    // NEVER blindly auto-replay! Once past execution deadline + grace, settle conservatively
+                    // to explicit `unknown` + `unconfirmed` (Invariant I11).
+                    let anchor_ts = started_at.unwrap_or(updated_at);
+                    let deadline = anchor_ts
+                        + Duration::seconds(
+                            i64::from(timeout_secs.max(1)) + running_grace_secs.max(0),
+                        );
+                    if now < deadline {
+                        continue;
+                    }
                     sqlx::query(
                         "UPDATE exec_job_runs \
                          SET status = 'unknown', updated_at = $3 \
@@ -2509,68 +2982,31 @@ impl ExecJobsDao {
                     .execute(&mut *tx)
                     .await
                     .map_err(map_pg_err)?;
-                    Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
-                    touched_jobs.push((tenant_id, job_id));
-                    settled_terminal += 1;
-                } else {
                     sqlx::query(
-                        "UPDATE exec_job_runs \
-                         SET status = 'queued', updated_at = $3 \
-                         WHERE run_id = $1 AND active_attempt_id = $2 AND status = 'dispatching'",
+                        "UPDATE exec_job_attempts \
+                         SET process_outcome = 'unknown', \
+                             containment_status = 'unconfirmed', \
+                             output_drain_status = 'pending', \
+                             lease_owner = NULL, \
+                             lease_expires_at = NULL, \
+                             finished_at = COALESCE(finished_at, $3) \
+                         WHERE tenant_id = $1 AND attempt_id = $2",
                     )
-                    .bind(run_id)
+                    .bind(tenant_id)
                     .bind(attempt_id)
                     .bind(now)
                     .execute(&mut *tx)
                     .await
                     .map_err(map_pg_err)?;
-                    requeued += 1;
+                    Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
+                    job_touched = true;
+                    settled_terminal += 1;
                 }
-            } else {
-                // Already started (`running`, `cancel_requested`, or `dispatching` with `started_at`).
-                // NEVER blindly auto-replay! Once past execution deadline + grace, settle conservatively
-                // to explicit `unknown` + `unconfirmed` (Invariant I11).
-                let anchor_ts = started_at.unwrap_or(updated_at);
-                let deadline = anchor_ts
-                    + Duration::seconds(i64::from(timeout_secs.max(1)) + running_grace_secs.max(0));
-                if now < deadline {
-                    continue;
-                }
-                sqlx::query(
-                    "UPDATE exec_job_attempts \
-                     SET process_outcome = 'unknown', \
-                         containment_status = 'unconfirmed', \
-                         output_drain_status = 'pending', \
-                         finished_at = COALESCE(finished_at, $3) \
-                     WHERE tenant_id = $1 AND attempt_id = $2",
-                )
-                .bind(tenant_id)
-                .bind(attempt_id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_pg_err)?;
-                sqlx::query(
-                    "UPDATE exec_job_runs \
-                     SET status = 'unknown', updated_at = $3 \
-                     WHERE run_id = $1 AND active_attempt_id = $2",
-                )
-                .bind(run_id)
-                .bind(attempt_id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_pg_err)?;
-                Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
-                touched_jobs.push((tenant_id, job_id));
-                settled_terminal += 1;
             }
-        }
 
-        touched_jobs.sort();
-        touched_jobs.dedup();
-        for (tid, jid) in touched_jobs {
-            let _ = Self::refresh_job_finished_tx(&mut tx, tid, jid, now).await?;
+            if job_touched {
+                let _ = Self::refresh_job_finished_tx(&mut tx, tenant_id, job_id, now).await?;
+            }
         }
 
         tx.commit().await.map_err(map_pg_err)?;
@@ -2914,6 +3350,7 @@ fn row_to_job(row: &PgRow) -> Result<ExecJobRow, ExecJobsError> {
         timeout_secs: row.try_get("timeout_secs").map_err(map_pg_err)?,
         parallelism: row.try_get("parallelism").map_err(map_pg_err)?,
         fail_fast: row.try_get("fail_fast").map_err(map_pg_err)?,
+        has_guest_target: row.try_get("has_guest_target").unwrap_or(false),
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         finished_at: row.try_get("finished_at").map_err(map_pg_err)?,
     })
@@ -2973,6 +3410,8 @@ fn row_to_attempt(row: &PgRow) -> Result<ExecJobAttemptRow, ExecJobsError> {
         truncated_stderr_bytes: row.try_get("truncated_stderr_bytes").map_err(map_pg_err)?,
         cancel_tombstone: row.try_get("cancel_tombstone").map_err(map_pg_err)?,
         audit_id: row.try_get("audit_id").map_err(map_pg_err)?,
+        lease_owner: row.try_get("lease_owner").unwrap_or(None),
+        lease_expires_at: row.try_get("lease_expires_at").unwrap_or(None),
         started_at: row.try_get("started_at").map_err(map_pg_err)?,
         finished_at: row.try_get("finished_at").map_err(map_pg_err)?,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
@@ -3087,5 +3526,335 @@ mod tests {
             extract_secret_ref_names(&public_params),
             vec!["api_token".to_string(), "db_pass".to_string()]
         );
+    }
+
+    struct IsolatedExecDaoPg {
+        url: String,
+        schema: String,
+        db: Database,
+    }
+
+    impl IsolatedExecDaoPg {
+        async fn connect() -> Option<Self> {
+            let url = std::env::var("MESHHARBOR_PHASE4_PG_URL")
+                .or_else(|_| std::env::var("MESHHARBOR__DATABASE__URL"))
+                .ok()?;
+            let schema = format!("mh_exec_dao_{}", ObjectId::new().to_hex());
+            let db = Database::connect_with_schema(&url, &schema, 10).await.ok()?;
+            db.run_migrations().await.expect("run_migrations");
+            Some(Self { url, schema, db })
+        }
+    }
+
+    impl Drop for IsolatedExecDaoPg {
+        fn drop(&mut self) {
+            let url = self.url.clone();
+            let schema = self.schema.clone();
+            let _ = std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async {
+                    if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(1)
+                        .connect(&url)
+                        .await
+                    {
+                        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                            .execute(&pool)
+                            .await;
+                        pool.close().await;
+                    }
+                });
+            })
+            .join();
+        }
+    }
+
+    /// Board B #5:
+    /// - A 65-target job with `parallelism = 1` NEVER claims or runs > 1 concurrent
+    ///   active attempt across separate claim batches / workers;
+    /// - A live claimed task renewing its lease is NEVER reclaimed/double-claimed
+    ///   even after > 60 seconds;
+    /// - `fail_fast = true` stops ALL subsequent batches after the first failure,
+    ///   marking remaining queued runs `skipped` (`cancelled_before_start`) and
+    ///   finishing the job cleanly!
+    #[tokio::test]
+    async fn pg_outbox_enforces_job_wide_parallelism_fail_fast_and_renewable_lease() {
+        let Some(env) = IsolatedExecDaoPg::connect().await else {
+            eprintln!("MESHHARBOR_PHASE4_PG_URL unset — skipping PG outbox parallelism/fail_fast test");
+            return;
+        };
+        let dao = ExecJobsDao::new(&env.db);
+        let cipher = ExecSecretCipher::derive_from_server_secret("board-b5-kek");
+        let tenant = ObjectId::new();
+        let user = ObjectId::new();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis() as u64;
+
+        let runs: Vec<CreateJobRunSeed> = (0..65)
+            .map(|i| CreateJobRunSeed {
+                agent_id: ObjectId::new(),
+                agent_name: format!("node-{i:02}"),
+                dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                initial_status: ExecRunStatus::Queued,
+            })
+            .collect();
+
+        let CreateJobOutcome::Created(detail) = dao
+            .create_job_with_outbox(
+                &CreateJobInput {
+                    tenant_id: tenant,
+                    created_by_user_id: user,
+                    request_id: Uuid::new_v4(),
+                    request_digest: [55u8; 32],
+                    issued_at_unix_ms: now_ms,
+                    expires_at_unix_ms: now_ms + 3_600_000,
+                    target_selector: "fleet-65".into(),
+                    snippet_id: None,
+                    snippet_version: None,
+                    execution_mode: ExecExecutionMode::ShellTyped,
+                    command_display: "echo ok".into(),
+                    frozen_spec_json: serde_json::json!({}),
+                    public_params_json: serde_json::json!({}),
+                    shell: "bash".into(),
+                    timeout_secs: 60,
+                    parallelism: 1,
+                    fail_fast: true,
+                    runs,
+                    secret_params: BTreeMap::new(),
+                    secret_ttl_ms: None,
+                    now,
+                },
+                &cipher,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        let job_id = detail.job.job_id;
+
+        // 1. First claim (limit=64) MUST claim ONLY 1 attempt because `parallelism = 1`!
+        let first = dao
+            .claim_pending_outbox_attempts_with_lease(64, "worker-a", 60_000, now)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1, "parallelism=1 job must claim at most 1 attempt");
+        let att1 = first[0].2.attempt_id;
+        assert_eq!(first[0].2.lease_owner.as_deref(), Some("worker-a"));
+
+        // 2. Concurrent second worker MUST claim 0 attempts while attempt #1 is active!
+        let second = dao
+            .claim_pending_outbox_attempts_with_lease(64, "worker-b", 60_000, now + Duration::seconds(5))
+            .await
+            .unwrap();
+        assert!(second.is_empty(), "must never exceed parallelism=1 across workers");
+
+        // 3. Renew lease at t+45s (extending to t+105s) -> reconciliation at t+75s MUST NOT reclaim!
+        let renewed = dao
+            .renew_attempt_lease(tenant, att1, "worker-a", 60_000, now + Duration::seconds(45))
+            .await
+            .unwrap();
+        assert!(renewed, "live lease owner renewal must succeed");
+        let wrong_owner = dao
+            .renew_attempt_lease(tenant, att1, "worker-intruder", 60_000, now + Duration::seconds(50))
+            .await
+            .unwrap();
+        assert!(!wrong_owner, "mismatched lease owner must not renew");
+
+        let (requeued, settled) = dao
+            .reconcile_interrupted_attempts(
+                now + Duration::seconds(15),
+                10,
+                now + Duration::seconds(75),
+            )
+            .await
+            .unwrap();
+        assert_eq!((requeued, settled), (0, 0), "renewed lease must prevent reclaim after 60s");
+        let third = dao
+            .claim_pending_outbox_attempts_with_lease(64, "worker-c", 60_000, now + Duration::seconds(75))
+            .await
+            .unwrap();
+        assert!(third.is_empty(), "live renewed attempt must not be double-claimed");
+
+        // 4. Complete attempt #1 as SUCCEEDED -> next claim picks up attempt #2 (still exactly 1!).
+        dao.complete_attempt(&CompleteAttemptInput {
+            tenant_id: tenant,
+            attempt_id: att1,
+            process_outcome: ExecProcessOutcome::Exited,
+            exit_code: Some(0),
+            containment_status: ExecContainmentStatus::ConfirmedClean,
+            output_drain_status: ExecOutputDrainStatus::Complete,
+            truncated_stdout_bytes: 0,
+            truncated_stderr_bytes: 0,
+            audit_id: None,
+            now: now + Duration::seconds(80),
+        })
+        .await
+        .unwrap();
+
+        let batch2 = dao
+            .claim_pending_outbox_attempts_with_lease(64, "worker-a", 60_000, now + Duration::seconds(81))
+            .await
+            .unwrap();
+        assert_eq!(batch2.len(), 1);
+        let att2 = batch2[0].2.attempt_id;
+        assert_ne!(att1, att2);
+
+        // 5. Complete attempt #2 as FAILED (exit_code = 1) -> next outbox claim MUST NOT
+        //    claim ANY of the remaining 63 targets; instead fail_fast marks all 63 `skipped`
+        //    (`cancelled_before_start`) and finishes the job!
+        dao.complete_attempt(&CompleteAttemptInput {
+            tenant_id: tenant,
+            attempt_id: att2,
+            process_outcome: ExecProcessOutcome::Exited,
+            exit_code: Some(1),
+            containment_status: ExecContainmentStatus::ConfirmedClean,
+            output_drain_status: ExecOutputDrainStatus::Complete,
+            truncated_stdout_bytes: 0,
+            truncated_stderr_bytes: 0,
+            audit_id: None,
+            now: now + Duration::seconds(85),
+        })
+        .await
+        .unwrap();
+
+        let batch3 = dao
+            .claim_pending_outbox_attempts_with_lease(64, "worker-a", 60_000, now + Duration::seconds(86))
+            .await
+            .unwrap();
+        assert!(batch3.is_empty(), "fail_fast must stop claiming after failure");
+
+        let final_detail = dao.get_job_detail(tenant, job_id).await.unwrap();
+        assert_eq!(final_detail.counts.succeeded, 1);
+        assert_eq!(final_detail.counts.failed, 1);
+        assert_eq!(final_detail.counts.skipped, 63);
+        assert_eq!(final_detail.counts.queued, 0);
+        assert!(final_detail.job.finished_at.is_some());
+    }
+
+    /// Board B #6: Running concurrent terminal completions and reconciliation sweeps
+    /// across overlapping jobs MUST produce ZERO PG deadlocks (`40P01`) and ZERO
+    /// lost terminal outcomes!
+    #[tokio::test]
+    async fn pg_concurrent_completions_and_reconciliation_have_zero_deadlocks_and_zero_lost_outcomes() {
+        let Some(env) = IsolatedExecDaoPg::connect().await else {
+            eprintln!("MESHHARBOR_PHASE4_PG_URL unset — skipping PG concurrency deadlock test");
+            return;
+        };
+        let dao = ExecJobsDao::new(&env.db);
+        let cipher = ExecSecretCipher::derive_from_server_secret("board-b6-kek");
+        let tenant = ObjectId::new();
+        let user = ObjectId::new();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis() as u64;
+
+        let mut attempt_ids = Vec::new();
+        let mut job_ids = Vec::new();
+        for j in 0..4 {
+            let runs: Vec<CreateJobRunSeed> = (0..12)
+                .map(|i| CreateJobRunSeed {
+                    agent_id: ObjectId::new(),
+                    agent_name: format!("j{j}-n{i}"),
+                    dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                    initial_status: ExecRunStatus::Queued,
+                })
+                .collect();
+            let CreateJobOutcome::Created(detail) = dao
+                .create_job_with_outbox(
+                    &CreateJobInput {
+                        tenant_id: tenant,
+                        created_by_user_id: user,
+                        request_id: Uuid::new_v4(),
+                        request_digest: [66u8 + j as u8; 32],
+                        issued_at_unix_ms: now_ms,
+                        expires_at_unix_ms: now_ms + 3_600_000,
+                        target_selector: format!("batch-{j}"),
+                        snippet_id: None,
+                        snippet_version: None,
+                        execution_mode: ExecExecutionMode::ShellTyped,
+                        command_display: "echo race".into(),
+                        frozen_spec_json: serde_json::json!({}),
+                        public_params_json: serde_json::json!({}),
+                        shell: "bash".into(),
+                        timeout_secs: 60,
+                        parallelism: 12,
+                        fail_fast: false,
+                        runs,
+                        secret_params: BTreeMap::new(),
+                        secret_ttl_ms: None,
+                        now,
+                    },
+                    &cipher,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected Created");
+            };
+            job_ids.push(detail.job.job_id);
+            for att in &detail.attempts {
+                dao.prepare_attempt_for_dispatch(tenant, att.attempt_id, &cipher, true, now)
+                    .await
+                    .unwrap();
+                attempt_ids.push(att.attempt_id);
+            }
+        }
+
+        // Hammer concurrent `complete_attempt` AND `reconcile_interrupted_attempts` simultaneously!
+        let mut handles = Vec::new();
+        for att_id in attempt_ids.iter().copied() {
+            let d = dao.clone();
+            handles.push(tokio::spawn(async move {
+                d.complete_attempt(&CompleteAttemptInput {
+                    tenant_id: tenant,
+                    attempt_id: att_id,
+                    process_outcome: ExecProcessOutcome::Exited,
+                    exit_code: Some(0),
+                    containment_status: ExecContainmentStatus::ConfirmedClean,
+                    output_drain_status: ExecOutputDrainStatus::Complete,
+                    truncated_stdout_bytes: 0,
+                    truncated_stderr_bytes: 0,
+                    audit_id: None,
+                    now: now + Duration::seconds(5),
+                })
+                .await
+                .map(|_| ())
+            }));
+        }
+        for _ in 0..8 {
+            let d = dao.clone();
+            handles.push(tokio::spawn(async move {
+                for step in 0..5 {
+                    d.reconcile_interrupted_attempts(
+                        now - Duration::seconds(10),
+                        120,
+                        now + Duration::seconds(10 + step),
+                    )
+                    .await
+                    .map(|_| ())?;
+                }
+                Ok::<(), ExecJobsError>(())
+            }));
+        }
+
+        for h in handles {
+            let res = h.await.expect("task join");
+            assert!(
+                res.is_ok(),
+                "concurrent completion vs reconciliation MUST NOT deadlock or error: {res:?}"
+            );
+        }
+
+        for jid in job_ids {
+            let detail = dao.get_job_detail(tenant, jid).await.unwrap();
+            assert_eq!(detail.counts.succeeded, 12, "zero terminal outcomes may be lost");
+            assert_eq!(detail.counts.unknown, 0);
+            assert!(detail.job.finished_at.is_some());
+        }
     }
 }

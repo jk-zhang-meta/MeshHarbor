@@ -65,6 +65,8 @@ pub struct OpenWalEntry {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum OpenWalRecord {
     Opening {
+        #[serde(default)]
+        wal_seq: u64,
         principal_id: String,
         operation_id: Uuid,
         preassigned_session_id: SessionId,
@@ -73,6 +75,8 @@ enum OpenWalRecord {
         expires_at_unix_ms: u64,
     },
     Opened {
+        #[serde(default)]
+        wal_seq: u64,
         principal_id: String,
         operation_id: Uuid,
         session_id: SessionId,
@@ -80,21 +84,38 @@ enum OpenWalRecord {
         committed_at_unix_ms: u64,
     },
     Failed {
+        #[serde(default)]
+        wal_seq: u64,
         principal_id: String,
         operation_id: Uuid,
         reason: String,
         failed_at_unix_ms: u64,
     },
     PruneCutoff {
+        #[serde(default)]
+        wal_seq: u64,
         pruned_keys: Vec<(String, Uuid)>,
         dedup_evicted_cutoff_unix_ms: u64,
         pruned_at_unix_ms: u64,
     },
 }
 
+impl OpenWalRecord {
+    fn wal_seq(&self) -> u64 {
+        match self {
+            Self::Opening { wal_seq, .. }
+            | Self::Opened { wal_seq, .. }
+            | Self::Failed { wal_seq, .. }
+            | Self::PruneCutoff { wal_seq, .. } => *wal_seq,
+        }
+    }
+}
+
 /// Compacted snapshot written atomically when WAL record count crosses threshold.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct OpenWalSnapshot {
+    #[serde(default)]
+    last_wal_seq: u64,
     dedup_evicted_cutoff_unix_ms: u64,
     entries: Vec<OpenWalEntry>,
 }
@@ -247,6 +268,7 @@ impl OpenSessionWal {
         }
 
         let record = OpenWalRecord::Opening {
+            wal_seq: state.alloc_seq(),
             principal_id: principal_id.to_string(),
             operation_id,
             preassigned_session_id,
@@ -277,6 +299,7 @@ impl OpenSessionWal {
         let _guard = self.acquire_lock()?;
         let (mut state, wal_records) = self.load_locked()?;
         let record = OpenWalRecord::Opened {
+            wal_seq: state.alloc_seq(),
             principal_id: principal_id.to_string(),
             operation_id,
             session_id,
@@ -302,6 +325,7 @@ impl OpenSessionWal {
         let _guard = self.acquire_lock()?;
         let (mut state, wal_records) = self.load_locked()?;
         let record = OpenWalRecord::Failed {
+            wal_seq: state.alloc_seq(),
             principal_id: principal_id.to_string(),
             operation_id,
             reason: reason.into(),
@@ -331,35 +355,51 @@ impl OpenSessionWal {
         let mut records = Vec::new();
         let mut summary = OpenWalReconcileSummary::default();
 
-        for entry in state.entries.values() {
-            if let OpenEntryState::Opening {
-                preassigned_session_id,
-            } = entry.state
-            {
-                if let Some(&host_incarnation) = surviving_hosts.get(&preassigned_session_id) {
-                    records.push(OpenWalRecord::Opened {
-                        principal_id: entry.principal_id.clone(),
-                        operation_id: entry.operation_id,
-                        session_id: preassigned_session_id,
-                        host_incarnation,
-                        committed_at_unix_ms: now_ms,
-                    });
-                    summary.promoted_to_opened.push((
+        let pending_openings: Vec<(String, Uuid, SessionId)> = state
+            .entries
+            .values()
+            .filter_map(|entry| {
+                if let OpenEntryState::Opening {
+                    preassigned_session_id,
+                } = entry.state
+                {
+                    Some((
+                        entry.principal_id.clone(),
                         entry.operation_id,
                         preassigned_session_id,
-                        host_incarnation,
-                    ));
+                    ))
                 } else {
-                    records.push(OpenWalRecord::Failed {
-                        principal_id: entry.principal_id.clone(),
-                        operation_id: entry.operation_id,
-                        reason: "daemon_restarted_before_host_ready".into(),
-                        failed_at_unix_ms: now_ms,
-                    });
-                    summary
-                        .marked_failed
-                        .push((entry.operation_id, preassigned_session_id));
+                    None
                 }
+            })
+            .collect();
+
+        for (principal_id, operation_id, preassigned_session_id) in pending_openings {
+            if let Some(&host_incarnation) = surviving_hosts.get(&preassigned_session_id) {
+                records.push(OpenWalRecord::Opened {
+                    wal_seq: state.alloc_seq(),
+                    principal_id,
+                    operation_id,
+                    session_id: preassigned_session_id,
+                    host_incarnation,
+                    committed_at_unix_ms: now_ms,
+                });
+                summary.promoted_to_opened.push((
+                    operation_id,
+                    preassigned_session_id,
+                    host_incarnation,
+                ));
+            } else {
+                records.push(OpenWalRecord::Failed {
+                    wal_seq: state.alloc_seq(),
+                    principal_id,
+                    operation_id,
+                    reason: "daemon_restarted_before_host_ready".into(),
+                    failed_at_unix_ms: now_ms,
+                });
+                summary
+                    .marked_failed
+                    .push((operation_id, preassigned_session_id));
             }
         }
 
@@ -400,6 +440,7 @@ impl OpenSessionWal {
 
         let count = pruned_keys.len();
         let record = OpenWalRecord::PruneCutoff {
+            wal_seq: state.alloc_seq(),
             pruned_keys,
             dedup_evicted_cutoff_unix_ms: next_cutoff,
             pruned_at_unix_ms: authority_now_ms,
@@ -437,6 +478,7 @@ impl OpenSessionWal {
             if !raw.is_empty() {
                 let snap: OpenWalSnapshot = serde_json::from_slice(&raw)
                     .map_err(|e| format!("parse {}: {e}", self.snapshot_path.display()))?;
+                state.last_wal_seq = snap.last_wal_seq;
                 state.dedup_evicted_cutoff_unix_ms = snap.dedup_evicted_cutoff_unix_ms;
                 for entry in snap.entries {
                     state
@@ -446,12 +488,19 @@ impl OpenSessionWal {
             }
         }
 
+        let snapshot_seq = state.last_wal_seq;
         let mut wal_records = 0usize;
         if self.wal_path.exists() {
             let bytes = std::fs::read(&self.wal_path)
                 .map_err(|e| format!("read {}: {e}", self.wal_path.display()))?;
             for rec in decode_valid_wal_prefix(&bytes) {
                 wal_records += 1;
+                // Skip records already folded into a durably published snapshot when
+                // recovering from a crash between snapshot publication and WAL truncation.
+                let rec_seq = rec.wal_seq();
+                if snapshot_seq > 0 && rec_seq > 0 && rec_seq <= snapshot_seq {
+                    continue;
+                }
                 state.apply(rec);
             }
         }
@@ -462,11 +511,15 @@ impl OpenSessionWal {
         if records.is_empty() {
             return Ok(());
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+            opts.custom_flags(FILE_FLAG_WRITE_THROUGH);
+        }
+        let mut file = opts
             .open(&self.wal_path)
             .map_err(|e| format!("open {}: {e}", self.wal_path.display()))?;
         #[cfg(unix)]
@@ -493,12 +546,13 @@ impl OpenSessionWal {
                 .map_err(|e| format!("write wal record: {e}"))?;
         }
         file.sync_all().map_err(|e| format!("fsync wal: {e}"))?;
-        sync_dir_durable(&self.root_dir)?;
+        sync_parent_dir_unix(&self.root_dir)?;
         Ok(())
     }
 
     fn compact_locked(&self, state: &LoadedWalState) -> Result<(), String> {
         let snap = OpenWalSnapshot {
+            last_wal_seq: state.last_wal_seq,
             dedup_evicted_cutoff_unix_ms: state.dedup_evicted_cutoff_unix_ms,
             entries: state.entries.values().cloned().collect(),
         };
@@ -508,9 +562,15 @@ impl OpenSessionWal {
             .root_dir
             .join(format!(".open-session.snap.{}.{seq}.tmp", std::process::id()));
         {
-            let mut tmp = OpenOptions::new()
-                .create_new(true)
-                .write(true)
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+                opts.custom_flags(FILE_FLAG_WRITE_THROUGH);
+            }
+            let mut tmp = opts
                 .open(&tmp_path)
                 .map_err(|e| format!("create tmp snap: {e}"))?;
             #[cfg(unix)]
@@ -522,33 +582,52 @@ impl OpenSessionWal {
                 .map_err(|e| format!("write tmp snap: {e}"))?;
             tmp.sync_all().map_err(|e| format!("fsync tmp snap: {e}"))?;
         }
-        std::fs::rename(&tmp_path, &self.snapshot_path)
-            .map_err(|e| format!("rename wal snapshot: {e}"))?;
-        // Strict crash-safe barrier (`P1 #16`): durably fsync the parent directory
-        // publishing the new snapshot name BEFORE truncating the WAL!
-        sync_dir_durable(&self.root_dir)?;
-        // Reset WAL ONLY AFTER snapshot rename is durably synced to disk.
-        let mut wal_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
+        // Strict crash-safe barrier across BOTH Unix and Windows (`Board A F11`):
+        // - Unix: atomic rename + parent directory fsync.
+        // - Windows: `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`
+        //   followed by `FlushFileBuffers` (`sync_all`) on the published snapshot file
+        //   BEFORE truncating the WAL!
+        publish_snapshot_durable(&tmp_path, &self.snapshot_path, &self.root_dir)?;
+
+        // Reset WAL ONLY AFTER snapshot publication is durably flushed to stable storage.
+        let mut wal_opts = OpenOptions::new();
+        wal_opts.create(true).write(true).truncate(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+            wal_opts.custom_flags(FILE_FLAG_WRITE_THROUGH);
+        }
+        let mut wal_file = wal_opts
             .open(&self.wal_path)
             .map_err(|e| format!("truncate compacted wal: {e}"))?;
         wal_file.flush().map_err(|e| format!("flush wal: {e}"))?;
-        wal_file.sync_all().map_err(|e| format!("fsync compacted wal: {e}"))?;
-        sync_dir_durable(&self.root_dir)?;
+        wal_file
+            .sync_all()
+            .map_err(|e| format!("fsync compacted wal: {e}"))?;
+        sync_parent_dir_unix(&self.root_dir)?;
         Ok(())
     }
 }
 
 #[derive(Debug, Default)]
 struct LoadedWalState {
+    last_wal_seq: u64,
     dedup_evicted_cutoff_unix_ms: u64,
     entries: HashMap<(String, Uuid), OpenWalEntry>,
 }
 
 impl LoadedWalState {
+    fn alloc_seq(&mut self) -> u64 {
+        self.last_wal_seq = self.last_wal_seq.saturating_add(1);
+        self.last_wal_seq
+    }
+
     fn apply(&mut self, record: OpenWalRecord) {
+        let rec_seq = record.wal_seq();
+        if rec_seq > self.last_wal_seq {
+            self.last_wal_seq = rec_seq;
+        }
         match record {
             OpenWalRecord::Opening {
                 principal_id,
@@ -557,6 +636,7 @@ impl LoadedWalState {
                 request_digest,
                 issued_at_unix_ms,
                 expires_at_unix_ms,
+                ..
             } => {
                 self.entries.insert(
                     (principal_id.clone(), operation_id),
@@ -578,6 +658,7 @@ impl LoadedWalState {
                 session_id,
                 host_incarnation,
                 committed_at_unix_ms,
+                ..
             } => {
                 if let Some(entry) = self.entries.get_mut(&(principal_id, operation_id)) {
                     entry.state = OpenEntryState::Opened {
@@ -592,6 +673,7 @@ impl LoadedWalState {
                 operation_id,
                 reason,
                 failed_at_unix_ms,
+                ..
             } => {
                 if let Some(entry) = self.entries.get_mut(&(principal_id, operation_id)) {
                     entry.state = OpenEntryState::Failed {
@@ -691,7 +773,7 @@ fn decode_valid_wal_prefix(bytes: &[u8]) -> Vec<OpenWalRecord> {
     out
 }
 
-fn sync_dir_durable(dir: &Path) -> Result<(), String> {
+fn sync_parent_dir_unix(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         let d = File::open(dir)
@@ -704,6 +786,66 @@ fn sync_dir_durable(dir: &Path) -> Result<(), String> {
         let _ = dir;
     }
     Ok(())
+}
+
+/// Durably publish a flushed temporary snapshot file onto `dst_path` before
+/// truncating the WAL:
+/// - Unix: atomic `rename` + parent directory `fsync`.
+/// - Windows: `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` +
+///   `FlushFileBuffers` (`sync_all`) on the published snapshot file handle.
+fn publish_snapshot_durable(tmp_path: &Path, dst_path: &Path, dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        std::fs::rename(tmp_path, dst_path)
+            .map_err(|e| format!("rename wal snapshot: {e}"))?;
+        sync_parent_dir_unix(dir)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_WRITE_THROUGH, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            MoveFileExW,
+        };
+        let _ = dir;
+        let src_w: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both `src_w` and `dst_w` are valid null-terminated UTF-16 strings.
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(format!("MoveFileExW(WRITE_THROUGH) wal snapshot failed: {err}"));
+        }
+        // Flush the published target file handle via `FlushFileBuffers` (`sync_all`) so both
+        // data and directory metadata updates are committed before WAL truncation proceeds.
+        let published = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_WRITE_THROUGH)
+            .open(dst_path)
+            .map_err(|e| format!("reopen published wal snapshot {}: {e}", dst_path.display()))?;
+        published
+            .sync_all()
+            .map_err(|e| format!("FlushFileBuffers on published wal snapshot: {e}"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -900,6 +1042,10 @@ mod tests {
         drop(wal);
 
         let reopened = OpenSessionWal::open(dir.path()).expect("reopen after compaction");
+        assert_eq!(
+            reopened.get("alice", expected[0].0).unwrap().is_some(),
+            true
+        );
         for (op, sid, inc) in expected {
             let entry = reopened.get("alice", op).unwrap().expect("entry preserved");
             assert_eq!(
@@ -917,5 +1063,39 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn recovery_skips_pre_compaction_wal_records_if_crash_precedes_wal_truncation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = OpenSessionWal::open(dir.path()).expect("open wal");
+        let t0 = 12_000_000u64;
+        let op = Uuid::new_v4();
+        let sid = SessionId::generate();
+        let inc = Uuid::new_v4();
+        assert_eq!(
+            wal.begin_opening("alice", op, sid, [0x77u8; 32], t0, t0 + 60_000, t0)
+                .unwrap(),
+            BeginOpeningDecision::Proceed {
+                preassigned_session_id: sid
+            }
+        );
+        // Save the WAL bytes containing ONLY `Opening(seq=1)` before `Opened(seq=2)`.
+        let opening_only_wal = std::fs::read(dir.path().join("open-session.wal")).unwrap();
+        wal.commit_opened("alice", op, sid, inc, t0 + 10).unwrap();
+        // Force compaction to publish snapshot at `last_wal_seq = 2`.
+        {
+            let _g = wal.acquire_lock().unwrap();
+            let (st, _) = wal.load_locked().unwrap();
+            wal.compact_locked(&st).unwrap();
+        }
+        drop(wal);
+
+        // Simulate a stale pre-truncation WAL remaining on disk with `Opening(seq=1)`:
+        // recovery MUST skip `seq <= snapshot.last_wal_seq` and preserve `Opened`!
+        std::fs::write(dir.path().join("open-session.wal"), opening_only_wal).unwrap();
+        let reopened = OpenSessionWal::open(dir.path()).expect("reopen wal");
+        let entry = reopened.get("alice", op).unwrap().expect("entry exists");
+        assert!(matches!(entry.state, OpenEntryState::Opened { session_id, host_incarnation, .. } if session_id == sid && host_incarnation == inc));
     }
 }

@@ -226,59 +226,171 @@ pub async fn cmd_ssh_session_inspect(
     .await
 }
 
-#[tauri::command]
-pub async fn cmd_ssh_session_open(mut payload: Value) -> Result<Value, String> {
-    if let Some(desktop_ep) = payload.get("desktop_auth_epoch").and_then(|v| v.as_u64()) {
-        if desktop_ep != crate::commands::current_auth_epoch()
-            || crate::commands::is_sign_out_in_progress()
-        {
-            return Err("AccountEpochMismatch during session open".to_string());
-        }
-        if let Some(obj) = payload.as_object_mut() {
-            obj.remove("desktop_auth_epoch");
+/// Extract and validate REQUIRED `desktop_auth_epoch: u64` (> 0) from an IPC
+/// payload. NEVER skips validation when absent (Board C #3).
+fn extract_required_desktop_auth_epoch(payload: &mut Value, op: &str) -> Result<u64, String> {
+    let Some(obj) = payload.as_object_mut() else {
+        return Err(format!("Invalid {op} payload: expected JSON object"));
+    };
+    obj.remove("desktop_auth_epoch")
+        .and_then(|v| v.as_u64())
+        .filter(|&e| e > 0)
+        .ok_or_else(|| {
+            format!("AccountEpochMismatch: desktop_auth_epoch is required during {op}")
+        })
+}
+
+/// Validate and normalize target `agent_id` so remote targets are forwarded
+/// faithfully to local `meshharbord` (which routes remote targets via overlay
+/// QUIC or fails closed with `remote_target_unreachable`, Board C #2).
+fn validate_forwarded_target_agent_id(payload: &mut Value, op: &str) -> Result<(), String> {
+    let Some(obj) = payload.as_object_mut() else {
+        return Err(format!("Invalid {op} payload: expected JSON object"));
+    };
+    if let Some(raw) = obj.get("agent_id").and_then(|v| v.as_str()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let valid = validate_oid(trimmed, "agent_id")?;
+            obj.insert("agent_id".to_string(), json!(valid));
         }
     }
-    // Synchronize authoritative daemon account_epoch unless caller explicitly passed it.
-    let (daemon_ep, daemon_pid) = crate::terminal_stream::resolve_daemon_account_epoch().await;
+    Ok(())
+}
+
+/// Execute an auth-epoch-fenced local daemon session mutation (`open` or `control`):
+/// 1. Requires non-zero `desktop_auth_epoch` (NEVER skipped when absent).
+/// 2. Validates `(desktop_auth_epoch == current_epoch && signed_in)` BEFORE and
+///    AFTER every `await` (transition sync, daemon identity discovery, and dispatch).
+/// 3. NEVER substitutes a newer daemon `account_epoch` or `principal_id` when
+///    the caller explicitly bound an older daemon identity.
+/// 4. Forwards target `agent_id` faithfully and surfaces remote daemon errors verbatim.
+#[allow(clippy::too_many_arguments)]
+async fn execute_fenced_local_session_mutation<
+    CheckEpoch,
+    SyncF,
+    SyncFut,
+    ResolveDaemon,
+    ResolveDaemonFut,
+    Dispatch,
+    DispatchFut,
+>(
+    op: &str,
+    mut payload: Value,
+    check_epoch: CheckEpoch,
+    sync_transition: SyncF,
+    resolve_daemon: ResolveDaemon,
+    dispatch: Dispatch,
+) -> Result<Value, String>
+where
+    CheckEpoch: Fn(u64) -> Result<(), String>,
+    SyncF: FnOnce() -> SyncFut,
+    SyncFut: std::future::Future<Output = ()>,
+    ResolveDaemon: FnOnce() -> ResolveDaemonFut,
+    ResolveDaemonFut: std::future::Future<Output = Result<(u64, String), String>>,
+    Dispatch: FnOnce(u64, Value) -> DispatchFut,
+    DispatchFut: std::future::Future<Output = Result<Value, String>>,
+{
+    let desktop_ep = extract_required_desktop_auth_epoch(&mut payload, op)?;
+    check_epoch(desktop_ep)?;
+    validate_forwarded_target_agent_id(&mut payload, op)?;
+
+    // Capture any caller-pinned daemon identity BEFORE any async boundary so we
+    // can NEVER substitute a newer account's daemon identity after an await.
+    let caller_daemon_epoch = payload
+        .get("daemon_account_epoch")
+        .or_else(|| payload.get("account_epoch"))
+        .and_then(|v| v.as_u64())
+        .filter(|&e| e > 0);
+    let caller_principal_id = payload
+        .get("principal_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    sync_transition().await;
+    check_epoch(desktop_ep)?;
+
+    let (daemon_ep, daemon_pid) = resolve_daemon().await?;
+    // Revalidate IMMEDIATELY after async daemon discovery before binding/dispatch!
+    check_epoch(desktop_ep)?;
+
+    if let Some(expected_daemon_ep) = caller_daemon_epoch
+        && expected_daemon_ep != daemon_ep
+    {
+        return Err(format!(
+            "AccountEpochMismatch during {op}: daemon epoch changed from {expected_daemon_ep} to {daemon_ep}"
+        ));
+    }
+    if let Some(ref expected_pid) = caller_principal_id
+        && !daemon_pid.is_empty()
+        && expected_pid != &daemon_pid
+    {
+        return Err(format!(
+            "AccountEpochMismatch during {op}: daemon principal changed from {expected_pid} to {daemon_pid}"
+        ));
+    }
+
     if let Some(obj) = payload.as_object_mut() {
-        obj.entry("account_epoch").or_insert_with(|| json!(daemon_ep));
-        if !daemon_pid.is_empty() {
-            obj.entry("principal_id").or_insert_with(|| json!(daemon_pid));
+        obj.remove("daemon_account_epoch");
+        obj.insert(
+            "account_epoch".to_string(),
+            json!(caller_daemon_epoch.unwrap_or(daemon_ep)),
+        );
+        if let Some(pid) = caller_principal_id {
+            obj.insert("principal_id".to_string(), json!(pid));
+        } else if !daemon_pid.is_empty() {
+            obj.insert("principal_id".to_string(), json!(daemon_pid));
         }
     }
-    crate::route_b_bridge::daemon_local_http_strict(
-        reqwest::Method::POST,
-        "/api/local/session/open",
-        Some(&payload),
-        10,
+
+    // Final fence right before dispatch AND after dispatch returns!
+    check_epoch(desktop_ep)?;
+    let reply = dispatch(desktop_ep, payload).await?;
+    check_epoch(desktop_ep)?;
+    Ok(reply)
+}
+
+#[tauri::command]
+pub async fn cmd_ssh_session_open(payload: Value) -> Result<Value, String> {
+    execute_fenced_local_session_mutation(
+        "session open",
+        payload,
+        crate::commands::validate_terminal_auth_epoch,
+        || crate::route_b_bridge::ensure_daemon_account_transition_synced("session_open"),
+        crate::terminal_stream::resolve_daemon_account_epoch_strict,
+        |desktop_ep, body| async move {
+            crate::route_b_bridge::daemon_local_http_strict_for_epoch(
+                desktop_ep,
+                reqwest::Method::POST,
+                "/api/local/session/open",
+                Some(&body),
+                10,
+            )
+            .await
+        },
     )
     .await
 }
 
 #[tauri::command]
-pub async fn cmd_ssh_session_control(mut payload: Value) -> Result<Value, String> {
-    if let Some(desktop_ep) = payload.get("desktop_auth_epoch").and_then(|v| v.as_u64()) {
-        if desktop_ep != crate::commands::current_auth_epoch()
-            || crate::commands::is_sign_out_in_progress()
-        {
-            return Err("AccountEpochMismatch during session control".to_string());
-        }
-        if let Some(obj) = payload.as_object_mut() {
-            obj.remove("desktop_auth_epoch");
-        }
-    }
-    let (daemon_ep, daemon_pid) = crate::terminal_stream::resolve_daemon_account_epoch().await;
-    if let Some(obj) = payload.as_object_mut() {
-        obj.entry("account_epoch").or_insert_with(|| json!(daemon_ep));
-        if !daemon_pid.is_empty() {
-            obj.entry("principal_id").or_insert_with(|| json!(daemon_pid));
-        }
-    }
-    crate::route_b_bridge::daemon_local_http_strict(
-        reqwest::Method::POST,
-        "/api/local/session/control",
-        Some(&payload),
-        10,
+pub async fn cmd_ssh_session_control(payload: Value) -> Result<Value, String> {
+    execute_fenced_local_session_mutation(
+        "session control",
+        payload,
+        crate::commands::validate_terminal_auth_epoch,
+        || crate::route_b_bridge::ensure_daemon_account_transition_synced("session_control"),
+        crate::terminal_stream::resolve_daemon_account_epoch_strict,
+        |desktop_ep, body| async move {
+            crate::route_b_bridge::daemon_local_http_strict_for_epoch(
+                desktop_ep,
+                reqwest::Method::POST,
+                "/api/local/session/control",
+                Some(&body),
+                10,
+            )
+            .await
+        },
     )
     .await
 }
@@ -381,19 +493,38 @@ pub async fn cmd_ssh_recording_manifest(
     .await
 }
 
-/// Fetch real decoded recording replay events (`offset_ms`, `raw_offset`, `kind`,
-/// `data`, `cols`, `rows`) via Control Plane zero-disk proxy or local daemon (Board C P1 #15).
+/// Fetch real recording replay events via Control Plane opaque E2EE proxy
+/// (`client_pub_b64` + `client_nonce_b64`) or local daemon fallback.
 #[tauri::command]
 pub async fn cmd_ssh_recording_events(
     tenant_id: String,
     session_id: String,
+    client_pub_b64: Option<String>,
+    client_nonce_b64: Option<String>,
 ) -> Result<Value, String> {
     let sid = validate_uuid_str(&session_id, "session_id")?;
     if !tenant_id.trim().is_empty() {
         let tid = validate_oid(&tenant_id, "tenant_id")?;
+        let mut url = reqwest::Url::parse(&format!(
+            "http://local.invalid/api/tenant/{tid}/ssh-directory/sessions/{sid}/recording/events"
+        ))
+        .map_err(|e| format!("invalid recording events path: {e}"))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            if let Some(pub_k) = client_pub_b64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("client_pub_b64", pub_k);
+            }
+            if let Some(nonce) = client_nonce_b64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("client_nonce_b64", nonce);
+            }
+        }
+        let path_and_query = match url.query() {
+            Some(q) if !q.is_empty() => format!("{}?{q}", url.path()),
+            _ => url.path().to_string(),
+        };
         if let Ok(val) = central_authed_json_for_epoch(
             reqwest::Method::GET,
-            &format!("/api/tenant/{tid}/ssh-directory/sessions/{sid}/recording/events"),
+            &path_and_query,
             None,
             None,
         )
@@ -416,6 +547,8 @@ pub async fn cmd_ssh_recording_export(
     tenant_id: String,
     session_id: String,
     format: String,
+    client_pub_b64: Option<String>,
+    client_nonce_b64: Option<String>,
 ) -> Result<Value, String> {
     let tid = validate_oid(&tenant_id, "tenant_id")?;
     let sid = validate_uuid_str(&session_id, "session_id")?;
@@ -424,9 +557,27 @@ pub async fn cmd_ssh_recording_export(
         "mhrec" => "mhrec",
         other => return Err(format!("Unsupported recording export format: {other}")),
     };
+    let mut url = reqwest::Url::parse(&format!(
+        "http://local.invalid/api/tenant/{tid}/ssh-directory/sessions/{sid}/recording/export"
+    ))
+    .map_err(|e| format!("invalid recording export path: {e}"))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("format", fmt);
+        if let Some(pub_k) = client_pub_b64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("client_pub_b64", pub_k);
+        }
+        if let Some(nonce) = client_nonce_b64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("client_nonce_b64", nonce);
+        }
+    }
+    let path_and_query = match url.query() {
+        Some(q) if !q.is_empty() => format!("{}?{q}", url.path()),
+        _ => url.path().to_string(),
+    };
     central_authed_json_for_epoch(
         reqwest::Method::GET,
-        &format!("/api/tenant/{tid}/ssh-directory/sessions/{sid}/recording/export?format={fmt}"),
+        &path_and_query,
         None,
         None,
     )
@@ -752,5 +903,158 @@ mod tests {
         assert!(crate::route_b_bridge::should_mark_macos_remote_item_handled(
             "p2p", "ready", true
         ));
+    }
+
+    #[tokio::test]
+    async fn session_open_and_control_reject_missing_zero_or_stale_desktop_auth_epoch() {
+        let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d1 = std::sync::Arc::clone(&dispatched);
+
+        // 1. Missing desktop_auth_epoch MUST fail closed (never skipped!).
+        let err_missing = execute_fenced_local_session_mutation(
+            "session open",
+            json!({ "agent_id": "507f1f77bcf86cd799439011", "command": "bash" }),
+            |_| Ok(()),
+            || async {},
+            || async { Ok((1, "alice".to_string())) },
+            move |_, _| async move {
+                d1.store(true, std::sync::atomic::Ordering::Release);
+                Ok(json!({ "ok": true }))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_missing.contains("desktop_auth_epoch is required"));
+        assert!(!dispatched.load(std::sync::atomic::Ordering::Acquire));
+
+        // 2. Stale desktop_auth_epoch MUST fail closed before daemon discovery/dispatch.
+        let d2 = std::sync::Arc::clone(&dispatched);
+        let err_stale = execute_fenced_local_session_mutation(
+            "session control",
+            json!({
+                "desktop_auth_epoch": 3,
+                "agent_id": "507f1f77bcf86cd799439011",
+                "action": "detach"
+            }),
+            |ep| {
+                if ep == 4 {
+                    Ok(())
+                } else {
+                    Err(format!("AccountEpochMismatch: active 4, got {ep}"))
+                }
+            },
+            || async {},
+            || async { Ok((4, "bob".to_string())) },
+            move |_, _| async move {
+                d2.store(true, std::sync::atomic::Ordering::Release);
+                Ok(json!({ "ok": true }))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_stale.contains("AccountEpochMismatch"));
+        assert!(!dispatched.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn session_open_rejects_sign_out_or_identity_change_during_async_discovery() {
+        let signed_in = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let active_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let signed_mut = std::sync::Arc::clone(&signed_in);
+        let disp_flag = std::sync::Arc::clone(&dispatched);
+        let err_signout = execute_fenced_local_session_mutation(
+            "session open",
+            json!({
+                "desktop_auth_epoch": 7,
+                "agent_id": "507f1f77bcf86cd799439011"
+            }),
+            |ep| {
+                if !signed_in.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("Sign-out is in progress".to_string());
+                }
+                if active_epoch.load(std::sync::atomic::Ordering::Acquire) != ep {
+                    return Err("AccountEpochMismatch".to_string());
+                }
+                Ok(())
+            },
+            || async {},
+            move || async move {
+                // Simulate sign-out landing while daemon discovery is awaited!
+                signed_mut.store(false, std::sync::atomic::Ordering::Release);
+                Ok((8, "new-user".to_string()))
+            },
+            move |_, _| async move {
+                disp_flag.store(true, std::sync::atomic::Ordering::Release);
+                Ok(json!({ "ok": true }))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_signout.contains("Sign-out"));
+        assert!(
+            !dispatched.load(std::sync::atomic::Ordering::Acquire),
+            "must NEVER dispatch after sign-out during async discovery"
+        );
+
+        // Also reject when daemon identity moved forward relative to caller-pinned daemon epoch!
+        let disp2 = std::sync::Arc::clone(&dispatched);
+        let err_subst = execute_fenced_local_session_mutation(
+            "session control",
+            json!({
+                "desktop_auth_epoch": 7,
+                "daemon_account_epoch": 7,
+                "principal_id": "alice",
+                "agent_id": "507f1f77bcf86cd799439011",
+                "action": "attach"
+            }),
+            |_| Ok(()),
+            || async {},
+            || async { Ok((8, "bob".to_string())) },
+            move |_, _| async move {
+                disp2.store(true, std::sync::atomic::Ordering::Release);
+                Ok(json!({ "ok": true }))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_subst.contains("AccountEpochMismatch"));
+        assert!(!dispatched.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn session_open_forwards_remote_agent_id_faithfully_and_surfaces_remote_errors() {
+        let forwarded_agent = std::sync::Arc::new(Mutex::new(None::<String>));
+        let fwd_capture = std::sync::Arc::clone(&forwarded_agent);
+
+        let err = execute_fenced_local_session_mutation(
+            "session open",
+            json!({
+                "desktop_auth_epoch": 9,
+                "agent_id": "507F1F77BCF86CD799439011",
+                "command": "htop"
+            }),
+            |ep| (ep == 9).then_some(()).ok_or_else(|| "bad epoch".into()),
+            || async {},
+            || async { Ok((9, "alice".to_string())) },
+            move |ep, body| async move {
+                assert_eq!(ep, 9);
+                assert!(body.get("desktop_auth_epoch").is_none());
+                *fwd_capture.lock().unwrap() = body
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                Err("remote_target_unreachable: overlay peer offline".to_string())
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            forwarded_agent.lock().unwrap().as_deref(),
+            Some("507f1f77bcf86cd799439011")
+        );
+        assert!(err.contains("remote_target_unreachable"));
     }
 }

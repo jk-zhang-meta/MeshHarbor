@@ -123,12 +123,34 @@ pub fn select_route_before_open(cap: &PeerSessionCapability) -> OpenRouteSelecti
     }
 }
 
+/// Query target peer capabilities from an authenticated [`ControlPlaneClient`],
+/// traversing all inventory pages (or exact ObjectId lookup) so targets beyond
+/// page 1 are NEVER missed or forced into legacy mode (Board C P2 #6).
+pub async fn probe_peer_capabilities_via_client(
+    cp: &ControlPlaneClient,
+    device: &str,
+    target_node: &str,
+) -> Option<PeerSessionCapability> {
+    if let Ok(Some(item)) = cp.find_agent_metadata(target_node).await {
+        return Some(classify_target_agent_metadata(&item));
+    }
+    let trimmed_dev = device.trim();
+    if !trimmed_dev.is_empty()
+        && !trimmed_dev.eq_ignore_ascii_case(target_node)
+        && let Ok(Some(item)) = cp.find_agent_metadata(trimmed_dev).await
+    {
+        return Some(classify_target_agent_metadata(&item));
+    }
+    None
+}
+
 /// Non-mutating read-only capability probe against the TARGET peer BEFORE `Open`
-/// (Board C P1 #22).
+/// (Board C P1 #22, P2 #6).
 ///
 /// Resolves target identity first, then queries target metadata from the Control
-/// Plane `/api/tenant/{tid}/agents` (or self-status ONLY if the target IS this
-/// local node). Never uses local `NodeStatus.version` to classify a remote peer!
+/// Plane `/api/tenant/{tid}/agents` across all pages (or self-status ONLY if the
+/// target IS this local node). Never uses local `NodeStatus.version` to classify
+/// a remote peer!
 pub async fn probe_peer_capabilities(device: &str) -> PeerSessionCapability {
     let target_node = crate::localclient::ssh_target(device)
         .await
@@ -136,36 +158,12 @@ pub async fn probe_peer_capabilities(device: &str) -> PeerSessionCapability {
         .map(|t| t.node)
         .unwrap_or_else(|| device.trim().to_string());
 
-    // 1. Query authoritative Control Plane agent inventory for the TARGET node.
-    if let Ok(cp) = ControlPlaneClient::discover().await {
-        let path = cp.tenant_path("agents");
-        if let Ok(val) = cp.get_json::<serde_json::Value>(&path).await {
-            let arr = val
-                .as_array()
-                .or_else(|| val.get("agents").and_then(|v| v.as_array()))
-                .or_else(|| val.get("items").and_then(|v| v.as_array()));
-            if let Some(items) = arr {
-                for item in items {
-                    let id = item
-                        .get("id")
-                        .or_else(|| item.get("_id"))
-                        .or_else(|| item.get("agent_id"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    let display = item
-                        .get("display_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if id.eq_ignore_ascii_case(&target_node)
-                        || name.eq_ignore_ascii_case(device.trim())
-                        || display.eq_ignore_ascii_case(device.trim())
-                    {
-                        return classify_target_agent_metadata(item);
-                    }
-                }
-            }
-        }
+    // 1. Query authoritative Control Plane agent inventory for the TARGET node
+    //    (exact OID lookup or full paginated traversal).
+    if let Ok(cp) = ControlPlaneClient::discover().await
+        && let Some(cap) = probe_peer_capabilities_via_client(&cp, device, &target_node).await
+    {
+        return cap;
     }
 
     // 2. If targeting THIS local machine itself, local NodeStatus IS the target!
@@ -295,5 +293,67 @@ mod tests {
         assert!(!is_modern_daemon_version("0.4.219"));
         assert!(is_modern_daemon_version("9.1.0"));
         assert!(is_modern_daemon_version("10.0.0"));
+    }
+
+    #[tokio::test]
+    async fn capability_probe_traverses_multi_page_inventory_for_page_two_target() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("page=2") {
+                    serde_json::json!({
+                        "items": [{
+                            "id": "676000000000000000000042",
+                            "name": "modern-page2-gpu",
+                            "version": "9.1.0",
+                            "capabilities": ["session_control"]
+                        }],
+                        "total": 2,
+                        "page": 2,
+                        "per_page": 1,
+                        "total_pages": 2
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "items": [{
+                            "id": "676000000000000000000001",
+                            "name": "legacy-page1-host",
+                            "version": "9.0.0"
+                        }],
+                        "total": 2,
+                        "page": 1,
+                        "per_page": 1,
+                        "total_pages": 2
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cp = ControlPlaneClient::new(
+            format!("http://127.0.0.1:{port}"),
+            "0123456789abcdef01234567",
+            "tok",
+        )
+        .unwrap();
+        let cap = probe_peer_capabilities_via_client(&cp, "modern-page2-gpu", "modern-page2-gpu")
+            .await
+            .expect("page-2 target must be found");
+        assert_eq!(cap, PeerSessionCapability::SessionControl);
+        srv.await.unwrap();
     }
 }

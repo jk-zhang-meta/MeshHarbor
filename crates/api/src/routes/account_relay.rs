@@ -3043,6 +3043,11 @@ pub struct AccountClipboardPushRequest {
     pub transfer_source: Option<serde_json::Value>,
     #[serde(default)]
     pub transport: Option<String>,
+    /// Optional initiating principal fence (`Board C #1`): when provided and not
+    /// equal to the authenticated caller's `user_id`, rejected with HTTP `409 Conflict`
+    /// (`"code": "principal_mismatch"`) BEFORE mutating or broadcasting clipboard state.
+    #[serde(default)]
+    pub expected_principal_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3718,12 +3723,66 @@ pub(crate) fn ensure_clipboard_same_account(
     Ok(())
 }
 
+/// HTTP request header carrying the initiating principal fence (`Board C #1`).
+pub const EXPECTED_PRINCIPAL_ID_HEADER: &str = "x-expected-principal-id";
+
+/// Validate optional `X-Expected-Principal-Id` header and optional JSON
+/// `expected_principal_id` field against the currently authenticated `caller_user_id`.
+///
+/// Rejects ANY mismatch (or malformed non-UTF-8 header value) immediately with
+/// `StatusCode::CONFLICT` and JSON `{"code": "principal_mismatch", ...}` BEFORE
+/// mutating or broadcasting clipboard state (`Board C #1`).
+pub(crate) fn validate_expected_principal(
+    caller_user_id: ObjectId,
+    headers: &HeaderMap,
+    body_expected_principal: Option<&str>,
+) -> Result<(), (StatusCode, HeaderMap, Json<serde_json::Value>)> {
+    let actual = caller_user_id.to_hex();
+    let mismatch = || {
+        (
+            StatusCode::CONFLICT,
+            no_store_headers(),
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "principal_mismatch",
+                "error": "Authenticated principal does not match expected principal",
+            })),
+        )
+    };
+
+    if let Some(raw_header) = headers.get(EXPECTED_PRINCIPAL_ID_HEADER) {
+        let Ok(header_str) = raw_header.to_str() else {
+            return Err(mismatch());
+        };
+        let trimmed = header_str.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&actual) {
+            return Err(mismatch());
+        }
+    }
+
+    if let Some(body_expected) = body_expected_principal
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !body_expected.eq_ignore_ascii_case(&actual)
+    {
+        return Err(mismatch());
+    }
+
+    Ok(())
+}
+
 /// `POST /api/account/clipboard/push` — Apple Universal Clipboard all-own-device push.
 pub async fn account_clipboard_push(
     State(state): State<AppState>,
     caller: AccountOrAgentCaller,
+    headers: HeaderMap,
     Json(body): Json<AccountClipboardPushRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    if let Err(conflict) =
+        validate_expected_principal(caller.user_id, &headers, body.expected_principal_id.as_deref())
+    {
+        return Ok(conflict.into_response());
+    }
     ensure_clipboard_same_account(caller.user_id, caller.user_id)?;
     let source_device_id = caller
         .source_device_id
@@ -3772,14 +3831,18 @@ pub async fn account_clipboard_push(
     )
     .await?;
 
-    Ok(clipboard_push_response(item, &delivery))
+    Ok(clipboard_push_response(item, &delivery).into_response())
 }
 
 /// `GET /api/account/clipboard/history` — strictly own-account, unexpired (10-min TTL), `no-store`.
 pub async fn account_clipboard_history(
     State(state): State<AppState>,
     caller: AccountOrAgentCaller,
-) -> Result<impl IntoResponse, ApiError> {
+    headers: HeaderMap,
+) -> Result<axum::response::Response, ApiError> {
+    if let Err(conflict) = validate_expected_principal(caller.user_id, &headers, None) {
+        return Ok(conflict.into_response());
+    }
     ensure_clipboard_table(state.core.db.pool()).await?;
     let now = now_ms_truncated();
     let rows = sqlx::query(
@@ -3805,7 +3868,8 @@ pub async fn account_clipboard_history(
         StatusCode::OK,
         no_store_headers(),
         Json(serde_json::json!({ "items": items })),
-    ))
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -3821,10 +3885,14 @@ pub struct ClipboardBlobChunkQuery {
 pub async fn account_clipboard_blob_put(
     State(state): State<AppState>,
     caller: AccountOrAgentCaller,
+    headers: HeaderMap,
     Path((item_id, file_index)): Path<(String, u32)>,
     Query(q): Query<ClipboardBlobChunkQuery>,
     body: axum::body::Bytes,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    if let Err(conflict) = validate_expected_principal(caller.user_id, &headers, None) {
+        return Ok(conflict.into_response());
+    }
     let clean_id = item_id.trim();
     if clean_id.is_empty() || clean_id.len() > 64 {
         return Err(ApiError::BadRequest("Invalid clipboard item_id".into()));
@@ -3882,7 +3950,8 @@ pub async fn account_clipboard_blob_put(
             "total_chunks": total_chunks,
             "bytes": body.len(),
         })),
-    ))
+    )
+        .into_response())
 }
 
 /// `GET /api/account/clipboard/blobs/{item_id}/{file_index}` — download one chunk (`?chunk_index=N`)
@@ -3890,9 +3959,13 @@ pub async fn account_clipboard_blob_put(
 pub async fn account_clipboard_blob_get(
     State(state): State<AppState>,
     caller: AccountOrAgentCaller,
+    req_headers: HeaderMap,
     Path((item_id, file_index)): Path<(String, u32)>,
     Query(q): Query<ClipboardBlobChunkQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    if let Err(conflict) = validate_expected_principal(caller.user_id, &req_headers, None) {
+        return Ok(conflict.into_response());
+    }
     let clean_id = item_id.trim();
     if clean_id.is_empty() || clean_id.len() > 64 {
         return Err(ApiError::BadRequest("Invalid clipboard item_id".into()));
@@ -3926,7 +3999,7 @@ pub async fn account_clipboard_blob_get(
         if let Ok(v) = HeaderValue::from_str(&total_chunks.to_string()) {
             headers.insert("x-meshharbor-total-chunks", v);
         }
-        return Ok((StatusCode::OK, headers, data));
+        return Ok((StatusCode::OK, headers, data).into_response());
     }
 
     let rows = sqlx::query(
@@ -3971,7 +4044,7 @@ pub async fn account_clipboard_blob_get(
     if let Ok(v) = HeaderValue::from_str(&expected_total.to_string()) {
         headers.insert("x-meshharbor-total-chunks", v);
     }
-    Ok((StatusCode::OK, headers, combined))
+    Ok((StatusCode::OK, headers, combined).into_response())
 }
 
 // ─── Cross-Account Quick Drop Settings & Safe Recipient Discovery ────────────
@@ -10524,5 +10597,56 @@ mod tests {
             ensure_clipboard_same_account(alice, bob),
             Err(ApiError::Forbidden(_))
         ));
+    }
+
+    /// Board C #1: Clipboard endpoints MUST validate `X-Expected-Principal-Id` header
+    /// and JSON `expected_principal_id` against the authenticated caller's principal ID,
+    /// returning `409 Conflict` (`"code": "principal_mismatch"`) on mismatch before mutation.
+    #[test]
+    fn account_relay_clipboard_expected_principal_validation_rejects_cross_account_retry() {
+        let alice = ObjectId::new();
+        let bob = ObjectId::new();
+
+        // 1. Omitted header & body -> allowed.
+        let empty = HeaderMap::new();
+        assert!(validate_expected_principal(alice, &empty, None).is_ok());
+
+        // 2. Matching header (including uppercase hex) -> allowed.
+        let mut match_hdr = HeaderMap::new();
+        match_hdr.insert(
+            EXPECTED_PRINCIPAL_ID_HEADER,
+            HeaderValue::from_str(&alice.to_hex().to_ascii_uppercase()).unwrap(),
+        );
+        assert!(validate_expected_principal(alice, &match_hdr, Some(&alice.to_hex())).is_ok());
+
+        // 3. Mismatched `X-Expected-Principal-Id` header (e.g. account switched from Alice -> Bob
+        //    during 401 refresh/retry) -> 409 Conflict with `"code": "principal_mismatch"`.
+        let mut mismatch_hdr = HeaderMap::new();
+        mismatch_hdr.insert(
+            EXPECTED_PRINCIPAL_ID_HEADER,
+            HeaderValue::from_str(&alice.to_hex()).unwrap(),
+        );
+        let (status, _, Json(body)) = validate_expected_principal(bob, &mismatch_hdr, None)
+            .expect_err("mismatched X-Expected-Principal-Id must reject");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], serde_json::json!("principal_mismatch"));
+
+        // 4. Mismatched JSON `expected_principal_id` even without header -> 409 Conflict!
+        let (status2, _, Json(body2)) =
+            validate_expected_principal(bob, &empty, Some(&alice.to_hex()))
+                .expect_err("mismatched body expected_principal_id must reject");
+        assert_eq!(status2, StatusCode::CONFLICT);
+        assert_eq!(body2["code"], serde_json::json!("principal_mismatch"));
+
+        // 5. Non-UTF-8 header bytes fail closed with 409 Conflict!
+        let mut bad_hdr = HeaderMap::new();
+        bad_hdr.insert(
+            EXPECTED_PRINCIPAL_ID_HEADER,
+            HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap(),
+        );
+        let (status3, _, Json(body3)) = validate_expected_principal(alice, &bad_hdr, None)
+            .expect_err("non-utf8 header must fail closed");
+        assert_eq!(status3, StatusCode::CONFLICT);
+        assert_eq!(body3["code"], serde_json::json!("principal_mismatch"));
     }
 }

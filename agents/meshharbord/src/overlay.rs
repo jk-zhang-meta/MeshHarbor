@@ -1431,8 +1431,11 @@ pub async fn maybe_start(
                 sink(snap);
             }
         }));
-    let session_transport = match crate::ssh_persist::session_transport::SessionTransportRuntime::start_for_overlay(
+    let session_tenant_oid = meshharbor_id::ObjectId::parse_str(&cfg.tenant_id)
+        .unwrap_or_else(|_| meshharbor_id::ObjectId::from_bytes([0; 12]));
+    let session_transport = match crate::ssh_persist::session_transport::SessionTransportRuntime::start_for_overlay_with_tenant(
         peer_view.subscribe(),
+        session_tenant_oid,
         is_primary_org,
     ) {
         Ok(st) => Some(st),

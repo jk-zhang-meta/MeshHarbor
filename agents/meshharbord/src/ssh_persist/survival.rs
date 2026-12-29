@@ -115,8 +115,8 @@ pub fn assess_macos_survival(inputs: &MacOsSurvivalInputs) -> PersistenceCapabil
                 SurvivalAxis::degraded("launchd_abandon_process_group_missing"),
             ),
             None => (
-                SurvivalAxis::unknown("launchd_plist_unreadable"),
-                SurvivalAxis::unknown("launchd_plist_unreadable"),
+                SurvivalAxis::unknown("launchd_effective_job_unverified"),
+                SurvivalAxis::unknown("launchd_effective_job_unverified"),
             ),
         }
     };
@@ -372,35 +372,59 @@ pub fn parse_macos_plist_bool(plist_xml: &str, key: &str) -> Option<bool> {
     None
 }
 
-/// Live OS-level macOS survival probe.
+/// Parse the effective `AbandonProcessGroup` setting from live `launchctl print` output
+/// for the loaded macOS launchd job (`Board A P2-B`).
+///
+/// Returns `None` (leading to `SurvivalAxis::Unknown`) when `launchctl print` does not
+/// confirm a loaded job or does not report an effective `abandon process group` property,
+/// ensuring edited or unloaded plists on disk never fabricate a `Verified` claim.
+pub fn parse_macos_launchctl_abandon_process_group(output: &str) -> Option<bool> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("could not find service") || lower.contains("bad request") {
+        return None;
+    }
+    for line in trimmed.lines() {
+        let l = line.trim().to_ascii_lowercase();
+        if let Some(rest) = l.strip_prefix("abandon process group") {
+            let rhs = rest.trim().strip_prefix('=')?.trim();
+            if rhs == "1" || rhs == "true" || rhs == "yes" {
+                return Some(true);
+            }
+            if rhs == "0" || rhs == "false" || rhs == "no" {
+                return Some(false);
+            }
+        }
+        if l.starts_with("properties") && l.contains("abandon process group") {
+            return Some(true);
+        }
+    }
+    None
+}
+
+/// Live OS-level macOS survival probe querying the effective loaded `launchd` job
+/// (`launchctl print`) rather than blindly reading candidate plists from disk (`P2-B`).
 #[cfg(target_os = "macos")]
 pub fn probe_macos_live_survival(ipc_ready: bool) -> PersistenceCapabilities {
-    let is_root_launch_daemon = unsafe { libc::geteuid() } == 0;
-    let mut candidate_plists: Vec<std::path::PathBuf> = Vec::new();
-    if is_root_launch_daemon {
-        candidate_plists.push(std::path::PathBuf::from(
-            "/Library/LaunchDaemons/fans.itachi.meshharbor.daemon.plist",
-        ));
+    let uid = unsafe { libc::geteuid() };
+    let is_root_launch_daemon = uid == 0;
+    let domain_target = if is_root_launch_daemon {
+        "system/fans.itachi.meshharbor.daemon".to_string()
     } else {
-        if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
-        {
-            candidate_plists.push(
-                std::path::PathBuf::from(home)
-                    .join("Library/LaunchAgents/fans.itachi.meshharbor.agent.plist"),
-            );
-        }
-        candidate_plists.push(std::path::PathBuf::from(
-            "/Library/LaunchAgents/fans.itachi.meshharbor.agent.plist",
-        ));
-    }
-    let mut abandon = None;
-    for p in candidate_plists {
-        if let Ok(content) = std::fs::read_to_string(&p) {
-            abandon = parse_macos_plist_bool(&content, "AbandonProcessGroup");
-            break;
-        }
-    }
+        format!("gui/{uid}/fans.itachi.meshharbor.agent")
+    };
+    let abandon = std::process::Command::new("/bin/launchctl")
+        .args(["print", &domain_target])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_macos_launchctl_abandon_process_group(&stdout)
+        });
     assess_macos_survival(&MacOsSurvivalInputs {
         abandon_process_group: abandon,
         ipc_ready,
@@ -561,6 +585,45 @@ mod tests {
             </dict></plist>
         "#;
         assert_eq!(parse_macos_plist_bool(plist_commented, "AbandonProcessGroup"), None);
+    }
+
+    #[test]
+    fn macos_launchctl_print_parser_verifies_effective_loaded_job_or_reports_unknown() {
+        let loaded_true = r#"
+            system/fans.itachi.meshharbor.daemon = {
+                active count = 1
+                state = running
+                pid = 4242
+                abandon process group = 1
+            }
+        "#;
+        assert_eq!(
+            parse_macos_launchctl_abandon_process_group(loaded_true),
+            Some(true)
+        );
+
+        let loaded_false = r#"
+            gui/501/fans.itachi.meshharbor.agent = {
+                state = running
+                abandon process group = 0
+            }
+        "#;
+        assert_eq!(
+            parse_macos_launchctl_abandon_process_group(loaded_false),
+            Some(false)
+        );
+
+        let unloaded = "Could not find service \"fans.itachi.meshharbor.daemon\" in domain for system";
+        assert_eq!(parse_macos_launchctl_abandon_process_group(unloaded), None);
+        let unknown_caps = assess_macos_survival(&MacOsSurvivalInputs {
+            abandon_process_group: parse_macos_launchctl_abandon_process_group(unloaded),
+            ipc_ready: true,
+            is_root_launch_daemon: true,
+        });
+        assert_eq!(
+            unknown_caps.survives_daemon_restart,
+            SurvivalAxis::unknown("launchd_effective_job_unverified")
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS exec_jobs (
     timeout_secs INTEGER NOT NULL DEFAULT 60 CHECK (timeout_secs >= 1),
     parallelism INTEGER NOT NULL DEFAULT 8 CHECK (parallelism >= 1),
     fail_fast BOOLEAN NOT NULL DEFAULT FALSE,
+    has_guest_target BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at TIMESTAMPTZ,
     UNIQUE (tenant_id, request_id)
@@ -173,6 +174,8 @@ CREATE TABLE IF NOT EXISTS exec_job_attempts (
     truncated_stderr_bytes BIGINT NOT NULL DEFAULT 0 CHECK (truncated_stderr_bytes >= 0),
     cancel_tombstone BOOLEAN NOT NULL DEFAULT FALSE,
     audit_id TEXT,
+    lease_owner TEXT,
+    lease_expires_at TIMESTAMPTZ,
     started_at TIMESTAMPTZ,
     finished_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),

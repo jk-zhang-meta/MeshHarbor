@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import { api } from '@/api/client'
+import {
+  api,
+  EXPECTED_PRINCIPAL_HEADER,
+  getClientAuthEpoch,
+  setClientPrincipalResolver,
+} from '@/api/client'
 import { vpnApi } from '@/api/vpn'
 import { appPath } from '@/utils/deployment'
 import { useAuthStore } from '@/stores/auth'
@@ -61,9 +66,26 @@ const MAX_CONSECUTIVE_POLL_ERRORS = 5
 const TERMINAL_QUICKDROP_STATUSES = new Set(['completed', 'failed', 'rejected', 'cancelled'])
 const CONTROL_SUCCESS_STATUSES = new Set(['accepted', 'sending', 'completed', 'rejected', 'cancelled'])
 
-// Board C P1 #1: track browser-side account-clear epochs globally so in-flight
-// multi-step clipboard blob uploads abort immediately if the account switches mid-upload!
+// Board C P1 #1: track browser-side account-clear epochs AND a per-account
+// AbortController globally so ALL in-flight clipboard blob uploads and push
+// requests abort immediately on account switch, logout, or reset — including
+// mid-401-refresh retries!
 let browserAccountEpoch = 0
+let clipboardAccountAbortController =
+  typeof AbortController !== 'undefined' ? new AbortController() : null
+
+function rotateClipboardAbortController(reason = 'Account changed'): void {
+  if (clipboardAccountAbortController) {
+    try {
+      clipboardAccountAbortController.abort(new DOMException(reason, 'AbortError'))
+    } catch {
+      clipboardAccountAbortController.abort()
+    }
+  }
+  clipboardAccountAbortController =
+    typeof AbortController !== 'undefined' ? new AbortController() : null
+}
+
 if (typeof window !== 'undefined') {
   const bumpBrowserEpoch = (ev: Event) => {
     const detailEpoch = (ev as CustomEvent<{ epoch?: unknown }> | null)?.detail?.epoch
@@ -72,6 +94,7 @@ if (typeof window !== 'undefined') {
     } else {
       browserAccountEpoch += 1
     }
+    rotateClipboardAbortController('Account changed')
   }
   window.addEventListener('mh:account-cleared', bumpBrowserEpoch)
   window.addEventListener('mh:session-ended', bumpBrowserEpoch)
@@ -474,6 +497,7 @@ function registerBrowserAccountReset(handler: BrowserAccountResetHandler): void 
 }
 
 export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'): PlatformAdapter {
+  setClientPrincipalResolver(currentBrowserPrincipalId)
   const listeners = new Map<EventHubTopic, Set<(payload: unknown) => void>>()
   const activeStatusPollers = new Map<string, ReturnType<typeof setTimeout>>()
   const transferMeta = new Map<string, { target_device_id: string; kind: 'text' | 'file' }>()
@@ -1468,16 +1492,27 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
         return sanitized
       },
       async getHistory(): Promise<ClipboardHistoryResponse> {
-        const res = await api.get<ClipboardHistoryResponse>('/account/clipboard/history')
+        const accountSignal = clipboardAccountAbortController?.signal
+        const principalId = currentBrowserPrincipalId()
+        const res = await api.get<ClipboardHistoryResponse>('/account/clipboard/history', {
+          signal: accountSignal,
+          expectedPrincipalId: principalId,
+          expectedAccountEpoch: getClientAuthEpoch(),
+        })
         return { items: (res?.items ?? []).slice(0, 20) }
       },
       async push(req: ClipboardPushRequest): Promise<{ ok: boolean; sha256?: string; error?: string }> {
-        // Board C P1 #1: enforce account epoch & principal identity fence across
-        // multi-step relay blob uploads and final clipboard push submission!
+        // Board C P1 #1: enforce account epoch, principal identity, and per-account
+        // AbortController fence across relay blob uploads, clipboard push submission,
+        // and any 401 refresh-retry path!
         const startBrowserEpoch = browserAccountEpoch
+        const startClientEpoch = getClientAuthEpoch()
         const startPrincipalId = req.expected_principal_id ?? currentBrowserPrincipalId()
+        const accountSignal = clipboardAccountAbortController?.signal
         const isAccountStillValid = (): boolean => {
+          if (accountSignal?.aborted) return false
           if (browserAccountEpoch !== startBrowserEpoch) return false
+          if (getClientAuthEpoch() !== startClientEpoch) return false
           if (
             typeof req.expected_account_epoch === 'number' &&
             browserAccountEpoch > 0 &&
@@ -1496,72 +1531,104 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
           return { ok: false, error: 'Account changed before clipboard push; upload aborted.' }
         }
 
-        // When pushing inline files from Web UI, upload relay fallback blobs first so desktop &
-        // browser peers can download them cleanly even without a P2P listener in the browser.
-        if (req.kind === 'files' && Array.isArray(req.files) && Array.isArray(req.inline_files_b64)) {
-          const itemId =
-            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-              ? crypto.randomUUID()
-              : `web-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
-          for (let i = 0; i < req.files.length; i += 1) {
-            if (!isAccountStillValid()) {
-              return { ok: false, error: 'Account changed during clipboard file upload; aborted.' }
+        const principalHeaders: Record<string, string> = startPrincipalId
+          ? { [EXPECTED_PRINCIPAL_HEADER]: startPrincipalId }
+          : {}
+        const fencedPostOptions = {
+          signal: accountSignal,
+          headers: principalHeaders,
+          expectedPrincipalId: startPrincipalId,
+          expectedAccountEpoch: startClientEpoch,
+        }
+
+        try {
+          // When pushing inline files from Web UI, upload relay fallback blobs first so desktop &
+          // browser peers can download them cleanly even without a P2P listener in the browser.
+          if (req.kind === 'files' && Array.isArray(req.files) && Array.isArray(req.inline_files_b64)) {
+            const itemId =
+              typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                ? crypto.randomUUID()
+                : `web-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+            for (let i = 0; i < req.files.length; i += 1) {
+              if (!isAccountStillValid()) {
+                return { ok: false, error: 'Account changed during clipboard file upload; aborted.' }
+              }
+              const b64 = req.inline_files_b64[i]
+              if (!b64) continue
+              const bytes = decodeBase64Bytes(b64)
+              const putResp = await fetch(
+                `/api/account/clipboard/blobs/${encodeURIComponent(itemId)}/${i}?chunk_index=0&total_chunks=1`,
+                {
+                  method: 'PUT',
+                  credentials: 'include',
+                  headers: {
+                    'Content-Type': 'application/octet-stream',
+                    ...principalHeaders,
+                  },
+                  body: bytes.slice().buffer,
+                  ...(accountSignal ? { signal: accountSignal } : {}),
+                },
+              )
+              if (!isAccountStillValid()) {
+                return { ok: false, error: 'Account changed during clipboard file upload; aborted.' }
+              }
+              if (!putResp.ok) {
+                return { ok: false, error: `Failed to upload clipboard file blob (HTTP ${putResp.status})` }
+              }
             }
-            const b64 = req.inline_files_b64[i]
-            if (!b64) continue
-            const bytes = decodeBase64Bytes(b64)
-            const putResp = await fetch(
-              `/api/account/clipboard/blobs/${encodeURIComponent(itemId)}/${i}?chunk_index=0&total_chunks=1`,
+            if (!isAccountStillValid()) {
+              return { ok: false, error: 'Account changed before committing clipboard push; aborted.' }
+            }
+            const res = await api.post<{
+              ok?: boolean
+              sha256?: string
+              item?: { sha256?: string }
+              error?: string
+            }>(
+              '/account/clipboard/push',
               {
-                method: 'PUT',
-                credentials: 'include',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: bytes.slice().buffer,
+                id: itemId,
+                kind: 'files',
+                files: req.files,
+                transfer_source: { relay_blob_id: itemId },
+                transport: 'relay',
               },
+              fencedPostOptions,
             )
             if (!isAccountStillValid()) {
-              return { ok: false, error: 'Account changed during clipboard file upload; aborted.' }
+              return { ok: false, error: 'Account changed during clipboard push; aborted.' }
             }
-            if (!putResp.ok) {
-              return { ok: false, error: `Failed to upload clipboard file blob (HTTP ${putResp.status})` }
-            }
+            const ok = res?.ok === false ? false : res?.ok === true || Boolean(res?.item)
+            return { ok, sha256: res?.sha256 ?? res?.item?.sha256, error: res?.error }
           }
           if (!isAccountStillValid()) {
-            return { ok: false, error: 'Account changed before committing clipboard push; aborted.' }
+            return { ok: false, error: 'Account changed before clipboard push; aborted.' }
           }
           const res = await api.post<{
             ok?: boolean
             sha256?: string
             item?: { sha256?: string }
             error?: string
-          }>('/account/clipboard/push', {
-            id: itemId,
-            kind: 'files',
-            files: req.files,
-            transfer_source: { relay_blob_id: itemId },
-            transport: 'relay',
-          })
+          }>('/account/clipboard/push', req, fencedPostOptions)
+          if (!isAccountStillValid()) {
+            return { ok: false, error: 'Account changed during clipboard push; aborted.' }
+          }
+          // P2-11c: explicit `ok === false` always takes precedence over truthy `item`.
           const ok = res?.ok === false ? false : res?.ok === true || Boolean(res?.item)
-          return { ok, sha256: res?.sha256 ?? res?.item?.sha256, error: res?.error }
-        }
-        if (!isAccountStillValid()) {
-          return { ok: false, error: 'Account changed before clipboard push; aborted.' }
-        }
-        const res = await api.post<{
-          ok?: boolean
-          sha256?: string
-          item?: { sha256?: string }
-          error?: string
-        }>('/account/clipboard/push', req)
-        // P2-11c: explicit `ok === false` always takes precedence over truthy `item`.
-        const ok = res?.ok === false ? false : res?.ok === true || Boolean(res?.item)
-        return {
-          ok,
-          sha256: res?.sha256 ?? res?.item?.sha256,
-          error: res?.error,
+          return {
+            ok,
+            sha256: res?.sha256 ?? res?.item?.sha256,
+            error: res?.error,
+          }
+        } catch (err) {
+          if (!isAccountStillValid() || (err instanceof Error && err.name === 'AbortError')) {
+            return { ok: false, error: 'Account changed during clipboard push; aborted.' }
+          }
+          throw err
         }
       },
       async apply(itemId: string): Promise<{ ok: boolean; error?: string }> {
+        const accountSignal = clipboardAccountAbortController?.signal
         const hist = await this.getHistory()
         const hit = hist.items.find((i) => i.id === itemId)
         if (!hit) {
@@ -1577,6 +1644,7 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
             const f = files[i]!
             const resp = await fetch(`/api/account/clipboard/blobs/${encodeURIComponent(blobId)}/${i}`, {
               credentials: 'include',
+              ...(accountSignal ? { signal: accountSignal } : {}),
             })
             if (!resp.ok) {
               return { ok: false, error: `File download unavailable in browser (HTTP ${resp.status})` }

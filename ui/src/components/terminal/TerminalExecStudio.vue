@@ -82,8 +82,26 @@
               Snippet <strong>{{ stagedSnippetDraft.snippet_name }}</strong> staged with
               {{ Object.keys(stagedSnippetDraft.secret_params).length }} encrypted secret param(s) (preview redacted).
             </span>
-            <v-btn size="x-small" variant="text" @click="stagedSnippetDraft = null">Clear</v-btn>
+            <v-btn
+              size="x-small"
+              variant="text"
+              data-testid="web-clear-staged-draft-btn"
+              @click="clearStagedDraft"
+            >
+              Clear
+            </v-btn>
           </div>
+
+          <v-alert
+            v-if="redactedValidationError"
+            type="warning"
+            variant="tonal"
+            density="compact"
+            class="mb-2"
+            data-testid="web-exec-redacted-alert"
+          >
+            {{ redactedValidationError }}
+          </v-alert>
 
           <div class="d-flex flex-wrap align-center justify-space-between ga-2">
             <v-btn-toggle v-model="execMode" density="compact" mandatory color="primary">
@@ -183,6 +201,37 @@
       </v-col>
     </v-row>
 
+    <!-- Historical Execution Jobs List (Board C P1 #4) -->
+    <v-card v-if="jobs.length > 0" variant="outlined" class="rounded-lg overflow-hidden" data-testid="web-exec-history-list">
+      <div class="d-flex align-center justify-space-between pa-3 border-b">
+        <span class="text-subtitle-2 font-weight-bold">
+          {{ t('mh.terminal.execHistory') }} ({{ jobs.length }})
+        </span>
+      </div>
+      <v-list density="compact" nav class="pa-2" style="max-height: 220px; overflow-y: auto">
+        <v-list-item
+          v-for="job in jobs"
+          :key="job.job_id"
+          :active="activeJob?.job_id === job.job_id"
+          rounded="lg"
+          :data-testid="`web-exec-history-item-${job.job_id}`"
+          @click="selectHistoricalJob(job)"
+        >
+          <v-list-item-title class="text-body-2 font-weight-medium">
+            {{ job.title || job.command_preview || job.job_id.slice(0, 8) }}
+          </v-list-item-title>
+          <v-list-item-subtitle class="text-caption font-mono">
+            {{ job.command_preview }} · {{ job.execution_mode }} · {{ formatJobTime(job.created_at_ms) }}
+          </v-list-item-subtitle>
+          <template #append>
+            <v-chip size="x-small" variant="tonal" color="primary" class="font-mono">
+              {{ job.runs.filter((r) => r.status === 'succeeded').length }}/{{ job.runs.length }} ok
+            </v-chip>
+          </template>
+        </v-list-item>
+      </v-list>
+    </v-card>
+
     <!-- Snippets Drawer -->
     <v-navigation-drawer v-model="snippetsOpen" location="right" temporary width="420">
       <div class="pa-4 d-flex flex-column ga-3">
@@ -219,6 +268,15 @@
           >
             {{ t('mh.terminal.secretRedactedBadge') }}
           </v-chip>
+          <v-alert
+            v-if="paramError"
+            type="warning"
+            variant="tonal"
+            density="compact"
+            data-testid="web-param-validation-error"
+          >
+            {{ paramError }}
+          </v-alert>
           <div v-for="p in paramSnippet.params" :key="p.name">
             <v-select
               v-if="p.param_type === 'enum' && p.enum_options"
@@ -276,6 +334,7 @@ const emit = defineEmits<{
     },
   ): void
   (e: 'rerun-job', jobId: string, includeUnknown: boolean): void
+  (e: 'select-job', jobId: string): void
 }>()
 
 const { t } = useI18n()
@@ -288,7 +347,9 @@ const streamFilter = ref<'all' | 'stdout' | 'stderr'>('all')
 const snippetsOpen = ref(false)
 const paramSnippet = ref<WebExecSnippet | null>(null)
 const paramValues = ref<Record<string, string>>({})
-// Board C P2 #7: keep display preview (`[REDACTED]`) strictly separate from execution payload
+const paramError = ref<string | null>(null)
+const redactedValidationError = ref<string | null>(null)
+// Board C P2 #1 / #7: keep display preview (`[REDACTED]`) strictly separate from execution payload
 // so entered secrets pass cleanly in `secret_params` without ever submitting literal `[REDACTED]`!
 const stagedSnippetDraft = ref<{
   snippet_id: string
@@ -298,6 +359,7 @@ const stagedSnippetDraft = ref<{
   execution_mode: WebSnippetMode
   public_params: Record<string, string>
   secret_params: Record<string, string>
+  required_secret_names: string[]
   timeout_secs: number
 } | null>(null)
 
@@ -341,6 +403,31 @@ const activeJob = computed(() => {
   return props.jobs[0] ?? null
 })
 
+watch(
+  () => activeJob.value?.job_id ?? null,
+  (jobId) => {
+    if (jobId) {
+      emit('select-job', jobId)
+    }
+  },
+  { immediate: true },
+)
+
+function selectHistoricalJob(job: WebExecJob) {
+  selectedJobId.value = job.job_id
+  selectedAttemptId.value = job.runs[0]?.attempt_id ?? null
+  emit('select-job', job.job_id)
+}
+
+function formatJobTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '—'
+  try {
+    return new Date(ms).toLocaleTimeString()
+  } catch {
+    return '—'
+  }
+}
+
 const activeRun = computed(() => {
   if (!activeJob.value) return null
   return (
@@ -370,15 +457,41 @@ function selectTag(tag: string) {
   selectedHostIds.value = Array.from(new Set([...selectedHostIds.value, ...ids]))
 }
 
+function clearStagedDraft() {
+  const prevPreview = stagedSnippetDraft.value?.display_preview
+  stagedSnippetDraft.value = null
+  redactedValidationError.value = null
+  if (
+    commandText.value === prevPreview ||
+    commandText.value.includes('[REDACTED]')
+  ) {
+    commandText.value = ''
+  }
+}
+
 function onCommandEdited(next: string) {
+  redactedValidationError.value = null
   if (stagedSnippetDraft.value && next !== stagedSnippetDraft.value.display_preview) {
     stagedSnippetDraft.value = null
+  }
+  if (!stagedSnippetDraft.value && next.includes('[REDACTED]')) {
+    redactedValidationError.value =
+      'Redacted preview is not executable. Clear [REDACTED] or re-enter fresh secret parameters before running.'
   }
 }
 
 function submitRun() {
+  redactedValidationError.value = null
   const draft = stagedSnippetDraft.value
   if (draft && commandText.value === draft.display_preview) {
+    const missingSecret = draft.required_secret_names.find((name) => {
+      const val = draft.secret_params[name]
+      return !val || val.includes('[REDACTED]')
+    })
+    if (missingSecret) {
+      redactedValidationError.value = `Fresh secret value required for "${missingSecret}" before running.`
+      return
+    }
     emit('run-job', {
       title: draft.snippet_name,
       target_agent_ids: selectedHostIds.value,
@@ -389,23 +502,36 @@ function submitRun() {
       secret_params: { ...draft.secret_params },
       timeout_secs: draft.timeout_secs,
     })
-    // Clear secret values from memory immediately after dispatch.
+    // Immediately clear both secret values and redacted preview so repeat clicks
+    // can NEVER submit literal `[REDACTED]`!
     stagedSnippetDraft.value = null
+    if (draft.required_secret_names.length > 0 || commandText.value.includes('[REDACTED]')) {
+      commandText.value = ''
+    }
+    return
+  }
+
+  const trimmed = commandText.value.trim()
+  if (!trimmed) return
+  if (trimmed.includes('[REDACTED]')) {
+    redactedValidationError.value =
+      'Cannot execute literal [REDACTED] placeholder. Re-enter fresh secret parameters before running.'
     return
   }
   emit('run-job', {
     target_agent_ids: selectedHostIds.value,
-    command: commandText.value.trim(),
+    command: trimmed,
     execution_mode: execMode.value,
   })
 }
 
 function openParamDialog(snip: WebExecSnippet) {
   snippetsOpen.value = false
+  paramError.value = null
   paramSnippet.value = snip
   const next: Record<string, string> = {}
   for (const p of snip.params) {
-    next[p.name] = p.default_value ?? (p.enum_options?.[0] ?? '')
+    next[p.name] = p.param_type === 'secret' ? '' : (p.default_value ?? (p.enum_options?.[0] ?? ''))
   }
   paramValues.value = next
 }
@@ -413,12 +539,19 @@ function openParamDialog(snip: WebExecSnippet) {
 function applyParams() {
   if (!paramSnippet.value) return
   const snip = paramSnippet.value
+  paramError.value = null
   let preview = snip.command_template
   const publicParams: Record<string, string> = {}
   const secretParams: Record<string, string> = {}
+  const requiredSecretNames: string[] = []
   for (const p of snip.params) {
     const val = paramValues.value[p.name] ?? ''
     if (p.param_type === 'secret') {
+      requiredSecretNames.push(p.name)
+      if ((p.required && !val.trim()) || val.includes('[REDACTED]')) {
+        paramError.value = `Fresh secret value is required for "${p.label || p.name}".`
+        return
+      }
       if (val) secretParams[p.name] = val
       preview = preview.replaceAll(`{{${p.name}}}`, '[REDACTED]')
     } else {
@@ -434,10 +567,12 @@ function applyParams() {
     execution_mode: snip.execution_mode,
     public_params: publicParams,
     secret_params: secretParams,
+    required_secret_names: requiredSecretNames,
     timeout_secs: snip.timeout_secs,
   }
   commandText.value = preview
   execMode.value = snip.execution_mode
+  redactedValidationError.value = null
   paramValues.value = {}
   paramSnippet.value = null
 }

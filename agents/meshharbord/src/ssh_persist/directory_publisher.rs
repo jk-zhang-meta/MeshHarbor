@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 const MAX_RETAINED_TOMBSTONES: usize = 256;
+const MAX_PENDING_OUTBOUND_ENVELOPES: usize = 256;
 const EPOCH_FILE_NAME: &str = "directory-publisher-epoch.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,7 +405,9 @@ pub struct DirectoryPublisherHandle {
 
 impl DirectoryPublisherHandle {
     /// Spawn a dedicated serialized Directory Publisher Actor delivering ordered
-    /// [`DirectoryEnvelope`] frames into `outbound_tx`.
+    /// [`DirectoryEnvelope`] frames into `outbound_tx` without EVER blocking command
+    /// acknowledgement (`on_reconnect`, `complete_adoption`, `handle_resync_request`)
+    /// behind a full outbound channel (`Board A F3`, `Board B #3`).
     pub fn spawn(
         agent_id: ObjectId,
         state_dir: Option<PathBuf>,
@@ -414,86 +417,159 @@ impl DirectoryPublisherHandle {
         let (tx, mut rx) = mpsc::channel::<PublisherCommand>(512);
 
         tokio::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    PublisherCommand::CompleteAdoption {
-                        live,
-                        tombstones,
-                        reply,
-                    } => {
-                        let env = core.complete_adoption(live, tombstones);
-                        let seq = env.publisher_seq;
-                        let _ = outbound_tx.send(env).await;
-                        let _ = reply.send(seq);
-                    }
-                    PublisherCommand::Reconnect { reply } => match core.on_reconnect() {
-                        Ok(maybe_env) => {
-                            let epoch = core.publisher_epoch();
-                            if let Some(env) = maybe_env {
-                                let _ = outbound_tx.send(env).await;
-                            }
-                            let _ = reply.send(Ok(epoch));
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
-                    },
-                    PublisherCommand::RequestResync {
-                        publisher_epoch,
-                        reply,
-                    } => {
-                        let seq = if let Some(env) = core.handle_resync_request(publisher_epoch) {
-                            let s = env.publisher_seq;
-                            let _ = outbound_tx.send(env).await;
-                            Some(s)
-                        } else {
-                            None
+            let mut pending_outbound: VecDeque<DirectoryEnvelope> = VecDeque::new();
+            let mut overflow_needs_snapshot = false;
+
+            let enqueue_delta = |pending: &mut VecDeque<DirectoryEnvelope>,
+                                 overflow: &mut bool,
+                                 env: DirectoryEnvelope| {
+                if *overflow {
+                    // Already coalescing overflow into a fresh snapshot once capacity opens.
+                    return;
+                }
+                if pending.len() >= MAX_PENDING_OUTBOUND_ENVELOPES {
+                    // Replace stale queued deltas with a pending fresh snapshot cut instead
+                    // of blocking the command actor indefinitely during an outage.
+                    pending.clear();
+                    *overflow = true;
+                } else {
+                    pending.push_back(env);
+                }
+            };
+
+            let enqueue_snapshot_replacing_stale =
+                |pending: &mut VecDeque<DirectoryEnvelope>,
+                 overflow: &mut bool,
+                 env: DirectoryEnvelope| {
+                    pending.clear();
+                    *overflow = false;
+                    pending.push_back(env);
+                };
+
+            loop {
+                // If overflow coalescing was triggered and pending queue is drained,
+                // materialize a fresh consistent snapshot from `core` ready to send.
+                if overflow_needs_snapshot && pending_outbound.is_empty() && core.adoption_complete() {
+                    let snap = core.build_snapshot_envelope();
+                    pending_outbound.push_back(snap);
+                    overflow_needs_snapshot = false;
+                }
+
+                let has_pending = !pending_outbound.is_empty();
+                tokio::select! {
+                    biased;
+                    maybe_cmd = rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            break;
                         };
-                        let _ = reply.send(seq);
-                    }
-                    PublisherCommand::SessionOpened(rec) => {
-                        if let Some(env) = core.record_session_opened(rec) {
-                            let _ = outbound_tx.send(env).await;
+                        match cmd {
+                            PublisherCommand::CompleteAdoption {
+                                live,
+                                tombstones,
+                                reply,
+                            } => {
+                                let env = core.complete_adoption(live, tombstones);
+                                let seq = env.publisher_seq;
+                                enqueue_snapshot_replacing_stale(
+                                    &mut pending_outbound,
+                                    &mut overflow_needs_snapshot,
+                                    env,
+                                );
+                                let _ = reply.send(seq);
+                            }
+                            PublisherCommand::Reconnect { reply } => match core.on_reconnect() {
+                                Ok(maybe_env) => {
+                                    let epoch = core.publisher_epoch();
+                                    // Drop all superseded pre-reconnect offline deltas immediately
+                                    // and queue ONLY the fresh epoch snapshot without blocking ack!
+                                    pending_outbound.clear();
+                                    overflow_needs_snapshot = false;
+                                    if let Some(env) = maybe_env {
+                                        pending_outbound.push_back(env);
+                                    }
+                                    let _ = reply.send(Ok(epoch));
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(Err(e));
+                                }
+                            },
+                            PublisherCommand::RequestResync {
+                                publisher_epoch,
+                                reply,
+                            } => {
+                                let seq = if let Some(env) = core.handle_resync_request(publisher_epoch) {
+                                    let s = env.publisher_seq;
+                                    enqueue_snapshot_replacing_stale(
+                                        &mut pending_outbound,
+                                        &mut overflow_needs_snapshot,
+                                        env,
+                                    );
+                                    Some(s)
+                                } else {
+                                    None
+                                };
+                                let _ = reply.send(seq);
+                            }
+                            PublisherCommand::SessionOpened(rec) => {
+                                if let Some(env) = core.record_session_opened(rec) {
+                                    enqueue_delta(&mut pending_outbound, &mut overflow_needs_snapshot, env);
+                                }
+                            }
+                            PublisherCommand::StateDelta(delta) => {
+                                if let Some(env) = core.record_state_delta(delta) {
+                                    enqueue_delta(&mut pending_outbound, &mut overflow_needs_snapshot, env);
+                                }
+                            }
+                            PublisherCommand::CommandBlock(block) => {
+                                if let Some(env) = core.record_command_block(block) {
+                                    enqueue_delta(&mut pending_outbound, &mut overflow_needs_snapshot, env);
+                                }
+                            }
+                            PublisherCommand::ViewerDelta {
+                                session_id,
+                                host_incarnation,
+                                attached_viewers,
+                                writer_device,
+                            } => {
+                                if let Some(env) = core.record_viewer_delta(
+                                    session_id,
+                                    host_incarnation,
+                                    attached_viewers,
+                                    writer_device,
+                                ) {
+                                    enqueue_delta(&mut pending_outbound, &mut overflow_needs_snapshot, env);
+                                }
+                            }
+                            PublisherCommand::SessionExited {
+                                session_id,
+                                host_incarnation,
+                                exit_code,
+                                exited_at_unix_ms,
+                            } => {
+                                if let Some(env) = core.record_session_exited(
+                                    session_id,
+                                    host_incarnation,
+                                    exit_code,
+                                    exited_at_unix_ms,
+                                ) {
+                                    enqueue_delta(&mut pending_outbound, &mut overflow_needs_snapshot, env);
+                                }
+                            }
                         }
                     }
-                    PublisherCommand::StateDelta(delta) => {
-                        if let Some(env) = core.record_state_delta(delta) {
-                            let _ = outbound_tx.send(env).await;
-                        }
-                    }
-                    PublisherCommand::CommandBlock(block) => {
-                        if let Some(env) = core.record_command_block(block) {
-                            let _ = outbound_tx.send(env).await;
-                        }
-                    }
-                    PublisherCommand::ViewerDelta {
-                        session_id,
-                        host_incarnation,
-                        attached_viewers,
-                        writer_device,
-                    } => {
-                        if let Some(env) = core.record_viewer_delta(
-                            session_id,
-                            host_incarnation,
-                            attached_viewers,
-                            writer_device,
-                        ) {
-                            let _ = outbound_tx.send(env).await;
-                        }
-                    }
-                    PublisherCommand::SessionExited {
-                        session_id,
-                        host_incarnation,
-                        exit_code,
-                        exited_at_unix_ms,
-                    } => {
-                        if let Some(env) = core.record_session_exited(
-                            session_id,
-                            host_incarnation,
-                            exit_code,
-                            exited_at_unix_ms,
-                        ) {
-                            let _ = outbound_tx.send(env).await;
+                    permit_res = outbound_tx.reserve(), if has_pending => {
+                        match permit_res {
+                            Ok(permit) => {
+                                if let Some(env) = pending_outbound.pop_front() {
+                                    permit.send(env);
+                                }
+                            }
+                            Err(_) => {
+                                // Outbound receiver permanently closed; keep processing commands
+                                // without hanging callers while dropping unsent envelopes.
+                                pending_outbound.clear();
+                                overflow_needs_snapshot = false;
+                            }
                         }
                     }
                 }
@@ -711,5 +787,66 @@ mod tests {
         let restarted =
             DirectoryPublisherCore::new(agent_id, Some(tmp.path().to_path_buf())).unwrap();
         assert_eq!(restarted.publisher_epoch(), 3);
+    }
+
+    #[tokio::test]
+    async fn reconnect_never_deadlocks_when_outbound_queue_is_completely_full_256_slots() {
+        let tmp = TempDir::new().unwrap();
+        let agent_id = ObjectId::new();
+        // Production signaling channel capacity is 256.
+        let (out_tx, mut out_rx) = mpsc::channel(256);
+
+        let handle =
+            DirectoryPublisherHandle::spawn(agent_id, Some(tmp.path().to_path_buf()), out_tx)
+                .expect("spawn publisher");
+
+        let _ = handle
+            .complete_adoption(Vec::new(), Vec::new())
+            .await
+            .expect("complete adoption");
+
+        // Fill ALL 256 outbound slots PLUS overflow deltas while consumer is offline!
+        for i in 0..320usize {
+            let rec = sample_session(agent_id, &format!("offline-{i}"));
+            handle.emit_session_opened(rec).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Call `on_reconnect()` BEFORE draining `out_rx`: MUST acknowledge immediately!
+        let reconn_epoch = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            handle.on_reconnect(),
+        )
+        .await
+        .expect("on_reconnect must never deadlock behind a full 256-slot outbound queue")
+        .expect("on_reconnect ok");
+        assert_eq!(reconn_epoch, 2);
+
+        // Drain stale epoch-1 messages and confirm the fresh epoch-2 InventorySnapshot arrives
+        // with all 320 live sessions intact!
+        let mut saw_epoch2_snapshot = false;
+        while let Ok(Some(env)) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), out_rx.recv()).await
+        {
+            if env.publisher_epoch == 2 {
+                match env.payload {
+                    DirectoryPayload::InventorySnapshot {
+                        snapshot_seq,
+                        live_sessions,
+                        ..
+                    } => {
+                        assert_eq!(snapshot_seq, 1);
+                        assert_eq!(live_sessions.len(), 320);
+                        saw_epoch2_snapshot = true;
+                        break;
+                    }
+                    other => panic!("expected epoch-2 InventorySnapshot, got {other:?}"),
+                }
+            }
+        }
+        assert!(
+            saw_epoch2_snapshot,
+            "fresh epoch-2 InventorySnapshot must be delivered after draining full queue"
+        );
     }
 }

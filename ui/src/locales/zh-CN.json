@@ -5437,6 +5437,7 @@
       "live": "活跃",
       "tabSessions": "会话中心",
       "tabExec": "批量执行",
+      "execHistory": "执行历史",
       "tabRecordings": "录制与检索",
       "writer": "写入者",
       "watcher": "只读观察者",

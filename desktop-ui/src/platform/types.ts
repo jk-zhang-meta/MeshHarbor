@@ -1825,6 +1825,8 @@ export interface TerminalWireAuthContext {
 
 export interface ExecJobSseOutputEvent {
   event: string
+  job_id?: string
+  run_id?: string
   attempt_id?: string
   agent_id?: string
   stream?: 'stdout' | 'stderr'
@@ -1834,6 +1836,12 @@ export interface ExecJobSseOutputEvent {
   ts_ms?: number
   status?: string
   exit_code?: number | null
+  containment_status?: string
+  output_drain_status?: string
+  job?: Record<string, unknown>
+  runs?: unknown[]
+  attempts?: unknown[]
+  counts?: Record<string, number>
 }
 
 export interface RecordingExportResult {
@@ -1963,6 +1971,7 @@ export interface ExecJobView {
   public_params: Record<string, string>
   redacted_param_names: string[]
   created_at_ms: number
+  finished_at_ms?: number | null
   created_by: string
   timeout_secs: number
   runs: ExecJobTargetRun[]
@@ -1992,6 +2001,8 @@ export type TerminalStreamRole = 'writer' | 'observer' | 'replay'
 
 export interface TerminalStreamOpenInput {
   account_epoch: number
+  desktop_auth_epoch?: number
+  daemon_account_epoch?: number
   agent_id: string
   session_id: string
   host_incarnation: string
@@ -2028,6 +2039,13 @@ export interface TerminalStreamFrameEvent {
   pty_commit_ms?: number
   local_sched_ms?: number
   barrier?: SnapshotBarrierData
+  control?: {
+    op: string
+    writer_gen?: number
+    binding_gen?: number
+    binding_id?: string
+    confirmed_input_offset?: number
+  }
   error?: string
   close_reason?: string
 }
@@ -2038,6 +2056,8 @@ export type TerminalBannerCode =
   | 'RequestExpired'
   | 'secret_expired'
   | 'offline_host'
+  | 'remote_target_unreachable'
+  | 'remote_target_unsupported'
   | 'zero_local_blob_budget'
   | 'PinQuotaExceeded'
   | 'webgl_fallback'

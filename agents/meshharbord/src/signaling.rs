@@ -3301,11 +3301,44 @@ async fn connect_once(
                 .swap(true, Ordering::AcqRel);
             let tx = outbound_tx.clone();
             Some(DirForwardGuard(tokio::spawn(async move {
-                if is_reconnect {
-                    let _ = dir_pub.on_reconnect().await;
-                }
+                // Concurrently trigger `on_reconnect()` while actively draining `dir_rx`
+                // so a saturated 256-slot offline queue can NEVER deadlock reconnect
+                // (`Board A F3`, `Board B #3`). Once `on_reconnect()` returns the new
+                // `publisher_epoch`, skip any stale pre-reconnect envelopes remaining in
+                // the channel so the fresh `InventorySnapshot` is delivered immediately.
+                let mut reconnect_handle = if is_reconnect {
+                    Some(tokio::spawn(async move { dir_pub.on_reconnect().await }))
+                } else {
+                    None
+                };
+                let mut min_epoch: u64 = 0;
                 let mut guard = dir_rx.lock().await;
-                while let Some(env) = guard.recv().await {
+                loop {
+                    let env = if let Some(ref mut rh) = reconnect_handle {
+                        tokio::select! {
+                            res = rh => {
+                                reconnect_handle = None;
+                                if let Ok(Ok(new_epoch)) = res {
+                                    min_epoch = new_epoch;
+                                }
+                                continue;
+                            }
+                            maybe_env = guard.recv() => {
+                                match maybe_env {
+                                    Some(env) => env,
+                                    None => break,
+                                }
+                            }
+                        }
+                    } else {
+                        match guard.recv().await {
+                            Some(env) => env,
+                            None => break,
+                        }
+                    };
+                    if env.publisher_epoch < min_epoch {
+                        continue;
+                    }
                     match serde_json::to_value(&env) {
                         Ok(val) => {
                             if tx
@@ -9759,11 +9792,13 @@ async fn handle_server_msg(
                 let parsed_stream = uuid::Uuid::parse_str(stream_id.trim());
                 let parsed_session = uuid::Uuid::parse_str(session_id.trim());
                 if let (Ok(stream_uuid), Ok(session_uuid)) = (parsed_stream, parsed_session) {
-                    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
+                    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
                     ctx.remote_ssh_streams.insert(stream_id.clone(), in_tx);
                     let map = Arc::clone(&ctx.remote_ssh_streams);
                     let out_tx = outbound_tx.clone();
                     let sid_key = stream_id.clone();
+                    let device_key =
+                        crate::peer_auth::device_key(remote_cfg.config_path(), tenant_id).ok();
                     tokio::spawn(async move {
                         crate::ssh_persist::local_stream::run_remote_bridge_stream(
                             stream_uuid,
@@ -9773,6 +9808,7 @@ async fn handle_server_msg(
                             initial_credits,
                             in_rx,
                             out_tx,
+                            device_key,
                         )
                         .await;
                         map.remove(&sid_key);
@@ -9798,10 +9834,43 @@ async fn handle_server_msg(
             payload_b64,
         } => {
             use base64::Engine as _;
-            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&payload_b64)
-                && let Some(tx) = ctx.remote_ssh_streams.get(&stream_id)
-            {
-                let _ = tx.try_send(raw);
+            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&payload_b64) {
+                let tx_opt = ctx
+                    .remote_ssh_streams
+                    .get(&stream_id)
+                    .map(|entry| entry.value().clone());
+                if let Some(tx) = tx_opt {
+                    match tx.try_send(raw) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(raw)) => {
+                            // Propagate bounded FIFO backpressure instead of silently dropping
+                            // terminal input frames (`Board A F1`, `Board C #9`). If the consumer
+                            // stays stalled past the grace window, fail closed honestly.
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(250),
+                                tx.send(raw),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) | Err(_) => {
+                                    ctx.remote_ssh_streams.remove(&stream_id);
+                                    let _ = outbound_tx.try_send(ClientMsg::SshSessionStreamClosed {
+                                        stream_id,
+                                        reason: "ingress_backpressure_overflow".into(),
+                                    });
+                                }
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            ctx.remote_ssh_streams.remove(&stream_id);
+                            let _ = outbound_tx.try_send(ClientMsg::SshSessionStreamClosed {
+                                stream_id,
+                                reason: "stream_closed".into(),
+                            });
+                        }
+                    }
+                }
             }
         }
         ServerMsg::SshSessionStreamClose { stream_id, .. } => {
@@ -9815,8 +9884,12 @@ async fn handle_server_msg(
             max_decompressed_bytes,
             max_cpu_wall_ms,
             max_hits,
+            client_pub_b64,
+            client_nonce_b64,
         } => {
             let out_tx = outbound_tx.clone();
+            let device_key =
+                crate::peer_auth::device_key(remote_cfg.config_path(), tenant_id).ok();
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
                 let search_res = tokio::task::spawn_blocking(move || {
@@ -9898,13 +9971,65 @@ async fn handle_server_msg(
 
                 let msg = match search_res {
                     Ok((hits, scanned_decompressed_bytes, elapsed_ms, truncated)) => {
-                        ClientMsg::SshRecordingSearchResponse {
-                            request_id,
-                            hits,
-                            scanned_decompressed_bytes,
-                            elapsed_ms,
-                            truncated,
-                            error: None,
+                        let e2ee_req = client_pub_b64
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .zip(
+                                client_nonce_b64
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty()),
+                            );
+                        if let Some((cpub, cnonce)) = e2ee_req {
+                            let payload_json = serde_json::json!({ "hits": hits });
+                            let plaintext = serde_json::to_vec(&payload_json).unwrap_or_default();
+                            let context = format!("{request_id}:search");
+                            match crate::ssh_persist::e2ee::seal_recording_payload_for_client(
+                                cpub,
+                                cnonce,
+                                &context,
+                                &plaintext,
+                                device_key.as_deref(),
+                            ) {
+                                Ok(sealed) => ClientMsg::SshRecordingSearchResponse {
+                                    request_id,
+                                    hits: Vec::new(),
+                                    scanned_decompressed_bytes,
+                                    elapsed_ms,
+                                    truncated,
+                                    agent_pub_b64: Some(sealed.agent_pub_b64),
+                                    agent_nonce_b64: Some(sealed.agent_nonce_b64),
+                                    peer_auth_sig_b64: sealed.peer_auth_sig_b64,
+                                    ciphertext_b64: Some(sealed.ciphertext_b64),
+                                    error: None,
+                                },
+                                Err(err) => ClientMsg::SshRecordingSearchResponse {
+                                    request_id,
+                                    hits: Vec::new(),
+                                    scanned_decompressed_bytes,
+                                    elapsed_ms,
+                                    truncated,
+                                    agent_pub_b64: None,
+                                    agent_nonce_b64: None,
+                                    peer_auth_sig_b64: None,
+                                    ciphertext_b64: None,
+                                    error: Some(format!("recording search E2EE seal failed: {err}")),
+                                },
+                            }
+                        } else {
+                            ClientMsg::SshRecordingSearchResponse {
+                                request_id,
+                                hits,
+                                scanned_decompressed_bytes,
+                                elapsed_ms,
+                                truncated,
+                                agent_pub_b64: None,
+                                agent_nonce_b64: None,
+                                peer_auth_sig_b64: None,
+                                ciphertext_b64: None,
+                                error: None,
+                            }
                         }
                     }
                     Err(e) => ClientMsg::SshRecordingSearchResponse {
@@ -9913,6 +10038,10 @@ async fn handle_server_msg(
                         scanned_decompressed_bytes: 0,
                         elapsed_ms: started.elapsed().as_millis() as u64,
                         truncated: false,
+                        agent_pub_b64: None,
+                        agent_nonce_b64: None,
+                        peer_auth_sig_b64: None,
+                        ciphertext_b64: None,
                         error: Some(format!("recording search task failed: {e}")),
                     },
                 };
@@ -9924,10 +10053,21 @@ async fn handle_server_msg(
             session_id,
             format,
             max_bytes,
+            client_pub_b64,
+            client_nonce_b64,
         } => {
             let out_tx = outbound_tx.clone();
+            let device_key =
+                crate::peer_auth::device_key(remote_cfg.config_path(), tenant_id).ok();
             tokio::spawn(async move {
+                let req_id_for_ctx = request_id.clone();
                 let res = tokio::task::spawn_blocking(move || {
+                    if client_pub_b64.trim().is_empty() || client_nonce_b64.trim().is_empty() {
+                        return Err(
+                            "recording events request requires client_pub_b64 and client_nonce_b64 for E2EE"
+                                .to_string(),
+                        );
+                    }
                     let Ok(sid) = uuid::Uuid::parse_str(session_id.trim()) else {
                         return Err("invalid session_id UUID".to_string());
                     };
@@ -9942,53 +10082,36 @@ async fn handle_server_msg(
                         return Err("recording directory not found on target node".to_string());
                     }
                     let cap = (max_bytes as usize).clamp(4096, 2 * 1024 * 1024);
-                    match format.trim().to_ascii_lowercase().as_str() {
+                    let (norm_fmt, payload_json) = match format.trim().to_ascii_lowercase().as_str() {
                         "cast" => {
-                            let rep = crate::mhrec::export::export_asciicast(&rec_dir, None, None)
-                                .map_err(|e| e.to_string())?;
-                            if rep.output_bytes.len() > cap {
-                                return Err(format!(
-                                    "cast export {} bytes exceeds in-memory cap {}",
-                                    rep.output_bytes.len(),
-                                    cap
-                                ));
-                            }
+                            let rep = crate::mhrec::export::export_asciicast_bounded(
+                                &rec_dir, None, None, cap,
+                            )
+                            .map_err(|e| e.to_string())?;
                             let text = String::from_utf8_lossy(&rep.output_bytes).into_owned();
-                            Ok((
-                                Vec::new(),
-                                Some(text),
-                                None,
-                                0u16,
-                                0u16,
-                                0u64,
-                                rep.replaced_non_utf8_bytes,
-                                rep.compaction_gaps_encountered,
-                                false,
-                            ))
+                            (
+                                "cast",
+                                serde_json::json!({
+                                    "content_text": text,
+                                    "replaced_non_utf8_bytes": rep.replaced_non_utf8_bytes,
+                                    "compaction_gaps": rep.compaction_gaps_encountered,
+                                    "truncated": false,
+                                }),
+                            )
                         }
                         "mhrec" => {
                             use base64::Engine as _;
-                            let rep = crate::mhrec::export::export_mhrec(&rec_dir)
+                            let rep = crate::mhrec::export::export_mhrec_bounded(&rec_dir, cap)
                                 .map_err(|e| e.to_string())?;
-                            if rep.bytes.len() > cap {
-                                return Err(format!(
-                                    "mhrec export {} bytes exceeds in-memory cap {}",
-                                    rep.bytes.len(),
-                                    cap
-                                ));
-                            }
                             let b64 = base64::engine::general_purpose::STANDARD.encode(&rep.bytes);
-                            Ok((
-                                Vec::new(),
-                                None,
-                                Some(b64),
-                                0u16,
-                                0u16,
-                                0u64,
-                                0u64,
-                                rep.gap_markers.len() as u64,
-                                false,
-                            ))
+                            (
+                                "mhrec",
+                                serde_json::json!({
+                                    "content_b64": b64,
+                                    "compaction_gaps": rep.gap_markers.len() as u64,
+                                    "truncated": false,
+                                }),
+                            )
                         }
                         _ => {
                             let rep = crate::mhrec::export::export_replay_events(
@@ -10000,73 +10123,59 @@ async fn handle_server_msg(
                                 .into_iter()
                                 .filter_map(|ev| serde_json::to_value(ev).ok())
                                 .collect();
-                            Ok((
-                                events_val,
-                                None,
-                                None,
-                                rep.cols,
-                                rep.rows,
-                                rep.duration_ms,
-                                rep.replaced_non_utf8_bytes,
-                                rep.compaction_gaps,
-                                rep.truncated,
-                            ))
+                            (
+                                "events",
+                                serde_json::json!({
+                                    "events": events_val,
+                                    "cols": rep.cols,
+                                    "rows": rep.rows,
+                                    "duration_ms": rep.duration_ms,
+                                    "replaced_non_utf8_bytes": rep.replaced_non_utf8_bytes,
+                                    "compaction_gaps": rep.compaction_gaps,
+                                    "truncated": rep.truncated,
+                                }),
+                            )
                         }
-                    }
+                    };
+                    let plaintext = serde_json::to_vec(&payload_json)
+                        .map_err(|e| format!("failed serializing recording payload: {e}"))?;
+                    let context = format!("{req_id_for_ctx}:{session_id}:{norm_fmt}");
+                    crate::ssh_persist::e2ee::seal_recording_payload_for_client(
+                        &client_pub_b64,
+                        &client_nonce_b64,
+                        &context,
+                        &plaintext,
+                        device_key.as_deref(),
+                    )
                 })
                 .await;
 
                 let msg = match res {
-                    Ok(Ok((
-                        events,
-                        content_text,
-                        content_b64,
-                        cols,
-                        rows,
-                        duration_ms,
-                        replaced_non_utf8_bytes,
-                        compaction_gaps,
-                        truncated,
-                    ))) => ClientMsg::SshRecordingEventsResponse {
+                    Ok(Ok(sealed)) => ClientMsg::SshRecordingEventsResponse {
                         request_id,
                         ok: true,
-                        events,
-                        content_text,
-                        content_b64,
-                        cols,
-                        rows,
-                        duration_ms,
-                        replaced_non_utf8_bytes,
-                        compaction_gaps,
-                        truncated,
+                        agent_pub_b64: Some(sealed.agent_pub_b64),
+                        agent_nonce_b64: Some(sealed.agent_nonce_b64),
+                        peer_auth_sig_b64: sealed.peer_auth_sig_b64,
+                        ciphertext_b64: Some(sealed.ciphertext_b64),
                         error: None,
                     },
                     Ok(Err(err)) => ClientMsg::SshRecordingEventsResponse {
                         request_id,
                         ok: false,
-                        events: Vec::new(),
-                        content_text: None,
-                        content_b64: None,
-                        cols: 0,
-                        rows: 0,
-                        duration_ms: 0,
-                        replaced_non_utf8_bytes: 0,
-                        compaction_gaps: 0,
-                        truncated: false,
+                        agent_pub_b64: None,
+                        agent_nonce_b64: None,
+                        peer_auth_sig_b64: None,
+                        ciphertext_b64: None,
                         error: Some(err),
                     },
                     Err(e) => ClientMsg::SshRecordingEventsResponse {
                         request_id,
                         ok: false,
-                        events: Vec::new(),
-                        content_text: None,
-                        content_b64: None,
-                        cols: 0,
-                        rows: 0,
-                        duration_ms: 0,
-                        replaced_non_utf8_bytes: 0,
-                        compaction_gaps: 0,
-                        truncated: false,
+                        agent_pub_b64: None,
+                        agent_nonce_b64: None,
+                        peer_auth_sig_b64: None,
+                        ciphertext_b64: None,
                         error: Some(format!("recording events task failed: {e}")),
                     },
                 };
@@ -10081,6 +10190,8 @@ async fn handle_server_msg(
             action,
             expected_writer_gen,
             device_label,
+            notify_min_secs,
+            notify_on_nonzero,
         } => {
             let out_tx = outbound_tx.clone();
             let self_agent_id = agent_cfg.agent_id.clone();
@@ -10094,6 +10205,8 @@ async fn handle_server_msg(
                         action,
                         expected_writer_gen,
                         device_label,
+                        notify_min_secs,
+                        notify_on_nonzero,
                         self_agent_id,
                     );
                     let _ = out_tx
@@ -10105,6 +10218,7 @@ async fn handle_server_msg(
                             writer_gen: None,
                             binding_gen: None,
                             binding_id: None,
+                            confirmed_input_offset: None,
                             message: Some("ssh-server feature disabled on target daemon".into()),
                             conflict: None,
                         })
@@ -10115,8 +10229,8 @@ async fn handle_server_msg(
                     use meshharbor_node_core::pty_resume::now_unix_ms;
                     use meshharbor_node_core::session::{
                         ControlOutcome, DEFAULT_HANDOFF_DEADLINE_MS, DEFAULT_QUIESCE_WAIT_MS,
-                        SESSION_PROTOCOL_REVISION, SessionControlIntent, SessionControlRequest,
-                        SessionKey,
+                        NotifyPolicy, SESSION_PROTOCOL_REVISION, SessionControlIntent,
+                        SessionControlRequest, SessionKey,
                     };
                     let parsed_sid = uuid::Uuid::parse_str(session_id.trim());
                     let parsed_inc = uuid::Uuid::parse_str(host_incarnation.trim());
@@ -10133,6 +10247,7 @@ async fn handle_server_msg(
                                 writer_gen: None,
                                 binding_gen: None,
                                 binding_id: None,
+                                confirmed_input_offset: None,
                                 message: Some("invalid session_id or host_incarnation UUID".into()),
                                 conflict: None,
                             })
@@ -10144,6 +10259,45 @@ async fn handle_server_msg(
                         session_id: sid,
                         host_incarnation: inc,
                     };
+                    if action.trim().eq_ignore_ascii_case("notify_policy") {
+                        let policy = NotifyPolicy::Custom {
+                            min_duration_secs: u64::from(notify_min_secs.unwrap_or(60)),
+                            on_nonzero_exit: notify_on_nonzero.unwrap_or(true),
+                        };
+                        let reply = match crate::ssh_persist::update_session_notify_policy(
+                            session_key,
+                            policy,
+                        )
+                        .await
+                        {
+                            Ok(()) => ClientMsg::SshSessionControlResponse {
+                                request_id,
+                                ok: true,
+                                status: "ok".into(),
+                                role: None,
+                                writer_gen: None,
+                                binding_gen: None,
+                                binding_id: None,
+                                confirmed_input_offset: None,
+                                message: None,
+                                conflict: None,
+                            },
+                            Err(detail) => ClientMsg::SshSessionControlResponse {
+                                request_id,
+                                ok: false,
+                                status: "error".into(),
+                                role: None,
+                                writer_gen: None,
+                                binding_gen: None,
+                                binding_id: None,
+                                confirmed_input_offset: None,
+                                message: Some(detail),
+                                conflict: None,
+                            },
+                        };
+                        let _ = out_tx.send(reply).await;
+                        return;
+                    }
                     let intent = match action.trim().to_ascii_lowercase().as_str() {
                         "watch" => SessionControlIntent::Watch,
                         "attach" => SessionControlIntent::Attach {
@@ -10170,6 +10324,7 @@ async fn handle_server_msg(
                                     writer_gen: None,
                                     binding_gen: None,
                                     binding_id: None,
+                                    confirmed_input_offset: None,
                                     message: Some(format!("unsupported action: {other}")),
                                     conflict: None,
                                 })
@@ -10208,6 +10363,7 @@ async fn handle_server_msg(
                                     writer_gen: Some(lease.writer_gen),
                                     binding_gen: Some(lease.binding_gen),
                                     binding_id: Some(lease.binding_id.to_string()),
+                                    confirmed_input_offset: Some(resp.confirmed_input_offset),
                                     message: None,
                                     conflict: None,
                                 }
@@ -10221,6 +10377,7 @@ async fn handle_server_msg(
                                     writer_gen: None,
                                     binding_gen: None,
                                     binding_id: None,
+                                    confirmed_input_offset: Some(resp.confirmed_input_offset),
                                     message: None,
                                     conflict: None,
                                 }
@@ -10239,6 +10396,7 @@ async fn handle_server_msg(
                                 writer_gen: Some(writer_gen),
                                 binding_gen: None,
                                 binding_id: None,
+                                confirmed_input_offset: Some(resp.confirmed_input_offset),
                                 message: Some("writer seat currently occupied".into()),
                                 conflict: Some(serde_json::json!({
                                     "session_id": sid.to_string(),
@@ -10261,6 +10419,7 @@ async fn handle_server_msg(
                                 writer_gen: Some(writer_gen),
                                 binding_gen: Some(binding_gen),
                                 binding_id: None,
+                                confirmed_input_offset: Some(resp.confirmed_input_offset),
                                 message: Some(format!(
                                     "quiescence pending since {blocked_since_ms}"
                                 )),
@@ -10274,6 +10433,7 @@ async fn handle_server_msg(
                                 writer_gen: None,
                                 binding_gen: None,
                                 binding_id: None,
+                                confirmed_input_offset: Some(resp.confirmed_input_offset),
                                 message: None,
                                 conflict: None,
                             },
@@ -10285,6 +10445,7 @@ async fn handle_server_msg(
                                 writer_gen: None,
                                 binding_gen: None,
                                 binding_id: None,
+                                confirmed_input_offset: None,
                                 message: Some(format!("{other:?}")),
                                 conflict: None,
                             },
@@ -10297,6 +10458,7 @@ async fn handle_server_msg(
                             writer_gen: None,
                             binding_gen: None,
                             binding_id: None,
+                            confirmed_input_offset: None,
                             message: Some(detail),
                             conflict: None,
                         },

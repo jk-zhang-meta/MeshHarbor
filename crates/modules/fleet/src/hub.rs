@@ -49,6 +49,231 @@ use meshharbor_remote_control::turn_creds::{
 
 const SERVER_TX_CAPACITY: usize = 256;
 
+/// Type-erased RAII byte-budget reservation carried alongside every queued
+/// opaque SSH terminal relay frame until transport drain or drop (Board B #2 / P1 #8).
+pub type TerminalRelayReservation = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Maximum queued opaque terminal relay frames per agent outbound lane.
+pub const TERMINAL_RELAY_LANE_CAPACITY: usize = 32;
+
+/// Maximum aggregate wire-expanded bytes queued in one agent's terminal relay lane (`16 MiB`).
+pub const TERMINAL_RELAY_LANE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// One opaque SSH terminal relay frame paired with its RAII byte-budget reservation.
+pub struct TerminalRelayOutboundItem {
+    pub msg: ServerMsg,
+    pub accounted_wire_bytes: usize,
+    pub reservation: TerminalRelayReservation,
+}
+
+struct TerminalRelayLaneState {
+    queue: std::collections::VecDeque<TerminalRelayOutboundItem>,
+    queued_bytes: usize,
+    /// Reservation for the single terminal frame staged into the agent wire channel,
+    /// retained until the agent writer drains it or the connection closes.
+    staged_wire: Option<(usize, TerminalRelayReservation)>,
+    closed: bool,
+}
+
+/// Dedicated bounded terminal relay outbound lane per agent connection, isolated
+/// from control signaling (`ConnectedAgent.tx`) so terminal bursts never starve
+/// heartbeats/RPCs and byte-budget guards remain held across stalled writers.
+pub struct TerminalRelayOutboundLane {
+    max_items: usize,
+    max_bytes: usize,
+    state: parking_lot::Mutex<TerminalRelayLaneState>,
+    notify: Notify,
+    pump_started: std::sync::atomic::AtomicBool,
+}
+
+impl TerminalRelayOutboundLane {
+    fn new(max_items: usize, max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_items: max_items.max(1),
+            max_bytes: max_bytes.max(1),
+            state: parking_lot::Mutex::new(TerminalRelayLaneState {
+                queue: std::collections::VecDeque::new(),
+                queued_bytes: 0,
+                staged_wire: None,
+                closed: false,
+            }),
+            notify: Notify::new(),
+            pump_started: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn try_enqueue(&self, agent_id: ObjectId, item: TerminalRelayOutboundItem) -> Result<()> {
+        {
+            let mut st = self.state.lock();
+            if st.closed {
+                drop(st);
+                drop(item);
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+            let staged_bytes = st.staged_wire.as_ref().map_or(0, |(b, _)| *b);
+            let total_bytes = st.queued_bytes.saturating_add(staged_bytes);
+            if st.queue.len() >= self.max_items
+                || total_bytes.saturating_add(item.accounted_wire_bytes) > self.max_bytes
+            {
+                drop(st);
+                drop(item);
+                return Err(Error::SendFailed);
+            }
+            st.queued_bytes = st.queued_bytes.saturating_add(item.accounted_wire_bytes);
+            st.queue.push_back(item);
+        }
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    fn pop_front(&self) -> Option<TerminalRelayOutboundItem> {
+        let mut st = self.state.lock();
+        let item = st.queue.pop_front()?;
+        st.queued_bytes = st.queued_bytes.saturating_sub(item.accounted_wire_bytes);
+        Some(item)
+    }
+
+    fn restore_front(&self, item: TerminalRelayOutboundItem) {
+        let mut drop_outside = None;
+        {
+            let mut st = self.state.lock();
+            if st.closed {
+                drop_outside = Some(item);
+            } else {
+                st.queued_bytes = st.queued_bytes.saturating_add(item.accounted_wire_bytes);
+                st.queue.push_front(item);
+            }
+        }
+        drop(drop_outside);
+    }
+
+    fn set_staged_wire(&self, bytes: usize, reservation: TerminalRelayReservation) {
+        let prev = {
+            let mut st = self.state.lock();
+            if st.closed {
+                Some((bytes, reservation))
+            } else {
+                st.staged_wire.replace((bytes, reservation))
+            }
+        };
+        drop(prev);
+    }
+
+    fn take_staged_wire(&self) -> Option<(usize, TerminalRelayReservation)> {
+        self.state.lock().staged_wire.take()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
+    fn has_queued(&self) -> bool {
+        !self.state.lock().queue.is_empty()
+    }
+
+    pub fn accounted_bytes(&self) -> usize {
+        let st = self.state.lock();
+        st.queued_bytes
+            .saturating_add(st.staged_wire.as_ref().map_or(0, |(b, _)| *b))
+    }
+
+    fn close(&self) {
+        let (dropped_queue, dropped_staged) = {
+            let mut st = self.state.lock();
+            st.closed = true;
+            st.queued_bytes = 0;
+            (std::mem::take(&mut st.queue), st.staged_wire.take())
+        };
+        drop(dropped_queue);
+        drop(dropped_staged);
+        self.notify.notify_waiters();
+    }
+}
+
+struct TerminalLaneCloser(Arc<TerminalRelayOutboundLane>);
+
+impl Drop for TerminalLaneCloser {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+async fn pump_terminal_relay_lane(lane: Arc<TerminalRelayOutboundLane>, wire_tx: ClientTx) {
+    loop {
+        if wire_tx.is_closed() || lane.is_closed() {
+            lane.close();
+            return;
+        }
+
+        // Wait until the agent wire channel is completely drained (`capacity == max_capacity`).
+        // This guarantees:
+        // 1. At most 1 terminal frame ever sits in `wire_tx`, leaving 255 slots permanently
+        //    reserved for control signaling (`RpcExec`, heartbeats, `Goodbye`, `Terminate`).
+        // 2. While the agent WS sink is stalled, `staged_wire` holds the in-flight frame's
+        //    RAII `TerminalRelayReservation` and subsequent frames wait in `lane.queue`
+        //    holding their own reservations until drained or dropped!
+        while wire_tx.capacity() < wire_tx.max_capacity() {
+            tokio::select! {
+                _ = wire_tx.closed() => {
+                    lane.close();
+                    return;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
+            }
+            if lane.is_closed() {
+                return;
+            }
+        }
+
+        // Wire channel drained: drop previously staged frame's reservation outside the lock.
+        let released = lane.take_staged_wire();
+        drop(released);
+
+        if let Some(item) = lane.pop_front() {
+            let TerminalRelayOutboundItem {
+                msg,
+                accounted_wire_bytes,
+                reservation,
+            } = item;
+            match wire_tx.try_send(msg) {
+                Ok(()) => {
+                    lane.set_staged_wire(accounted_wire_bytes, reservation);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                    lane.restore_front(TerminalRelayOutboundItem {
+                        msg,
+                        accounted_wire_bytes,
+                        reservation,
+                    });
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    drop(reservation);
+                    lane.close();
+                    return;
+                }
+            }
+        } else {
+            let notified = lane.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if lane.has_queued() {
+                continue;
+            }
+            if lane.is_closed() {
+                return;
+            }
+            tokio::select! {
+                _ = wire_tx.closed() => {
+                    lane.close();
+                    return;
+                }
+                _ = notified => {}
+            }
+        }
+    }
+}
+
 // The consent windows (`DEFAULT_CONSENT_TIMEOUT`, `ASYNC_CONSENT_TIMEOUT`,
 // `HOST_PROMPT_TIMEOUT`) live in `meshharbor_remote_control::consent` — FR-27 moved
 // `ASYNC_CONSENT_TIMEOUT` there from here, because the on-host and owner-side
@@ -277,6 +502,11 @@ pub struct ConnectedAgent {
     /// gate counts it) from the registration until the claim is answered,
     /// so a new request cannot slip into a slot a kept session holds.
     pub pending_claims: Vec<ObjectId>,
+    /// Dedicated bounded outbound lane for opaque SSH terminal relay frames,
+    /// carrying RAII byte-budget reservations until wire drain or drop.
+    terminal_lane: Arc<TerminalRelayOutboundLane>,
+    /// RAII drop guard closing `terminal_lane` when this connection is evicted or unregistered.
+    _terminal_lane_closer: TerminalLaneCloser,
 }
 
 /// #2267 — what a removal's kick did to the device's connection on this pod
@@ -605,22 +835,24 @@ pub struct SshRecordingSearchReply {
     pub scanned_decompressed_bytes: u64,
     pub elapsed_ms: u64,
     pub truncated: bool,
+    pub agent_pub_b64: Option<String>,
+    pub agent_nonce_b64: Option<String>,
+    pub peer_auth_sig_b64: Option<String>,
+    pub ciphertext_b64: Option<String>,
     pub error: Option<String>,
 }
 
-/// Correlated reply returned by an agent for `rc:ssh.recording_events_req`.
+/// Correlated opaque E2EE reply returned by an agent for `rc:ssh.recording_events_req`.
+/// Carries strictly ciphertext encrypted to the requesting client's ephemeral P-256 key;
+/// zero recording plaintext or replay events exist on the Control Plane.
 #[derive(Debug, Clone)]
 pub struct SshRecordingEventsReply {
+    pub request_id: String,
     pub ok: bool,
-    pub events: Vec<serde_json::Value>,
-    pub content_text: Option<String>,
-    pub content_b64: Option<String>,
-    pub cols: u16,
-    pub rows: u16,
-    pub duration_ms: u64,
-    pub replaced_non_utf8_bytes: u64,
-    pub compaction_gaps: u64,
-    pub truncated: bool,
+    pub agent_pub_b64: Option<String>,
+    pub agent_nonce_b64: Option<String>,
+    pub peer_auth_sig_b64: Option<String>,
+    pub ciphertext_b64: Option<String>,
     pub error: Option<String>,
 }
 
@@ -633,6 +865,7 @@ pub struct SshSessionControlReply {
     pub writer_gen: Option<u64>,
     pub binding_gen: Option<u64>,
     pub binding_id: Option<String>,
+    pub confirmed_input_offset: Option<u64>,
     pub message: Option<String>,
     pub conflict: Option<serde_json::Value>,
 }
@@ -1992,6 +2225,10 @@ impl Hub {
         let (claims, refused) = resume::sort_claims(hello.window, hello.kept, max_sessions);
         let (tx, rx) = mpsc::channel(SERVER_TX_CAPACITY);
         let cancel = Arc::new(Notify::new());
+        let terminal_lane = TerminalRelayOutboundLane::new(
+            TERMINAL_RELAY_LANE_CAPACITY,
+            TERMINAL_RELAY_LANE_MAX_BYTES,
+        );
         let entry = ConnectedAgent {
             control_id: None,
             agent_id,
@@ -2066,6 +2303,8 @@ impl Hub {
             advertises_resume: hello.advertised,
             resume_window,
             pending_claims: claims.clone(),
+            _terminal_lane_closer: TerminalLaneCloser(Arc::clone(&terminal_lane)),
+            terminal_lane,
         };
         // FR-130 — a row created before this instant belongs to an earlier
         // connection: the registration read's line.
@@ -6138,6 +6377,8 @@ impl Hub {
         max_decompressed_bytes: u64,
         max_cpu_wall_ms: u64,
         max_hits: u32,
+        client_pub_b64: Option<String>,
+        client_nonce_b64: Option<String>,
         timeout: std::time::Duration,
     ) -> Result<SshRecordingSearchReply> {
         {
@@ -6172,6 +6413,8 @@ impl Hub {
                 max_decompressed_bytes,
                 max_cpu_wall_ms,
                 max_hits,
+                client_pub_b64,
+                client_nonce_b64,
             },
         )?;
         match tokio::time::timeout(timeout, rx).await {
@@ -6201,8 +6444,9 @@ impl Hub {
         }
     }
 
-    /// Dispatch a bounded zero-disk recording events / export RPC (`rc:ssh.recording_events_req`)
-    /// directly to an online agent and await its correlated reply.
+    /// Dispatch a bounded zero-disk E2EE recording events / export RPC (`rc:ssh.recording_events_req`)
+    /// directly to an online agent and await its opaque encrypted reply.
+    #[allow(clippy::too_many_arguments)]
     pub async fn ssh_recording_events_on_agent(
         &self,
         agent_id: ObjectId,
@@ -6210,6 +6454,8 @@ impl Hub {
         session_id: String,
         format: String,
         max_bytes: u64,
+        client_pub_b64: String,
+        client_nonce_b64: String,
         timeout: std::time::Duration,
     ) -> Result<SshRecordingEventsReply> {
         {
@@ -6241,6 +6487,8 @@ impl Hub {
                 session_id,
                 format,
                 max_bytes,
+                client_pub_b64,
+                client_nonce_b64,
             },
         )?;
         match tokio::time::timeout(timeout, rx).await {
@@ -6269,7 +6517,8 @@ impl Hub {
         }
     }
 
-    /// Dispatch an authoritative session control transition (`handoff`/`steal`/`watch`/`attach`/`detach`/`kill`)
+    /// Dispatch an authoritative session control transition
+    /// (`handoff`/`steal`/`watch`/`attach`/`detach`/`kill`/`query_status`/`notify_policy`)
     /// directly to an online target agent's live `ssh-pty-host` `SessionArbiter`.
     #[allow(clippy::too_many_arguments)]
     pub async fn ssh_session_control_on_agent(
@@ -6282,6 +6531,8 @@ impl Hub {
         action: String,
         expected_writer_gen: Option<u64>,
         device_label: Option<String>,
+        notify_min_secs: Option<u32>,
+        notify_on_nonzero: Option<bool>,
         timeout: std::time::Duration,
     ) -> Result<SshSessionControlReply> {
         {
@@ -6316,6 +6567,8 @@ impl Hub {
                 action,
                 expected_writer_gen,
                 device_label,
+                notify_min_secs,
+                notify_on_nonzero,
             },
         )?;
         match tokio::time::timeout(timeout, rx).await {
@@ -6419,6 +6672,90 @@ impl Hub {
 
     pub fn send_to_agent(&self, agent_id: ObjectId, msg: ServerMsg) -> Result<()> {
         Self::try_on_channel(agent_id, &self.agent_tx(agent_id)?, msg)
+    }
+
+    /// Enqueue one opaque SSH terminal relay frame onto the target agent's
+    /// dedicated bounded terminal outbound lane (separate from control signaling
+    /// `tx`), retaining `reservation` ALL THE WAY until the agent transport drains
+    /// the frame or drops the connection (Board B #2 / P1 #8).
+    pub fn send_terminal_relay_to_agent(
+        &self,
+        agent_id: ObjectId,
+        msg: ServerMsg,
+        accounted_wire_bytes: usize,
+        reservation: TerminalRelayReservation,
+    ) -> Result<()> {
+        let (lane, wire_tx) = {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            (Arc::clone(&entry.terminal_lane), entry.tx.clone())
+        };
+        Self::enqueue_on_terminal_lane(agent_id, lane, wire_tx, msg, accounted_wire_bytes, reservation)
+    }
+
+    /// Tenant-scoped variant of [`Self::send_terminal_relay_to_agent`].
+    pub fn send_terminal_relay_to_agent_in_tenant(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        msg: ServerMsg,
+        accounted_wire_bytes: usize,
+        reservation: TerminalRelayReservation,
+    ) -> Result<()> {
+        let (lane, wire_tx) = {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            if entry.tenant_id != tenant_id {
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+            (Arc::clone(&entry.terminal_lane), entry.tx.clone())
+        };
+        Self::enqueue_on_terminal_lane(agent_id, lane, wire_tx, msg, accounted_wire_bytes, reservation)
+    }
+
+    fn enqueue_on_terminal_lane(
+        agent_id: ObjectId,
+        lane: Arc<TerminalRelayOutboundLane>,
+        wire_tx: ClientTx,
+        msg: ServerMsg,
+        accounted_wire_bytes: usize,
+        reservation: TerminalRelayReservation,
+    ) -> Result<()> {
+        lane.try_enqueue(
+            agent_id,
+            TerminalRelayOutboundItem {
+                msg,
+                accounted_wire_bytes: accounted_wire_bytes.max(1),
+                reservation,
+            },
+        )?;
+        if !lane
+            .pump_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(pump_terminal_relay_lane(lane, wire_tx));
+            } else {
+                lane.pump_started
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    /// Current wire-expanded bytes held inside `agent_id`'s dedicated terminal relay lane.
+    pub fn agent_terminal_relay_accounted_bytes(&self, agent_id: ObjectId) -> usize {
+        self.inner
+            .agents
+            .get(&agent_id)
+            .map(|e| e.terminal_lane.accounted_bytes())
+            .unwrap_or(0)
     }
 
     fn try_on_channel(agent_id: ObjectId, tx: &ClientTx, msg: ServerMsg) -> Result<()> {
@@ -14626,5 +14963,135 @@ mod ice_zone_gate_tests {
         let resp2 = call2.await.unwrap().unwrap();
         assert_eq!(resp2.status, 502);
         assert!(resp2.body.contains("2 MiB"));
+    }
+
+    /// Board B #2 (P1 #8): Stalled agent writer holds `TerminalRelayReservation`
+    /// across the dedicated bounded terminal relay lane until drained or dropped,
+    /// NEVER starves control signaling (`send_to_agent`), and cleanly rejects
+    /// excess frames once lane limits are reached.
+    #[tokio::test]
+    async fn terminal_relay_lane_holds_reservations_across_stalled_writer_without_starving_control() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct CountedLease(Arc<AtomicUsize>, usize);
+        impl Drop for CountedLease {
+            fn drop(&mut self) {
+                self.0.fetch_sub(self.1, Ordering::SeqCst);
+            }
+        }
+
+        let (audit, _ev) = AuditSink::channel_for_tests();
+        let hub = Hub::new(audit, None);
+        let tenant = ObjectId::new();
+        let owner = ObjectId::new();
+        let agent = ObjectId::new();
+        let (_tx, _cancel, mut rx) =
+            hub.register_agent(agent, tenant, owner, OsKind::Linux, 4, false, true);
+
+        let held_bytes = Arc::new(AtomicUsize::new(0));
+        let make_res = |bytes: usize| -> TerminalRelayReservation {
+            held_bytes.fetch_add(bytes, Ordering::SeqCst);
+            Arc::new(CountedLease(Arc::clone(&held_bytes), bytes))
+        };
+
+        // 1. Push 3 terminal frames while `rx` is NOT drained (stalled writer!).
+        for i in 0..3 {
+            hub.send_terminal_relay_to_agent_in_tenant(
+                agent,
+                tenant,
+                ServerMsg::SshSessionStreamFrame {
+                    stream_id: format!("stream-{i}"),
+                    payload_b64: "AAAA".into(),
+                },
+                4096,
+                make_res(4096),
+            )
+            .expect("within terminal lane bounds");
+        }
+        // Let the terminal lane pump stage frame #0 into `wire_tx`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // ALL 3 reservations MUST remain held while the agent writer (`rx`) is stalled!
+        assert_eq!(held_bytes.load(Ordering::SeqCst), 3 * 4096);
+        assert_eq!(hub.agent_terminal_relay_accounted_bytes(agent), 3 * 4096);
+
+        // 2. Control signaling MUST NOT be starved even while terminal frames back up!
+        for seq in 0..32 {
+            hub.send_to_agent(
+                agent,
+                ServerMsg::RpcCancel {
+                    request_id: format!("ctrl-{seq}"),
+                },
+            )
+            .expect("control lane must remain unblocked under terminal stall");
+        }
+
+        // 3. Pushing past TERMINAL_RELAY_LANE_CAPACITY MUST fail cleanly and immediately
+        //    drop the rejected frame's reservation!
+        let mut accepted = 3usize;
+        for i in 3..(TERMINAL_RELAY_LANE_CAPACITY + 5) {
+            let res = hub.send_terminal_relay_to_agent_in_tenant(
+                agent,
+                tenant,
+                ServerMsg::SshSessionStreamFrame {
+                    stream_id: format!("burst-{i}"),
+                    payload_b64: "BBBB".into(),
+                },
+                1024,
+                make_res(1024),
+            );
+            if res.is_ok() {
+                accepted += 1;
+            } else {
+                assert!(matches!(res, Err(Error::SendFailed)));
+                break;
+            }
+        }
+        assert!(accepted <= TERMINAL_RELAY_LANE_CAPACITY + 1);
+        let expected_held = 3 * 4096 + (accepted - 3) * 1024;
+        assert_eq!(
+            held_bytes.load(Ordering::SeqCst),
+            expected_held,
+            "rejected excess frame reservation must be released immediately while queued reservations stay held"
+        );
+
+        // 4. Draining `rx` flushes staged + queued terminal frames and releases reservations!
+        let mut drained_terminal = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while drained_terminal < accepted && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(msg)) =
+                tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            {
+                if matches!(msg, ServerMsg::SshSessionStreamFrame { .. }) {
+                    drained_terminal += 1;
+                }
+            }
+        }
+        assert_eq!(drained_terminal, accepted);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(held_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(hub.agent_terminal_relay_accounted_bytes(agent), 0);
+
+        // 5. Stalled reservation on abrupt disconnect (`unregister_agent`) is deterministically dropped!
+        hub.send_terminal_relay_to_agent_in_tenant(
+            agent,
+            tenant,
+            ServerMsg::SshSessionStreamFrame {
+                stream_id: "disconnect-test".into(),
+                payload_b64: "CCCC".into(),
+            },
+            8192,
+            make_res(8192),
+        )
+        .expect("enqueue before disconnect");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(held_bytes.load(Ordering::SeqCst), 8192);
+        assert!(hub.unregister_agent(agent, None));
+        assert_eq!(
+            held_bytes.load(Ordering::SeqCst),
+            0,
+            "agent disconnect must immediately release every queued/staged reservation"
+        );
     }
 }

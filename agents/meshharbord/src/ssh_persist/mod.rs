@@ -8,6 +8,8 @@
 pub mod catalog_ops;
 /// Single serialized Directory Publisher Actor enforcing adoption-before-snapshot cut `S`.
 pub mod directory_publisher;
+/// Authoritative end-to-end encryption for browser terminal streams & recordings (`Board A F16`).
+pub mod e2ee;
 /// Zero-credential-on-argv transactional Native Terminal handoff manager.
 pub mod handoff;
 /// Dedicated binary streaming LocalAPI hub (`/api/local/session/stream`).
@@ -208,14 +210,24 @@ static NODE_RESOURCE_BROKER: std::sync::RwLock<Option<std::sync::Arc<resource_br
 static DIRECTORY_PUBLISHER: std::sync::RwLock<Option<directory_publisher::DirectoryPublisherHandle>> =
     std::sync::RwLock::new(None);
 
-/// Initialize (or replace in tests) the daemon's single shared [`resource_broker::NodeResourceBroker`].
+/// Initialize (or replace in tests) the daemon's single shared [`resource_broker::NodeResourceBroker`],
+/// scanning existing recording directories on disk to initialize retained disk usage accurately (`Board A F4`).
 pub fn init_resource_broker(
     envelope: meshharbor_node_core::session::NodeSessionResourceEnvelope,
-    state_dir: Option<std::path::PathBuf>,
+    state_dir_override: Option<std::path::PathBuf>,
 ) -> Result<std::sync::Arc<resource_broker::NodeResourceBroker>, String> {
+    let rec_scan_root = state_dir_override
+        .as_deref()
+        .map(recordings_dir_for);
     let broker = std::sync::Arc::new(resource_broker::NodeResourceBroker::open(
-        envelope, state_dir,
+        envelope,
+        state_dir_override,
     )?);
+    if let Some(root) = rec_scan_root
+        && root.is_dir()
+    {
+        let _ = broker.scan_existing_recordings_dir(&root);
+    }
     *NODE_RESOURCE_BROKER
         .write()
         .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::clone(&broker));
@@ -223,7 +235,8 @@ pub fn init_resource_broker(
 }
 
 /// Access the daemon's shared [`resource_broker::NodeResourceBroker`] (initializing a
-/// default envelope honoring `MESHHARBORD_LOCAL_RECORDING_BLOB_BUDGET_BYTES` if not yet initialized).
+/// default envelope honoring `MESHHARBORD_LOCAL_RECORDING_BLOB_BUDGET_BYTES` and scanning
+/// existing recordings on disk if not yet initialized).
 pub fn resource_broker() -> std::sync::Arc<resource_broker::NodeResourceBroker> {
     if let Some(existing) = NODE_RESOURCE_BROKER
         .read()
@@ -242,6 +255,13 @@ pub fn resource_broker() -> std::sync::Arc<resource_broker::NodeResourceBroker> 
         resource_broker::NodeResourceBroker::open(env, None)
             .expect("in-memory default NodeResourceBroker"),
     );
+    #[cfg(feature = "ssh-server")]
+    {
+        let rec_root = recordings_dir_for(&state_dir());
+        if rec_root.is_dir() {
+            let _ = created.scan_existing_recordings_dir(&rec_root);
+        }
+    }
     let mut w = NODE_RESOURCE_BROKER
         .write()
         .unwrap_or_else(|e| e.into_inner());
@@ -461,7 +481,8 @@ pub async fn connect_live_session_ipc(
 }
 
 /// Forward a structured [`SessionControlRequest`] directly to the live target `ssh-pty-host`
-/// [`SessionArbiter`] over local IPC (`P1 #1`, `P1 #3`, Board C #4).
+/// [`SessionArbiter`] over local IPC, reserving request payload bytes through the shared
+/// [`NodeResourceBroker`] (`Board A F4`).
 #[cfg(feature = "ssh-server")]
 pub async fn send_session_control(
     session_key: meshharbor_node_core::session::SessionKey,
@@ -480,6 +501,13 @@ pub async fn send_session_control(
     };
     let body = serde_json::to_vec(&ipc_req)
         .map_err(|e| format!("encode session control ipc request: {e}"))?;
+    let broker = resource_broker();
+    let _req_guard = match broker.try_reserve_request_guard(session_key.session_id, body.len() as u64)
+    {
+        Ok(g) => Some(g),
+        Err(resource_broker::ResourceAdmissionError::SessionNotRegistered(_)) => None,
+        Err(e) => return Err(format!("control request rejected by resource broker: {e}")),
+    };
     write_raw_frame(
         &mut stream,
         crate::ssh_pty_host::IPC_SESSION_CONTROL_REQ,
@@ -508,19 +536,110 @@ pub async fn send_session_control(
     }
 }
 
+/// Authoritative result of committing a claimed handoff directly on `ssh-pty-host` (`Board A F2`).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone)]
+pub enum SessionHandoffCommitResult {
+    Committed {
+        lease: meshharbor_node_core::session::WriterLease,
+        confirmed_input_offset: u64,
+    },
+    QuiescencePending {
+        writer_gen: u64,
+        binding_gen: u64,
+        blocked_since_ms: u64,
+    },
+}
+
+/// Query the target `ssh-pty-host`'s authoritative per-`handoff_id` outcome (`Board A F2`).
+#[cfg(feature = "ssh-server")]
+pub async fn query_session_handoff_outcome(
+    session_key: meshharbor_node_core::session::SessionKey,
+    handoff_id: uuid::Uuid,
+) -> Result<crate::ssh_pty_host::arbiter::HostHandoffOutcome, String> {
+    let (_entry, mut stream) =
+        connect_live_session_ipc(session_key.session_id, session_key.host_incarnation).await?;
+    let ipc_req = crate::ssh_pty_host::SessionHandoffQueryIpcRequest { handoff_id };
+    let body = serde_json::to_vec(&ipc_req)
+        .map_err(|e| format!("encode handoff query ipc request: {e}"))?;
+    write_raw_frame(
+        &mut stream,
+        crate::ssh_pty_host::IPC_SESSION_HANDOFF_QUERY,
+        &body,
+    )
+    .await
+    .map_err(|e| format!("write handoff query ipc request: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for ssh-pty-host handoff query reply".into());
+        }
+        match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
+            Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_HANDOFF_QUERY_RESP, resp_body)))) => {
+                let resp: crate::ssh_pty_host::SessionHandoffQueryIpcResponse =
+                    serde_json::from_slice(&resp_body)
+                        .map_err(|e| format!("decode handoff query ipc response: {e}"))?;
+                return Ok(resp.outcome);
+            }
+            Ok(Ok(Some(_))) => continue,
+            Ok(Ok(None)) => return Err("ssh-pty-host closed IPC before handoff query reply".into()),
+            Ok(Err(e)) => return Err(format!("read ssh-pty-host handoff query reply: {e}")),
+            Err(_) => return Err("timed out waiting for ssh-pty-host handoff query reply".into()),
+        }
+    }
+}
+
+/// Persist an authoritative [`NotifyPolicy`] update on the live target `ssh-pty-host` (`Board C P2 #4`).
+#[cfg(feature = "ssh-server")]
+pub async fn update_session_notify_policy(
+    session_key: meshharbor_node_core::session::SessionKey,
+    policy: meshharbor_node_core::session::NotifyPolicy,
+) -> Result<(), String> {
+    let (_entry, mut stream) =
+        connect_live_session_ipc(session_key.session_id, session_key.host_incarnation).await?;
+    let ipc_req = crate::ssh_pty_host::SessionNotifyPolicyIpcRequest { policy };
+    let body = serde_json::to_vec(&ipc_req)
+        .map_err(|e| format!("encode notify policy ipc request: {e}"))?;
+    write_raw_frame(
+        &mut stream,
+        crate::ssh_pty_host::IPC_SESSION_NOTIFY_POLICY,
+        &body,
+    )
+    .await
+    .map_err(|e| format!("write notify policy ipc request: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for ssh-pty-host notify policy reply".into());
+        }
+        match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
+            Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP, _)))) => return Ok(()),
+            Ok(Ok(Some(_))) => continue,
+            Ok(Ok(None)) => return Err("ssh-pty-host closed IPC before notify policy reply".into()),
+            Ok(Err(e)) => return Err(format!("read ssh-pty-host notify policy reply: {e}")),
+            Err(_) => return Err("timed out waiting for ssh-pty-host notify policy reply".into()),
+        }
+    }
+}
+
 /// Commit a claimed native-terminal handoff directly on the live target `ssh-pty-host`
-/// [`SessionArbiter`], returning the host's authoritative [`WriterLease`] (`P1 #3`).
+/// [`SessionArbiter`], carrying stable `handoff_id`, handling `QuiescencePending`, and
+/// reconciling any lost reply via [`query_session_handoff_outcome`] (`Board A F2`).
 #[cfg(feature = "ssh-server")]
 pub async fn commit_session_handoff(
+    handoff_id: uuid::Uuid,
     session_key: meshharbor_node_core::session::SessionKey,
     expected_writer_gen: u64,
     recipient_binding_id: uuid::Uuid,
     recipient_principal_id: String,
     recipient_device_label: Option<String>,
-) -> Result<meshharbor_node_core::session::WriterLease, String> {
+) -> Result<SessionHandoffCommitResult, String> {
     let (_entry, mut stream) =
         connect_live_session_ipc(session_key.session_id, session_key.host_incarnation).await?;
     let ipc_req = crate::ssh_pty_host::SessionHandoffCommitIpcRequest {
+        handoff_id: Some(handoff_id),
         expected_writer_gen,
         recipient_binding_id,
         recipient_principal_id,
@@ -529,6 +648,13 @@ pub async fn commit_session_handoff(
     };
     let body = serde_json::to_vec(&ipc_req)
         .map_err(|e| format!("encode handoff commit ipc request: {e}"))?;
+    let broker = resource_broker();
+    let _req_guard = match broker.try_reserve_request_guard(session_key.session_id, body.len() as u64)
+    {
+        Ok(g) => Some(g),
+        Err(resource_broker::ResourceAdmissionError::SessionNotRegistered(_)) => None,
+        Err(e) => return Err(format!("handoff commit rejected by resource broker: {e}")),
+    };
     write_raw_frame(
         &mut stream,
         crate::ssh_pty_host::IPC_SESSION_HANDOFF_COMMIT,
@@ -537,27 +663,78 @@ pub async fn commit_session_handoff(
     .await
     .map_err(|e| format!("write handoff commit ipc request: {e}"))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-    loop {
+    let reply_res: Result<crate::ssh_pty_host::SessionControlIpcResponse, String> = loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
-            return Err("timed out waiting for ssh-pty-host handoff commit reply".into());
+            break Err("timed out waiting for ssh-pty-host handoff commit reply".into());
         }
         match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
             Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP, resp_body)))) => {
-                let resp: crate::ssh_pty_host::SessionControlIpcResponse =
-                    serde_json::from_slice(&resp_body)
-                        .map_err(|e| format!("decode handoff commit ipc response: {e}"))?;
-                return match resp.outcome {
-                    meshharbor_node_core::session::ControlOutcome::HandoffCommitted { lease } => {
-                        Ok(lease)
-                    }
-                    other => Err(format!("target ssh-pty-host rejected handoff commit: {other:?}")),
-                };
+                break serde_json::from_slice::<crate::ssh_pty_host::SessionControlIpcResponse>(
+                    &resp_body,
+                )
+                .map_err(|e| format!("decode handoff commit ipc response: {e}"));
             }
             Ok(Ok(Some(_))) => continue,
-            Ok(Ok(None)) => return Err("ssh-pty-host closed IPC before handoff commit reply".into()),
-            Ok(Err(e)) => return Err(format!("read ssh-pty-host handoff commit reply: {e}")),
-            Err(_) => return Err("timed out waiting for ssh-pty-host handoff commit reply".into()),
+            Ok(Ok(None)) => {
+                break Err("ssh-pty-host closed IPC before handoff commit reply".into());
+            }
+            Ok(Err(e)) => break Err(format!("read ssh-pty-host handoff commit reply: {e}")),
+            Err(_) => break Err("timed out waiting for ssh-pty-host handoff commit reply".into()),
+        }
+    };
+
+    match reply_res {
+        Ok(resp) => match resp.outcome {
+            meshharbor_node_core::session::ControlOutcome::HandoffCommitted { lease } => {
+                Ok(SessionHandoffCommitResult::Committed {
+                    lease,
+                    confirmed_input_offset: resp.confirmed_input_offset,
+                })
+            }
+            meshharbor_node_core::session::ControlOutcome::QuiescencePending {
+                writer_gen,
+                binding_gen,
+                blocked_since_ms,
+            } => Ok(SessionHandoffCommitResult::QuiescencePending {
+                writer_gen,
+                binding_gen,
+                blocked_since_ms,
+            }),
+            other => Err(format!("target ssh-pty-host rejected handoff commit: {other:?}")),
+        },
+        Err(orig_err) => {
+            // Reconcile lost host reply authoritatively before reporting failure (`Board A F2`)!
+            if let Ok(reconciled) = query_session_handoff_outcome(session_key, handoff_id).await {
+                match reconciled {
+                    crate::ssh_pty_host::arbiter::HostHandoffOutcome::Committed {
+                        lease,
+                        confirmed_input_offset,
+                    } => {
+                        return Ok(SessionHandoffCommitResult::Committed {
+                            lease,
+                            confirmed_input_offset,
+                        });
+                    }
+                    crate::ssh_pty_host::arbiter::HostHandoffOutcome::PendingQuiescence {
+                        writer_gen,
+                        binding_gen,
+                        blocked_since_ms,
+                        ..
+                    } => {
+                        return Ok(SessionHandoffCommitResult::QuiescencePending {
+                            writer_gen,
+                            binding_gen,
+                            blocked_since_ms,
+                        });
+                    }
+                    crate::ssh_pty_host::arbiter::HostHandoffOutcome::Rejected { reason } => {
+                        return Err(format!("target ssh-pty-host rejected handoff: {reason}"));
+                    }
+                    crate::ssh_pty_host::arbiter::HostHandoffOutcome::Unknown => {}
+                }
+            }
+            Err(orig_err)
         }
     }
 }
@@ -1727,7 +1904,18 @@ async fn spawn_session_inner(
         session_uuid: Some(session_uuid),
     };
 
-    let recording_budget = broker.envelope().local_recording_blob_budget_bytes;
+    // Pre-reserve this host's bounded slice from the SHARED node-wide recording budget
+    // BEFORE spawning so concurrent hosts can NEVER collectively exceed node budget (`Board A F4`).
+    let recording_budget = if v2_opts.record_opt_out {
+        0
+    } else {
+        broker
+            .allocate_recording_budget_for_session(
+                session_uuid,
+                crate::mhrec::DEFAULT_SESSION_RECORDING_CAP_BYTES,
+            )
+            .unwrap_or(0)
+    };
     let recording_dir = if v2_opts.record_opt_out || recording_budget == 0 {
         None
     } else {
@@ -2062,24 +2250,9 @@ async fn spawn_session_inner(
             slot_guard.launched = None;
             g.pending_spawns.remove(&sid);
             g.sessions.insert(sid, entry.clone());
-            // Publish Started(sid) and notify waiters atomically under the
-            // SAME lock that commits `entry` into `g.sessions` so no retry can
-            // wake up and observe `UnknownSession`.
-            let open_done = open_guard.in_flight.take().map(|(key, done)| {
-                g.open_requests.insert(
-                    key,
-                    OpenRequestRecord::Started {
-                        sid,
-                        request_digest: Some(canonical_digest),
-                        recorded_ms: now_unix_ms(),
-                    },
-                );
-                done
-            });
+            // Keep `open_guard.in_flight` as `InFlight` across durable `wal.commit_opened`
+            // so NO concurrent retry can observe `Started` before durability is established (`Board A F8`)!
             drop(g);
-            if let Some(done) = open_done {
-                let _ = done.send(true);
-            }
             if let Some((_, f, d)) = taken {
                 f.store(true, std::sync::atomic::Ordering::Release);
                 d.notify_waiters();
@@ -2174,7 +2347,7 @@ async fn spawn_session_inner(
         }
         return Err(revoke_err);
     }
-    // Commit durable WAL record BEFORE returning success; propagate persistence errors (`P1 #9`)!
+    // Commit durable WAL record STRICTLY BEFORE publishing `Started` or waking waiters (`Board A F8`)!
     if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id)
         && let Err(e) = wal.commit_opened(
             &entry.descriptor.principal,
@@ -2184,10 +2357,46 @@ async fn spawn_session_inner(
             now_unix_ms(),
         )
     {
-        let _ = terminate_entry(&entry, TerminateReason::Revoked).await;
-        return Err(RefuseReason::Internal {
+        let wal_err = RefuseReason::Internal {
             detail: format!("commit open-session WAL failed: {e}"),
-        });
+        };
+        let _ = terminate_entry(&entry, TerminateReason::Revoked).await;
+        let open_done = {
+            let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+            g.sessions.remove(&sid);
+            open_guard.in_flight.take().map(|(key, done)| {
+                g.open_requests.insert(
+                    key,
+                    OpenRequestRecord::Failed {
+                        reason: wal_err.clone(),
+                        recorded_ms: now_unix_ms(),
+                    },
+                );
+                done
+            })
+        };
+        if let Some(done) = open_done {
+            let _ = done.send(true);
+        }
+        return Err(wal_err);
+    }
+    // Durable WAL commit succeeded: NOW publish `Started` and wake concurrent retry waiters!
+    let open_done = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        open_guard.in_flight.take().map(|(key, done)| {
+            g.open_requests.insert(
+                key,
+                OpenRequestRecord::Started {
+                    sid,
+                    request_digest: Some(canonical_digest),
+                    recorded_ms: now_unix_ms(),
+                },
+            );
+            done
+        })
+    };
+    if let Some(done) = open_done {
+        let _ = done.send(true);
     }
     // Session is now live and durably committed; retain its broker reservation until exit/termination.
     broker_guard.session_uuid = None;
@@ -3028,7 +3237,10 @@ pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::Exi
         }
     };
     let session_uuid = uuid::Uuid::from_bytes(sid.0);
-    resource_broker().release_session(session_uuid);
+    let rec_bytes = resource_broker::directory_tree_disk_bytes(
+        &recordings_dir_for(&state_dir()).join(session_uuid.to_string()),
+    );
+    resource_broker().release_session_retaining_recording(session_uuid, rec_bytes);
     if let (Some(inc), Some(pub_h), Ok(handle)) = (
         host_incarnation,
         directory_publisher(),
@@ -3074,7 +3286,10 @@ fn remove_live_entry_with_reason(entry: &SessionEntry, fallback: RefuseReason) -
     };
     if removed {
         let session_uuid = uuid::Uuid::from_bytes(entry.sid.0);
-        resource_broker().release_session(session_uuid);
+        let rec_bytes = resource_broker::directory_tree_disk_bytes(
+            &recordings_dir_for(&state_dir()).join(session_uuid.to_string()),
+        );
+        resource_broker().release_session_retaining_recording(session_uuid, rec_bytes);
         if let (Some(pub_h), Ok(handle)) =
             (directory_publisher(), tokio::runtime::Handle::try_current())
         {
@@ -3367,10 +3582,48 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                             disk_bytes,
                                             ..
                                         } => {
-                                            let _ = resource_broker()
+                                            if let Err(err) = resource_broker()
                                                 .set_session_recording_disk_bytes(
                                                     session_id, disk_bytes,
+                                                )
+                                            {
+                                                warn!(
+                                                    %err,
+                                                    %session_id,
+                                                    "ssh-persist: recording disk budget exceeded; pausing host recorder"
                                                 );
+                                                if let Ok(qbody) = serde_json::to_vec(
+                                                    &crate::ssh_pty_host::SessionRecordingQuotaIpcRequest {
+                                                        budget_bytes: 0,
+                                                    },
+                                                ) {
+                                                    let _ = write_raw_frame(
+                                                        &mut wr,
+                                                        crate::ssh_pty_host::IPC_SESSION_RECORDING_QUOTA,
+                                                        &qbody,
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                        }
+                                        crate::ssh_pty_host::SessionHostEventPush::QuiescencePromoted {
+                                            lease,
+                                            is_handoff_commit,
+                                            handoff_id,
+                                            confirmed_input_offset,
+                                        } => {
+                                            if is_handoff_commit
+                                                && let Some(hid) = handoff_id
+                                                && let Some(hub) = crate::local_http_api::primary_hub()
+                                            {
+                                                let _ = hub.handoff.apply_reconciled_host_outcome(
+                                                    hid,
+                                                    now_unix_ms(),
+                                                    Some(lease.writer_gen),
+                                                    None,
+                                                );
+                                                let _ = confirmed_input_offset;
+                                            }
                                         }
                                         crate::ssh_pty_host::SessionHostEventPush::Exited {
                                             session_id,
@@ -3379,7 +3632,14 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                             exited_at_unix_ms,
                                             ..
                                         } => {
-                                            resource_broker().release_session(session_id);
+                                            let rec_bytes =
+                                                resource_broker::directory_tree_disk_bytes(
+                                                    &recordings_dir_for(&state_dir())
+                                                        .join(session_id.to_string()),
+                                                );
+                                            resource_broker().release_session_retaining_recording(
+                                                session_id, rec_bytes,
+                                            );
                                             if let Some(pub_h) = directory_publisher() {
                                                 pub_h
                                                     .emit_session_exited(
@@ -3933,6 +4193,7 @@ where
         .collect();
     let broker = resource_broker();
     let _reconcile_report = broker.reconcile_adopted_sessions(&adopted_uuids);
+    let _ = broker.scan_existing_recordings_dir(&recordings_dir_for(&base_dir));
     let default_vt = broker.envelope().max_vt_memory_per_session.min(512 * 1024) as u64;
     let default_sb = (DEFAULT_RING_BYTES as u64).min(broker.envelope().aggregate_scrollback_bytes);
     for session_uuid in &adopted_uuids {
