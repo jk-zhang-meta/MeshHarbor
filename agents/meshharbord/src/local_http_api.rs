@@ -156,13 +156,14 @@ impl LocalServicesHub {
     }
 
     /// Ensure the single bounded background retry task draining
-    /// `HandoffManager::pending_handoff_cancellations` is running (`Board A F7`).
+    /// `HandoffManager::pending_handoff_cancellations` is running (`Board A F2`, `F7`, `Board C #1`).
     #[cfg(feature = "ssh-server")]
     pub fn ensure_handoff_cancellation_retry_worker(&self) {
         if let Ok(rt) = tokio::runtime::Handle::try_current()
             && self.handoff.claim_cancellation_worker_slot()
         {
             let handoff = Arc::clone(&self.handoff);
+            let session_stream = Arc::clone(&self.session_stream);
             let notify = handoff.cancel_notifier();
             rt.spawn(async move {
                 let mut backoff_ms: u64 = 250;
@@ -172,14 +173,72 @@ impl LocalServicesHub {
                         notify.notified().await;
                         continue;
                     }
+                    let handoff_c = Arc::clone(&handoff);
+                    let stream_c = Arc::clone(&session_stream);
                     let (_confirmed, remaining) = handoff
-                        .drain_pending_cancellations_with(|item| async move {
-                            crate::ssh_persist::cancel_session_handoff_or_confirm_exited(
-                                item.session_key,
-                                item.handoff_id,
-                                item.reason,
-                            )
-                            .await
+                        .drain_pending_cancellations_with(|item| {
+                            let handoff_i = Arc::clone(&handoff_c);
+                            let stream_i = Arc::clone(&stream_c);
+                            async move {
+                                use crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome;
+                                match crate::ssh_persist::cancel_session_handoff_authoritative(
+                                    item.session_key,
+                                    item.handoff_id,
+                                    item.reason.clone(),
+                                    item.revoke_if_committed,
+                                )
+                                .await?
+                                {
+                                    HostHandoffCancelOutcome::Cancelled
+                                    | HostHandoffCancelOutcome::SessionExited { .. } => {
+                                        let now = handoff_now_unix_ms();
+                                        let _ = handoff_i.confirm_aborted_from_host_cancellation(
+                                            item.handoff_id,
+                                            item.reason,
+                                            now,
+                                        );
+                                        stream_i.remove_prepared_handoff_binding(item.handoff_id);
+                                        Ok(true)
+                                    }
+                                    HostHandoffCancelOutcome::AlreadyCommitted {
+                                        lease,
+                                        confirmed_input_offset,
+                                    } => {
+                                        let now = handoff_now_unix_ms();
+                                        let active_auth = handoff_i.current_auth();
+                                        stream_i.remove_prepared_handoff_binding(item.handoff_id);
+                                        if item.revoke_if_committed
+                                            || !stream_i.record_local_writer_lease_if_epoch(
+                                                active_auth.account_epoch,
+                                                item.session_key.session_id,
+                                                item.session_key.host_incarnation,
+                                                lease.clone(),
+                                            )
+                                        {
+                                            rollback_writer_lease_on_host(
+                                                item.session_key,
+                                                &lease,
+                                                &active_auth.principal_id,
+                                            )
+                                            .await;
+                                        } else {
+                                            let wg = lease.writer_gen;
+                                            handoff_i.record_committed_lease(
+                                                item.handoff_id,
+                                                lease,
+                                                confirmed_input_offset,
+                                            );
+                                            let _ = handoff_i.apply_reconciled_host_outcome(
+                                                item.handoff_id,
+                                                now,
+                                                Some(wg),
+                                                None,
+                                            );
+                                        }
+                                        Ok(true)
+                                    }
+                                }
+                            }
                         })
                         .await;
                     if remaining == 0 {
@@ -430,11 +489,57 @@ struct LocalSessionOpenRequest {
     #[serde(default)]
     account_epoch: Option<u64>,
     #[serde(default)]
+    grant_prepare_id: Option<Uuid>,
+    #[serde(default)]
+    grant_expires_at_ms: Option<u64>,
+    #[serde(default)]
     grant_id: Option<String>,
     #[serde(default)]
     grant_sig_b64: Option<String>,
     #[serde(default)]
     grant_nonce: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PrepareRemoteGrantApiRequest {
+    #[serde(default)]
+    principal_id: Option<String>,
+    #[serde(default)]
+    account_epoch: Option<u64>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BindRemoteGrantApiRequest {
+    prepare_id: Uuid,
+    target_agent_id: String,
+    grant_id: String,
+    expires_at_ms: u64,
+    #[serde(default)]
+    principal_id: Option<String>,
+    #[serde(default)]
+    account_epoch: Option<u64>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+}
+
+fn map_remote_grant_err(code: &'static str, detail: String) -> (StatusCode, serde_json::Value) {
+    let status = match code {
+        "account_epoch_changed" => StatusCode::CONFLICT,
+        "remote_grant_prepare_not_found" => StatusCode::NOT_FOUND,
+        "remote_grant_invalid" | "remote_grant_expired" => StatusCode::BAD_REQUEST,
+        "internal_error" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::FORBIDDEN,
+    };
+    (
+        status,
+        serde_json::json!({
+            "ok": false,
+            "code": code,
+            "error": detail,
+        }),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -485,6 +590,10 @@ struct LocalSessionControlRequest {
     notify_on_nonzero: Option<bool>,
     #[serde(default)]
     notify_disabled: Option<bool>,
+    #[serde(default)]
+    grant_prepare_id: Option<Uuid>,
+    #[serde(default)]
+    grant_expires_at_ms: Option<u64>,
     #[serde(default)]
     grant_id: Option<String>,
     #[serde(default)]
@@ -1339,6 +1448,82 @@ pub async fn dispatch_local_api(
         };
     }
 
+    // Signed-in-account remote session grant `prepare` + `bind` endpoints (`Board A N4`)
+    if method == Method::POST && path == "/api/local/session/remote-grant/prepare" {
+        let req: PrepareRemoteGrantApiRequest = if body.is_empty() {
+            PrepareRemoteGrantApiRequest::default()
+        } else {
+            match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "error": format!("invalid remote-grant prepare payload: {e}") }),
+                    );
+                }
+            }
+        };
+        let caller = match verify_local_session_caller(hub, req.principal_id, req.account_epoch) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        let now = req.now_ms.unwrap_or_else(handoff_now_unix_ms);
+        return match hub.session_stream.prepare_outbound_session_grant(
+            caller.account_epoch,
+            &caller.principal_id,
+            now,
+        ) {
+            Ok((prepare_id, public_key)) => (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "prepare_id": prepare_id,
+                    "public_key": public_key,
+                    "account_epoch": caller.account_epoch,
+                    "principal_id": caller.principal_id,
+                }),
+            ),
+            Err((code, detail)) => map_remote_grant_err(code, detail),
+        };
+    }
+    if method == Method::POST && path == "/api/local/session/remote-grant/bind" {
+        let req: BindRemoteGrantApiRequest = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": format!("invalid remote-grant bind payload: {e}") }),
+                );
+            }
+        };
+        let caller = match verify_local_session_caller(hub, req.principal_id, req.account_epoch) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        let now = req.now_ms.unwrap_or_else(handoff_now_unix_ms);
+        return match hub.session_stream.bind_prepared_outbound_session_grant(
+            caller.account_epoch,
+            &caller.principal_id,
+            req.prepare_id,
+            &req.target_agent_id,
+            &req.grant_id,
+            req.expires_at_ms,
+            now,
+        ) {
+            Ok(()) => (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "target_agent_id": req.target_agent_id.trim(),
+                    "grant_id": req.grant_id.trim(),
+                    "account_epoch": caller.account_epoch,
+                    "principal_id": caller.principal_id,
+                }),
+            ),
+            Err((code, detail)) => map_remote_grant_err(code, detail),
+        };
+    }
+
     // Local session open & control endpoints (`/api/local/session/open`, `/api/local/session/control`)
     if method == Method::POST && path == "/api/local/session/open" {
         return handle_local_session_open(hub, body).await;
@@ -1628,17 +1813,196 @@ pub async fn dispatch_local_api(
                     }
                 };
                 let caller = resolve_handoff_caller(hub, req.principal_id, req.account_epoch);
+                let captured_epoch = caller.account_epoch;
                 let now = req.now_ms.unwrap_or_else(handoff_now_unix_ms);
-                return match hub.handoff.abort_handoff(handoff_id, &caller, req.reason, now) {
-                    Ok(tx) => (
+
+                // Validate caller & inspect state BEFORE mutating local state to `Aborted`
+                // so `/abort` NEVER claims `host_cancelled: true` without host confirmation
+                // (`Board A F2`, `Board C #1`)!
+                let inspected = match hub.handoff.inspect_for_abort(handoff_id, &caller, now) {
+                    Ok(tx) => tx,
+                    Err(e) => return map_handoff_err(e),
+                };
+
+                if matches!(
+                    inspected.state,
+                    meshharbor_node_core::session::HandoffState::Committed { .. }
+                ) {
+                    let mut resp_json = serde_json::json!({
+                        "ok": true,
+                        "host_cancelled": false,
+                        "cancellation_pending": false,
+                        "pending_reconciliation": false,
+                        "transaction": inspected,
+                    });
+                    if let Some((lease, confirmed_input_offset)) =
+                        hub.handoff.committed_lease(handoff_id)
+                    {
+                        resp_json["lease"] = serde_json::json!({
+                            "writer_gen": lease.writer_gen,
+                            "binding_gen": lease.binding_gen,
+                            "binding_id": lease.binding_id,
+                            "confirmed_input_offset": confirmed_input_offset,
+                        });
+                    }
+                    return (StatusCode::OK, resp_json);
+                }
+
+                if matches!(
+                    inspected.state,
+                    meshharbor_node_core::session::HandoffState::Aborted { .. }
+                        | meshharbor_node_core::session::HandoffState::Expired
+                ) && !hub.handoff.is_cancellation_pending(handoff_id)
+                {
+                    return (
                         StatusCode::OK,
                         serde_json::json!({
                             "ok": true,
-                            "transaction": tx,
+                            "host_cancelled": true,
+                            "cancellation_pending": false,
+                            "pending_reconciliation": false,
+                            "transaction": inspected,
                         }),
-                    ),
-                    Err(e) => map_handoff_err(e),
-                };
+                    );
+                }
+
+                #[cfg(feature = "ssh-server")]
+                {
+                    use crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome;
+                    let skey = inspected.session_key;
+                    match crate::ssh_persist::cancel_session_handoff_authoritative(
+                        skey,
+                        handoff_id,
+                        req.reason.clone(),
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(HostHandoffCancelOutcome::Cancelled)
+                        | Ok(HostHandoffCancelOutcome::SessionExited { .. }) => {
+                            hub.handoff.mark_cancellation_confirmed(handoff_id);
+                            hub.session_stream
+                                .remove_prepared_handoff_binding(handoff_id);
+                            return match hub
+                                .handoff
+                                .abort_handoff(handoff_id, &caller, req.reason, now)
+                            {
+                                Ok(tx) => (
+                                    StatusCode::OK,
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "host_cancelled": true,
+                                        "cancellation_pending": false,
+                                        "pending_reconciliation": false,
+                                        "transaction": tx,
+                                    }),
+                                ),
+                                Err(e) => map_handoff_err(e),
+                            };
+                        }
+                        Ok(HostHandoffCancelOutcome::AlreadyCommitted {
+                            lease,
+                            confirmed_input_offset,
+                        }) => {
+                            hub.handoff.mark_cancellation_confirmed(handoff_id);
+                            hub.session_stream
+                                .remove_prepared_handoff_binding(handoff_id);
+                            if !hub.session_stream.record_local_writer_lease_if_epoch(
+                                captured_epoch,
+                                skey.session_id,
+                                skey.host_incarnation,
+                                lease.clone(),
+                            ) {
+                                rollback_writer_lease_on_host(
+                                    skey,
+                                    &lease,
+                                    &caller.principal_id,
+                                )
+                                .await;
+                                return (
+                                    StatusCode::CONFLICT,
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "code": "account_epoch_changed",
+                                        "error": "account epoch changed while handoff abort discovered host commit",
+                                    }),
+                                );
+                            }
+                            let wg = lease.writer_gen;
+                            let lease_json = serde_json::json!({
+                                "writer_gen": lease.writer_gen,
+                                "binding_gen": lease.binding_gen,
+                                "binding_id": lease.binding_id,
+                                "confirmed_input_offset": confirmed_input_offset,
+                            });
+                            hub.handoff.record_committed_lease(
+                                handoff_id,
+                                lease,
+                                confirmed_input_offset,
+                            );
+                            let committed_tx = hub
+                                .handoff
+                                .apply_reconciled_host_outcome(handoff_id, now, Some(wg), None)
+                                .unwrap_or(inspected);
+                            return (
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "ok": true,
+                                    "host_cancelled": false,
+                                    "cancellation_pending": false,
+                                    "pending_reconciliation": false,
+                                    "transaction": committed_tx,
+                                    "lease": lease_json,
+                                }),
+                            );
+                        }
+                        Err(err_detail) => {
+                            // Host IPC failed or timed out: enqueue durable cancellation retry,
+                            // preserve pending reconciliation, do NOT mutate to `Aborted`, and
+                            // return `202 Accepted` with `host_cancelled: false, cancellation_pending: true`!
+                            hub.handoff.enqueue_pending_cancellation_with_mode(
+                                handoff_id,
+                                skey,
+                                req.reason,
+                                false,
+                                now,
+                            );
+                            hub.ensure_handoff_cancellation_retry_worker();
+                            let latest_tx = hub
+                                .handoff
+                                .query_status(handoff_id, &caller, now)
+                                .unwrap_or(inspected);
+                            return (
+                                StatusCode::ACCEPTED,
+                                serde_json::json!({
+                                    "ok": true,
+                                    "host_cancelled": false,
+                                    "cancellation_pending": true,
+                                    "pending_reconciliation": true,
+                                    "error": err_detail,
+                                    "transaction": latest_tx,
+                                }),
+                            );
+                        }
+                    }
+                }
+                #[cfg(not(feature = "ssh-server"))]
+                {
+                    let _ = captured_epoch;
+                    return match hub.handoff.abort_handoff(handoff_id, &caller, req.reason, now) {
+                        Ok(tx) => (
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "ok": true,
+                                "host_cancelled": true,
+                                "cancellation_pending": false,
+                                "pending_reconciliation": false,
+                                "transaction": tx,
+                            }),
+                        ),
+                        Err(e) => map_handoff_err(e),
+                    };
+                }
             }
         } else if !rest.contains('/') && method == Method::GET {
             let Ok(handoff_id) = Uuid::parse_str(rest) else {
@@ -1657,7 +2021,66 @@ pub async fn dispatch_local_api(
             #[cfg(feature = "ssh-server")]
             let captured_epoch = caller.account_epoch;
             #[cfg(feature = "ssh-server")]
-            if hub.handoff.needs_host_reconciliation(handoff_id)
+            if let Some(pending_cancel) = hub.handoff.pending_cancellation_for(handoff_id)
+                && hub.handoff.query_status(handoff_id, &caller, q_now).is_ok()
+            {
+                use crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome;
+                if let Ok(outcome) = crate::ssh_persist::cancel_session_handoff_authoritative(
+                    pending_cancel.session_key,
+                    handoff_id,
+                    pending_cancel.reason.clone(),
+                    pending_cancel.revoke_if_committed,
+                )
+                .await
+                {
+                    match outcome {
+                        HostHandoffCancelOutcome::Cancelled
+                        | HostHandoffCancelOutcome::SessionExited { .. } => {
+                            hub.handoff.confirm_aborted_from_host_cancellation(
+                                handoff_id,
+                                pending_cancel.reason,
+                                q_now,
+                            );
+                            hub.session_stream
+                                .remove_prepared_handoff_binding(handoff_id);
+                        }
+                        HostHandoffCancelOutcome::AlreadyCommitted {
+                            lease,
+                            confirmed_input_offset,
+                        } => {
+                            hub.handoff.mark_cancellation_confirmed(handoff_id);
+                            hub.session_stream
+                                .remove_prepared_handoff_binding(handoff_id);
+                            if !hub.session_stream.record_local_writer_lease_if_epoch(
+                                captured_epoch,
+                                pending_cancel.session_key.session_id,
+                                pending_cancel.session_key.host_incarnation,
+                                lease.clone(),
+                            ) {
+                                rollback_writer_lease_on_host(
+                                    pending_cancel.session_key,
+                                    &lease,
+                                    &caller.principal_id,
+                                )
+                                .await;
+                            } else {
+                                let wg = lease.writer_gen;
+                                hub.handoff.record_committed_lease(
+                                    handoff_id,
+                                    lease,
+                                    confirmed_input_offset,
+                                );
+                                hub.handoff.apply_reconciled_host_outcome(
+                                    handoff_id,
+                                    q_now,
+                                    Some(wg),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if hub.handoff.needs_host_reconciliation(handoff_id)
                 && let Ok(pending_tx) = hub.handoff.query_status(handoff_id, &caller, q_now)
             {
                 let skey = pending_tx.session_key;
@@ -1724,7 +2147,15 @@ pub async fn dispatch_local_api(
             return match hub.handoff.query_status(handoff_id, &caller, q_now) {
                 Ok(tx) => {
                     let quiescence_pending = hub.handoff.is_quiescence_pending(handoff_id).is_some();
-                    let pending_reconciliation = hub.handoff.needs_host_reconciliation(handoff_id);
+                    let cancellation_pending = hub.handoff.is_cancellation_pending(handoff_id);
+                    let pending_reconciliation =
+                        hub.handoff.needs_host_reconciliation(handoff_id) || cancellation_pending;
+                    let host_cancelled = !cancellation_pending
+                        && matches!(
+                            tx.state,
+                            meshharbor_node_core::session::HandoffState::Aborted { .. }
+                                | meshharbor_node_core::session::HandoffState::Expired
+                        );
                     let lease_json = hub.handoff.committed_lease(handoff_id).map(
                         |(lease, confirmed_input_offset)| {
                             serde_json::json!({
@@ -1738,6 +2169,8 @@ pub async fn dispatch_local_api(
                     let mut resp_json = serde_json::json!({
                         "ok": true,
                         "quiescence_pending": quiescence_pending,
+                        "cancellation_pending": cancellation_pending,
+                        "host_cancelled": host_cancelled,
                         "pending_reconciliation": pending_reconciliation,
                         "transaction": tx,
                     });
@@ -1846,6 +2279,51 @@ async fn handle_local_session_open_inner(
     )
 }
 
+/// Build the authoritative [`SessionDescriptor`] for `/api/local/session/open`,
+/// preserving real server-verified `org_id` (`peer_tenant_id.to_hex()`) and `grant_id`
+/// for remote-opened sessions so admin tenant/principal/grant revocation terminates them
+/// cleanly (`Board A R6-A2`).
+#[cfg(feature = "ssh-server")]
+pub(crate) fn build_session_descriptor_for_open(
+    sid: meshharbor_node_core::pty_resume::SessionId,
+    agent_id_str: String,
+    caller: &LocalCallerAuth,
+    remote_ctx: Option<&crate::ssh_persist::session_transport::RemoteQuicCallerContext>,
+    run_as: meshharbor_node_core::pty_resume::RunAsDescriptor,
+    now: u64,
+) -> meshharbor_node_core::pty_resume::SessionDescriptor {
+    let (descriptor_org_id, descriptor_grant_id) = match remote_ctx {
+        Some(rctx) => (
+            rctx.peer_tenant_id.to_hex(),
+            Some(rctx.grant_id.trim().to_string()).filter(|g| !g.is_empty()),
+        ),
+        None => ("local".to_string(), None),
+    };
+    meshharbor_node_core::pty_resume::SessionDescriptor {
+        sid,
+        org_id: descriptor_org_id,
+        agent_id: agent_id_str,
+        principal: caller.principal_id.clone(),
+        grant_id: descriptor_grant_id,
+        client_key_fp: format!("local-epoch-{}", caller.account_epoch),
+        host_key_fp: "local-daemon".to_string(),
+        run_as,
+        mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
+        cmd_digest: None,
+        created_ms: now,
+        deadline_ms: now.saturating_add(7 * 24 * 60 * 60 * 1000),
+        detach_ttl_ms: 7 * 24 * 60 * 60 * 1000,
+        orphan_ttl_ms: 10 * 60 * 1000,
+        two_factor_at_ms: None,
+        offline_iat_ms: None,
+        offline_exp_ms: None,
+        via_service: false,
+        key_list_auth: false,
+        policy_digest: "local-api".to_string(),
+        epoch: caller.account_epoch,
+    }
+}
+
 #[cfg(feature = "ssh-server")]
 async fn handle_local_session_open_inner(
     hub: &LocalServicesHub,
@@ -1854,7 +2332,7 @@ async fn handle_local_session_open_inner(
     remote_ctx: Option<&crate::ssh_persist::session_transport::RemoteQuicCallerContext>,
 ) -> (StatusCode, serde_json::Value) {
     use meshharbor_node_core::pty_resume::{
-        DEFAULT_RING_BYTES, RunAsDescriptor, SessionDescriptor, SessionId, SessionMode,
+        DEFAULT_RING_BYTES, RunAsDescriptor, SessionId, SessionMode,
         ipc::SpawnSpec, now_unix_ms,
     };
     use meshharbor_node_core::session::{NotifyPolicy, RecordingState};
@@ -1880,20 +2358,37 @@ async fn handle_local_session_open_inner(
     };
 
     // Remote target routing (`Board A F6`, `N4`, `Board C #1`): originating-account fencing
-    // was enforced above against THIS daemon's local epoch; strip local `account_epoch` and
-    // attach a cryptographically signed proof of a server-verified `SshGrant` over QUIC!
+    // was enforced above against THIS daemon's local epoch; require a signed-in-account bound
+    // grant for THIS EXACT `(account_epoch, target_agent_id, principal_id)` (NEVER falling back
+    // to enrolled device owner!) and attach a cryptographically signed proof over QUIC!
     if allow_remote_route
         && let Some(ref requested_aid) = req.agent_id
         && hub.session_stream.is_remote_target_agent(requested_aid)
     {
+        let target_aid = requested_aid.trim();
         let raw_json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
-        if !crate::ssh_persist::session_transport::has_active_primary_dialer() {
-            return crate::ssh_persist::session_transport::remote_session_open(
-                requested_aid.trim(),
-                raw_json,
-                crate::ssh_persist::local_stream::RemoteSessionGrantProof::default(),
-            )
-            .await;
+        if let Some(prep_id) = req.grant_prepare_id {
+            let (Some(gid), Some(exp_ms)) = (&req.grant_id, req.grant_expires_at_ms) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "ok": false,
+                        "code": "remote_grant_invalid",
+                        "error": "inline grant_prepare_id requires both grant_id and grant_expires_at_ms",
+                    }),
+                );
+            };
+            if let Err((code, detail)) = hub.session_stream.bind_prepared_outbound_session_grant(
+                caller.account_epoch,
+                &caller.principal_id,
+                prep_id,
+                target_aid,
+                gid,
+                exp_ms,
+                handoff_now_unix_ms(),
+            ) {
+                return map_remote_grant_err(code, detail);
+            }
         }
         let explicit_proof = match (req.grant_id, req.grant_sig_b64, req.grant_nonce) {
             (Some(grant_id), Some(grant_sig_b64), Some(grant_nonce)) => {
@@ -1905,27 +2400,18 @@ async fn handle_local_session_open_inner(
             }
             _ => None,
         };
-        let proof = match hub
-            .session_stream
-            .acquire_and_sign_remote_grant_proof(requested_aid.trim(), "open", explicit_proof)
-            .await
-        {
+        let proof = match hub.session_stream.acquire_and_sign_remote_grant_proof(
+            caller.account_epoch,
+            &caller.principal_id,
+            target_aid,
+            "open",
+            explicit_proof,
+        ) {
             Ok(p) => p,
-            Err(detail) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    serde_json::json!({
-                        "ok": false,
-                        "code": "remote_grant_authorization_failed",
-                        "error": detail,
-                    }),
-                );
-            }
+            Err((code, detail)) => return map_remote_grant_err(code, detail),
         };
         return crate::ssh_persist::session_transport::remote_session_open(
-            requested_aid.trim(),
-            raw_json,
-            proof,
+            target_aid, raw_json, proof,
         )
         .await;
     }
@@ -1964,29 +2450,14 @@ async fn handle_local_session_open_inner(
         None => RunAsDescriptor::Daemon,
     };
 
-    let descriptor = SessionDescriptor {
+    let descriptor = build_session_descriptor_for_open(
         sid,
-        org_id: "local".to_string(),
-        agent_id: agent_id_str.clone(),
-        principal: caller.principal_id.clone(),
-        grant_id: None,
-        client_key_fp: format!("local-epoch-{}", caller.account_epoch),
-        host_key_fp: "local-daemon".to_string(),
+        agent_id_str.clone(),
+        &caller,
+        remote_ctx,
         run_as,
-        mode: SessionMode::Pty,
-        cmd_digest: None,
-        created_ms: now,
-        deadline_ms: now.saturating_add(7 * 24 * 60 * 60 * 1000),
-        detach_ttl_ms: 7 * 24 * 60 * 60 * 1000,
-        orphan_ttl_ms: 10 * 60 * 1000,
-        two_factor_at_ms: None,
-        offline_iat_ms: None,
-        offline_exp_ms: None,
-        via_service: false,
-        key_list_auth: false,
-        policy_digest: "local-api".to_string(),
-        epoch: caller.account_epoch,
-    };
+        now,
+    );
     let spec = SpawnSpec {
         mode: SessionMode::Pty,
         command: req.command.clone(),
@@ -2289,17 +2760,34 @@ async fn handle_local_session_control_inner(
     };
 
     // Remote target routing (`Board A F6`, `N4`, `Board C #1`): originating-account fencing
-    // was enforced above against THIS daemon's local epoch; strip local `account_epoch` and
-    // attach a cryptographically signed proof of a server-verified `SshGrant` over QUIC!
+    // was enforced above against THIS daemon's local epoch; require a signed-in-account bound
+    // grant for THIS EXACT `(account_epoch, target_agent_id, principal_id)` (NEVER falling back
+    // to enrolled device owner!) and attach a cryptographically signed proof over QUIC!
     if allow_remote_route && hub.session_stream.is_remote_target_agent(&req.agent_id) {
+        let target_aid = req.agent_id.trim();
         let raw_json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
-        if !crate::ssh_persist::session_transport::has_active_primary_dialer() {
-            return crate::ssh_persist::session_transport::remote_session_control(
-                req.agent_id.trim(),
-                raw_json,
-                crate::ssh_persist::local_stream::RemoteSessionGrantProof::default(),
-            )
-            .await;
+        if let Some(prep_id) = req.grant_prepare_id {
+            let (Some(gid), Some(exp_ms)) = (&req.grant_id, req.grant_expires_at_ms) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "ok": false,
+                        "code": "remote_grant_invalid",
+                        "error": "inline grant_prepare_id requires both grant_id and grant_expires_at_ms",
+                    }),
+                );
+            };
+            if let Err((code, detail)) = hub.session_stream.bind_prepared_outbound_session_grant(
+                caller.account_epoch,
+                &caller.principal_id,
+                prep_id,
+                target_aid,
+                gid,
+                exp_ms,
+                handoff_now_unix_ms(),
+            ) {
+                return map_remote_grant_err(code, detail);
+            }
         }
         let explicit_proof = match (req.grant_id, req.grant_sig_b64, req.grant_nonce) {
             (Some(grant_id), Some(grant_sig_b64), Some(grant_nonce)) => {
@@ -2311,27 +2799,18 @@ async fn handle_local_session_control_inner(
             }
             _ => None,
         };
-        let proof = match hub
-            .session_stream
-            .acquire_and_sign_remote_grant_proof(req.agent_id.trim(), "control", explicit_proof)
-            .await
-        {
+        let proof = match hub.session_stream.acquire_and_sign_remote_grant_proof(
+            caller.account_epoch,
+            &caller.principal_id,
+            target_aid,
+            "control",
+            explicit_proof,
+        ) {
             Ok(p) => p,
-            Err(detail) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    serde_json::json!({
-                        "ok": false,
-                        "code": "remote_grant_authorization_failed",
-                        "error": detail,
-                    }),
-                );
-            }
+            Err((code, detail)) => return map_remote_grant_err(code, detail),
         };
         return crate::ssh_persist::session_transport::remote_session_control(
-            req.agent_id.trim(),
-            raw_json,
-            proof,
+            target_aid, raw_json, proof,
         )
         .await;
     }
@@ -4897,17 +5376,59 @@ mod tests {
     async fn remote_target_agent_open_and_control_fail_closed_502_never_spawn_locally() {
         let dir = tempfile::tempdir().unwrap();
         let hub = test_hub(dir.path());
+        let tenant_id = meshharbor_id::ObjectId::new().to_hex();
         let local_agent_id = meshharbor_id::ObjectId::new().to_hex();
         let remote_agent_id = meshharbor_id::ObjectId::new().to_hex();
+        hub.session_stream.set_local_tenant_id(Some(tenant_id));
         hub.session_stream
             .set_local_agent_id(Some(local_agent_id.clone()));
 
-        // Open targeting a DIFFERENT agent_id MUST NOT spawn locally; must fail closed 502!
+        // Without a signed-in-account bound grant, remote Open/Control MUST fail closed 403!
         let open_body = serde_json::to_vec(&serde_json::json!({
             "agent_id": remote_agent_id,
             "command": "echo should_never_run_locally",
         }))
         .unwrap();
+        let (st_no_grant, resp_no_grant) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/open",
+            None,
+            &open_body,
+        )
+        .await;
+        assert_eq!(st_no_grant, StatusCode::FORBIDDEN, "{resp_no_grant}");
+        assert_eq!(resp_no_grant["code"], "remote_session_grant_required");
+
+        // Prepare + bind a user-authenticated remote grant -> now dialer is absent so
+        // Open and Control MUST fail closed 502 `remote_target_unreachable` and NEVER spawn locally!
+        let (prep_st, prep_resp) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/remote-grant/prepare",
+            None,
+            b"{}",
+        )
+        .await;
+        assert_eq!(prep_st, StatusCode::OK, "{prep_resp}");
+        let prep_id = prep_resp["prepare_id"].as_str().unwrap().to_string();
+        let bind_body = serde_json::to_vec(&serde_json::json!({
+            "prepare_id": prep_id,
+            "target_agent_id": remote_agent_id,
+            "grant_id": "g-unreachable-test",
+            "expires_at_ms": handoff_now_unix_ms() + 120_000,
+        }))
+        .unwrap();
+        let (bind_st, bind_resp) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/remote-grant/bind",
+            None,
+            &bind_body,
+        )
+        .await;
+        assert_eq!(bind_st, StatusCode::OK, "{bind_resp}");
+
         let (st, resp) = dispatch_local_api(
             &hub,
             &Method::POST,
@@ -5806,5 +6327,818 @@ mod tests {
         drop(in_tx);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), watch_bridge).await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), attach_bridge).await;
+    }
+
+    #[cfg(all(unix, feature = "ssh-server"))]
+    #[tokio::test]
+    async fn daemon_handoff_abort_confirms_host_tombstone_handles_commit_race_and_retries_ipc_failure()
+    {
+        use crate::ssh_pty_host::arbiter::{CallerIdentity, SessionArbiter};
+        use crate::ssh_pty_host::{
+            IPC_SESSION_CONTROL_RESP, IPC_SESSION_HANDOFF_CANCEL, IPC_SESSION_HANDOFF_CANCEL_RESP,
+            IPC_SESSION_HANDOFF_COMMIT, IPC_SESSION_HANDOFF_QUERY, IPC_SESSION_HANDOFF_QUERY_RESP,
+            SessionControlIpcResponse, SessionHandoffCancelIpcRequest,
+            SessionHandoffCancelIpcResponse, SessionHandoffCommitIpcRequest,
+            SessionHandoffQueryIpcRequest, SessionHandoffQueryIpcResponse,
+        };
+        use meshharbor_node_core::pty_resume::frame::{read_raw_frame, write_raw_frame};
+        use meshharbor_node_core::pty_resume::ipc::{HostHelloFrame, HostState, IpcFrame};
+        use meshharbor_node_core::pty_resume::{
+            PersistStatus, RunAsDescriptor, SessionDescriptor, SessionId, SessionMode,
+        };
+        use meshharbor_node_core::session::{
+            ControlOutcome, InputFrame, SESSION_PROTOCOL_REVISION, SessionControlIntent,
+            SessionControlRequest,
+        };
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = test_hub(tmp.path());
+        let sock_path = tmp.path().join("arbiter-abort-e2e.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let agent_oid = meshharbor_id::ObjectId::new();
+        let sid_uuid = Uuid::new_v4();
+        let sid = SessionId(*sid_uuid.as_bytes());
+        let inc = Uuid::new_v4();
+        let skey = SessionKey {
+            agent_id: agent_oid,
+            session_id: sid_uuid,
+            host_incarnation: inc,
+        };
+        let desc = SessionDescriptor {
+            sid,
+            org_id: "local".into(),
+            agent_id: agent_oid.to_hex(),
+            principal: "local".into(),
+            grant_id: None,
+            client_key_fp: "fp".into(),
+            host_key_fp: "hfp".into(),
+            run_as: RunAsDescriptor::Daemon,
+            mode: SessionMode::Pty,
+            cmd_digest: None,
+            created_ms: 1,
+            deadline_ms: u64::MAX,
+            detach_ttl_ms: 60_000,
+            orphan_ttl_ms: 60_000,
+            two_factor_at_ms: None,
+            offline_iat_ms: None,
+            offline_exp_ms: None,
+            via_service: false,
+            key_list_auth: false,
+            policy_digest: "p".into(),
+            epoch: 1,
+        };
+        crate::ssh_persist::insert_test_session_entry_for_stream(
+            sid,
+            inc,
+            sock_path.to_string_lossy().into_owned(),
+            desc.clone(),
+        );
+
+        let arbiter = Arc::new(StdMutex::new(SessionArbiter::new(skey, 80, 24)));
+        let fail_ipc = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::new(AtomicBool::new(false));
+
+        // Live Unix-socket host driven directly by real `SessionArbiter`!
+        let arb_srv = Arc::clone(&arbiter);
+        let fail_srv = Arc::clone(&fail_ipc);
+        let stop_srv_c = Arc::clone(&stop_srv);
+        let desc_srv = desc.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                if stop_srv_c.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(Ok((mut sock, _))) =
+                    tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                        .await
+                else {
+                    continue;
+                };
+                if fail_srv.load(Ordering::Acquire) {
+                    // Simulate host IPC failure / abrupt drop before replying!
+                    drop(sock);
+                    continue;
+                }
+                let hello = IpcFrame::HostHello(HostHelloFrame {
+                    ipc_min: 1,
+                    ipc_max: 2,
+                    build: "test".into(),
+                    descriptor_json: serde_json::to_vec(&desc_srv).unwrap(),
+                    seal: [0u8; 32],
+                    state: HostState::Running,
+                    s2c_head: 0,
+                    c2s_next: 0,
+                    attached: false,
+                    child_pid: None,
+                    exit_status: None,
+                    persist: PersistStatus::survives(),
+                    scope_unit: None,
+                    job_name: None,
+                    host_incarnation: Some(inc),
+                    host_pid: Some(std::process::id()),
+                });
+                if hello.write_to(&mut sock).await.is_err() {
+                    continue;
+                }
+                if let Ok(Some((tag, body))) = read_raw_frame(&mut sock).await {
+                    let now_ms = handoff_now_unix_ms();
+                    match tag {
+                        IPC_SESSION_HANDOFF_COMMIT => {
+                            let req: SessionHandoffCommitIpcRequest =
+                                serde_json::from_slice(&body).unwrap();
+                            let hid = req.handoff_id.unwrap();
+                            let (outcome, offset) = {
+                                let mut a = arb_srv.lock().unwrap();
+                                let (out, _) = a.commit_handoff_transaction(
+                                    hid,
+                                    req.expected_writer_gen,
+                                    req.recipient_binding_id,
+                                    CallerIdentity {
+                                        principal_id: req.recipient_principal_id,
+                                        device_label: req.recipient_device_label,
+                                    },
+                                    now_ms,
+                                );
+                                let off = a.active_written_offset();
+                                (out, off)
+                            };
+                            let resp = SessionControlIpcResponse {
+                                outcome,
+                                snapshot: None,
+                                host_incarnation: inc,
+                                confirmed_input_offset: offset,
+                                active_binding_id: None,
+                            };
+                            let _ = write_raw_frame(
+                                &mut sock,
+                                IPC_SESSION_CONTROL_RESP,
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )
+                            .await;
+                        }
+                        IPC_SESSION_HANDOFF_CANCEL => {
+                            let req: SessionHandoffCancelIpcRequest =
+                                serde_json::from_slice(&body).unwrap();
+                            let outcome = {
+                                let mut a = arb_srv.lock().unwrap();
+                                let (out, _, _) = a.cancel_handoff_transaction_authoritative(
+                                    req.handoff_id,
+                                    &req.reason,
+                                    req.revoke_if_committed,
+                                    now_ms,
+                                );
+                                out
+                            };
+                            let resp = SessionHandoffCancelIpcResponse {
+                                handoff_id: req.handoff_id,
+                                outcome,
+                                host_incarnation: inc,
+                            };
+                            let _ = write_raw_frame(
+                                &mut sock,
+                                IPC_SESSION_HANDOFF_CANCEL_RESP,
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )
+                            .await;
+                        }
+                        IPC_SESSION_HANDOFF_QUERY => {
+                            let req: SessionHandoffQueryIpcRequest =
+                                serde_json::from_slice(&body).unwrap();
+                            let outcome = arb_srv.lock().unwrap().handoff_outcome(req.handoff_id);
+                            let resp = SessionHandoffQueryIpcResponse {
+                                handoff_id: req.handoff_id,
+                                outcome,
+                                host_incarnation: inc,
+                            };
+                            let _ = write_raw_frame(
+                                &mut sock,
+                                IPC_SESSION_HANDOFF_QUERY_RESP,
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        // Helper: attach incumbent writer & optionally start a blocked OS write on `SessionArbiter`.
+        let attach_incumbent = |blocked_write: bool| {
+            let now = handoff_now_unix_ms();
+            let mut a = arbiter.lock().unwrap();
+            let req = SessionControlRequest {
+                protocol_revision: SESSION_PROTOCOL_REVISION,
+                request_id: Uuid::new_v4(),
+                issued_at_unix_ms: now,
+                expires_at_unix_ms: now + 60_000,
+                request_digest: [0u8; 32],
+                session: skey,
+                intent: SessionControlIntent::Attach { quiesce_wait_ms: 0 },
+            }
+            .with_computed_digest();
+            let (out, _) = a.handle_control(
+                &req,
+                CallerIdentity {
+                    principal_id: "local".into(),
+                    device_label: Some("desktop".into()),
+                },
+                now,
+            );
+            let lease = match out {
+                ControlOutcome::Granted { lease } => lease,
+                other => panic!("expected Granted, got {other:?}"),
+            };
+            if blocked_write {
+                let _ = a.accept_input(
+                    &InputFrame {
+                        session: skey,
+                        writer_gen: lease.writer_gen,
+                        binding_gen: lease.binding_gen,
+                        binding_id: lease.binding_id,
+                        input_stream_id: lease.input_stream_id,
+                        offset: 0,
+                        bytes: bytes::Bytes::from_static(b"blocked"),
+                    },
+                    now + 1,
+                );
+                assert!(a.has_in_flight_os_write());
+            }
+            lease
+        };
+
+        // --- Case 1: Blocked write -> `/abort` cancels on host with tombstone -> returns
+        //     `host_cancelled: true` -> write finishes -> host NEVER promotes! ---
+        let lease1 = attach_incumbent(true);
+        let t0 = handoff_now_unix_ms();
+        let (st, created1) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/handoff",
+            None,
+            &serde_json::to_vec(&serde_json::json!({
+                "session_key": skey,
+                "expected_writer_gen": lease1.writer_gen,
+                "now_ms": t0,
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{created1}");
+        let hid1 = Uuid::parse_str(created1["handoff_id"].as_str().unwrap()).unwrap();
+        let (st, claimed1) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{hid1}/claim"),
+            None,
+            &serde_json::to_vec(&serde_json::json!({ "recipient_pid": 1111, "now_ms": t0 + 10 }))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{claimed1}");
+        let rbid1 = claimed1["transaction"]["state"]["recipient_binding_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, commit1) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{hid1}/commit"),
+            None,
+            &serde_json::to_vec(&serde_json::json!({
+                "recipient_binding_id": rbid1,
+                "now_ms": t0 + 20,
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{commit1}");
+        assert_eq!(commit1["quiescence_pending"], true);
+
+        let (st_ab1, ab1) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{hid1}/abort"),
+            None,
+            &serde_json::to_vec(&serde_json::json!({ "reason": "deadline_timeout", "now_ms": t0 + 30 }))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ab1, StatusCode::OK, "{ab1}");
+        assert_eq!(ab1["host_cancelled"], true);
+        assert_eq!(ab1["cancellation_pending"], false);
+        assert_eq!(ab1["transaction"]["state"]["state"], "aborted");
+
+        // Blocked OS write finishes now -> host MUST NOT promote the tombstoned handoff!
+        {
+            let mut a = arbiter.lock().unwrap();
+            assert!(a.is_handoff_cancelled(hid1));
+            let rep = a.on_os_write_progress(7, true, t0 + 40);
+            assert!(
+                rep.promoted.is_none(),
+                "host MUST NEVER promote tombstoned handoff after blocked write completes"
+            );
+            assert!(a.active_writer().is_none());
+        }
+
+        // --- Case 2: Commit beats `/abort` -> `/abort` returns `Committed` with `host_cancelled: false`! ---
+        let lease2 = attach_incumbent(false);
+        let t1 = handoff_now_unix_ms();
+        let (_, created2) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/handoff",
+            None,
+            &serde_json::to_vec(&serde_json::json!({
+                "session_key": skey,
+                "expected_writer_gen": lease2.writer_gen,
+                "now_ms": t1,
+            }))
+            .unwrap(),
+        )
+        .await;
+        let hid2 = Uuid::parse_str(created2["handoff_id"].as_str().unwrap()).unwrap();
+        let (_, claimed2) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{hid2}/claim"),
+            None,
+            &serde_json::to_vec(&serde_json::json!({ "recipient_pid": 2222, "now_ms": t1 + 10 }))
+                .unwrap(),
+        )
+        .await;
+        let rbid2 = Uuid::parse_str(
+            claimed2["transaction"]["state"]["recipient_binding_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        // Simulate host commit beating `/abort` (e.g. quiescence settled or commit reply lost)!
+        let committed_gen = {
+            let mut a = arbiter.lock().unwrap();
+            let (out, _) = a.commit_handoff_transaction(
+                hid2,
+                lease2.writer_gen,
+                rbid2,
+                CallerIdentity {
+                    principal_id: "local".into(),
+                    device_label: Some("native".into()),
+                },
+                t1 + 15,
+            );
+            match out {
+                ControlOutcome::HandoffCommitted { lease } => lease.writer_gen,
+                other => panic!("expected HandoffCommitted, got {other:?}"),
+            }
+        };
+        let (st_ab2, ab2) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{hid2}/abort"),
+            None,
+            &serde_json::to_vec(&serde_json::json!({ "reason": "deadline_timeout", "now_ms": t1 + 20 }))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ab2, StatusCode::OK, "{ab2}");
+        assert_eq!(ab2["host_cancelled"], false);
+        assert_eq!(ab2["cancellation_pending"], false);
+        assert_eq!(ab2["transaction"]["state"]["state"], "committed");
+        assert_eq!(
+            ab2["transaction"]["state"]["new_writer_gen"].as_u64(),
+            Some(committed_gen)
+        );
+        assert_eq!(ab2["lease"]["writer_gen"].as_u64(), Some(committed_gen));
+        assert_eq!(
+            arbiter.lock().unwrap().active_writer().map(|w| w.writer_gen),
+            Some(committed_gen),
+            "host must preserve committed writer when commit beats /abort"
+        );
+
+        // Detach writer 2 so Case 3 starts clean with a blocked write.
+        {
+            let mut a = arbiter.lock().unwrap();
+            let aw = a.active_writer().unwrap().clone();
+            let ab = aw.active_binding.unwrap();
+            let det = SessionControlRequest {
+                protocol_revision: SESSION_PROTOCOL_REVISION,
+                request_id: Uuid::new_v4(),
+                issued_at_unix_ms: t1 + 25,
+                expires_at_unix_ms: t1 + 60_000,
+                request_digest: [0u8; 32],
+                session: skey,
+                intent: SessionControlIntent::Detach {
+                    writer_gen: aw.writer_gen,
+                    binding_gen: ab.binding_gen,
+                    binding_id: ab.binding_id,
+                },
+            }
+            .with_computed_digest();
+            let _ = a.handle_control(
+                &det,
+                CallerIdentity {
+                    principal_id: "local".into(),
+                    device_label: None,
+                },
+                t1 + 25,
+            );
+        }
+
+        // --- Case 3: Host IPC failure -> `/abort` returns `202 Accepted` with
+        //     `host_cancelled: false, cancellation_pending: true` and retries until host confirms! ---
+        let lease3 = attach_incumbent(true);
+        let t2 = handoff_now_unix_ms();
+        let (_, created3) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/handoff",
+            None,
+            &serde_json::to_vec(&serde_json::json!({
+                "session_key": skey,
+                "expected_writer_gen": lease3.writer_gen,
+                "now_ms": t2,
+            }))
+            .unwrap(),
+        )
+        .await;
+        let hid3 = Uuid::parse_str(created3["handoff_id"].as_str().unwrap()).unwrap();
+        let (_, claimed3) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{hid3}/claim"),
+            None,
+            &serde_json::to_vec(&serde_json::json!({ "recipient_pid": 3333, "now_ms": t2 + 10 }))
+                .unwrap(),
+        )
+        .await;
+        let rbid3 = claimed3["transaction"]["state"]["recipient_binding_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, commit3) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{hid3}/commit"),
+            None,
+            &serde_json::to_vec(&serde_json::json!({
+                "recipient_binding_id": rbid3,
+                "now_ms": t2 + 20,
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{commit3}");
+        assert_eq!(commit3["quiescence_pending"], true);
+
+        // Inject host IPC failure BEFORE calling `/abort`!
+        fail_ipc.store(true, Ordering::Release);
+        let (st_ab3, ab3) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{hid3}/abort"),
+            None,
+            &serde_json::to_vec(&serde_json::json!({ "reason": "deadline_timeout", "now_ms": t2 + 30 }))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ab3, StatusCode::ACCEPTED, "{ab3}");
+        assert_eq!(ab3["host_cancelled"], false);
+        assert_eq!(ab3["cancellation_pending"], true);
+        assert_eq!(ab3["pending_reconciliation"], true);
+        assert_eq!(
+            ab3["transaction"]["state"]["state"], "prepared",
+            "failed host IPC abort MUST NOT falsely mutate transaction to Aborted"
+        );
+        assert!(hub.handoff.is_cancellation_pending(hid3));
+
+        // While IPC is still failing, GET /handoff/{id} reports cancellation_pending = true!
+        let (st_q3, q3) = dispatch_local_api(
+            &hub,
+            &Method::GET,
+            &format!("/api/local/session/handoff/{hid3}"),
+            None,
+            b"",
+        )
+        .await;
+        assert_eq!(st_q3, StatusCode::OK, "{q3}");
+        assert_eq!(q3["cancellation_pending"], true);
+        assert_eq!(q3["host_cancelled"], false);
+        assert_eq!(q3["pending_reconciliation"], true);
+
+        // Restore host IPC -> background retry worker / GET reconciles cancellation to confirmed!
+        fail_ipc.store(false, Ordering::Release);
+        let mut confirmed_via_retry = false;
+        for _ in 0..40 {
+            if !hub.handoff.is_cancellation_pending(hid3) {
+                confirmed_via_retry = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            confirmed_via_retry,
+            "background retry worker must retry until host confirms cancellation"
+        );
+        let (st_q3_done, q3_done) = dispatch_local_api(
+            &hub,
+            &Method::GET,
+            &format!("/api/local/session/handoff/{hid3}"),
+            None,
+            b"",
+        )
+        .await;
+        assert_eq!(st_q3_done, StatusCode::OK, "{q3_done}");
+        assert_eq!(q3_done["cancellation_pending"], false);
+        assert_eq!(q3_done["host_cancelled"], true);
+        assert_eq!(q3_done["transaction"]["state"]["state"], "aborted");
+
+        // Completing the blocked OS write after retry-confirmed cancellation MUST NOT promote!
+        {
+            let mut a = arbiter.lock().unwrap();
+            assert!(a.is_handoff_cancelled(hid3));
+            let rep = a.on_os_write_progress(7, true, t2 + 100);
+            assert!(
+                rep.promoted.is_none(),
+                "retry-confirmed cancellation tombstone must prevent delayed promotion"
+            );
+            assert!(a.active_writer().is_none());
+        }
+
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv_task.await;
+        crate::ssh_persist::remove_test_session_entry_for_stream(&sid);
+    }
+
+    #[cfg(feature = "ssh-server")]
+    #[tokio::test]
+    async fn signed_in_account_remote_grant_prepare_bind_isolates_accounts_and_never_falls_back_to_owner()
+    {
+        use crate::ssh_persist::local_stream::{AuthorizedRemotePeer, RemoteSessionGrant};
+        use crate::ssh_persist::session_transport::RemoteQuicCallerContext;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        let tenant = meshharbor_id::ObjectId::new();
+        let origin_agent = meshharbor_id::ObjectId::new();
+        let target_agent = meshharbor_id::ObjectId::new();
+
+        hub.session_stream.set_local_tenant_id(Some(tenant.to_hex()));
+        hub.session_stream
+            .set_local_agent_id(Some(origin_agent.to_hex()));
+        hub.session_stream.set_remote_ssh_enabled(true);
+        hub.session_stream
+            .upsert_authorized_remote_peer(AuthorizedRemotePeer {
+                tenant_id: tenant,
+                peer_agent_id: origin_agent,
+                ssh_allowed: true,
+            });
+
+        // Account A (`acct-alice`) signs in on this daemon.
+        let epoch_a = hub.on_account_transition("acct-alice", "login_alice");
+
+        // Without binding a signed-in-account grant, remote Open fails closed 403 `remote_session_grant_required`!
+        let open_remote = serde_json::to_vec(&serde_json::json!({
+            "agent_id": target_agent.to_hex(),
+            "principal_id": "acct-alice",
+            "account_epoch": epoch_a,
+            "command": "echo hi",
+        }))
+        .unwrap();
+        let (st, resp) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/open",
+            None,
+            &open_remote,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+        assert_eq!(resp["code"], "remote_session_grant_required");
+
+        // Account A prepares an ephemeral Ed25519 keypair, receives a server-minted grant for `acct-alice`, and binds it!
+        let (st_pa, pa) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/remote-grant/prepare",
+            None,
+            &serde_json::to_vec(&serde_json::json!({
+                "principal_id": "acct-alice",
+                "account_epoch": epoch_a,
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_pa, StatusCode::OK, "{pa}");
+        let prep_a = pa["prepare_id"].as_str().unwrap().to_string();
+        let pub_a = pa["public_key"].as_str().unwrap().to_string();
+        assert!(pub_a.starts_with("ssh-ed25519 "));
+
+        let exp = handoff_now_unix_ms() + 120_000;
+        // Register the server-delivered `SshGrant` on target bound to `acct-alice` + `pub_a`.
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "grant-acct-alice".into(),
+                tenant_id: tenant,
+                principal_id: "acct-alice".into(),
+                public_key: pub_a,
+                expires_at_ms: exp,
+                resume_allowed: true,
+                one_command: false,
+            });
+        let (st_ba, ba) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/remote-grant/bind",
+            None,
+            &serde_json::to_vec(&serde_json::json!({
+                "prepare_id": prep_a,
+                "target_agent_id": target_agent.to_hex(),
+                "grant_id": "grant-acct-alice",
+                "expires_at_ms": exp,
+                "principal_id": "acct-alice",
+                "account_epoch": epoch_a,
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ba, StatusCode::OK, "{ba}");
+
+        let proof_a = hub
+            .session_stream
+            .acquire_and_sign_remote_grant_proof(
+                epoch_a,
+                "acct-alice",
+                &target_agent.to_hex(),
+                "open",
+                None,
+            )
+            .expect("Account A bound grant must sign proof");
+        let resolved_a = verify_remote_session_caller(
+            &hub,
+            &RemoteQuicCallerContext {
+                local_tenant_id: tenant,
+                peer_tenant_id: tenant,
+                peer_agent_id: origin_agent,
+                action: "open".into(),
+                grant_id: proof_a.grant_id,
+                grant_sig_b64: proof_a.grant_sig_b64,
+                grant_nonce: proof_a.grant_nonce,
+            },
+        )
+        .expect("target must authorize Account A proof");
+        assert_eq!(resolved_a.principal_id, "acct-alice");
+
+        // Switch to Account B (`acct-bob`) on the SAME daemon!
+        let epoch_b = hub.on_account_transition("acct-bob", "switch_to_bob");
+        assert!(epoch_b > epoch_a);
+
+        // (a) Without binding Bob's own user-authenticated grant, BOTH Open AND Control MUST
+        //     fail closed with `403 remote_session_grant_required` — NEVER falling back to device
+        //     owner or reusing Alice's grant!
+        let open_bob_unbound = serde_json::to_vec(&serde_json::json!({
+            "agent_id": target_agent.to_hex(),
+            "principal_id": "acct-bob",
+            "account_epoch": epoch_b,
+            "command": "echo bob",
+        }))
+        .unwrap();
+        let (st_bu, resp_bu) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/open",
+            None,
+            &open_bob_unbound,
+        )
+        .await;
+        assert_eq!(st_bu, StatusCode::FORBIDDEN, "{resp_bu}");
+        assert_eq!(resp_bu["code"], "remote_session_grant_required");
+
+        let ctrl_bob_unbound = serde_json::to_vec(&serde_json::json!({
+            "agent_id": target_agent.to_hex(),
+            "session_id": Uuid::new_v4(),
+            "host_incarnation": Uuid::new_v4(),
+            "action": "query_status",
+            "principal_id": "acct-bob",
+            "account_epoch": epoch_b,
+        }))
+        .unwrap();
+        let (st_cbu, resp_cbu) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/control",
+            None,
+            &ctrl_bob_unbound,
+        )
+        .await;
+        assert_eq!(st_cbu, StatusCode::FORBIDDEN, "{resp_cbu}");
+        assert_eq!(resp_cbu["code"], "remote_session_grant_required");
+
+        // (b) Account B calls `prepare` + `bind` (also verifying inline prepare+bind works!) ->
+        //     resolves strictly to `acct-bob`, distinct from `acct-alice`!
+        let (st_pb, pb) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/remote-grant/prepare",
+            None,
+            &serde_json::to_vec(&serde_json::json!({
+                "principal_id": "acct-bob",
+                "account_epoch": epoch_b,
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_pb, StatusCode::OK, "{pb}");
+        let prep_b = pb["prepare_id"].as_str().unwrap().to_string();
+        let pub_b = pb["public_key"].as_str().unwrap().to_string();
+
+        hub.session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "grant-acct-bob".into(),
+                tenant_id: tenant,
+                principal_id: "acct-bob".into(),
+                public_key: pub_b,
+                expires_at_ms: exp,
+                resume_allowed: true,
+                one_command: false,
+            });
+        // Bind inline via `/api/local/session/open` (hits 502 unreachable since dialer isn't started,
+        // proving inline atomic bind succeeded and passed the 403 gate!).
+        let open_bob_inline = serde_json::to_vec(&serde_json::json!({
+            "agent_id": target_agent.to_hex(),
+            "principal_id": "acct-bob",
+            "account_epoch": epoch_b,
+            "grant_prepare_id": prep_b,
+            "grant_id": "grant-acct-bob",
+            "grant_expires_at_ms": exp,
+            "command": "echo bob",
+        }))
+        .unwrap();
+        let (st_bi, resp_bi) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/open",
+            None,
+            &open_bob_inline,
+        )
+        .await;
+        assert_eq!(st_bi, StatusCode::BAD_GATEWAY, "{resp_bi}");
+        assert_eq!(resp_bi["code"], "remote_target_unreachable");
+
+        let proof_b = hub
+            .session_stream
+            .acquire_and_sign_remote_grant_proof(
+                epoch_b,
+                "acct-bob",
+                &target_agent.to_hex(),
+                "control",
+                None,
+            )
+            .expect("Account B inline-bound grant must sign proof");
+        let resolved_b = verify_remote_session_caller(
+            &hub,
+            &RemoteQuicCallerContext {
+                local_tenant_id: tenant,
+                peer_tenant_id: tenant,
+                peer_agent_id: origin_agent,
+                action: "control".into(),
+                grant_id: proof_b.grant_id,
+                grant_sig_b64: proof_b.grant_sig_b64,
+                grant_nonce: proof_b.grant_nonce,
+            },
+        )
+        .expect("target must authorize Account B proof");
+        assert_eq!(resolved_b.principal_id, "acct-bob");
+        assert_ne!(resolved_b.principal_id, resolved_a.principal_id);
+
+        // Requesting a proof under Account A's old epoch OR wrong principal MUST fail closed!
+        assert_eq!(
+            hub.session_stream
+                .acquire_and_sign_remote_grant_proof(
+                    epoch_a,
+                    "acct-alice",
+                    &target_agent.to_hex(),
+                    "open",
+                    None,
+                )
+                .unwrap_err()
+                .0,
+            "account_epoch_changed"
+        );
+        assert_eq!(
+            hub.session_stream
+                .acquire_and_sign_remote_grant_proof(
+                    epoch_b,
+                    "acct-alice",
+                    &target_agent.to_hex(),
+                    "open",
+                    None,
+                )
+                .unwrap_err()
+                .0,
+            "remote_session_grant_required"
+        );
     }
 }

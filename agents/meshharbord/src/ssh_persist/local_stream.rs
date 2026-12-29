@@ -31,7 +31,7 @@ use futures::{SinkExt, StreamExt};
 use meshharbor_node_core::session::WriterLease;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tunnel_core::localapi::session_stream::{
@@ -54,6 +54,13 @@ const MAX_REMOTE_SESSION_GRANTS: usize = 512;
 
 /// Maximum used grant nonces tracked for replay prevention per target hub.
 const MAX_USED_GRANT_NONCES: usize = 4_096;
+
+/// Lifetime of an ephemeral Ed25519 keypair prepared by `POST /api/local/session/remote-grant/prepare`
+/// awaiting binding with a user-authenticated server grant (`Board A N4`).
+const PREPARED_OUTBOUND_GRANT_TTL_MS: u64 = 120_000;
+
+/// Maximum concurrent prepared outbound grant keypairs held per daemon hub.
+const MAX_PREPARED_OUTBOUND_GRANTS: usize = 256;
 
 /// Canonical error detail emitted whenever host IPC reaches EOF or transport error
 /// without delivering an authoritative `SessionHostEventPush::Exited` frame (`Board A F9`).
@@ -194,6 +201,51 @@ struct CachedOutboundSessionGrant {
     expires_at_ms: u64,
 }
 
+#[derive(Clone)]
+struct PreparedOutboundSessionGrant {
+    account_epoch: u64,
+    principal_id: String,
+    pkcs8_der: Zeroizing<Vec<u8>>,
+    expires_at_ms: u64,
+}
+
+/// Real-time revocation notice broadcast to every active remote QUIC session stream
+/// so revoking a grant, principal, or tenant immediately tears down already-established
+/// remote sessions (`Board A R6-A2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantRevocationNotice {
+    Grant {
+        grant_id: String,
+    },
+    Principal {
+        tenant_id: meshharbor_id::ObjectId,
+        principal_id: String,
+    },
+    Tenant {
+        tenant_id: meshharbor_id::ObjectId,
+    },
+}
+
+impl GrantRevocationNotice {
+    pub fn matches(
+        &self,
+        tenant_id: meshharbor_id::ObjectId,
+        principal_id: &str,
+        grant_id: &str,
+    ) -> bool {
+        match self {
+            Self::Grant { grant_id: gid } => {
+                !gid.is_empty() && gid.eq_ignore_ascii_case(grant_id.trim())
+            }
+            Self::Principal {
+                tenant_id: tid,
+                principal_id: pid,
+            } => *tid == tenant_id && pid == principal_id.trim(),
+            Self::Tenant { tenant_id: tid } => *tid == tenant_id,
+        }
+    }
+}
+
 /// Build the unambiguous canonical signing transcript for remote QUIC session grant proofs
 /// (`Board A N4`):
 /// `b"meshharbor-remote-session-grant:" || len_prefixed(grant_id, peer_agent_id, tenant_id, action, nonce)`.
@@ -327,9 +379,17 @@ pub struct LocalSessionStreamHub {
     remote_session_grants: Mutex<HashMap<String, RemoteSessionGrant>>,
     /// Replay-prevention table mapping `(grant_id, grant_nonce) -> expires_at_ms` (`Board A N4`).
     used_grant_nonces: Mutex<HashMap<(String, String), u64>>,
-    /// Outbound controlling-side grants cached strictly per `(account_epoch, target_agent_id)`
+    /// Epoch-fenced ephemeral Ed25519 keypairs prepared via
+    /// `POST /api/local/session/remote-grant/prepare` awaiting user-authenticated
+    /// grant binding (`Board A N4`). Purged immediately on `set_account_epoch` / logout.
+    prepared_outbound_grants: Mutex<HashMap<Uuid, PreparedOutboundSessionGrant>>,
+    /// Outbound controlling-side grants bound STRICTLY to
+    /// `(account_epoch, target_agent_id, principal_id)` via signed-in-account `prepare` + `bind`
     /// and purged immediately on every account transition (`Board A N4`, `F7`).
-    outbound_session_grants: Mutex<HashMap<(u64, String), CachedOutboundSessionGrant>>,
+    outbound_session_grants: Mutex<HashMap<(u64, String, String), CachedOutboundSessionGrant>>,
+    /// Real-time grant/principal/tenant revocation broadcast channel subscribed by every
+    /// active remote QUIC stream (`Board A R6-A2`).
+    grant_revocation_tx: broadcast::Sender<GrantRevocationNotice>,
 }
 
 impl std::fmt::Debug for LocalSessionStreamHub {
@@ -344,6 +404,7 @@ impl std::fmt::Debug for LocalSessionStreamHub {
 impl LocalSessionStreamHub {
     pub fn new(initial_account_epoch: u64) -> Arc<Self> {
         let (epoch_tx, _) = watch::channel(initial_account_epoch);
+        let (grant_revocation_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             account_epoch: AtomicU64::new(initial_account_epoch),
             epoch_tx,
@@ -364,7 +425,43 @@ impl LocalSessionStreamHub {
             authorized_remote_peers: Mutex::new(HashMap::new()),
             remote_session_grants: Mutex::new(HashMap::new()),
             used_grant_nonces: Mutex::new(HashMap::new()),
+            prepared_outbound_grants: Mutex::new(HashMap::new()),
             outbound_session_grants: Mutex::new(HashMap::new()),
+            grant_revocation_tx,
+        })
+    }
+
+    /// Subscribe to real-time remote grant / principal / tenant revocations (`Board A R6-A2`).
+    pub fn subscribe_grant_revocations(&self) -> broadcast::Receiver<GrantRevocationNotice> {
+        self.grant_revocation_tx.subscribe()
+    }
+
+    /// Broadcast a real-time grant / principal / tenant revocation notice to all active
+    /// remote QUIC session streams (`Board A R6-A2`).
+    pub fn broadcast_grant_revocation(&self, notice: GrantRevocationNotice) {
+        let _ = self.grant_revocation_tx.send(notice);
+    }
+
+    /// Check whether a server-delivered remote session grant is still present and unexpired
+    /// (used as a fail-closed check if a broadcast receiver lags under heavy revocation bursts).
+    pub fn is_remote_session_grant_still_active(
+        &self,
+        tenant_id: meshharbor_id::ObjectId,
+        principal_id: &str,
+        grant_id: &str,
+        now_ms: u64,
+    ) -> bool {
+        let gid = grant_id.trim();
+        let pid = principal_id.trim();
+        if gid.is_empty() || pid.is_empty() {
+            return false;
+        }
+        let grants = self
+            .remote_session_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        grants.get(gid).is_some_and(|g| {
+            g.tenant_id == tenant_id && g.principal_id == pid && g.expires_at_ms > now_ms
         })
     }
 
@@ -485,7 +582,8 @@ impl LocalSessionStreamHub {
         );
     }
 
-    /// Revoke a single server-delivered `RemoteSessionGrant` by `grant_id` (`Board A N4`).
+    /// Revoke a single server-delivered `RemoteSessionGrant` by `grant_id` and broadcast
+    /// immediate teardown to any active remote QUIC stream using it (`Board A N4`, `R6-A2`).
     pub fn revoke_remote_session_grant(&self, grant_id: &str) {
         let gid = grant_id.trim();
         if gid.is_empty() {
@@ -499,9 +597,13 @@ impl LocalSessionStreamHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(g, _), _| g != gid);
+        self.broadcast_grant_revocation(GrantRevocationNotice::Grant {
+            grant_id: gid.to_string(),
+        });
     }
 
-    /// Revoke all server-delivered `RemoteSessionGrant` records belonging to `(tenant_id, principal_id)`.
+    /// Revoke all server-delivered `RemoteSessionGrant` records belonging to `(tenant_id, principal_id)`
+    /// and broadcast immediate teardown to all active remote QUIC streams for that principal (`Board A R6-A2`).
     pub fn revoke_remote_session_grants_for_principal(
         &self,
         tenant_id: meshharbor_id::ObjectId,
@@ -532,10 +634,19 @@ impl LocalSessionStreamHub {
                 .unwrap_or_else(|e| e.into_inner());
             nonces.retain(|(gid, _), _| !revoked_ids.iter().any(|r| r == gid));
         }
+        self.remote_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, _, p), _| p != pid);
+        self.broadcast_grant_revocation(GrantRevocationNotice::Principal {
+            tenant_id,
+            principal_id: pid.to_string(),
+        });
     }
 
     /// Clear all server-delivered `RemoteSessionGrant` records for `tenant_id` (e.g. on
-    /// `drop_runtime_slot` or org-wide `ServerMsg::SshRevoke` — `Board A N4`).
+    /// `drop_runtime_slot` or org-wide `ServerMsg::SshRevoke`) and broadcast immediate teardown
+    /// to every active remote QUIC stream in that tenant (`Board A N4`, `R6-A2`).
     pub fn clear_remote_session_grants_for_tenant(&self, tenant_id: meshharbor_id::ObjectId) {
         let mut revoked_ids = Vec::new();
         {
@@ -558,20 +669,182 @@ impl LocalSessionStreamHub {
                 .unwrap_or_else(|e| e.into_inner());
             nonces.retain(|(gid, _), _| !revoked_ids.iter().any(|r| r == gid));
         }
+        self.broadcast_grant_revocation(GrantRevocationNotice::Tenant { tenant_id });
     }
 
-    /// Cache an outbound controlling-side grant strictly scoped to `(account_epoch, target_agent_id)`.
-    /// Automatically discarded if `account_epoch` has already advanced (`Board A N4`, `F7`).
+    /// Generate an ephemeral Ed25519 keypair stored in the epoch-fenced `prepared_outbound_grants`
+    /// map (120s TTL, purged on `set_account_epoch` / logout) and return `(prepare_id, openssh_public_key)`
+    /// so the signed-in CLI/Desktop user can request a user-authenticated server SSH grant (`Board A N4`).
+    pub fn prepare_outbound_session_grant(
+        &self,
+        expected_epoch: u64,
+        principal_id: &str,
+        now_ms: u64,
+    ) -> Result<(Uuid, String), (&'static str, String)> {
+        use ring::signature::KeyPair as _;
+
+        let pid = principal_id.trim();
+        if pid.is_empty() {
+            return Err((
+                "unauthorized",
+                "remote-grant prepare requires an authenticated local principal_id".to_string(),
+            ));
+        }
+        if self.account_epoch.load(Ordering::Acquire) != expected_epoch {
+            return Err((
+                "account_epoch_changed",
+                "account epoch changed before preparing remote session grant".to_string(),
+            ));
+        }
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| {
+            (
+                "internal_error",
+                "failed generating ephemeral Ed25519 keypair".to_string(),
+            )
+        })?;
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| {
+            (
+                "internal_error",
+                "failed loading generated Ed25519 keypair".to_string(),
+            )
+        })?;
+        let public_key =
+            crate::ssh_origin::encode_openssh_ed25519_public_key(kp.public_key().as_ref())
+                .map_err(|e| ("internal_error", e))?;
+
+        let prepare_id = Uuid::new_v4();
+        let mut prepared = self
+            .prepared_outbound_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.account_epoch.load(Ordering::Acquire) != expected_epoch {
+            return Err((
+                "account_epoch_changed",
+                "account epoch changed while preparing remote session grant".to_string(),
+            ));
+        }
+        prepared.retain(|_, g| g.account_epoch == expected_epoch && g.expires_at_ms > now_ms);
+        if prepared.len() >= MAX_PREPARED_OUTBOUND_GRANTS
+            && let Some(oldest) = prepared
+                .iter()
+                .min_by_key(|(_, g)| g.expires_at_ms)
+                .map(|(&k, _)| k)
+        {
+            prepared.remove(&oldest);
+        }
+        prepared.insert(
+            prepare_id,
+            PreparedOutboundSessionGrant {
+                account_epoch: expected_epoch,
+                principal_id: pid.to_string(),
+                pkcs8_der: Zeroizing::new(pkcs8.as_ref().to_vec()),
+                expires_at_ms: now_ms.saturating_add(PREPARED_OUTBOUND_GRANT_TTL_MS),
+            },
+        );
+        Ok((prepare_id, public_key))
+    }
+
+    /// Consume a prepared ephemeral Ed25519 keypair for `(expected_epoch, principal_id)` and
+    /// bind it to the user-authenticated server `grant_id` in `outbound_session_grants` keyed
+    /// strictly by `(account_epoch, target_agent_id, principal_id)` (`Board A N4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_prepared_outbound_session_grant(
+        &self,
+        expected_epoch: u64,
+        principal_id: &str,
+        prepare_id: Uuid,
+        target_agent_id: &str,
+        grant_id: &str,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), (&'static str, String)> {
+        let pid = principal_id.trim();
+        let target = target_agent_id.trim();
+        let gid = grant_id.trim();
+        if pid.is_empty() {
+            return Err((
+                "unauthorized",
+                "remote-grant bind requires an authenticated local principal_id".to_string(),
+            ));
+        }
+        if target.is_empty() || gid.is_empty() {
+            return Err((
+                "remote_grant_invalid",
+                "remote-grant bind requires non-empty target_agent_id and grant_id".to_string(),
+            ));
+        }
+        if expires_at_ms <= now_ms {
+            return Err((
+                "remote_grant_expired",
+                format!("remote session grant `{gid}` is already expired"),
+            ));
+        }
+        if self.account_epoch.load(Ordering::Acquire) != expected_epoch {
+            return Err((
+                "account_epoch_changed",
+                "account epoch changed before binding remote session grant".to_string(),
+            ));
+        }
+
+        let entry = {
+            let mut prepared = self
+                .prepared_outbound_grants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            prepared.retain(|_, g| g.account_epoch == expected_epoch && g.expires_at_ms > now_ms);
+            let Some(found) = prepared.get(&prepare_id) else {
+                return Err((
+                    "remote_grant_prepare_not_found",
+                    format!("prepared remote grant keypair `{prepare_id}` is missing or expired"),
+                ));
+            };
+            if found.account_epoch != expected_epoch || found.principal_id != pid {
+                return Err((
+                    "remote_grant_prepare_mismatch",
+                    "prepared remote grant keypair does not match active caller account".to_string(),
+                ));
+            }
+            prepared.remove(&prepare_id).unwrap()
+        };
+
+        let mut cache = self
+            .outbound_session_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.account_epoch.load(Ordering::Acquire) != expected_epoch {
+            return Err((
+                "account_epoch_changed",
+                "account epoch changed while binding remote session grant".to_string(),
+            ));
+        }
+        cache.retain(|(ep, _, _), g| *ep == expected_epoch && g.expires_at_ms > now_ms);
+        cache.insert(
+            (expected_epoch, target.to_string(), pid.to_string()),
+            CachedOutboundSessionGrant {
+                grant_id: gid.to_string(),
+                pkcs8_der: entry.pkcs8_der,
+                expires_at_ms,
+            },
+        );
+        Ok(())
+    }
+
+    /// Cache an outbound controlling-side grant strictly scoped to
+    /// `(account_epoch, target_agent_id, principal_id)`. Automatically discarded if
+    /// `account_epoch` has already advanced (`Board A N4`, `F7`).
     pub fn cache_outbound_session_grant(
         &self,
         expected_epoch: u64,
+        principal_id: &str,
         target_agent_id: &str,
         grant_id: String,
         pkcs8_der: Vec<u8>,
         expires_at_ms: u64,
     ) -> bool {
         let target = target_agent_id.trim();
-        if target.is_empty() || grant_id.trim().is_empty() {
+        let pid = principal_id.trim();
+        if target.is_empty() || pid.is_empty() || grant_id.trim().is_empty() {
             return false;
         }
         if self.account_epoch.load(Ordering::Acquire) != expected_epoch {
@@ -585,7 +858,7 @@ impl LocalSessionStreamHub {
             return false;
         }
         cache.insert(
-            (expected_epoch, target.to_string()),
+            (expected_epoch, target.to_string(), pid.to_string()),
             CachedOutboundSessionGrant {
                 grant_id: grant_id.trim().to_string(),
                 pkcs8_der: Zeroizing::new(pkcs8_der),
@@ -598,16 +871,25 @@ impl LocalSessionStreamHub {
     /// Obtain a server-verified [`RemoteSessionGrantProof`] for an outbound remote QUIC RPC
     /// (`Open`, `Control`, or `Stream`) signed with a fresh unique nonce (`Board A N4`).
     ///
+    /// STRICTLY FAIL CLOSED — NEVER falls back to daemon-owner `ClientMsg::SshRequest`!
     /// Order of resolution:
     /// 1. Explicit caller-supplied proof (`grant_id` + `grant_sig_b64` + `grant_nonce`).
-    /// 2. Unexpired epoch-fenced cached grant for `(account_epoch, target_agent_id)`.
-    /// 3. Live server grant request via `ClientMsg::SshRequest` -> `ssh_origin::expect_response`.
-    pub async fn acquire_and_sign_remote_grant_proof(
+    /// 2. Unexpired epoch-fenced bound grant for THIS EXACT `(account_epoch, target_agent_id, principal_id)`.
+    /// 3. Otherwise fails closed with `("remote_session_grant_required", ...)`.
+    pub fn acquire_and_sign_remote_grant_proof(
         &self,
+        expected_epoch: u64,
+        principal_id: &str,
         target_agent_id: &str,
         action: &str,
         explicit_proof: Option<RemoteSessionGrantProof>,
-    ) -> Result<RemoteSessionGrantProof, String> {
+    ) -> Result<RemoteSessionGrantProof, (&'static str, String)> {
+        if self.account_epoch() != expected_epoch {
+            return Err((
+                "account_epoch_changed",
+                "account epoch changed before signing remote session grant proof".to_string(),
+            ));
+        }
         if let Some(proof) = explicit_proof
             && !proof.grant_id.trim().is_empty()
             && !proof.grant_sig_b64.trim().is_empty()
@@ -620,59 +902,65 @@ impl LocalSessionStreamHub {
             });
         }
         let target = target_agent_id.trim();
-        let tenant_hex = self
-            .local_tenant_id()
-            .ok_or_else(|| "remote_grant_unavailable: local tenant_id is unset".to_string())?;
-        let local_agent_hex = self
-            .local_agent_id()
-            .ok_or_else(|| "remote_grant_unavailable: local agent_id is unset".to_string())?;
-        let tenant_oid = meshharbor_id::ObjectId::parse_str(&tenant_hex)
-            .map_err(|_| "remote_grant_unavailable: invalid local tenant_id".to_string())?;
-        let local_agent_oid = meshharbor_id::ObjectId::parse_str(&local_agent_hex)
-            .map_err(|_| "remote_grant_unavailable: invalid local agent_id".to_string())?;
+        let pid = principal_id.trim();
+        if target.is_empty() || pid.is_empty() {
+            return Err((
+                "remote_session_grant_required",
+                "signed-in account remote session grant is required before forwarding to a remote target"
+                    .to_string(),
+            ));
+        }
 
-        let captured_epoch = self.account_epoch();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let cached = {
+        let grant = {
             let mut cache = self
                 .outbound_session_grants
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.retain(|(ep, _), g| *ep == captured_epoch && g.expires_at_ms > now_ms + 2_000);
-            cache.get(&(captured_epoch, target.to_string())).cloned()
+            cache.retain(|(ep, _, _), g| *ep == expected_epoch && g.expires_at_ms > now_ms + 2_000);
+            cache
+                .get(&(expected_epoch, target.to_string(), pid.to_string()))
+                .cloned()
         };
 
-        let grant = match cached {
-            Some(g) => g,
-            None => {
-                let acquired =
-                    crate::ssh_origin::request_remote_session_grant(&tenant_hex, target, 300)
-                        .await?;
-                if self.account_epoch() != captured_epoch {
-                    return Err(
-                        "account_epoch_changed: account transitioned while acquiring server SSH grant"
-                            .into(),
-                    );
-                }
-                let entry = CachedOutboundSessionGrant {
-                    grant_id: acquired.grant_id,
-                    pkcs8_der: acquired.pkcs8_der,
-                    expires_at_ms: acquired.expires_at_ms,
-                };
-                self.cache_outbound_session_grant(
-                    captured_epoch,
-                    target,
-                    entry.grant_id.clone(),
-                    entry.pkcs8_der.to_vec(),
-                    entry.expires_at_ms,
-                );
-                entry
-            }
+        let Some(grant) = grant else {
+            return Err((
+                "remote_session_grant_required",
+                format!(
+                    "no active signed-in-account remote session grant bound for target `{target}` (principal `{pid}`, epoch {expected_epoch}); prepare and bind a user-authenticated server SSH grant first"
+                ),
+            ));
         };
+
+        let tenant_hex = self.local_tenant_id().ok_or_else(|| {
+            (
+                "remote_grant_unavailable",
+                "local tenant_id is unset".to_string(),
+            )
+        })?;
+        let local_agent_hex = self.local_agent_id().ok_or_else(|| {
+            (
+                "remote_grant_unavailable",
+                "local agent_id is unset".to_string(),
+            )
+        })?;
+        let tenant_oid = meshharbor_id::ObjectId::parse_str(&tenant_hex).map_err(|_| {
+            (
+                "remote_grant_unavailable",
+                "invalid local tenant_id".to_string(),
+            )
+        })?;
+        let local_agent_oid =
+            meshharbor_id::ObjectId::parse_str(&local_agent_hex).map_err(|_| {
+                (
+                    "remote_grant_unavailable",
+                    "invalid local agent_id".to_string(),
+                )
+            })?;
 
         let nonce = Uuid::new_v4().simple().to_string();
         sign_remote_session_grant_proof(
@@ -683,6 +971,7 @@ impl LocalSessionStreamHub {
             action,
             &nonce,
         )
+        .map_err(|e| ("remote_grant_signing_failed", e))
     }
 
     /// Strictly verify and authorize an inbound remote QUIC session caller against BOTH
@@ -964,6 +1253,10 @@ impl LocalSessionStreamHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.prepared_outbound_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.outbound_session_grants
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1124,6 +1417,40 @@ impl LocalSessionStreamHub {
         None
     }
 
+    /// Peek the `handoff_id` registered for an explicit prepared `recipient_binding_id`
+    /// so the recipient stream can advertise both `(handoff_binding_id, handoff_id)` on its
+    /// initial host IPC event subscription (`Board C #1`).
+    pub(crate) fn lookup_prepared_handoff_id_for_binding(
+        &self,
+        captured_epoch: u64,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+        explicit_handoff_binding_id: Option<Uuid>,
+    ) -> Option<Uuid> {
+        let target_binding_id = explicit_handoff_binding_id?;
+        let cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.epoch != captured_epoch {
+            return None;
+        }
+        cache
+            .prepared_handoff_bindings
+            .iter()
+            .find(|b| {
+                b.session_id == session_id
+                    && b.host_incarnation == host_incarnation
+                    && b.recipient_binding_id == target_binding_id
+            })
+            .map(|b| b.handoff_id)
+    }
+
+    /// Remove any prepared handoff binding entry associated with `handoff_id` once aborted/cancelled.
+    pub fn remove_prepared_handoff_binding(&self, handoff_id: Uuid) {
+        let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .prepared_handoff_bindings
+            .retain(|b| b.handoff_id != handoff_id);
+    }
+
     /// Release a prepared handoff stream binding when a stream disconnects or completes promotion.
     fn release_prepared_handoff_binding_for_stream(&self, stream_id: Uuid, consumed: bool) {
         let mut cache = self.lease_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1258,8 +1585,37 @@ impl Drop for ViewerBrokerGuard {
     }
 }
 
+/// Typed failure classifying input admission rejections so callers distinguish
+/// permanent single-frame oversize (`OversizedPayload` -> fatal Error + Close) from
+/// temporary local/shared broker pressure (`QueueFull` / `BrokerMemoryExhausted` ->
+/// pause ingress and retry up to bounded grace window — `Board A R6-A1`)!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingInputEnqueueError {
+    OversizedPayload {
+        payload_bytes: usize,
+        max_bytes: usize,
+        detail: String,
+    },
+    QueueFull {
+        detail: String,
+    },
+    BrokerMemoryExhausted {
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for PendingInputEnqueueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OversizedPayload { detail, .. }
+            | Self::QueueFull { detail }
+            | Self::BrokerMemoryExhausted { detail } => f.write_str(detail),
+        }
+    }
+}
+
 /// Bounded per-stream pending input queue enforcing zero input loss under write
-/// backpressure (`Board A F1`, `Board C #9`, `Board A F4`, `Board A F13`).
+/// backpressure (`Board A F1`, `Board C #9`, `Board A F4`, `Board A F13`, `Board A R6-A1`).
 ///
 /// - Assigns strictly monotonic byte offsets starting from the host's authoritative
 ///   `confirmed_input_offset`.
@@ -1306,19 +1662,39 @@ impl PendingInputQueue {
         self.next_assign_offset = confirmed_input_offset;
     }
 
-    pub(crate) fn enqueue(&mut self, bytes: Vec<u8>, recv_at: Instant) -> Result<(), String> {
+    pub(crate) fn enqueue(
+        &mut self,
+        bytes: Vec<u8>,
+        recv_at: Instant,
+    ) -> Result<(), PendingInputEnqueueError> {
         if bytes.is_empty() {
             return Ok(());
         }
         let len = bytes.len();
-        if self.total_retained_bytes.saturating_add(len) > self.max_bytes {
-            return Err(format!(
-                "input queue full ({} + {} > {} bytes)",
-                self.total_retained_bytes, len, self.max_bytes
-            ));
+        let broker = crate::ssh_persist::resource_broker();
+        let env = broker.envelope();
+        let hard_single_cap = (self.max_bytes as u64)
+            .min(env.max_input_queue_bytes_per_session as u64)
+            .min(env.aggregate_input_queue_node)
+            .min(env.node_session_memory_ceiling) as usize;
+        if len > hard_single_cap {
+            return Err(PendingInputEnqueueError::OversizedPayload {
+                payload_bytes: len,
+                max_bytes: hard_single_cap,
+                detail: format!(
+                    "input payload oversized ({len} > single-chunk cap {hard_single_cap} bytes)"
+                ),
+            });
         }
-        match crate::ssh_persist::resource_broker().reserve_input_queue(self.session_id, len as u64)
-        {
+        if self.total_retained_bytes.saturating_add(len) > self.max_bytes {
+            return Err(PendingInputEnqueueError::QueueFull {
+                detail: format!(
+                    "input queue full ({} + {} > {} bytes)",
+                    self.total_retained_bytes, len, self.max_bytes
+                ),
+            });
+        }
+        match broker.reserve_input_queue(self.session_id, len as u64) {
             Ok(_) => {
                 self.broker_reserved_bytes =
                     self.broker_reserved_bytes.saturating_add(len as u64);
@@ -1327,7 +1703,12 @@ impl PendingInputQueue {
                 _,
             )) => {}
             Err(e) => {
-                return Err(format!("input queue admission rejected: {e}"));
+                // Single payload is within `hard_single_cap`, so exhaustion here reflects
+                // temporary shared-memory pressure (e.g. an old migrated stream still releasing
+                // its session input-queue reservation — `Board A R6-A1`)!
+                return Err(PendingInputEnqueueError::BrokerMemoryExhausted {
+                    detail: format!("input queue broker memory temporarily exhausted: {e}"),
+                });
             }
         }
         let offset = self.next_assign_offset;
@@ -1622,6 +2003,31 @@ where
     meshharbor_node_core::pty_resume::frame::write_raw_frame(
         wr,
         crate::ssh_pty_host::IPC_SESSION_QUIESCE_CANCEL,
+        &body,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) async fn send_ipc_handoff_cancel<W>(
+    wr: &mut W,
+    handoff_id: Uuid,
+    reason: String,
+    revoke_if_committed: bool,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let body = serde_json::to_vec(&crate::ssh_pty_host::SessionHandoffCancelIpcRequest {
+        handoff_id,
+        reason,
+        revoke_if_committed,
+    })
+    .map_err(|e| e.to_string())?;
+    meshharbor_node_core::pty_resume::frame::write_raw_frame(
+        wr,
+        crate::ssh_pty_host::IPC_SESSION_HANDOFF_CANCEL,
         &body,
     )
     .await
@@ -1987,10 +2393,20 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
 
         // 4. Subscribe to live PTY output events STRICTLY BEFORE capturing the initial
         //    snapshot (`Board A F9`) so zero bytes can be missed in the interval!
+        //    Also advertise any prepared `handoff_binding_id` + `handoff_id` so `ssh-pty-host`
+        //    associates parked `QuiescencePending` handoffs with this exact IPC connection (`Board C #1`).
+        let initial_handoff_id = hub.lookup_prepared_handoff_id_for_binding(
+            expected_epoch,
+            hello.session_id,
+            entry.host_incarnation,
+            explicit_handoff_binding_id,
+        );
         let sub_req = SessionSubscribeEventsRequest {
             include_output: true,
             include_snapshot: false,
             include_directory_events: false,
+            handoff_binding_id: explicit_handoff_binding_id,
+            handoff_id: initial_handoff_id,
         };
         if let Ok(sub_body) = serde_json::to_vec(&sub_req)
             && write_raw_frame(&mut ipc_wr, IPC_SESSION_SUBSCRIBE_EVENTS, &sub_body)
@@ -2093,6 +2509,23 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
                     claimed_handoff_slot = true;
                     pending_promotion_handoff_id = Some(hid);
                     pending_promotion_binding_id = Some(rbid);
+                    if initial_handoff_id != Some(hid) {
+                        let sub_update = SessionSubscribeEventsRequest {
+                            include_output: true,
+                            include_snapshot: false,
+                            include_directory_events: false,
+                            handoff_binding_id: Some(rbid),
+                            handoff_id: Some(hid),
+                        };
+                        if let Ok(sub_body) = serde_json::to_vec(&sub_update) {
+                            let _ = write_raw_frame(
+                                &mut ipc_wr,
+                                IPC_SESSION_SUBSCRIBE_EVENTS,
+                                &sub_body,
+                            )
+                            .await;
+                        }
+                    }
                     let _ = send_ipc_control(
                         &mut ipc_wr,
                         session_key,
@@ -2636,9 +3069,11 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
                                         }
                                         continue;
                                     };
-                                    if let Err(detail) = input_queue.enqueue(frame.payload, t_recv) {
+                                    if let Err(err) = input_queue.enqueue(frame.payload, t_recv) {
                                         let err_payload = serde_json::to_vec(
-                                            &SessionStreamError::InvalidPayload { detail },
+                                            &SessionStreamError::InvalidPayload {
+                                                detail: err.to_string(),
+                                            },
                                         )
                                         .unwrap_or_default();
                                         let ef = SessionStreamFrame::new(
@@ -3172,7 +3607,8 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
         }
 
         // 6. Clean disconnect notification to `SessionArbiter` if this stream owns a lease,
-        //    or cancel any pending `QuiescencePending` promotion owned by this stream (`Board A F13`)!
+        //    or cancel any pending `QuiescencePending` / prepared-handoff promotion owned by
+        //    this stream (`Board A F2`, `Board A F13`, `Board C #1`)!
         if owns_writer_lease && let Some(lease) = writer_lease.take() {
             let _ = send_ipc_control(
                 &mut ipc_wr,
@@ -3197,6 +3633,47 @@ pub async fn serve_local_session_stream_with_handoff_binding<S>(
                 pending_promotion_handoff_id,
             )
             .await;
+        } else if let Some(hid) = pending_promotion_handoff_id.take() {
+            let sent_ok = send_ipc_handoff_cancel(
+                &mut ipc_wr,
+                hid,
+                "recipient_stream_disconnected".to_string(),
+                false,
+            )
+            .await
+            .is_ok();
+            let confirmed_on_ipc = if sent_ok {
+                let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break false;
+                    }
+                    match tokio::time::timeout(rem, ipc_rx.recv()).await {
+                        Ok(Some(Ok(Some((
+                            crate::ssh_pty_host::IPC_SESSION_HANDOFF_CANCEL_RESP,
+                            _,
+                        ))))) => break true,
+                        Ok(Some(Ok(Some(_)))) => continue,
+                        _ => break false,
+                    }
+                }
+            } else {
+                false
+            };
+            if !confirmed_on_ipc
+                && let Some(primary) = crate::local_http_api::primary_hub()
+            {
+                let now_c = crate::ssh_persist::handoff::now_unix_ms();
+                primary.handoff.enqueue_pending_cancellation_with_mode(
+                    hid,
+                    session_key,
+                    "recipient_stream_disconnected",
+                    false,
+                    now_c,
+                );
+                primary.ensure_handoff_cancellation_retry_worker();
+            }
         }
     }
 }
@@ -3618,6 +4095,8 @@ pub async fn run_remote_bridge_stream(
         include_output: true,
         include_snapshot: false,
         include_directory_events: false,
+        handoff_binding_id: None,
+        handoff_id: None,
     };
     if let Ok(sub_body) = serde_json::to_vec(&sub_req)
         && write_raw_frame(&mut ipc_wr, IPC_SESSION_SUBSCRIBE_EVENTS, &sub_body)
@@ -4196,9 +4675,11 @@ pub async fn run_remote_bridge_stream(
                                 );
                                 continue;
                             };
-                            if let Err(detail) = input_queue.enqueue(frame.payload, Instant::now()) {
+                            if let Err(err) = input_queue.enqueue(frame.payload, Instant::now()) {
                                 let err_payload = serde_json::to_vec(
-                                    &SessionStreamError::InvalidPayload { detail },
+                                    &SessionStreamError::InvalidPayload {
+                                        detail: err.to_string(),
+                                    },
                                 )
                                 .unwrap_or_default();
                                 let ef = SessionStreamFrame::new(

@@ -965,6 +965,10 @@ pub fn push_service_map(
 struct RuntimeSlot {
     fingerprint: RuntimeFingerprint,
     evt_tx: OverlayEventTx,
+    /// Server tenant ObjectId for this enrollment so `drop_runtime_slot` reliably
+    /// revokes tenant-scoped remote session grants and broadcasts stream teardown
+    /// even when `RUNTIME_SLOTS` is keyed by `agent_id` (`Board A R6-A2`).
+    tenant_oid: Option<meshharbor_id::ObjectId>,
     /// FR-139 — retained so `Reattach` repoints an existing SSH server's
     /// `ActivitySink` onto the fresh control-WS sender and flushes offline
     /// queued events.
@@ -1030,23 +1034,58 @@ pub(crate) fn build_authorized_remote_peers(
 /// terminal `OverlayJoinRefused`) so the offline overlay tears down once the
 /// current connection drops its handle.
 pub fn drop_runtime_slot(tenant_id: &str) {
-    RUNTIME_SLOTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(tenant_id);
+    let (removed_slot, other_slot_shares_tenant) = {
+        let mut slots = RUNTIME_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = slots.remove(tenant_id);
+        let removed_tid = removed.as_ref().and_then(|s| s.tenant_oid);
+        let shared = removed_tid.is_some_and(|tid| {
+            slots.values().any(|s| s.tenant_oid == Some(tid))
+        });
+        (removed, shared)
+    };
     crate::p2pctl::clear_tenant_directory(tenant_id);
     crate::kwg_fastlane::clear_netmap_if_org(tenant_id);
-    if let Ok(tid_oid) = meshharbor_id::ObjectId::parse_str(tenant_id)
-        && let Some(hub) = crate::local_http_api::primary_hub()
+
+    let primary_hub = crate::local_http_api::primary_hub();
+    let resolved_tenant_oid = removed_slot
+        .as_ref()
+        .and_then(|s| s.tenant_oid)
+        .or_else(|| {
+            primary_hub.as_ref().and_then(|hub| {
+                if hub
+                    .session_stream
+                    .local_agent_id()
+                    .as_deref()
+                    .is_some_and(|aid| aid.eq_ignore_ascii_case(tenant_id.trim()))
+                {
+                    hub.session_stream
+                        .local_tenant_id()
+                        .and_then(|tid| meshharbor_id::ObjectId::parse_str(&tid).ok())
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| meshharbor_id::ObjectId::parse_str(tenant_id).ok());
+
+    if let (Some(tid_oid), Some(hub)) = (resolved_tenant_oid, primary_hub.as_ref())
+        && !other_slot_shares_tenant
     {
         hub.session_stream
             .clear_authorized_remote_peers_for_tenant(tid_oid);
+        // Clears grants AND broadcasts `GrantRevocationNotice::Tenant { tenant_id: tid_oid }`
+        // to immediately tear down every active remote QUIC stream in this tenant (`Board A R6-A2`)!
         hub.session_stream
             .clear_remote_session_grants_for_tenant(tid_oid);
     }
     // FR-141: persistent SSH hosts survive netstack teardown, so every org
-    // slot teardown must terminate that org's detached hosts explicitly.
+    // slot teardown must terminate that org's detached hosts explicitly (matching BOTH
+    // `org_runtime_key` AND real remote `tenant_id.to_hex()` descriptors — `Board A R6-A2`)!
     let org = tenant_id.to_string();
+    let extra_tenant_hex = resolved_tenant_oid
+        .filter(|_| !other_slot_shares_tenant)
+        .map(|oid| oid.to_hex())
+        .filter(|hex| !hex.eq_ignore_ascii_case(&org));
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         rt.spawn(async move {
             let _ = crate::ssh_persist::terminate_org(
@@ -1054,6 +1093,13 @@ pub fn drop_runtime_slot(tenant_id: &str) {
                 meshharbor_node_core::pty_resume::TerminateReason::OrgRemoved,
             )
             .await;
+            if let Some(tid_hex) = extra_tenant_hex {
+                let _ = crate::ssh_persist::terminate_org(
+                    &tid_hex,
+                    meshharbor_node_core::pty_resume::TerminateReason::OrgRemoved,
+                )
+                .await;
+            }
         });
     }
 }
@@ -1590,6 +1636,7 @@ pub async fn maybe_start(
             RuntimeSlot {
                 fingerprint,
                 evt_tx: evt_tx.clone(),
+                tenant_oid: meshharbor_id::ObjectId::parse_str(&cfg.tenant_id).ok(),
                 activity_sink: activity_sink_for_slot,
                 lifecycle_sink: lifecycle_sink_for_slot,
                 session_transport,

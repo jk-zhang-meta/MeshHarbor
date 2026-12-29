@@ -240,9 +240,313 @@ fn extract_required_desktop_auth_epoch(payload: &mut Value, op: &str) -> Result<
         })
 }
 
-/// Validate and normalize target `agent_id` so remote targets are forwarded
-/// faithfully to local `meshharbord` (which routes remote targets via overlay
-/// QUIC or fails closed with `remote_target_unreachable`, Board C #2).
+const REMOTE_GRANT_SESSION_SECS: u64 = 3600;
+
+/// Ephemeral keypair preparation returned by local `POST /api/local/session/remote-grant/prepare`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedRemoteGrant {
+    pub prepare_id: String,
+    pub public_key: String,
+}
+
+/// Signed-in-account remote SSH grant minted by Control Plane and bound inside
+/// local `meshharbord` for one exact `(account_epoch, target_agent_id)` (`Board A N4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoundRemoteGrant {
+    pub prepare_id: String,
+    pub grant_id: String,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedControlPlaneGrant {
+    grant_id: String,
+    expires_at_ms: u64,
+}
+
+/// Return the normalized lowercase target `agent_id` when it is non-empty and
+/// differs from the local daemon's `agent_id` (or when local `agent_id` is unknown).
+pub(crate) fn resolve_remote_target_agent_id(
+    target_agent_id: Option<&str>,
+    local_agent_id: Option<&str>,
+) -> Option<String> {
+    let target = target_agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())?;
+    if let Some(local) = local_agent_id.map(str::trim).filter(|s| !s.is_empty())
+        && local.eq_ignore_ascii_case(&target)
+    {
+        return None;
+    }
+    Some(target)
+}
+
+fn parse_prepared_remote_grant(val: &Value) -> Result<PreparedRemoteGrant, String> {
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let detail = val
+            .get("error")
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Local daemon rejected remote-grant/prepare");
+        return Err(detail.to_string());
+    }
+    let prepare_id = val
+        .get("prepare_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Local daemon remote-grant/prepare response missing prepare_id".to_string())?
+        .to_string();
+    let public_key = val
+        .get("public_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Local daemon remote-grant/prepare response missing public_key".to_string())?
+        .to_string();
+    if !public_key.starts_with("ssh-") {
+        return Err(
+            "Local daemon remote-grant/prepare returned invalid OpenSSH public_key".to_string(),
+        );
+    }
+    Ok(PreparedRemoteGrant {
+        prepare_id,
+        public_key,
+    })
+}
+
+fn parse_control_plane_remote_grant(val: &Value) -> Result<ValidatedControlPlaneGrant, String> {
+    if let Some(tf) = val
+        .get("two_factor")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let detail = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("two-factor authentication required by target device");
+        return Err(format!(
+            "Remote SSH grant requires two-factor authentication ({tf}): {detail}"
+        ));
+    }
+    if let Some(err) = val
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(format!("Remote SSH grant denied: {err}"));
+    }
+    if val.get("resume").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(
+            "Remote SSH grant denied: target grant does not permit resumable terminal sessions"
+                .to_string(),
+        );
+    }
+    let grant_id = val
+        .get("grant_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Remote SSH grant response missing grant_id".to_string())?
+        .to_string();
+    let expires_at_ms = val
+        .get("expires_at_ms")
+        .and_then(|v| v.as_u64())
+        .filter(|&ms| ms > 0)
+        .ok_or_else(|| "Remote SSH grant response missing valid expires_at_ms".to_string())?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if expires_at_ms <= now_ms {
+        return Err(format!(
+            "Remote SSH grant already expired (expires_at_ms={expires_at_ms}, now_ms={now_ms})"
+        ));
+    }
+    Ok(ValidatedControlPlaneGrant {
+        grant_id,
+        expires_at_ms,
+    })
+}
+
+fn validate_remote_grant_bind_response(val: &Value) -> Result<(), String> {
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let detail = val
+            .get("error")
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Local daemon rejected remote-grant/bind");
+        return Err(detail.to_string());
+    }
+    Ok(())
+}
+
+/// Acquire and bind a signed-in-account remote SSH grant (`Board A N4`):
+/// 1. Local daemon `POST /api/local/session/remote-grant/prepare` (private key stays in daemon).
+/// 2. Control Plane `POST /api/tenant/{tenant_id}/agent/{agent_id}/ssh` via signed-in user JWT.
+/// 3. Local daemon `POST /api/local/session/remote-grant/bind` for that exact `account_epoch`.
+///
+/// Strictly revalidates `desktop_auth_epoch` BEFORE and AFTER every async step and
+/// fails closed on any policy denial, missing `grant_id`, `!resume`, or epoch change.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn acquire_and_bind_remote_grant_with<
+    CheckEpoch,
+    PrepareF,
+    PrepareFut,
+    MintGrantF,
+    MintGrantFut,
+    BindF,
+    BindFut,
+>(
+    desktop_auth_epoch: u64,
+    daemon_account_epoch: u64,
+    principal_id: &str,
+    tenant_id: &str,
+    target_agent_id: &str,
+    account: Option<&str>,
+    check_epoch: CheckEpoch,
+    prepare_remote_grant: PrepareF,
+    mint_control_plane_grant: MintGrantF,
+    bind_remote_grant: BindF,
+) -> Result<BoundRemoteGrant, String>
+where
+    CheckEpoch: Fn(u64) -> Result<(), String>,
+    PrepareF: FnOnce(u64, Value) -> PrepareFut,
+    PrepareFut: std::future::Future<Output = Result<Value, String>>,
+    MintGrantF: FnOnce(u64, String, Value) -> MintGrantFut,
+    MintGrantFut: std::future::Future<Output = Result<Value, String>>,
+    BindF: FnOnce(u64, Value) -> BindFut,
+    BindFut: std::future::Future<Output = Result<Value, String>>,
+{
+    let tid = validate_oid(tenant_id, "tenant_id")?;
+    let aid = validate_oid(target_agent_id, "agent_id")?;
+    let clean_account = account
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    check_epoch(desktop_auth_epoch)?;
+    let prepare_body = json!({
+        "account_epoch": daemon_account_epoch,
+        "principal_id": principal_id,
+    });
+    let prepare_resp = prepare_remote_grant(desktop_auth_epoch, prepare_body).await?;
+    check_epoch(desktop_auth_epoch)?;
+    let prepared = parse_prepared_remote_grant(&prepare_resp)?;
+
+    let grant_route = format!("/api/tenant/{tid}/agent/{aid}/ssh");
+    let grant_body = json!({
+        "public_key": prepared.public_key,
+        "session_secs": REMOTE_GRANT_SESSION_SECS,
+        "account": clean_account,
+    });
+    check_epoch(desktop_auth_epoch)?;
+    let grant_resp = mint_control_plane_grant(desktop_auth_epoch, grant_route, grant_body).await?;
+    check_epoch(desktop_auth_epoch)?;
+    let validated = parse_control_plane_remote_grant(&grant_resp)?;
+
+    let bind_body = json!({
+        "account_epoch": daemon_account_epoch,
+        "principal_id": principal_id,
+        "prepare_id": prepared.prepare_id,
+        "target_agent_id": aid,
+        "grant_id": validated.grant_id,
+        "expires_at_ms": validated.expires_at_ms,
+    });
+    check_epoch(desktop_auth_epoch)?;
+    let bind_resp = bind_remote_grant(desktop_auth_epoch, bind_body).await?;
+    check_epoch(desktop_auth_epoch)?;
+    validate_remote_grant_bind_response(&bind_resp)?;
+
+    Ok(BoundRemoteGrant {
+        prepare_id: prepared.prepare_id,
+        grant_id: validated.grant_id,
+        expires_at_ms: validated.expires_at_ms,
+    })
+}
+
+/// Production signed-in-account remote SSH grant acquisition shared by
+/// `cmd_ssh_session_open`, `cmd_ssh_session_control`, and `cmd_terminal_stream_open`.
+pub(crate) async fn acquire_and_bind_remote_grant_for_epoch(
+    desktop_auth_epoch: u64,
+    daemon_account_epoch: u64,
+    principal_id: &str,
+    tenant_id: &str,
+    target_agent_id: &str,
+    account: Option<&str>,
+) -> Result<BoundRemoteGrant, String> {
+    acquire_and_bind_remote_grant_with(
+        desktop_auth_epoch,
+        daemon_account_epoch,
+        principal_id,
+        tenant_id,
+        target_agent_id,
+        account,
+        crate::commands::validate_terminal_auth_epoch,
+        |ep, body| async move {
+            crate::route_b_bridge::daemon_local_http_strict_for_epoch(
+                ep,
+                reqwest::Method::POST,
+                "/api/local/session/remote-grant/prepare",
+                Some(&body),
+                10,
+            )
+            .await
+        },
+        |ep, route, body| async move {
+            central_authed_json_for_epoch(
+                reqwest::Method::POST,
+                &route,
+                Some(&body),
+                Some(ep),
+            )
+            .await
+        },
+        |ep, body| async move {
+            crate::route_b_bridge::daemon_local_http_strict_for_epoch(
+                ep,
+                reqwest::Method::POST,
+                "/api/local/session/remote-grant/bind",
+                Some(&body),
+                10,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+/// Resolve the active signed-in account's `tenant_id` from desktop status when
+/// an IPC caller omitted `tenant_id`, strictly fenced by `desktop_auth_epoch`.
+pub(crate) async fn resolve_active_tenant_id_for_epoch(
+    desktop_auth_epoch: u64,
+) -> Result<Option<String>, String> {
+    crate::commands::validate_terminal_auth_epoch(desktop_auth_epoch)?;
+    let status = crate::commands::cmd_status().await;
+    crate::commands::validate_terminal_auth_epoch(desktop_auth_epoch)?;
+    let raw = status
+        .tenant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    match raw {
+        Some(tid) => Ok(Some(validate_oid(&tid, "tenant_id")?)),
+        None => Ok(None),
+    }
+}
+
+/// Validate and normalize target `agent_id` and optional `tenant_id` so remote
+/// targets are forwarded faithfully to local `meshharbord` (Board C #2, Board A N4).
 fn validate_forwarded_target_agent_id(payload: &mut Value, op: &str) -> Result<(), String> {
     let Some(obj) = payload.as_object_mut() else {
         return Err(format!("Invalid {op} payload: expected JSON object"));
@@ -254,23 +558,41 @@ fn validate_forwarded_target_agent_id(payload: &mut Value, op: &str) -> Result<(
             obj.insert("agent_id".to_string(), json!(valid));
         }
     }
+    if let Some(raw) = obj.get("tenant_id").and_then(|v| v.as_str()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let valid = validate_oid(trimmed, "tenant_id")?;
+            obj.insert("tenant_id".to_string(), json!(valid));
+        } else {
+            obj.remove("tenant_id");
+        }
+    }
     Ok(())
 }
 
 /// Execute an auth-epoch-fenced local daemon session mutation (`open` or `control`):
 /// 1. Requires non-zero `desktop_auth_epoch` (NEVER skipped when absent).
 /// 2. Validates `(desktop_auth_epoch == current_epoch && signed_in)` BEFORE and
-///    AFTER every `await` (transition sync, daemon identity discovery, and dispatch).
+///    AFTER every `await` (transition sync, daemon identity discovery, remote
+///    grant prepare/mint/bind, and dispatch).
 /// 3. NEVER substitutes a newer daemon `account_epoch` or `principal_id` when
 ///    the caller explicitly bound an older daemon identity.
-/// 4. Forwards target `agent_id` faithfully and surfaces remote daemon errors verbatim.
+/// 4. When targeting a remote agent (different from local daemon's `agent_id`),
+///    acquires and binds a signed-in-account SSH grant (`prepare` -> Control Plane
+///    `POST /api/tenant/{tid}/agent/{aid}/ssh` -> `bind`) and attaches
+///    `grant_prepare_id`, `grant_id`, and `grant_expires_at_ms` before dispatch.
+/// 5. Forwards target `agent_id` faithfully and surfaces remote daemon errors verbatim.
 #[allow(clippy::too_many_arguments)]
-async fn execute_fenced_local_session_mutation<
+async fn execute_fenced_local_session_mutation_with_grant<
     CheckEpoch,
     SyncF,
     SyncFut,
     ResolveDaemon,
     ResolveDaemonFut,
+    ResolveFallbackTenant,
+    ResolveFallbackTenantFut,
+    AcquireGrant,
+    AcquireGrantFut,
     Dispatch,
     DispatchFut,
 >(
@@ -279,6 +601,8 @@ async fn execute_fenced_local_session_mutation<
     check_epoch: CheckEpoch,
     sync_transition: SyncF,
     resolve_daemon: ResolveDaemon,
+    resolve_fallback_tenant: ResolveFallbackTenant,
+    acquire_remote_grant: AcquireGrant,
     dispatch: Dispatch,
 ) -> Result<Value, String>
 where
@@ -286,7 +610,13 @@ where
     SyncF: FnOnce() -> SyncFut,
     SyncFut: std::future::Future<Output = Result<(), String>>,
     ResolveDaemon: FnOnce() -> ResolveDaemonFut,
-    ResolveDaemonFut: std::future::Future<Output = Result<(u64, String), String>>,
+    ResolveDaemonFut: std::future::Future<
+        Output = Result<crate::terminal_stream::DaemonSessionIdentity, String>,
+    >,
+    ResolveFallbackTenant: FnOnce(u64) -> ResolveFallbackTenantFut,
+    ResolveFallbackTenantFut: std::future::Future<Output = Result<Option<String>, String>>,
+    AcquireGrant: FnOnce(u64, u64, String, String, String, Option<String>) -> AcquireGrantFut,
+    AcquireGrantFut: std::future::Future<Output = Result<BoundRemoteGrant, String>>,
     Dispatch: FnOnce(u64, Value) -> DispatchFut,
     DispatchFut: std::future::Future<Output = Result<Value, String>>,
 {
@@ -307,40 +637,104 @@ where
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let target_agent_id = payload
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let explicit_tenant_id = payload
+        .get("tenant_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let requested_account = payload
+        .get("remote_user")
+        .or_else(|| payload.get("account"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     sync_transition().await?;
     check_epoch(desktop_ep)?;
 
-    let (daemon_ep, daemon_pid) = resolve_daemon().await?;
+    let daemon = resolve_daemon().await?;
     // Revalidate IMMEDIATELY after async daemon discovery before binding/dispatch!
     check_epoch(desktop_ep)?;
 
     if let Some(expected_daemon_ep) = caller_daemon_epoch
-        && expected_daemon_ep != daemon_ep
+        && expected_daemon_ep != daemon.account_epoch
     {
         return Err(format!(
-            "AccountEpochMismatch during {op}: daemon epoch changed from {expected_daemon_ep} to {daemon_ep}"
+            "AccountEpochMismatch during {op}: daemon epoch changed from {expected_daemon_ep} to {}",
+            daemon.account_epoch
         ));
     }
     if let Some(ref expected_pid) = caller_principal_id
-        && !daemon_pid.is_empty()
-        && expected_pid != &daemon_pid
+        && !daemon.principal_id.is_empty()
+        && expected_pid != &daemon.principal_id
     {
         return Err(format!(
-            "AccountEpochMismatch during {op}: daemon principal changed from {expected_pid} to {daemon_pid}"
+            "AccountEpochMismatch during {op}: daemon principal changed from {expected_pid} to {}",
+            daemon.principal_id
         ));
     }
 
+    let effective_daemon_epoch = caller_daemon_epoch.unwrap_or(daemon.account_epoch);
+    let effective_principal_id = caller_principal_id
+        .clone()
+        .unwrap_or_else(|| daemon.principal_id.clone());
+
+    let bound_grant = if let Some(remote_aid) =
+        resolve_remote_target_agent_id(target_agent_id.as_deref(), daemon.local_agent_id.as_deref())
+    {
+        let resolved_tid = match explicit_tenant_id {
+            Some(tid) => Some(tid),
+            None => {
+                let fallback = resolve_fallback_tenant(desktop_ep).await?;
+                check_epoch(desktop_ep)?;
+                fallback
+            }
+        };
+        if let Some(tid) = resolved_tid {
+            let bound = acquire_remote_grant(
+                desktop_ep,
+                effective_daemon_epoch,
+                effective_principal_id.clone(),
+                tid.clone(),
+                remote_aid,
+                requested_account,
+            )
+            .await?;
+            check_epoch(desktop_ep)?;
+            Some((tid, bound))
+        } else if daemon.local_agent_id.is_some() {
+            return Err(format!(
+                "Remote {op} requires tenant_id to authorize signed-in account grant"
+            ));
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if let Some(obj) = payload.as_object_mut() {
         obj.remove("daemon_account_epoch");
-        obj.insert(
-            "account_epoch".to_string(),
-            json!(caller_daemon_epoch.unwrap_or(daemon_ep)),
-        );
-        if let Some(pid) = caller_principal_id {
-            obj.insert("principal_id".to_string(), json!(pid));
-        } else if !daemon_pid.is_empty() {
-            obj.insert("principal_id".to_string(), json!(daemon_pid));
+        obj.insert("account_epoch".to_string(), json!(effective_daemon_epoch));
+        if !effective_principal_id.is_empty() {
+            obj.insert("principal_id".to_string(), json!(effective_principal_id));
+        }
+        if let Some((tid, bound)) = bound_grant {
+            obj.insert("tenant_id".to_string(), json!(tid));
+            obj.insert("grant_prepare_id".to_string(), json!(bound.prepare_id));
+            obj.insert("grant_id".to_string(), json!(bound.grant_id));
+            obj.insert(
+                "grant_expires_at_ms".to_string(),
+                json!(bound.expires_at_ms),
+            );
         }
     }
 
@@ -351,14 +745,75 @@ where
     Ok(reply)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn execute_fenced_local_session_mutation<
+    CheckEpoch,
+    SyncF,
+    SyncFut,
+    ResolveDaemon,
+    ResolveDaemonFut,
+    Dispatch,
+    DispatchFut,
+>(
+    op: &str,
+    payload: Value,
+    check_epoch: CheckEpoch,
+    sync_transition: SyncF,
+    resolve_daemon: ResolveDaemon,
+    dispatch: Dispatch,
+) -> Result<Value, String>
+where
+    CheckEpoch: Fn(u64) -> Result<(), String>,
+    SyncF: FnOnce() -> SyncFut,
+    SyncFut: std::future::Future<Output = Result<(), String>>,
+    ResolveDaemon: FnOnce() -> ResolveDaemonFut,
+    ResolveDaemonFut: std::future::Future<Output = Result<(u64, String), String>>,
+    Dispatch: FnOnce(u64, Value) -> DispatchFut,
+    DispatchFut: std::future::Future<Output = Result<Value, String>>,
+{
+    execute_fenced_local_session_mutation_with_grant(
+        op,
+        payload,
+        check_epoch,
+        sync_transition,
+        || async move {
+            let (account_epoch, principal_id) = resolve_daemon().await?;
+            Ok(crate::terminal_stream::DaemonSessionIdentity {
+                account_epoch,
+                principal_id,
+                local_agent_id: None,
+            })
+        },
+        |_| async { Ok(None) },
+        |_, _, _, _, _, _| async {
+            Err("unexpected remote grant acquisition in local-only test helper".to_string())
+        },
+        dispatch,
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn cmd_ssh_session_open(payload: Value) -> Result<Value, String> {
-    execute_fenced_local_session_mutation(
+    execute_fenced_local_session_mutation_with_grant(
         "session open",
         payload,
         crate::commands::validate_terminal_auth_epoch,
         || crate::route_b_bridge::ensure_daemon_account_transition_synced("session_open"),
-        crate::terminal_stream::resolve_daemon_account_epoch_strict,
+        crate::terminal_stream::resolve_daemon_session_identity_strict,
+        resolve_active_tenant_id_for_epoch,
+        |desktop_ep, daemon_ep, principal_id, tid, target_aid, account| async move {
+            acquire_and_bind_remote_grant_for_epoch(
+                desktop_ep,
+                daemon_ep,
+                &principal_id,
+                &tid,
+                &target_aid,
+                account.as_deref(),
+            )
+            .await
+        },
         |desktop_ep, body| async move {
             crate::route_b_bridge::daemon_local_http_strict_for_epoch(
                 desktop_ep,
@@ -375,12 +830,24 @@ pub async fn cmd_ssh_session_open(payload: Value) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn cmd_ssh_session_control(payload: Value) -> Result<Value, String> {
-    execute_fenced_local_session_mutation(
+    execute_fenced_local_session_mutation_with_grant(
         "session control",
         payload,
         crate::commands::validate_terminal_auth_epoch,
         || crate::route_b_bridge::ensure_daemon_account_transition_synced("session_control"),
-        crate::terminal_stream::resolve_daemon_account_epoch_strict,
+        crate::terminal_stream::resolve_daemon_session_identity_strict,
+        resolve_active_tenant_id_for_epoch,
+        |desktop_ep, daemon_ep, principal_id, tid, target_aid, account| async move {
+            acquire_and_bind_remote_grant_for_epoch(
+                desktop_ep,
+                daemon_ep,
+                &principal_id,
+                &tid,
+                &target_aid,
+                account.as_deref(),
+            )
+            .await
+        },
         |desktop_ep, body| async move {
             crate::route_b_bridge::daemon_local_http_strict_for_epoch(
                 desktop_ep,
@@ -1056,5 +1523,415 @@ mod tests {
             Some("507f1f77bcf86cd799439011")
         );
         assert!(err.contains("remote_target_unreachable"));
+    }
+
+    #[tokio::test]
+    async fn remote_session_open_and_control_prepare_mint_bind_and_attach_grant_fields() {
+        let tenant_id = "65f000000000000000000001";
+        let local_agent = "65f000000000000000000010";
+        let remote_agent = "65f000000000000000000022";
+        let future_exp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+
+        for (op, input_payload) in [
+            (
+                "session open",
+                json!({
+                    "desktop_auth_epoch": 12,
+                    "tenant_id": tenant_id,
+                    "agent_id": remote_agent.to_ascii_uppercase(),
+                    "remote_user": "deploy",
+                    "command": "bash"
+                }),
+            ),
+            (
+                "session control",
+                json!({
+                    "desktop_auth_epoch": 12,
+                    "tenant_id": tenant_id,
+                    "agent_id": remote_agent,
+                    "session_id": Uuid::new_v4().to_string(),
+                    "host_incarnation": Uuid::new_v4().to_string(),
+                    "action": "attach"
+                }),
+            ),
+        ] {
+            let steps = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+            let dispatched_body = std::sync::Arc::new(Mutex::new(None::<Value>));
+
+            let steps_p = std::sync::Arc::clone(&steps);
+            let steps_m = std::sync::Arc::clone(&steps);
+            let steps_b = std::sync::Arc::clone(&steps);
+            let steps_d = std::sync::Arc::clone(&steps);
+            let disp_cap = std::sync::Arc::clone(&dispatched_body);
+
+            let reply = execute_fenced_local_session_mutation_with_grant(
+                op,
+                input_payload,
+                |ep| (ep == 12).then_some(()).ok_or_else(|| "AccountEpochMismatch".into()),
+                || async { Ok(()) },
+                || async {
+                    Ok(crate::terminal_stream::DaemonSessionIdentity {
+                        account_epoch: 5,
+                        principal_id: "signed-in-alice".to_string(),
+                        local_agent_id: Some(local_agent.to_string()),
+                    })
+                },
+                |_| async { Ok(None) },
+                move |ep, daemon_ep, principal, tid, target_aid, account| async move {
+                    acquire_and_bind_remote_grant_with(
+                        ep,
+                        daemon_ep,
+                        &principal,
+                        &tid,
+                        &target_aid,
+                        account.as_deref(),
+                        |cur| (cur == 12).then_some(()).ok_or_else(|| "AccountEpochMismatch".into()),
+                        move |prep_ep, body| async move {
+                            assert_eq!(prep_ep, 12);
+                            assert_eq!(body["account_epoch"], 5);
+                            assert_eq!(body["principal_id"], "signed-in-alice");
+                            steps_p.lock().unwrap().push("prepare".to_string());
+                            Ok(json!({
+                                "ok": true,
+                                "prepare_id": "prep-abc-123",
+                                "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey desktop"
+                            }))
+                        },
+                        move |mint_ep, route, body| async move {
+                            assert_eq!(mint_ep, 12);
+                            assert_eq!(route, format!("/api/tenant/{tenant_id}/agent/{remote_agent}/ssh"));
+                            assert_eq!(body["public_key"], "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey desktop");
+                            assert_eq!(body["session_secs"], 3600);
+                            if op == "session open" {
+                                assert_eq!(body["account"], "deploy");
+                            }
+                            steps_m.lock().unwrap().push(format!("mint:{route}"));
+                            Ok(json!({
+                                "grant_id": "grant-signed-in-99",
+                                "expires_at_ms": future_exp_ms,
+                                "resume": true
+                            }))
+                        },
+                        move |bind_ep, body| async move {
+                            assert_eq!(bind_ep, 12);
+                            assert_eq!(body["account_epoch"], 5);
+                            assert_eq!(body["principal_id"], "signed-in-alice");
+                            assert_eq!(body["prepare_id"], "prep-abc-123");
+                            assert_eq!(body["target_agent_id"], remote_agent);
+                            assert_eq!(body["grant_id"], "grant-signed-in-99");
+                            assert_eq!(body["expires_at_ms"], future_exp_ms);
+                            steps_b.lock().unwrap().push("bind".to_string());
+                            Ok(json!({ "ok": true }))
+                        },
+                    )
+                    .await
+                },
+                move |ep, body| async move {
+                    assert_eq!(ep, 12);
+                    steps_d.lock().unwrap().push(format!("dispatch:{op}"));
+                    *disp_cap.lock().unwrap() = Some(body);
+                    Ok(json!({ "ok": true }))
+                },
+            )
+            .await
+            .expect("remote session mutation must prepare -> mint -> bind -> dispatch");
+
+            assert_eq!(reply["ok"], true);
+            assert_eq!(
+                *steps.lock().unwrap(),
+                vec![
+                    "prepare".to_string(),
+                    format!("mint:/api/tenant/{tenant_id}/agent/{remote_agent}/ssh"),
+                    "bind".to_string(),
+                    format!("dispatch:{op}"),
+                ]
+            );
+            let sent = dispatched_body.lock().unwrap().clone().unwrap();
+            assert_eq!(sent["agent_id"], remote_agent);
+            assert_eq!(sent["tenant_id"], tenant_id);
+            assert_eq!(sent["grant_prepare_id"], "prep-abc-123");
+            assert_eq!(sent["grant_id"], "grant-signed-in-99");
+            assert_eq!(sent["grant_expires_at_ms"], future_exp_ms);
+        }
+
+        // Local target (target_agent_id == local_agent_id) MUST bypass remote grant flow!
+        let grant_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gc = std::sync::Arc::clone(&grant_called);
+        let local_reply = execute_fenced_local_session_mutation_with_grant(
+            "session open",
+            json!({
+                "desktop_auth_epoch": 12,
+                "tenant_id": tenant_id,
+                "agent_id": local_agent,
+                "command": "bash"
+            }),
+            |ep| (ep == 12).then_some(()).ok_or_else(|| "AccountEpochMismatch".into()),
+            || async { Ok(()) },
+            || async {
+                Ok(crate::terminal_stream::DaemonSessionIdentity {
+                    account_epoch: 5,
+                    principal_id: "signed-in-alice".to_string(),
+                    local_agent_id: Some(local_agent.to_string()),
+                })
+            },
+            |_| async { Ok(None) },
+            move |_, _, _, _, _, _| async move {
+                gc.store(true, std::sync::atomic::Ordering::Release);
+                Err("local target must not request remote grant".into())
+            },
+            |_, body| async move {
+                assert!(body.get("grant_id").is_none());
+                assert!(body.get("grant_prepare_id").is_none());
+                Ok(json!({ "ok": true }))
+            },
+        )
+        .await
+        .expect("local session open must skip remote grant");
+        assert_eq!(local_reply["ok"], true);
+        assert!(!grant_called.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn remote_session_mutation_fails_closed_on_grant_403_or_policy_denial_without_open() {
+        let tenant_id = "65f000000000000000000001";
+        let local_agent = "65f000000000000000000010";
+        let remote_agent = "65f000000000000000000022";
+        let future_exp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+
+        let denial_cases: Vec<(&str, Result<Value, String>, &str)> = vec![
+            (
+                "http_403_forbidden",
+                Err("Forbidden: caller lacks SSH_DEVICE permission (HTTP 403)".to_string()),
+                "403",
+            ),
+            (
+                "http_200_policy_error",
+                Ok(json!({ "error": "SSH policy denied for this account", "resume": false })),
+                "SSH policy denied",
+            ),
+            (
+                "resume_false",
+                Ok(json!({
+                    "grant_id": "grant-no-resume",
+                    "expires_at_ms": future_exp_ms,
+                    "resume": false
+                })),
+                "resumable",
+            ),
+            (
+                "missing_grant_id",
+                Ok(json!({
+                    "expires_at_ms": future_exp_ms,
+                    "resume": true
+                })),
+                "missing grant_id",
+            ),
+        ];
+
+        for (label, mint_result, expected_substr) in denial_cases {
+            let bind_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let open_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let bc = std::sync::Arc::clone(&bind_called);
+            let oc = std::sync::Arc::clone(&open_called);
+
+            let err = execute_fenced_local_session_mutation_with_grant(
+                "session open",
+                json!({
+                    "desktop_auth_epoch": 14,
+                    "tenant_id": tenant_id,
+                    "agent_id": remote_agent,
+                    "command": "bash"
+                }),
+                |ep| (ep == 14).then_some(()).ok_or_else(|| "AccountEpochMismatch".into()),
+                || async { Ok(()) },
+                || async {
+                    Ok(crate::terminal_stream::DaemonSessionIdentity {
+                        account_epoch: 6,
+                        principal_id: "signed-in-bob".to_string(),
+                        local_agent_id: Some(local_agent.to_string()),
+                    })
+                },
+                |_| async { Ok(None) },
+                move |ep, daemon_ep, principal, tid, target_aid, account| async move {
+                    acquire_and_bind_remote_grant_with(
+                        ep,
+                        daemon_ep,
+                        &principal,
+                        &tid,
+                        &target_aid,
+                        account.as_deref(),
+                        |cur| (cur == 14).then_some(()).ok_or_else(|| "AccountEpochMismatch".into()),
+                        |_, _| async {
+                            Ok(json!({
+                                "ok": true,
+                                "prepare_id": "prep-deny-1",
+                                "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDenyKey"
+                            }))
+                        },
+                        |_, _, _| async move { mint_result },
+                        move |_, _| async move {
+                            bc.store(true, std::sync::atomic::Ordering::Release);
+                            Ok(json!({ "ok": true }))
+                        },
+                    )
+                    .await
+                },
+                move |_, _| async move {
+                    oc.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(json!({ "ok": true }))
+                },
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                err.contains(expected_substr),
+                "case {label}: expected `{expected_substr}` in `{err}`"
+            );
+            assert!(
+                !bind_called.load(std::sync::atomic::Ordering::Acquire),
+                "case {label}: must NEVER call remote-grant/bind after Control Plane denial"
+            );
+            assert!(
+                !open_called.load(std::sync::atomic::Ordering::Acquire),
+                "case {label}: must NEVER call daemon session open after Control Plane denial"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_session_mutation_fails_closed_when_desktop_auth_epoch_changes_mid_flight() {
+        #[derive(Clone, Copy)]
+        enum EpochShiftPoint {
+            DuringPrepare,
+            DuringControlPlaneMint,
+            DuringBind,
+        }
+
+        let tenant_id = "65f000000000000000000001";
+        let local_agent = "65f000000000000000000010";
+        let remote_agent = "65f000000000000000000022";
+        let future_exp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+
+        for shift_at in [
+            EpochShiftPoint::DuringPrepare,
+            EpochShiftPoint::DuringControlPlaneMint,
+            EpochShiftPoint::DuringBind,
+        ] {
+            let active_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(20));
+            let mint_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let bind_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let open_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            let ep_chk1 = std::sync::Arc::clone(&active_epoch);
+            let ep_chk2 = std::sync::Arc::clone(&active_epoch);
+            let ep_prep = std::sync::Arc::clone(&active_epoch);
+            let ep_mint = std::sync::Arc::clone(&active_epoch);
+            let ep_bind = std::sync::Arc::clone(&active_epoch);
+            let mc = std::sync::Arc::clone(&mint_called);
+            let bc = std::sync::Arc::clone(&bind_called);
+            let oc = std::sync::Arc::clone(&open_called);
+
+            let err = execute_fenced_local_session_mutation_with_grant(
+                "session open",
+                json!({
+                    "desktop_auth_epoch": 20,
+                    "tenant_id": tenant_id,
+                    "agent_id": remote_agent,
+                    "command": "bash"
+                }),
+                move |ep| {
+                    let cur = ep_chk1.load(std::sync::atomic::Ordering::Acquire);
+                    (cur == ep)
+                        .then_some(())
+                        .ok_or_else(|| format!("AccountEpochMismatch: active {cur}, got {ep}"))
+                },
+                || async { Ok(()) },
+                || async {
+                    Ok(crate::terminal_stream::DaemonSessionIdentity {
+                        account_epoch: 10,
+                        principal_id: "alice".to_string(),
+                        local_agent_id: Some(local_agent.to_string()),
+                    })
+                },
+                |_| async { Ok(None) },
+                move |ep, daemon_ep, principal, tid, target_aid, account| async move {
+                    acquire_and_bind_remote_grant_with(
+                        ep,
+                        daemon_ep,
+                        &principal,
+                        &tid,
+                        &target_aid,
+                        account.as_deref(),
+                        move |cur_ep| {
+                            let cur = ep_chk2.load(std::sync::atomic::Ordering::Acquire);
+                            (cur == cur_ep).then_some(()).ok_or_else(|| {
+                                format!("AccountEpochMismatch: active {cur}, got {cur_ep}")
+                            })
+                        },
+                        move |_, _| async move {
+                            if matches!(shift_at, EpochShiftPoint::DuringPrepare) {
+                                ep_prep.store(21, std::sync::atomic::Ordering::Release);
+                            }
+                            Ok(json!({
+                                "ok": true,
+                                "prepare_id": "prep-race-1",
+                                "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRaceKey"
+                            }))
+                        },
+                        move |_, _, _| async move {
+                            mc.store(true, std::sync::atomic::Ordering::Release);
+                            if matches!(shift_at, EpochShiftPoint::DuringControlPlaneMint) {
+                                ep_mint.store(21, std::sync::atomic::Ordering::Release);
+                            }
+                            Ok(json!({
+                                "grant_id": "grant-race-1",
+                                "expires_at_ms": future_exp_ms,
+                                "resume": true
+                            }))
+                        },
+                        move |_, _| async move {
+                            bc.store(true, std::sync::atomic::Ordering::Release);
+                            if matches!(shift_at, EpochShiftPoint::DuringBind) {
+                                ep_bind.store(21, std::sync::atomic::Ordering::Release);
+                            }
+                            Ok(json!({ "ok": true }))
+                        },
+                    )
+                    .await
+                },
+                move |_, _| async move {
+                    oc.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(json!({ "ok": true }))
+                },
+            )
+            .await
+            .unwrap_err();
+
+            assert!(err.contains("AccountEpochMismatch"), "got: {err}");
+            assert!(
+                !open_called.load(std::sync::atomic::Ordering::Acquire),
+                "must NEVER dispatch daemon open after mid-flight epoch bump"
+            );
+            if matches!(shift_at, EpochShiftPoint::DuringPrepare) {
+                assert!(!mint_called.load(std::sync::atomic::Ordering::Acquire));
+                assert!(!bind_called.load(std::sync::atomic::Ordering::Acquire));
+            }
+            if matches!(shift_at, EpochShiftPoint::DuringControlPlaneMint) {
+                assert!(!bind_called.load(std::sync::atomic::Ordering::Acquire));
+            }
+        }
     }
 }

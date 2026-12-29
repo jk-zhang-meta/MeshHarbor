@@ -51,6 +51,26 @@ pub enum HostHandoffOutcome {
     Unknown,
 }
 
+/// Authoritative host-side outcome returned when cancelling a `handoff_id` transaction
+/// (`Board A F2`, `Board C #1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HostHandoffCancelOutcome {
+    /// Cancellation tombstone recorded and any pending quiescence / handoff cleared;
+    /// this `handoff_id` can NEVER promote in the future.
+    Cancelled,
+    /// Handoff commit already beat cancellation on this host; returns the authoritative
+    /// committed lease and confirmed input offset so the caller adopts the commit cleanly.
+    AlreadyCommitted {
+        lease: WriterLease,
+        confirmed_input_offset: u64,
+    },
+    /// Target session has already exited; no promotion is possible.
+    SessionExited {
+        exit_code: Option<i32>,
+    },
+}
+
 /// Caller identity supplied over OS-ACL-protected local IPC by `meshharbord`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerIdentity {
@@ -937,19 +957,69 @@ impl SessionArbiter {
             .unwrap_or(HostHandoffOutcome::Unknown)
     }
 
-    /// Actively cancel a pending handoff or revoke a lease promoted for `handoff_id`
-    /// (called on account transition / epoch disposal so a host NEVER promotes or retains
-    /// a disposed account's handoff grant — `Board A F7`).
+    /// Return `(writer_gen, binding_gen, binding_id, handoff_id)` if the arbiter is
+    /// currently parked in `QuiesceState::Pending` for a handoff matching `binding_id`
+    /// or `handoff_id` (`Board C #1`).
+    pub fn pending_quiescence_handoff_match(
+        &self,
+        binding_id: Option<Uuid>,
+        handoff_id: Option<Uuid>,
+    ) -> Option<(u64, u64, Uuid, Option<Uuid>)> {
+        let QuiesceState::Pending(ref p) = self.quiesce_state else {
+            return None;
+        };
+        if !p.is_handoff_commit {
+            return None;
+        }
+        let matches_bid = binding_id.is_some_and(|bid| p.binding_id == bid);
+        let matches_hid = handoff_id.is_some_and(|hid| p.handoff_id == Some(hid));
+        if matches_bid || matches_hid {
+            Some((p.writer_gen, p.binding_gen, p.binding_id, p.handoff_id))
+        } else {
+            None
+        }
+    }
+
+    /// Authoritatively cancel a pending handoff transaction returning a distinct
+    /// [`HostHandoffCancelOutcome`] (`Cancelled`, `AlreadyCommitted`, or `SessionExited`)
+    /// (`Board A F2`, `Board C #1`, `Board A F7`).
     ///
-    /// ALWAYS records `handoff_id` in the bounded `cancelled_handoff_tombstones` set so
-    /// even a delayed/raced commit arriving later is deterministically rejected!
-    pub fn cancel_handoff_transaction(
+    /// - When `revoke_if_committed == false` (client `/abort` or recipient disconnect) and the
+    ///   handoff already committed before cancellation arrived, preserves the committed writer
+    ///   and returns `HostHandoffCancelOutcome::AlreadyCommitted { lease, confirmed_input_offset }`
+    ///   so the caller adopts the commit cleanly instead of leaving an orphan writer!
+    /// - When `revoke_if_committed == true` (account transition / epoch disposal), revokes even
+    ///   an already-committed writer lease matching this `handoff_id` and records the tombstone!
+    /// - In every `Cancelled` / `SessionExited` outcome, ALWAYS records `handoff_id` in
+    ///   `cancelled_handoff_tombstones` so a delayed or raced commit can NEVER promote later.
+    pub fn cancel_handoff_transaction_authoritative(
         &mut self,
         handoff_id: Uuid,
         reason: &str,
+        revoke_if_committed: bool,
         now_ms: u64,
-    ) -> (bool, Vec<ArbiterEffect>) {
+    ) -> (HostHandoffCancelOutcome, bool, Vec<ArbiterEffect>) {
         let _ = self.expire_timeouts(now_ms);
+
+        // If a non-disposal `/abort` loses the race against a live commit, report
+        // `AlreadyCommitted` intact without revoking the promoted writer!
+        if !revoke_if_committed
+            && self.exited.is_none()
+            && let Some(HostHandoffOutcome::Committed {
+                lease,
+                confirmed_input_offset,
+            }) = self.handoff_outcomes.get(&handoff_id).cloned()
+        {
+            return (
+                HostHandoffCancelOutcome::AlreadyCommitted {
+                    lease,
+                    confirmed_input_offset,
+                },
+                false,
+                Vec::new(),
+            );
+        }
+
         self.record_cancelled_handoff_tombstone(handoff_id);
         let mut effects = Vec::new();
         let mut affected = false;
@@ -958,12 +1028,6 @@ impl SessionArbiter {
             && p.handoff_id == Some(handoff_id)
         {
             self.quiesce_state = QuiesceState::Idle;
-            self.record_handoff_outcome(
-                handoff_id,
-                HostHandoffOutcome::Rejected {
-                    reason: reason.to_string(),
-                },
-            );
             affected = true;
         }
 
@@ -971,17 +1035,12 @@ impl SessionArbiter {
             && ph.handoff_id == handoff_id
         {
             self.pending_handoff = None;
-            self.record_handoff_outcome(
-                handoff_id,
-                HostHandoffOutcome::Rejected {
-                    reason: reason.to_string(),
-                },
-            );
             affected = true;
         }
 
-        if let Some(HostHandoffOutcome::Committed { lease, .. }) =
-            self.handoff_outcomes.get(&handoff_id).cloned()
+        if revoke_if_committed
+            && let Some(HostHandoffOutcome::Committed { lease, .. }) =
+                self.handoff_outcomes.get(&handoff_id).cloned()
             && let Some(ref active) = self.active_writer
             && active.writer_gen == lease.writer_gen
         {
@@ -995,6 +1054,20 @@ impl SessionArbiter {
             affected = true;
         }
 
+        if let Some(exit_code) = self.exited {
+            self.record_handoff_outcome(
+                handoff_id,
+                HostHandoffOutcome::Rejected {
+                    reason: reason.to_string(),
+                },
+            );
+            return (
+                HostHandoffCancelOutcome::SessionExited { exit_code },
+                affected,
+                effects,
+            );
+        }
+
         self.record_handoff_outcome(
             handoff_id,
             HostHandoffOutcome::Rejected {
@@ -1002,6 +1075,23 @@ impl SessionArbiter {
             },
         );
 
+        (HostHandoffCancelOutcome::Cancelled, affected, effects)
+    }
+
+    /// Actively cancel a pending handoff or revoke a lease promoted for `handoff_id`
+    /// (called on account transition / epoch disposal so a host NEVER promotes or retains
+    /// a disposed account's handoff grant — `Board A F7`).
+    ///
+    /// ALWAYS records `handoff_id` in the bounded `cancelled_handoff_tombstones` set so
+    /// even a delayed/raced commit arriving later is deterministically rejected!
+    pub fn cancel_handoff_transaction(
+        &mut self,
+        handoff_id: Uuid,
+        reason: &str,
+        now_ms: u64,
+    ) -> (bool, Vec<ArbiterEffect>) {
+        let (_outcome, affected, effects) =
+            self.cancel_handoff_transaction_authoritative(handoff_id, reason, true, now_ms);
         (affected, effects)
     }
 

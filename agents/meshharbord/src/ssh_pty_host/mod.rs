@@ -119,6 +119,8 @@ pub(crate) const IPC_SESSION_HANDOFF_CANCEL: u8 = 0xA0;
 pub(crate) const IPC_SESSION_RECORDING_QUOTA_ACK: u8 = 0xA1;
 #[cfg(feature = "ssh-server")]
 pub(crate) const IPC_SESSION_QUIESCE_CANCEL: u8 = 0xA2;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_HANDOFF_CANCEL_RESP: u8 = 0xA3;
 
 /// Bounded post-exit PTY drain budget (`2,000 ms`) and strictly larger host teardown
 /// ceiling headroom (`2,500 ms`) so teardown never drops `ev_rx` prematurely (`Board A F10`).
@@ -266,12 +268,27 @@ pub struct SessionHandoffQueryIpcResponse {
 }
 
 /// Authoritative per-`handoff_id` cancellation/revocation request sent from daemon
-/// to `ssh-pty-host` on account transition so a pending host grant cannot later promote (`Board A F7`).
+/// to `ssh-pty-host` (`Board A F2`, `Board A F7`, `Board C #1`).
 #[cfg(feature = "ssh-server")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionHandoffCancelIpcRequest {
     pub handoff_id: uuid::Uuid,
     pub reason: String,
+    /// When `true` (account transition / epoch disposal), revokes even an already-committed
+    /// writer lease for `handoff_id`. When `false` (client `/abort`), reports
+    /// `HostHandoffCancelOutcome::AlreadyCommitted` if commit beat abort so CLI adopts it!
+    #[serde(default)]
+    pub revoke_if_committed: bool,
+}
+
+/// Authoritative per-`handoff_id` cancellation reply returned by `ssh-pty-host`
+/// (`Board A F2`, `Board C #1`).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHandoffCancelIpcResponse {
+    pub handoff_id: uuid::Uuid,
+    pub outcome: arbiter::HostHandoffCancelOutcome,
+    pub host_incarnation: uuid::Uuid,
 }
 
 /// Authoritative notification policy update persisted on target `ssh-pty-host` (`Board C P2 #4`).
@@ -325,6 +342,15 @@ pub struct SessionSubscribeEventsRequest {
     pub include_snapshot: bool,
     #[serde(default)]
     pub include_directory_events: bool,
+    /// Optional prepared handoff recipient binding UUID carried by a subscribed recipient
+    /// stream so `ssh-pty-host` associates parked `QuiescencePending` handoffs with this
+    /// exact IPC connection and cancels/tombstones on premature disconnect (`Board C #1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_binding_id: Option<uuid::Uuid>,
+    /// Optional `handoff_id` associated with `handoff_binding_id` for authoritative
+    /// disconnect cancellation (`Board C #1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<uuid::Uuid>,
 }
 
 /// Unsolicited structured events pushed from `ssh-pty-host` to subscribed daemon
@@ -1017,6 +1043,11 @@ struct HostCore {
     /// (STRICTLY BEFORE publishing promotion), so `handle_conn_dropped(conn_id)` ALWAYS disconnects
     /// the exact promoted binding even if IPC disconnect races delivery!
     established_stream_bindings: std::collections::HashMap<u64, (u64, u64, uuid::Uuid)>,
+    /// Bounded set of prepared handoff `recipient_binding_id`s whose subscribed recipient
+    /// stream disconnected before promotion completed, preventing orphan handoff promotion
+    /// if a commit arrives or settles after the recipient already departed (`Board C #1`).
+    disconnected_handoff_bindings: std::collections::HashSet<uuid::Uuid>,
+    disconnected_handoff_binding_order: std::collections::VecDeque<uuid::Uuid>,
     /// Explicit counter of subscriber `OutputOverflow` / `Exited` delivery timeouts during shutdown (`Board A F9`).
     shutdown_event_flush_failures: u64,
     /// Active writer lease minted by [`arbiter::SessionArbiter`] for the attached legacy SSH conn.
@@ -1198,6 +1229,8 @@ impl HostCore {
             pending_session_control_quiesce: None,
             pending_quiescence_owner: None,
             established_stream_bindings: std::collections::HashMap::new(),
+            disconnected_handoff_bindings: std::collections::HashSet::new(),
+            disconnected_handoff_binding_order: std::collections::VecDeque::new(),
             shutdown_event_flush_failures: 0,
             legacy_writer_lease: None,
             legacy_resize_seq: 0,
@@ -2386,6 +2419,34 @@ impl HostCore {
         })
     }
 
+    fn record_disconnected_handoff_binding(&mut self, binding_id: uuid::Uuid) {
+        if self.disconnected_handoff_bindings.insert(binding_id) {
+            while self.disconnected_handoff_binding_order.len() >= 128 {
+                if let Some(oldest) = self.disconnected_handoff_binding_order.pop_front() {
+                    self.disconnected_handoff_bindings.remove(&oldest);
+                }
+            }
+            self.disconnected_handoff_binding_order
+                .push_back(binding_id);
+        }
+    }
+
+    fn find_subscribed_handoff_recipient(
+        &self,
+        recipient_binding_id: uuid::Uuid,
+        handoff_id: Option<uuid::Uuid>,
+    ) -> Option<u64> {
+        self.session_event_subs.iter().find_map(|(&cid, st)| {
+            let matches_bid = st.sub.handoff_binding_id == Some(recipient_binding_id);
+            let matches_hid = handoff_id.is_some_and(|hid| st.sub.handoff_id == Some(hid));
+            if matches_bid || matches_hid {
+                Some(cid)
+            } else {
+                None
+            }
+        })
+    }
+
     fn handle_quiescence_promoted(
         &mut self,
         lease: meshharbor_node_core::session::WriterLease,
@@ -2396,16 +2457,59 @@ impl HostCore {
     ) {
         let pending_owner = self.pending_quiescence_owner.take();
         // Transfer pending quiescence ownership ATOMICALLY into `established_stream_bindings`
-        // STRICTLY BEFORE publishing `QuiescencePromoted` (`Board A F13`), so if the promoted
-        // stream's IPC connection drops before reading the promotion frame, `handle_conn_dropped`
-        // disconnects this exact `(writer_gen, binding_gen, binding_id)` and NEVER leaves an
-        // orphan writer binding!
-        let promoted_conn_id = pending_owner.map(|o| o.conn_id).or_else(|| {
-            self.pending_session_control_quiesce
-                .as_ref()
-                .filter(|p| self.session_event_subs.contains_key(&p.conn_id))
-                .map(|p| p.conn_id)
-        });
+        // STRICTLY BEFORE publishing `QuiescencePromoted` (`Board A F13`, `Board C #1`), so if
+        // the promoted stream's IPC connection drops before reading the promotion frame,
+        // `handle_conn_dropped` disconnects this exact `(writer_gen, binding_gen, binding_id)`
+        // and NEVER leaves an orphan writer binding!
+        let promoted_conn_id = pending_owner
+            .filter(|o| self.session_event_subs.contains_key(&o.conn_id))
+            .map(|o| o.conn_id)
+            .or_else(|| {
+                self.pending_session_control_quiesce
+                    .as_ref()
+                    .filter(|p| self.session_event_subs.contains_key(&p.conn_id))
+                    .map(|p| p.conn_id)
+            })
+            .or_else(|| {
+                if is_handoff_commit {
+                    self.find_subscribed_handoff_recipient(lease.binding_id, handoff_id)
+                } else {
+                    None
+                }
+            });
+
+        // If a handoff promoted after its subscribed recipient stream already disconnected,
+        // clean up immediately via host cancellation/tombstone instead of leaving an orphan writer!
+        if is_handoff_commit
+            && promoted_conn_id.is_none()
+            && self.disconnected_handoff_bindings.contains(&lease.binding_id)
+        {
+            if let Some(hid) = handoff_id {
+                let (_, _, effects) = self.arbiter.cancel_handoff_transaction_authoritative(
+                    hid,
+                    "recipient_stream_disconnected",
+                    true,
+                    now_ms,
+                );
+                self.execute_arbiter_effects(effects, now_ms);
+            } else {
+                let _ = self.arbiter_dispatch_internal(
+                    meshharbor_node_core::session::SessionControlIntent::Disconnect {
+                        writer_gen: lease.writer_gen,
+                        binding_gen: lease.binding_gen,
+                        binding_id: lease.binding_id,
+                    },
+                    arbiter::CallerIdentity {
+                        principal_id: self.descriptor.principal.clone(),
+                        device_label: None,
+                    },
+                    now_ms,
+                );
+            }
+            self.emit_viewer_delta_event();
+            return;
+        }
+
         if let Some(owner_cid) = promoted_conn_id {
             self.established_stream_bindings.insert(
                 owner_cid,
@@ -2715,6 +2819,39 @@ impl HostCore {
             device_label: req.recipient_device_label.clone(),
         };
 
+        let live_recipient_cid =
+            self.find_subscribed_handoff_recipient(req.recipient_binding_id, Some(handoff_id));
+
+        // If a subscribed recipient for this exact `recipient_binding_id` already disconnected
+        // before commit arrived, fail closed with cancellation tombstone rather than promoting an orphan!
+        if live_recipient_cid.is_none()
+            && self
+                .disconnected_handoff_bindings
+                .contains(&req.recipient_binding_id)
+        {
+            let (_, _, effects) = self.arbiter.cancel_handoff_transaction_authoritative(
+                handoff_id,
+                "recipient_stream_disconnected",
+                true,
+                now_ms,
+            );
+            self.execute_arbiter_effects(effects, now_ms);
+            let resp = SessionControlIpcResponse {
+                outcome: meshharbor_node_core::session::ControlOutcome::Conflict {
+                    detail: "recipient_stream_disconnected".into(),
+                },
+                snapshot: None,
+                host_incarnation: self.host_incarnation,
+                confirmed_input_offset: self.arbiter.active_written_offset(),
+                active_binding_id: self.current_active_binding_id(),
+            };
+            if let Ok(body) = encode_session_ipc_json(&resp) {
+                self.send_raw_to_conn(conn_id, IPC_SESSION_CONTROL_RESP, body);
+            }
+            self.emit_viewer_delta_event();
+            return;
+        }
+
         let (final_outcome, effects) = self.arbiter.commit_handoff_transaction(
             handoff_id,
             req.expected_writer_gen,
@@ -2724,8 +2861,32 @@ impl HostCore {
         );
         self.execute_arbiter_effects(effects, now_ms);
 
+        // Associate parked `QuiescencePending` handoff with its subscribed recipient stream
+        // connection so abrupt recipient disconnect cancels/tombstones before promotion (`Board C #1`)!
+        if let meshharbor_node_core::session::ControlOutcome::QuiescencePending {
+            writer_gen,
+            binding_gen,
+            ..
+        } = final_outcome
+            && let Some(owner_cid) = live_recipient_cid
+        {
+            self.pending_quiescence_owner = Some(PendingQuiescenceOwner {
+                conn_id: owner_cid,
+                writer_gen,
+                binding_gen,
+                binding_id: Some(req.recipient_binding_id),
+                handoff_id: Some(handoff_id),
+            });
+        }
+
         let confirmed_input_offset = match &final_outcome {
             meshharbor_node_core::session::ControlOutcome::HandoffCommitted { lease } => {
+                if let Some(owner_cid) = live_recipient_cid {
+                    self.established_stream_bindings.insert(
+                        owner_cid,
+                        (lease.writer_gen, lease.binding_gen, lease.binding_id),
+                    );
+                }
                 let offset = self.arbiter.written_offset_for(lease.input_stream_id);
                 // Immediately notify the matching recipient stream of its committed writer lease
                 // (`Board A F14`, `Board C #5`); unrelated viewers/observers ignore non-matching binding_id!
@@ -2759,19 +2920,35 @@ impl HostCore {
         req: SessionHandoffCancelIpcRequest,
     ) {
         let now_ms = now_unix_ms();
-        let (_affected, effects) =
-            self.arbiter
-                .cancel_handoff_transaction(req.handoff_id, &req.reason, now_ms);
+        let revoke_if_committed =
+            req.revoke_if_committed || req.reason.starts_with("account_epoch_changed");
+        let (outcome, _affected, effects) = self
+            .arbiter
+            .cancel_handoff_transaction_authoritative(
+                req.handoff_id,
+                &req.reason,
+                revoke_if_committed,
+                now_ms,
+            );
         self.execute_arbiter_effects(effects, now_ms);
-        let resp = SessionControlIpcResponse {
-            outcome: meshharbor_node_core::session::ControlOutcome::Ok,
-            snapshot: None,
+        if matches!(
+            outcome,
+            arbiter::HostHandoffCancelOutcome::Cancelled
+                | arbiter::HostHandoffCancelOutcome::SessionExited { .. }
+        ) && self
+            .pending_quiescence_owner
+            .as_ref()
+            .is_some_and(|o| o.handoff_id == Some(req.handoff_id))
+        {
+            self.pending_quiescence_owner = None;
+        }
+        let resp = SessionHandoffCancelIpcResponse {
+            handoff_id: req.handoff_id,
+            outcome,
             host_incarnation: self.host_incarnation,
-            confirmed_input_offset: self.arbiter.active_written_offset(),
-            active_binding_id: self.current_active_binding_id(),
         };
-        if let Ok(body) = encode_session_ipc_json(&resp) {
-            self.send_raw_to_conn(conn_id, IPC_SESSION_CONTROL_RESP, body);
+        if let Ok(body) = serde_json::to_vec(&resp) {
+            self.send_raw_to_conn(conn_id, IPC_SESSION_HANDOFF_CANCEL_RESP, body);
         }
         self.emit_viewer_delta_event();
     }
@@ -2874,10 +3051,10 @@ impl HostCore {
     /// `QuiescencePending` promotion owned by `conn_id` so disconnect during delayed
     /// promotion NEVER leaves an orphan writer seat (`Board A F13`)!
     fn handle_conn_dropped(&mut self, conn_id: u64) {
-        let was_subscribed_stream = self.session_event_subs.contains_key(&conn_id);
+        let dropped_sub = self.session_event_subs.remove(&conn_id);
+        let was_subscribed_stream = dropped_sub.is_some();
         self.conn_auth.remove(&conn_id);
         self.watchers.remove(&conn_id);
-        self.session_event_subs.remove(&conn_id);
         if let Some(obs_id) = self.session_observers.remove(&conn_id) {
             self.arbiter.remove_observer(obs_id);
         }
@@ -2889,6 +3066,7 @@ impl HostCore {
         {
             self.pending_legacy_quiesce_attach = None;
         }
+        let now_ms = now_unix_ms();
         if let Some(pending) = self
             .pending_session_control_quiesce
             .take_if(|p| p.conn_id == conn_id)
@@ -2898,7 +3076,7 @@ impl HostCore {
                 pending.binding_gen,
                 pending.binding_id,
                 None,
-                now_unix_ms(),
+                now_ms,
             );
             if self
                 .pending_quiescence_owner
@@ -2917,8 +3095,39 @@ impl HostCore {
                 owner.binding_gen,
                 owner.binding_id,
                 owner.handoff_id,
-                now_unix_ms(),
+                now_ms,
             );
+            if let Some(hid) = owner.handoff_id {
+                let (_, _, effects) = self.arbiter.cancel_handoff_transaction_authoritative(
+                    hid,
+                    "recipient_stream_disconnected",
+                    false,
+                    now_ms,
+                );
+                self.execute_arbiter_effects(effects, now_ms);
+            }
+        }
+        let had_established_binding = self.established_stream_bindings.contains_key(&conn_id);
+        if !had_established_binding
+            && let Some(ref sub_state) = dropped_sub
+        {
+            if let Some(rbid) = sub_state.sub.handoff_binding_id {
+                self.record_disconnected_handoff_binding(rbid);
+            }
+            if let Some(hid) = sub_state.sub.handoff_id
+                && self
+                    .arbiter
+                    .pending_quiescence_handoff_match(sub_state.sub.handoff_binding_id, Some(hid))
+                    .is_some()
+            {
+                let (_, _, effects) = self.arbiter.cancel_handoff_transaction_authoritative(
+                    hid,
+                    "recipient_stream_disconnected",
+                    false,
+                    now_ms,
+                );
+                self.execute_arbiter_effects(effects, now_ms);
+            }
         }
         if let Some((writer_gen, binding_gen, binding_id)) =
             self.established_stream_bindings.remove(&conn_id)
@@ -3063,6 +3272,11 @@ impl HostCore {
         let include_dir = sub.include_directory_events;
         let include_snap = sub.include_snapshot;
         let wants_exit = sub.include_directory_events || sub.include_output;
+        let sub_handoff_bid = sub.handoff_binding_id;
+        let sub_handoff_id = sub.handoff_id;
+        if let Some(rbid) = sub_handoff_bid {
+            self.disconnected_handoff_bindings.remove(&rbid);
+        }
         self.session_event_subs.insert(
             conn_id,
             SessionSubState {
@@ -3073,6 +3287,20 @@ impl HostCore {
                     .flatten(),
             },
         );
+        if self.pending_quiescence_owner.is_none()
+            && (sub_handoff_bid.is_some() || sub_handoff_id.is_some())
+            && let Some((writer_gen, binding_gen, binding_id, handoff_id)) = self
+                .arbiter
+                .pending_quiescence_handoff_match(sub_handoff_bid, sub_handoff_id)
+        {
+            self.pending_quiescence_owner = Some(PendingQuiescenceOwner {
+                conn_id,
+                writer_gen,
+                binding_gen,
+                binding_id: Some(binding_id),
+                handoff_id,
+            });
+        }
 
         if include_dir {
             while let Some(blk) = self.completed_command_blocks.pop_front() {
@@ -6065,6 +6293,7 @@ mod tests {
                 include_output: false,
                 include_snapshot: false,
                 include_directory_events: true,
+                ..Default::default()
             },
         );
 
@@ -6480,6 +6709,7 @@ mod tests {
                 include_output: true,
                 include_snapshot: false,
                 include_directory_events: true,
+                ..Default::default()
             },
         );
 
@@ -6671,6 +6901,7 @@ mod tests {
                 include_output: true,
                 include_snapshot: false,
                 include_directory_events: false,
+                ..Default::default()
             },
         );
         let now = now_unix_ms();
@@ -6718,6 +6949,7 @@ mod tests {
                 include_output: true,
                 include_snapshot: false,
                 include_directory_events: true,
+                ..Default::default()
             },
         );
         let now = now_unix_ms();
@@ -6791,6 +7023,7 @@ mod tests {
                 include_output: true,
                 include_snapshot: false,
                 include_directory_events: true,
+                ..Default::default()
             },
         );
         core.session_event_subs.get_mut(&10).unwrap().output_overflowed = true;
@@ -6830,6 +7063,7 @@ mod tests {
                 include_output: true,
                 include_snapshot: false,
                 include_directory_events: false,
+                ..Default::default()
             },
         );
 
@@ -6976,6 +7210,7 @@ mod tests {
                 include_output: true,
                 include_snapshot: false,
                 include_directory_events: false,
+                ..Default::default()
             },
         );
 
@@ -7109,5 +7344,122 @@ mod tests {
             }
         }
         assert!(saw_promoted_event);
+    }
+
+    #[test]
+    fn handoff_quiescence_associates_subscribed_recipient_and_disconnect_cancels_before_promotion() {
+        let desc = sample_desc();
+        let meta = sample_meta(&desc);
+        let mut core = HostCore::new(meta).unwrap();
+        let (tx1, _rx1) = mpsc::channel::<OutboundIpc>(16);
+        let (tx2, _rx2) = mpsc::channel::<OutboundIpc>(16);
+        let (tx3, _rx3) = mpsc::channel::<OutboundIpc>(16);
+        for (cid, tx) in [(1u64, tx1), (2u64, tx2), (3u64, tx3)] {
+            core.conns.insert(
+                cid,
+                ConnHandle {
+                    tx,
+                    reader_cancel: tokio_util::sync::CancellationToken::new(),
+                    v2_capable: true,
+                },
+            );
+        }
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinOp>(4);
+        core.stdin_tx = Some(stdin_tx);
+        let now = now_unix_ms();
+        let skey = core.arbiter.session_key();
+
+        // 1. Conn 1 holds writer_gen = 1 and starts a blocked OS write.
+        let att1 = core.arbiter_dispatch_internal(
+            meshharbor_node_core::session::SessionControlIntent::Attach { quiesce_wait_ms: 0 },
+            arbiter::CallerIdentity {
+                principal_id: desc.principal.clone(),
+                device_label: Some("desktop".into()),
+            },
+            now,
+        );
+        let lease1 = match att1 {
+            meshharbor_node_core::session::ControlOutcome::Granted { lease } => lease,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        core.handle_session_input_ipc(
+            1,
+            meshharbor_node_core::session::InputFrame {
+                session: skey,
+                writer_gen: lease1.writer_gen,
+                binding_gen: lease1.binding_gen,
+                binding_id: lease1.binding_id,
+                input_stream_id: lease1.input_stream_id,
+                offset: 0,
+                bytes: bytes::Bytes::from_static(b"blocked-handoff-write"),
+            },
+        );
+        assert!(core.arbiter.has_in_flight_os_write());
+
+        // 2. Prepared recipient (conn 2) subscribes carrying its exact `(handoff_binding_id, handoff_id)`!
+        let hid = uuid::Uuid::new_v4();
+        let rbid = uuid::Uuid::new_v4();
+        core.handle_session_subscribe_events(
+            2,
+            SessionSubscribeEventsRequest {
+                include_output: true,
+                include_snapshot: false,
+                include_directory_events: false,
+                handoff_binding_id: Some(rbid),
+                handoff_id: Some(hid),
+            },
+        );
+
+        // 3. Separate daemon commit IPC (conn 3) commits the handoff -> parks in QuiescencePending
+        //    AND associates `pending_quiescence_owner` with recipient conn 2 (`Board C #1`)!
+        core.handle_session_handoff_commit_ipc(
+            3,
+            SessionHandoffCommitIpcRequest {
+                handoff_id: Some(hid),
+                expected_writer_gen: lease1.writer_gen,
+                recipient_binding_id: rbid,
+                recipient_principal_id: desc.principal.clone(),
+                recipient_device_label: Some("native-cli".into()),
+                deadline_ms: 5_000,
+            },
+        );
+        assert!(core.arbiter.is_quiescence_pending());
+        assert_eq!(
+            core.pending_quiescence_owner.as_ref().map(|o| o.conn_id),
+            Some(2),
+            "parked handoff commit MUST associate pending_quiescence_owner with subscribed recipient conn 2"
+        );
+
+        // 4. Recipient conn 2 disconnects BEFORE the blocked OS write finishes -> MUST cancel
+        //    pending quiescence AND record cancellation tombstone on arbiter!
+        core.handle_conn_dropped(2);
+        assert!(!core.arbiter.is_quiescence_pending());
+        assert!(core.arbiter.is_handoff_cancelled(hid));
+
+        // 5. Blocked OS write completes -> ZERO orphan writer promoted!
+        if let Ok(StdinOp::Data {
+            conn_id,
+            is_session_input,
+            input_stream_id,
+            bytes,
+            started_at,
+            ..
+        }) = stdin_rx.try_recv()
+        {
+            core.apply_os_write_progress(
+                conn_id,
+                is_session_input,
+                input_stream_id,
+                bytes.len(),
+                true,
+                false,
+                started_at,
+            );
+        }
+        assert!(
+            core.arbiter.active_writer().is_none(),
+            "departed handoff recipient MUST NEVER become an orphan writer after write settles"
+        );
     }
 }

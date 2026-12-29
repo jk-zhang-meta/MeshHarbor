@@ -251,6 +251,65 @@ let tauriAuthListenerBound = false
 
 let cachedDevicesForFallback: DesktopDeviceItem[] = []
 let cachedSafeBrowserCapabilities: SafeBrowserCapabilities | null = null
+let cachedActiveTenantId: string | null = null
+
+function recordObservedTenantId(raw: unknown): void {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed.length > 0) {
+      cachedActiveTenantId = trimmed
+    }
+  }
+}
+
+async function resolveTenantIdForTerminal(
+  agentId: string | undefined,
+  explicitTenantId: unknown,
+  startUiEpoch: number,
+): Promise<string | null> {
+  if (typeof explicitTenantId === 'string' && explicitTenantId.trim().length > 0) {
+    return explicitTenantId.trim()
+  }
+  if (typeof agentId === 'string' && agentId.trim().length > 0) {
+    const needle = agentId.trim().toLowerCase()
+    const matched = cachedDevicesForFallback.find((d) => d.id.trim().toLowerCase() === needle)
+    if (matched?.tenant_id && matched.tenant_id.trim().length > 0) {
+      return matched.tenant_id.trim()
+    }
+  }
+  if (cachedActiveTenantId) {
+    return cachedActiveTenantId
+  }
+  if (!isTauriRuntime()) {
+    return null
+  }
+  try {
+    const acc = await invokeTauri<DesktopAccountState>('cmd_account_state')
+    if (getAccountEpoch() !== startUiEpoch) return null
+    const tid =
+      (typeof acc?.account?.tenant_id === 'string' && acc.account.tenant_id.trim()) ||
+      (typeof acc?.status?.tenant_id === 'string' && acc.status.tenant_id.trim()) ||
+      ''
+    if (tid) {
+      cachedActiveTenantId = tid
+      return tid
+    }
+  } catch {
+    /* fall through to cmd_status */
+  }
+  try {
+    const st = await invokeTauri<DesktopStatusReport>('cmd_status')
+    if (getAccountEpoch() !== startUiEpoch) return null
+    const tid = typeof st?.tenant_id === 'string' ? st.tenant_id.trim() : ''
+    if (tid) {
+      cachedActiveTenantId = tid
+      return tid
+    }
+  } catch {
+    /* unavailable */
+  }
+  return null
+}
 
 export function resetSafeBrowserCapabilitiesCache(): void {
   cachedSafeBrowserCapabilities = null
@@ -350,6 +409,7 @@ export function bumpAccountEpoch(nextAuthEpoch?: number | null): number {
   }
   cachedDevicesForFallback = []
   cachedSafeBrowserCapabilities = null
+  cachedActiveTenantId = null
   queryClient.clear()
   notifyEpochListeners()
   return accountEpoch
@@ -379,10 +439,17 @@ function recordObservedAuthEpoch(epochRaw: unknown): boolean {
 export function reconcileAuthChangedPayload(payload: Record<string, unknown> | null | undefined): boolean {
   if (!payload || typeof payload !== 'object') return false
   const nextEpoch = payload.auth_epoch
+  const extractTenant = (): unknown =>
+    (payload.account as Record<string, unknown> | undefined)?.tenant_id ??
+    (payload.status as Record<string, unknown> | undefined)?.tenant_id ??
+    payload.tenant_id
   if (typeof nextEpoch === 'number' && Number.isFinite(nextEpoch) && nextEpoch > 0) {
     const bumped = recordObservedAuthEpoch(nextEpoch)
     if (typeof payload.signed_in === 'boolean') {
       lastObservedSignedIn = payload.signed_in
+    }
+    if (payload.signed_in !== false) {
+      recordObservedTenantId(extractTenant())
     }
     return bumped
   }
@@ -401,6 +468,9 @@ export function reconcileAuthChangedPayload(payload: Record<string, unknown> | n
   }
   if (signedIn !== null) {
     lastObservedSignedIn = signedIn
+  }
+  if (signedIn !== false) {
+    recordObservedTenantId(extractTenant())
   }
   return false
 }
@@ -648,8 +718,10 @@ export interface DesktopApi {
     listSessions(tenantId?: string): Promise<SshSessionSummary[]>
     inspectSession(sessionId: string, tenantId?: string): Promise<SshSessionSummary>
     peekSession(sessionId: string, tenantId?: string): Promise<SessionPeekPreview>
-    openSession(input: OpenSessionInput): Promise<SshSessionSummary>
-    controlSession(input: SessionControlRequestInput): Promise<SessionControlOutcome>
+    openSession(input: OpenSessionInput & { tenant_id?: string }): Promise<SshSessionSummary>
+    controlSession(
+      input: SessionControlRequestInput & { tenant_id?: string },
+    ): Promise<SessionControlOutcome>
     renameSession(sessionId: string, name: string, tenantId?: string): Promise<SshSessionSummary>
     tagSession(sessionId: string, tags: string[], tenantId?: string): Promise<SshSessionSummary>
     pinSession(sessionId: string, pinned: boolean, tenantId?: string): Promise<SshSessionSummary>
@@ -690,7 +762,9 @@ export interface DesktopApi {
     deleteSnippet(snippetId: string, tenantId?: string): Promise<{ ok: boolean }>
     notifyCompletion(input: TerminalNotifyCompletionInput): Promise<TerminalNotifyCompletionResult>
     getWireAuthContext?(): Promise<TerminalWireAuthContext>
-    openStream?(input: TerminalStreamOpenInput): Promise<TerminalStreamOpenResult>
+    openStream?(
+      input: TerminalStreamOpenInput & { tenant_id?: string },
+    ): Promise<TerminalStreamOpenResult>
     sendStreamInput?(
       accountEpoch: number,
       streamId: string,
@@ -1290,6 +1364,7 @@ function createTauriDesktopApi(): DesktopApi {
   return {
     daemon: {
       async getStatus(): Promise<DesktopStatusReport> {
+        const startEpoch = getAccountEpoch()
         const [statusRes, viewRes] = await Promise.allSettled([
           invokeTauri<DesktopStatusReport>('cmd_status'),
           invokeTauri<DesktopDeviceView>('cmd_device_view'),
@@ -1298,6 +1373,9 @@ function createTauriDesktopApi(): DesktopApi {
           throw statusRes.reason
         }
         const st = statusRes.value
+        if (getAccountEpoch() === startEpoch) {
+          recordObservedTenantId(st.tenant_id)
+        }
         const view = viewRes.status === 'fulfilled' ? viewRes.value : null
         const hasLiveStatus = Boolean(view?.available && view.status)
         const controlConnected = hasLiveStatus
@@ -1318,8 +1396,12 @@ function createTauriDesktopApi(): DesktopApi {
         }
       },
       async getAccountState(): Promise<DesktopAccountState> {
+        const startEpoch = getAccountEpoch()
         const res = await invokeTauri<DesktopAccountState>('cmd_account_state')
         recordObservedAuthEpoch(res.auth_epoch)
+        if (getAccountEpoch() === startEpoch && res.signed_in !== false) {
+          recordObservedTenantId(res.account?.tenant_id ?? res.status?.tenant_id)
+        }
         return res
       },
       async getDeviceView(): Promise<DesktopDeviceView> {
@@ -2230,6 +2312,7 @@ function createTauriDesktopApi(): DesktopApi {
 
     terminal: {
       async listSessions(tenantId = '') {
+        recordObservedTenantId(tenantId)
         const res = await invokeTauri<unknown>('cmd_ssh_sessions_list', {
           tenantId,
           agentId: null,
@@ -2240,10 +2323,12 @@ function createTauriDesktopApi(): DesktopApi {
         return adaptDirectorySessionList(res)
       },
       async inspectSession(sessionId, tenantId = '') {
+        recordObservedTenantId(tenantId)
         const res = await invokeTauri<unknown>('cmd_ssh_session_inspect', { tenantId, sessionId })
         return adaptDirectorySessionRow(res)
       },
       async peekSession(sessionId, tenantId = '') {
+        recordObservedTenantId(tenantId)
         const raw = await invokeTauri<unknown>('cmd_ssh_session_inspect', {
           tenantId,
           sessionId,
@@ -2260,10 +2345,19 @@ function createTauriDesktopApi(): DesktopApi {
         }
       },
       async openSession(input) {
-        // Board C P1 #2 & #3: ALWAYS attach current `desktop_auth_epoch`, fence
+        // Board C P1 #2 & #3 + Board A N4: ALWAYS attach current `desktop_auth_epoch`
+        // and `tenant_id` (for signed-in-account remote SSH grant authorization), fence
         // async responses against epoch changes, and surface real remote target errors!
         const startUiEpoch = getAccountEpoch()
         const ctx = await syncWireAuthContext()
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch during session open')
+        }
+        const resolvedTenantId = await resolveTenantIdForTerminal(
+          input.agent_id,
+          input.tenant_id,
+          startUiEpoch,
+        )
         if (getAccountEpoch() !== startUiEpoch) {
           throw new Error('AccountEpochMismatch during session open')
         }
@@ -2272,6 +2366,7 @@ function createTauriDesktopApi(): DesktopApi {
           desktop_auth_epoch: ctx.desktop_auth_epoch,
           account_epoch: ctx.daemon_account_epoch,
           ...(ctx.daemon_principal_id ? { principal_id: ctx.daemon_principal_id } : {}),
+          ...(resolvedTenantId ? { tenant_id: resolvedTenantId } : {}),
         }
         const res = await invokeTauri<unknown>('cmd_ssh_session_open', {
           payload: fencedPayload,
@@ -2313,11 +2408,20 @@ function createTauriDesktopApi(): DesktopApi {
         if (getAccountEpoch() !== startUiEpoch) {
           throw new Error('AccountEpochMismatch during session control')
         }
+        const resolvedTenantId = await resolveTenantIdForTerminal(
+          input.agent_id,
+          input.tenant_id,
+          startUiEpoch,
+        )
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch during session control')
+        }
         const fencedPayload: Record<string, unknown> = {
           ...input,
           desktop_auth_epoch: ctx.desktop_auth_epoch,
           account_epoch: ctx.daemon_account_epoch,
           ...(ctx.daemon_principal_id ? { principal_id: ctx.daemon_principal_id } : {}),
+          ...(resolvedTenantId ? { tenant_id: resolvedTenantId } : {}),
         }
         const res = await invokeTauri<SessionControlOutcome>('cmd_ssh_session_control', {
           payload: fencedPayload,
@@ -2678,12 +2782,21 @@ function createTauriDesktopApi(): DesktopApi {
         if (getAccountEpoch() !== startUiEpoch) {
           throw new Error('AccountEpochMismatch before terminal stream open')
         }
+        const resolvedTenantId = await resolveTenantIdForTerminal(
+          input.agent_id,
+          input.tenant_id,
+          startUiEpoch,
+        )
+        if (getAccountEpoch() !== startUiEpoch) {
+          throw new Error('AccountEpochMismatch before terminal stream open')
+        }
         const desktopEpoch = input.desktop_auth_epoch ?? ctx.desktop_auth_epoch
-        const fencedInput: TerminalStreamOpenInput = {
+        const fencedInput: TerminalStreamOpenInput & { tenant_id?: string } = {
           ...input,
           account_epoch: desktopEpoch,
           desktop_auth_epoch: desktopEpoch,
           daemon_account_epoch: input.daemon_account_epoch ?? ctx.daemon_account_epoch,
+          ...(resolvedTenantId ? { tenant_id: resolvedTenantId } : {}),
         }
         const res = await invokeTauri<TerminalStreamOpenResult>('cmd_terminal_stream_open', {
           input: fencedInput,

@@ -15,13 +15,10 @@
 //! id could be delivered into.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use base64::Engine as _;
-use ring::signature::KeyPair as _;
-use tokio::sync::{mpsc, oneshot};
-use zeroize::Zeroizing;
+use tokio::sync::oneshot;
 
 /// What the server answered. Either a place to dial or a refusal — never
 /// both, and never neither.
@@ -50,68 +47,8 @@ pub struct SshGrantAnswer {
 }
 
 type Pending = HashMap<String, oneshot::Sender<SshGrantAnswer>>;
-type SignalingSinks = HashMap<String, (u64, mpsc::Sender<meshharbor_remote_control::ClientMsg>)>;
 
 static PENDING: OnceLock<Mutex<Pending>> = OnceLock::new();
-static SIGNALING_SINKS: OnceLock<Mutex<SignalingSinks>> = OnceLock::new();
-static NEXT_SINK_GEN: AtomicU64 = AtomicU64::new(1);
-
-/// RAII guard unregistering a tenant's active control-WS outbound sink on disconnect.
-pub struct SshOriginSignalingSinkGuard {
-    tenant_id: String,
-    generation: u64,
-}
-
-impl Drop for SshOriginSignalingSinkGuard {
-    fn drop(&mut self) {
-        if let Some(map) = SIGNALING_SINKS.get() {
-            let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-            if g.get(&self.tenant_id)
-                .is_some_and(|(gen_id, _)| *gen_id == self.generation)
-            {
-                g.remove(&self.tenant_id);
-            }
-        }
-    }
-}
-
-/// Bind a live control-WS outbound channel for `tenant_id` so the controlling daemon can
-/// request server-verified account-level SSH grants (`ClientMsg::SshRequest`) for remote
-/// QUIC interactive sessions (`Board A N4`).
-pub fn register_signaling_sink(
-    tenant_id: &str,
-    outbound_tx: mpsc::Sender<meshharbor_remote_control::ClientMsg>,
-) -> SshOriginSignalingSinkGuard {
-    let generation = NEXT_SINK_GEN.fetch_add(1, Ordering::AcqRel);
-    let map = SIGNALING_SINKS.get_or_init(|| Mutex::new(HashMap::new()));
-    map.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(tenant_id.to_owned(), (generation, outbound_tx));
-    SshOriginSignalingSinkGuard {
-        tenant_id: tenant_id.to_owned(),
-        generation,
-    }
-}
-
-fn current_signaling_sink(
-    tenant_id: &str,
-) -> Option<mpsc::Sender<meshharbor_remote_control::ClientMsg>> {
-    SIGNALING_SINKS
-        .get()?
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(tenant_id)
-        .map(|(_, tx)| tx.clone())
-}
-
-/// Server-verified ephemeral Ed25519 grant obtained via `ClientMsg::SshRequest` ->
-/// `ServerMsg::SshResponse` (`Board A N4`).
-#[derive(Clone)]
-pub struct AcquiredRemoteSessionGrant {
-    pub grant_id: String,
-    pub pkcs8_der: Zeroizing<Vec<u8>>,
-    pub expires_at_ms: u64,
-}
 
 /// Encode a 32-byte raw Ed25519 public key into standard OpenSSH `ssh-ed25519 <base64>` form.
 pub fn encode_openssh_ed25519_public_key(raw_pub: &[u8]) -> Result<String, String> {
@@ -167,90 +104,6 @@ pub fn parse_openssh_ed25519_public_key(openssh: &str) -> Result<[u8; 32], Strin
     let mut raw = [0u8; 32];
     raw.copy_from_slice(&blob[key_off + 4..key_off + 4 + 32]);
     Ok(raw)
-}
-
-/// Request a fresh server-verified account-level SSH grant (`ClientMsg::SshRequest` ->
-/// `ServerMsg::SshResponse`) bound to a freshly generated ephemeral Ed25519 keypair (`Board A N4`).
-///
-/// Fails closed whenever the control-WS signaling connection is offline, the server refuses
-/// the request (RBAC/2FA/ACL), or the returned grant does not allow interactive resume.
-pub async fn request_remote_session_grant(
-    tenant_id: &str,
-    target_agent_id: &str,
-    session_secs: u64,
-) -> Result<AcquiredRemoteSessionGrant, String> {
-    let Some(sink) = current_signaling_sink(tenant_id) else {
-        return Err(
-            "remote_grant_unavailable: control-plane signaling connection is offline".into(),
-        );
-    };
-    let rng = ring::rand::SystemRandom::new();
-    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
-        .map_err(|_| "failed generating ephemeral Ed25519 keypair".to_string())?;
-    let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-        .map_err(|_| "failed loading generated Ed25519 keypair".to_string())?;
-    let public_key = encode_openssh_ed25519_public_key(kp.public_key().as_ref())?;
-
-    let request_id = meshharbor_id::ObjectId::new().to_hex();
-    let (_guard, rx) = expect_response(&request_id);
-    if sink
-        .send(meshharbor_remote_control::ClientMsg::SshRequest {
-            request_id: request_id.clone(),
-            target: target_agent_id.to_string(),
-            public_key,
-            session_secs,
-            two_factor_code: None,
-            supports_shared_bridge: false,
-        })
-        .await
-        .is_err()
-    {
-        return Err(
-            "remote_grant_unavailable: control-plane signaling channel closed while requesting grant"
-                .into(),
-        );
-    }
-
-    let answer = match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
-        Ok(Ok(a)) => a,
-        Ok(Err(_)) => {
-            return Err("remote_grant_unavailable: signaling waiter dropped".into());
-        }
-        Err(_) => {
-            return Err(format!(
-                "remote_grant_timeout: server did not answer SSH grant request for {target_agent_id} within 15s"
-            ));
-        }
-    };
-    if let Some(err) = answer.error {
-        return Err(format!("remote_grant_denied: {err}"));
-    }
-    if let Some(tf) = answer.two_factor {
-        return Err(format!("remote_grant_two_factor_required: {tf}"));
-    }
-    if !answer.resume {
-        return Err("remote_grant_resume_forbidden: server grant does not authorize persistent session resume".into());
-    }
-    let grant_id = answer
-        .grant_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "remote_grant_missing: server response omitted grant_id".to_string())?;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let expires_at_ms = answer
-        .expires_at_ms
-        .unwrap_or_else(|| now_ms.saturating_add(60_000));
-    if expires_at_ms <= now_ms {
-        return Err("remote_grant_expired: server grant arrived already expired".into());
-    }
-    Ok(AcquiredRemoteSessionGrant {
-        grant_id,
-        pkcs8_der: Zeroizing::new(pkcs8.as_ref().to_vec()),
-        expires_at_ms,
-    })
 }
 
 fn lock_pending() -> MutexGuard<'static, Pending> {

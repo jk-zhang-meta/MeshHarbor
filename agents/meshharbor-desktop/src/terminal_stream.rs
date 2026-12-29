@@ -96,6 +96,9 @@ pub struct OpenTerminalStreamInput {
     /// Optional daemon `account_epoch` fetched from `/api/local/session/account-epoch`.
     #[serde(default)]
     pub daemon_account_epoch: Option<u64>,
+    /// Optional tenant OID for signed-in-account remote SSH grant acquisition (`Board A N4`).
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     pub agent_id: String,
     pub session_id: String,
     pub host_incarnation: String,
@@ -170,6 +173,15 @@ pub struct TerminalStreamDisposedPayload {
     pub active_auth_epoch: u64,
 }
 
+/// Authoritative local daemon session identity resolved from
+/// `GET /api/local/session/account-epoch` (plus live daemon `agent_id` when needed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DaemonSessionIdentity {
+    pub account_epoch: u64,
+    pub principal_id: String,
+    pub local_agent_id: Option<String>,
+}
+
 /// Query authoritative `(account_epoch, principal_id)` strictly from local `meshharbord`
 /// (`GET /api/local/session/account-epoch`), failing closed when the daemon is unreachable.
 pub(crate) async fn resolve_daemon_account_epoch_strict() -> Result<(u64, String), String> {
@@ -192,6 +204,145 @@ pub(crate) async fn resolve_daemon_account_epoch_strict() -> Result<(u64, String
         .trim()
         .to_string();
     Ok((epoch, principal))
+}
+
+/// Resolve authoritative local daemon `(account_epoch, principal_id, local_agent_id)`
+/// so Desktop can reliably distinguish local vs. remote terminal targets (`Board A N4`).
+pub(crate) async fn resolve_daemon_session_identity_strict() -> Result<DaemonSessionIdentity, String>
+{
+    let val = crate::route_b_bridge::daemon_local_http_strict(
+        reqwest::Method::GET,
+        "/api/local/session/account-epoch",
+        None,
+        3,
+    )
+    .await?;
+    let account_epoch = val
+        .get("account_epoch")
+        .and_then(|v| v.as_u64())
+        .filter(|&e| e > 0)
+        .ok_or_else(|| "Local daemon returned invalid account_epoch".to_string())?;
+    let principal_id = val
+        .get("principal_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut local_agent_id = val
+        .get("agent_id")
+        .or_else(|| val.get("local_agent_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    if local_agent_id.is_none()
+        && let Ok(node) = crate::localapi_pool::with_client(|c| {
+            Box::pin(async move { c.status().await })
+        })
+        .await
+    {
+        local_agent_id = crate::commands::active_personal_device_id(&node)
+            .or_else(|| {
+                node.orgs
+                    .iter()
+                    .find(|o| o.primary)
+                    .and_then(|o| o.agent_id.clone())
+            })
+            .or_else(|| {
+                let nid = node.node_id.trim();
+                (!nid.is_empty()).then(|| nid.to_string())
+            })
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+    }
+
+    if local_agent_id.is_none() {
+        local_agent_id = crate::commands::cmd_status()
+            .await
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+    }
+
+    Ok(DaemonSessionIdentity {
+        account_epoch,
+        principal_id,
+        local_agent_id,
+    })
+}
+
+/// Ensure a signed-in-account remote SSH grant is prepared, minted by Control
+/// Plane, and bound in local `meshharbord` BEFORE opening a terminal stream to
+/// a remote `agent_id` (`Board A N4`).
+#[allow(clippy::too_many_arguments)]
+async fn ensure_remote_stream_grant_with<
+    CheckEpoch,
+    ResolveFallbackTenant,
+    ResolveFallbackTenantFut,
+    AcquireGrant,
+    AcquireGrantFut,
+>(
+    desktop_auth_epoch: u64,
+    daemon: &DaemonSessionIdentity,
+    target_agent_id: &str,
+    explicit_tenant_id: Option<&str>,
+    check_epoch: CheckEpoch,
+    resolve_fallback_tenant: ResolveFallbackTenant,
+    acquire_remote_grant: AcquireGrant,
+) -> Result<Option<crate::terminal_bridge::BoundRemoteGrant>, String>
+where
+    CheckEpoch: Fn(u64) -> Result<(), String>,
+    ResolveFallbackTenant: FnOnce(u64) -> ResolveFallbackTenantFut,
+    ResolveFallbackTenantFut: std::future::Future<Output = Result<Option<String>, String>>,
+    AcquireGrant: FnOnce(u64, u64, String, String, String) -> AcquireGrantFut,
+    AcquireGrantFut:
+        std::future::Future<Output = Result<crate::terminal_bridge::BoundRemoteGrant, String>>,
+{
+    let Some(remote_aid) = crate::terminal_bridge::resolve_remote_target_agent_id(
+        Some(target_agent_id),
+        daemon.local_agent_id.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+
+    let clean_explicit_tid = explicit_tenant_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let resolved_tid = match clean_explicit_tid {
+        Some(raw) => Some(crate::route_b_bridge::validate_oid(&raw, "tenant_id")?),
+        None => {
+            let fallback = resolve_fallback_tenant(desktop_auth_epoch).await?;
+            check_epoch(desktop_auth_epoch)?;
+            fallback
+        }
+    };
+
+    let Some(tid) = resolved_tid else {
+        if daemon.local_agent_id.is_some() {
+            return Err(
+                "Remote terminal stream open requires tenant_id to authorize signed-in account grant"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    };
+
+    let valid_aid = crate::route_b_bridge::validate_oid(&remote_aid, "agent_id")?;
+    check_epoch(desktop_auth_epoch)?;
+    let bound = acquire_remote_grant(
+        desktop_auth_epoch,
+        daemon.account_epoch,
+        daemon.principal_id.clone(),
+        tid,
+        valid_aid,
+    )
+    .await?;
+    check_epoch(desktop_auth_epoch)?;
+    Ok(Some(bound))
 }
 
 /// Ordered wire auth context resolution helper (testable independently of Tauri):
@@ -626,7 +777,8 @@ pub async fn cmd_terminal_stream_open(
         .await?;
     validate_live_epoch(desktop_auth_epoch)?;
 
-    let (daemon_epoch, _) = resolve_daemon_account_epoch_strict().await?;
+    let daemon = resolve_daemon_session_identity_strict().await?;
+    let daemon_epoch = daemon.account_epoch;
     validate_live_epoch(desktop_auth_epoch)?;
     if let Some(expected_daemon_ep) = input.daemon_account_epoch
         && expected_daemon_ep != daemon_epoch
@@ -635,6 +787,29 @@ pub async fn cmd_terminal_stream_open(
             "AccountEpochMismatch: daemon epoch is {daemon_epoch}, caller passed {expected_daemon_ep}"
         ));
     }
+
+    let normalized_agent_id = input.agent_id.trim().to_ascii_lowercase();
+    let _bound_remote_grant = ensure_remote_stream_grant_with(
+        desktop_auth_epoch,
+        &daemon,
+        &normalized_agent_id,
+        input.tenant_id.as_deref(),
+        validate_live_epoch,
+        crate::terminal_bridge::resolve_active_tenant_id_for_epoch,
+        |desktop_ep, d_epoch, principal_id, tid, target_aid| async move {
+            crate::terminal_bridge::acquire_and_bind_remote_grant_for_epoch(
+                desktop_ep,
+                d_epoch,
+                &principal_id,
+                &tid,
+                &target_aid,
+                None,
+            )
+            .await
+        },
+    )
+    .await?;
+    validate_live_epoch(desktop_auth_epoch)?;
 
     let (port, token) = crate::route_b_bridge::resolve_local_daemon_http_endpoint(false)
         .await
@@ -646,7 +821,7 @@ pub async fn cmd_terminal_stream_open(
 
     let initial_output_gen: u64 = 1;
     let hello = SessionStreamHello {
-        agent_id: input.agent_id.trim().to_string(),
+        agent_id: normalized_agent_id,
         session_id,
         host_incarnation,
         role: input.role,
@@ -1206,13 +1381,108 @@ mod tests {
         let mut both = base.clone();
         both["desktop_auth_epoch"] = serde_json::json!(5);
         both["account_epoch"] = serde_json::json!(5);
+        both["tenant_id"] = serde_json::json!("65f000000000000000000001");
         let ok: OpenTerminalStreamInput = serde_json::from_value(both).unwrap();
         assert_eq!(ok.require_desktop_auth_epoch().unwrap(), 5);
+        assert_eq!(ok.tenant_id.as_deref(), Some("65f000000000000000000001"));
 
         let mut conflict = base;
         conflict["desktop_auth_epoch"] = serde_json::json!(5);
         conflict["account_epoch"] = serde_json::json!(6);
         let bad: OpenTerminalStreamInput = serde_json::from_value(conflict).unwrap();
         assert!(bad.require_desktop_auth_epoch().is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_stream_open_acquires_signed_in_grant_and_fails_closed_on_denial() {
+        let tenant_id = "65f000000000000000000001";
+        let local_agent = "65f000000000000000000010";
+        let remote_agent = "65f000000000000000000033";
+        let daemon = DaemonSessionIdentity {
+            account_epoch: 8,
+            principal_id: "signed-in-carol".to_string(),
+            local_agent_id: Some(local_agent.to_string()),
+        };
+
+        // 1. Local target skips remote grant acquisition.
+        let local_res = ensure_remote_stream_grant_with(
+            15,
+            &daemon,
+            local_agent,
+            Some(tenant_id),
+            |ep| (ep == 15).then_some(()).ok_or_else(|| "AccountEpochMismatch".into()),
+            |_| async { Ok(None) },
+            |_, _, _, _, _| async { Err("must not acquire grant for local agent".into()) },
+        )
+        .await
+        .expect("local stream must skip remote grant");
+        assert!(local_res.is_none());
+
+        // 2. Remote target binds signed-in-account grant before WS connect.
+        let bound = ensure_remote_stream_grant_with(
+            15,
+            &daemon,
+            remote_agent,
+            Some(tenant_id),
+            |ep| (ep == 15).then_some(()).ok_or_else(|| "AccountEpochMismatch".into()),
+            |_| async { Ok(None) },
+            |ep, d_ep, principal, tid, aid| async move {
+                assert_eq!(ep, 15);
+                assert_eq!(d_ep, 8);
+                assert_eq!(principal, "signed-in-carol");
+                assert_eq!(tid, tenant_id);
+                assert_eq!(aid, remote_agent);
+                Ok(crate::terminal_bridge::BoundRemoteGrant {
+                    prepare_id: "prep-stream-1".to_string(),
+                    grant_id: "grant-stream-1".to_string(),
+                    expires_at_ms: 4_000_000_000_000,
+                })
+            },
+        )
+        .await
+        .expect("remote stream must acquire grant")
+        .expect("remote stream must return bound grant");
+        assert_eq!(bound.grant_id, "grant-stream-1");
+
+        // 3. Remote target with missing tenant_id fails closed.
+        let err_missing = ensure_remote_stream_grant_with(
+            15,
+            &daemon,
+            remote_agent,
+            None,
+            |ep| (ep == 15).then_some(()).ok_or_else(|| "AccountEpochMismatch".into()),
+            |_| async { Ok(None) },
+            |_, _, _, _, _| async { Err("should not reach acquire without tenant_id".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_missing.contains("requires tenant_id"));
+
+        // 4. Remote target fails closed when epoch changes mid-flight.
+        let live_epoch = Arc::new(AtomicU64::new(15));
+        let ep_chk = Arc::clone(&live_epoch);
+        let ep_mut = Arc::clone(&live_epoch);
+        let err_epoch = ensure_remote_stream_grant_with(
+            15,
+            &daemon,
+            remote_agent,
+            Some(tenant_id),
+            move |ep| {
+                let cur = ep_chk.load(Ordering::Acquire);
+                (cur == ep).then_some(()).ok_or_else(|| "AccountEpochMismatch".into())
+            },
+            |_| async { Ok(None) },
+            move |_, _, _, _, _| async move {
+                ep_mut.store(16, Ordering::Release);
+                Ok(crate::terminal_bridge::BoundRemoteGrant {
+                    prepare_id: "prep-stream-stale".to_string(),
+                    grant_id: "grant-stream-stale".to_string(),
+                    expires_at_ms: 4_000_000_000_000,
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_epoch.contains("AccountEpochMismatch"));
     }
 }

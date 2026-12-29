@@ -606,17 +606,46 @@ pub enum SessionHandoffCommitResult {
     },
 }
 
-/// Actively cancel a pending handoff or revoke a promoted lease for `handoff_id` on
-/// `ssh-pty-host` (called on account transition / epoch disposal — `Board A F7`).
+/// Authoritatively cancel a pending handoff transaction on `ssh-pty-host` returning a
+/// distinct [`HostHandoffCancelOutcome`] (`Cancelled`, `AlreadyCommitted`, or `SessionExited`)
+/// (`Board A F2`, `Board A F7`, `Board C #1`).
+///
+/// - If the session/incarnation is already absent from the live registry, returns
+///   `Ok(HostHandoffCancelOutcome::SessionExited { exit_code: None })`.
+/// - Transient IPC connect/write/read/timeout failures against a live host return `Err(...)`
+///   so callers NEVER falsely report `host_cancelled: true` and instead retain a durable
+///   [`PendingHandoffCancellation`] retry obligation!
 #[cfg(feature = "ssh-server")]
-pub async fn cancel_session_handoff(
+pub async fn cancel_session_handoff_authoritative(
     session_key: meshharbor_node_core::session::SessionKey,
     handoff_id: uuid::Uuid,
     reason: String,
-) -> Result<(), String> {
+    revoke_if_committed: bool,
+) -> Result<crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome, String> {
+    match lookup_session_entry_by_uuid(session_key.session_id) {
+        None => {
+            return Ok(
+                crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome::SessionExited {
+                    exit_code: None,
+                },
+            );
+        }
+        Some(entry) if entry.host_incarnation != session_key.host_incarnation => {
+            return Ok(
+                crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome::SessionExited {
+                    exit_code: None,
+                },
+            );
+        }
+        Some(_) => {}
+    }
     let (_entry, mut stream) =
         connect_live_session_ipc(session_key.session_id, session_key.host_incarnation).await?;
-    let ipc_req = crate::ssh_pty_host::SessionHandoffCancelIpcRequest { handoff_id, reason };
+    let ipc_req = crate::ssh_pty_host::SessionHandoffCancelIpcRequest {
+        handoff_id,
+        reason,
+        revoke_if_committed,
+    };
     let body = serde_json::to_vec(&ipc_req)
         .map_err(|e| format!("encode handoff cancel ipc request: {e}"))?;
     write_raw_frame(
@@ -633,7 +662,34 @@ pub async fn cancel_session_handoff(
             return Err("timed out waiting for ssh-pty-host handoff cancel reply".into());
         }
         match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
-            Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP, _)))) => return Ok(()),
+            Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_HANDOFF_CANCEL_RESP, resp_body)))) => {
+                let resp: crate::ssh_pty_host::SessionHandoffCancelIpcResponse =
+                    serde_json::from_slice(&resp_body)
+                        .map_err(|e| format!("decode handoff cancel ipc response: {e}"))?;
+                return Ok(resp.outcome);
+            }
+            Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP, resp_body)))) => {
+                if let Ok(ctrl) = crate::ssh_pty_host::decode_session_ipc_json::<
+                    crate::ssh_pty_host::SessionControlIpcResponse,
+                >(&resp_body)
+                {
+                    return Ok(match ctrl.outcome {
+                        meshharbor_node_core::session::ControlOutcome::HandoffCommitted {
+                            lease,
+                        } => crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome::AlreadyCommitted {
+                            lease,
+                            confirmed_input_offset: ctrl.confirmed_input_offset,
+                        },
+                        meshharbor_node_core::session::ControlOutcome::SessionExited {
+                            exit_code,
+                        } => crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome::SessionExited {
+                            exit_code,
+                        },
+                        _ => crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome::Cancelled,
+                    });
+                }
+                return Ok(crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome::Cancelled);
+            }
             Ok(Ok(Some(_))) => continue,
             Ok(Ok(None)) => {
                 return Err("ssh-pty-host closed IPC before handoff cancel reply".into());
@@ -642,6 +698,18 @@ pub async fn cancel_session_handoff(
             Err(_) => return Err("timed out waiting for ssh-pty-host handoff cancel reply".into()),
         }
     }
+}
+
+/// Actively cancel a pending handoff or revoke a promoted lease for `handoff_id` on
+/// `ssh-pty-host` (called on account transition / epoch disposal — `Board A F7`).
+#[cfg(feature = "ssh-server")]
+pub async fn cancel_session_handoff(
+    session_key: meshharbor_node_core::session::SessionKey,
+    handoff_id: uuid::Uuid,
+    reason: String,
+) -> Result<(), String> {
+    let _ = cancel_session_handoff_authoritative(session_key, handoff_id, reason, true).await?;
+    Ok(())
 }
 
 /// Attempt host handoff cancellation, returning `Ok(true)` ONLY when the target host
@@ -654,12 +722,7 @@ pub async fn cancel_session_handoff_or_confirm_exited(
     handoff_id: uuid::Uuid,
     reason: String,
 ) -> Result<bool, String> {
-    match lookup_session_entry_by_uuid(session_key.session_id) {
-        None => return Ok(true),
-        Some(entry) if entry.host_incarnation != session_key.host_incarnation => return Ok(true),
-        Some(_) => {}
-    }
-    cancel_session_handoff(session_key, handoff_id, reason).await?;
+    let _ = cancel_session_handoff_authoritative(session_key, handoff_id, reason, true).await?;
     Ok(true)
 }
 
@@ -3590,6 +3653,8 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                     include_output: false,
                                     include_snapshot: false,
                                     include_directory_events: true,
+                                    handoff_binding_id: None,
+                                    handoff_id: None,
                                 };
                                 if let Ok(sub_body) = serde_json::to_vec(&sub) {
                                     let _ = meshharbor_node_core::pty_resume::frame::write_raw_frame(

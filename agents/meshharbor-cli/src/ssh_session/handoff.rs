@@ -61,29 +61,54 @@ struct HandoffEnvelopeResponse {
     quiescence_pending: bool,
     #[serde(default)]
     pub pending_reconciliation: bool,
+    #[serde(default)]
+    pub host_cancelled: bool,
+    #[serde(default)]
+    pub cancellation_pending: bool,
     transaction: HandoffTransaction,
     #[serde(default)]
     lease: Option<RecipientWriterLease>,
 }
 
+/// True ONLY when the daemon returned an authoritative host-confirmed
+/// cancellation (arbiter tombstone / session exited) or a settled `Expired`
+/// transaction with no pending cancellation or reconciliation obligation.
+fn handoff_cancellation_confirmed(resp: &HandoffEnvelopeResponse) -> bool {
+    if resp.cancellation_pending || resp.pending_reconciliation {
+        return false;
+    }
+    match &resp.transaction.state {
+        HandoffState::Aborted { .. } => resp.host_cancelled,
+        HandoffState::Expired => true,
+        _ => false,
+    }
+}
+
 fn handoff_requires_reconciliation(resp: &HandoffEnvelopeResponse) -> bool {
     resp.quiescence_pending
         || resp.pending_reconciliation
+        || resp.cancellation_pending
         || matches!(
             resp.transaction.state,
             HandoffState::Prepared { .. } | HandoffState::Pending
         )
+        || (matches!(resp.transaction.state, HandoffState::Aborted { .. }) && !resp.host_cancelled)
 }
 
 /// Bounded reconciliation parameters when `POST /api/local/session/handoff/{id}/commit`
 /// enters host quiescence (`quiescence_pending: true` / `Prepared` state) or
 /// ambiguous commit reconciliation (`pending_reconciliation: true`).
+///
+/// After `max_wait`, unresolved cancellation retries use bounded exponential
+/// backoff capped at `max_abort_retry_interval` (at most 1 second) and NEVER
+/// drop the bound recipient stream until host-confirmed cancellation, commit /
+/// `LeaseGrant` adoption, or explicit caller cancellation (`Board C #1`, `Board A F2`).
 #[derive(Debug, Clone, Copy)]
 struct HandoffWaitConfig {
     initial_poll_interval: Duration,
     max_poll_interval: Duration,
     max_wait: Duration,
-    abort_confirm_window: Duration,
+    max_abort_retry_interval: Duration,
 }
 
 impl Default for HandoffWaitConfig {
@@ -92,7 +117,41 @@ impl Default for HandoffWaitConfig {
             initial_poll_interval: Duration::from_millis(50),
             max_poll_interval: Duration::from_millis(500),
             max_wait: Duration::from_secs(35),
-            abort_confirm_window: Duration::from_secs(5),
+            max_abort_retry_interval: Duration::from_secs(1),
+        }
+    }
+}
+
+struct CtrlCCancelGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for CtrlCCancelGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn spawn_ctrl_c_cancel_watcher() -> (tokio::sync::watch::Receiver<bool>, CtrlCCancelGuard) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = tx.send(true);
+        }
+    });
+    (rx, CtrlCCancelGuard(Some(handle)))
+}
+
+async fn wait_for_caller_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    loop {
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if *cancel_rx.borrow() {
+            return;
         }
     }
 }
@@ -467,22 +526,45 @@ pub async fn execute_handoff_transaction_with_stream(
     recipient_pid: u32,
     connect_stream: bool,
 ) -> Result<(HandoffCompletion, Option<BoundRecipientStream>)> {
-    execute_handoff_transaction_with_stream_and_config(
+    let (cancel_rx, _ctrl_c_guard) = spawn_ctrl_c_cancel_watcher();
+    execute_handoff_transaction_with_stream_and_cancel(
         client,
         handoff_id,
         recipient_pid,
         connect_stream,
         HandoffWaitConfig::default(),
+        cancel_rx,
     )
     .await
 }
 
+#[cfg(test)]
 async fn execute_handoff_transaction_with_stream_and_config(
     client: &LocalHttpClient,
     handoff_id: Uuid,
     recipient_pid: u32,
     connect_stream: bool,
     wait_cfg: HandoffWaitConfig,
+) -> Result<(HandoffCompletion, Option<BoundRecipientStream>)> {
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    execute_handoff_transaction_with_stream_and_cancel(
+        client,
+        handoff_id,
+        recipient_pid,
+        connect_stream,
+        wait_cfg,
+        cancel_rx,
+    )
+    .await
+}
+
+async fn execute_handoff_transaction_with_stream_and_cancel(
+    client: &LocalHttpClient,
+    handoff_id: Uuid,
+    recipient_pid: u32,
+    connect_stream: bool,
+    wait_cfg: HandoffWaitConfig,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(HandoffCompletion, Option<BoundRecipientStream>)> {
     // Step 1: Independently authenticated single-consumption ClaimHandoffRecipient.
     let claim_path = format!("/api/local/session/handoff/{handoff_id}/claim");
@@ -553,11 +635,13 @@ async fn execute_handoff_transaction_with_stream_and_config(
             {
                 (resp.transaction, resp.lease, false)
             }
-            HandoffState::Expired => {
+            HandoffState::Expired if handoff_cancellation_confirmed(&resp) => {
+                close_bound_stream(&mut bound_stream.as_mut()).await;
                 bail!("handoff {handoff_id} expired before commit settled")
             }
-            HandoffState::Aborted { reason } => {
-                bail!("handoff {handoff_id} aborted ({reason})")
+            HandoffState::Aborted { reason } if handoff_cancellation_confirmed(&resp) => {
+                close_bound_stream(&mut bound_stream.as_mut()).await;
+                bail!("handoff aborted and confirmed by host (handoff_id={handoff_id}, reason={reason})")
             }
             _ if handoff_requires_reconciliation(&resp) => {
                 let (settled_tx, settled_lease) = wait_for_pending_handoff_resolution(
@@ -570,6 +654,7 @@ async fn execute_handoff_transaction_with_stream_and_config(
                     wait_cfg,
                     false,
                     None,
+                    &mut cancel_rx,
                 )
                 .await?;
                 (settled_tx, settled_lease, false)
@@ -582,7 +667,7 @@ async fn execute_handoff_transaction_with_stream_and_config(
             // Ambiguous/failed commit submission: keep the bound recipient stream alive
             // and poll `GET /handoff/{id}` immediately with bounded backoff up to the
             // reconciliation deadline, adopting stream-confirmed `LeaseGrant` or
-            // obtaining authoritative `/abort` confirmation before dropping the recipient.
+            // obtaining host-confirmed `/abort` cancellation before dropping the recipient.
             let (settled_tx, settled_lease) = wait_for_pending_handoff_resolution(
                 client,
                 &status_path,
@@ -593,6 +678,7 @@ async fn execute_handoff_transaction_with_stream_and_config(
                 wait_cfg,
                 true,
                 Some(commit_err),
+                &mut cancel_rx,
             )
             .await?;
             (settled_tx, settled_lease, true)
@@ -706,9 +792,80 @@ async fn fail_on_stream_violation(
     anyhow!("{detail}")
 }
 
-/// Obtain authoritative cancellation (`POST /api/local/session/handoff/{id}/abort`)
-/// or adopt a late commit / stream-confirmed `LeaseGrant` before dropping an
-/// unresolved recipient at the reconciliation deadline (`Board A F2`).
+enum AbortResolutionStep {
+    Adopted(HandoffTransaction, Option<RecipientWriterLease>),
+    ConfirmedCancelled(String),
+    StillPending,
+}
+
+fn classify_abort_or_status_envelope(
+    handoff_id: Uuid,
+    resp: HandoffEnvelopeResponse,
+) -> AbortResolutionStep {
+    if matches!(resp.transaction.state, HandoffState::Committed { .. })
+        && !resp.quiescence_pending
+        && !resp.pending_reconciliation
+    {
+        return AbortResolutionStep::Adopted(resp.transaction, resp.lease);
+    }
+    if handoff_cancellation_confirmed(&resp) {
+        let msg = match &resp.transaction.state {
+            HandoffState::Aborted { reason } => format!(
+                "handoff aborted and confirmed by host (handoff_id={handoff_id}, reason={reason})"
+            ),
+            HandoffState::Expired => format!(
+                "handoff aborted and confirmed by host (handoff_id={handoff_id}, state=expired)"
+            ),
+            _ => format!("handoff aborted and confirmed by host (handoff_id={handoff_id})"),
+        };
+        return AbortResolutionStep::ConfirmedCancelled(msg);
+    }
+    AbortResolutionStep::StillPending
+}
+
+async fn fail_on_caller_cancel(
+    handoff_id: Uuid,
+    bound_stream: &mut Option<&mut BoundRecipientStream>,
+    initial_commit_err: Option<&anyhow::Error>,
+    last_poll_err: Option<&anyhow::Error>,
+    last_abort_err: Option<&anyhow::Error>,
+) -> anyhow::Error {
+    close_bound_stream(bound_stream).await;
+    let mut details = Vec::new();
+    if let Some(err) = initial_commit_err {
+        details.push(format!("commit error: {err}"));
+    }
+    if let Some(err) = last_poll_err {
+        details.push(format!("last status poll error: {err}"));
+    }
+    if let Some(err) = last_abort_err {
+        details.push(format!("last abort error: {err}"));
+    }
+    let detail_suffix = if details.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", details.join("; "))
+    };
+    anyhow!(
+        "handoff wait cancelled by caller before host confirmation (handoff_id={handoff_id}{detail_suffix})"
+    )
+}
+
+/// Keep the bound recipient stream alive after the reconciliation deadline and
+/// retry `POST /api/local/session/handoff/{id}/abort` and
+/// `GET /api/local/session/handoff/{id}` with bounded backoff (capped at 1s)
+/// while pumping the recipient WebSocket until ONE authoritative outcome occurs
+/// (`Board C #1` + `Board A F2`):
+/// 1. Host-confirmed cancellation (`host_cancelled == true` without pending
+///    cancellation/reconciliation, or settled `Expired`) -> close recipient WS
+///    cleanly and return explicit `"handoff aborted and confirmed by host"` error.
+/// 2. Authoritative commit (`Committed` or matching WS `LeaseGrant`) -> adopt
+///    commit and proceed cleanly into the interactive terminal pump.
+/// 3. Explicit caller cancellation (`Ctrl-C` / injected watch receiver) -> exit
+///    cleanly on explicit user interrupt.
+///
+/// NEVER drops the bound recipient stream on a fixed timeout clock when `/abort`
+/// returns `202 Accepted` / `cancellation_pending: true` or is unreachable!
 #[allow(clippy::too_many_arguments)]
 async fn abort_or_adopt_handoff_at_deadline(
     client: &LocalHttpClient,
@@ -721,19 +878,17 @@ async fn abort_or_adopt_handoff_at_deadline(
     wait_cfg: HandoffWaitConfig,
     initial_commit_err: Option<&anyhow::Error>,
     mut last_poll_err: Option<anyhow::Error>,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(HandoffTransaction, Option<RecipientWriterLease>)> {
     let handoff_id = claimed_tx.handoff_id;
-    let abort_window = wait_cfg.abort_confirm_window.max(Duration::from_millis(50));
-    let abort_deadline = tokio::time::Instant::now() + abort_window;
     let base_delay = wait_cfg.initial_poll_interval.max(Duration::from_millis(5));
-    let max_delay = wait_cfg.max_poll_interval.max(base_delay);
+    let max_delay = wait_cfg
+        .max_abort_retry_interval
+        .clamp(base_delay, Duration::from_secs(1));
     let mut retry_delay = base_delay;
     let mut last_abort_err: Option<anyhow::Error> = None;
-    let mut attempts = 0u32;
 
-    while attempts == 0 || tokio::time::Instant::now() < abort_deadline {
-        attempts = attempts.saturating_add(1);
-
+    loop {
         if let Some(violation) = take_stream_protocol_violation(bound_stream) {
             close_bound_stream(bound_stream).await;
             bail!("{violation}");
@@ -741,19 +896,37 @@ async fn abort_or_adopt_handoff_at_deadline(
         if let Some(lease) = matching_stream_lease(bound_stream, claimed_tx.expected_writer_gen) {
             return Ok((committed_tx_from_stream_lease(claimed_tx, lease), Some(lease)));
         }
+        if *cancel_rx.borrow() {
+            return Err(fail_on_caller_cancel(
+                handoff_id,
+                bound_stream,
+                initial_commit_err,
+                last_poll_err.as_ref(),
+                last_abort_err.as_ref(),
+            )
+            .await);
+        }
 
-        // Issue explicit POST /abort while continuing to pump the recipient WS so
-        // an in-flight host promotion (`LeaseGrant`) is adopted immediately.
+        // Step A: Issue explicit POST /abort while pumping recipient WS and listening
+        // for explicit caller cancellation so an in-flight `LeaseGrant` is adopted immediately.
         let abort_body = AbortRequestBody {
             reason: "reconciliation_timeout".to_string(),
         };
-        let abort_outcome = {
+        let abort_res = {
             let post_fut = client.post_json::<_, HandoffEnvelopeResponse>(abort_path, &abort_body);
             tokio::pin!(post_fut);
             loop {
                 tokio::select! {
-                    res = &mut post_fut => break Some(res),
-                    _ = tokio::time::sleep_until(abort_deadline) => break None,
+                    res = &mut post_fut => break res,
+                    _ = wait_for_caller_cancel(cancel_rx) => {
+                        return Err(fail_on_caller_cancel(
+                            handoff_id,
+                            bound_stream,
+                            initial_commit_err,
+                            last_poll_err.as_ref(),
+                            last_abort_err.as_ref(),
+                        ).await);
+                    }
                     maybe_msg = next_bound_ws_msg(bound_stream), if !*stream_eof => {
                         match handle_pending_ws_msg(
                             maybe_msg,
@@ -787,46 +960,44 @@ async fn abort_or_adopt_handoff_at_deadline(
             return Ok((committed_tx_from_stream_lease(claimed_tx, lease), Some(lease)));
         }
 
-        let Some(abort_res) = abort_outcome else {
-            break;
-        };
-
+        let mut probed_status_this_cycle = false;
         match abort_res {
-            Ok(resp) => match &resp.transaction.state {
-                HandoffState::Committed { .. } => {
-                    return Ok((resp.transaction, resp.lease));
+            Ok(resp) => {
+                last_abort_err = None;
+                match classify_abort_or_status_envelope(handoff_id, resp) {
+                    AbortResolutionStep::Adopted(tx, lease) => return Ok((tx, lease)),
+                    AbortResolutionStep::ConfirmedCancelled(msg) => {
+                        close_bound_stream(bound_stream).await;
+                        bail!("{msg}");
+                    }
+                    AbortResolutionStep::StillPending => {
+                        // `202 Accepted` / `cancellation_pending: true` or `host_cancelled: false`:
+                        // host commit is still possible! Keep recipient bound and retry!
+                    }
                 }
-                HandoffState::Aborted { reason } => {
-                    close_bound_stream(bound_stream).await;
-                    bail!(
-                        "handoff aborted after reconciliation timeout (handoff_id={handoff_id}, reason={reason})"
-                    );
-                }
-                HandoffState::Expired => {
-                    close_bound_stream(bound_stream).await;
-                    bail!(
-                        "handoff aborted after reconciliation timeout (handoff_id={handoff_id}, state=expired)"
-                    );
-                }
-                other => {
-                    last_abort_err = Some(anyhow!(
-                        "abort endpoint returned non-terminal state {other:?}"
-                    ));
-                }
-            },
+            }
             Err(err) => {
                 last_abort_err = Some(err);
+                probed_status_this_cycle = true;
                 // When `/abort` returns a conflict (e.g., HTTP 409 "cannot abort
-                // already-committed handoff") or other error, probe `GET /handoff/{id}`
+                // already-committed handoff") or transport error, probe `GET /handoff/{id}`
                 // immediately while pumping WS so a concurrent host commit is adopted
-                // rather than abandoned!
-                let status_probe = {
+                // without sleeping!
+                let status_res = {
                     let get_fut = client.get_json::<HandoffEnvelopeResponse>(status_path);
                     tokio::pin!(get_fut);
                     loop {
                         tokio::select! {
-                            res = &mut get_fut => break Some(res),
-                            _ = tokio::time::sleep_until(abort_deadline) => break None,
+                            res = &mut get_fut => break res,
+                            _ = wait_for_caller_cancel(cancel_rx) => {
+                                return Err(fail_on_caller_cancel(
+                                    handoff_id,
+                                    bound_stream,
+                                    initial_commit_err,
+                                    last_poll_err.as_ref(),
+                                    last_abort_err.as_ref(),
+                                ).await);
+                            }
                             maybe_msg = next_bound_ws_msg(bound_stream), if !*stream_eof => {
                                 match handle_pending_ws_msg(
                                     maybe_msg,
@@ -863,48 +1034,44 @@ async fn abort_or_adopt_handoff_at_deadline(
                     return Ok((committed_tx_from_stream_lease(claimed_tx, lease), Some(lease)));
                 }
 
-                match status_probe {
-                    Some(Ok(status)) => match &status.transaction.state {
-                        HandoffState::Committed { .. }
-                            if !status.quiescence_pending && !status.pending_reconciliation =>
-                        {
-                            return Ok((status.transaction, status.lease));
+                match status_res {
+                    Ok(status) => {
+                        last_poll_err = None;
+                        match classify_abort_or_status_envelope(handoff_id, status) {
+                            AbortResolutionStep::Adopted(tx, lease) => return Ok((tx, lease)),
+                            AbortResolutionStep::ConfirmedCancelled(msg) => {
+                                close_bound_stream(bound_stream).await;
+                                bail!("{msg}");
+                            }
+                            AbortResolutionStep::StillPending => {}
                         }
-                        HandoffState::Aborted { reason } => {
-                            close_bound_stream(bound_stream).await;
-                            bail!(
-                                "handoff aborted after reconciliation timeout (handoff_id={handoff_id}, reason={reason})"
-                            );
-                        }
-                        HandoffState::Expired => {
-                            close_bound_stream(bound_stream).await;
-                            bail!(
-                                "handoff aborted after reconciliation timeout (handoff_id={handoff_id}, state=expired)"
-                            );
-                        }
-                        _ => {}
-                    },
-                    Some(Err(poll_err)) => {
+                    }
+                    Err(poll_err) => {
                         last_poll_err = Some(poll_err);
                     }
-                    None => break,
                 }
             }
         }
 
-        let now = tokio::time::Instant::now();
-        if now >= abort_deadline {
-            break;
-        }
-        let wake_at = (now + retry_delay).min(abort_deadline);
+        // Step B: Bounded backoff sleep (capped at 1s) while pumping recipient WS
+        // (`LeaseGrant`, `Ping`, credit-bounded `Output`, `Close`) and caller cancel.
+        let wake_at = tokio::time::Instant::now() + retry_delay;
         retry_delay = (retry_delay * 2).min(max_delay);
         loop {
-            let cur = tokio::time::Instant::now();
-            if cur >= wake_at {
+            if tokio::time::Instant::now() >= wake_at {
                 break;
             }
             tokio::select! {
                 _ = tokio::time::sleep_until(wake_at) => break,
+                _ = wait_for_caller_cancel(cancel_rx) => {
+                    return Err(fail_on_caller_cancel(
+                        handoff_id,
+                        bound_stream,
+                        initial_commit_err,
+                        last_poll_err.as_ref(),
+                        last_abort_err.as_ref(),
+                    ).await);
+                }
                 maybe_msg = next_bound_ws_msg(bound_stream), if !*stream_eof => {
                     match handle_pending_ws_msg(
                         maybe_msg,
@@ -932,35 +1099,79 @@ async fn abort_or_adopt_handoff_at_deadline(
                 }
             }
         }
-    }
 
-    if let Some(violation) = take_stream_protocol_violation(bound_stream) {
-        close_bound_stream(bound_stream).await;
-        bail!("{violation}");
+        // Step C: When `/abort` returned a pending `202` envelope above, also poll
+        // `GET /handoff/{id}` after the backoff window so daemon-reconciled host
+        // outcomes (`Committed` or `host_cancelled: true`) settle promptly before
+        // the next `POST /abort` retry.
+        if !probed_status_this_cycle {
+            let status_res = {
+                let get_fut = client.get_json::<HandoffEnvelopeResponse>(status_path);
+                tokio::pin!(get_fut);
+                loop {
+                    tokio::select! {
+                        res = &mut get_fut => break res,
+                        _ = wait_for_caller_cancel(cancel_rx) => {
+                            return Err(fail_on_caller_cancel(
+                                handoff_id,
+                                bound_stream,
+                                initial_commit_err,
+                                last_poll_err.as_ref(),
+                                last_abort_err.as_ref(),
+                            ).await);
+                        }
+                        maybe_msg = next_bound_ws_msg(bound_stream), if !*stream_eof => {
+                            match handle_pending_ws_msg(
+                                maybe_msg,
+                                bound_stream,
+                                recipient_binding_id,
+                            ).await {
+                                PrefetchPushEffect::ProtocolViolation => {
+                                    return Err(fail_on_stream_violation(bound_stream).await);
+                                }
+                                PrefetchPushEffect::RecipientLeaseGranted => {
+                                    if let Some(lease) = matching_stream_lease(
+                                        bound_stream,
+                                        claimed_tx.expected_writer_gen,
+                                    ) {
+                                        return Ok((
+                                            committed_tx_from_stream_lease(claimed_tx, lease),
+                                            Some(lease),
+                                        ));
+                                    }
+                                }
+                                PrefetchPushEffect::StreamClosed => {
+                                    *stream_eof = true;
+                                }
+                                PrefetchPushEffect::None => {}
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(lease) =
+                matching_stream_lease(bound_stream, claimed_tx.expected_writer_gen)
+            {
+                return Ok((committed_tx_from_stream_lease(claimed_tx, lease), Some(lease)));
+            }
+            match status_res {
+                Ok(status) => {
+                    last_poll_err = None;
+                    match classify_abort_or_status_envelope(handoff_id, status) {
+                        AbortResolutionStep::Adopted(tx, lease) => return Ok((tx, lease)),
+                        AbortResolutionStep::ConfirmedCancelled(msg) => {
+                            close_bound_stream(bound_stream).await;
+                            bail!("{msg}");
+                        }
+                        AbortResolutionStep::StillPending => {}
+                    }
+                }
+                Err(poll_err) => {
+                    last_poll_err = Some(poll_err);
+                }
+            }
+        }
     }
-    if let Some(lease) = matching_stream_lease(bound_stream, claimed_tx.expected_writer_gen) {
-        return Ok((committed_tx_from_stream_lease(claimed_tx, lease), Some(lease)));
-    }
-
-    let mut details = Vec::new();
-    if let Some(err) = initial_commit_err {
-        details.push(format!("commit error: {err}"));
-    }
-    if let Some(err) = &last_poll_err {
-        details.push(format!("last status poll error: {err}"));
-    }
-    if let Some(err) = &last_abort_err {
-        details.push(format!("last abort error: {err}"));
-    }
-    let detail_suffix = if details.is_empty() {
-        String::new()
-    } else {
-        format!("; {}", details.join("; "))
-    };
-    bail!(
-        "handoff reconciliation unresolved; cancellation queued/unconfirmed (handoff_id={handoff_id}, wait_ms={}{detail_suffix})",
-        wait_cfg.max_wait.as_millis()
-    )
 }
 
 /// Keep the bound recipient stream alive during a quiescence-pending or
@@ -972,8 +1183,9 @@ async fn abort_or_adopt_handoff_at_deadline(
 /// - Case A: if a matching stream-confirmed `LeaseGrant` already arrived on the
 ///   recipient WebSocket, proceed cleanly without abandoning the promoted stream.
 /// - Case B: otherwise issue explicit `POST /api/local/session/handoff/{id}/abort`
-///   with bounded confirmation retries (adopting any late commit or `LeaseGrant`
-///   race) so an unresolved recipient is never silently abandoned.
+///   and loop with bounded backoff (capped at 1s) until host-confirmed
+///   cancellation (`host_cancelled == true`), late commit / `LeaseGrant`, or
+///   explicit caller cancellation (`Board C #1` + `Board A F2`).
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_pending_handoff_resolution(
     client: &LocalHttpClient,
@@ -985,6 +1197,7 @@ async fn wait_for_pending_handoff_resolution(
     wait_cfg: HandoffWaitConfig,
     immediate_first_poll: bool,
     initial_commit_err: Option<anyhow::Error>,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(HandoffTransaction, Option<RecipientWriterLease>)> {
     let handoff_id = claimed_tx.handoff_id;
     let deadline = tokio::time::Instant::now() + wait_cfg.max_wait;
@@ -1004,6 +1217,16 @@ async fn wait_for_pending_handoff_resolution(
             close_bound_stream(&mut bound_stream).await;
             bail!("{violation}");
         }
+        if *cancel_rx.borrow() {
+            return Err(fail_on_caller_cancel(
+                handoff_id,
+                &mut bound_stream,
+                initial_commit_err.as_ref(),
+                last_poll_err.as_ref(),
+                None,
+            )
+            .await);
+        }
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -1014,8 +1237,8 @@ async fn wait_for_pending_handoff_resolution(
             {
                 return Ok((committed_tx_from_stream_lease(claimed_tx, lease), Some(lease)));
             }
-            // Case B: no LeaseGrant and no terminal status -> obtain authoritative
-            // cancellation via `/abort` (or adopt a concurrent commit race).
+            // Case B: no LeaseGrant and no terminal status -> obtain host-confirmed
+            // cancellation via `/abort` (or adopt a concurrent commit / LeaseGrant).
             return abort_or_adopt_handoff_at_deadline(
                 client,
                 status_path,
@@ -1027,6 +1250,7 @@ async fn wait_for_pending_handoff_resolution(
                 wait_cfg,
                 initial_commit_err.as_ref(),
                 last_poll_err,
+                cancel_rx,
             )
             .await;
         }
@@ -1036,6 +1260,15 @@ async fn wait_for_pending_handoff_resolution(
             let should_poll = tokio::select! {
                 _ = tokio::time::sleep_until(wake_at) => {
                     tokio::time::Instant::now() < deadline
+                }
+                _ = wait_for_caller_cancel(cancel_rx) => {
+                    return Err(fail_on_caller_cancel(
+                        handoff_id,
+                        &mut bound_stream,
+                        initial_commit_err.as_ref(),
+                        last_poll_err.as_ref(),
+                        None,
+                    ).await);
                 }
                 maybe_msg = next_bound_ws_msg(&mut bound_stream), if !stream_eof => {
                     match handle_pending_ws_msg(
@@ -1075,6 +1308,15 @@ async fn wait_for_pending_handoff_resolution(
                 tokio::select! {
                     res = &mut get_fut => break Some(res),
                     _ = tokio::time::sleep_until(deadline) => break None,
+                    _ = wait_for_caller_cancel(cancel_rx) => {
+                        return Err(fail_on_caller_cancel(
+                            handoff_id,
+                            &mut bound_stream,
+                            initial_commit_err.as_ref(),
+                            last_poll_err.as_ref(),
+                            None,
+                        ).await);
+                    }
                     maybe_msg = next_bound_ws_msg(&mut bound_stream), if !stream_eof => {
                         match handle_pending_ws_msg(
                             maybe_msg,
@@ -1110,14 +1352,16 @@ async fn wait_for_pending_handoff_resolution(
                     {
                         return Ok((status.transaction, status.lease));
                     }
-                    HandoffState::Expired => {
+                    HandoffState::Expired if handoff_cancellation_confirmed(&status) => {
                         close_bound_stream(&mut bound_stream).await;
                         bail!("handoff {handoff_id} expired while awaiting commit resolution")
                     }
-                    HandoffState::Aborted { reason } => {
+                    HandoffState::Aborted { reason }
+                        if handoff_cancellation_confirmed(&status) =>
+                    {
                         close_bound_stream(&mut bound_stream).await;
                         bail!(
-                            "handoff {handoff_id} aborted while awaiting commit resolution ({reason})"
+                            "handoff aborted and confirmed by host while awaiting commit resolution (handoff_id={handoff_id}, reason={reason})"
                         )
                     }
                     _ if handoff_requires_reconciliation(&status) => {
@@ -2743,7 +2987,7 @@ mod tests {
                 initial_poll_interval: Duration::from_millis(20),
                 max_poll_interval: Duration::from_millis(60),
                 max_wait: Duration::from_secs(3),
-                abort_confirm_window: Duration::from_secs(1),
+                max_abort_retry_interval: Duration::from_secs(1),
             },
         )
         .await
@@ -2941,9 +3185,14 @@ mod tests {
                         } else {
                             terminal_state.clone()
                         };
+                        let host_cancelled =
+                            polls >= 2 && matches!(terminal_state, HandoffState::Aborted { .. });
                         serde_json::json!({
                             "ok": true,
                             "quiescence_pending": polls == 1,
+                            "host_cancelled": host_cancelled,
+                            "cancellation_pending": false,
+                            "pending_reconciliation": polls == 1,
                             "transaction": HandoffTransaction {
                                 handoff_id: tx_id,
                                 account_epoch: 7,
@@ -2980,7 +3229,7 @@ mod tests {
                     initial_poll_interval: Duration::from_millis(10),
                     max_poll_interval: Duration::from_millis(30),
                     max_wait: Duration::from_secs(2),
-                    abort_confirm_window: Duration::from_secs(1),
+                    max_abort_retry_interval: Duration::from_secs(1),
                 },
             )
             .await
@@ -3316,7 +3565,7 @@ mod tests {
                 initial_poll_interval: Duration::from_millis(20),
                 max_poll_interval: Duration::from_millis(80),
                 max_wait: Duration::from_secs(4),
-                abort_confirm_window: Duration::from_secs(1),
+                max_abort_retry_interval: Duration::from_secs(1),
             },
         )
         .await
@@ -3595,7 +3844,7 @@ mod tests {
                 initial_poll_interval: Duration::from_millis(20),
                 max_poll_interval: Duration::from_millis(60),
                 max_wait: Duration::from_secs(3),
-                abort_confirm_window: Duration::from_millis(300),
+                max_abort_retry_interval: Duration::from_millis(300),
             },
         )
         .await
@@ -4048,7 +4297,7 @@ mod tests {
                 initial_poll_interval: Duration::from_millis(15),
                 max_poll_interval: Duration::from_millis(60),
                 max_wait: Duration::from_secs(4),
-                abort_confirm_window: Duration::from_secs(1),
+                max_abort_retry_interval: Duration::from_secs(1),
             },
         )
         .await
@@ -4220,7 +4469,7 @@ mod tests {
                 initial_poll_interval: Duration::from_millis(15),
                 max_poll_interval: Duration::from_millis(50),
                 max_wait: Duration::from_secs(3),
-                abort_confirm_window: Duration::from_secs(1),
+                max_abort_retry_interval: Duration::from_secs(1),
             },
         )
         .await
@@ -4449,7 +4698,7 @@ mod tests {
                 initial_poll_interval: Duration::from_millis(15),
                 max_poll_interval: Duration::from_millis(40),
                 max_wait: Duration::from_millis(160),
-                abort_confirm_window: Duration::from_millis(200),
+                max_abort_retry_interval: Duration::from_millis(200),
             },
         )
         .await
@@ -4741,8 +4990,14 @@ mod tests {
                                 };
                                 (
                                     "200 OK",
-                                    serde_json::json!({ "ok": true, "transaction": tx })
-                                        .to_string(),
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "host_cancelled": true,
+                                        "cancellation_pending": false,
+                                        "pending_reconciliation": false,
+                                        "transaction": tx
+                                    })
+                                    .to_string(),
                                 )
                             }
                             AbortRaceMode::AbortReturnsCommittedDirect => {
@@ -4868,7 +5123,25 @@ mod tests {
                 Some("tok".into()),
             )
             .unwrap();
-            let res = execute_handoff_transaction_with_stream_and_config(
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let cancel_trigger = if matches!(mode, AbortRaceMode::AbortUnreachable) {
+                let hits_watch = std::sync::Arc::clone(&abort_hits);
+                Some(tokio::spawn(async move {
+                    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while tokio::time::Instant::now() < dl {
+                        if hits_watch.load(std::sync::atomic::Ordering::Acquire) >= 2 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let _ = cancel_tx.send(true);
+                }))
+            } else {
+                drop(cancel_tx);
+                None
+            };
+
+            let res = execute_handoff_transaction_with_stream_and_cancel(
                 &client,
                 tx_id,
                 9191,
@@ -4877,10 +5150,14 @@ mod tests {
                     initial_poll_interval: Duration::from_millis(15),
                     max_poll_interval: Duration::from_millis(40),
                     max_wait: Duration::from_millis(120),
-                    abort_confirm_window: Duration::from_millis(250),
+                    max_abort_retry_interval: Duration::from_millis(40),
                 },
+                cancel_rx,
             )
             .await;
+            if let Some(t) = cancel_trigger {
+                let _ = t.await;
+            }
 
             assert!(
                 abort_hits.load(std::sync::atomic::Ordering::Acquire) >= 1,
@@ -4891,17 +5168,17 @@ mod tests {
                 AbortRaceMode::AuthoritativeAborted => {
                     let err = res
                         .err()
-                        .expect("authoritative Aborted from /abort must return Err");
+                        .expect("host-confirmed Aborted from /abort must return Err");
                     let msg = err.to_string();
                     assert!(
-                        msg.contains("handoff aborted after reconciliation timeout")
+                        msg.contains("handoff aborted and confirmed by host")
                             && msg.contains(&tx_id.to_string()),
-                        "expected authoritative abort message with handoff_id, got: {msg}"
+                        "expected host-confirmed abort message with handoff_id, got: {msg}"
                     );
                     srv.await.unwrap();
                     assert!(
                         saw_ws_close.load(std::sync::atomic::Ordering::Acquire),
-                        "recipient WS must be closed cleanly after authoritative abort"
+                        "recipient WS must be closed cleanly after host-confirmed abort"
                     );
                 }
                 AbortRaceMode::AbortReturnsCommittedDirect
@@ -4934,18 +5211,889 @@ mod tests {
                     assert_eq!(outcome.next_input_offset, 67);
                 }
                 AbortRaceMode::AbortUnreachable => {
+                    assert!(
+                        abort_hits.load(std::sync::atomic::Ordering::Acquire) >= 2,
+                        "unreachable /abort must keep retrying rather than dropping on a fixed clock"
+                    );
                     let err = res
                         .err()
-                        .expect("unreachable /abort must return explicit unresolved error");
+                        .expect("explicit caller cancellation must abort unreachable wait cleanly");
                     let msg = err.to_string();
                     assert!(
-                        msg.contains("handoff reconciliation unresolved; cancellation queued/unconfirmed")
-                            && msg.contains(&tx_id.to_string()),
-                        "expected truthful unresolved cancellation error with handoff_id, got: {msg}"
+                        msg.contains("cancelled by caller") && msg.contains(&tx_id.to_string()),
+                        "expected explicit caller cancellation error with handoff_id, got: {msg}"
                     );
                     srv.abort();
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn handoff_abort_202_cancellation_pending_adopts_subsequent_lease_grant_or_commit() {
+        #[derive(Clone, Copy)]
+        enum LateAdoptionMode {
+            WsLeaseGrantAfter202,
+            HttpCommittedAfter202,
+        }
+
+        for mode in [
+            LateAdoptionMode::WsLeaseGrantAfter202,
+            LateAdoptionMode::HttpCommittedAfter202,
+        ] {
+            let tx_id = Uuid::new_v4();
+            let skey = SessionKey {
+                agent_id: ObjectId::new(),
+                session_id: Uuid::new_v4(),
+                host_incarnation: Uuid::new_v4(),
+            };
+            let bound_id = Uuid::new_v4();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let abort_hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let abort_hits_srv = std::sync::Arc::clone(&abort_hits);
+            let saw_input = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_input_srv = std::sync::Arc::clone(&saw_input);
+            let (promote_tx, promote_rx) = tokio::sync::watch::channel(false);
+
+            let srv = tokio::spawn(async move {
+                let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
+                let loop_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                while tokio::time::Instant::now() < loop_deadline {
+                    let Ok(Ok((mut stream, _))) =
+                        tokio::time::timeout(Duration::from_millis(150), listener.accept()).await
+                    else {
+                        if saw_input_srv.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    };
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    if method == "GET" && path == "/api/local/session/stream" {
+                        let key = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("sec-websocket-key")
+                                    .then(|| v.trim().to_string())
+                            })
+                            .unwrap();
+                        let accept = derive_accept_key(key.as_bytes());
+                        let resp = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            stream,
+                            tokio_tungstenite::tungstenite::protocol::Role::Server,
+                            None,
+                        )
+                        .await;
+                        let mut rx_promote = promote_rx.clone();
+                        let in_flag = std::sync::Arc::clone(&saw_input_srv);
+                        ws_task = Some(tokio::spawn(async move {
+                            let Some(Ok(Message::Binary(raw))) = ws.next().await else {
+                                return;
+                            };
+                            let hello_frame = SessionStreamFrame::decode(&raw).unwrap();
+                            let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                                initial_offset: 0,
+                                granted_credit_bytes: DEFAULT_INITIAL_CREDIT_BYTES,
+                            })
+                            .unwrap();
+                            let ready = SessionStreamFrame::new(
+                                SessionStreamFrameKind::Ready,
+                                hello_frame.account_epoch,
+                                hello_frame.stream_id,
+                                1,
+                                ready_payload,
+                            )
+                            .encode()
+                            .unwrap();
+                            ws.send(Message::Binary(ready.into())).await.unwrap();
+
+                            let _ = rx_promote.changed().await;
+                            let out = SessionStreamFrame::output(
+                                hello_frame.account_epoch,
+                                hello_frame.stream_id,
+                                1,
+                                0,
+                                b"adopted-after-202\n",
+                            );
+                            ws.send(Message::Binary(out.encode().unwrap().into()))
+                                .await
+                                .unwrap();
+                            let grant = SessionStreamControl::LeaseGrant {
+                                writer_gen: 12,
+                                binding_gen: 4,
+                                binding_id: bound_id,
+                                confirmed_input_offset: 320,
+                            };
+                            let grant_frame = SessionStreamFrame::new(
+                                SessionStreamFrameKind::Control,
+                                hello_frame.account_epoch,
+                                hello_frame.stream_id,
+                                1,
+                                serde_json::to_vec(&grant).unwrap(),
+                            );
+                            ws.send(Message::Binary(grant_frame.encode().unwrap().into()))
+                                .await
+                                .unwrap();
+
+                            let ws_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+                            while tokio::time::Instant::now() < ws_dl {
+                                if let Ok(Some(Ok(Message::Binary(raw)))) =
+                                    tokio::time::timeout(Duration::from_millis(150), ws.next())
+                                        .await
+                                {
+                                    let f = SessionStreamFrame::decode(&raw).unwrap();
+                                    if f.kind == SessionStreamFrameKind::Input
+                                        && f.payload == b"ok\n"
+                                    {
+                                        in_flag.store(true, std::sync::atomic::Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            }
+                            let close = SessionStreamFrame::new(
+                                SessionStreamFrameKind::Close,
+                                hello_frame.account_epoch,
+                                hello_frame.stream_id,
+                                1,
+                                b"done".to_vec(),
+                            );
+                            let _ = ws
+                                .send(Message::Binary(close.encode().unwrap().into()))
+                                .await;
+                        }));
+                        continue;
+                    }
+
+                    let (status, body) = if method == "POST" && path.ends_with("/claim") {
+                        let tx = HandoffTransaction {
+                            handoff_id: tx_id,
+                            account_epoch: 7,
+                            principal_id: "alice".into(),
+                            session_key: skey,
+                            expected_writer_gen: 11,
+                            state: HandoffState::Prepared {
+                                recipient_binding_id: bound_id,
+                                recipient_pid: 4444,
+                            },
+                            created_at_unix_ms: 1000,
+                            prepare_expires_at_unix_ms: 31_000,
+                            status_retention_until_unix_ms: 301_000,
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({ "ok": true, "transaction": tx }).to_string(),
+                        )
+                    } else if method == "POST" && path.ends_with("/commit") {
+                        let tx = HandoffTransaction {
+                            handoff_id: tx_id,
+                            account_epoch: 7,
+                            principal_id: "alice".into(),
+                            session_key: skey,
+                            expected_writer_gen: 11,
+                            state: HandoffState::Prepared {
+                                recipient_binding_id: bound_id,
+                                recipient_pid: 4444,
+                            },
+                            created_at_unix_ms: 1000,
+                            prepare_expires_at_unix_ms: 31_000,
+                            status_retention_until_unix_ms: 301_000,
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "quiescence_pending": true,
+                                "pending_reconciliation": true,
+                                "transaction": tx
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "POST" && path.ends_with("/abort") {
+                        let hit = abort_hits_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                            + 1;
+                        if hit == 2 && matches!(mode, LateAdoptionMode::WsLeaseGrantAfter202) {
+                            let _ = promote_tx.send(true);
+                        }
+                        if hit == 2 && matches!(mode, LateAdoptionMode::HttpCommittedAfter202) {
+                            let _ = promote_tx.send(true);
+                            let tx = HandoffTransaction {
+                                handoff_id: tx_id,
+                                account_epoch: 7,
+                                principal_id: "alice".into(),
+                                session_key: skey,
+                                expected_writer_gen: 11,
+                                state: HandoffState::Committed { new_writer_gen: 12 },
+                                created_at_unix_ms: 1000,
+                                prepare_expires_at_unix_ms: 31_000,
+                                status_retention_until_unix_ms: 301_000,
+                            };
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "host_cancelled": false,
+                                    "cancellation_pending": false,
+                                    "pending_reconciliation": false,
+                                    "transaction": tx,
+                                    "lease": {
+                                        "writer_gen": 12,
+                                        "binding_gen": 4,
+                                        "binding_id": bound_id,
+                                        "confirmed_input_offset": 320
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            // 202 Accepted: daemon queued cancellation obligation, host NOT confirmed!
+                            let tx = HandoffTransaction {
+                                handoff_id: tx_id,
+                                account_epoch: 7,
+                                principal_id: "alice".into(),
+                                session_key: skey,
+                                expected_writer_gen: 11,
+                                state: HandoffState::Aborted {
+                                    reason: "reconciliation_timeout".into(),
+                                },
+                                created_at_unix_ms: 1000,
+                                prepare_expires_at_unix_ms: 31_000,
+                                status_retention_until_unix_ms: 301_000,
+                            };
+                            (
+                                "202 Accepted",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "host_cancelled": false,
+                                    "cancellation_pending": true,
+                                    "pending_reconciliation": true,
+                                    "transaction": tx
+                                })
+                                .to_string(),
+                            )
+                        }
+                    } else if method == "GET" && path.contains(&tx_id.to_string()) {
+                        let hits = abort_hits_srv.load(std::sync::atomic::Ordering::Acquire);
+                        let (st, pending_cancel) = if hits > 0 {
+                            (
+                                HandoffState::Aborted {
+                                    reason: "reconciliation_timeout".into(),
+                                },
+                                true,
+                            )
+                        } else {
+                            (
+                                HandoffState::Prepared {
+                                    recipient_binding_id: bound_id,
+                                    recipient_pid: 4444,
+                                },
+                                false,
+                            )
+                        };
+                        let tx = HandoffTransaction {
+                            handoff_id: tx_id,
+                            account_epoch: 7,
+                            principal_id: "alice".into(),
+                            session_key: skey,
+                            expected_writer_gen: 11,
+                            state: st,
+                            created_at_unix_ms: 1000,
+                            prepare_expires_at_unix_ms: 31_000,
+                            status_retention_until_unix_ms: 301_000,
+                        };
+                        (
+                            "202 Accepted",
+                            serde_json::json!({
+                                "ok": true,
+                                "quiescence_pending": !pending_cancel,
+                                "host_cancelled": false,
+                                "cancellation_pending": pending_cancel,
+                                "pending_reconciliation": true,
+                                "transaction": tx
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                if let Some(t) = ws_task {
+                    let _ = t.await;
+                }
+            });
+
+            let client = LocalHttpClient::with_base_url(
+                format!("http://127.0.0.1:{port}"),
+                Some("tok".into()),
+            )
+            .unwrap();
+            let (completion, maybe_bound) = execute_handoff_transaction_with_stream_and_config(
+                &client,
+                tx_id,
+                4444,
+                true,
+                HandoffWaitConfig {
+                    initial_poll_interval: Duration::from_millis(15),
+                    max_poll_interval: Duration::from_millis(40),
+                    max_wait: Duration::from_millis(60),
+                    max_abort_retry_interval: Duration::from_millis(50),
+                },
+            )
+            .await
+            .expect("202 cancellation_pending must NOT abandon recipient before late commit/LeaseGrant");
+
+            assert!(
+                abort_hits.load(std::sync::atomic::Ordering::Acquire) >= 2,
+                "must survive initial 202 cancellation_pending before adopting late promotion"
+            );
+            assert_eq!(completion.new_writer_gen, 12);
+            let bound = maybe_bound.expect("recipient stream must remain intact");
+            let (stdin_tx, stdin_rx) = mpsc::channel(4);
+            stdin_tx.send(b"ok\n".to_vec()).await.unwrap();
+            let mut stdout = Vec::new();
+            let outcome = drive_handoff_stream_pump(
+                bound.ws,
+                bound.account_epoch,
+                bound.stream_id,
+                bound.output_generation,
+                bound.initial_output_offset,
+                bound.prefetched,
+                &completion,
+                stdin_rx,
+                || Some((90, 28)),
+                |b| stdout.extend_from_slice(b),
+                |e| panic!("unexpected error: {e}"),
+            )
+            .await
+            .unwrap();
+            srv.await.unwrap();
+            assert_eq!(stdout, b"adopted-after-202\n");
+            assert!(saw_input.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(outcome.next_input_offset, 323);
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_abort_202_then_200_host_cancelled_closes_recipient_only_after_confirmation() {
+        let tx_id = Uuid::new_v4();
+        let skey = SessionKey {
+            agent_id: ObjectId::new(),
+            session_id: Uuid::new_v4(),
+            host_incarnation: Uuid::new_v4(),
+        };
+        let bound_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let abort_hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let abort_hits_srv = std::sync::Arc::clone(&abort_hits);
+        let closed_at_abort_hit = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let closed_at_srv = std::sync::Arc::clone(&closed_at_abort_hit);
+        let saw_ws_close = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_ws_close_srv = std::sync::Arc::clone(&saw_ws_close);
+
+        let srv = tokio::spawn(async move {
+            let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
+            let loop_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < loop_deadline {
+                let Ok(Ok((mut stream, _))) =
+                    tokio::time::timeout(Duration::from_millis(150), listener.accept()).await
+                else {
+                    if saw_ws_close_srv.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/api/local/session/stream" {
+                    let key = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap();
+                    let accept = derive_accept_key(key.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        stream,
+                        tokio_tungstenite::tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
+                    let hits_ref = std::sync::Arc::clone(&abort_hits_srv);
+                    let closed_at_ref = std::sync::Arc::clone(&closed_at_srv);
+                    let close_flag = std::sync::Arc::clone(&saw_ws_close_srv);
+                    ws_task = Some(tokio::spawn(async move {
+                        let Some(Ok(Message::Binary(raw))) = ws.next().await else {
+                            return;
+                        };
+                        let hello_frame = SessionStreamFrame::decode(&raw).unwrap();
+                        let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                            initial_offset: 0,
+                            granted_credit_bytes: DEFAULT_INITIAL_CREDIT_BYTES,
+                        })
+                        .unwrap();
+                        let ready = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Ready,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            ready_payload,
+                        )
+                        .encode()
+                        .unwrap();
+                        ws.send(Message::Binary(ready.into())).await.unwrap();
+
+                        if let Ok(Some(Ok(Message::Close(_)))) =
+                            tokio::time::timeout(Duration::from_secs(3), ws.next()).await
+                        {
+                            closed_at_ref.store(
+                                hits_ref.load(std::sync::atomic::Ordering::Acquire),
+                                std::sync::atomic::Ordering::Release,
+                            );
+                            close_flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }));
+                    continue;
+                }
+
+                let (status, body) = if method == "POST" && path.ends_with("/claim") {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 15,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 5555,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({ "ok": true, "transaction": tx }).to_string(),
+                    )
+                } else if method == "POST" && path.ends_with("/commit") {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 15,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 5555,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "ok": true,
+                            "quiescence_pending": true,
+                            "pending_reconciliation": true,
+                            "transaction": tx
+                        })
+                        .to_string(),
+                    )
+                } else if method == "POST" && path.ends_with("/abort") {
+                    let hit =
+                        abort_hits_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 15,
+                        state: HandoffState::Aborted {
+                            reason: "reconciliation_timeout".into(),
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    if hit == 1 {
+                        (
+                            "202 Accepted",
+                            serde_json::json!({
+                                "ok": true,
+                                "host_cancelled": false,
+                                "cancellation_pending": true,
+                                "pending_reconciliation": true,
+                                "transaction": tx
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "host_cancelled": true,
+                                "cancellation_pending": false,
+                                "pending_reconciliation": false,
+                                "transaction": tx
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if method == "GET" && path.contains(&tx_id.to_string()) {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 15,
+                        state: HandoffState::Aborted {
+                            reason: "reconciliation_timeout".into(),
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "202 Accepted",
+                        serde_json::json!({
+                            "ok": true,
+                            "host_cancelled": false,
+                            "cancellation_pending": true,
+                            "pending_reconciliation": true,
+                            "transaction": tx
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            if let Some(t) = ws_task {
+                let _ = t.await;
+            }
+        });
+
+        let client = LocalHttpClient::with_base_url(
+            format!("http://127.0.0.1:{port}"),
+            Some("tok".into()),
+        )
+        .unwrap();
+        let err = execute_handoff_transaction_with_stream_and_config(
+            &client,
+            tx_id,
+            5555,
+            true,
+            HandoffWaitConfig {
+                initial_poll_interval: Duration::from_millis(15),
+                max_poll_interval: Duration::from_millis(40),
+                max_wait: Duration::from_millis(60),
+                max_abort_retry_interval: Duration::from_millis(50),
+            },
+        )
+        .await
+        .err()
+        .expect("200 host_cancelled=true must return host-confirmed abort error");
+
+        srv.await.unwrap();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("handoff aborted and confirmed by host")
+                && msg.contains(&tx_id.to_string()),
+            "expected explicit host-confirmed abort message, got: {msg}"
+        );
+        assert_eq!(
+            abort_hits.load(std::sync::atomic::Ordering::Acquire),
+            2,
+            "must retry POST /abort after 202 and stop immediately on 200 host_cancelled=true"
+        );
+        assert!(
+            saw_ws_close.load(std::sync::atomic::Ordering::Acquire),
+            "recipient WS must close cleanly once host_cancelled=true arrives"
+        );
+        assert_eq!(
+            closed_at_abort_hit.load(std::sync::atomic::Ordering::Acquire),
+            2,
+            "recipient WS must NOT close during initial 202; ONLY after 200 host_cancelled=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_unresolved_abort_waits_for_explicit_caller_cancellation_token() {
+        let tx_id = Uuid::new_v4();
+        let skey = SessionKey {
+            agent_id: ObjectId::new(),
+            session_id: Uuid::new_v4(),
+            host_incarnation: Uuid::new_v4(),
+        };
+        let bound_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let abort_hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let abort_hits_srv = std::sync::Arc::clone(&abort_hits);
+        let saw_ws_close = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_ws_close_srv = std::sync::Arc::clone(&saw_ws_close);
+
+        let srv = tokio::spawn(async move {
+            let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
+            let loop_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < loop_deadline {
+                let Ok(Ok((mut stream, _))) =
+                    tokio::time::timeout(Duration::from_millis(120), listener.accept()).await
+                else {
+                    if saw_ws_close_srv.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/api/local/session/stream" {
+                    let key = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap();
+                    let accept = derive_accept_key(key.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        stream,
+                        tokio_tungstenite::tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
+                    let close_flag = std::sync::Arc::clone(&saw_ws_close_srv);
+                    ws_task = Some(tokio::spawn(async move {
+                        let Some(Ok(Message::Binary(raw))) = ws.next().await else {
+                            return;
+                        };
+                        let hello_frame = SessionStreamFrame::decode(&raw).unwrap();
+                        let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                            initial_offset: 0,
+                            granted_credit_bytes: DEFAULT_INITIAL_CREDIT_BYTES,
+                        })
+                        .unwrap();
+                        let ready = SessionStreamFrame::new(
+                            SessionStreamFrameKind::Ready,
+                            hello_frame.account_epoch,
+                            hello_frame.stream_id,
+                            1,
+                            ready_payload,
+                        )
+                        .encode()
+                        .unwrap();
+                        ws.send(Message::Binary(ready.into())).await.unwrap();
+
+                        if let Ok(Some(Ok(Message::Close(_)))) =
+                            tokio::time::timeout(Duration::from_secs(3), ws.next()).await
+                        {
+                            close_flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }));
+                    continue;
+                }
+
+                let (status, body) = if method == "POST" && path.ends_with("/claim") {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 19,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 6666,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({ "ok": true, "transaction": tx }).to_string(),
+                    )
+                } else if method == "POST" && path.ends_with("/commit") {
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 19,
+                        state: HandoffState::Prepared {
+                            recipient_binding_id: bound_id,
+                            recipient_pid: 6666,
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "ok": true,
+                            "quiescence_pending": true,
+                            "pending_reconciliation": true,
+                            "transaction": tx
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    if method == "POST" && path.ends_with("/abort") {
+                        abort_hits_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                    let tx = HandoffTransaction {
+                        handoff_id: tx_id,
+                        account_epoch: 7,
+                        principal_id: "alice".into(),
+                        session_key: skey,
+                        expected_writer_gen: 19,
+                        state: HandoffState::Aborted {
+                            reason: "reconciliation_timeout".into(),
+                        },
+                        created_at_unix_ms: 1000,
+                        prepare_expires_at_unix_ms: 31_000,
+                        status_retention_until_unix_ms: 301_000,
+                    };
+                    (
+                        "202 Accepted",
+                        serde_json::json!({
+                            "ok": true,
+                            "host_cancelled": false,
+                            "cancellation_pending": true,
+                            "pending_reconciliation": true,
+                            "transaction": tx
+                        })
+                        .to_string(),
+                    )
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            if let Some(t) = ws_task {
+                let _ = t.await;
+            }
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let hits_watch = std::sync::Arc::clone(&abort_hits);
+        let ws_close_watch = std::sync::Arc::clone(&saw_ws_close);
+        let trigger_task = tokio::spawn(async move {
+            let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < dl {
+                if hits_watch.load(std::sync::atomic::Ordering::Acquire) >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Stream MUST still be open before explicit caller cancellation fires!
+            assert!(
+                !ws_close_watch.load(std::sync::atomic::Ordering::Acquire),
+                "recipient WS must stay bound across unresolved 202 retries until caller cancels"
+            );
+            let _ = cancel_tx.send(true);
+        });
+
+        let client = LocalHttpClient::with_base_url(
+            format!("http://127.0.0.1:{port}"),
+            Some("tok".into()),
+        )
+        .unwrap();
+        let err = execute_handoff_transaction_with_stream_and_cancel(
+            &client,
+            tx_id,
+            6666,
+            true,
+            HandoffWaitConfig {
+                initial_poll_interval: Duration::from_millis(10),
+                max_poll_interval: Duration::from_millis(25),
+                max_wait: Duration::from_millis(40),
+                max_abort_retry_interval: Duration::from_millis(25),
+            },
+            cancel_rx,
+        )
+        .await
+        .err()
+        .expect("explicit caller cancellation token must exit unresolved wait cleanly");
+
+        trigger_task.await.unwrap();
+        srv.await.unwrap();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cancelled by caller") && msg.contains(&tx_id.to_string()),
+            "expected explicit caller cancellation error, got: {msg}"
+        );
+        assert!(
+            abort_hits.load(std::sync::atomic::Ordering::Acquire) >= 3,
+            "client must keep retrying /abort across unresolved 202 responses until caller cancels"
+        );
+        assert!(
+            saw_ws_close.load(std::sync::atomic::Ordering::Acquire),
+            "recipient WS must close cleanly on explicit caller cancellation"
+        );
     }
 }

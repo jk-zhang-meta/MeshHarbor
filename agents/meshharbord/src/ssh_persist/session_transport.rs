@@ -421,6 +421,11 @@ pub async fn remote_session_open(
 ) -> (StatusCode, serde_json::Value) {
     if let Some(obj) = body_json.as_object_mut() {
         obj.remove("account_epoch");
+        obj.remove("grant_prepare_id");
+        obj.remove("grant_expires_at_ms");
+        obj.remove("grant_id");
+        obj.remove("grant_sig_b64");
+        obj.remove("grant_nonce");
     }
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
@@ -448,6 +453,11 @@ pub async fn remote_session_control(
 ) -> (StatusCode, serde_json::Value) {
     if let Some(obj) = body_json.as_object_mut() {
         obj.remove("account_epoch");
+        obj.remove("grant_prepare_id");
+        obj.remove("grant_expires_at_ms");
+        obj.remove("grant_id");
+        obj.remove("grant_sig_b64");
+        obj.remove("grant_nonce");
     }
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
@@ -1399,18 +1409,25 @@ mod overlay_wired {
         where
             S: AsyncRead + AsyncWrite + Unpin + Send,
         {
-            // Capture initiating account epoch STRICTLY BEFORE dialing or forwarding Hello (`Board A F7`)!
+            // Capture initiating account epoch + principal STRICTLY BEFORE dialing (`Board A F7`, `N4`)!
             let expected_epoch = hello_frame.account_epoch;
+            let caller_principal = hub.active_principal_id();
             if *epoch_rx.borrow() != expected_epoch {
                 let _ = ws.close(None).await;
                 return Err(
                     "account_epoch_changed: account transitioned before dialing remote peer".into(),
                 );
             }
-            // Acquire a server-verified signed `SshGrant` proof BEFORE opening the remote stream (`Board A N4`)!
+            // Acquire a signed proof STRICTLY from the bound grant for THIS `(account_epoch, target_agent_id, principal_id)` (`Board A N4`)!
             let initial_grant_proof = hub
-                .acquire_and_sign_remote_grant_proof(&hello.agent_id, "stream", None)
-                .await?;
+                .acquire_and_sign_remote_grant_proof(
+                    expected_epoch,
+                    &caller_principal,
+                    &hello.agent_id,
+                    "stream",
+                    None,
+                )
+                .map_err(|(code, detail)| format!("{code}: {detail}"))?;
             if *epoch_rx.borrow() != expected_epoch {
                 let _ = ws.close(None).await;
                 return Err(
@@ -1539,6 +1556,7 @@ mod overlay_wired {
             async fn attempt_stream_migration(
                 dialer: &OverlaySessionDialer,
                 hub: &LocalSessionStreamHub,
+                caller_principal: &str,
                 hello: &SessionStreamHello,
                 hello_frame: &SessionStreamFrame,
                 hello_wire: &[u8],
@@ -1555,8 +1573,14 @@ mod overlay_wired {
                 observe_remote_frame_fencing: &impl Fn(&SessionStreamFrame, &mut u64, &mut u64),
             ) -> Result<MigratedCutover, String> {
                 let mig_proof = hub
-                    .acquire_and_sign_remote_grant_proof(&hello.agent_id, "stream", None)
-                    .await?;
+                    .acquire_and_sign_remote_grant_proof(
+                        hello_frame.account_epoch,
+                        caller_principal,
+                        &hello.agent_id,
+                        "stream",
+                        None,
+                    )
+                    .map_err(|(code, detail)| format!("{code}: {detail}"))?;
                 let new_peer_lease = dialer.get_or_dial_peer(&hello.agent_id).await?;
                 let new_io = SessionStreamClass::Input
                     .open_bi(new_peer_lease.conn())
@@ -1751,6 +1775,7 @@ mod overlay_wired {
                             match attempt_stream_migration(
                                 self,
                                 hub,
+                                &caller_principal,
                                 hello,
                                 hello_frame,
                                 &hello_wire,
@@ -1824,6 +1849,7 @@ mod overlay_wired {
                                 match attempt_stream_migration(
                                     self,
                                     hub,
+                                    &caller_principal,
                                     hello,
                                     hello_frame,
                                     &hello_wire,
@@ -2236,9 +2262,9 @@ mod overlay_wired {
         carrier_hub: Arc<SessionCarrierHub>,
     ) {
         use crate::ssh_persist::local_stream::{
-            AbortHandleOnDrop, PendingInputQueue, build_lease_grant_frame,
-            classify_terminal_exit, dispatch_next_pending_input, parse_process_signal,
-            send_ipc_control, send_ipc_notify_policy, send_ipc_quiesce_cancel,
+            AbortHandleOnDrop, PendingInputEnqueueError, PendingInputQueue,
+            build_lease_grant_frame, classify_terminal_exit, dispatch_next_pending_input,
+            parse_process_signal, send_ipc_control, send_ipc_notify_policy, send_ipc_quiesce_cancel,
             should_accept_promoted_lease, snapshot_frame_to_barrier_payload,
             spawn_ipc_frame_reader, wait_control_response_buffering_events,
         };
@@ -2310,6 +2336,12 @@ mod overlay_wired {
             let _ = send.finish();
             return;
         };
+        // Subscribe to real-time grant/principal/tenant revocations STRICTLY BEFORE
+        // verifying the grant so ZERO TOCTOU window exists (`Board A R6-A2`)!
+        let mut revocation_rx = hub.session_stream.subscribe_grant_revocations();
+        let stream_tenant_id = remote_ctx.peer_tenant_id;
+        let stream_grant_id = remote_ctx.grant_id.clone();
+
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -2395,6 +2427,7 @@ mod overlay_wired {
             host_incarnation: entry.host_incarnation,
         };
         let principal_id = caller_principal;
+        let session_grant_id = entry.descriptor.grant_id.clone();
         let allow_write = matches!(hello.role, SessionStreamRole::Writer);
 
         // Subscribe BEFORE capturing initial snapshot (zero output gap).
@@ -2402,6 +2435,8 @@ mod overlay_wired {
             include_output: true,
             include_snapshot: false,
             include_directory_events: false,
+            handoff_binding_id: None,
+            handoff_id: None,
         })
         .unwrap_or_default();
         if write_raw_frame(&mut ipc_wr, IPC_SESSION_SUBSCRIBE_EVENTS, &sub_body)
@@ -2923,13 +2958,67 @@ mod overlay_wired {
         });
         let _quic_reader_guard = AbortHandleOnDrop(quic_reader_handle);
 
-        let mut retry_tick = tokio::time::interval(Duration::from_millis(25));
+        let mut retry_tick = tokio::time::interval(Duration::from_millis(10));
         retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // Stalled input payload awaiting retained-input queue headroom (`Board A F1`):
+        // Stalled input payload awaiting retained-input queue or shared broker headroom (`Board A F1`, `R6-A1`):
         // while `Some`, pauses reading client frames for genuine ingress backpressure,
         // or fails closed with explicit `Error` if deadline expires — NEVER silently drops!
         let mut stalled_input: Option<(Vec<u8>, Instant, tokio::time::Instant)> = None;
+
+        // Drain any revocation notice that fired while attaching so no grant revocation slips through!
+        let mut revoked_before_loop = false;
+        loop {
+            match revocation_rx.try_recv() {
+                Ok(notice) => {
+                    if notice.matches(stream_tenant_id, &principal_id, &stream_grant_id)
+                        || session_grant_id.as_deref().is_some_and(|sg| {
+                            notice.matches(stream_tenant_id, &principal_id, sg)
+                        })
+                    {
+                        revoked_before_loop = true;
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                    let now_r = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    if primary_hub.as_ref().is_some_and(|h| {
+                        !h.session_stream.is_remote_session_grant_still_active(
+                            stream_tenant_id,
+                            &principal_id,
+                            &stream_grant_id,
+                            now_r,
+                        )
+                    }) {
+                        revoked_before_loop = true;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if revoked_before_loop {
+            if let Some(ref hub) = primary_hub {
+                hub.session_stream.clear_remote_writer_lease(
+                    hello.session_id,
+                    entry.host_incarnation,
+                    &principal_id,
+                );
+            }
+            send_quic_error(&mut send, &flow, "session_grant_revoked".into()).await;
+            let close = SessionStreamFrame::new(
+                SessionStreamFrameKind::Close,
+                flow.account_epoch(),
+                flow.stream_id(),
+                flow.output_generation(),
+                b"session_grant_revoked".to_vec(),
+            );
+            let _ = write_session_frame_quic(&mut send, &close).await;
+            emit_quic_snapshot_ok = false;
+        }
 
         if emit_quic_snapshot_ok {
             loop {
@@ -2983,6 +3072,50 @@ mod overlay_wired {
 
                 tokio::select! {
                     biased;
+                    rev_res = revocation_rx.recv() => {
+                        let revoked = match rev_res {
+                            Ok(notice) => {
+                                notice.matches(stream_tenant_id, &principal_id, &stream_grant_id)
+                                    || session_grant_id.as_deref().is_some_and(|sg| {
+                                        notice.matches(stream_tenant_id, &principal_id, sg)
+                                    })
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let now_r = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                primary_hub.as_ref().is_some_and(|h| {
+                                    !h.session_stream.is_remote_session_grant_still_active(
+                                        stream_tenant_id,
+                                        &principal_id,
+                                        &stream_grant_id,
+                                        now_r,
+                                    )
+                                })
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
+                        };
+                        if revoked {
+                            if let Some(ref hub) = primary_hub {
+                                hub.session_stream.clear_remote_writer_lease(
+                                    hello.session_id,
+                                    entry.host_incarnation,
+                                    &principal_id,
+                                );
+                            }
+                            send_quic_error(&mut send, &flow, "session_grant_revoked".into()).await;
+                            let close = SessionStreamFrame::new(
+                                SessionStreamFrameKind::Close,
+                                flow.account_epoch(),
+                                flow.stream_id(),
+                                flow.output_generation(),
+                                b"session_grant_revoked".to_vec(),
+                            );
+                            let _ = write_session_frame_quic(&mut send, &close).await;
+                            break;
+                        }
+                    }
                     _ = async {
                         match exit_drain_deadline {
                             Some(dl) => tokio::time::sleep_until(dl).await,
@@ -3029,10 +3162,25 @@ mod overlay_wired {
                     }
                     _ = retry_tick.tick() => {
                         if let Some(ref lease) = active_lease && !quiescence_pending {
-                            if let Some((payload, recv_at, dl)) = stalled_input.take()
-                                && input_queue.enqueue(payload.clone(), recv_at).is_err()
-                            {
-                                stalled_input = Some((payload, recv_at, dl));
+                            if let Some((payload, recv_at, dl)) = stalled_input.take() {
+                                match input_queue.enqueue(payload.clone(), recv_at) {
+                                    Ok(()) => {}
+                                    Err(PendingInputEnqueueError::OversizedPayload { detail, .. }) => {
+                                        send_quic_error(&mut send, &flow, detail).await;
+                                        let close = SessionStreamFrame::new(
+                                            SessionStreamFrameKind::Close,
+                                            flow.account_epoch(),
+                                            flow.stream_id(),
+                                            flow.output_generation(),
+                                            b"input_backpressure_exceeded".to_vec(),
+                                        );
+                                        let _ = write_session_frame_quic(&mut send, &close).await;
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        stalled_input = Some((payload, recv_at, dl));
+                                    }
+                                }
                             }
                             if !input_queue.has_in_flight() {
                                 let _ = dispatch_next_pending_input(
@@ -3471,23 +3619,32 @@ mod overlay_wired {
                                             .await;
                                         }
                                     }
-                                    Err(err_detail) => {
-                                        // NEVER silently discard rejected input (`Board A F1`)!
-                                        // If queue is empty, single payload exceeds cap -> explicit Error + close;
-                                        // otherwise hold payload and pause client ingress reads (genuine backpressure)!
-                                        if !input_queue.has_in_flight() && !input_queue.has_queued()
-                                        {
-                                            send_quic_error(&mut send, &flow, err_detail).await;
-                                            let close = SessionStreamFrame::new(
-                                                SessionStreamFrameKind::Close,
-                                                flow.account_epoch(),
-                                                flow.stream_id(),
-                                                flow.output_generation(),
-                                                b"input_backpressure_exceeded".to_vec(),
-                                            );
-                                            let _ = write_session_frame_quic(&mut send, &close).await;
-                                            break;
-                                        }
+                                    Err(PendingInputEnqueueError::OversizedPayload {
+                                        detail,
+                                        ..
+                                    }) => {
+                                        // Fatal: single payload exceeds hard per-session/broker cap.
+                                        send_quic_error(&mut send, &flow, detail).await;
+                                        let close = SessionStreamFrame::new(
+                                            SessionStreamFrameKind::Close,
+                                            flow.account_epoch(),
+                                            flow.stream_id(),
+                                            flow.output_generation(),
+                                            b"input_backpressure_exceeded".to_vec(),
+                                        );
+                                        let _ = write_session_frame_quic(&mut send, &close).await;
+                                        break;
+                                    }
+                                    Err(
+                                        PendingInputEnqueueError::BrokerMemoryExhausted { .. }
+                                        | PendingInputEnqueueError::QueueFull { .. },
+                                    ) => {
+                                        // NEVER discard or fatally terminate on temporary shared-memory
+                                        // broker exhaustion or local queue fullness — EVEN when the
+                                        // replacement queue is currently empty while an old migrated
+                                        // stream releases its reservation (`Board A F1`, `R6-A1`)!
+                                        // Park in `stalled_input`, pause QUIC ingress reads, and retry
+                                        // on `InputAck` / 10ms tick up to 5s!
                                         stalled_input = Some((
                                             payload,
                                             now_t,
@@ -4922,5 +5079,794 @@ mod tests {
         primary.session_stream.revoke_remote_session_grant("g-quic-f9");
         primary.session_stream.set_local_tenant_id(prev_tenant);
         let _ = host_task.await;
+    }
+
+    #[cfg(all(unix, feature = "ssh-server", any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    #[tokio::test]
+    async fn binary_replay_waits_for_temporary_shared_broker_memory_pressure_on_empty_queue() {
+        use crate::ssh_persist::local_stream::{
+            AuthorizedRemotePeer, PendingInputEnqueueError, PendingInputQueue, RemoteSessionGrant,
+            sign_remote_session_grant_proof,
+        };
+        use meshharbor_id::ObjectId;
+        use ring::signature::KeyPair as _;
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex as StdMutex;
+        use tunnel_core::localapi::session_stream::{
+            SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello, SessionStreamRole,
+        };
+        use tunnel_core::session_carrier::SessionStreamClass;
+
+        let empty_view = || OverlayView {
+            path_trials: None,
+            self_ip: None,
+            self_ip6: None,
+            overlay_socks5_port: None,
+            peers: Vec::new(),
+            exit_node: None,
+            route_offer_withheld: None,
+            host_firewall: None,
+            dns: None,
+            srflx: None,
+            warm_relay: None,
+            direct_socks: Vec::new(),
+            derp_inbound_drops: None,
+            services: Vec::new(),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = ObjectId::new();
+        let node_a = ObjectId::new();
+        let node_b = ObjectId::new();
+
+        let primary = match crate::local_http_api::primary_hub() {
+            Some(h) => h,
+            None => {
+                let h = crate::local_http_api::test_hub_for_crate(tmp.path());
+                crate::local_http_api::set_primary_hub(Arc::clone(&h));
+                h
+            }
+        };
+        let prev_tenant = primary.session_stream.local_tenant_id();
+        primary.session_stream.set_local_tenant_id(Some(tenant.to_hex()));
+        primary.session_stream.set_remote_ssh_enabled(true);
+        primary
+            .session_stream
+            .upsert_authorized_remote_peer(AuthorizedRemotePeer {
+                tenant_id: tenant,
+                peer_agent_id: node_a,
+                ssh_allowed: true,
+            });
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_str =
+            crate::ssh_origin::encode_openssh_ed25519_public_key(kp.public_key().as_ref())
+                .unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        primary
+            .session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-r6-a1".into(),
+                tenant_id: tenant,
+                principal_id: "user-r6-a1".into(),
+                public_key: pub_str,
+                expires_at_ms: now_ms + 120_000,
+                resume_allowed: true,
+                one_command: false,
+            });
+
+        let sock_path = tmp.path().join("mock-host-r6-a1.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let sid_uuid = uuid::Uuid::new_v4();
+        let sid = meshharbor_node_core::pty_resume::SessionId(*sid_uuid.as_bytes());
+        let inc = uuid::Uuid::new_v4();
+        let desc = meshharbor_node_core::pty_resume::SessionDescriptor {
+            sid,
+            org_id: tenant.to_hex(),
+            agent_id: node_b.to_hex(),
+            principal: "user-r6-a1".into(),
+            grant_id: Some("g-r6-a1".into()),
+            client_key_fp: "fp".into(),
+            host_key_fp: "hfp".into(),
+            run_as: meshharbor_node_core::pty_resume::RunAsDescriptor::Daemon,
+            mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
+            cmd_digest: None,
+            created_ms: 1,
+            deadline_ms: u64::MAX,
+            detach_ttl_ms: 60_000,
+            orphan_ttl_ms: 60_000,
+            two_factor_at_ms: None,
+            offline_iat_ms: None,
+            offline_exp_ms: None,
+            via_service: false,
+            key_list_auth: false,
+            policy_digest: "p".into(),
+            epoch: 1,
+        };
+
+        let broker = crate::ssh_persist::resource_broker();
+        broker
+            .admit_session(sid_uuid, 64 * 1024, 64 * 1024)
+            .unwrap();
+        // Verify oversize single chunk still produces `PendingInputEnqueueError::OversizedPayload`.
+        {
+            let mut q = PendingInputQueue::new(sid_uuid, 0);
+            let too_big = vec![b'Z'; broker.envelope().max_input_queue_bytes_per_session + 1];
+            assert!(matches!(
+                q.enqueue(too_big, std::time::Instant::now()),
+                Err(PendingInputEnqueueError::OversizedPayload { .. })
+            ));
+        }
+
+        // Simulate old migrated stream holding almost the ENTIRE session input-memory ceiling!
+        let max_sess_input = broker.envelope().max_input_queue_bytes_per_session as u64;
+        let held_by_old_stream = max_sess_input.saturating_sub(4_096);
+        broker
+            .reserve_input_queue(sid_uuid, held_by_old_stream)
+            .expect("reserve simulated old stream input ceiling");
+
+        crate::ssh_persist::insert_test_session_entry_for_stream(
+            sid,
+            inc,
+            sock_path.to_string_lossy().into_owned(),
+            desc.clone(),
+        );
+
+        let received_bytes: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        let recv_srv = Arc::clone(&received_bytes);
+        let host_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let hello = meshharbor_node_core::pty_resume::ipc::IpcFrame::HostHello(
+                meshharbor_node_core::pty_resume::ipc::HostHelloFrame {
+                    ipc_min: 1,
+                    ipc_max: 2,
+                    build: "test".into(),
+                    descriptor_json: serde_json::to_vec(&desc).unwrap(),
+                    seal: [0u8; 32],
+                    state: meshharbor_node_core::pty_resume::ipc::HostState::Running,
+                    s2c_head: 0,
+                    c2s_next: 0,
+                    attached: false,
+                    child_pid: None,
+                    exit_status: None,
+                    persist: meshharbor_node_core::pty_resume::PersistStatus::survives(),
+                    scope_unit: None,
+                    job_name: None,
+                    host_incarnation: Some(inc),
+                    host_pid: Some(std::process::id()),
+                },
+            );
+            hello.write_to(&mut sock).await.unwrap();
+            let lease = meshharbor_node_core::session::WriterLease {
+                writer_id: uuid::Uuid::new_v4(),
+                writer_gen: 1,
+                binding_gen: 1,
+                binding_id: uuid::Uuid::new_v4(),
+                principal_id: "user-r6-a1".into(),
+                device_label: Some("quic".into()),
+                input_stream_id: uuid::Uuid::new_v4(),
+                capability_token: meshharbor_node_core::session::OpaqueRevocableToken::new("tok"),
+            };
+            let mut written_offset = 0u64;
+            while let Ok(Some((tag, body))) =
+                meshharbor_node_core::pty_resume::frame::read_raw_frame(&mut sock).await
+            {
+                match tag {
+                    crate::ssh_pty_host::IPC_SESSION_SUBSCRIBE_EVENTS => {}
+                    crate::ssh_pty_host::IPC_SESSION_CONTROL_REQ => {
+                        let resp = crate::ssh_pty_host::SessionControlIpcResponse {
+                            outcome: meshharbor_node_core::session::ControlOutcome::Granted {
+                                lease: lease.clone(),
+                            },
+                            snapshot: None,
+                            host_incarnation: inc,
+                            confirmed_input_offset: written_offset,
+                            active_binding_id: Some(lease.binding_id),
+                        };
+                        let _ = meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                            &mut sock,
+                            crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )
+                        .await;
+                    }
+                    crate::ssh_pty_host::IPC_SESSION_INPUT_REQ => {
+                        let frame: meshharbor_node_core::session::InputFrame =
+                            serde_json::from_slice(&body).unwrap();
+                        recv_srv.lock().unwrap().extend_from_slice(&frame.bytes);
+                        written_offset = written_offset.saturating_add(frame.bytes.len() as u64);
+                        let ack = crate::ssh_pty_host::SessionInputIpcResponse::Ack {
+                            ack: meshharbor_node_core::session::InputAck {
+                                input_stream_id: frame.input_stream_id,
+                                written_offset,
+                            },
+                            pty_commit_ms: 0.5,
+                        };
+                        let _ = meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                            &mut sock,
+                            crate::ssh_pty_host::IPC_SESSION_INPUT_ACK,
+                            &serde_json::to_vec(&ack).unwrap(),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (_tx_a, rx_a) = tokio::sync::watch::channel(empty_view());
+        let (_tx_b, rx_b) = tokio::sync::watch::channel(empty_view());
+        let rt_a = SessionTransportRuntime::start_for_overlay_with_tenant(rx_a, tenant, false)
+            .expect("start A");
+        let rt_b = SessionTransportRuntime::start_for_overlay_with_tenant(rx_b, tenant, false)
+            .expect("start B");
+        let demux_a = rt_a.demux();
+        let demux_b = rt_b.demux();
+        demux_a.upsert_active_peer(tenant, node_b, Ipv4Addr::new(100, 64, 0, 2));
+        demux_b.upsert_active_peer(tenant, node_a, Ipv4Addr::new(100, 64, 0, 1));
+        let da1 = Arc::clone(&demux_a);
+        let db1 = Arc::clone(&demux_b);
+        let pump_ab = tokio::spawn(async move {
+            while let Some(out) = da1.next_verified_outbound().await {
+                let _ = db1.dispatch_ingress(
+                    tenant,
+                    node_a,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+        let da2 = Arc::clone(&demux_a);
+        let db2 = Arc::clone(&demux_b);
+        let pump_ba = tokio::spawn(async move {
+            while let Some(out) = db2.next_verified_outbound().await {
+                let _ = da2.dispatch_ingress(
+                    tenant,
+                    node_b,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+
+        let peer_lease = rt_a.dialer().get_or_dial_peer(&node_b.to_hex()).await.unwrap();
+        let io = SessionStreamClass::Input
+            .open_bi(peer_lease.conn())
+            .await
+            .unwrap();
+        let (mut send, mut recv) = io.into_parts();
+        let stream_id = uuid::Uuid::new_v4();
+        let hello = SessionStreamHello {
+            agent_id: node_b.to_hex(),
+            session_id: sid_uuid,
+            host_incarnation: inc,
+            role: SessionStreamRole::Writer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            1,
+            stream_id,
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        );
+        let proof = sign_remote_session_grant_proof(
+            pkcs8.as_ref(),
+            "g-r6-a1",
+            node_a,
+            tenant,
+            "stream",
+            "nonce-r6-a1",
+        )
+        .unwrap();
+        let hdr = SessionQuicRpcRequest::Stream {
+            hello_wire: hello_frame.encode().unwrap(),
+            grant_id: proof.grant_id,
+            grant_sig_b64: proof.grant_sig_b64,
+            grant_nonce: proof.grant_nonce,
+            resume_lease: None,
+            last_output_generation: 1,
+            last_barrier_seq: 0,
+        };
+        overlay_wired::write_quic_len_frame(&mut send, &serde_json::to_vec(&hdr).unwrap())
+            .await
+            .unwrap();
+
+        // Wait for Ready + LeaseGrant before sending the 32-KiB binary replay frame!
+        let mut got_lease = false;
+        while !got_lease {
+            let raw = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                overlay_wired::read_quic_len_frame(&mut recv),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let f = SessionStreamFrame::decode(&raw).unwrap();
+            if f.kind == SessionStreamFrameKind::Control {
+                got_lease = true;
+            }
+        }
+
+        // Send 32-KiB binary replay frame on an EMPTY replacement queue while the simulated
+        // old stream still holds almost the entire session input-memory ceiling!
+        let expected_payload: Vec<u8> = (0..(32 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let replay_frames = overlay_wired::build_migration_replay_frames(
+            &[QuicPendingInputSlice {
+                start_offset: 0,
+                bytes: expected_payload.clone(),
+            }],
+            1,
+            stream_id,
+            1,
+        );
+        assert_eq!(replay_frames.len(), 1);
+        overlay_wired::write_quic_len_frame(&mut send, &replay_frames[0].encode().unwrap())
+            .await
+            .unwrap();
+
+        // Simulated old stream releases its broker input reservation 40ms later!
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            crate::ssh_persist::resource_broker().release_input_queue(sid_uuid, held_by_old_stream);
+        });
+
+        // Replacement stream MUST NOT emit Error or Close — it must wait, admit the 32-KiB
+        // replay chunk once memory clears, and return InputAck(32768)!
+        let mut acked_offset = 0u64;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && acked_offset < expected_payload.len() as u64
+        {
+            let raw = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                overlay_wired::read_quic_len_frame(&mut recv),
+            )
+            .await
+            .expect("timed out waiting for InputAck after old stream released memory")
+            .unwrap()
+            .expect("replacement stream closed unexpectedly under temporary broker exhaustion");
+            let frame = SessionStreamFrame::decode(&raw).unwrap();
+            match frame.kind {
+                SessionStreamFrameKind::InputAck => {
+                    let (off, _, _) = frame.decode_input_ack().unwrap();
+                    acked_offset = acked_offset.max(off);
+                }
+                SessionStreamFrameKind::Error => {
+                    panic!(
+                        "temporary broker exhaustion MUST NOT emit Error: {}",
+                        String::from_utf8_lossy(&frame.payload)
+                    );
+                }
+                SessionStreamFrameKind::Close => {
+                    panic!(
+                        "temporary broker exhaustion MUST NOT close stream: {}",
+                        String::from_utf8_lossy(&frame.payload)
+                    );
+                }
+                _ => {}
+            }
+        }
+        let _ = release_task.await;
+        assert_eq!(acked_offset, expected_payload.len() as u64);
+        assert_eq!(
+            *received_bytes.lock().unwrap(),
+            expected_payload,
+            "all 32 KiB replayed bytes must arrive intact with zero loss"
+        );
+
+        let _ = send.finish();
+        pump_ab.abort();
+        pump_ba.abort();
+        drop(peer_lease);
+        drop(rt_a);
+        drop(rt_b);
+        crate::ssh_persist::remove_test_session_entry_for_stream(&sid);
+        broker.release_session(sid_uuid);
+        primary.session_stream.revoke_remote_session_grant("g-r6-a1");
+        primary.session_stream.set_local_tenant_id(prev_tenant);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), host_task).await;
+    }
+
+    #[cfg(all(unix, feature = "ssh-server", any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    #[tokio::test]
+    async fn remote_session_preserves_tenant_and_grant_and_revocation_closes_quic_stream_and_host() {
+        use crate::ssh_persist::handoff::LocalCallerAuth;
+        use crate::ssh_persist::local_stream::{
+            AuthorizedRemotePeer, RemoteSessionGrant, sign_remote_session_grant_proof,
+        };
+        use crate::ssh_pty_host::{HOST_IPC_MAX_V2, HostBootstrapMeta};
+        use meshharbor_id::ObjectId;
+        use meshharbor_node_core::pty_resume::ipc::{HostState, IpcFrame, SpawnSpec};
+        use meshharbor_node_core::pty_resume::{
+            DEFAULT_RING_BYTES, RunAsDescriptor, SessionId, SessionMode, now_unix_ms,
+        };
+        use ring::signature::KeyPair as _;
+        use std::net::Ipv4Addr;
+        use tunnel_core::localapi::session_stream::{
+            SessionStreamError, SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello,
+            SessionStreamRole,
+        };
+        use tunnel_core::session_carrier::SessionStreamClass;
+
+        let empty_view = || OverlayView {
+            path_trials: None,
+            self_ip: None,
+            self_ip6: None,
+            overlay_socks5_port: None,
+            peers: Vec::new(),
+            exit_node: None,
+            route_offer_withheld: None,
+            host_firewall: None,
+            dns: None,
+            srflx: None,
+            warm_relay: None,
+            direct_socks: Vec::new(),
+            derp_inbound_drops: None,
+            services: Vec::new(),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = ObjectId::new();
+        let node_a = ObjectId::new();
+        let node_b = ObjectId::new();
+
+        let primary = match crate::local_http_api::primary_hub() {
+            Some(h) => h,
+            None => {
+                let h = crate::local_http_api::test_hub_for_crate(tmp.path());
+                crate::local_http_api::set_primary_hub(Arc::clone(&h));
+                h
+            }
+        };
+        let prev_tenant = primary.session_stream.local_tenant_id();
+        primary.session_stream.set_local_tenant_id(Some(tenant.to_hex()));
+        primary.session_stream.set_remote_ssh_enabled(true);
+        primary
+            .session_stream
+            .upsert_authorized_remote_peer(AuthorizedRemotePeer {
+                tenant_id: tenant,
+                peer_agent_id: node_a,
+                ssh_allowed: true,
+            });
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_str =
+            crate::ssh_origin::encode_openssh_ed25519_public_key(kp.public_key().as_ref())
+                .unwrap();
+        let now_ms = now_unix_ms();
+        primary
+            .session_stream
+            .register_remote_session_grant(RemoteSessionGrant {
+                grant_id: "g-r6-a2-revoke".into(),
+                tenant_id: tenant,
+                principal_id: "user-r6-a2".into(),
+                public_key: pub_str,
+                expires_at_ms: now_ms + 120_000,
+                resume_allowed: true,
+                one_command: false,
+            });
+
+        // 1. Build remote session descriptor using the production open builder and assert real
+        //    `org_id == tenant.to_hex()` and `grant_id == Some("g-r6-a2-revoke")` (`Board A R6-A2`)!
+        let sid = SessionId::generate();
+        let sid_uuid = uuid::Uuid::from_bytes(sid.0);
+        let open_proof = sign_remote_session_grant_proof(
+            pkcs8.as_ref(),
+            "g-r6-a2-revoke",
+            node_a,
+            tenant,
+            "open",
+            "nonce-open-r6a2",
+        )
+        .unwrap();
+        let remote_open_ctx = RemoteQuicCallerContext {
+            local_tenant_id: tenant,
+            peer_tenant_id: tenant,
+            peer_agent_id: node_a,
+            action: "open".into(),
+            grant_id: open_proof.grant_id.clone(),
+            grant_sig_b64: open_proof.grant_sig_b64.clone(),
+            grant_nonce: open_proof.grant_nonce.clone(),
+        };
+        let caller = LocalCallerAuth {
+            principal_id: "user-r6-a2".into(),
+            account_epoch: primary.session_stream.account_epoch(),
+        };
+        let desc = crate::local_http_api::build_session_descriptor_for_open(
+            sid,
+            node_b.to_hex(),
+            &caller,
+            Some(&remote_open_ctx),
+            RunAsDescriptor::Daemon,
+            now_ms,
+        );
+        assert_eq!(
+            desc.org_id,
+            tenant.to_hex(),
+            "remote-opened descriptor MUST preserve real tenant org_id (NEVER \"local\")"
+        );
+        assert_eq!(
+            desc.grant_id.as_deref(),
+            Some("g-r6-a2-revoke"),
+            "remote-opened descriptor MUST preserve real grant_id (NEVER None)"
+        );
+
+        // 2. Spawn a REAL live `ssh_pty_host` process/task with that exact descriptor!
+        crate::ssh_persist::init_state_dir(tmp.path()).unwrap();
+        let sessions_dir = crate::ssh_persist::sessions_dir_for(&crate::ssh_persist::state_dir());
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let sock_path = sessions_dir.join(format!("{}.sock", sid.to_hex()));
+        let endpoint = sock_path.to_string_lossy().into_owned();
+        let desc_json = serde_json::to_vec(&desc).unwrap();
+        let host_incarnation = uuid::Uuid::new_v4();
+        let meta = HostBootstrapMeta {
+            endpoint: endpoint.clone(),
+            descriptor_json: desc_json.clone(),
+            seal: [0u8; 32],
+            scope_unit: None,
+            job_name: None,
+            allowed_uid: Some(unsafe { libc::geteuid() }),
+            allowed_sid: None,
+            resume_secret: Some([0x42u8; 32]),
+            sessions_dir: Some(sessions_dir),
+            v2_ttl: None,
+            v2_expires_at_ms: None,
+            windows_breakaway_ok: None,
+            host_incarnation: Some(host_incarnation),
+            windows_staging_fallback: None,
+            record_opt_out: true,
+            recording_dir: None,
+            local_recording_blob_budget_bytes: 0,
+            recording_session_cap_bytes: None,
+        };
+        let host_task = tokio::spawn(async move {
+            let _ = crate::ssh_pty_host::run_host_for_test(meta).await;
+        });
+        let mut ipc_stream = loop {
+            if let Ok(s) = tokio::net::UnixStream::connect(&sock_path).await {
+                break s;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        };
+        let hello_ipc = match IpcFrame::read_from(&mut ipc_stream).await.unwrap() {
+            Some(IpcFrame::HostHello(h)) => h,
+            other => panic!("expected HostHello, got {other:?}"),
+        };
+        assert_eq!(hello_ipc.state, HostState::AwaitingSpawn);
+        let spec = SpawnSpec {
+            mode: SessionMode::Pty,
+            command: Some("/bin/sh -c 'sleep 30'".into()),
+            term: "xterm-256color".into(),
+            cols: 80,
+            rows: 24,
+            run_as: RunAsDescriptor::Daemon,
+            env: Vec::new(),
+            ring_bytes: DEFAULT_RING_BYTES as u32,
+        };
+        IpcFrame::Spawn(spec).write_to(&mut ipc_stream).await.unwrap();
+        let child_pid = match IpcFrame::read_from(&mut ipc_stream).await.unwrap() {
+            Some(IpcFrame::Spawned(s)) => Some(s.child_pid),
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        drop(ipc_stream);
+
+        let actual_inc = hello_ipc.host_incarnation.unwrap_or(host_incarnation);
+        let session_meta = crate::ssh_persist::catalog_ops::build_session_metadata(
+            &desc,
+            &hello_ipc.persist,
+            false,
+            DEFAULT_RING_BYTES as u32,
+            &crate::ssh_persist::SpawnV2Options::default(),
+            None,
+        );
+        crate::ssh_persist::register_test_session_entry(crate::ssh_persist::SessionEntry {
+            sid,
+            host_incarnation: actual_inc,
+            endpoint,
+            descriptor: desc.clone(),
+            descriptor_json: desc_json,
+            seal: [0u8; 32],
+            persist: hello_ipc.persist.clone(),
+            persistence_caps: crate::ssh_persist::fallback_persistence_caps(&hello_ipc.persist),
+            host_supports_resize_px: true,
+            host_supports_v2: hello_ipc.ipc_max >= HOST_IPC_MAX_V2,
+            scope_unit: None,
+            job_name: None,
+            child_pid,
+            attached: false,
+            attach_gen: 0,
+            last_detached_ms: now_ms,
+            revoking: false,
+            failed_revoke: false,
+            meta: session_meta,
+        });
+
+        // 3. Establish an active remote QUIC Writer stream to that live session!
+        let (_tx_a, rx_a) = tokio::sync::watch::channel(empty_view());
+        let (_tx_b, rx_b) = tokio::sync::watch::channel(empty_view());
+        let rt_a = SessionTransportRuntime::start_for_overlay_with_tenant(rx_a, tenant, false)
+            .expect("start A");
+        let rt_b = SessionTransportRuntime::start_for_overlay_with_tenant(rx_b, tenant, false)
+            .expect("start B");
+        let demux_a = rt_a.demux();
+        let demux_b = rt_b.demux();
+        demux_a.upsert_active_peer(tenant, node_b, Ipv4Addr::new(100, 64, 0, 2));
+        demux_b.upsert_active_peer(tenant, node_a, Ipv4Addr::new(100, 64, 0, 1));
+        let da1 = Arc::clone(&demux_a);
+        let db1 = Arc::clone(&demux_b);
+        let pump_ab = tokio::spawn(async move {
+            while let Some(out) = da1.next_verified_outbound().await {
+                let _ = db1.dispatch_ingress(
+                    tenant,
+                    node_a,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+        let da2 = Arc::clone(&demux_a);
+        let db2 = Arc::clone(&demux_b);
+        let pump_ba = tokio::spawn(async move {
+            while let Some(out) = db2.next_verified_outbound().await {
+                let _ = da2.dispatch_ingress(
+                    tenant,
+                    node_b,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+
+        let peer_lease = rt_a.dialer().get_or_dial_peer(&node_b.to_hex()).await.unwrap();
+        let io = SessionStreamClass::Input
+            .open_bi(peer_lease.conn())
+            .await
+            .unwrap();
+        let (mut send, mut recv) = io.into_parts();
+        let hello = SessionStreamHello {
+            agent_id: node_b.to_hex(),
+            session_id: sid_uuid,
+            host_incarnation: actual_inc,
+            role: SessionStreamRole::Writer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            1,
+            uuid::Uuid::new_v4(),
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        );
+        let stream_proof = sign_remote_session_grant_proof(
+            pkcs8.as_ref(),
+            "g-r6-a2-revoke",
+            node_a,
+            tenant,
+            "stream",
+            "nonce-stream-r6a2",
+        )
+        .unwrap();
+        let hdr = SessionQuicRpcRequest::Stream {
+            hello_wire: hello_frame.encode().unwrap(),
+            grant_id: stream_proof.grant_id,
+            grant_sig_b64: stream_proof.grant_sig_b64,
+            grant_nonce: stream_proof.grant_nonce,
+            resume_lease: None,
+            last_output_generation: 1,
+            last_barrier_seq: 0,
+        };
+        overlay_wired::write_quic_len_frame(&mut send, &serde_json::to_vec(&hdr).unwrap())
+            .await
+            .unwrap();
+
+        let mut got_lease = false;
+        while !got_lease {
+            let raw = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                overlay_wired::read_quic_len_frame(&mut recv),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let f = SessionStreamFrame::decode(&raw).unwrap();
+            if f.kind == SessionStreamFrameKind::Control {
+                got_lease = true;
+            }
+        }
+
+        // 4. Fire admin tenant-scoped principal revocation (`rc:ssh.revoke`) using BOTH
+        //    `org_runtime_key = node_b.to_hex()` AND `tenant_id = tenant.to_hex()`!
+        let (killed_persist, _) = crate::signaling::apply_ssh_revoke_for_org(
+            &node_b.to_hex(),
+            &tenant.to_hex(),
+            "principal",
+            Some("user-r6-a2"),
+            None,
+            Some("admin_principal_revoked"),
+        )
+        .await;
+
+        // 5. Verify BOTH:
+        //    (a) Active remote QUIC stream IMMEDIATELY closes with `session_grant_revoked`!
+        let mut saw_revoked_err = false;
+        let mut saw_revoked_close = false;
+        while let Ok(Ok(Some(raw))) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            overlay_wired::read_quic_len_frame(&mut recv),
+        )
+        .await
+        {
+            let frame = SessionStreamFrame::decode(&raw).unwrap();
+            match frame.kind {
+                SessionStreamFrameKind::Error => {
+                    if let Ok(SessionStreamError::InvalidPayload { detail }) =
+                        serde_json::from_slice::<SessionStreamError>(&frame.payload)
+                        && detail.contains("session_grant_revoked")
+                    {
+                        saw_revoked_err = true;
+                    }
+                }
+                SessionStreamFrameKind::Close => {
+                    let reason = String::from_utf8_lossy(&frame.payload);
+                    if reason == "session_grant_revoked" {
+                        saw_revoked_close = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_revoked_err,
+            "active remote QUIC stream MUST receive explicit Error(session_grant_revoked) immediately on revocation"
+        );
+        assert!(
+            saw_revoked_close,
+            "active remote QUIC stream MUST close with session_grant_revoked immediately on revocation"
+        );
+
+        //    (b) Matching live host session is terminated & removed from registry!
+        assert_eq!(
+            killed_persist, 1,
+            "principal revocation MUST terminate the matching remote-opened host session"
+        );
+        assert!(
+            crate::ssh_persist::lookup_session_entry_by_uuid(sid_uuid).is_none(),
+            "revoked remote host session must be removed from live registry"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(4), host_task)
+                .await
+                .is_ok(),
+            "revoked ssh-pty-host must exit cleanly"
+        );
+
+        let _ = send.finish();
+        pump_ab.abort();
+        pump_ba.abort();
+        drop(peer_lease);
+        drop(rt_a);
+        drop(rt_b);
+        crate::ssh_persist::resource_broker().release_session(sid_uuid);
+        primary.session_stream.set_local_tenant_id(prev_tenant);
     }
 }

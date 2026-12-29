@@ -99,12 +99,14 @@ pub struct DisposedPendingHandoff {
 }
 
 /// Durable cancellation obligation retained until `ssh-pty-host` positively confirms
-/// cancellation/revocation OR the session is positively confirmed exited (`Board A F7`).
+/// cancellation/revocation, reports `AlreadyCommitted`, OR the session is positively
+/// confirmed exited (`Board A F2`, `Board A F7`, `Board C #1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingHandoffCancellation {
     pub handoff_id: Uuid,
     pub session_key: SessionKey,
     pub reason: String,
+    pub revoke_if_committed: bool,
     pub queued_at_unix_ms: u64,
     pub attempts: u32,
 }
@@ -255,10 +257,15 @@ impl HandoffManager {
                     guard
                         .pending_handoff_cancellations
                         .entry(*id)
+                        .and_modify(|existing| {
+                            existing.reason = "account_epoch_changed".to_string();
+                            existing.revoke_if_committed = true;
+                        })
                         .or_insert_with(|| PendingHandoffCancellation {
                             handoff_id: *id,
                             session_key: entry.session_key,
                             reason: "account_epoch_changed".to_string(),
+                            revoke_if_committed: true,
                             queued_at_unix_ms: now_ms,
                             attempts: 0,
                         });
@@ -304,8 +311,55 @@ impl HandoffManager {
         disposed
     }
 
-    /// Enqueue a durable host-cancellation obligation that MUST be retried until the
-    /// target host confirms cancellation/revocation or the session exits (`Board A F7`).
+    /// Enqueue a durable host-cancellation obligation with explicit `revoke_if_committed`
+    /// policy (`false` for client `/abort` so a raced commit is adopted cleanly; `true` for
+    /// account transitions so a disposed account's lease is always revoked — `Board A F2`, `F7`).
+    pub fn enqueue_pending_cancellation_with_mode(
+        &self,
+        handoff_id: Uuid,
+        session_key: SessionKey,
+        reason: impl Into<String>,
+        revoke_if_committed: bool,
+        now_ms: u64,
+    ) {
+        let reason_str = reason.into();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if revoke_if_committed {
+                guard.disposed_handoffs.insert(
+                    handoff_id,
+                    now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
+                );
+            }
+            if let Some(tx) = guard.records.get_mut(&handoff_id) {
+                tx.status_retention_until_unix_ms = tx
+                    .status_retention_until_unix_ms
+                    .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+            }
+            guard
+                .pending_handoff_cancellations
+                .entry(handoff_id)
+                .and_modify(|existing| {
+                    if revoke_if_committed || !existing.revoke_if_committed {
+                        existing.reason = reason_str.clone();
+                    }
+                    existing.revoke_if_committed |= revoke_if_committed;
+                    existing.session_key = session_key;
+                })
+                .or_insert_with(|| PendingHandoffCancellation {
+                    handoff_id,
+                    session_key,
+                    reason: reason_str,
+                    revoke_if_committed,
+                    queued_at_unix_ms: now_ms,
+                    attempts: 0,
+                });
+        }
+        self.cancel_notify.notify_one();
+    }
+
+    /// Enqueue a durable host-cancellation obligation (with `revoke_if_committed = true`,
+    /// used on account transitions — `Board A F7`).
     pub fn enqueue_pending_cancellation(
         &self,
         handoff_id: Uuid,
@@ -313,29 +367,72 @@ impl HandoffManager {
         reason: impl Into<String>,
         now_ms: u64,
     ) {
-        let reason_str = reason.into();
-        {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.disposed_handoffs.insert(
-                handoff_id,
-                now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
-            );
-            guard
-                .pending_handoff_cancellations
-                .entry(handoff_id)
-                .and_modify(|existing| {
-                    existing.reason = reason_str.clone();
-                    existing.session_key = session_key;
-                })
-                .or_insert_with(|| PendingHandoffCancellation {
-                    handoff_id,
-                    session_key,
-                    reason: reason_str,
-                    queued_at_unix_ms: now_ms,
-                    attempts: 0,
-                });
+        self.enqueue_pending_cancellation_with_mode(handoff_id, session_key, reason, true, now_ms);
+    }
+
+    pub fn is_cancellation_pending(&self, handoff_id: Uuid) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pending_handoff_cancellations
+            .contains_key(&handoff_id)
+    }
+
+    pub fn pending_cancellation_for(&self, handoff_id: Uuid) -> Option<PendingHandoffCancellation> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pending_handoff_cancellations
+            .get(&handoff_id)
+            .cloned()
+    }
+
+    /// Validate caller & transaction ownership before invoking host-authoritative `/abort`
+    /// WITHOUT mutating local state to `Aborted` prematurely (`Board A F2`, `Board C #1`).
+    pub fn inspect_for_abort(
+        &self,
+        handoff_id: Uuid,
+        caller: &LocalCallerAuth,
+        now_ms: u64,
+    ) -> Result<HandoffTransaction, HandoffError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::gc_expired_retention(&mut guard, now_ms);
+        Self::verify_active_caller(&guard, caller)?;
+        let tx = guard
+            .records
+            .get(&handoff_id)
+            .ok_or(HandoffError::NotFound)?;
+        Self::verify_tx_ownership(tx, caller)?;
+        Ok(tx.clone())
+    }
+
+    /// Finalize `Aborted` and clear pending reconciliation + cancellation obligations once
+    /// `ssh-pty-host` positively confirms `Cancelled` or `SessionExited` (`Board A F2`, `Board C #1`).
+    pub fn confirm_aborted_from_host_cancellation(
+        &self,
+        handoff_id: Uuid,
+        reason: impl Into<String>,
+        now_ms: u64,
+    ) -> Option<HandoffTransaction> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_handoff_cancellations.remove(&handoff_id);
+        guard.pending_host_commits.remove(&handoff_id);
+        let (out, remove_committed_lease) = {
+            let tx = guard.records.get_mut(&handoff_id)?;
+            if matches!(tx.state, HandoffState::Pending | HandoffState::Prepared { .. }) {
+                tx.state = HandoffState::Aborted {
+                    reason: reason.into(),
+                };
+                tx.status_retention_until_unix_ms = tx
+                    .status_retention_until_unix_ms
+                    .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+                (tx.clone(), true)
+            } else {
+                (tx.clone(), false)
+            }
+        };
+        if remove_committed_lease {
+            guard.committed_leases.remove(&handoff_id);
         }
-        self.cancel_notify.notify_one();
+        Some(out)
     }
 
     /// Snapshot all currently unconfirmed host handoff cancellation obligations.
@@ -961,6 +1058,9 @@ impl HandoffManager {
         Self::verify_active_caller(&guard, caller)?;
 
         let is_pending_host_commit = guard.pending_host_commits.contains_key(&handoff_id);
+        let is_pending_cancel = guard
+            .pending_handoff_cancellations
+            .contains_key(&handoff_id);
         let tx = guard
             .records
             .get_mut(&handoff_id)
@@ -969,6 +1069,7 @@ impl HandoffManager {
 
         if matches!(tx.state, HandoffState::Pending | HandoffState::Prepared { .. })
             && !is_pending_host_commit
+            && !is_pending_cancel
             && tx.is_prepare_expired(now_ms)
         {
             tx.state = HandoffState::Expired;
@@ -1017,7 +1118,13 @@ impl HandoffManager {
     }
 
     fn gc_expired_retention(store: &mut HandoffStore, now_ms: u64) {
-        store.records.retain(|_, tx| tx.is_status_retained(now_ms));
+        let pending_commits = &store.pending_host_commits;
+        let pending_cancels = &store.pending_handoff_cancellations;
+        store.records.retain(|id, tx| {
+            tx.is_status_retained(now_ms)
+                || pending_commits.contains_key(id)
+                || pending_cancels.contains_key(id)
+        });
         let records = &store.records;
         store.committed_leases.retain(|id, _| records.contains_key(id));
         store

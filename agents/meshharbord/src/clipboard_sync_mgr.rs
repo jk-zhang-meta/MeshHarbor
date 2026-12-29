@@ -196,6 +196,50 @@ struct SyncInner {
     in_flight_downloads: HashMap<(u64, String), Arc<watch::Sender<bool>>>,
 }
 
+#[derive(Debug)]
+struct StagingCleanupState {
+    pending_paths: Vec<PathBuf>,
+    active_drains: usize,
+    reaper_owner_gen: Option<u64>,
+    next_reaper_gen: u64,
+}
+
+impl Default for StagingCleanupState {
+    fn default() -> Self {
+        Self {
+            pending_paths: Vec::new(),
+            active_drains: 0,
+            reaper_owner_gen: None,
+            next_reaper_gen: 1,
+        }
+    }
+}
+
+struct StagingCleanupReaperGuard {
+    weak: std::sync::Weak<ClipboardSyncManager>,
+    owner_gen: u64,
+}
+
+impl StagingCleanupReaperGuard {
+    fn new(weak: std::sync::Weak<ClipboardSyncManager>, owner_gen: u64) -> Self {
+        Self { weak, owner_gen }
+    }
+}
+
+impl Drop for StagingCleanupReaperGuard {
+    fn drop(&mut self) {
+        if let Some(mgr) = self.weak.upgrade() {
+            let mut state = mgr
+                .staging_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.reaper_owner_gen == Some(self.owner_gen) {
+                state.reaper_owner_gen = None;
+            }
+        }
+    }
+}
+
 pub struct ClipboardSyncManager {
     data_dir: PathBuf,
     cache_dir: PathBuf,
@@ -214,13 +258,13 @@ pub struct ClipboardSyncManager {
     /// final rename so `clear_on_logout` cancels, joins, and deletes all temp files
     /// synchronously before returning (`Board B #2`).
     active_staging_copies: Mutex<HashMap<u64, ActiveStagingCopy>>,
-    /// Staging file paths whose removal failed or whose staging copy timed out during
-    /// logout — ownership is NEVER discarded; retried by an independent self-supervised
-    /// background reaper EVEN WHILE LOGGED OUT (`Board B #2`).
-    pending_staging_cleanup: Mutex<Vec<PathBuf>>,
-    /// Deduplication flag ensuring at most one independent logged-out staging cleanup
-    /// reaper task is running at any instant (`Board B #2`).
-    cleanup_reaper_active: AtomicBool,
+    /// Unified staging-cleanup queue, in-flight drain counter, and generation-owned
+    /// reaper supervision state (`Board B #2`, `Board B P2 #1`).
+    ///
+    /// Lock ordering invariant: whenever both `active_staging_copies` and
+    /// `staging_cleanup` are needed together, ALWAYS acquire `active_staging_copies`
+    /// first and `staging_cleanup` second.
+    staging_cleanup: Mutex<StagingCleanupState>,
     next_staging_copy_id: AtomicU64,
     /// Cancellable desktop monitor lifecycle.
     monitor_cancel_tx: watch::Sender<bool>,
@@ -287,8 +331,7 @@ impl ClipboardSyncManager {
             os_clipboard_lock: tokio::sync::Mutex::new(()),
             logout_commit_lock: tokio::sync::Mutex::new(()),
             active_staging_copies: Mutex::new(HashMap::new()),
-            pending_staging_cleanup: Mutex::new(Vec::new()),
-            cleanup_reaper_active: AtomicBool::new(false),
+            staging_cleanup: Mutex::new(StagingCleanupState::default()),
             next_staging_copy_id: AtomicU64::new(1),
             monitor_cancel_tx,
             monitor_task: tokio::sync::Mutex::new(None),
@@ -322,17 +365,17 @@ impl ClipboardSyncManager {
     }
 
     fn enqueue_pending_staging_cleanup(&self, path: PathBuf) {
-        let mut pending = self
-            .pending_staging_cleanup
+        let mut state = self
+            .staging_cleanup
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !pending.contains(&path) {
-            pending.push(path);
+        if !state.pending_paths.contains(&path) {
+            state.pending_paths.push(path);
         }
     }
 
     /// Attempt to delete one staging file; on any error other than `NotFound`, retain
-    /// cleanup ownership in `pending_staging_cleanup` for future retries (`Board B #2`).
+    /// cleanup ownership in `staging_cleanup.pending_paths` for future retries (`Board B #2`).
     fn remove_staging_file_or_retain(&self, path: PathBuf) -> bool {
         match self.try_unlink_staging_path(&path) {
             Ok(()) => true,
@@ -349,61 +392,117 @@ impl ClipboardSyncManager {
         }
     }
 
-    /// Retry removing every staging path retained in `pending_staging_cleanup`, returning
-    /// the number of paths still requiring cleanup (`Board B #2`).
-    pub fn drain_pending_staging_cleanup(&self) -> usize {
+    /// Retry removing every staging path retained in `staging_cleanup.pending_paths`,
+    /// tracking `active_drains` across the lock-free unlink section so a concurrent
+    /// reaper can NEVER observe an empty queue and exit prematurely while paths are
+    /// temporarily held outside the queue (`Board B #2`).
+    ///
+    /// Restores any failed paths under the unified mutex and rearms the independent
+    /// reaper before returning the remaining pending count.
+    pub fn drain_pending_staging_cleanup(self: &Arc<Self>) -> usize {
         let paths: Vec<PathBuf> = {
-            let mut pending = self
-                .pending_staging_cleanup
+            let mut state = self
+                .staging_cleanup
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if pending.is_empty() {
+            if state.pending_paths.is_empty() {
                 return 0;
             }
-            std::mem::take(&mut *pending)
+            state.active_drains = state.active_drains.saturating_add(1);
+            std::mem::take(&mut state.pending_paths)
         };
-        let mut still_pending = Vec::new();
-        for p in paths {
-            match self.try_unlink_staging_path(&p) {
+
+        struct ActiveDrainGuard<'a> {
+            mgr: &'a Arc<ClipboardSyncManager>,
+            remaining_to_try: Vec<PathBuf>,
+            current: Option<PathBuf>,
+            still_pending: Vec<PathBuf>,
+            finished: bool,
+        }
+        impl Drop for ActiveDrainGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    let mut restore = std::mem::take(&mut self.still_pending);
+                    if let Some(cur) = self.current.take() {
+                        restore.push(cur);
+                    }
+                    restore.extend(self.remaining_to_try.drain(..));
+                    let restored_any = !restore.is_empty();
+                    {
+                        let mut state = self
+                            .mgr
+                            .staging_cleanup
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for p in restore {
+                            if !state.pending_paths.contains(&p) {
+                                state.pending_paths.push(p);
+                            }
+                        }
+                        state.active_drains = state.active_drains.saturating_sub(1);
+                    }
+                    if restored_any {
+                        self.mgr.ensure_staging_cleanup_reaper();
+                    }
+                }
+            }
+        }
+
+        let mut guard = ActiveDrainGuard {
+            mgr: self,
+            remaining_to_try: paths,
+            current: None,
+            still_pending: Vec::new(),
+            finished: false,
+        };
+        guard.remaining_to_try.reverse();
+        while let Some(p) = guard.remaining_to_try.pop() {
+            guard.current = Some(p);
+            let cur_ref = guard.current.as_ref().unwrap();
+            let unlink_res = self.try_unlink_staging_path(cur_ref);
+            let cur = guard.current.take().unwrap();
+            match unlink_res {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     tracing::warn!(
-                        path = %p.display(),
+                        path = %cur.display(),
                         %e,
                         "clipboard-sync: retry removal of staging file failed; retaining for next tick"
                     );
-                    still_pending.push(p);
+                    guard.still_pending.push(cur);
                 }
             }
         }
-        let remaining = still_pending.len();
-        if !still_pending.is_empty() {
-            let mut pending = self
-                .pending_staging_cleanup
+
+        let still_pending = std::mem::take(&mut guard.still_pending);
+        let restored_any = !still_pending.is_empty();
+        let remaining = {
+            let mut state = self
+                .staging_cleanup
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for p in still_pending {
-                if !pending.contains(&p) {
-                    pending.push(p);
+                if !state.pending_paths.contains(&p) {
+                    state.pending_paths.push(p);
                 }
             }
-            return pending.len();
+            state.active_drains = state.active_drains.saturating_sub(1);
+            state.pending_paths.len()
+        };
+        guard.finished = true;
+
+        if restored_any {
+            self.ensure_staging_cleanup_reaper();
         }
         remaining
     }
 
     pub fn pending_staging_cleanup_count(&self) -> usize {
-        self.pending_staging_cleanup
+        self.staging_cleanup
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
-    }
-
-    fn active_staging_copies_count(&self) -> usize {
-        self.active_staging_copies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .pending_paths
             .len()
     }
 
@@ -419,40 +518,49 @@ impl ClipboardSyncManager {
         Duration::from_secs(1)
     }
 
-    /// Spawn an independent, self-supervised background cleanup reaper task deduplicated via
-    /// `cleanup_reaper_active` (`Board B #2`).
+    /// Spawn an independent, self-supervised background cleanup reaper task coordinated
+    /// via generation-owned `staging_cleanup.reaper_owner_gen` (`Board B #2`, `Board B P2 #1`).
     ///
     /// Runs completely independently of the desktop monitor and continues retrying every 1s
-    /// (backing off up to 5s) EVEN WHILE LOGGED OUT until both `pending_staging_cleanup` and
-    /// any timed-out `active_staging_copies` have drained completely to zero!
+    /// (backing off up to 5s) EVEN WHILE LOGGED OUT until `pending_paths.is_empty()`,
+    /// `active_drains == 0`, AND `active_staging_copies.is_empty()` hold simultaneously
+    /// inside the unified lock!
     pub fn ensure_staging_cleanup_reaper(self: &Arc<Self>) {
-        if self.pending_staging_cleanup_count() == 0 && self.active_staging_copies_count() == 0 {
-            return;
-        }
-        if self
-            .cleanup_reaper_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
+        let my_gen = {
+            let copies = self
+                .active_staging_copies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut state = self
+                .staging_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.pending_paths.is_empty() && state.active_drains == 0 && copies.is_empty() {
+                return;
+            }
+            if state.reaper_owner_gen.is_some() {
+                return;
+            }
+            let allocated = state.next_reaper_gen;
+            state.next_reaper_gen = state.next_reaper_gen.wrapping_add(1).max(1);
+            state.reaper_owner_gen = Some(allocated);
+            allocated
+        };
+
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            self.cleanup_reaper_active.store(false, Ordering::Release);
+            let mut state = self
+                .staging_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.reaper_owner_gen == Some(my_gen) {
+                state.reaper_owner_gen = None;
+            }
             return;
         };
+
         let weak = Arc::downgrade(self);
         rt.spawn(async move {
-            struct ReaperResetGuard {
-                weak: std::sync::Weak<ClipboardSyncManager>,
-            }
-            impl Drop for ReaperResetGuard {
-                fn drop(&mut self) {
-                    if let Some(mgr) = self.weak.upgrade() {
-                        mgr.cleanup_reaper_active.store(false, Ordering::Release);
-                    }
-                }
-            }
-            let _reset_guard = ReaperResetGuard { weak: weak.clone() };
+            let _ownership_guard = StagingCleanupReaperGuard::new(weak.clone(), my_gen);
             let base = weak
                 .upgrade()
                 .map(|m| m.reaper_base_interval())
@@ -484,22 +592,29 @@ impl ClipboardSyncManager {
                         mgr.enqueue_pending_staging_cleanup(p);
                     }
                 }
-                let remaining = mgr.drain_pending_staging_cleanup();
-                let active_workers = mgr.active_staging_copies_count();
-                if remaining == 0 && active_workers == 0 {
-                    mgr.cleanup_reaper_active.store(false, Ordering::Release);
-                    if mgr.pending_staging_cleanup_count() > 0
-                        || mgr.active_staging_copies_count() > 0
+                let _ = mgr.drain_pending_staging_cleanup();
+                let should_exit = {
+                    let copies = mgr
+                        .active_staging_copies
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut state = mgr
+                        .staging_cleanup
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if copies.is_empty()
+                        && state.pending_paths.is_empty()
+                        && state.active_drains == 0
                     {
-                        if mgr
-                            .cleanup_reaper_active
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            delay = base;
-                            continue;
+                        if state.reaper_owner_gen == Some(my_gen) {
+                            state.reaper_owner_gen = None;
                         }
+                        true
+                    } else {
+                        false
                     }
+                };
+                if should_exit {
                     break;
                 }
                 delay = (delay.saturating_mul(2)).min(max_backoff);
@@ -2329,13 +2444,13 @@ impl ClipboardSyncManager {
         self: &Arc<Self>,
         req: ClipboardApplyRequest,
     ) -> Result<ClipboardApplyOutcome, ClipboardMgrError> {
-        let _ = self.drain_pending_staging_cleanup();
         let start_gen = self.current_generation();
         if !self.is_generation_current(start_gen) {
             return Err(ClipboardMgrError::Validation(
                 "clipboard sync stopped during logout".into(),
             ));
         }
+        let _ = self.drain_pending_staging_cleanup();
         let item_id = req.item_id.trim().to_string();
         let (mut meta, mut raw) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -5180,6 +5295,184 @@ mod tests {
         );
         assert!(mgr.logged_out.load(Ordering::Acquire));
         assert!(!staged_file.exists());
+    }
+
+    #[tokio::test]
+    async fn competing_drain_holding_path_outside_queue_does_not_let_reaper_exit_prematurely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            tmp.path().to_path_buf(),
+            "dev-b2-competing".into(),
+            "Linux".into(),
+            String::new(),
+            String::new(),
+        );
+        *mgr.cleanup_reaper_base_interval.lock().unwrap() = Some(Duration::from_millis(20));
+
+        let dl_dir = tmp.path().join("downloads-b2-competing");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let staged_file = dl_dir.join(".meshharbor-dl-stage-competing.tmp");
+        std::fs::write(&staged_file, b"old-account-plaintext-under-competing-drain").unwrap();
+
+        // Synchronize a competing `drain_pending_staging_cleanup()` call so it holds `staged_file`
+        // outside `pending_paths` while the background reaper wakes and evaluates its exit condition!
+        let drain_entered = Arc::new(std::sync::Barrier::new(2));
+        let release_drain = Arc::new(std::sync::Barrier::new(2));
+        let first_call = Arc::new(AtomicBool::new(true));
+        let obstructed = Arc::new(AtomicBool::new(true));
+
+        let drain_entered_h = Arc::clone(&drain_entered);
+        let release_drain_h = Arc::clone(&release_drain);
+        let first_call_h = Arc::clone(&first_call);
+        let obstructed_h = Arc::clone(&obstructed);
+        *mgr.staging_remove_hook.lock().unwrap() = Some(Arc::new(move |p: &Path| {
+            if first_call_h.swap(false, Ordering::AcqRel) {
+                // Signal test thread that competing drain has taken the path out of `pending_paths`,
+                // then block inside the unlink syscall while the reaper ticks!
+                drain_entered_h.wait();
+                release_drain_h.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "temporary obstruction during competing drain",
+                ));
+            }
+            if obstructed_h.load(Ordering::Acquire) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "still obstructed",
+                ))
+            } else {
+                std::fs::remove_file(p)
+            }
+        }));
+
+        // Put manager into logged-out state with the obstructed file queued and reaper running.
+        mgr.logged_out.store(true, Ordering::Release);
+        mgr.enqueue_pending_staging_cleanup(staged_file.clone());
+        mgr.ensure_staging_cleanup_reaper();
+        let initial_owner_gen = mgr
+            .staging_cleanup
+            .lock()
+            .unwrap()
+            .reaper_owner_gen
+            .expect("reaper must own supervision");
+
+        // Launch competing consumer that takes `staged_file` out of `pending_paths` and blocks.
+        let mgr_drainer = Arc::clone(&mgr);
+        let drainer_thread = std::thread::spawn(move || mgr_drainer.drain_pending_staging_cleanup());
+
+        // Wait until competing drain is holding the path outside `pending_paths`.
+        tokio::task::spawn_blocking(move || drain_entered.wait())
+            .await
+            .unwrap();
+        {
+            let st = mgr.staging_cleanup.lock().unwrap();
+            assert_eq!(st.pending_paths.len(), 0);
+            assert_eq!(st.active_drains, 1);
+        }
+
+        // Let the background reaper run multiple ticks while `pending_paths` is empty and
+        // `active_drains == 1`: reaper MUST NOT exit!
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        {
+            let st = mgr.staging_cleanup.lock().unwrap();
+            assert_eq!(
+                st.reaper_owner_gen,
+                Some(initial_owner_gen),
+                "reaper MUST NOT exit while competing drain has active_drains > 0"
+            );
+        }
+
+        // Unblock competing drain so its failed unlink restores the path, then clear obstruction.
+        tokio::task::spawn_blocking(move || release_drain.wait())
+            .await
+            .unwrap();
+        let remaining_after_competing = tokio::task::spawn_blocking(move || drainer_thread.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(remaining_after_competing, 1);
+        assert!(staged_file.is_file());
+
+        // Clear obstruction -> reaper MUST delete the restored file cleanly without any external trigger!
+        obstructed.store(false, Ordering::Release);
+        let reaped = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if mgr.pending_staging_cleanup_count() == 0 && !staged_file.exists() {
+                    let st = mgr.staging_cleanup.lock().unwrap();
+                    if st.reaper_owner_gen.is_none() && st.active_drains == 0 {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        assert!(
+            reaped.is_ok(),
+            "reaper must survive competing drain, delete restored file once obstruction clears, and exit cleanly"
+        );
+        assert!(!staged_file.exists());
+    }
+
+    #[tokio::test]
+    async fn exiting_reaper_drop_guard_never_clears_successor_reaper_owner_gen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ClipboardSyncManager::new(
+            tmp.path().to_path_buf(),
+            "dev-b2-p2-guard".into(),
+            "Linux".into(),
+            String::new(),
+            String::new(),
+        );
+        let weak = Arc::downgrade(&mgr);
+
+        // Simulate Reaper #1 holding generation 1 and its RAII drop guard.
+        let gen1 = {
+            let mut st = mgr.staging_cleanup.lock().unwrap();
+            let g = st.next_reaper_gen;
+            st.next_reaper_gen = g + 1;
+            st.reaper_owner_gen = Some(g);
+            g
+        };
+        let guard1 = StagingCleanupReaperGuard::new(weak.clone(), gen1);
+
+        // Reaper #1 explicitly relinquishes ownership under the mutex on clean exit.
+        {
+            let mut st = mgr.staging_cleanup.lock().unwrap();
+            if st.reaper_owner_gen == Some(gen1) {
+                st.reaper_owner_gen = None;
+            }
+        }
+
+        // Before Reaper #1's stack unwinds and drops `guard1`, a successor Reaper #2 acquires ownership!
+        let gen2 = {
+            let mut st = mgr.staging_cleanup.lock().unwrap();
+            assert!(st.reaper_owner_gen.is_none());
+            let g = st.next_reaper_gen;
+            st.next_reaper_gen = g + 1;
+            st.reaper_owner_gen = Some(g);
+            g
+        };
+        assert_ne!(gen1, gen2);
+        let guard2 = StagingCleanupReaperGuard::new(weak, gen2);
+
+        // Now Reaper #1's `guard1` drops -> MUST NOT clear Reaper #2's `reaper_owner_gen`!
+        drop(guard1);
+        {
+            let st = mgr.staging_cleanup.lock().unwrap();
+            assert_eq!(
+                st.reaper_owner_gen,
+                Some(gen2),
+                "exiting reaper's drop guard MUST NEVER clear a successor reaper's owner_gen"
+            );
+        }
+
+        // Only dropping Reaper #2's own `guard2` clears `reaper_owner_gen`!
+        drop(guard2);
+        {
+            let st = mgr.staging_cleanup.lock().unwrap();
+            assert_eq!(st.reaper_owner_gen, None);
+        }
     }
 
     #[tokio::test]

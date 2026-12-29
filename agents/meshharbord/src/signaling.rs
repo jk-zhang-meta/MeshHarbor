@@ -3276,10 +3276,6 @@ async fn connect_once(
     // (failing closed) when this control WS disconnects!
     let _bulk_v3_ws_guard = (!ctx.unenrolled)
         .then(|| crate::bulk_v3_broker::register_signaling_sink(&cfg.tenant_id, outbound_tx.clone()));
-    // Account-level remote QUIC session grant requests (`Board A N4`): bind this control WS
-    // outbound channel so `ssh_origin::request_remote_session_grant` can issue `ClientMsg::SshRequest`.
-    let _ssh_origin_ws_guard = (!ctx.unenrolled)
-        .then(|| crate::ssh_origin::register_signaling_sink(&cfg.tenant_id, outbound_tx.clone()));
     // Serialized SSH Directory Publisher forwarding (`P1 #4`): drain authenticated
     // `DirectoryEnvelope`s onto `outbound_tx` while this primary WS is connected,
     // aborting cleanly on disconnect so the next reconnect resumes without dropping frames.
@@ -9292,7 +9288,7 @@ async fn handle_server_msg(
 
         // FR-141 — server-initiated revocation of surviving persistent SSH PTY
         // sessions (org kill-switch off, device policy off, principal removal,
-        // or single-session kill). Strictly scoped to THIS connection's org_id.
+        // or single-session/grant kill). Strictly scoped to THIS connection's org/tenant.
         ServerMsg::SshRevoke {
             scope,
             principal,
@@ -9300,69 +9296,18 @@ async fn handle_server_msg(
             reason,
         } => {
             let org_id = agent_cfg.org_runtime_key();
-            if let Ok(tenant_oid) = meshharbor_id::ObjectId::parse_str(&agent_cfg.tenant_id)
-                && let Some(hub) = crate::local_http_api::primary_hub()
-            {
-                match scope.as_str() {
-                    "principal" => {
-                        if let Some(p) = principal.as_deref() {
-                            hub.session_stream
-                                .revoke_remote_session_grants_for_principal(tenant_oid, p);
-                        }
-                    }
-                    "grant" | "session" => {
-                        if let Some(gid) = sid.as_deref() {
-                            hub.session_stream.revoke_remote_session_grant(gid);
-                        }
-                    }
-                    _ => {
-                        hub.session_stream
-                            .clear_remote_session_grants_for_tenant(tenant_oid);
-                    }
-                }
-            }
-            let killed_persist = match scope.as_str() {
-                "session" => {
-                    if let Some(sid_hex) = sid.as_deref() {
-                        crate::ssh_persist::terminate_session_in_org(
-                            &org_id,
-                            sid_hex,
-                            meshharbor_node_core::pty_resume::TerminateReason::Revoked,
-                        )
-                        .await
-                    } else {
-                        0
-                    }
-                }
-                "principal" => {
-                    crate::ssh_persist::terminate_by_revoke(
-                        &org_id,
-                        None,
-                        principal.as_deref(),
-                        false,
-                    )
-                    .await
-                }
-                _ => {
-                    crate::ssh_persist::terminate_org(
-                        &org_id,
-                        meshharbor_node_core::pty_resume::TerminateReason::Revoked,
-                    )
-                    .await
-                }
-            };
-            // 0.5.0 — also disconnect matching live classic russh sessions
-            // (not only FR-141 persistent PTYs) so admin disconnect terminates
-            // every active SSH connection immediately.
-            let killed_classic = crate::ssh::revoke_classic_sessions(
+            let (killed_persist, killed_classic) = apply_ssh_revoke_for_org(
                 &org_id,
+                &agent_cfg.tenant_id,
                 &scope,
                 principal.as_deref(),
                 sid.as_deref(),
                 reason.as_deref(),
-            );
+            )
+            .await;
             info!(
                 %org_id,
+                tenant_id = %agent_cfg.tenant_id,
                 %scope,
                 principal = ?principal,
                 sid = ?sid,
@@ -12158,6 +12103,88 @@ async fn end_in_gap(
             notify_rc_session_lifecycle_changed();
         }
     }
+}
+
+/// Apply a server-initiated `rc:ssh.revoke` for an enrollment's `org_runtime_key` and
+/// `tenant_id`: revokes stored remote session grants, broadcasts real-time
+/// [`GrantRevocationNotice`] teardown to every active remote QUIC stream, and terminates
+/// matching persistent PTY hosts and classic SSH sessions (`Board A R6-A2`).
+pub(crate) async fn apply_ssh_revoke_for_org(
+    org_runtime_key: &str,
+    tenant_id: &str,
+    scope: &str,
+    principal: Option<&str>,
+    sid: Option<&str>,
+    reason: Option<&str>,
+) -> (usize, usize) {
+    let tid_str = tenant_id.trim();
+    if let Ok(tenant_oid) = meshharbor_id::ObjectId::parse_str(tid_str)
+        .or_else(|_| meshharbor_id::ObjectId::parse_str(org_runtime_key.trim()))
+        && let Some(hub) = crate::local_http_api::primary_hub()
+    {
+        match scope {
+            "principal" => {
+                if let Some(p) = principal {
+                    hub.session_stream
+                        .revoke_remote_session_grants_for_principal(tenant_oid, p);
+                }
+            }
+            "grant" | "session" => {
+                if let Some(gid) = sid {
+                    hub.session_stream.revoke_remote_session_grant(gid);
+                }
+            }
+            _ => {
+                hub.session_stream
+                    .clear_remote_session_grants_for_tenant(tenant_oid);
+            }
+        }
+    }
+
+    let mut org_keys: Vec<&str> = Vec::with_capacity(2);
+    if !org_runtime_key.trim().is_empty() {
+        org_keys.push(org_runtime_key.trim());
+    }
+    if !tid_str.is_empty() && !org_keys.iter().any(|k| k.eq_ignore_ascii_case(tid_str)) {
+        org_keys.push(tid_str);
+    }
+
+    let mut killed_persist = 0usize;
+    for key in org_keys {
+        killed_persist += match scope {
+            "session" | "grant" => {
+                if let Some(sid_hex) = sid {
+                    crate::ssh_persist::terminate_session_in_org(
+                        key,
+                        sid_hex,
+                        meshharbor_node_core::pty_resume::TerminateReason::Revoked,
+                    )
+                    .await
+                } else {
+                    0
+                }
+            }
+            "principal" => {
+                crate::ssh_persist::terminate_by_revoke(key, None, principal, false).await
+            }
+            _ => {
+                crate::ssh_persist::terminate_org(
+                    key,
+                    meshharbor_node_core::pty_resume::TerminateReason::Revoked,
+                )
+                .await
+            }
+        };
+    }
+
+    let killed_classic = crate::ssh::revoke_classic_sessions(
+        org_runtime_key,
+        scope,
+        principal,
+        sid,
+        reason,
+    );
+    (killed_persist, killed_classic)
 }
 
 #[cfg(test)]
