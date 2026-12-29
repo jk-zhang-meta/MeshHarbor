@@ -17,7 +17,8 @@
 //!    for `300s` (`HANDOFF_STATUS_RETENTION_TTL_MS`) so lost commit replies are always
 //!    deterministically recoverable without blind writer-authority reclaim.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Mutex;
 
 use meshharbor_node_core::session::{
@@ -58,6 +59,7 @@ struct HandoffStore {
     current_principal_id: String,
     current_account_epoch: u64,
     records: HashMap<Uuid, HandoffTransaction>,
+    in_flight_commits: HashSet<Uuid>,
 }
 
 /// Local-daemon owner of transactional native-terminal handoffs.
@@ -73,6 +75,7 @@ impl HandoffManager {
                 current_principal_id: principal_id.into(),
                 current_account_epoch: account_epoch,
                 records: HashMap::new(),
+                in_flight_commits: HashSet::new(),
             }),
         }
     }
@@ -245,6 +248,128 @@ impl HandoffManager {
             HandoffState::Aborted { reason } => {
                 Err(HandoffError::InvalidState(format!("aborted: {reason}")))
             }
+        }
+    }
+
+    /// Async variant of [`Self::commit_handoff`] that validates state under the mutex,
+    /// releases the mutex while executing the real IPC commit against `ssh-pty-host`
+    /// (`SessionArbiter`), and re-validates before finalizing `Committed { new_writer_gen }`
+    /// with 300s status retention (`P1 #3`).
+    pub async fn commit_handoff_async<F, Fut>(
+        &self,
+        handoff_id: Uuid,
+        caller: &LocalCallerAuth,
+        recipient_binding_id: Uuid,
+        now_ms: u64,
+        commit_on_host: F,
+    ) -> Result<HandoffTransaction, HandoffError>
+    where
+        F: FnOnce(SessionKey, u64, Uuid) -> Fut,
+        Fut: Future<Output = Result<u64, String>>,
+    {
+        let (session_key, expected_writer_gen) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::gc_expired_retention(&mut guard.records, now_ms);
+            Self::verify_active_caller(&guard, caller)?;
+            if guard.in_flight_commits.contains(&handoff_id) {
+                return Err(HandoffError::InvalidState(
+                    "handoff commit already in flight".to_string(),
+                ));
+            }
+            let tx = guard
+                .records
+                .get_mut(&handoff_id)
+                .ok_or(HandoffError::NotFound)?;
+            Self::verify_tx_ownership(tx, caller)?;
+            match &tx.state {
+                HandoffState::Prepared {
+                    recipient_binding_id: bound_id,
+                    ..
+                } => {
+                    if *bound_id != recipient_binding_id {
+                        return Err(HandoffError::InvalidState(
+                            "recipient_binding_id mismatch".to_string(),
+                        ));
+                    }
+                    if tx.is_prepare_expired(now_ms) {
+                        tx.state = HandoffState::Expired;
+                        tx.status_retention_until_unix_ms = tx
+                            .status_retention_until_unix_ms
+                            .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+                        return Err(HandoffError::Expired);
+                    }
+                    let info = (tx.session_key, tx.expected_writer_gen);
+                    guard.in_flight_commits.insert(handoff_id);
+                    info
+                }
+                HandoffState::Pending => {
+                    return Err(HandoffError::InvalidState(
+                        "handoff has not been claimed yet".to_string(),
+                    ));
+                }
+                HandoffState::Committed { .. } => {
+                    return Err(HandoffError::InvalidState(
+                        "handoff already committed".to_string(),
+                    ));
+                }
+                HandoffState::Expired => return Err(HandoffError::Expired),
+                HandoffState::Aborted { reason } => {
+                    return Err(HandoffError::InvalidState(format!("aborted: {reason}")));
+                }
+            }
+        };
+
+        struct InFlightGuard<'a> {
+            mgr: &'a HandoffManager,
+            id: Uuid,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.mgr
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .in_flight_commits
+                    .remove(&self.id);
+            }
+        }
+        let _in_flight = InFlightGuard {
+            mgr: self,
+            id: handoff_id,
+        };
+
+        let host_res =
+            commit_on_host(session_key, expected_writer_gen, recipient_binding_id).await;
+
+        let new_writer_gen = host_res.map_err(HandoffError::InvalidState)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::verify_active_caller(&guard, caller)?;
+        let tx = guard
+            .records
+            .get_mut(&handoff_id)
+            .ok_or(HandoffError::NotFound)?;
+        Self::verify_tx_ownership(tx, caller)?;
+        match &tx.state {
+            HandoffState::Prepared {
+                recipient_binding_id: bound_id,
+                ..
+            } if *bound_id == recipient_binding_id => {
+                tx.state = HandoffState::Committed { new_writer_gen };
+                tx.status_retention_until_unix_ms = tx
+                    .status_retention_until_unix_ms
+                    .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
+                Ok(tx.clone())
+            }
+            HandoffState::Expired => Err(HandoffError::Expired),
+            HandoffState::Aborted { reason } => {
+                Err(HandoffError::InvalidState(format!("aborted: {reason}")))
+            }
+            HandoffState::Committed { .. } => Err(HandoffError::InvalidState(
+                "handoff already committed".to_string(),
+            )),
+            _ => Err(HandoffError::InvalidState(
+                "handoff state changed concurrently during commit".to_string(),
+            )),
         }
     }
 

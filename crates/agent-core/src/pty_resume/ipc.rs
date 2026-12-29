@@ -60,6 +60,14 @@ pub struct HostHelloFrame {
     pub scope_unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_name: Option<String>,
+    /// Authoritative incarnation UUID minted by `ssh-pty-host` on boot and
+    /// preserved across daemon restarts / adoption (`P1 #11`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_incarnation: Option<uuid::Uuid>,
+    /// Actual OS PID of the detached `ssh-pty-host` process (for cgroup/job
+    /// survival verification instead of inspecting the daemon PID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pid: Option<u32>,
 }
 
 /// Sent on the first daemon→host connection immediately after `HostHello` when

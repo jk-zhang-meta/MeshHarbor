@@ -61,16 +61,20 @@ pub struct WinSize {
 /// On Windows 11 24H2+, `ClosePseudoConsole` can return non-blockingly while
 /// buffered output continues flushing through the output pipe. Draining until
 /// pipe EOF up to a bounded budget returns [`Self::Complete`]; hitting the
-/// forced-close timeout reports [`Self::IncompleteForcedClose`] truthfully.
+/// byte cap returns [`Self::Clipped`], hitting a read error returns
+/// [`Self::ReadError`], and hitting the forced-close timeout reports
+/// [`Self::IncompleteForcedClose`] truthfully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PtyOutputDrainStatus {
     Complete,
+    Clipped,
+    ReadError,
     IncompleteForcedClose,
 }
 
 impl PtyOutputDrainStatus {
     pub const fn is_incomplete(self) -> bool {
-        matches!(self, Self::IncompleteForcedClose)
+        !matches!(self, Self::Complete)
     }
 }
 
@@ -82,6 +86,7 @@ pub async fn drain_output_channel_until_eof(
     max_bytes: usize,
 ) -> (Vec<u8>, PtyOutputDrainStatus) {
     let mut collected = Vec::new();
+    let mut clipped = false;
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let now = tokio::time::Instant::now();
@@ -94,10 +99,23 @@ pub async fn drain_output_channel_until_eof(
                 if collected.len() < max_bytes {
                     let take = chunk.len().min(max_bytes - collected.len());
                     collected.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        clipped = true;
+                    }
+                } else if !chunk.is_empty() {
+                    clipped = true;
                 }
             }
-            Ok(Some(Err(_))) | Ok(None) => {
-                return (collected, PtyOutputDrainStatus::Complete);
+            Ok(Some(Err(_))) => {
+                return (collected, PtyOutputDrainStatus::ReadError);
+            }
+            Ok(None) => {
+                let status = if clipped {
+                    PtyOutputDrainStatus::Clipped
+                } else {
+                    PtyOutputDrainStatus::Complete
+                };
+                return (collected, status);
             }
             Err(_) => {
                 return (collected, PtyOutputDrainStatus::IncompleteForcedClose);
@@ -148,6 +166,33 @@ mod drain_tests {
         assert_eq!(buf2, b"partial");
         assert_eq!(status2, PtyOutputDrainStatus::IncompleteForcedClose);
         assert!(status2.is_incomplete());
+
+        // Clipped max_bytes case MUST report Clipped (never Complete!).
+        let (tx_clip, mut rx_clip) = tokio::sync::mpsc::channel(8);
+        tx_clip.send(Ok(b"0123456789".to_vec())).await.unwrap();
+        drop(tx_clip);
+        let (buf3, status3) =
+            drain_output_channel_until_eof(&mut rx_clip, Duration::from_millis(200), 4).await;
+        assert_eq!(buf3, b"0123");
+        assert_eq!(status3, PtyOutputDrainStatus::Clipped);
+        assert!(status3.is_incomplete());
+
+        // Read error case MUST report ReadError (never Complete!).
+        let (tx_err, mut rx_err) = tokio::sync::mpsc::channel(8);
+        tx_err.send(Ok(b"before-err".to_vec())).await.unwrap();
+        tx_err
+            .send(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken",
+            )))
+            .await
+            .unwrap();
+        drop(tx_err);
+        let (buf4, status4) =
+            drain_output_channel_until_eof(&mut rx_err, Duration::from_millis(200), 4096).await;
+        assert_eq!(buf4, b"before-err");
+        assert_eq!(status4, PtyOutputDrainStatus::ReadError);
+        assert!(status4.is_incomplete());
     }
 }
 

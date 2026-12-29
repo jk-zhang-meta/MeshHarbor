@@ -576,6 +576,16 @@ impl ParserCarryTracker {
                     self.reset_ground();
                     return;
                 }
+                if b == 0x1B {
+                    self.start_seq(b, CarryState::Esc);
+                    return;
+                }
+                if b <= 0x1F || b == 0x7F {
+                    // C0 controls execute immediately inside ESC in VTE without leaving
+                    // ESC state; DEL is ignored. Omit them from carry so restoration
+                    // never replays already-executed side effects.
+                    return;
+                }
                 self.push_byte(b);
                 match b {
                     b'[' => self.state = CarryState::Csi,
@@ -586,13 +596,19 @@ impl ParserCarryTracker {
                         self.state = CarryState::StringSeq;
                     }
                     0x20..=0x2F => self.state = CarryState::EscIntermediate,
-                    0x1B => self.start_seq(b, CarryState::Esc),
                     _ => self.reset_ground(),
                 }
             }
             CarryState::EscIntermediate => {
                 if matches!(b, 0x18 | 0x1A) {
                     self.reset_ground();
+                    return;
+                }
+                if b == 0x1B {
+                    self.start_seq(b, CarryState::Esc);
+                    return;
+                }
+                if b <= 0x1F || b == 0x7F {
                     return;
                 }
                 self.push_byte(b);
@@ -609,6 +625,10 @@ impl ParserCarryTracker {
                     self.start_seq(b, CarryState::Esc);
                 } else if (0x40..=0x7E).contains(&b) {
                     self.reset_ground();
+                } else if b <= 0x1F || b == 0x7F {
+                    // VTE executes C0 controls (BS/LF/CR/BEL/etc.) immediately inside
+                    // an unfinished CSI sequence and ignores DEL. Exclude them from
+                    // parser_carry so snapshot + carry restoration never replays them!
                 } else {
                     self.push_byte(b);
                 }
@@ -2418,5 +2438,42 @@ mod tests {
         let snap = eng.capture_snapshot();
         assert_eq!(snap.at_offset, 150_000);
         assert_eq!(snap.fidelity, SnapshotFidelity::Exact);
+    }
+
+    #[test]
+    fn parser_carry_excludes_already_executed_c0_controls_inside_unfinished_csi() {
+        // Feed an unfinished CSI `\x1b[31m` containing embedded C0 controls
+        // (BS 0x08, LF 0x0A, CR 0x0D, BEL 0x07) that VTE executes immediately.
+        let prefix = b"ABCD\x1b[3\x08\x0a\x0d\x071";
+        let suffix = b"mZ";
+
+        let mut original = TerminalProfileEngine::new(20, 6);
+        original.process(prefix);
+        let snap = original.capture_snapshot();
+        assert_eq!(
+            snap.parser_carry.as_bytes(),
+            b"\x1b[31",
+            "parser_carry MUST omit already-executed C0 controls (BS/LF/CR/BEL)"
+        );
+
+        let mut restored = TerminalProfileEngine::new(20, 6);
+        restored.process(snap.state.as_ref());
+        restored.process(snap.parser_carry.as_bytes());
+
+        original.process(suffix);
+        restored.process(suffix);
+
+        assert_eq!(
+            restored.profile(),
+            original.profile(),
+            "restoring snapshot + carry must not replay C0 controls or shift cursor/row"
+        );
+        assert_eq!(restored.profile().primary.cursor_row, 1);
+        assert_eq!(restored.profile().primary.cursor_col, 1);
+        assert_eq!(restored.profile().primary.cells[1][0].grapheme, "Z");
+        assert_eq!(
+            restored.profile().primary.cells[1][0].rendition.fg,
+            TerminalColor::Indexed { index: 1 }
+        );
     }
 }

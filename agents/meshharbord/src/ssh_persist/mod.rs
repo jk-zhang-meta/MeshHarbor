@@ -16,6 +16,8 @@ pub mod local_stream;
 pub mod open_wal;
 /// Byte-allocated node-wide resource admission broker & pressure degradation ladder (`I12`).
 pub mod resource_broker;
+/// Production interactive-session QUIC transport & single-owner carrier supervision (`P1 #7`).
+pub mod session_transport;
 #[cfg(feature = "ssh-server")]
 pub mod subsystem;
 /// Truthful 5-axis `PersistenceCapabilities` probing across Linux, macOS, and Windows.
@@ -25,8 +27,8 @@ pub mod v2_proto;
 
 #[cfg(feature = "ssh-server")]
 pub use catalog_ops::{
-    SpawnV2Options, delete_ended_session_v2, delete_session_v2, detach_session_v2,
-    doctor_host_v2, evaluate_live_host_warnings, handle_mgmt_request_v2,
+    OpenSessionWalEnvelope, SpawnV2Options, delete_ended_session_v2, delete_session_v2,
+    detach_session_v2, doctor_host_v2, evaluate_live_host_warnings, handle_mgmt_request_v2,
     handle_server_ssh_mgmt_request, inspect_session_v2, kill_session_v2, list_sessions_fresh,
     list_sessions_v2, localapi_ssh_session_inspect, localapi_ssh_session_mutate,
     localapi_ssh_sessions_list, peek_session_v2, rename_session_v2, resolve_session_ttl,
@@ -189,8 +191,399 @@ pub fn open_wal_dir(base_state_dir: &Path) -> PathBuf {
 }
 
 #[cfg(feature = "ssh-server")]
+pub fn recordings_dir_for(base_state_dir: &Path) -> PathBuf {
+    base_state_dir.join("recordings")
+}
+
+#[cfg(feature = "ssh-server")]
 pub fn open_session_wal() -> Result<open_wal::OpenSessionWal, String> {
     open_wal::OpenSessionWal::open(open_wal_dir(&state_dir()))
+}
+
+/// Process-wide shared node resource admission broker (`P1 #5`, `I12`).
+static NODE_RESOURCE_BROKER: std::sync::RwLock<Option<std::sync::Arc<resource_broker::NodeResourceBroker>>> =
+    std::sync::RwLock::new(None);
+
+/// Process-wide shared serialized Directory Publisher Actor handle (`P1 #4`).
+static DIRECTORY_PUBLISHER: std::sync::RwLock<Option<directory_publisher::DirectoryPublisherHandle>> =
+    std::sync::RwLock::new(None);
+
+/// Initialize (or replace in tests) the daemon's single shared [`resource_broker::NodeResourceBroker`].
+pub fn init_resource_broker(
+    envelope: meshharbor_node_core::session::NodeSessionResourceEnvelope,
+    state_dir: Option<std::path::PathBuf>,
+) -> Result<std::sync::Arc<resource_broker::NodeResourceBroker>, String> {
+    let broker = std::sync::Arc::new(resource_broker::NodeResourceBroker::open(
+        envelope, state_dir,
+    )?);
+    *NODE_RESOURCE_BROKER
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::clone(&broker));
+    Ok(broker)
+}
+
+/// Access the daemon's shared [`resource_broker::NodeResourceBroker`] (initializing a
+/// default envelope honoring `MESHHARBORD_LOCAL_RECORDING_BLOB_BUDGET_BYTES` if not yet initialized).
+pub fn resource_broker() -> std::sync::Arc<resource_broker::NodeResourceBroker> {
+    if let Some(existing) = NODE_RESOURCE_BROKER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return std::sync::Arc::clone(existing);
+    }
+    let mut env = default_node_resource_envelope();
+    if let Ok(raw) = std::env::var("MESHHARBORD_LOCAL_RECORDING_BLOB_BUDGET_BYTES")
+        && let Ok(parsed) = raw.trim().parse::<u64>()
+    {
+        env.local_recording_blob_budget_bytes = parsed;
+    }
+    let created = std::sync::Arc::new(
+        resource_broker::NodeResourceBroker::open(env, None)
+            .expect("in-memory default NodeResourceBroker"),
+    );
+    let mut w = NODE_RESOURCE_BROKER
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = w.as_ref() {
+        std::sync::Arc::clone(existing)
+    } else {
+        *w = Some(std::sync::Arc::clone(&created));
+        created
+    }
+}
+
+/// Derive the default [`NodeSessionResourceEnvelope`] from measured host memory
+/// (`<= 2 GiB` -> `compact_vps()`, `>= 8 GiB` -> `workstation()`, honoring explicit
+/// `MESHHARBORD_LOCAL_RECORDING_BLOB_BUDGET_BYTES` including `0` on `isvoro-hk`!).
+pub fn default_node_resource_envelope() -> meshharbor_node_core::session::NodeSessionResourceEnvelope
+{
+    #[cfg(feature = "ssh-server")]
+    let total_ram = catalog_ops::probe_effective_ram_and_avail().0;
+    #[cfg(not(feature = "ssh-server"))]
+    let total_ram = 2u64 * 1024 * 1024 * 1024;
+    let mut env = if total_ram >= 8 * 1024 * 1024 * 1024 {
+        meshharbor_node_core::session::NodeSessionResourceEnvelope::workstation()
+    } else {
+        meshharbor_node_core::session::NodeSessionResourceEnvelope::compact_vps()
+    };
+    if let Ok(raw) = std::env::var("MESHHARBORD_LOCAL_RECORDING_BLOB_BUDGET_BYTES")
+        && let Ok(parsed) = raw.trim().parse::<u64>()
+    {
+        env.local_recording_blob_budget_bytes = parsed;
+    }
+    env
+}
+
+/// Install the daemon's serialized [`directory_publisher::DirectoryPublisherHandle`] (`P1 #4`).
+pub fn set_directory_publisher(handle: Option<directory_publisher::DirectoryPublisherHandle>) {
+    *DIRECTORY_PUBLISHER
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = handle;
+}
+
+/// Access the daemon's active [`directory_publisher::DirectoryPublisherHandle`], if started.
+pub fn directory_publisher() -> Option<directory_publisher::DirectoryPublisherHandle> {
+    DIRECTORY_PUBLISHER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Compute a canonical stable SHA-256 request digest for `OpenSessionWal` (`P1 #10`).
+///
+/// Hashes strictly stable logical request semantics (`principal`, `org_id`, `run_as`,
+/// `mode`, `command`, `name`, `tags`, `record_opt_out`, `notify_policy`, `ttl`,
+/// `cols`, `rows`) — NEVER ephemeral timestamps (`created_ms`, `deadline_ms`) or
+/// freshly generated random session IDs!
+#[cfg(feature = "ssh-server")]
+pub fn compute_open_session_request_digest(
+    descriptor: &SessionDescriptor,
+    spec: &SpawnSpec,
+    v2_opts: &SpawnV2Options,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"meshharbor-open-session-canonical\0");
+    h.update(&(descriptor.principal.len() as u32).to_be_bytes());
+    h.update(descriptor.principal.as_bytes());
+    h.update(&(descriptor.org_id.len() as u32).to_be_bytes());
+    h.update(descriptor.org_id.as_bytes());
+    if let Ok(run_as_json) = serde_json::to_vec(&descriptor.run_as) {
+        h.update(&(run_as_json.len() as u32).to_be_bytes());
+        h.update(&run_as_json);
+    }
+    if let Ok(mode_json) = serde_json::to_vec(&descriptor.mode) {
+        h.update(&(mode_json.len() as u32).to_be_bytes());
+        h.update(&mode_json);
+    }
+    let cmd = spec.command.as_deref().unwrap_or("");
+    h.update(&(cmd.len() as u32).to_be_bytes());
+    h.update(cmd.as_bytes());
+    h.update(spec.cols.to_be_bytes());
+    h.update(spec.rows.to_be_bytes());
+    let name = v2_opts.name.as_deref().unwrap_or("");
+    h.update(&(name.len() as u32).to_be_bytes());
+    h.update(name.as_bytes());
+    h.update(&(v2_opts.tags.len() as u32).to_be_bytes());
+    for tag in &v2_opts.tags {
+        h.update(&(tag.len() as u32).to_be_bytes());
+        h.update(tag.as_bytes());
+    }
+    h.update([u8::from(v2_opts.record_opt_out)]);
+    if let Ok(np_json) = serde_json::to_vec(&v2_opts.notify_policy) {
+        h.update(&(np_json.len() as u32).to_be_bytes());
+        h.update(&np_json);
+    }
+    if let Ok(ttl_json) = serde_json::to_vec(&v2_opts.ttl) {
+        h.update(&(ttl_json.len() as u32).to_be_bytes());
+        h.update(&ttl_json);
+    }
+    h.finalize().into()
+}
+
+/// Convert a live [`SessionEntry`] into a Control Plane [`DirectorySessionRecord`] (`P1 #4`).
+#[cfg(feature = "ssh-server")]
+pub fn session_entry_to_directory_record(
+    entry: &SessionEntry,
+) -> meshharbor_node_core::session::DirectorySessionRecord {
+    let agent_id = entry
+        .descriptor
+        .agent_id
+        .parse::<meshharbor_id::ObjectId>()
+        .unwrap_or_else(|_| meshharbor_id::ObjectId::new());
+    let session_id = uuid::Uuid::from_bytes(entry.sid.0);
+    let process_state = match entry.meta.state {
+        SessionStateV2::Exited => meshharbor_node_core::session::ProcessState::Exited,
+        _ => meshharbor_node_core::session::ProcessState::Running,
+    };
+    let attachment_state = if entry.attached {
+        meshharbor_node_core::session::AttachmentState::Attached
+    } else {
+        meshharbor_node_core::session::AttachmentState::Detached
+    };
+    let recording_state = if resource_broker().envelope().local_recording_blob_budget_bytes == 0 {
+        meshharbor_node_core::session::RecordingState::Unavailable
+    } else {
+        meshharbor_node_core::session::RecordingState::Active
+    };
+    meshharbor_node_core::session::DirectorySessionRecord {
+        session: meshharbor_node_core::session::SessionKey {
+            agent_id,
+            session_id,
+            host_incarnation: entry.host_incarnation,
+        },
+        principal_id: entry.descriptor.principal.clone(),
+        name: entry.meta.name.clone(),
+        tags: entry.meta.tags.clone(),
+        cwd: entry.meta.cwd.clone(),
+        fg_process: entry.meta.fg_process.clone(),
+        writer_device: None,
+        process_state,
+        attachment_state,
+        recording_state,
+        persistence_caps: entry.persistence_caps.clone(),
+        created_at_unix_ms: entry.descriptor.created_ms,
+        last_activity_unix_ms: entry
+            .meta
+            .last_output_ms
+            .max(entry.meta.last_attached_ms)
+            .max(entry.descriptor.created_ms),
+        exit_code: entry.meta.exit_status.as_ref().and_then(|s| s.code),
+    }
+}
+
+/// Snapshot all currently adopted live sessions & tombstones for `DirectoryPublisherHandle::complete_adoption`.
+#[cfg(feature = "ssh-server")]
+pub fn snapshot_adopted_directory_inventory() -> (
+    Vec<meshharbor_node_core::session::DirectorySessionRecord>,
+    Vec<meshharbor_node_core::session::DirectoryTombstone>,
+) {
+    let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+    let live: Vec<_> = g
+        .sessions
+        .values()
+        .filter(|e| !e.revoking)
+        .map(session_entry_to_directory_record)
+        .collect();
+    let tombstones: Vec<_> = g
+        .tombstones
+        .values()
+        .map(|t| meshharbor_node_core::session::DirectoryTombstone {
+            session_id: uuid::Uuid::from_bytes(t.sid.0),
+            host_incarnation: uuid::Uuid::from_bytes(t.sid.0),
+            exit_code: None,
+            ended_at_unix_ms: t.recorded_ms,
+        })
+        .collect();
+    (live, tombstones)
+}
+
+/// Look up a live registered [`SessionEntry`] by its UUID (`SessionId` bytes).
+#[cfg(feature = "ssh-server")]
+pub fn lookup_session_entry_by_uuid(session_id: uuid::Uuid) -> Option<SessionEntry> {
+    let sid = SessionId(*session_id.as_bytes());
+    reg()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sessions
+        .get(&sid)
+        .filter(|e| !e.revoking)
+        .cloned()
+}
+
+/// Connect directly over local OS-ACL IPC to a live `ssh-pty-host` verifying
+/// its exact `host_incarnation` (`P1 #2`, `P1 #3`, `P1 #11`).
+#[cfg(feature = "ssh-server")]
+pub async fn connect_live_session_ipc(
+    session_id: uuid::Uuid,
+    expected_host_incarnation: uuid::Uuid,
+) -> Result<(SessionEntry, HostIpcStream), String> {
+    let entry = lookup_session_entry_by_uuid(session_id)
+        .ok_or_else(|| format!("live session {session_id} not found on this daemon"))?;
+    if entry.host_incarnation != expected_host_incarnation {
+        return Err(format!(
+            "host_incarnation mismatch for session {session_id}: expected {expected_host_incarnation}, active {}",
+            entry.host_incarnation
+        ));
+    }
+    let mut stream = connect_host_once(&entry.endpoint, Duration::from_secs(2))
+        .await
+        .map_err(|e| format!("connect ssh-pty-host {}: {e}", entry.endpoint))?;
+    let hello = read_host_hello(&mut stream, Duration::from_secs(2)).await?;
+    if let Some(live_inc) = hello.host_incarnation
+        && live_inc != expected_host_incarnation
+    {
+        return Err(format!(
+            "live ssh-pty-host incarnation {live_inc} does not match expected {expected_host_incarnation}"
+        ));
+    }
+    Ok((entry, stream))
+}
+
+/// Forward a structured [`SessionControlRequest`] directly to the live target `ssh-pty-host`
+/// [`SessionArbiter`] over local IPC (`P1 #1`, `P1 #3`, Board C #4).
+#[cfg(feature = "ssh-server")]
+pub async fn send_session_control(
+    session_key: meshharbor_node_core::session::SessionKey,
+    request: meshharbor_node_core::session::SessionControlRequest,
+    principal_id: String,
+    device_label: Option<String>,
+    include_snapshot: bool,
+) -> Result<crate::ssh_pty_host::SessionControlIpcResponse, String> {
+    let (_entry, mut stream) =
+        connect_live_session_ipc(session_key.session_id, session_key.host_incarnation).await?;
+    let ipc_req = crate::ssh_pty_host::SessionControlIpcRequest {
+        request,
+        principal_id,
+        device_label,
+        include_snapshot,
+    };
+    let body = serde_json::to_vec(&ipc_req)
+        .map_err(|e| format!("encode session control ipc request: {e}"))?;
+    write_raw_frame(
+        &mut stream,
+        crate::ssh_pty_host::IPC_SESSION_CONTROL_REQ,
+        &body,
+    )
+    .await
+    .map_err(|e| format!("write session control ipc request: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for ssh-pty-host control response".into());
+        }
+        match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
+            Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP, resp_body)))) => {
+                let resp: crate::ssh_pty_host::SessionControlIpcResponse =
+                    serde_json::from_slice(&resp_body)
+                        .map_err(|e| format!("decode session control ipc response: {e}"))?;
+                return Ok(resp);
+            }
+            Ok(Ok(Some(_))) => continue,
+            Ok(Ok(None)) => return Err("ssh-pty-host closed IPC before control reply".into()),
+            Ok(Err(e)) => return Err(format!("read ssh-pty-host control reply: {e}")),
+            Err(_) => return Err("timed out waiting for ssh-pty-host control response".into()),
+        }
+    }
+}
+
+/// Commit a claimed native-terminal handoff directly on the live target `ssh-pty-host`
+/// [`SessionArbiter`], returning the host's authoritative [`WriterLease`] (`P1 #3`).
+#[cfg(feature = "ssh-server")]
+pub async fn commit_session_handoff(
+    session_key: meshharbor_node_core::session::SessionKey,
+    expected_writer_gen: u64,
+    recipient_binding_id: uuid::Uuid,
+    recipient_principal_id: String,
+    recipient_device_label: Option<String>,
+) -> Result<meshharbor_node_core::session::WriterLease, String> {
+    let (_entry, mut stream) =
+        connect_live_session_ipc(session_key.session_id, session_key.host_incarnation).await?;
+    let ipc_req = crate::ssh_pty_host::SessionHandoffCommitIpcRequest {
+        expected_writer_gen,
+        recipient_binding_id,
+        recipient_principal_id,
+        recipient_device_label,
+        deadline_ms: meshharbor_node_core::session::DEFAULT_HANDOFF_DEADLINE_MS,
+    };
+    let body = serde_json::to_vec(&ipc_req)
+        .map_err(|e| format!("encode handoff commit ipc request: {e}"))?;
+    write_raw_frame(
+        &mut stream,
+        crate::ssh_pty_host::IPC_SESSION_HANDOFF_COMMIT,
+        &body,
+    )
+    .await
+    .map_err(|e| format!("write handoff commit ipc request: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for ssh-pty-host handoff commit reply".into());
+        }
+        match tokio::time::timeout(rem, read_raw_frame(&mut stream)).await {
+            Ok(Ok(Some((crate::ssh_pty_host::IPC_SESSION_CONTROL_RESP, resp_body)))) => {
+                let resp: crate::ssh_pty_host::SessionControlIpcResponse =
+                    serde_json::from_slice(&resp_body)
+                        .map_err(|e| format!("decode handoff commit ipc response: {e}"))?;
+                return match resp.outcome {
+                    meshharbor_node_core::session::ControlOutcome::HandoffCommitted { lease } => {
+                        Ok(lease)
+                    }
+                    other => Err(format!("target ssh-pty-host rejected handoff commit: {other:?}")),
+                };
+            }
+            Ok(Ok(Some(_))) => continue,
+            Ok(Ok(None)) => return Err("ssh-pty-host closed IPC before handoff commit reply".into()),
+            Ok(Err(e)) => return Err(format!("read ssh-pty-host handoff commit reply: {e}")),
+            Err(_) => return Err("timed out waiting for ssh-pty-host handoff commit reply".into()),
+        }
+    }
+}
+
+/// Register a live [`SessionEntry`] in the process registry (test helper for cross-module
+/// integration tests spawning `ssh_pty_host::run_host_for_test` directly).
+#[cfg(all(test, feature = "ssh-server"))]
+pub fn register_test_session_entry(entry: SessionEntry) {
+    let broker = resource_broker();
+    let _ = broker.admit_session(uuid::Uuid::from_bytes(entry.sid.0), 256 * 1024, 512 * 1024);
+    reg()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sessions
+        .insert(entry.sid, entry);
+}
+
+/// Remove a test [`SessionEntry`] from the process registry and release broker reservations.
+#[cfg(all(test, feature = "ssh-server"))]
+pub fn unregister_test_session_entry(sid: SessionId) {
+    resource_broker().release_session(uuid::Uuid::from_bytes(sid.0));
+    let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tok) = g.keepalives.remove(&sid) {
+        tok.cancel();
+    }
+    g.sessions.remove(&sid);
 }
 
 #[cfg(feature = "ssh-server")]
@@ -226,6 +619,7 @@ enum OpenRequestRecord {
     },
     Started {
         sid: SessionId,
+        request_digest: Option<[u8; 32]>,
         recorded_ms: u64,
     },
     RejectedBeforeSpawn {
@@ -849,11 +1243,14 @@ pub async fn spawn_session_idempotent_v2(
     v2_opts: SpawnV2Options,
 ) -> Result<IdempotentSpawnOutcome, RefuseReason> {
     let Some(req_id) = open_request_id else {
-        return spawn_session_inner(descriptor, spec, None, None, v2_opts)
-            .await
-            .map(IdempotentSpawnOutcome::Fresh);
+        return spawn_session_inner(descriptor, spec, None, None, v2_opts).await;
     };
 
+    let incoming_digest = v2_opts
+        .open_envelope
+        .as_ref()
+        .and_then(|e| e.caller_request_digest)
+        .unwrap_or_else(|| compute_open_session_request_digest(&descriptor, &spec, &v2_opts));
     let key = (
         descriptor.org_id.clone(),
         descriptor.client_key_fp.clone(),
@@ -865,7 +1262,19 @@ pub async fn spawn_session_idempotent_v2(
             let now = now_unix_ms();
             prune_expired_open_requests(&mut g.open_requests, now);
             match g.open_requests.get(&key) {
-                Some(OpenRequestRecord::Started { sid, .. }) => {
+                Some(OpenRequestRecord::Started {
+                    sid,
+                    request_digest,
+                    ..
+                }) => {
+                    if let Some(stored) = request_digest
+                        && *stored != incoming_digest
+                    {
+                        return Err(RefuseReason::Policy {
+                            detail: "open operation_id reused with conflicting payload digest"
+                                .into(),
+                        });
+                    }
                     return Ok(IdempotentSpawnOutcome::AlreadyStarted(*sid));
                 }
                 Some(
@@ -904,15 +1313,14 @@ pub async fn spawn_session_idempotent_v2(
         }
     };
 
-    let res = spawn_session_inner(
+    spawn_session_inner(
         descriptor,
         spec,
         guard.in_flight.take().map(|(k, d)| (k, d)),
         Some(req_id),
         v2_opts,
     )
-    .await;
-    res.map(IdempotentSpawnOutcome::Fresh)
+    .await
 }
 
 /// Spawn a detached `meshharbord ssh-pty-host`, verify its `HostHello`, issue
@@ -922,7 +1330,12 @@ pub async fn spawn_session(
     descriptor: SessionDescriptor,
     spec: SpawnSpec,
 ) -> Result<SpawnedPersistent, RefuseReason> {
-    spawn_session_inner(descriptor, spec, None, None, SpawnV2Options::default()).await
+    match spawn_session_inner(descriptor, spec, None, None, SpawnV2Options::default()).await? {
+        IdempotentSpawnOutcome::Fresh(s) => Ok(s),
+        IdempotentSpawnOutcome::AlreadyStarted(_) => Err(RefuseReason::Internal {
+            detail: "unexpected AlreadyStarted without open_request_id".into(),
+        }),
+    }
 }
 
 #[cfg(feature = "ssh-server")]
@@ -935,7 +1348,7 @@ async fn spawn_session_inner(
     )>,
     open_request_id: Option<SessionId>,
     v2_opts: SpawnV2Options,
-) -> Result<SpawnedPersistent, RefuseReason> {
+) -> Result<IdempotentSpawnOutcome, RefuseReason> {
     let mut open_guard = OpenFlightGuard {
         in_flight: open_tracker,
     };
@@ -1132,25 +1545,121 @@ async fn spawn_session_inner(
         .map(|ms| now_unix_ms().saturating_add(ms));
 
     let host_incarnation = uuid::Uuid::new_v4();
+    let canonical_digest = v2_opts
+        .open_envelope
+        .as_ref()
+        .and_then(|e| e.caller_request_digest)
+        .unwrap_or_else(|| compute_open_session_request_digest(&descriptor, &spec, &v2_opts));
     let wal_op_id = open_request_id.map(|r| uuid::Uuid::from_bytes(r.0));
-    let wal_handle = open_session_wal().ok();
-    if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
+    let wal_handle = if let Some(op_id) = wal_op_id {
+        // Fail closed on WAL open errors (`P1 #9`): NEVER spawn without durable WAL reservation!
+        let wal = match open_session_wal() {
+            Ok(w) => w,
+            Err(e) => {
+                let r = RefuseReason::Internal {
+                    detail: format!("open-session WAL open failed: {e}"),
+                };
+                record_pre_spawn_reject(&mut open_guard, &r);
+                return Err(r);
+            }
+        };
         let now_ms = now_unix_ms();
-        let mut h = Sha256::new();
-        h.update(b"meshharbor-open-session-spawn\0");
-        h.update(&descriptor_json);
-        let digest: [u8; 32] = h.finalize().into();
-        let exp_ms = now_ms.saturating_add(meshharbor_node_core::session::MAX_TTL_LONG_MS);
+        // Hash strictly canonical stable request semantics (`P1 #10`), NEVER ephemeral
+        // timestamps or newly generated random session IDs!
+        let (issued_ms, exp_ms, digest) = match v2_opts.open_envelope.as_ref() {
+            Some(env) => (
+                env.issued_at_unix_ms,
+                env.expires_at_unix_ms,
+                env.caller_request_digest
+                    .unwrap_or_else(|| compute_open_session_request_digest(&descriptor, &spec, &v2_opts)),
+            ),
+            None => (
+                now_ms,
+                now_ms.saturating_add(meshharbor_node_core::session::MAX_TTL_LONG_MS),
+                compute_open_session_request_digest(&descriptor, &spec, &v2_opts),
+            ),
+        };
         match wal.begin_opening(
             &descriptor.principal,
             op_id,
             sid,
             digest,
-            now_ms,
+            issued_ms,
             exp_ms,
             now_ms,
         ) {
-            Ok(open_wal::BeginOpeningDecision::Proceed { .. }) => {}
+            Ok(open_wal::BeginOpeningDecision::Proceed { .. }) => Some(wal),
+            Ok(open_wal::BeginOpeningDecision::AlreadyOpened {
+                session_id: existing_sid,
+                ..
+            }) => {
+                // Replay existing committed session cleanly without double-spawning (`P1 #9`)!
+                if let Some((key, done)) = open_guard.in_flight.take() {
+                    {
+                        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                        g.open_requests.insert(
+                            key,
+                            OpenRequestRecord::Started {
+                                sid: existing_sid,
+                                request_digest: Some(canonical_digest),
+                                recorded_ms: now_ms,
+                            },
+                        );
+                    }
+                    let _ = done.send(true);
+                }
+                return Ok(IdempotentSpawnOutcome::AlreadyStarted(existing_sid));
+            }
+            Ok(open_wal::BeginOpeningDecision::AlreadyOpening {
+                preassigned_session_id,
+            }) => {
+                // Reconcile pending WAL operation against live registry (`P1 #9`) — NEVER double-spawn!
+                let live_inc = reg()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .get(&preassigned_session_id)
+                    .filter(|e| !e.revoking)
+                    .map(|e| e.host_incarnation);
+                if let Some(inc) = live_inc {
+                    if let Err(e) = wal.commit_opened(
+                        &descriptor.principal,
+                        op_id,
+                        preassigned_session_id,
+                        inc,
+                        now_ms,
+                    ) {
+                        let r = RefuseReason::Internal {
+                            detail: format!("reconcile pending open-session WAL failed: {e}"),
+                        };
+                        record_pre_spawn_reject(&mut open_guard, &r);
+                        return Err(r);
+                    }
+                    if let Some((key, done)) = open_guard.in_flight.take() {
+                        {
+                            let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                            g.open_requests.insert(
+                                key,
+                                OpenRequestRecord::Started {
+                                    sid: preassigned_session_id,
+                                    request_digest: Some(canonical_digest),
+                                    recorded_ms: now_ms,
+                                },
+                            );
+                        }
+                        let _ = done.send(true);
+                    }
+                    return Ok(IdempotentSpawnOutcome::AlreadyStarted(preassigned_session_id));
+                }
+                let r = RefuseReason::Busy {
+                    detail: format!(
+                        "open operation {op_id} is already in progress for session {}",
+                        preassigned_session_id.short_hex()
+                    ),
+                };
+                record_pre_spawn_reject(&mut open_guard, &r);
+                return Err(r);
+            }
             Ok(open_wal::BeginOpeningDecision::Conflict) => {
                 let r = RefuseReason::Policy {
                     detail: "open operation_id reused with conflicting payload digest".into(),
@@ -1163,13 +1672,67 @@ async fn spawn_session_inner(
                 record_pre_spawn_reject(&mut open_guard, &r);
                 return Err(r);
             }
-            Ok(
-                open_wal::BeginOpeningDecision::AlreadyOpened { .. }
-                | open_wal::BeginOpeningDecision::AlreadyOpening { .. },
-            )
-            | Err(_) => {}
+            Err(e) => {
+                let r = RefuseReason::Internal {
+                    detail: format!("open-session WAL begin_opening failed: {e}"),
+                };
+                record_pre_spawn_reject(&mut open_guard, &r);
+                return Err(r);
+            }
+        }
+    } else {
+        None
+    };
+
+    // Enforce shared node-wide `NodeResourceBroker` admission BEFORE spawning (`P1 #5`, `I12`)!
+    let broker = resource_broker();
+    let session_uuid = uuid::Uuid::from_bytes(sid.0);
+    if let Err(e) = broker.validate_geometry(spec.cols, spec.rows) {
+        if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
+            let _ = wal.mark_failed(&descriptor.principal, op_id, e.to_string(), now_unix_ms());
+        }
+        let r = RefuseReason::Policy {
+            detail: e.to_string(),
+        };
+        record_pre_spawn_reject(&mut open_guard, &r);
+        return Err(r);
+    }
+    let initial_vt_bytes = (spec.cols as u64)
+        .saturating_mul(spec.rows as u64)
+        .saturating_mul(64)
+        .clamp(64 * 1024, broker.envelope().max_vt_memory_per_session as u64);
+    let initial_scrollback_bytes = (spec.ring_bytes as u64)
+        .min(broker.envelope().aggregate_scrollback_bytes);
+    if let Err(e) = broker.admit_session(session_uuid, initial_vt_bytes, initial_scrollback_bytes) {
+        if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
+            let _ = wal.mark_failed(&descriptor.principal, op_id, e.to_string(), now_unix_ms());
+        }
+        let r = RefuseReason::Policy {
+            detail: format!("node resource admission refused session: {e}"),
+        };
+        record_pre_spawn_reject(&mut open_guard, &r);
+        return Err(r);
+    }
+    struct BrokerSessionGuard {
+        session_uuid: Option<uuid::Uuid>,
+    }
+    impl Drop for BrokerSessionGuard {
+        fn drop(&mut self) {
+            if let Some(sid_u) = self.session_uuid.take() {
+                resource_broker().release_session(sid_u);
+            }
         }
     }
+    let mut broker_guard = BrokerSessionGuard {
+        session_uuid: Some(session_uuid),
+    };
+
+    let recording_budget = broker.envelope().local_recording_blob_budget_bytes;
+    let recording_dir = if v2_opts.record_opt_out || recording_budget == 0 {
+        None
+    } else {
+        Some(recordings_dir_for(&base_dir).join(session_uuid.to_string()))
+    };
 
     let meta = HostBootstrapMeta {
         endpoint: endpoint.clone(),
@@ -1186,6 +1749,10 @@ async fn spawn_session_inner(
         windows_breakaway_ok: None,
         host_incarnation: Some(host_incarnation),
         windows_staging_fallback: None,
+        record_opt_out: v2_opts.record_opt_out,
+        recording_dir,
+        local_recording_blob_budget_bytes: recording_budget,
+        recording_session_cap_bytes: None,
     };
 
     let meta_path = sessions_dir.join(format!("{}.boot.json", sid.to_hex()));
@@ -1443,6 +2010,7 @@ async fn spawn_session_inner(
 
     let host_supports_resize_px = host_hello_supports_resize_px(&hello);
     let host_supports_v2 = hello.ipc_max >= HOST_IPC_MAX_V2;
+    let host_incarnation = hello.host_incarnation.unwrap_or(host_incarnation);
     let persistence_caps = assess_spawned_persistence_caps(&hello, &spawn_outcome, child_pid);
     let mut session_meta = catalog_ops::build_session_metadata(
         &descriptor,
@@ -1502,6 +2070,7 @@ async fn spawn_session_inner(
                     key,
                     OpenRequestRecord::Started {
                         sid,
+                        request_digest: Some(canonical_digest),
                         recorded_ms: now_unix_ms(),
                     },
                 );
@@ -1605,10 +2174,28 @@ async fn spawn_session_inner(
         }
         return Err(revoke_err);
     }
+    // Commit durable WAL record BEFORE returning success; propagate persistence errors (`P1 #9`)!
+    if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id)
+        && let Err(e) = wal.commit_opened(
+            &entry.descriptor.principal,
+            op_id,
+            sid,
+            host_incarnation,
+            now_unix_ms(),
+        )
+    {
+        let _ = terminate_entry(&entry, TerminateReason::Revoked).await;
+        return Err(RefuseReason::Internal {
+            detail: format!("commit open-session WAL failed: {e}"),
+        });
+    }
+    // Session is now live and durably committed; retain its broker reservation until exit/termination.
+    broker_guard.session_uuid = None;
     start_keepalive_monitor(sid, endpoint);
     catalog_ops::persist_meta(&entry.meta);
-    if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
-        let _ = wal.commit_opened(&entry.descriptor.principal, op_id, sid, host_incarnation, now_unix_ms());
+    if let Some(publisher) = directory_publisher() {
+        let dir_rec = session_entry_to_directory_record(&entry);
+        publisher.emit_session_opened(dir_rec).await;
     }
 
     let (warnings, detached_count_on_host) = {
@@ -1642,14 +2229,14 @@ async fn spawn_session_inner(
         "ssh-persist: detached PTY session started"
     );
 
-    Ok(SpawnedPersistent {
+    Ok(IdempotentSpawnOutcome::Fresh(SpawnedPersistent {
         entry,
         attach_gen: 1,
         resume_secret,
         stream,
         warnings,
         detached_count_on_host,
-    })
+    }))
 }
 
 /// Verified v2 attach handle returned to `subsystem.rs` with absolute stream cursor,
@@ -2409,7 +2996,8 @@ pub fn mark_watcher_detached(sid: &SessionId) {
 /// Record that a session exited cleanly and remove it from live registry.
 #[cfg(feature = "ssh-server")]
 pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::ExitStatusInfo) {
-    let (ended_meta, grant_key) = {
+    let exit_code = status.code;
+    let (ended_meta, grant_key, host_incarnation) = {
         let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tok) = g.keepalives.remove(sid) {
             tok.cancel();
@@ -2420,6 +3008,7 @@ pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::Exi
                 .grant_id
                 .clone()
                 .map(|gid| (entry.descriptor.org_id.clone(), gid));
+            let inc = entry.host_incarnation;
             entry.meta.state = SessionStateV2::Exited;
             entry.meta.attached_clients = 0;
             entry.meta.watcher_clients = 0;
@@ -2433,11 +3022,25 @@ pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::Exi
                 RefuseReason::Ended { status },
                 entry.descriptor.deadline_ms,
             );
-            (Some(meta_out), gkey)
+            (Some(meta_out), gkey, Some(inc))
         } else {
-            (None, None)
+            (None, None, None)
         }
     };
+    let session_uuid = uuid::Uuid::from_bytes(sid.0);
+    resource_broker().release_session(session_uuid);
+    if let (Some(inc), Some(pub_h), Ok(handle)) = (
+        host_incarnation,
+        directory_publisher(),
+        tokio::runtime::Handle::try_current(),
+    ) {
+        let now = now_unix_ms();
+        handle.spawn(async move {
+            pub_h
+                .emit_session_exited(session_uuid, inc, exit_code, now)
+                .await;
+        });
+    }
     if let Some(meta) = ended_meta {
         catalog_ops::persist_meta(&meta);
     }
@@ -2470,6 +3073,17 @@ fn remove_live_entry_with_reason(entry: &SessionEntry, fallback: RefuseReason) -
         }
     };
     if removed {
+        let session_uuid = uuid::Uuid::from_bytes(entry.sid.0);
+        resource_broker().release_session(session_uuid);
+        if let (Some(pub_h), Ok(handle)) =
+            (directory_publisher(), tokio::runtime::Handle::try_current())
+        {
+            let inc = entry.host_incarnation;
+            let now = now_unix_ms();
+            handle.spawn(async move {
+                pub_h.emit_session_exited(session_uuid, inc, None, now).await;
+            });
+        }
         if let Some(gid) = entry.descriptor.grant_id.as_deref() {
             maybe_emit_grant_ended(&entry.descriptor.org_id, gid);
         }
@@ -2506,6 +3120,17 @@ fn remove_entry_with_reason(entry: &SessionEntry, reason: RefuseReason) {
             entry.descriptor.deadline_ms,
         );
     }
+    let session_uuid = uuid::Uuid::from_bytes(entry.sid.0);
+    resource_broker().release_session(session_uuid);
+    if let (Some(pub_h), Ok(handle)) =
+        (directory_publisher(), tokio::runtime::Handle::try_current())
+    {
+        let inc = entry.host_incarnation;
+        let now = now_unix_ms();
+        handle.spawn(async move {
+            pub_h.emit_session_exited(session_uuid, inc, None, now).await;
+        });
+    }
     if let Some(gid) = entry.descriptor.grant_id.as_deref() {
         maybe_emit_grant_ended(&entry.descriptor.org_id, gid);
     }
@@ -2537,17 +3162,30 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                 match connect_host_once_io(&endpoint, Duration::from_secs(2)).await {
                     Ok(mut s) => {
                         if let Ok(hello) = read_host_hello(&mut s, Duration::from_secs(2)).await {
-                            if hello.ipc_max >= crate::ssh_pty_host::HOST_IPC_MAX_V2
-                                && let Ok(body) = serde_json::to_vec(
+                            if hello.ipc_max >= crate::ssh_pty_host::HOST_IPC_MAX_V2 {
+                                if let Ok(body) = serde_json::to_vec(
                                     &crate::ssh_pty_host::HostQueryV2::QueryMeta,
-                                )
-                            {
-                                let _ = meshharbor_node_core::pty_resume::frame::write_raw_frame(
-                                    &mut s,
-                                    crate::ssh_pty_host::IPC_V2_QUERY_STATE,
-                                    &body,
-                                )
-                                .await;
+                                ) {
+                                    let _ = meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                                        &mut s,
+                                        crate::ssh_pty_host::IPC_V2_QUERY_STATE,
+                                        &body,
+                                    )
+                                    .await;
+                                }
+                                let sub = crate::ssh_pty_host::SessionSubscribeEventsRequest {
+                                    include_output: false,
+                                    include_snapshot: false,
+                                    include_directory_events: true,
+                                };
+                                if let Ok(sub_body) = serde_json::to_vec(&sub) {
+                                    let _ = meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                                        &mut s,
+                                        crate::ssh_pty_host::IPC_SESSION_SUBSCRIBE_EVENTS,
+                                        &sub_body,
+                                    )
+                                    .await;
+                                }
                             }
                             active_stream = Some(s);
                         } else {
@@ -2582,7 +3220,7 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                             reaped_marker_path(&endpoint, &sid).is_file()
                         };
                         if confirmed_dead {
-                            let evicted_grant = {
+                            let evicted_info = {
                                 let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
                                 if !tok.is_cancelled()
                                     && g.sessions.get(&sid).is_some_and(|e| !e.revoking)
@@ -2592,11 +3230,12 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                         g.confirmed_dead.clear();
                                     }
                                     g.confirmed_dead.insert(sid);
-                                    let gkey = if let Some(entry) = g.sessions.remove(&sid) {
+                                    let info_out = if let Some(entry) = g.sessions.remove(&sid) {
                                         debug!(
                                             sid = %sid.short_hex(),
                                             "ssh-persist: evicted confirmed-reaped ssh-pty-host from registry"
                                         );
+                                        let inc = entry.host_incarnation;
                                         let gk = entry
                                             .descriptor
                                             .grant_id
@@ -2609,24 +3248,38 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                             RefuseReason::UnknownSession,
                                             entry.descriptor.deadline_ms,
                                         );
-                                        gk
+                                        Some((gk, inc))
                                     } else {
                                         None
                                     };
-                                    Some(gkey)
+                                    Some(info_out)
                                 } else {
                                     None
                                 }
                             };
-                            if let Some(grant_key) = evicted_grant {
+                            if let Some(evicted_inner) = evicted_info {
+                                let session_uuid = uuid::Uuid::from_bytes(sid.0);
+                                resource_broker().release_session(session_uuid);
                                 let _ = std::fs::remove_file(reaped_marker_path(&endpoint, &sid));
                                 let _ = std::fs::remove_file(nochild_marker_path(&endpoint, &sid));
                                 #[cfg(unix)]
                                 if kind == std::io::ErrorKind::ConnectionRefused {
                                     let _ = std::fs::remove_file(&endpoint);
                                 }
-                                if let Some((org_id, grant_id)) = grant_key {
-                                    maybe_emit_grant_ended(&org_id, &grant_id);
+                                if let Some((grant_key, inc)) = evicted_inner {
+                                    if let Some(pub_h) = directory_publisher() {
+                                        pub_h
+                                            .emit_session_exited(
+                                                session_uuid,
+                                                inc,
+                                                None,
+                                                now_unix_ms(),
+                                            )
+                                            .await;
+                                    }
+                                    if let Some((org_id, grant_id)) = grant_key {
+                                        maybe_emit_grant_ended(&org_id, &grant_id);
+                                    }
                                 }
                                 break;
                             }
@@ -2671,6 +3324,75 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                             Ok(Some((IPC_V2_META_PUSH, body))) => {
                                 if let Ok(hs) = serde_json::from_slice::<HostStateRespV2>(&body) {
                                     let _ = catalog_ops::sync_host_state_into_registry(&sid, &hs);
+                                }
+                            }
+                            Ok(Some((crate::ssh_pty_host::IPC_SESSION_EVENT_PUSH, body))) => {
+                                if let Ok(ev) = serde_json::from_slice::<
+                                    crate::ssh_pty_host::SessionHostEventPush,
+                                >(&body) {
+                                    match ev {
+                                        crate::ssh_pty_host::SessionHostEventPush::CommandBlockCompleted(
+                                            block,
+                                        ) => {
+                                            if let Some(pub_h) = directory_publisher() {
+                                                pub_h.emit_command_block(block).await;
+                                            }
+                                        }
+                                        crate::ssh_pty_host::SessionHostEventPush::StateDelta(
+                                            delta,
+                                        ) => {
+                                            if let Some(pub_h) = directory_publisher() {
+                                                pub_h.emit_state_delta(delta).await;
+                                            }
+                                        }
+                                        crate::ssh_pty_host::SessionHostEventPush::ViewerDelta {
+                                            session_id,
+                                            host_incarnation,
+                                            attached_viewers,
+                                            writer_device,
+                                        } => {
+                                            if let Some(pub_h) = directory_publisher() {
+                                                pub_h
+                                                    .emit_viewer_delta(
+                                                        session_id,
+                                                        host_incarnation,
+                                                        attached_viewers,
+                                                        writer_device,
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                        crate::ssh_pty_host::SessionHostEventPush::RecordingUsage {
+                                            session_id,
+                                            disk_bytes,
+                                            ..
+                                        } => {
+                                            let _ = resource_broker()
+                                                .set_session_recording_disk_bytes(
+                                                    session_id, disk_bytes,
+                                                );
+                                        }
+                                        crate::ssh_pty_host::SessionHostEventPush::Exited {
+                                            session_id,
+                                            host_incarnation,
+                                            exit_code,
+                                            exited_at_unix_ms,
+                                            ..
+                                        } => {
+                                            resource_broker().release_session(session_id);
+                                            if let Some(pub_h) = directory_publisher() {
+                                                pub_h
+                                                    .emit_session_exited(
+                                                        session_id,
+                                                        host_incarnation,
+                                                        exit_code,
+                                                        exited_at_unix_ms,
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                             Ok(Some((ty, body))) => {
@@ -2893,7 +3615,7 @@ where
                 );
                 SessionEntry {
                     sid,
-                    host_incarnation: uuid::Uuid::new_v4(),
+                    host_incarnation: uuid::Uuid::from_bytes(sid.0),
                     endpoint,
                     descriptor: desc,
                     descriptor_json: Vec::new(),
@@ -3113,7 +3835,9 @@ where
                 );
                 let failed_entry = SessionEntry {
                     sid,
-                    host_incarnation: uuid::Uuid::new_v4(),
+                    host_incarnation: hello
+                        .host_incarnation
+                        .unwrap_or_else(|| uuid::Uuid::from_bytes(sid.0)),
                     endpoint: endpoint.clone(),
                     descriptor: desc,
                     descriptor_json: hello.descriptor_json,
@@ -3163,8 +3887,10 @@ where
             meta.state = SessionStateV2::Exited;
             meta.exit_status = Some(st.clone());
         }
-        let adopted_incarnation = uuid::Uuid::new_v4();
-        let adopted_caps = fallback_persistence_caps(&hello.persist);
+        let adopted_incarnation = hello
+            .host_incarnation
+            .unwrap_or_else(|| uuid::Uuid::from_bytes(desc.sid.0));
+        let adopted_caps = assess_adopted_persistence_caps(&hello);
         let entry = SessionEntry {
             sid: desc.sid,
             host_incarnation: adopted_incarnation,
@@ -3196,6 +3922,21 @@ where
         catalog_ops::persist_meta(&meta);
         start_keepalive_monitor(sid, endpoint);
         adopted += 1;
+    }
+
+    // Reconcile persisted `NodeResourceBroker` reservations against surviving adopted
+    // hosts (releasing reservations for dead hosts and admitting any surviving hosts
+    // missing from a fresh ledger) (`P1 #5`).
+    let adopted_uuids: std::collections::HashSet<uuid::Uuid> = surviving_hosts
+        .keys()
+        .map(|sid| uuid::Uuid::from_bytes(sid.0))
+        .collect();
+    let broker = resource_broker();
+    let _reconcile_report = broker.reconcile_adopted_sessions(&adopted_uuids);
+    let default_vt = broker.envelope().max_vt_memory_per_session.min(512 * 1024) as u64;
+    let default_sb = (DEFAULT_RING_BYTES as u64).min(broker.envelope().aggregate_scrollback_bytes);
+    for session_uuid in &adopted_uuids {
+        let _ = broker.admit_session(*session_uuid, default_vt, default_sb);
     }
 
     // Reconcile unresolved `OPENING` WAL entries against surviving adopted `pty-host`
@@ -4083,6 +4824,28 @@ struct DetachedHostSpawnOutcome {
 }
 
 #[cfg(feature = "ssh-server")]
+fn assess_adopted_persistence_caps(
+    hello: &HostHelloFrame,
+) -> meshharbor_node_core::session::PersistenceCapabilities {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(pid) = hello.host_pid {
+            return survival::probe_linux_live_survival(hello.scope_unit.clone(), Some(pid), true);
+        }
+        fallback_persistence_caps(&hello.persist)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = hello;
+        survival::probe_macos_live_survival(true)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        fallback_persistence_caps(&hello.persist)
+    }
+}
+
+#[cfg(feature = "ssh-server")]
 fn assess_spawned_persistence_caps(
     hello: &HostHelloFrame,
     spawn: &DetachedHostSpawnOutcome,
@@ -4090,8 +4853,11 @@ fn assess_spawned_persistence_caps(
 ) -> meshharbor_node_core::session::PersistenceCapabilities {
     #[cfg(target_os = "linux")]
     {
-        let _ = (spawn, child_pid);
-        survival::probe_linux_live_survival(hello.scope_unit.clone(), None, true)
+        let _ = child_pid;
+        // Pass the ACTUAL spawned/reported `ssh-pty-host` PID so Linux cgroup probing
+        // verifies the detached host process rather than substituting the daemon (`P2 #6`).
+        let host_pid = hello.host_pid.or(spawn.spawned_pid);
+        survival::probe_linux_live_survival(hello.scope_unit.clone(), host_pid, true)
     }
     #[cfg(target_os = "macos")]
     {
@@ -4392,6 +5158,10 @@ mod tests {
             windows_breakaway_ok: None,
             host_incarnation: None,
             windows_staging_fallback: None,
+            record_opt_out: false,
+            recording_dir: None,
+            local_recording_blob_budget_bytes: 0,
+            recording_session_cap_bytes: None,
         };
         let host_task = tokio::spawn(crate::ssh_pty_host::run_host_for_test(meta));
 
@@ -4434,7 +5204,9 @@ mod tests {
         );
         let entry = SessionEntry {
             sid,
-            host_incarnation: uuid::Uuid::new_v4(),
+            host_incarnation: hello
+                .host_incarnation
+                .unwrap_or_else(|| uuid::Uuid::from_bytes(sid.0)),
             endpoint: endpoint.clone(),
             descriptor: desc,
             descriptor_json,
@@ -4453,6 +5225,8 @@ mod tests {
             failed_revoke: false,
             meta: meta.clone(),
         };
+        let broker = resource_broker();
+        let _ = broker.admit_session(uuid::Uuid::from_bytes(sid.0), 256 * 1024, 512 * 1024);
         reg()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5115,6 +5889,7 @@ mod tests {
                 ("org-idemp".into(), "SHA256:idemp-fp".into(), open_req),
                 OpenRequestRecord::Started {
                     sid: entry.sid,
+                    request_digest: None,
                     recorded_ms: now_unix_ms(),
                 },
             );
@@ -5314,6 +6089,7 @@ mod tests {
                 ("org-ev".into(), "fp".into(), oldest_req),
                 OpenRequestRecord::Started {
                     sid: SessionId::generate(),
+                    request_digest: None,
                     recorded_ms: base_now.saturating_sub(1000),
                 },
             );
@@ -5332,6 +6108,7 @@ mod tests {
                 ("org-ev".into(), "fp".into(), newest_req),
                 OpenRequestRecord::Started {
                     sid: SessionId::generate(),
+                    request_digest: None,
                     recorded_ms: base_now + 1000,
                 },
             );
@@ -5437,6 +6214,8 @@ mod tests {
             persist: PersistStatus::survives(),
             scope_unit: None,
             job_name: None,
+            host_incarnation: None,
+            host_pid: None,
         };
         let srv = tokio::spawn(async move {
             for _ in 0..2 {
@@ -5765,6 +6544,7 @@ mod tests {
         // Only `sid_alive` actually spawned and survived daemon crash!
         let (entry_alive, _secret, stream, host_task) =
             start_real_pty_host_session(desc_alive.clone(), Some("sleep 30".into())).await;
+        let original_incarnation = entry_alive.host_incarnation;
         drop(stream);
 
         // Simulate daemon restart (in-memory registry cleared, pty-host still running).
@@ -5773,7 +6553,15 @@ mod tests {
         let adopted = adopt_all(|_| Ok(())).await;
         assert_eq!(adopted, 1);
 
-        // Verify WAL promoted `op_alive -> Opened(sid_alive, incarnation)` and marked `op_absent -> Failed`!
+        // Verify adoption recovered the EXACT original host_incarnation (`P1 #11`)!
+        let adopted_entry = lookup_session_entry_by_uuid(uuid::Uuid::from_bytes(sid_alive.0))
+            .expect("adopted entry present");
+        assert_eq!(
+            adopted_entry.host_incarnation, original_incarnation,
+            "adopt_all must preserve exact original host_incarnation from HostHelloFrame"
+        );
+
+        // Verify WAL promoted `op_alive -> Opened(sid_alive, original_incarnation)` and marked `op_absent -> Failed`!
         let wal_after = open_session_wal().expect("reopen wal");
         let rec_alive = wal_after
             .get(&desc_alive.principal, op_alive)
@@ -5781,7 +6569,11 @@ mod tests {
             .expect("alive wal entry");
         assert!(matches!(
             rec_alive.state,
-            open_wal::OpenEntryState::Opened { session_id, .. } if session_id == sid_alive
+            open_wal::OpenEntryState::Opened {
+                session_id,
+                host_incarnation,
+                ..
+            } if session_id == sid_alive && host_incarnation == original_incarnation
         ));
 
         let rec_absent = wal_after
@@ -5795,6 +6587,129 @@ mod tests {
 
         // Clean up live host cleanly.
         let _ = terminate_entry(&entry_alive, TerminateReason::Shutdown).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
+
+    #[tokio::test]
+    async fn open_wal_canonical_digest_survives_restart_retry_and_rejects_payload_mismatch() {
+        let _guard = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let desc1 = make_test_descriptor("org-wal-retry", "SHA256:wal-retry", 600_000);
+        let sid_original = desc1.sid;
+        let spec = SpawnSpec {
+            mode: SessionMode::Pty,
+            command: Some("sleep 30".into()),
+            term: "xterm-256color".into(),
+            cols: 120,
+            rows: 36,
+            run_as: RunAsDescriptor::Daemon,
+            env: Vec::new(),
+            ring_bytes: DEFAULT_RING_BYTES as u32,
+        };
+        let opts = SpawnV2Options {
+            name: Some("build-box".into()),
+            tags: vec!["prod".into()],
+            record_opt_out: false,
+            ..Default::default()
+        };
+
+        // Compute canonical digest for the original request and a retried request that has
+        // DIFFERENT ephemeral `sid`, `created_ms`, and `deadline_ms` (`P1 #10`).
+        let mut desc_retry = make_test_descriptor("org-wal-retry", "SHA256:wal-retry", 900_000);
+        desc_retry.created_ms = desc1.created_ms.saturating_add(45_000);
+        desc_retry.deadline_ms = desc1.deadline_ms.saturating_add(45_000);
+        assert_ne!(desc1.sid, desc_retry.sid);
+        let d1 = compute_open_session_request_digest(&desc1, &spec, &opts);
+        let d2 = compute_open_session_request_digest(&desc_retry, &spec, &opts);
+        assert_eq!(
+            d1, d2,
+            "canonical WAL request_digest must be invariant across retry timestamps and random sid"
+        );
+
+        // Start a real session and commit its WAL entry with `op_id`.
+        let op_id = uuid::Uuid::new_v4();
+        let now = now_unix_ms();
+        let wal = open_session_wal().expect("open wal");
+        assert_eq!(
+            wal.begin_opening(
+                &desc1.principal,
+                op_id,
+                sid_original,
+                d1,
+                now,
+                now + 600_000,
+                now,
+            )
+            .unwrap(),
+            open_wal::BeginOpeningDecision::Proceed {
+                preassigned_session_id: sid_original
+            }
+        );
+        let (entry, _secret, stream, host_task) =
+            start_real_pty_host_session(desc1.clone(), Some("sleep 30".into())).await;
+        drop(stream);
+        wal.commit_opened(
+            &desc1.principal,
+            op_id,
+            sid_original,
+            entry.host_incarnation,
+            now + 50,
+        )
+        .unwrap();
+
+        // Simulate full daemon restart + adoption!
+        reset_in_memory_registry_for_restart_simulation();
+        init_state_dir(tmp.path()).unwrap();
+        assert_eq!(adopt_all(|_| Ok(())).await, 1);
+
+        // Retry `spawn_session_idempotent_v2` with the same logical request & `operation_id`
+        // after restart: MUST replay `AlreadyStarted(sid_original)` without spawning a second host!
+        let mut retry_opts = opts.clone();
+        retry_opts.open_envelope = Some(OpenSessionWalEnvelope {
+            operation_id: op_id,
+            issued_at_unix_ms: now + 5_000,
+            expires_at_unix_ms: now + 605_000,
+            caller_request_digest: None,
+        });
+        let outcome = spawn_session_idempotent_v2(
+            desc_retry.clone(),
+            spec.clone(),
+            Some(SessionId(*op_id.as_bytes())),
+            retry_opts,
+        )
+        .await
+        .expect("idempotent retry after restart should replay cleanly");
+        assert!(
+            matches!(outcome, IdempotentSpawnOutcome::AlreadyStarted(sid) if sid == sid_original),
+            "expected AlreadyStarted({sid_original:?})"
+        );
+
+        // Reusing the SAME `operation_id` with a DIFFERENT command MUST fail closed as Conflict!
+        let mut conflicting_spec = spec;
+        conflicting_spec.command = Some("echo different-cmd".into());
+        let mut conflict_opts = opts;
+        conflict_opts.open_envelope = Some(OpenSessionWalEnvelope {
+            operation_id: op_id,
+            issued_at_unix_ms: now + 6_000,
+            expires_at_unix_ms: now + 606_000,
+            caller_request_digest: None,
+        });
+        let conflict_res = spawn_session_idempotent_v2(
+            desc_retry,
+            conflicting_spec,
+            Some(SessionId(*op_id.as_bytes())),
+            conflict_opts,
+        )
+        .await;
+        assert!(
+            matches!(conflict_res, Err(RefuseReason::Policy { .. })),
+            "conflicting payload with same operation_id must fail closed"
+        );
+
+        let _ = terminate_entry(&entry, TerminateReason::Shutdown).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
     }
 }

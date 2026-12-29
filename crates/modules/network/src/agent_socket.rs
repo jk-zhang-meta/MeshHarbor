@@ -544,6 +544,67 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 }
                 None
             }
+            ClientMsg::SshDirectoryEnvelope { envelope } => {
+                match serde_json::from_value::<meshharbor_node_core::session::DirectoryEnvelope>(
+                    envelope,
+                ) {
+                    Ok(env) if env.agent_id == ctx.agent_id => {
+                        let state = state.clone();
+                        let tenant_id = ctx.tenant_id;
+                        let agent_id = ctx.agent_id;
+                        tokio::spawn(async move {
+                            let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                            let policy = meshharbor_node_core::session::NotifyPolicy::default();
+                            match crate::ssh_directory::ingest_directory_envelope_and_dispatch(
+                                &state.ssh_directory,
+                                None,
+                                &state.ssh_directory_resync,
+                                tenant_id,
+                                &env,
+                                &policy,
+                                None,
+                                now_ms,
+                                |aid| state.fleet.rc_hub.is_agent_online(aid),
+                            )
+                            .await
+                            {
+                                Ok((_res, scheduled)) => {
+                                    for req in scheduled {
+                                        let _ = state.fleet.rc_hub.send_to_agent(
+                                            req.agent_id,
+                                            ServerMsg::SshDirectoryResync {
+                                                publisher_epoch: req.publisher_epoch,
+                                            },
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        %agent_id,
+                                        %e,
+                                        "ssh-directory: failed to apply DirectoryEnvelope"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    Ok(env) => {
+                        tracing::warn!(
+                            conn_agent = %ctx.agent_id,
+                            env_agent = %env.agent_id,
+                            "ssh-directory: rejected DirectoryEnvelope with mismatched agent_id"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            agent_id = %ctx.agent_id,
+                            %e,
+                            "ssh-directory: invalid DirectoryEnvelope JSON"
+                        );
+                    }
+                }
+                None
+            }
             ClientMsg::VpnUsageReport {
                 node_id,
                 period_ms,

@@ -97,6 +97,41 @@ pub struct LocalServicesHub {
 }
 
 impl LocalServicesHub {
+    /// Synchronize the initial active principal on startup without bumping epoch when unchanged.
+    pub fn sync_initial_account(&self, principal_id: &str) {
+        let current = self.handoff.current_auth();
+        let epoch = current.account_epoch.max(self.session_stream.account_epoch());
+        if current.principal_id != principal_id || self.session_stream.account_epoch() != epoch {
+            self.handoff
+                .set_active_account(principal_id, epoch, handoff_now_unix_ms());
+            self.session_stream.set_account_epoch(epoch);
+        }
+    }
+
+    /// Authoritative account transition hook (login, account switch, logout, credential revocation).
+    ///
+    /// Atomically advances `account_epoch` on BOTH [`HandoffManager`] and [`LocalSessionStreamHub`],
+    /// immediately aborting in-flight handoffs and closing active binary streams (`P1 #8`).
+    pub fn on_account_transition(&self, new_principal_id: &str, reason: &str) -> u64 {
+        let cur_epoch = self
+            .handoff
+            .current_auth()
+            .account_epoch
+            .max(self.session_stream.account_epoch());
+        let next_epoch = cur_epoch.saturating_add(1);
+        let now_ms = handoff_now_unix_ms();
+        self.handoff
+            .set_active_account(new_principal_id, next_epoch, now_ms);
+        self.session_stream.set_account_epoch(next_epoch);
+        tracing::info!(
+            account_epoch = next_epoch,
+            principal = new_principal_id,
+            reason,
+            "local services hub advanced account_epoch and disposed prior streams/handoffs"
+        );
+        next_epoch
+    }
+
     /// Start background desktop clipboard monitor (Apple Universal Clipboard auto-sync).
     pub fn start_background_tasks(self: &Arc<Self>) {
         self.clipboard.spawn_desktop_monitor();
@@ -277,16 +312,129 @@ struct ClaimHandoffApiRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CommitHandoffApiRequest {
     recipient_binding_id: Uuid,
-    #[serde(default)]
-    new_writer_gen: Option<u64>,
     #[serde(default)]
     principal_id: Option<String>,
     #[serde(default)]
     account_epoch: Option<u64>,
     #[serde(default)]
+    device_label: Option<String>,
+    #[serde(default)]
     now_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalSessionOpenRequest {
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    remote_user: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    initial_cols: Option<u16>,
+    #[serde(default)]
+    initial_rows: Option<u16>,
+    #[serde(default)]
+    record_opt_out: bool,
+    #[serde(default)]
+    notify_min_secs: Option<u64>,
+    #[serde(default)]
+    notify_on_nonzero: Option<bool>,
+    #[serde(default)]
+    operation_id: Option<Uuid>,
+    #[serde(default)]
+    issued_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    expires_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    principal_id: Option<String>,
+    #[serde(default)]
+    account_epoch: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalSessionControlRequest {
+    session_id: Uuid,
+    agent_id: String,
+    host_incarnation: Uuid,
+    action: String,
+    #[serde(default)]
+    expected_writer_gen: Option<u64>,
+    #[serde(default)]
+    deadline_ms: Option<u32>,
+    #[serde(default)]
+    quiesce_wait_ms: Option<u32>,
+    #[serde(default)]
+    signal: Option<String>,
+    #[serde(default)]
+    force: Option<bool>,
+    #[serde(default)]
+    writer_gen: Option<u64>,
+    #[serde(default)]
+    binding_gen: Option<u64>,
+    #[serde(default)]
+    binding_id: Option<Uuid>,
+    #[serde(default)]
+    recipient_binding_id: Option<Uuid>,
+    #[serde(default)]
+    resize_seq: Option<u64>,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+    #[serde(default)]
+    request_id: Option<Uuid>,
+    #[serde(default)]
+    issued_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    expires_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    principal_id: Option<String>,
+    #[serde(default)]
+    account_epoch: Option<u64>,
+    #[serde(default)]
+    device_label: Option<String>,
+}
+
+fn verify_local_session_caller(
+    hub: &LocalServicesHub,
+    principal_id: Option<String>,
+    account_epoch: Option<u64>,
+) -> std::result::Result<LocalCallerAuth, (StatusCode, serde_json::Value)> {
+    let active = hub.handoff.current_auth();
+    if let Some(ep) = account_epoch
+        && ep != active.account_epoch
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": format!("account_epoch mismatch: caller {ep}, active {}", active.account_epoch),
+                "code": "unauthorized",
+            }),
+        ));
+    }
+    if let Some(ref pid) = principal_id
+        && pid != &active.principal_id
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": format!("principal_id mismatch: caller {pid}"),
+                "code": "unauthorized",
+            }),
+        ));
+    }
+    Ok(LocalCallerAuth {
+        principal_id: principal_id.unwrap_or(active.principal_id),
+        account_epoch: account_epoch.unwrap_or(active.account_epoch),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -964,6 +1112,14 @@ pub async fn dispatch_local_api(
         }
     }
 
+    // Local session open & control endpoints (`/api/local/session/open`, `/api/local/session/control`)
+    if method == Method::POST && path == "/api/local/session/open" {
+        return handle_local_session_open(hub, body).await;
+    }
+    if method == Method::POST && path == "/api/local/session/control" {
+        return handle_local_session_control(hub, body).await;
+    }
+
     // Zero-credential-on-argv Native Terminal Handoff endpoints (`/api/local/session/handoff*`)
     if method == Method::POST && path == "/api/local/session/handoff" {
         let req: CreateHandoffApiRequest = match serde_json::from_slice(body) {
@@ -1045,16 +1201,44 @@ pub async fn dispatch_local_api(
                 };
                 let caller = resolve_handoff_caller(hub, req.principal_id, req.account_epoch);
                 let now = req.now_ms.unwrap_or_else(handoff_now_unix_ms);
-                let override_gen = req.new_writer_gen;
-                return match hub.handoff.commit_handoff(
-                    handoff_id,
-                    &caller,
-                    req.recipient_binding_id,
-                    now,
-                    |_skey, expected_gen, _rbid| {
-                        Ok(override_gen.unwrap_or_else(|| expected_gen.saturating_add(1)))
-                    },
-                ) {
+                let device_label = req.device_label.clone();
+                let caller_principal = caller.principal_id.clone();
+                let stream_hub = Arc::clone(&hub.session_stream);
+                return match hub
+                    .handoff
+                    .commit_handoff_async(
+                        handoff_id,
+                        &caller,
+                        req.recipient_binding_id,
+                        now,
+                        move |skey, expected_gen, rbid| async move {
+                            #[cfg(feature = "ssh-server")]
+                            {
+                                let lease = crate::ssh_persist::commit_session_handoff(
+                                    skey,
+                                    expected_gen,
+                                    rbid,
+                                    caller_principal,
+                                    device_label,
+                                )
+                                .await?;
+                                let new_gen = lease.writer_gen;
+                                stream_hub.record_local_writer_lease(
+                                    skey.session_id,
+                                    skey.host_incarnation,
+                                    lease,
+                                );
+                                Ok(new_gen)
+                            }
+                            #[cfg(not(feature = "ssh-server"))]
+                            {
+                                let _ = (skey, expected_gen, rbid, caller_principal, device_label, stream_hub);
+                                Err("ssh-server feature is disabled on this daemon".to_string())
+                            }
+                        },
+                    )
+                    .await
+                {
                     Ok(tx) => (
                         StatusCode::OK,
                         serde_json::json!({
@@ -1135,6 +1319,652 @@ pub async fn dispatch_local_api(
         StatusCode::NOT_FOUND,
         serde_json::json!({ "error": "endpoint not found" }),
     )
+}
+
+#[cfg(not(feature = "ssh-server"))]
+async fn handle_local_session_open(
+    _hub: &LocalServicesHub,
+    _body: &[u8],
+) -> (StatusCode, serde_json::Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({ "error": "ssh-server feature is disabled on this daemon" }),
+    )
+}
+
+#[cfg(feature = "ssh-server")]
+async fn handle_local_session_open(
+    hub: &LocalServicesHub,
+    body: &[u8],
+) -> (StatusCode, serde_json::Value) {
+    use meshharbor_node_core::pty_resume::{
+        DEFAULT_RING_BYTES, RunAsDescriptor, SessionDescriptor, SessionId, SessionMode,
+        ipc::SpawnSpec, now_unix_ms,
+    };
+    use meshharbor_node_core::session::{NotifyPolicy, RecordingState};
+
+    let req: LocalSessionOpenRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("invalid session open payload: {e}") }),
+            );
+        }
+    };
+    let caller = match verify_local_session_caller(hub, req.principal_id, req.account_epoch) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let cols = req.initial_cols.unwrap_or(120);
+    let rows = req.initial_rows.unwrap_or(36);
+    if let Err(e) = crate::ssh_persist::resource_broker().validate_geometry(cols, rows) {
+        return (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": e.to_string(), "code": "geometry_exceeded" }),
+        );
+    }
+
+    let now = now_unix_ms();
+    let agent_id_str = req
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| meshharbor_id::ObjectId::new().to_hex());
+    let sid = SessionId::generate();
+    let remote_user = req
+        .remote_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let run_as = match &remote_user {
+        Some(u) => RunAsDescriptor::Named {
+            username: u.clone(),
+            uid: None,
+            gid: None,
+        },
+        None => RunAsDescriptor::Daemon,
+    };
+
+    let descriptor = SessionDescriptor {
+        sid,
+        org_id: "local".to_string(),
+        agent_id: agent_id_str.clone(),
+        principal: caller.principal_id.clone(),
+        grant_id: None,
+        client_key_fp: format!("local-epoch-{}", caller.account_epoch),
+        host_key_fp: "local-daemon".to_string(),
+        run_as,
+        mode: SessionMode::Pty,
+        cmd_digest: None,
+        created_ms: now,
+        deadline_ms: now.saturating_add(7 * 24 * 60 * 60 * 1000),
+        detach_ttl_ms: 7 * 24 * 60 * 60 * 1000,
+        orphan_ttl_ms: 10 * 60 * 1000,
+        two_factor_at_ms: None,
+        offline_iat_ms: None,
+        offline_exp_ms: None,
+        via_service: false,
+        key_list_auth: false,
+        policy_digest: "local-api".to_string(),
+        epoch: caller.account_epoch,
+    };
+    let spec = SpawnSpec {
+        mode: SessionMode::Pty,
+        command: req.command.clone(),
+        term: "xterm-256color".to_string(),
+        cols,
+        rows,
+        run_as: descriptor.run_as.clone(),
+        env: Vec::new(),
+        ring_bytes: DEFAULT_RING_BYTES as u32,
+    };
+    let notify_policy = if req.notify_min_secs.is_some() || req.notify_on_nonzero.is_some() {
+        Some(NotifyPolicy::Custom {
+            min_duration_secs: req.notify_min_secs.unwrap_or(60),
+            on_nonzero_exit: req.notify_on_nonzero.unwrap_or(true),
+        })
+    } else {
+        None
+    };
+    let open_envelope = req.operation_id.map(|op_id| {
+        let issued = req.issued_at_unix_ms.unwrap_or(now);
+        let expires = req
+            .expires_at_unix_ms
+            .unwrap_or_else(|| issued.saturating_add(24 * 60 * 60 * 1000));
+        crate::ssh_persist::OpenSessionWalEnvelope {
+            operation_id: op_id,
+            issued_at_unix_ms: issued,
+            expires_at_unix_ms: expires,
+            caller_request_digest: None,
+        }
+    });
+    let open_req_id = req.operation_id.map(|u| SessionId(*u.as_bytes()));
+    let v2_opts = crate::ssh_persist::SpawnV2Options {
+        name: req.name.clone(),
+        tags: req.tags.clone(),
+        ttl: None,
+        desired_carrier: None,
+        shell_or_cmd: req.command.clone(),
+        host_name: None,
+        record_opt_out: req.record_opt_out,
+        notify_policy,
+        open_envelope,
+        cancel: None,
+    };
+
+    let (entry, replayed) = match crate::ssh_persist::spawn_session_idempotent_v2(
+        descriptor,
+        spec,
+        open_req_id,
+        v2_opts,
+    )
+    .await
+    {
+        Ok(crate::ssh_persist::IdempotentSpawnOutcome::Fresh(spawned)) => (spawned.entry, false),
+        Ok(crate::ssh_persist::IdempotentSpawnOutcome::AlreadyStarted(existing_sid)) => {
+            let uuid = Uuid::from_bytes(existing_sid.0);
+            match crate::ssh_persist::lookup_session_entry_by_uuid(uuid) {
+                Some(e) => (e, true),
+                None => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        serde_json::json!({ "error": format!("replayed session {uuid} is no longer live") }),
+                    );
+                }
+            }
+        }
+        Err(reason) => {
+            let status = match &reason {
+                meshharbor_node_core::pty_resume::RefuseReason::Policy { .. } => {
+                    StatusCode::BAD_REQUEST
+                }
+                meshharbor_node_core::pty_resume::RefuseReason::Busy { .. } => {
+                    StatusCode::TOO_MANY_REQUESTS
+                }
+                meshharbor_node_core::pty_resume::RefuseReason::Expired => StatusCode::GONE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return (
+                status,
+                serde_json::json!({ "error": format!("failed to open session: {reason:?}") }),
+            );
+        }
+    };
+
+    let session_uuid = Uuid::from_bytes(entry.sid.0);
+    let rec_state = if req.record_opt_out {
+        RecordingState::Disabled
+    } else if crate::ssh_persist::resource_broker()
+        .envelope()
+        .local_recording_blob_budget_bytes
+        == 0
+    {
+        RecordingState::Unavailable
+    } else {
+        RecordingState::Active
+    };
+    let rec_state_wire = match rec_state {
+        RecordingState::Active => "active",
+        RecordingState::Compacted => "compacted",
+        RecordingState::Complete => "complete",
+        RecordingState::Disabled => "disabled",
+        RecordingState::Unavailable => "unavailable",
+        RecordingState::Interrupted => "interrupted",
+    };
+    let agent_oid = entry
+        .descriptor
+        .agent_id
+        .parse::<meshharbor_id::ObjectId>()
+        .unwrap_or_else(|_| meshharbor_id::ObjectId::new());
+    let skey = SessionKey {
+        agent_id: agent_oid,
+        session_id: session_uuid,
+        host_incarnation: entry.host_incarnation,
+    };
+    let hostname = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "localhost".to_string());
+
+    #[derive(serde::Serialize)]
+    struct LocalOpenLatency {
+        local_sched_ms: Option<f64>,
+        transport_rtt_ms: Option<f64>,
+        pty_commit_ms: Option<f64>,
+        render_ms: Option<f64>,
+    }
+    #[derive(serde::Serialize)]
+    struct LocalOpenRecordingManifest {
+        session_id: String,
+        host_incarnation: String,
+        state: &'static str,
+        pinned: bool,
+        total_bytes: u64,
+        duration_ms: u64,
+        cols: u16,
+        rows: u16,
+        retained_ranges: Vec<serde_json::Value>,
+        compaction_gaps: Vec<serde_json::Value>,
+    }
+    #[derive(serde::Serialize)]
+    struct LocalSessionOpenResponse {
+        ok: bool,
+        replayed: bool,
+        session: SessionKey,
+        session_id: String,
+        short_id: String,
+        agent_id: String,
+        host_incarnation: String,
+        device_name: String,
+        name: Option<String>,
+        tags: Vec<String>,
+        remote_user: String,
+        principal_id: String,
+        cwd: Option<String>,
+        fg_process: Option<String>,
+        process_state: &'static str,
+        connectivity_state: &'static str,
+        attachment_state: &'static str,
+        recording_state: &'static str,
+        pinned: bool,
+        writer_gen: u64,
+        writer_device: Option<String>,
+        writer_principal: Option<String>,
+        watcher_count: u32,
+        carrier_kind: &'static str,
+        carrier_rtt_ms: Option<f64>,
+        created_at_ms: u64,
+        last_activity_ms: u64,
+        duration_secs: u64,
+        exit_code: Option<i32>,
+        cols: u16,
+        rows: u16,
+        metadata_revision: u64,
+        persistence_caps: meshharbor_node_core::session::PersistenceCapabilities,
+        latency: LocalOpenLatency,
+        process_tree: Vec<serde_json::Value>,
+        command_blocks: Vec<serde_json::Value>,
+        recording_manifest: LocalOpenRecordingManifest,
+        tail_lines: Vec<String>,
+    }
+
+    let resp_obj = LocalSessionOpenResponse {
+        ok: true,
+        replayed,
+        session: skey,
+        session_id: session_uuid.to_string(),
+        short_id: entry.sid.short_hex(),
+        agent_id: entry.descriptor.agent_id,
+        host_incarnation: entry.host_incarnation.to_string(),
+        device_name: hostname,
+        name: entry.meta.name,
+        tags: entry.meta.tags,
+        remote_user: remote_user.unwrap_or_else(|| caller.principal_id.clone()),
+        principal_id: entry.descriptor.principal,
+        cwd: entry.meta.cwd,
+        fg_process: entry.meta.fg_process,
+        process_state: "running",
+        connectivity_state: "online",
+        attachment_state: "detached",
+        recording_state: rec_state_wire,
+        pinned: false,
+        writer_gen: 0,
+        writer_device: None,
+        writer_principal: None,
+        watcher_count: 0,
+        carrier_kind: "direct",
+        carrier_rtt_ms: None,
+        created_at_ms: entry.descriptor.created_ms,
+        last_activity_ms: entry
+            .meta
+            .last_output_ms
+            .max(entry.meta.last_attached_ms)
+            .max(entry.descriptor.created_ms),
+        duration_secs: 0,
+        exit_code: None,
+        cols,
+        rows,
+        metadata_revision: entry.meta.revision,
+        persistence_caps: entry.persistence_caps,
+        latency: LocalOpenLatency {
+            local_sched_ms: None,
+            transport_rtt_ms: None,
+            pty_commit_ms: None,
+            render_ms: None,
+        },
+        process_tree: Vec::new(),
+        command_blocks: Vec::new(),
+        recording_manifest: LocalOpenRecordingManifest {
+            session_id: session_uuid.to_string(),
+            host_incarnation: entry.host_incarnation.to_string(),
+            state: rec_state_wire,
+            pinned: false,
+            total_bytes: 0,
+            duration_ms: 0,
+            cols,
+            rows,
+            retained_ranges: Vec::new(),
+            compaction_gaps: Vec::new(),
+        },
+        tail_lines: Vec::new(),
+    };
+
+    (
+        StatusCode::OK,
+        serde_json::to_value(resp_obj).unwrap_or_default(),
+    )
+}
+
+#[cfg(not(feature = "ssh-server"))]
+async fn handle_local_session_control(
+    _hub: &LocalServicesHub,
+    _body: &[u8],
+) -> (StatusCode, serde_json::Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({ "error": "ssh-server feature is disabled on this daemon" }),
+    )
+}
+
+#[cfg(feature = "ssh-server")]
+async fn handle_local_session_control(
+    hub: &LocalServicesHub,
+    body: &[u8],
+) -> (StatusCode, serde_json::Value) {
+    use meshharbor_node_core::pty_resume::now_unix_ms;
+    use meshharbor_node_core::session::{
+        ControlOutcome, DEFAULT_HANDOFF_DEADLINE_MS, DEFAULT_QUIESCE_WAIT_MS, ProcessSignal,
+        SESSION_PROTOCOL_REVISION, SessionControlIntent, SessionControlRequest,
+    };
+
+    let req: LocalSessionControlRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("invalid session control payload: {e}") }),
+            );
+        }
+    };
+    let caller = match verify_local_session_caller(hub, req.principal_id, req.account_epoch) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Ok(agent_oid) = req.agent_id.trim().parse::<meshharbor_id::ObjectId>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid agent_id ObjectId" }),
+        );
+    };
+    let session_key = SessionKey {
+        agent_id: agent_oid,
+        session_id: req.session_id,
+        host_incarnation: req.host_incarnation,
+    };
+
+    let intent = match req.action.trim().to_ascii_lowercase().as_str() {
+        "attach" => SessionControlIntent::Attach {
+            quiesce_wait_ms: req.quiesce_wait_ms.unwrap_or(DEFAULT_QUIESCE_WAIT_MS),
+        },
+        "watch" => SessionControlIntent::Watch,
+        "handoff" => {
+            let Some(expected_writer_gen) = req.expected_writer_gen else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "handoff requires expected_writer_gen" }),
+                );
+            };
+            let recipient_binding_id = req.recipient_binding_id.unwrap_or_else(Uuid::new_v4);
+            SessionControlIntent::Handoff {
+                expected_writer_gen,
+                deadline_ms: req.deadline_ms.unwrap_or(DEFAULT_HANDOFF_DEADLINE_MS),
+                recipient_binding_id,
+            }
+        }
+        "steal" => SessionControlIntent::Steal {
+            expected_writer_gen: req.expected_writer_gen,
+            quiesce_wait_ms: req.quiesce_wait_ms.unwrap_or(DEFAULT_QUIESCE_WAIT_MS),
+        },
+        "detach" => SessionControlIntent::Detach {
+            writer_gen: req.writer_gen.unwrap_or(0),
+            binding_gen: req.binding_gen.unwrap_or(0),
+            binding_id: req.binding_id.unwrap_or_else(Uuid::nil),
+        },
+        "disconnect" => SessionControlIntent::Disconnect {
+            writer_gen: req.writer_gen.unwrap_or(0),
+            binding_gen: req.binding_gen.unwrap_or(0),
+            binding_id: req.binding_id.unwrap_or_else(Uuid::nil),
+        },
+        "resize" => {
+            let (Some(cols), Some(rows)) = (req.cols, req.rows) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "resize requires cols and rows" }),
+                );
+            };
+            if let Err(e) = crate::ssh_persist::resource_broker().validate_geometry(cols, rows) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": e.to_string(), "code": "geometry_exceeded" }),
+                );
+            }
+            SessionControlIntent::Resize {
+                writer_gen: req.writer_gen.unwrap_or(0),
+                binding_gen: req.binding_gen.unwrap_or(0),
+                binding_id: req.binding_id.unwrap_or_else(Uuid::nil),
+                resize_seq: req.resize_seq.unwrap_or(1),
+                cols,
+                rows,
+            }
+        }
+        "signal" => {
+            let sig = match req
+                .signal
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase()
+                .as_str()
+            {
+                "INT" | "SIGINT" => ProcessSignal::Int,
+                "TERM" | "SIGTERM" => ProcessSignal::Term,
+                "HUP" | "SIGHUP" => ProcessSignal::Hup,
+                "KILL" | "SIGKILL" => ProcessSignal::Kill,
+                "QUIT" | "SIGQUIT" => ProcessSignal::Quit,
+                "WINCH" | "SIGWINCH" => ProcessSignal::Winch,
+                other => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "error": format!("unsupported signal: {other}") }),
+                    );
+                }
+            };
+            SessionControlIntent::Signal { sig }
+        }
+        "kill" => SessionControlIntent::Kill {
+            force: req.force.unwrap_or(false),
+        },
+        "query_status" => SessionControlIntent::QueryStatus,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("unsupported session control action: {other}") }),
+            );
+        }
+    };
+
+    let now = now_unix_ms();
+    let issued = req.issued_at_unix_ms.unwrap_or(now);
+    let expires = req
+        .expires_at_unix_ms
+        .unwrap_or_else(|| issued.saturating_add(60_000));
+    let ctrl_req = SessionControlRequest {
+        protocol_revision: SESSION_PROTOCOL_REVISION,
+        request_id: req.request_id.unwrap_or_else(Uuid::new_v4),
+        issued_at_unix_ms: issued,
+        expires_at_unix_ms: expires,
+        request_digest: [0u8; 32],
+        session: session_key,
+        intent: intent.clone(),
+    }
+    .with_computed_digest();
+
+    let resp = match crate::ssh_persist::send_session_control(
+        session_key,
+        ctrl_req,
+        caller.principal_id,
+        req.device_label.or_else(|| Some("local-api".to_string())),
+        false,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(detail) => {
+            let status = if detail.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if detail.contains("mismatch") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            return (status, serde_json::json!({ "error": detail }));
+        }
+    };
+
+    match &resp.outcome {
+        ControlOutcome::Granted { lease } | ControlOutcome::HandoffCommitted { lease } => {
+            hub.session_stream.record_local_writer_lease(
+                session_key.session_id,
+                session_key.host_incarnation,
+                lease.clone(),
+            );
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "status": "active",
+                    "writer_gen": lease.writer_gen,
+                    "binding_gen": lease.binding_gen,
+                    "binding_id": lease.binding_id.to_string(),
+                    "outcome": resp.outcome,
+                }),
+            )
+        }
+        ControlOutcome::ObserverAttached { .. } => (
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "status": "watching",
+                "outcome": resp.outcome,
+            }),
+        ),
+        ControlOutcome::WriterOccupied {
+            holder_device,
+            holder_principal,
+            writer_gen,
+            active_binding_connected,
+            idle_secs,
+        } => (
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": false,
+                "status": "writer_occupied",
+                "writer_gen": writer_gen,
+                "conflict": {
+                    "session_id": session_key.session_id.to_string(),
+                    "holder_device": holder_device.clone().unwrap_or_else(|| "unknown".to_string()),
+                    "holder_principal": holder_principal,
+                    "writer_gen": writer_gen,
+                    "active_binding_connected": active_binding_connected,
+                    "idle_secs": idle_secs,
+                },
+                "outcome": resp.outcome,
+            }),
+        ),
+        ControlOutcome::QuiescencePending {
+            writer_gen,
+            binding_gen,
+            blocked_since_ms,
+        } => (
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": false,
+                "status": "quiescence_pending",
+                "writer_gen": writer_gen,
+                "binding_gen": binding_gen,
+                "blocked_since_ms": blocked_since_ms,
+                "outcome": resp.outcome,
+            }),
+        ),
+        ControlOutcome::RequestExpired { .. } => (
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": false,
+                "status": "request_expired",
+                "outcome": resp.outcome,
+            }),
+        ),
+        ControlOutcome::Ok => {
+            let status_str = match intent {
+                SessionControlIntent::Detach { .. } | SessionControlIntent::Disconnect { .. } => {
+                    hub.session_stream.clear_local_writer_lease(
+                        session_key.session_id,
+                        session_key.host_incarnation,
+                    );
+                    "detached"
+                }
+                SessionControlIntent::Kill { .. } => {
+                    hub.session_stream.clear_local_writer_lease(
+                        session_key.session_id,
+                        session_key.host_incarnation,
+                    );
+                    "killed"
+                }
+                _ => "active",
+            };
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "status": status_str,
+                    "outcome": resp.outcome,
+                }),
+            )
+        }
+        ControlOutcome::Status(summary) => (
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "status": if summary.exited { "killed" } else if summary.has_active_writer { "active" } else { "detached" },
+                "writer_gen": summary.writer_gen,
+                "binding_gen": summary.binding_gen,
+                "summary": summary,
+                "outcome": resp.outcome,
+            }),
+        ),
+        ControlOutcome::SessionExited { exit_code } => (
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": false,
+                "status": "killed",
+                "message": format!("session exited ({exit_code:?})"),
+                "outcome": resp.outcome,
+            }),
+        ),
+        other => (
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "ok": false,
+                "status": "writer_occupied",
+                "message": format!("{other:?}"),
+                "outcome": other,
+            }),
+        ),
+    }
 }
 
 /// Format & execute rollback after a `PUT /api/local/vpn/game-boost` runtime reconcile failure,
@@ -2311,21 +3141,199 @@ mod tests {
         rt.shutdown().await;
     }
 
+    #[cfg(all(unix, feature = "ssh-server"))]
+    struct LiveTestSessionGuard {
+        sid: meshharbor_node_core::pty_resume::SessionId,
+        key: SessionKey,
+        host_task: tokio::task::JoinHandle<Result<(), String>>,
+    }
+
+    #[cfg(all(unix, feature = "ssh-server"))]
+    impl Drop for LiveTestSessionGuard {
+        fn drop(&mut self) {
+            crate::ssh_persist::unregister_test_session_entry(self.sid);
+            self.host_task.abort();
+        }
+    }
+
+    #[cfg(all(unix, feature = "ssh-server"))]
+    async fn spawn_live_test_session_for_local_api(
+        dir: &Path,
+        command: &str,
+    ) -> LiveTestSessionGuard {
+        use meshharbor_node_core::pty_resume::{
+            DEFAULT_RING_BYTES, RunAsDescriptor, SessionDescriptor, SessionId, SessionMode,
+            ipc::{IpcFrame, SpawnSpec},
+            now_unix_ms,
+        };
+        use crate::ssh_persist::{SessionEntry, SpawnV2Options};
+        use crate::ssh_pty_host::{HOST_IPC_MAX_V2, HostBootstrapMeta};
+
+        let sid = SessionId::generate();
+        let agent_oid = meshharbor_id::ObjectId::new();
+        let now = now_unix_ms();
+        let desc = SessionDescriptor {
+            sid,
+            org_id: "local".into(),
+            agent_id: agent_oid.to_hex(),
+            principal: "local".into(),
+            grant_id: None,
+            client_key_fp: "test-local-fp".into(),
+            host_key_fp: "test-host-fp".into(),
+            run_as: RunAsDescriptor::Daemon,
+            mode: SessionMode::Pty,
+            cmd_digest: None,
+            created_ms: now,
+            deadline_ms: now + 600_000,
+            detach_ttl_ms: 600_000,
+            orphan_ttl_ms: 600_000,
+            two_factor_at_ms: None,
+            offline_iat_ms: None,
+            offline_exp_ms: None,
+            via_service: false,
+            key_list_auth: false,
+            policy_digest: "test".into(),
+            epoch: 1,
+        };
+        let sessions_dir = dir.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let endpoint = sessions_dir
+            .join(format!("{}.sock", sid.to_hex()))
+            .to_string_lossy()
+            .into_owned();
+        let desc_json = serde_json::to_vec(&desc).unwrap();
+        let host_incarnation = Uuid::new_v4();
+        let meta = HostBootstrapMeta {
+            endpoint: endpoint.clone(),
+            descriptor_json: desc_json.clone(),
+            seal: [0u8; 32],
+            scope_unit: None,
+            job_name: None,
+            allowed_uid: Some(unsafe { libc::geteuid() }),
+            allowed_sid: None,
+            resume_secret: Some([0x42u8; 32]),
+            sessions_dir: Some(sessions_dir),
+            v2_ttl: None,
+            v2_expires_at_ms: None,
+            windows_breakaway_ok: None,
+            host_incarnation: Some(host_incarnation),
+            windows_staging_fallback: None,
+            record_opt_out: true,
+            recording_dir: None,
+            local_recording_blob_budget_bytes: 0,
+            recording_session_cap_bytes: None,
+        };
+        let host_task = tokio::spawn(crate::ssh_pty_host::run_host_for_test(meta));
+
+        let mut stream = loop {
+            match tokio::net::UnixStream::connect(&endpoint).await {
+                Ok(s) => break s,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        };
+        let hello = match IpcFrame::read_from(&mut stream).await.unwrap() {
+            Some(IpcFrame::HostHello(h)) => h,
+            other => panic!("expected HostHello, got {other:?}"),
+        };
+        let spec = SpawnSpec {
+            mode: SessionMode::Pty,
+            command: Some(command.to_string()),
+            term: "xterm-256color".into(),
+            cols: 80,
+            rows: 24,
+            run_as: RunAsDescriptor::Daemon,
+            env: Vec::new(),
+            ring_bytes: DEFAULT_RING_BYTES as u32,
+        };
+        IpcFrame::Spawn(spec).write_to(&mut stream).await.unwrap();
+        let child_pid = match IpcFrame::read_from(&mut stream).await.unwrap() {
+            Some(IpcFrame::Spawned(s)) => Some(s.child_pid),
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        drop(stream);
+
+        let actual_incarnation = hello.host_incarnation.unwrap_or(host_incarnation);
+        let v2_meta = crate::ssh_persist::catalog_ops::build_session_metadata(
+            &desc,
+            &hello.persist,
+            false,
+            DEFAULT_RING_BYTES as u32,
+            &SpawnV2Options::default(),
+            None,
+        );
+        let entry = SessionEntry {
+            sid,
+            host_incarnation: actual_incarnation,
+            endpoint,
+            descriptor: desc,
+            descriptor_json: desc_json,
+            seal: [0u8; 32],
+            persist: hello.persist.clone(),
+            persistence_caps: crate::ssh_persist::fallback_persistence_caps(&hello.persist),
+            host_supports_resize_px: true,
+            host_supports_v2: hello.ipc_max >= HOST_IPC_MAX_V2,
+            scope_unit: None,
+            job_name: None,
+            child_pid,
+            attached: false,
+            attach_gen: 0,
+            last_detached_ms: now,
+            revoking: false,
+            failed_revoke: false,
+            meta: v2_meta,
+        };
+        crate::ssh_persist::register_test_session_entry(entry);
+        LiveTestSessionGuard {
+            sid,
+            key: SessionKey {
+                agent_id: agent_oid,
+                session_id: Uuid::from_bytes(sid.0),
+                host_incarnation: actual_incarnation,
+            },
+            host_task,
+        }
+    }
+
+    #[cfg(all(unix, feature = "ssh-server"))]
     #[tokio::test]
     async fn handoff_http_endpoints_enforce_single_claim_auth_expiry_and_300s_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let hub = test_hub(dir.path());
-        let session_key = SessionKey {
-            agent_id: meshharbor_id::ObjectId::new(),
-            session_id: Uuid::new_v4(),
-            host_incarnation: Uuid::new_v4(),
-        };
-        let t0 = 10_000_000u64;
+        // Disable PTY echo so writing real input `x` does not echo extra output bytes
+        // into the deterministic 8-byte credit window test below.
+        let live = spawn_live_test_session_for_local_api(
+            dir.path(),
+            "stty -echo 2>/dev/null; exec sleep 30",
+        )
+        .await;
+        let session_key = live.key;
+        let t0 = handoff_now_unix_ms();
 
-        // 1. POST /api/local/session/handoff -> CreateHandoff
+        // 0. Attach an incumbent writer via POST /api/local/session/control so the real
+        //    target `ssh-pty-host` SessionArbiter mints authoritative writer_gen = 1!
+        let attach_body = serde_json::to_vec(&serde_json::json!({
+            "session_id": session_key.session_id,
+            "agent_id": session_key.agent_id.to_hex(),
+            "host_incarnation": session_key.host_incarnation,
+            "action": "attach",
+        }))
+        .unwrap();
+        let (st, attached) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/control",
+            None,
+            &attach_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{attached}");
+        assert_eq!(attached["ok"], true);
+        assert_eq!(attached["writer_gen"], 1);
+
+        // 1. POST /api/local/session/handoff -> CreateHandoff expecting writer_gen = 1
         let create_body = serde_json::to_vec(&serde_json::json!({
             "session_key": session_key,
-            "expected_writer_gen": 4,
+            "expected_writer_gen": 1,
             "now_ms": t0,
         }))
         .unwrap();
@@ -2389,7 +3397,29 @@ mod tests {
         assert_eq!(st, StatusCode::CONFLICT, "{dup}");
         assert_eq!(dup["code"], "already_claimed");
 
-        // 5. Commit consumes exact recipient_binding_id -> Committed { new_writer_gen: 5 }
+        // 4b. Client-supplied `new_writer_gen` override MUST be rejected (`P1 #3`)!
+        let spoofed_commit = serde_json::to_vec(&serde_json::json!({
+            "recipient_binding_id": rbid,
+            "new_writer_gen": 999,
+            "now_ms": t0 + 1_500,
+        }))
+        .unwrap();
+        let (st, spoof_resp) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            &format!("/api/local/session/handoff/{handoff_id}/commit"),
+            None,
+            &spoofed_commit,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "client-selected new_writer_gen override must be rejected: {spoof_resp}"
+        );
+
+        // 5. Commit consumes exact recipient_binding_id on REAL target `ssh-pty-host`
+        //    SessionArbiter -> returns host-minted authoritative `new_writer_gen: 2`!
         let commit_body = serde_json::to_vec(&serde_json::json!({
             "recipient_binding_id": rbid,
             "now_ms": t0 + 2_000,
@@ -2405,7 +3435,26 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{committed}");
         assert_eq!(committed["transaction"]["state"]["state"], "committed");
-        assert_eq!(committed["transaction"]["state"]["new_writer_gen"], 5);
+        assert_eq!(committed["transaction"]["state"]["new_writer_gen"], 2);
+
+        // Verify the live host's arbiter really transitioned to writer_gen = 2!
+        let status_body = serde_json::to_vec(&serde_json::json!({
+            "session_id": session_key.session_id,
+            "agent_id": session_key.agent_id.to_hex(),
+            "host_incarnation": session_key.host_incarnation,
+            "action": "query_status",
+        }))
+        .unwrap();
+        let (st, qstatus) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/control",
+            None,
+            &status_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{qstatus}");
+        assert_eq!(qstatus["writer_gen"], 2);
 
         // 6. GET /api/local/session/handoff/{id} retains terminal outcome 250s later!
         let (st, queried) = dispatch_local_api(
@@ -2418,7 +3467,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{queried}");
         assert_eq!(queried["transaction"]["state"]["state"], "committed");
-        assert_eq!(queried["transaction"]["state"]["new_writer_gen"], 5);
+        assert_eq!(queried["transaction"]["state"]["new_writer_gen"], 2);
 
         // 7. Expired prepare_ttl returns 410 Gone!
         let (st, exp_created) = dispatch_local_api(
@@ -2448,6 +3497,7 @@ mod tests {
         assert_eq!(exp_res["code"], "expired");
     }
 
+    #[cfg(all(unix, feature = "ssh-server"))]
     #[tokio::test]
     async fn dedicated_local_binary_session_stream_enforces_credits_fencing_and_barrier() {
         use crate::ssh_persist::local_stream::LocalStreamBackendEvent;
@@ -2461,6 +3511,16 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let hub = test_hub(dir.path());
+        // Disable PTY echo so writing real input `x` does not echo extra output bytes
+        // into the deterministic 8-byte credit window test below.
+        let live = spawn_live_test_session_for_local_api(
+            dir.path(),
+            "stty -echo 2>/dev/null; exec sleep 30",
+        )
+        .await;
+        let session_id = live.key.session_id;
+        let host_incarnation = live.key.host_incarnation;
+
         // Spawn an ephemeral authenticated loopback HTTP+upgrade server.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2511,14 +3571,13 @@ mod tests {
         );
 
         let stream_id = Uuid::new_v4();
-        let session_id = Uuid::new_v4();
         let mut client_fence = ClientStreamFence::new(1, stream_id);
 
-        // Send Hello with tight 8-byte initial credit window.
+        // Send Hello bound to the REAL live `ssh-pty-host` with tight 8-byte initial credit window.
         let hello = SessionStreamHello {
-            agent_id: "507f1f77bcf86cd799439011".into(),
+            agent_id: live.key.agent_id.to_hex(),
             session_id,
-            host_incarnation: Uuid::new_v4(),
+            host_incarnation,
             role: SessionStreamRole::Writer,
             initial_credit_bytes: 8,
         };
@@ -2564,13 +3623,13 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
-        // While credits == 0, send Input + Control::Ping -> BOTH succeed immediately without blocking!
+        // While credits == 0, send real Input (written to REAL PTY!) + Control::Ping -> BOTH succeed!
         let input_f = SessionStreamFrame::new(
             SessionStreamFrameKind::Input,
             1,
             stream_id,
             1,
-            vec![0x03],
+            b"x".to_vec(),
         );
         ws.send(Message::Binary(input_f.encode().unwrap().into()))
             .await
@@ -2657,8 +3716,16 @@ mod tests {
             .await
             .unwrap();
 
-        // Account epoch switch immediately disconnects active stream with Close!
-        hub.session_stream.set_account_epoch(2);
+        // Create an in-flight handoff, then call `hub.on_account_transition` (`P1 #8`):
+        // BOTH the active binary stream AND the pending handoff are immediately disposed!
+        let auth_before = hub.handoff.current_auth();
+        let tx = hub
+            .handoff
+            .create_handoff(&auth_before, live.key, 1, handoff_now_unix_ms())
+            .unwrap();
+        let new_epoch = hub.on_account_transition("new-account", "test_account_switch");
+        assert_eq!(new_epoch, 2);
+
         let Message::Binary(close_raw) = ws.next().await.unwrap().unwrap() else {
             panic!("expected binary Close on account_epoch change");
         };
@@ -2666,6 +3733,381 @@ mod tests {
         assert_eq!(close_f.kind, SessionStreamFrameKind::Close);
         assert_eq!(close_f.payload, b"account_epoch_changed");
 
+        // Verify the prior-epoch handoff was aborted & old caller rejected!
+        assert!(matches!(
+            hub.handoff
+                .query_status(tx.handoff_id, &auth_before, handoff_now_unix_ms()),
+            Err(HandoffError::Unauthorized(_))
+        ));
+
         srv.abort();
+    }
+
+    #[cfg(all(unix, feature = "ssh-server"))]
+    #[tokio::test]
+    async fn live_local_stream_pty_echo_and_backpressure_snapshot_barrier_resync() {
+        use crate::ssh_persist::local_stream::LocalStreamBackendEvent;
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tunnel_core::localapi::session_stream::{
+            ClientFenceAction, ClientStreamFence, MAX_HOST_PENDING_OUTPUT_BYTES,
+            SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello, SessionStreamRole,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        // Real PTY running `cat`: bytes written via `/api/local/session/stream` MUST reach the OS
+        // PTY, trigger OS-confirmed `InputAck`, and echo back as real live `Output` frames (`P1 #2`).
+        let live = spawn_live_test_session_for_local_api(dir.path(), "cat").await;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = Arc::new("test-live-pty-stream-token".to_string());
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = Arc::clone(&token);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let h = Arc::clone(&hub_srv);
+                let t = Arc::clone(&tok_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hc = Arc::clone(&h);
+                        let tc = Arc::clone(&t);
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                handle_authenticated_local_request(hc, &tc, req).await,
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+
+        let url = format!("ws://127.0.0.1:{}/api/local/session/stream", addr.port());
+        let mut req = url.clone().into_client_request().unwrap();
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token)).unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let stream_id = Uuid::new_v4();
+        let mut fence = ClientStreamFence::new(1, stream_id);
+        let hello = SessionStreamHello {
+            agent_id: live.key.agent_id.to_hex(),
+            session_id: live.key.session_id,
+            host_incarnation: live.key.host_incarnation,
+            role: SessionStreamRole::Writer,
+            initial_credit_bytes: 64 * 1024,
+        };
+        ws.send(Message::Binary(
+            SessionStreamFrame::new(
+                SessionStreamFrameKind::Hello,
+                1,
+                stream_id,
+                1,
+                serde_json::to_vec(&hello).unwrap(),
+            )
+            .encode()
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let Message::Binary(r_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected Ready");
+        };
+        assert_eq!(
+            SessionStreamFrame::decode(&r_raw).unwrap().kind,
+            SessionStreamFrameKind::Ready
+        );
+
+        // Send real input into `cat` PTY -> verify OS-confirmed InputAck AND live PTY output!
+        let payload = b"MESHHARBOR_LIVE_PTY\n";
+        ws.send(Message::Binary(
+            SessionStreamFrame::new(
+                SessionStreamFrameKind::Input,
+                1,
+                stream_id,
+                1,
+                payload.to_vec(),
+            )
+            .encode()
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut got_ack = false;
+        let mut collected = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(got_ack
+            && collected
+                .windows(b"MESHHARBOR_LIVE_PTY".len())
+                .any(|w| w == b"MESHHARBOR_LIVE_PTY"))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for OS InputAck + PTY echo; got_ack={got_ack}, out={:?}",
+                String::from_utf8_lossy(&collected)
+            );
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Binary(raw) = msg else { continue };
+            let f = SessionStreamFrame::decode(&raw).unwrap();
+            match f.kind {
+                SessionStreamFrameKind::InputAck => {
+                    let (off, _, _) = f.decode_input_ack().unwrap();
+                    assert_eq!(off, payload.len() as u64);
+                    got_ack = true;
+                }
+                SessionStreamFrameKind::Output => {
+                    if let ClientFenceAction::DeliverOutput { bytes, .. } =
+                        fence.accept_frame(f).unwrap()
+                    {
+                        collected.extend_from_slice(&bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(ws);
+
+        // Now verify P1 #14 backpressure escalation: open an observer stream with tiny 8-byte
+        // credit window, stall without replenishing, overflow > MAX_HOST_PENDING_OUTPUT_BYTES,
+        // and verify host emits an authoritative SnapshotBarrier bumping `output_generation`!
+        let mut req2 = url.into_client_request().unwrap();
+        req2.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token)).unwrap(),
+        );
+        let (mut ws2, _) = tokio_tungstenite::connect_async(req2).await.unwrap();
+        let stream_id2 = Uuid::new_v4();
+        let hello2 = SessionStreamHello {
+            agent_id: live.key.agent_id.to_hex(),
+            session_id: live.key.session_id,
+            host_incarnation: live.key.host_incarnation,
+            role: SessionStreamRole::Observer,
+            initial_credit_bytes: 8,
+        };
+        ws2.send(Message::Binary(
+            SessionStreamFrame::new(
+                SessionStreamFrameKind::Hello,
+                1,
+                stream_id2,
+                1,
+                serde_json::to_vec(&hello2).unwrap(),
+            )
+            .encode()
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        // Drain Ready + initial SnapshotBarrier (since session already emitted output) and ack it.
+        let mut cur_gen = 1u64;
+        let mut cur_offset = 0u64;
+        let mut saw_ready = false;
+        let init_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < init_deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(200), ws2.next()).await {
+                Ok(Some(Ok(Message::Binary(raw)))) => {
+                    let f = SessionStreamFrame::decode(&raw).unwrap();
+                    if f.kind == SessionStreamFrameKind::Ready {
+                        saw_ready = true;
+                    } else if f.kind == SessionStreamFrameKind::SnapshotBarrier {
+                        let p: tunnel_core::localapi::session_stream::SnapshotBarrierPayload =
+                            serde_json::from_slice(&f.payload).unwrap();
+                        cur_gen = f.output_generation;
+                        cur_offset = p.at_offset;
+                        let ack = SessionStreamFrame::snapshot_barrier_ack(
+                            1,
+                            stream_id2,
+                            cur_gen,
+                            p.barrier_seq,
+                        );
+                        ws2.send(Message::Binary(ack.encode().unwrap().into()))
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                }
+                _ => {
+                    if saw_ready {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_ready);
+
+        // Overflow pending queue (> 512 KiB) while client holds 0 credits: MUST trigger a fresh
+        // SnapshotBarrier with `output_generation == cur_gen + 1` instead of silently dropping!
+        let big_chunk = vec![b'Z'; MAX_HOST_PENDING_OUTPUT_BYTES + 64];
+        hub.session_stream.publish_session_event(
+            live.key.session_id,
+            LocalStreamBackendEvent::Output {
+                start_offset: cur_offset,
+                bytes: big_chunk,
+            },
+        );
+        let mut saw_resync_barrier = false;
+        let bp_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < bp_deadline {
+            let Ok(Some(Ok(Message::Binary(raw)))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), ws2.next()).await
+            else {
+                break;
+            };
+            let f = SessionStreamFrame::decode(&raw).unwrap();
+            if f.kind == SessionStreamFrameKind::SnapshotBarrier && f.output_generation > cur_gen {
+                saw_resync_barrier = true;
+                break;
+            }
+        }
+        assert!(
+            saw_resync_barrier,
+            "backpressure overflow must trigger authoritative SnapshotBarrier with bumped output_generation (P1 #14)"
+        );
+
+        srv.abort();
+    }
+
+    #[cfg(all(unix, feature = "ssh-server"))]
+    #[tokio::test]
+    async fn local_session_open_and_control_enforce_account_epoch_and_route_to_live_arbiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = test_hub(dir.path());
+        // Disable PTY echo so writing real input `x` does not echo extra output bytes
+        // into the deterministic 8-byte credit window test below.
+        let live = spawn_live_test_session_for_local_api(
+            dir.path(),
+            "stty -echo 2>/dev/null; exec sleep 30",
+        )
+        .await;
+
+        // 1. `/api/local/session/open` enforces account_epoch (403) and geometry cap (400)!
+        let bad_epoch_open = serde_json::to_vec(&serde_json::json!({
+            "agent_id": live.key.agent_id.to_hex(),
+            "account_epoch": 999,
+        }))
+        .unwrap();
+        let (st, _) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/open",
+            None,
+            &bad_epoch_open,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let bad_geom_open = serde_json::to_vec(&serde_json::json!({
+            "agent_id": live.key.agent_id.to_hex(),
+            "initial_cols": 9999,
+            "initial_rows": 9999,
+        }))
+        .unwrap();
+        let (st, geom_resp) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/open",
+            None,
+            &bad_geom_open,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{geom_resp}");
+
+        // 2. `/api/local/session/control` enforces account_epoch (403)!
+        let bad_epoch_ctrl = serde_json::to_vec(&serde_json::json!({
+            "session_id": live.key.session_id,
+            "agent_id": live.key.agent_id.to_hex(),
+            "host_incarnation": live.key.host_incarnation,
+            "action": "attach",
+            "account_epoch": 999,
+        }))
+        .unwrap();
+        let (st, _) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/control",
+            None,
+            &bad_epoch_ctrl,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 3. Attach -> QueryStatus -> Detach through live `ssh-pty-host` SessionArbiter!
+        let attach_req = serde_json::to_vec(&serde_json::json!({
+            "session_id": live.key.session_id,
+            "agent_id": live.key.agent_id.to_hex(),
+            "host_incarnation": live.key.host_incarnation,
+            "action": "attach",
+        }))
+        .unwrap();
+        let (st, attached) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/control",
+            None,
+            &attach_req,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{attached}");
+        assert_eq!(attached["ok"], true);
+        assert_eq!(attached["status"], "active");
+        let wg = attached["writer_gen"].as_u64().unwrap();
+        let bg = attached["binding_gen"].as_u64().unwrap();
+        let bid = attached["binding_id"].as_str().unwrap();
+
+        // Second attach returns `writer_occupied` with conflict details!
+        let (st, occ) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/control",
+            None,
+            &attach_req,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{occ}");
+        assert_eq!(occ["ok"], false);
+        assert_eq!(occ["status"], "writer_occupied");
+        assert_eq!(occ["conflict"]["writer_gen"], wg);
+
+        // Detach with exact (writer_gen, binding_gen, binding_id) succeeds!
+        let detach_req = serde_json::to_vec(&serde_json::json!({
+            "session_id": live.key.session_id,
+            "agent_id": live.key.agent_id.to_hex(),
+            "host_incarnation": live.key.host_incarnation,
+            "action": "detach",
+            "writer_gen": wg,
+            "binding_gen": bg,
+            "binding_id": bid,
+        }))
+        .unwrap();
+        let (st, detached) = dispatch_local_api(
+            &hub,
+            &Method::POST,
+            "/api/local/session/control",
+            None,
+            &detach_req,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{detached}");
+        assert_eq!(detached["ok"], true);
+        assert_eq!(detached["status"], "detached");
     }
 }

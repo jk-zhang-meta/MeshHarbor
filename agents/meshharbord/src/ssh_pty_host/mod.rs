@@ -90,6 +90,146 @@ pub(crate) const IPC_V2_META_PUSH: u8 = 0x93;
 #[cfg(feature = "ssh-server")]
 pub(crate) const IPC_V2_ATTACHED: u8 = 0x94;
 
+/// Session-arbiter & event-stream IPC frame tags (`0x95..=0x9B`).
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_CONTROL_REQ: u8 = 0x95;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_CONTROL_RESP: u8 = 0x96;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_INPUT_REQ: u8 = 0x97;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_INPUT_ACK: u8 = 0x98;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_HANDOFF_COMMIT: u8 = 0x99;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_EVENT_PUSH: u8 = 0x9A;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_SESSION_SUBSCRIBE_EVENTS: u8 = 0x9B;
+
+/// Structured session control IPC request forwarded from `meshharbord` to `ssh-pty-host`
+/// and executed directly by [`arbiter::SessionArbiter`].
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionControlIpcRequest {
+    pub request: meshharbor_node_core::session::SessionControlRequest,
+    pub principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
+    /// When `true`, also attach a continuation-equivalent [`SnapshotFrame`] to the reply.
+    #[serde(default)]
+    pub include_snapshot: bool,
+}
+
+/// Authoritative reply from [`arbiter::SessionArbiter`] over local IPC.
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionControlIpcResponse {
+    pub outcome: meshharbor_node_core::session::ControlOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<meshharbor_node_core::session::SnapshotFrame>,
+    pub host_incarnation: uuid::Uuid,
+}
+
+/// OS-confirmed input response emitted strictly after low-level `write_once()` advances
+/// [`arbiter::SessionArbiter`]'s `written_offset` (`I5`, `I6`).
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionInputIpcResponse {
+    Ack {
+        ack: meshharbor_node_core::session::InputAck,
+        pty_commit_ms: f64,
+    },
+    QuiescencePending {
+        writer_gen: u64,
+        binding_gen: u64,
+        blocked_since_ms: u64,
+    },
+    Fenced,
+    WriteInFlight {
+        written_offset: u64,
+    },
+    OutOfOrderGap {
+        expected_offset: u64,
+        got_offset: u64,
+    },
+    Failed {
+        written_offset: u64,
+        detail: String,
+    },
+}
+
+/// Handoff commit IPC request routed directly into target `ssh-pty-host` [`arbiter::SessionArbiter`].
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHandoffCommitIpcRequest {
+    pub expected_writer_gen: u64,
+    pub recipient_binding_id: uuid::Uuid,
+    pub recipient_principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_device_label: Option<String>,
+    #[serde(default = "default_handoff_commit_deadline_ms")]
+    pub deadline_ms: u32,
+}
+
+#[cfg(feature = "ssh-server")]
+const fn default_handoff_commit_deadline_ms() -> u32 {
+    meshharbor_node_core::session::DEFAULT_HANDOFF_DEADLINE_MS
+}
+
+/// Subscription options sent by daemon monitors or local session streams to receive
+/// unsolicited [`SessionHostEventPush`] events from `ssh-pty-host`.
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionSubscribeEventsRequest {
+    #[serde(default)]
+    pub include_output: bool,
+    #[serde(default)]
+    pub include_snapshot: bool,
+    #[serde(default)]
+    pub include_directory_events: bool,
+}
+
+/// Unsolicited structured events pushed from `ssh-pty-host` to subscribed daemon
+/// monitors and live local streaming viewers.
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SessionHostEventPush {
+    CommandBlockCompleted(meshharbor_node_core::session::CommandBlockRecord),
+    StateDelta(meshharbor_node_core::session::DirectoryStateDelta),
+    ViewerDelta {
+        session_id: uuid::Uuid,
+        host_incarnation: uuid::Uuid,
+        attached_viewers: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writer_device: Option<String>,
+    },
+    OutputChunk {
+        output_generation: u64,
+        start_offset: u64,
+        bytes: Vec<u8>,
+    },
+    SnapshotReady(meshharbor_node_core::session::SnapshotFrame),
+    QuiescencePromoted {
+        lease: meshharbor_node_core::session::WriterLease,
+        is_handoff_commit: bool,
+    },
+    RecordingUsage {
+        session_id: uuid::Uuid,
+        disk_bytes: u64,
+        recording_state: meshharbor_node_core::session::RecordingState,
+    },
+    Exited {
+        session_id: uuid::Uuid,
+        host_incarnation: uuid::Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        exited_at_unix_ms: u64,
+        incomplete_drain: bool,
+    },
+}
+
 /// V2 attach handshake frame forwarded from daemon to `ssh-pty-host`.
 #[cfg(feature = "ssh-server")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +316,12 @@ pub struct HostStateRespV2 {
     pub expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// True if bounded post-exit output drain hit timeout, byte cap, or read error (`P1 #15`).
+    #[serde(default)]
+    pub incomplete_drain: bool,
+    /// Active recording state owned by live `MhRecRecorder` (`P1 #6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_state: Option<meshharbor_node_core::session::RecordingState>,
 }
 
 /// Bootstrap metadata written by `ssh_persist` to an owner-only temp file and
@@ -221,6 +367,18 @@ pub struct HostBootstrapMeta {
     /// `survives_package_upgrade = Degraded` honestly).
     #[serde(default)]
     pub windows_staging_fallback: Option<bool>,
+    /// When `true`, disables local MHRec recording for this session (`RecordingState::Disabled`).
+    #[serde(default)]
+    pub record_opt_out: bool,
+    /// Directory where this session's `MhRecRecorder` stores segments & manifest.
+    #[serde(default)]
+    pub recording_dir: Option<PathBuf>,
+    /// Node-wide local recording blob budget (`0` on `isvoro-hk` -> zero bytes written!).
+    #[serde(default)]
+    pub local_recording_blob_budget_bytes: u64,
+    /// Optional per-session recording cap override.
+    #[serde(default)]
+    pub recording_session_cap_bytes: Option<u64>,
 }
 
 /// Returns `true` when invoked as `<exe> ssh-pty-host ...`.
@@ -552,23 +710,33 @@ enum TerminationPhase {
 enum StdinOp {
     Data {
         conn_id: u64,
-        c2s_gen: u64,
+        is_session_input: bool,
+        input_stream_id: uuid::Uuid,
         base_offset: u64,
         upto: u64,
+        started_at: Instant,
         bytes: Vec<u8>,
     },
-    /// FIFO barrier signalling that all preceding `StdinOp::Data` writes have
-    /// finished writing to the PTY and emitted their `StdinAck` events.
-    DrainBarrier,
     Eof,
 }
 
 #[cfg(feature = "ssh-server")]
-struct PendingControllerAttach {
+struct PendingLegacyQuiesceAttach {
     conn_id: u64,
     req: AttachStartV2,
     v2_reply: bool,
-    deadline: tokio::time::Instant,
+    auth: ConnAuthState,
+    effective_epoch: u64,
+}
+
+#[cfg(feature = "ssh-server")]
+struct PendingSessionControlQuiesce {
+    conn_id: u64,
+    include_snapshot: bool,
+    wait_deadline: Option<tokio::time::Instant>,
+    writer_gen: u64,
+    binding_gen: u64,
+    blocked_since_ms: u64,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -584,19 +752,26 @@ struct ConnAuthState {
 struct ConnHandle {
     tx: mpsc::Sender<OutboundIpc>,
     reader_cancel: tokio_util::sync::CancellationToken,
-    /// Set to `true` once this IPC connection opts into v2 frames (`0x90..=0x94`).
-    /// Prevents sending unknown `IPC_V2_META_PUSH` (`0x93`) frames to legacy v1
-    /// `IpcFrame::read_from` callers!
+    /// Set to `true` once this IPC connection opts into v2/session frames (`0x90..=0x9F`).
     v2_capable: bool,
 }
 
 #[cfg(feature = "ssh-server")]
 enum InternalEvent {
     PtyOutput(Vec<u8>),
-    PtyExited(ExitStatusInfo),
-    StdinAck { conn_id: u64, c2s_gen: u64, upto: u64 },
-    StdinWriteFailed { conn_id: u64, c2s_gen: u64, written_upto: u64 },
-    StdinDrainComplete,
+    PtyExited {
+        status: ExitStatusInfo,
+        drain_status: crate::pty::PtyOutputDrainStatus,
+    },
+    OsWriteProgress {
+        conn_id: u64,
+        is_session_input: bool,
+        input_stream_id: uuid::Uuid,
+        bytes_written: usize,
+        finished: bool,
+        is_error: bool,
+        started_at: Instant,
+    },
     StdinWriterClosed,
     ConnDropped(u64),
     ClientFrame { conn_id: u64, frame: IpcFrame },
@@ -632,29 +807,29 @@ struct HostCore {
     /// yield cleanly to control/input frames (`I12`).
     vt_parse_backlog: std::collections::VecDeque<Vec<u8>>,
     flood_coalescer: OutputFloodCoalescer,
-    c2s: C2sWriteTracker,
-    /// Monotonic generation bumped whenever unconfirmed in-flight c2s writes are
-    /// rolled back on controller takeover/switch so stale late `StdinAck`s from
-    /// an abandoned generation can never corrupt the new controller's offset.
-    c2s_gen: u64,
-    /// Controller attach parked briefly while draining in-flight PTY stdin writes
-    /// before publishing `c2s_acked` to the incoming controller.
-    pending_controller_attach: Option<PendingControllerAttach>,
-    /// Highest contiguous c2s byte offset accepted into host tracker / spillover.
+    /// Legacy attach parked behind `SessionArbiter`'s universal quiescence barrier (`I6`):
+    /// NO 200ms rollback override — stays pending until OS write resolves!
+    pending_legacy_quiesce_attach: Option<PendingLegacyQuiesceAttach>,
+    /// Session-control IPC call waiting up to `quiesce_wait_ms` for OS write settlement;
+    /// if wait elapses, replies `QuiescencePending` while LEAVING arbiter in `QuiesceState::Pending`!
+    pending_session_control_quiesce: Option<PendingSessionControlQuiesce>,
+    /// Active writer lease minted by [`arbiter::SessionArbiter`] for the attached legacy SSH conn.
+    legacy_writer_lease: Option<(u64, meshharbor_node_core::session::WriterLease, u64)>,
+    /// Monotonic resize sequence counter used for legacy `WireFrame::Resize` bridging.
+    legacy_resize_seq: u64,
+    /// Highest c2s byte offset accepted into host queue/spillover for the current writer.
     received_offset: u64,
-    /// Highest c2s byte offset handed to the PTY writer task.
+    /// Highest c2s byte offset handed to the single-owner OS writer task.
     queued_offset: u64,
-    /// Highest c2s byte offset actually written & flushed to the PTY slave fd.
+    /// Highest c2s byte offset confirmed by OS `write_once()` via [`arbiter::SessionArbiter`].
     written_offset: u64,
     /// Highest s2c stdout offset acknowledged by the active viewer.
     s2c_acked: u64,
     stdin_eof: bool,
     pty_handle: Option<crate::pty::PtyHandle>,
-    /// Bounded non-blocking channel to dedicated PTY stdin writer task so full
-    /// PTY stdin buffers NEVER stall `Terminate` or deadline ticks!
+    /// Bounded non-blocking channel to dedicated single-owner PTY stdin writer task.
     stdin_tx: Option<mpsc::Sender<StdinOp>>,
-    /// Spillover queue when `stdin_tx` is momentarily full: prevents silently
-    /// dropping an in-order input chunk.
+    /// Spillover queue when an earlier OS write is in flight on the legacy streaming path.
     pending_stdin: std::collections::VecDeque<(u64, u64, Vec<u8>)>,
     sig_tx: Option<mpsc::Sender<SignalKind>>,
     pty_kill_tx: Option<tokio::sync::oneshot::Sender<u32>>,
@@ -664,12 +839,18 @@ struct HostCore {
     /// know with certainty whether a child process was ever created.
     child_ever_spawned: bool,
     exit_status: Option<ExitStatusInfo>,
+    /// True if bounded post-exit output drain hit timeout, byte cap, or read error (`P1 #15`).
+    incomplete_drain: bool,
     /// Monotonic attachment fence preventing stale epochs & make-before-break self-supersession.
     fence: AttachmentFence,
     /// Active attached controller IPC connection `(conn_id, candidate_id, tx)`.
     active_attach: Option<(u64, [u8; 16], mpsc::Sender<OutboundIpc>)>,
     /// Read-only watcher connections (`AttachRole::Watch`) — never renew writer lease or reset detach TTL.
     watchers: std::collections::HashMap<u64, mpsc::Sender<OutboundIpc>>,
+    /// Session-protocol observer connections mapped to arbiter observer UUIDs.
+    session_observers: std::collections::HashMap<u64, uuid::Uuid>,
+    /// Subscribed IPC connections receiving live [`SessionHostEventPush`] updates.
+    session_event_subs: std::collections::HashMap<u64, SessionSubscribeEventsRequest>,
     /// All currently open daemon IPC control/attach connections.
     conns: std::collections::HashMap<u64, ConnHandle>,
     /// Per-connection attach nonces & pixel geometry received before `AttachStart`.
@@ -702,9 +883,17 @@ struct HostCore {
     meta_revision: u64,
     /// Provenance-tagged OSC 133 + OS process-transition command block tracker.
     command_tracker: command_tracker::CommandBlockTracker,
-    /// Bounded recent completed command blocks (`<= 100`) ready for directory emission.
+    /// Bounded recent completed command blocks (`<= 100`) buffered until drained by a directory subscriber.
     completed_command_blocks:
         std::collections::VecDeque<meshharbor_node_core::session::CommandBlockRecord>,
+    /// Live framed MHRec session recorder governed by policy & node budget (`P1 #6`).
+    recorder: Option<crate::mhrec::MhRecRecorder>,
+    record_opt_out: bool,
+    recording_dir: Option<PathBuf>,
+    local_recording_blob_budget_bytes: u64,
+    recording_session_cap_bytes: Option<u64>,
+    recording_state: meshharbor_node_core::session::RecordingState,
+    last_reported_recording_bytes: u64,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -768,6 +957,13 @@ impl HostCore {
             host_incarnation,
         };
         let arbiter = arbiter::SessionArbiter::new(session_key, 80, 24);
+        let initial_recording_state = if meta.record_opt_out {
+            meshharbor_node_core::session::RecordingState::Disabled
+        } else if meta.local_recording_blob_budget_bytes == 0 {
+            meshharbor_node_core::session::RecordingState::Unavailable
+        } else {
+            meshharbor_node_core::session::RecordingState::Active
+        };
 
         Ok(Self {
             descriptor_json: meta.descriptor_json,
@@ -787,9 +983,10 @@ impl HostCore {
             profile_vt: meshharbor_node_core::session::TerminalProfileEngine::new(80, 24),
             vt_parse_backlog: std::collections::VecDeque::new(),
             flood_coalescer: OutputFloodCoalescer::default_30hz(),
-            c2s: C2sWriteTracker::new(),
-            c2s_gen: 0,
-            pending_controller_attach: None,
+            pending_legacy_quiesce_attach: None,
+            pending_session_control_quiesce: None,
+            legacy_writer_lease: None,
+            legacy_resize_seq: 0,
             received_offset: 0,
             queued_offset: 0,
             written_offset: 0,
@@ -804,9 +1001,12 @@ impl HostCore {
             child_pid: None,
             child_ever_spawned: false,
             exit_status: None,
+            incomplete_drain: false,
             fence: AttachmentFence::new(),
             active_attach: None,
             watchers: std::collections::HashMap::new(),
+            session_observers: std::collections::HashMap::new(),
+            session_event_subs: std::collections::HashMap::new(),
             conns: std::collections::HashMap::new(),
             conn_auth: std::collections::HashMap::new(),
             detached_since: Some(Instant::now()),
@@ -831,7 +1031,49 @@ impl HostCore {
                 None,
             ),
             completed_command_blocks: std::collections::VecDeque::new(),
+            recorder: None,
+            record_opt_out: meta.record_opt_out,
+            recording_dir: meta.recording_dir,
+            local_recording_blob_budget_bytes: meta.local_recording_blob_budget_bytes,
+            recording_session_cap_bytes: meta.recording_session_cap_bytes,
+            recording_state: initial_recording_state,
+            last_reported_recording_bytes: 0,
         })
+    }
+
+    fn init_live_recorder(&mut self, cols: u16, rows: u16, now_ms: u64) {
+        if self.record_opt_out {
+            self.recorder = None;
+            self.recording_state = meshharbor_node_core::session::RecordingState::Disabled;
+            return;
+        }
+        let Some(rec_dir) = self.recording_dir.clone() else {
+            return;
+        };
+        let session_uuid = uuid::Uuid::from_bytes(self.descriptor.sid.0);
+        let mut cfg = crate::mhrec::MhRecConfig::standard(
+            session_uuid,
+            self.host_incarnation,
+            cols,
+            rows,
+            now_ms,
+            self.local_recording_blob_budget_bytes,
+        );
+        if let Some(cap) = self.recording_session_cap_bytes {
+            cfg.session_cap_bytes = cap;
+        }
+        match crate::mhrec::MhRecRecorder::recover_or_open(rec_dir, cfg) {
+            Ok((rec, _report)) => {
+                self.recording_state = rec.manifest().recording_state;
+                self.last_reported_recording_bytes = rec.manifest().total_compressed_bytes;
+                self.recorder = Some(rec);
+            }
+            Err(e) => {
+                tracing::warn!(%e, "ssh-pty-host: failed to open MhRecRecorder; marking unavailable");
+                self.recorder = None;
+                self.recording_state = meshharbor_node_core::session::RecordingState::Unavailable;
+            }
+        }
     }
 
     fn make_hello(&self) -> IpcFrame {
@@ -843,13 +1085,15 @@ impl HostCore {
             seal: self.seal,
             state: self.state,
             s2c_head: self.ring.head_offset(),
-            c2s_next: self.c2s.written_offset(),
-            attached: self.active_attach.is_some(),
+            c2s_next: self.written_offset,
+            attached: self.active_attach.is_some() || self.arbiter.active_writer().is_some(),
             child_pid: self.child_pid,
             exit_status: self.exit_status.clone(),
             persist: self.persist.clone(),
             scope_unit: self.scope_unit.clone(),
             job_name: self.job_name.clone(),
+            host_incarnation: Some(self.host_incarnation),
+            host_pid: Some(std::process::id()),
         })
     }
 
@@ -876,6 +1120,10 @@ impl HostCore {
     fn disconnect_conn(&mut self, conn_id: u64) {
         self.conn_auth.remove(&conn_id);
         self.watchers.remove(&conn_id);
+        self.session_event_subs.remove(&conn_id);
+        if let Some(obs_id) = self.session_observers.remove(&conn_id) {
+            self.arbiter.remove_observer(obs_id);
+        }
         if let Some(ch) = self.conns.remove(&conn_id) {
             ch.reader_cancel.cancel();
         }
@@ -967,14 +1215,9 @@ impl HostCore {
         self.profile_vt.capture_snapshot()
     }
 
-    /// Ingest raw PTY output bytes with exact `[0, N)` snapshot ordering (`I7`, `I12`):
-    ///
-    /// 1. Flush any elapsed flood-coalescer window BEFORE pushing or applying `data`,
-    ///    so a `SnapshotNeeded { end_seq }` for the prior window captures state
-    ///    strictly after `[0, end_seq)` and BEFORE byte `end_seq`!
-    /// 2. Push `data` into `ring` and enqueue bounded `64 KiB` slices for `profile_vt`.
-    /// 3. Apply at most one `64 KiB` slice immediately, yielding remaining slices to
-    ///    the event loop so control/input/terminate are never starved.
+    /// Ingest raw PTY output bytes with exact `[0, N)` snapshot ordering (`I7`, `I12`),
+    /// feed the live `MhRecRecorder` (`P1 #6`), and stream real output chunks to
+    /// subscribed local viewers (`P1 #2`).
     fn ingest_pty_output(&mut self, data: Vec<u8>, now_ms: u64) {
         if let Some(prev_flushed) = self.flood_coalescer.flush_due(now_ms) {
             self.emit_coalesced(prev_flushed);
@@ -988,13 +1231,113 @@ impl HostCore {
             self.vt_parse_backlog.push_back(data.clone());
             self.drain_one_vt_slice();
         }
-        self.arbiter.set_output_cursor(
-            self.profile_vt.output_generation(),
-            self.ring.head_offset(),
-        );
+        let out_gen = self.profile_vt.output_generation();
+        self.arbiter
+            .set_output_cursor(out_gen, self.ring.head_offset());
+
+        // Feed live `MhRecRecorder` governed by session opt-out & node budget (`P1 #6`).
+        if !data.is_empty() && self.recorder.is_some() {
+            let mut rec = self.recorder.take().unwrap();
+            let append_res = rec.append_output(
+                now_ms,
+                now_ms,
+                seq,
+                &data,
+                Some(|_raw_off: u64| self.capture_exact_snapshot().state.to_vec()),
+            );
+            match append_res {
+                Ok(_) => {
+                    let new_state = rec.manifest().recording_state;
+                    let new_bytes = rec.manifest().total_compressed_bytes;
+                    let changed = new_state != self.recording_state
+                        || new_bytes != self.last_reported_recording_bytes;
+                    self.recording_state = new_state;
+                    self.last_reported_recording_bytes = new_bytes;
+                    self.recorder = Some(rec);
+                    if changed {
+                        let session_id = uuid::Uuid::from_bytes(self.descriptor.sid.0);
+                        self.push_session_event(SessionHostEventPush::RecordingUsage {
+                            session_id,
+                            disk_bytes: new_bytes,
+                            recording_state: new_state,
+                        });
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "ssh-pty-host: MhRecRecorder append failed; marking interrupted");
+                    self.recording_state = meshharbor_node_core::session::RecordingState::Interrupted;
+                    self.recorder = Some(rec);
+                }
+            }
+        }
+
+        // Push live output bytes to subscribed local streaming viewers (`P1 #2`).
+        if !data.is_empty() {
+            let mut off = seq;
+            for chunk in data.chunks(MAX_DATA_CHUNK) {
+                self.push_session_event(SessionHostEventPush::OutputChunk {
+                    output_generation: out_gen,
+                    start_offset: off,
+                    bytes: chunk.to_vec(),
+                });
+                off = off.saturating_add(chunk.len() as u64);
+            }
+        }
+
         if let Some(coalesced) = self.flood_coalescer.ingest(seq, &data, now_ms) {
             self.emit_coalesced(coalesced);
         }
+    }
+
+    fn push_session_event(&self, event: SessionHostEventPush) {
+        let Ok(body) = serde_json::to_vec(&event) else {
+            return;
+        };
+        let is_output = matches!(event, SessionHostEventPush::OutputChunk { .. });
+        let is_snapshot = matches!(event, SessionHostEventPush::SnapshotReady(_));
+        let is_dir_event = matches!(
+            event,
+            SessionHostEventPush::CommandBlockCompleted(_)
+                | SessionHostEventPush::StateDelta(_)
+                | SessionHostEventPush::ViewerDelta { .. }
+                | SessionHostEventPush::RecordingUsage { .. }
+                | SessionHostEventPush::Exited { .. }
+        );
+        for (&cid, sub) in &self.session_event_subs {
+            let want = if is_output {
+                sub.include_output
+            } else if is_snapshot {
+                sub.include_output || sub.include_snapshot
+            } else if is_dir_event {
+                sub.include_directory_events || sub.include_output
+            } else {
+                true
+            };
+            if want && let Some(ch) = self.conns.get(&cid) {
+                let _ = ch
+                    .tx
+                    .try_send(OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, body.clone()));
+            }
+        }
+    }
+
+    fn emit_viewer_delta_event(&self) {
+        let session_id = uuid::Uuid::from_bytes(self.descriptor.sid.0);
+        let writer_device = self
+            .arbiter
+            .active_writer()
+            .and_then(|w| w.device_label.clone())
+            .or_else(|| self.arbiter.active_writer().map(|w| w.principal_id.clone()));
+        let attached_viewers =
+            u32::from(self.arbiter.active_writer().is_some())
+                .saturating_add(self.watchers.len() as u32)
+                .saturating_add(self.session_observers.len() as u32);
+        self.push_session_event(SessionHostEventPush::ViewerDelta {
+            session_id,
+            host_incarnation: self.host_incarnation,
+            attached_viewers,
+            writer_device,
+        });
     }
 
     fn emit_coalesced(&mut self, out: CoalescedOutput) {
@@ -1066,9 +1409,11 @@ impl HostCore {
             shell_integration: hints.shell_integration,
             meta_revision: self.meta_revision,
             s2c_head: self.ring.head_offset(),
-            c2s_acked: self.c2s.written_offset(),
-            attached_clients: u32::from(self.active_attach.is_some()),
-            watcher_clients: self.watchers.len() as u32,
+            c2s_acked: self.written_offset,
+            attached_clients: u32::from(
+                self.active_attach.is_some() || self.arbiter.active_writer().is_some(),
+            ),
+            watcher_clients: (self.watchers.len() + self.session_observers.len()) as u32,
             alt_screen: self.vt.is_alternate_screen(),
             child_pid: self.child_pid,
             state: self.state,
@@ -1076,6 +1421,8 @@ impl HostCore {
             ttl: self.ttl,
             expires_at_ms: self.expires_at_ms,
             text,
+            incomplete_drain: self.incomplete_drain,
+            recording_state: Some(self.recording_state),
         }
     }
 
@@ -1083,10 +1430,33 @@ impl HostCore {
         &mut self,
         block: meshharbor_node_core::session::CommandBlockRecord,
     ) {
-        if self.completed_command_blocks.len() >= 100 {
-            self.completed_command_blocks.pop_front();
+        // Record command-block metadata marker inside live `MhRecRecorder` (`P1 #6`).
+        if let Some(ref mut rec) = self.recorder
+            && let Ok(payload) = serde_json::to_vec(&block)
+        {
+            let head = self.ring.head_offset();
+            let ts = block.finished_at_unix_ms.unwrap_or(block.started_at_unix_ms);
+            let _ = rec.append_frame_raw(
+                crate::mhrec::FrameKind::CommandMarker,
+                block.started_at_unix_ms,
+                ts,
+                head,
+                head,
+                &payload,
+            );
         }
-        self.completed_command_blocks.push_back(block);
+        let has_dir_sub = self
+            .session_event_subs
+            .values()
+            .any(|s| s.include_directory_events);
+        if has_dir_sub {
+            self.push_session_event(SessionHostEventPush::CommandBlockCompleted(block));
+        } else {
+            if self.completed_command_blocks.len() >= 100 {
+                self.completed_command_blocks.pop_front();
+            }
+            self.completed_command_blocks.push_back(block);
+        }
     }
 
     /// Refresh zero-dotfile OS metadata + OSC hints; increments `meta_revision`
@@ -1109,11 +1479,27 @@ impl HostCore {
             || fg_cmdline != self.cached_fg_cmdline
             || title != self.cached_title;
         if changed {
-            self.cached_cwd = cwd;
-            self.cached_fg_process = fg_process;
+            self.cached_cwd = cwd.clone();
+            self.cached_fg_process = fg_process.clone();
             self.cached_fg_cmdline = fg_cmdline;
             self.cached_title = title;
             self.meta_revision = self.meta_revision.saturating_add(1);
+            let session_id = uuid::Uuid::from_bytes(self.descriptor.sid.0);
+            self.push_session_event(SessionHostEventPush::StateDelta(
+                meshharbor_node_core::session::DirectoryStateDelta {
+                    session_id,
+                    host_incarnation: self.host_incarnation,
+                    cwd,
+                    fg_process,
+                    attachment_state: None,
+                    recording_state: Some(self.recording_state),
+                    writer_device: self
+                        .arbiter
+                        .active_writer()
+                        .and_then(|w| w.device_label.clone()),
+                    updated_at_unix_ms: now_unix_ms(),
+                },
+            ));
         }
         changed
     }
@@ -1173,10 +1559,25 @@ impl HostCore {
                     let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(
                         WireFrame::Notice(NoticeKind::Superseded),
                     )));
+                    if let Some((_, lease, _)) = self.legacy_writer_lease.take() {
+                        let _ = self.arbiter_dispatch_internal(
+                            meshharbor_node_core::session::SessionControlIntent::Detach {
+                                writer_gen: lease.writer_gen,
+                                binding_gen: lease.binding_gen,
+                                binding_id: lease.binding_id,
+                            },
+                            arbiter::CallerIdentity {
+                                principal_id: self.descriptor.principal.clone(),
+                                device_label: None,
+                            },
+                            now_unix_ms(),
+                        );
+                    }
                     self.fence.release_owner(old_cand);
                     self.enter_detached_state();
                     self.disconnect_conn(old_id);
                     self.meta_revision = self.meta_revision.saturating_add(1);
+                    self.emit_viewer_delta_event();
                 }
                 self.build_state_resp(true, None, None)
             }
@@ -1265,11 +1666,13 @@ impl HostCore {
         self.pty_handle = Some(pty_handle);
         self.state = HostState::Running;
         self.termination_phase = TerminationPhase::Running;
+        // Start live `MhRecRecorder` governed by session policy & node budget (`P1 #6`).
+        self.init_live_recorder(cols, rows, now_unix_ms());
 
         // Dedicated single-owner OS writer task (`I5`): executes single low-level
         // `write_once()` (`libc::write` / `WriteFile`) calls and reports exact
-        // `written_offset += n` IMMEDIATELY on every partial or full write return
-        // so a mid-buffer error NEVER replays an already-written prefix!
+        // `bytes_written` IMMEDIATELY on every partial or full write return so
+        // `SessionArbiter` advances `written_offset` strictly on OS confirmation!
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinOp>(256);
         self.stdin_tx = Some(stdin_tx);
         let ack_tx = ev_tx.clone();
@@ -1278,11 +1681,27 @@ impl HostCore {
                 match op {
                     StdinOp::Data {
                         conn_id: cid,
-                        c2s_gen,
-                        base_offset,
-                        upto,
+                        is_session_input,
+                        input_stream_id,
+                        base_offset: _,
+                        upto: _,
+                        started_at,
                         bytes,
                     } => {
+                        if bytes.is_empty() {
+                            let _ = ack_tx
+                                .send(InternalEvent::OsWriteProgress {
+                                    conn_id: cid,
+                                    is_session_input,
+                                    input_stream_id,
+                                    bytes_written: 0,
+                                    finished: true,
+                                    is_error: false,
+                                    started_at,
+                                })
+                                .await;
+                            continue;
+                        }
                         let mut written: usize = 0;
                         let mut failed = false;
                         while written < bytes.len() {
@@ -1293,14 +1712,16 @@ impl HostCore {
                                 }
                                 Ok(n) => {
                                     written = written.saturating_add(n);
-                                    let partial_upto = base_offset
-                                        .saturating_add(written as u64)
-                                        .min(upto);
+                                    let done = written >= bytes.len();
                                     let _ = ack_tx
-                                        .send(InternalEvent::StdinAck {
+                                        .send(InternalEvent::OsWriteProgress {
                                             conn_id: cid,
-                                            c2s_gen,
-                                            upto: partial_upto,
+                                            is_session_input,
+                                            input_stream_id,
+                                            bytes_written: n,
+                                            finished: done,
+                                            is_error: false,
+                                            started_at,
                                         })
                                         .await;
                                 }
@@ -1311,30 +1732,19 @@ impl HostCore {
                             }
                         }
                         if failed {
-                            let written_upto = base_offset
-                                .saturating_add(written as u64)
-                                .min(upto);
                             let _ = ack_tx
-                                .send(InternalEvent::StdinWriteFailed {
+                                .send(InternalEvent::OsWriteProgress {
                                     conn_id: cid,
-                                    c2s_gen,
-                                    written_upto,
+                                    is_session_input,
+                                    input_stream_id,
+                                    bytes_written: 0,
+                                    finished: true,
+                                    is_error: true,
+                                    started_at,
                                 })
                                 .await;
                             break;
                         }
-                        if bytes.is_empty() {
-                            let _ = ack_tx
-                                .send(InternalEvent::StdinAck {
-                                    conn_id: cid,
-                                    c2s_gen,
-                                    upto,
-                                })
-                                .await;
-                        }
-                    }
-                    StdinOp::DrainBarrier => {
-                        let _ = ack_tx.send(InternalEvent::StdinDrainComplete).await;
                     }
                     StdinOp::Eof => {
                         break;
@@ -1347,7 +1757,7 @@ impl HostCore {
         let (sig_tx, mut sig_rx) = mpsc::channel::<SignalKind>(16);
         self.sig_tx = Some(sig_tx);
 
-        // Spawn reader + waiter task owning `pty` so kill signal works cleanly.
+        // Spawn reader + waiter task owning `pty` so kill signal & bounded output drain work cleanly.
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<u32>();
         self.pty_kill_tx = Some(kill_tx);
         let out_tx = ev_tx.clone();
@@ -1488,10 +1898,21 @@ impl HostCore {
                     }
                 }
             };
+            // Bounded post-exit output drain integrated into process teardown (`P1 #15`):
+            // on Windows 11 24H2+ (non-blocking ClosePseudoConsole) and Unix alike,
+            // drain any remaining buffered output up to 2,000 ms / 2 MiB and forward
+            // it BEFORE publishing exit, reporting `drain_status` truthfully!
+            let (drained, drain_status) = pty
+                .drain_until_eof(Duration::from_millis(2000), 2 * 1024 * 1024)
+                .await;
+            if !drained.is_empty() {
+                let _ = out_tx.send(InternalEvent::PtyOutput(drained)).await;
+            }
             let _ = out_tx
-                .send(InternalEvent::PtyExited(ExitStatusInfo::from_ssh_u32(
-                    exit_code,
-                )))
+                .send(InternalEvent::PtyExited {
+                    status: ExitStatusInfo::from_ssh_u32(exit_code),
+                    drain_status,
+                })
                 .await;
             Ok(())
         });
@@ -1529,113 +1950,507 @@ impl HostCore {
         self.handle_attach_inner(conn_id, req, true);
     }
 
-    fn has_unconfirmed_stdin(&self) -> bool {
-        self.c2s.in_flight_end() > self.c2s.written_offset()
+    /// Route all attach attempts directly through [`arbiter::SessionArbiter`];
+    /// if an in-flight OS write has not yet resolved, ownership remains
+    /// `QuiescencePending` fencing input until the OS writer returns — NEVER
+    /// rolling back or promoting on a 200 ms timeout (`P1 #1`, `I6`).
+    fn schedule_or_handle_attach(
+        &mut self,
+        conn_id: u64,
+        req: AttachStartV2,
+        extended_reply: bool,
+    ) {
+        self.handle_attach_inner(conn_id, req, extended_reply);
     }
 
-    fn verify_conn_proof_peek(&self, conn_id: u64, server_proof: &[u8; 32]) -> bool {
-        let Some(auth) = self.conn_auth.get(&conn_id) else {
-            return false;
-        };
-        match (
-            self.resume_secret.as_deref(),
-            auth.server_nonce,
-            auth.client_nonce,
-        ) {
-            (Some(secret), Some(server_nonce), Some(client_nonce)) => verify_server_proof(
-                secret,
-                &self.descriptor.sid,
-                &client_nonce,
-                &server_nonce,
-                server_proof,
-            ),
-            _ => false,
+    fn arbiter_dispatch_internal(
+        &mut self,
+        intent: meshharbor_node_core::session::SessionControlIntent,
+        caller: arbiter::CallerIdentity,
+        now_ms: u64,
+    ) -> meshharbor_node_core::session::ControlOutcome {
+        let req = meshharbor_node_core::session::SessionControlRequest {
+            protocol_revision: meshharbor_node_core::session::SESSION_PROTOCOL_REVISION,
+            request_id: uuid::Uuid::new_v4(),
+            issued_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms.saturating_add(60_000),
+            request_digest: [0u8; 32],
+            session: self.arbiter.session_key(),
+            intent,
         }
+        .with_computed_digest();
+        let (outcome, effects) = self.arbiter.handle_control(&req, caller, now_ms);
+        self.execute_arbiter_effects(effects, now_ms);
+        outcome
     }
 
-    /// Park an authenticated non-watcher controller attach briefly if in-flight
-    /// PTY stdin writes are draining, so `c2s_acked` reflects the exact drained
-    /// `written_offset` before publishing `Attached` / `AttachedV2` to the new
-    /// controller!
-    fn schedule_or_handle_attach(&mut self, conn_id: u64, req: AttachStartV2, v2_reply: bool) {
-        if req.role != AttachRole::Watch
-            && self.stdin_tx.is_some()
-            && self.has_unconfirmed_stdin()
-            && self.verify_conn_proof_peek(conn_id, &req.server_proof)
-        {
-            self.pending_stdin.clear();
-            if self.pending_controller_attach.is_some() {
-                self.complete_pending_controller_attach();
-            }
-            if self.has_unconfirmed_stdin() {
-                if let Some(tx) = &self.stdin_tx {
-                    let _ = tx.try_send(StdinOp::DrainBarrier);
+    fn execute_arbiter_effects(&mut self, effects: Vec<arbiter::ArbiterEffect>, now_ms: u64) {
+        for eff in effects {
+            match eff {
+                arbiter::ArbiterEffect::ResizePty {
+                    cols,
+                    rows,
+                    resize_seq,
+                } => {
+                    let (cols, rows) = clamp_dims(cols, rows);
+                    self.vt.resize(cols, rows);
+                    self.profile_vt.resize(cols, rows, resize_seq);
+                    if let Some(handle) = &self.pty_handle {
+                        let _ = handle.resize(crate::pty::WinSize { cols, rows });
+                    }
+                    if let Some(ref mut rec) = self.recorder {
+                        let head = self.ring.head_offset();
+                        let payload = serde_json::json!({ "cols": cols, "rows": rows })
+                            .to_string()
+                            .into_bytes();
+                        let _ = rec.append_frame_raw(
+                            crate::mhrec::FrameKind::Resize,
+                            now_ms,
+                            now_ms,
+                            head,
+                            head,
+                            &payload,
+                        );
+                    }
                 }
-                self.pending_controller_attach = Some(PendingControllerAttach {
-                    conn_id,
-                    req,
-                    v2_reply,
-                    deadline: tokio::time::Instant::now() + Duration::from_millis(200),
-                });
-                return;
+                arbiter::ArbiterEffect::SendSignal { sig } => {
+                    let mapped = match sig {
+                        meshharbor_node_core::session::ProcessSignal::Int => Some(SignalKind::Int),
+                        meshharbor_node_core::session::ProcessSignal::Term => Some(SignalKind::Term),
+                        meshharbor_node_core::session::ProcessSignal::Hup => Some(SignalKind::Hup),
+                        meshharbor_node_core::session::ProcessSignal::Kill => Some(SignalKind::Kill),
+                        meshharbor_node_core::session::ProcessSignal::Quit => Some(SignalKind::Term),
+                        meshharbor_node_core::session::ProcessSignal::Winch => {
+                            let (cols, rows) = self.arbiter.current_dimensions();
+                            if let Some(handle) = &self.pty_handle {
+                                let _ = handle.resize(crate::pty::WinSize { cols, rows });
+                            }
+                            None
+                        }
+                    };
+                    if let (Some(kind), Some(tx)) = (mapped, &self.sig_tx) {
+                        let _ = tx.try_send(kind);
+                    }
+                }
+                arbiter::ArbiterEffect::KillProcess { force } => {
+                    // `I6`: Kill NEVER clears `in_flight_os_write` or `QuiescencePending`!
+                    self.terminate_child(if force { 0 } else { 1500 });
+                }
+                arbiter::ArbiterEffect::NotifyIncumbentRevoked { .. } => {
+                    if let Some((old_id, _, old_tx)) = self.active_attach.take() {
+                        let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(
+                            WireFrame::Notice(NoticeKind::Superseded),
+                        )));
+                        self.legacy_writer_lease = None;
+                        self.disconnect_conn(old_id);
+                    }
+                }
+                arbiter::ArbiterEffect::NotifyHandoffRequested { .. } => {}
+                arbiter::ArbiterEffect::QuiescencePromoted {
+                    lease,
+                    is_handoff_commit,
+                } => {
+                    self.handle_quiescence_promoted(lease, is_handoff_commit, now_ms);
+                }
             }
         }
-        self.handle_attach_inner(conn_id, req, v2_reply);
     }
 
-    fn complete_pending_controller_attach(&mut self) {
-        if let Some(pending) = self.pending_controller_attach.take() {
-            if self.conns.contains_key(&pending.conn_id) {
-                self.handle_attach_inner(pending.conn_id, pending.req, pending.v2_reply);
+    fn handle_quiescence_promoted(
+        &mut self,
+        lease: meshharbor_node_core::session::WriterLease,
+        is_handoff_commit: bool,
+        now_ms: u64,
+    ) {
+        self.push_session_event(SessionHostEventPush::QuiescencePromoted {
+            lease: lease.clone(),
+            is_handoff_commit,
+        });
+        if let Some(pending) = self.pending_session_control_quiesce.take() {
+            let outcome = if is_handoff_commit {
+                meshharbor_node_core::session::ControlOutcome::HandoffCommitted {
+                    lease: lease.clone(),
+                }
+            } else {
+                meshharbor_node_core::session::ControlOutcome::Granted {
+                    lease: lease.clone(),
+                }
+            };
+            let snapshot = pending
+                .include_snapshot
+                .then(|| self.capture_exact_snapshot());
+            let resp = SessionControlIpcResponse {
+                outcome,
+                snapshot,
+                host_incarnation: self.host_incarnation,
+            };
+            if let Ok(body) = serde_json::to_vec(&resp) {
+                self.send_raw_to_conn(pending.conn_id, IPC_SESSION_CONTROL_RESP, body);
             }
-        }
-    }
-
-    fn apply_stdin_ack(&mut self, conn_id: u64, c2s_gen: u64, upto: u64) {
-        if c2s_gen != self.c2s_gen {
+            self.emit_viewer_delta_event();
             return;
         }
-        let confirmed = self.c2s.confirm_written(upto);
-        self.written_offset = confirmed;
-        self.send_to_active(IpcFrame::Wire(WireFrame::Ack {
-            stream: STREAM_STDIN,
-            upto: self.written_offset,
-        }));
-        if !self.is_active_conn(conn_id) {
-            self.send_to_conn(
-                conn_id,
-                IpcFrame::Wire(WireFrame::Ack {
+        if let Some(pending) = self.pending_legacy_quiesce_attach.take() {
+            self.finish_legacy_attach_with_lease(pending, lease, now_ms);
+        }
+        self.emit_viewer_delta_event();
+    }
+
+    /// Elapsed `quiesce_wait_ms` on a session control request replies
+    /// `ControlOutcome::QuiescencePending` while LEAVING `self.arbiter.quiesce_state`
+    /// strictly `Pending` so replacement input stays fenced until the OS write resolves!
+    fn flush_expired_session_control_quiesce_wait(&mut self) {
+        let Some(pending) = self.pending_session_control_quiesce.take() else {
+            return;
+        };
+        let resp = SessionControlIpcResponse {
+            outcome: meshharbor_node_core::session::ControlOutcome::QuiescencePending {
+                writer_gen: pending.writer_gen,
+                binding_gen: pending.binding_gen,
+                blocked_since_ms: pending.blocked_since_ms,
+            },
+            snapshot: None,
+            host_incarnation: self.host_incarnation,
+        };
+        if let Ok(body) = serde_json::to_vec(&resp) {
+            self.send_raw_to_conn(pending.conn_id, IPC_SESSION_CONTROL_RESP, body);
+        }
+    }
+
+    /// Handle OS write progress/completion/error strictly through [`arbiter::SessionArbiter`].
+    fn apply_os_write_progress(
+        &mut self,
+        conn_id: u64,
+        is_session_input: bool,
+        _input_stream_id: uuid::Uuid,
+        bytes_written: usize,
+        finished: bool,
+        is_error: bool,
+        started_at: Instant,
+    ) {
+        let now_ms = now_unix_ms();
+        let report = if is_error {
+            self.arbiter.on_os_write_error(bytes_written, now_ms)
+        } else {
+            self.arbiter
+                .on_os_write_progress(bytes_written, finished, now_ms)
+        };
+
+        if let Some(ack) = report.ack {
+            let legacy_base = self
+                .legacy_writer_lease
+                .as_ref()
+                .filter(|(_, lease, _)| lease.input_stream_id == ack.input_stream_id)
+                .map(|(_, _, base)| *base)
+                .unwrap_or(0);
+            let legacy_written = legacy_base.saturating_add(ack.written_offset);
+            if !is_session_input {
+                self.written_offset = self.written_offset.max(legacy_written);
+            } else {
+                self.written_offset = ack.written_offset;
+            }
+            if is_session_input {
+                let pty_commit_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                let msg = if is_error {
+                    SessionInputIpcResponse::Failed {
+                        written_offset: ack.written_offset,
+                        detail: "pty os write failed".into(),
+                    }
+                } else {
+                    SessionInputIpcResponse::Ack { ack, pty_commit_ms }
+                };
+                if let Ok(body) = serde_json::to_vec(&msg) {
+                    self.send_raw_to_conn(conn_id, IPC_SESSION_INPUT_ACK, body);
+                }
+            } else {
+                self.send_to_active(IpcFrame::Wire(WireFrame::Ack {
                     stream: STREAM_STDIN,
                     upto: self.written_offset,
-                }),
-            );
-        }
-        if self.pending_controller_attach.is_some() {
-            if !self.has_unconfirmed_stdin() {
-                self.complete_pending_controller_attach();
+                }));
+                if !self.is_active_conn(conn_id) {
+                    self.send_to_conn(
+                        conn_id,
+                        IpcFrame::Wire(WireFrame::Ack {
+                            stream: STREAM_STDIN,
+                            upto: self.written_offset,
+                        }),
+                    );
+                }
             }
-        } else {
+        } else if is_session_input && is_error {
+            let msg = SessionInputIpcResponse::Failed {
+                written_offset: self.arbiter.active_written_offset(),
+                detail: "pty os write failed".into(),
+            };
+            if let Ok(body) = serde_json::to_vec(&msg) {
+                self.send_raw_to_conn(conn_id, IPC_SESSION_INPUT_ACK, body);
+            }
+        }
+
+        if let Some(promoted) = report.promoted {
+            self.execute_arbiter_effects(vec![promoted], now_ms);
+        }
+
+        if finished && !is_error && !self.arbiter.is_quiescence_pending() {
             self.drain_pending_stdin();
         }
     }
 
-    fn apply_stdin_write_failed(&mut self, conn_id: u64, c2s_gen: u64, written_upto: u64) {
-        if c2s_gen != self.c2s_gen {
+    fn handle_session_control_ipc(&mut self, conn_id: u64, req: SessionControlIpcRequest) {
+        let now_ms = now_unix_ms();
+        let quiesce_wait_ms = match &req.request.intent {
+            meshharbor_node_core::session::SessionControlIntent::Attach { quiesce_wait_ms }
+            | meshharbor_node_core::session::SessionControlIntent::Steal {
+                quiesce_wait_ms, ..
+            }
+            | meshharbor_node_core::session::SessionControlIntent::CommitReconnect {
+                quiesce_wait_ms,
+                ..
+            } => *quiesce_wait_ms,
+            _ => 0,
+        };
+        let is_watch = matches!(
+            req.request.intent,
+            meshharbor_node_core::session::SessionControlIntent::Watch
+        );
+        let caller = arbiter::CallerIdentity {
+            principal_id: req.principal_id,
+            device_label: req.device_label,
+        };
+        let (outcome, effects) = self.arbiter.handle_control(&req.request, caller, now_ms);
+        self.execute_arbiter_effects(effects, now_ms);
+
+        if is_watch
+            && matches!(
+                outcome,
+                meshharbor_node_core::session::ControlOutcome::ObserverAttached { .. }
+            )
+        {
+            let obs_id = uuid::Uuid::new_v4();
+            self.arbiter.register_observer(obs_id);
+            self.session_observers.insert(conn_id, obs_id);
+        }
+
+        if let meshharbor_node_core::session::ControlOutcome::QuiescencePending {
+            writer_gen,
+            binding_gen,
+            blocked_since_ms,
+        } = outcome
+            && quiesce_wait_ms > 0
+            && self.arbiter.has_in_flight_os_write()
+        {
+            if self.pending_session_control_quiesce.is_some() {
+                self.flush_expired_session_control_quiesce_wait();
+            }
+            self.pending_session_control_quiesce = Some(PendingSessionControlQuiesce {
+                conn_id,
+                include_snapshot: req.include_snapshot,
+                wait_deadline: Some(
+                    tokio::time::Instant::now() + Duration::from_millis(u64::from(quiesce_wait_ms)),
+                ),
+                writer_gen,
+                binding_gen,
+                blocked_since_ms,
+            });
             return;
         }
-        let committed = self.c2s.rollback_unwritten_after(written_upto);
-        self.written_offset = committed;
-        self.queued_offset = committed;
-        self.received_offset = committed;
-        self.send_to_conn(
-            conn_id,
-            IpcFrame::Wire(WireFrame::Ack {
-                stream: STREAM_STDIN,
-                upto: committed,
-            }),
-        );
-        if self.pending_controller_attach.is_some() {
-            self.complete_pending_controller_attach();
+
+        let snapshot = req
+            .include_snapshot
+            .then(|| self.capture_exact_snapshot());
+        let resp = SessionControlIpcResponse {
+            outcome,
+            snapshot,
+            host_incarnation: self.host_incarnation,
+        };
+        if let Ok(body) = serde_json::to_vec(&resp) {
+            self.send_raw_to_conn(conn_id, IPC_SESSION_CONTROL_RESP, body);
+        }
+        self.emit_viewer_delta_event();
+    }
+
+    fn handle_session_handoff_commit_ipc(
+        &mut self,
+        conn_id: u64,
+        req: SessionHandoffCommitIpcRequest,
+    ) {
+        let now_ms = now_unix_ms();
+        let recipient_caller = arbiter::CallerIdentity {
+            principal_id: req.recipient_principal_id.clone(),
+            device_label: req.recipient_device_label.clone(),
+        };
+        self.arbiter
+            .register_handoff_recipient(req.recipient_binding_id, recipient_caller.clone());
+
+        let handoff_req = meshharbor_node_core::session::SessionControlRequest {
+            protocol_revision: meshharbor_node_core::session::SESSION_PROTOCOL_REVISION,
+            request_id: uuid::Uuid::new_v4(),
+            issued_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms.saturating_add(60_000),
+            request_digest: [0u8; 32],
+            session: self.arbiter.session_key(),
+            intent: meshharbor_node_core::session::SessionControlIntent::Handoff {
+                expected_writer_gen: req.expected_writer_gen,
+                deadline_ms: req.deadline_ms,
+                recipient_binding_id: req.recipient_binding_id,
+            },
+        }
+        .with_computed_digest();
+        let (ho_outcome, ho_effects) =
+            self.arbiter
+                .handle_control(&handoff_req, recipient_caller, now_ms);
+        self.execute_arbiter_effects(ho_effects, now_ms);
+
+        let final_outcome = match ho_outcome {
+            meshharbor_node_core::session::ControlOutcome::HandoffPending {
+                handoff_id,
+                incumbent_writer_gen,
+                ..
+            } => match self
+                .arbiter
+                .acknowledge_handoff(handoff_id, incumbent_writer_gen, now_ms)
+            {
+                Some((ack_outcome, ack_effects)) => {
+                    self.execute_arbiter_effects(ack_effects, now_ms);
+                    // Revoke legacy active_attach if one was holding the previous generation.
+                    if let Some((old_id, _, old_tx)) = self.active_attach.take() {
+                        let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(
+                            WireFrame::Notice(NoticeKind::Superseded),
+                        )));
+                        self.legacy_writer_lease = None;
+                        self.disconnect_conn(old_id);
+                    }
+                    ack_outcome
+                }
+                None => meshharbor_node_core::session::ControlOutcome::HandoffTimedOut {
+                    writer_gen: incumbent_writer_gen,
+                },
+            },
+            other => other,
+        };
+
+        let resp = SessionControlIpcResponse {
+            outcome: final_outcome,
+            snapshot: None,
+            host_incarnation: self.host_incarnation,
+        };
+        if let Ok(body) = serde_json::to_vec(&resp) {
+            self.send_raw_to_conn(conn_id, IPC_SESSION_CONTROL_RESP, body);
+        }
+        self.emit_viewer_delta_event();
+    }
+
+    fn handle_session_input_ipc(
+        &mut self,
+        conn_id: u64,
+        frame: meshharbor_node_core::session::InputFrame,
+    ) {
+        let now_ms = now_unix_ms();
+        let started_at = Instant::now();
+        match self.arbiter.accept_input(&frame, now_ms) {
+            arbiter::InputAcceptOutcome::WriteFresh {
+                input_stream_id,
+                start_offset,
+                bytes,
+            } => {
+                if let Some(tx) = &self.stdin_tx
+                    && let Ok(permit) = tx.try_reserve()
+                {
+                    let upto = start_offset.saturating_add(bytes.len() as u64);
+                    self.queued_offset = upto;
+                    self.received_offset = self.received_offset.max(upto);
+                    permit.send(StdinOp::Data {
+                        conn_id,
+                        is_session_input: true,
+                        input_stream_id,
+                        base_offset: start_offset,
+                        upto,
+                        started_at,
+                        bytes: bytes.to_vec(),
+                    });
+                } else {
+                    // Roll back in-flight state via OS write error (0 bytes written) so arbiter stays consistent!
+                    let report = self.arbiter.on_os_write_error(0, now_ms);
+                    if let Some(promoted) = report.promoted {
+                        self.execute_arbiter_effects(vec![promoted], now_ms);
+                    }
+                    let resp = SessionInputIpcResponse::Failed {
+                        written_offset: self.arbiter.written_offset_for(input_stream_id),
+                        detail: "pty stdin writer unavailable or saturated".into(),
+                    };
+                    if let Ok(body) = serde_json::to_vec(&resp) {
+                        self.send_raw_to_conn(conn_id, IPC_SESSION_INPUT_ACK, body);
+                    }
+                }
+            }
+            arbiter::InputAcceptOutcome::AlreadyAcked(ack) => {
+                let resp = SessionInputIpcResponse::Ack {
+                    ack,
+                    pty_commit_ms: 0.0,
+                };
+                if let Ok(body) = serde_json::to_vec(&resp) {
+                    self.send_raw_to_conn(conn_id, IPC_SESSION_INPUT_ACK, body);
+                }
+            }
+            arbiter::InputAcceptOutcome::RejectedQuiescencePending {
+                writer_gen,
+                binding_gen,
+                blocked_since_ms,
+            } => {
+                let resp = SessionInputIpcResponse::QuiescencePending {
+                    writer_gen,
+                    binding_gen,
+                    blocked_since_ms,
+                };
+                if let Ok(body) = serde_json::to_vec(&resp) {
+                    self.send_raw_to_conn(conn_id, IPC_SESSION_INPUT_ACK, body);
+                }
+            }
+            arbiter::InputAcceptOutcome::RejectedFenced => {
+                if let Ok(body) = serde_json::to_vec(&SessionInputIpcResponse::Fenced) {
+                    self.send_raw_to_conn(conn_id, IPC_SESSION_INPUT_ACK, body);
+                }
+            }
+            arbiter::InputAcceptOutcome::RejectedWriteInFlight { written_offset } => {
+                let resp = SessionInputIpcResponse::WriteInFlight { written_offset };
+                if let Ok(body) = serde_json::to_vec(&resp) {
+                    self.send_raw_to_conn(conn_id, IPC_SESSION_INPUT_ACK, body);
+                }
+            }
+            arbiter::InputAcceptOutcome::RejectedOutOfOrderGap {
+                expected_offset,
+                got_offset,
+            } => {
+                let resp = SessionInputIpcResponse::OutOfOrderGap {
+                    expected_offset,
+                    got_offset,
+                };
+                if let Ok(body) = serde_json::to_vec(&resp) {
+                    self.send_raw_to_conn(conn_id, IPC_SESSION_INPUT_ACK, body);
+                }
+            }
+        }
+    }
+
+    fn handle_session_subscribe_events(&mut self, conn_id: u64, sub: SessionSubscribeEventsRequest) {
+        let include_dir = sub.include_directory_events;
+        let include_snap = sub.include_snapshot;
+        self.session_event_subs.insert(conn_id, sub);
+
+        if include_dir {
+            while let Some(blk) = self.completed_command_blocks.pop_front() {
+                if let Ok(body) =
+                    serde_json::to_vec(&SessionHostEventPush::CommandBlockCompleted(blk))
+                {
+                    self.send_raw_to_conn(conn_id, IPC_SESSION_EVENT_PUSH, body);
+                }
+            }
+        }
+        if include_snap {
+            let snap = self.capture_exact_snapshot();
+            if let Ok(body) = serde_json::to_vec(&SessionHostEventPush::SnapshotReady(snap)) {
+                self.send_raw_to_conn(conn_id, IPC_SESSION_EVENT_PUSH, body);
+            }
         }
     }
 
@@ -1712,44 +2527,286 @@ impl HostCore {
             }
         };
 
+        let now_ms = now_unix_ms();
         let is_watcher = matches!(action, CandidateAction::AttachedWatcher { .. });
-        let effective_epoch = if is_watcher {
-            self.fence.current_epoch().value()
-        } else {
-            let Ok(promoted) = self.fence.promote_candidate(req.candidate_id) else {
-                self.disconnect_conn(conn_id);
-                return;
-            };
-            // Preempt any prior active attachment cleanly:
-            // - `SameOwnerStaged` (make-before-break candidate dial from the SAME
-            //   client): hand over quietly WITHOUT sending `NoticeKind::Superseded`
-            //   (prevents self-supersession!).
-            // - `TakeoverStaged`: explicitly notify the old controller with `Superseded`!
-            if let Some((old_id, _old_cand, old_tx)) = self.active_attach.take()
-                && old_id != conn_id
-            {
-                if matches!(action, CandidateAction::TakeoverStaged { .. }) {
-                    let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(
-                        WireFrame::Notice(NoticeKind::Superseded),
-                    )));
-                } else {
-                    self.disconnect_conn(old_id);
-                }
-            }
-            promoted.value()
+        let caller = arbiter::CallerIdentity {
+            principal_id: self.descriptor.principal.clone(),
+            device_label: None,
         };
 
-        // Flush any buffered flood coalescer bytes into the live stream before snapshot/replay.
-        let _ = self.flood_coalescer.force_flush();
+        if is_watcher {
+            let _ = self.arbiter_dispatch_internal(
+                meshharbor_node_core::session::SessionControlIntent::Watch,
+                caller,
+                now_ms,
+            );
+            let effective_epoch = self.fence.current_epoch().value();
+            self.finish_legacy_watcher_attach(conn_id, req, v2_reply, effective_epoch, tx);
+            self.emit_viewer_delta_event();
+            return;
+        }
 
+        let Ok(promoted) = self.fence.promote_candidate(req.candidate_id) else {
+            self.disconnect_conn(conn_id);
+            return;
+        };
+        let effective_epoch = promoted.value();
+
+        // Preempt prior legacy connection cleanly BEFORE arbitrating ownership.
+        let is_same_owner = matches!(action, CandidateAction::SameOwnerStaged { .. });
+        if let Some((old_id, _old_cand, old_tx)) = self.active_attach.take()
+            && old_id != conn_id
+        {
+            if matches!(action, CandidateAction::TakeoverStaged { .. }) {
+                let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(
+                    WireFrame::Notice(NoticeKind::Superseded),
+                )));
+            } else {
+                self.disconnect_conn(old_id);
+            }
+        }
+        self.pending_stdin.clear();
+
+        // Route ownership transfer strictly through `SessionArbiter` (`P1 #1`, `I1..I6`):
+        // - `SameOwnerStaged` -> `PrepareReconnect` + `CommitReconnect`
+        // - `TakeoverStaged` (or occupied seat) -> `Steal`
+        // - Vacant seat -> `Attach`
+        let arbiter_outcome = if is_same_owner
+            && let Some((_, ref prev_lease, _)) = self.legacy_writer_lease.clone()
+        {
+            match self.arbiter_dispatch_internal(
+                meshharbor_node_core::session::SessionControlIntent::PrepareReconnect {
+                    expected_writer_gen: prev_lease.writer_gen,
+                    current_binding_gen: prev_lease.binding_gen,
+                    current_binding_id: prev_lease.binding_id,
+                },
+                caller.clone(),
+                now_ms,
+            ) {
+                meshharbor_node_core::session::ControlOutcome::PreparedReconnect {
+                    writer_gen,
+                    prepared_binding_id,
+                    ..
+                } => self.arbiter_dispatch_internal(
+                    meshharbor_node_core::session::SessionControlIntent::CommitReconnect {
+                        expected_writer_gen: writer_gen,
+                        prepared_binding_id,
+                        quiesce_wait_ms: 500,
+                    },
+                    caller,
+                    now_ms,
+                ),
+                _ => self.arbiter_dispatch_internal(
+                    meshharbor_node_core::session::SessionControlIntent::Steal {
+                        expected_writer_gen: None,
+                        quiesce_wait_ms: 500,
+                    },
+                    caller,
+                    now_ms,
+                ),
+            }
+        } else if matches!(action, CandidateAction::TakeoverStaged { .. })
+            || self.arbiter.active_writer().is_some()
+            || self.arbiter.is_quiescence_pending()
+        {
+            if req.role == AttachRole::Controller && !is_same_owner {
+                self.arbiter_dispatch_internal(
+                    meshharbor_node_core::session::SessionControlIntent::Attach {
+                        quiesce_wait_ms: 500,
+                    },
+                    caller,
+                    now_ms,
+                )
+            } else {
+                self.arbiter_dispatch_internal(
+                    meshharbor_node_core::session::SessionControlIntent::Steal {
+                        expected_writer_gen: None,
+                        quiesce_wait_ms: 500,
+                    },
+                    caller,
+                    now_ms,
+                )
+            }
+        } else {
+            self.arbiter_dispatch_internal(
+                meshharbor_node_core::session::SessionControlIntent::Attach {
+                    quiesce_wait_ms: 500,
+                },
+                caller,
+                now_ms,
+            )
+        };
+
+        match arbiter_outcome {
+            meshharbor_node_core::session::ControlOutcome::Granted { lease }
+            | meshharbor_node_core::session::ControlOutcome::HandoffCommitted { lease } => {
+                let pending = PendingLegacyQuiesceAttach {
+                    conn_id,
+                    req,
+                    v2_reply,
+                    auth,
+                    effective_epoch,
+                };
+                self.finish_legacy_attach_with_lease(pending, lease, now_ms);
+                self.emit_viewer_delta_event();
+            }
+            meshharbor_node_core::session::ControlOutcome::QuiescencePending { .. } => {
+                // `I6` Universal Quiescence Barrier: an OS write is STILL in flight!
+                // Park replacement attach WITHOUT any 200ms rollback override — ownership
+                // stays `QuiescencePending` fencing replacement input until the OS writer
+                // actually resolves (`apply_os_write_progress`)!
+                self.legacy_writer_lease = None;
+                self.pending_legacy_quiesce_attach = Some(PendingLegacyQuiesceAttach {
+                    conn_id,
+                    req,
+                    v2_reply,
+                    auth,
+                    effective_epoch,
+                });
+            }
+            meshharbor_node_core::session::ControlOutcome::WriterOccupied { .. } => {
+                let _ = tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Refused(
+                    RefuseReason::Busy {
+                        detail: "session already has an active writer; use --takeover or --watch"
+                            .into(),
+                    },
+                ))));
+                self.fence.release_owner(req.candidate_id);
+                self.disconnect_conn(conn_id);
+            }
+            other => {
+                let _ = tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Refused(
+                    RefuseReason::Policy {
+                        detail: format!("session arbiter refused attach: {other:?}"),
+                    },
+                ))));
+                self.fence.release_owner(req.candidate_id);
+                self.disconnect_conn(conn_id);
+            }
+        }
+    }
+
+    fn finish_legacy_watcher_attach(
+        &mut self,
+        conn_id: u64,
+        req: AttachStartV2,
+        v2_reply: bool,
+        effective_epoch: u64,
+        tx: mpsc::Sender<OutboundIpc>,
+    ) {
+        let _ = self.flood_coalescer.force_flush();
         let offline_secs = self
             .detached_since
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
-        if !is_watcher {
-            self.detached_since = None;
-            self.orphan_since = None;
+        let can_replay = self.ring.can_replay_from(req.last_rx);
+        let gap_bytes = self.ring.gap_from(req.last_rx);
+        let max_snap_bytes = meshharbor_node_core::pty_resume::MAX_FRAME_BYTES.saturating_sub(1024);
+        let (replay_kind, snapshot_payload) = if can_replay {
+            (ReplayKind::Bytes, None)
+        } else if req.snapshot_allowed {
+            let exact_snap = self.capture_exact_snapshot();
+            let safe_bytes = suppress_osc52_in_replay(exact_snap.state.as_ref());
+            if safe_bytes.len() <= max_snap_bytes {
+                (ReplayKind::Snapshot, Some((exact_snap, safe_bytes)))
+            } else if self.vt.is_healthy()
+                && let Some(fallback) = self.vt.snapshot(gap_bytes, offline_secs)
+                && fallback.len() <= max_snap_bytes
+            {
+                (ReplayKind::Snapshot, Some((exact_snap, fallback)))
+            } else {
+                (ReplayKind::Bytes, None)
+            }
+        } else {
+            (ReplayKind::Bytes, None)
+        };
+        let replay_base_seq = if let Some((ref snap, _)) = snapshot_payload {
+            snap.at_offset
+        } else {
+            req.last_rx.max(self.ring.base_offset())
+        };
+        let c2s_acked = self.written_offset;
+        let attached_send_ok = if v2_reply {
+            let v2_msg = AttachedV2Host {
+                server_proof: req.server_proof,
+                replay: replay_kind,
+                replay_base_seq,
+                s2c_head: self.ring.head_offset(),
+                gap_bytes,
+                c2s_acked,
+                epoch: effective_epoch,
+                role: req.role,
+            };
+            serde_json::to_vec(&v2_msg)
+                .ok()
+                .is_some_and(|body| tx.try_send(OutboundIpc::Raw(IPC_V2_ATTACHED, body)).is_ok())
+        } else {
+            let attached =
+                WireFrame::Attached(meshharbor_node_core::pty_resume::frame::AttachedFrame {
+                    server_proof: req.server_proof,
+                    replay: replay_kind,
+                    gap_bytes,
+                    c2s_acked,
+                });
+            tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(attached)))
+                .is_ok()
+        };
+        if !attached_send_ok {
+            self.disconnect_conn(conn_id);
+            return;
         }
+        if !self.send_attach_replay_frames(&tx, &req, snapshot_payload) {
+            self.disconnect_conn(conn_id);
+            return;
+        }
+        if let Some(status) = &self.exit_status
+            && tx
+                .try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Exited(
+                    status.clone(),
+                ))))
+                .is_err()
+        {
+            self.disconnect_conn(conn_id);
+            return;
+        }
+        self.watchers.insert(conn_id, tx);
+        self.meta_revision = self.meta_revision.saturating_add(1);
+    }
+
+    fn finish_legacy_attach_with_lease(
+        &mut self,
+        pending: PendingLegacyQuiesceAttach,
+        lease: meshharbor_node_core::session::WriterLease,
+        now_ms: u64,
+    ) {
+        let conn_id = pending.conn_id;
+        let req = pending.req;
+        let v2_reply = pending.v2_reply;
+        let auth = pending.auth;
+        let effective_epoch = pending.effective_epoch;
+        let Some(tx) = self.conn_tx(conn_id) else {
+            let _ = self.arbiter_dispatch_internal(
+                meshharbor_node_core::session::SessionControlIntent::Detach {
+                    writer_gen: lease.writer_gen,
+                    binding_gen: lease.binding_gen,
+                    binding_id: lease.binding_id,
+                },
+                arbiter::CallerIdentity {
+                    principal_id: self.descriptor.principal.clone(),
+                    device_label: None,
+                },
+                now_ms,
+            );
+            return;
+        };
+
+        let _ = self.flood_coalescer.force_flush();
+        let offline_secs = self
+            .detached_since
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        self.detached_since = None;
+        self.orphan_since = None;
 
         let (cols, rows) = clamp_dims(req.cols, req.rows);
         let can_replay = self.ring.can_replay_from(req.last_rx);
@@ -1779,20 +2836,20 @@ impl HostCore {
         } else {
             req.last_rx.max(self.ring.base_offset())
         };
-        // On controller switch / takeover, clear unsubmitted spillover from the
-        // previous controller and align dedup `in_flight_end` strictly to the
-        // exact committed `written_offset` BEFORE publishing `c2s_acked` so the
-        // new controller's first command (e.g. `echo\n`) can NEVER be sliced!
-        if !is_watcher {
-            self.pending_stdin.clear();
-            if self.c2s.in_flight_end() > self.c2s.written_offset() {
-                self.c2s.rollback_unwritten();
-                self.queued_offset = self.c2s.written_offset();
-                self.received_offset = self.c2s.written_offset();
-                self.c2s_gen = self.c2s_gen.wrapping_add(1);
-            }
-        }
-        let c2s_acked = self.c2s.written_offset();
+
+        // Reconcile the legacy monotonic byte stream cursor to exact OS-committed `written_offset`:
+        // `SessionArbiter` assigns a fresh `input_stream_id` per `writer_gen` (starting at offset 0),
+        // while keeping `legacy_stream_base = self.written_offset` preserves exact cumulative
+        // `c2s_acked` continuity for legacy clients!
+        let arbiter_stream_written = self.arbiter.written_offset_for(lease.input_stream_id);
+        let legacy_stream_base = if arbiter_stream_written == 0 {
+            self.written_offset
+        } else {
+            self.written_offset.saturating_sub(arbiter_stream_written)
+        };
+        self.queued_offset = self.written_offset;
+        self.received_offset = self.written_offset;
+        let c2s_acked = self.written_offset;
 
         let attached_send_ok = if v2_reply {
             let v2_msg = AttachedV2Host {
@@ -1821,51 +2878,96 @@ impl HostCore {
         };
         if !attached_send_ok {
             self.disconnect_conn(conn_id);
-            if !is_watcher {
-                self.fence.release_owner(req.candidate_id);
-                self.enter_detached_state();
-            }
+            self.fence.release_owner(req.candidate_id);
+            self.enter_detached_state();
             return;
         }
 
+        let snap_alt = snapshot_payload
+            .as_ref()
+            .map(|(s, _)| s.terminal_profile.active_is_alternate)
+            .unwrap_or(false);
+        if !self.send_attach_replay_frames(&tx, &req, snapshot_payload) {
+            self.disconnect_conn(conn_id);
+            self.fence.release_owner(req.candidate_id);
+            self.enter_detached_state();
+            return;
+        }
+        if snap_alt && let Some(handle) = &self.pty_handle {
+            let tweak = if cols > 2 { cols - 1 } else { cols + 1 };
+            let _ = handle.resize(crate::pty::WinSize { cols: tweak, rows });
+        }
+
+        // Route controller geometry change through `SessionArbiter::Resize` (`P1 #1`, `P1 #6`)!
+        let xp = if req.xpixel > 0 { req.xpixel } else { auth.xpixel };
+        let yp = if req.ypixel > 0 { req.ypixel } else { auth.ypixel };
+        self.legacy_resize_seq = self.legacy_resize_seq.saturating_add(1);
+        let _ = self.arbiter_dispatch_internal(
+            meshharbor_node_core::session::SessionControlIntent::Resize {
+                writer_gen: lease.writer_gen,
+                binding_gen: lease.binding_gen,
+                binding_id: lease.binding_id,
+                resize_seq: self.legacy_resize_seq,
+                cols,
+                rows,
+            },
+            arbiter::CallerIdentity {
+                principal_id: self.descriptor.principal.clone(),
+                device_label: None,
+            },
+            now_ms,
+        );
+        if (xp > 0 || yp > 0)
+            && let Some(handle) = &self.pty_handle
+        {
+            let _ = handle.resize_with_pixels(crate::pty::WinSize { cols, rows }, xp, yp);
+        }
+
+        if let Some(status) = &self.exit_status
+            && tx
+                .try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Exited(
+                    status.clone(),
+                ))))
+                .is_err()
+        {
+            self.disconnect_conn(conn_id);
+            self.fence.release_owner(req.candidate_id);
+            self.enter_detached_state();
+            return;
+        }
+
+        self.active_attach = Some((conn_id, req.candidate_id, tx));
+        self.legacy_writer_lease = Some((conn_id, lease, legacy_stream_base));
+        self.meta_revision = self.meta_revision.saturating_add(1);
+    }
+
+    fn send_attach_replay_frames(
+        &self,
+        tx: &mpsc::Sender<OutboundIpc>,
+        req: &AttachStartV2,
+        snapshot_payload: Option<(meshharbor_node_core::session::SnapshotFrame, Vec<u8>)>,
+    ) -> bool {
         match snapshot_payload {
             Some((exact_snap, bytes)) => {
                 let alt = exact_snap.terminal_profile.active_is_alternate;
-                if tx
-                    .try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Snapshot {
-                        at_seq: exact_snap.at_offset,
-                        alt_screen: alt,
-                        cols: exact_snap.cols,
-                        rows: exact_snap.rows,
-                        bytes,
-                    })))
-                    .is_err()
-                {
-                    self.disconnect_conn(conn_id);
-                    if !is_watcher {
-                        self.fence.release_owner(req.candidate_id);
-                        self.enter_detached_state();
-                    }
-                    return;
-                }
-                // Force SIGWINCH redraw in alternate-screen TUI apps (controller only).
-                if !is_watcher && alt && let Some(handle) = &self.pty_handle {
-                    let tweak = if cols > 2 { cols - 1 } else { cols + 1 };
-                    let _ = handle.resize(crate::pty::WinSize { cols: tweak, rows });
-                }
+                tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Snapshot {
+                    at_seq: exact_snap.at_offset,
+                    alt_screen: alt,
+                    cols: exact_snap.cols,
+                    rows: exact_snap.rows,
+                    bytes,
+                })))
+                .is_ok()
             }
             None => {
                 let start = req.last_rx.max(self.ring.base_offset());
                 if let Some(missed) = self.ring.read_from(start) {
-                    // Suppress historical OSC 52 clipboard side effects during replay.
                     let is_replaying_history = start < self.ring.head_offset();
                     let replay_bytes = if is_replaying_history {
                         suppress_osc52_in_replay(&missed)
                     } else {
                         missed
                     };
-                    // Advance seq using the original ring length so client cursor aligns
-                    // accurately with `self.ring.head_offset()` even when OSC 52 was stripped!
                     let total_orig_end = self.ring.head_offset();
                     let mut seq = start;
                     let total_chunks = replay_bytes.chunks(MAX_DATA_CHUNK).len();
@@ -1885,51 +2987,153 @@ impl HostCore {
                             })))
                             .is_err()
                         {
-                            self.disconnect_conn(conn_id);
-                            if !is_watcher {
-                                self.fence.release_owner(req.candidate_id);
-                                self.enter_detached_state();
-                            }
-                            return;
+                            return false;
                         }
                         seq = send_seq.saturating_add(chunk.len() as u64);
                     }
                 }
+                true
             }
         }
+    }
 
-        // Apply controller's current geometry (watchers NEVER resize the PTY!).
-        if !is_watcher {
-            let xp = if req.xpixel > 0 { req.xpixel } else { auth.xpixel };
-            let yp = if req.ypixel > 0 { req.ypixel } else { auth.ypixel };
-            self.vt.resize(cols, rows);
-            self.profile_vt.resize(cols, rows, 0);
-            if let Some(handle) = &self.pty_handle {
-                let _ = handle.resize_with_pixels(crate::pty::WinSize { cols, rows }, xp, yp);
-            }
-        }
-
-        if let Some(status) = &self.exit_status
-            && tx
-                .try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Exited(
-                    status.clone(),
-                ))))
-                .is_err()
-        {
-            self.disconnect_conn(conn_id);
-            if !is_watcher {
-                self.fence.release_owner(req.candidate_id);
-                self.enter_detached_state();
-            }
+    fn submit_legacy_stdin_via_arbiter(&mut self, conn_id: u64, seq: u64, bytes: &[u8]) {
+        if self.stdin_eof || self.arbiter.is_quiescence_pending() {
+            self.send_to_conn(
+                conn_id,
+                IpcFrame::Wire(WireFrame::Ack {
+                    stream: STREAM_STDIN,
+                    upto: self.written_offset,
+                }),
+            );
             return;
         }
-
-        if is_watcher {
-            self.watchers.insert(conn_id, tx);
-        } else {
-            self.active_attach = Some((conn_id, req.candidate_id, tx));
+        let Some((lease_conn, lease, base)) = self.legacy_writer_lease.clone() else {
+            self.send_to_conn(
+                conn_id,
+                IpcFrame::Wire(WireFrame::Ack {
+                    stream: STREAM_STDIN,
+                    upto: self.written_offset,
+                }),
+            );
+            return;
+        };
+        if lease_conn != conn_id {
+            return;
         }
-        self.meta_revision = self.meta_revision.saturating_add(1);
+        if bytes.is_empty() {
+            self.send_to_conn(
+                conn_id,
+                IpcFrame::Wire(WireFrame::Ack {
+                    stream: STREAM_STDIN,
+                    upto: self.written_offset,
+                }),
+            );
+            return;
+        }
+        let end_seq = seq.saturating_add(bytes.len() as u64);
+        if end_seq <= base {
+            self.send_to_conn(
+                conn_id,
+                IpcFrame::Wire(WireFrame::Ack {
+                    stream: STREAM_STDIN,
+                    upto: self.written_offset,
+                }),
+            );
+            return;
+        }
+        let (rel_off, rel_slice): (u64, &[u8]) = if seq < base {
+            let skip = (base - seq) as usize;
+            (0, &bytes[skip..])
+        } else {
+            (seq - base, bytes)
+        };
+
+        let frame = meshharbor_node_core::session::InputFrame {
+            session: self.arbiter.session_key(),
+            writer_gen: lease.writer_gen,
+            binding_gen: lease.binding_gen,
+            binding_id: lease.binding_id,
+            input_stream_id: lease.input_stream_id,
+            offset: rel_off,
+            bytes: bytes::Bytes::copy_from_slice(rel_slice),
+        };
+        let now_ms = now_unix_ms();
+        match self.arbiter.accept_input(&frame, now_ms) {
+            arbiter::InputAcceptOutcome::WriteFresh {
+                input_stream_id,
+                start_offset,
+                bytes: fresh,
+            } => {
+                if let Some(tx) = &self.stdin_tx
+                    && let Ok(permit) = tx.try_reserve()
+                {
+                    let upto = base
+                        .saturating_add(start_offset)
+                        .saturating_add(fresh.len() as u64);
+                    self.queued_offset = self.queued_offset.max(upto);
+                    self.received_offset = self.received_offset.max(upto);
+                    permit.send(StdinOp::Data {
+                        conn_id,
+                        is_session_input: false,
+                        input_stream_id,
+                        base_offset: base.saturating_add(start_offset),
+                        upto,
+                        started_at: Instant::now(),
+                        bytes: fresh.to_vec(),
+                    });
+                } else {
+                    let report = self.arbiter.on_os_write_error(0, now_ms);
+                    if let Some(promoted) = report.promoted {
+                        self.execute_arbiter_effects(vec![promoted], now_ms);
+                    }
+                    if self.pending_stdin.len() < 256 {
+                        self.pending_stdin.push_back((conn_id, seq, bytes.to_vec()));
+                    } else {
+                        self.send_to_conn(
+                            conn_id,
+                            IpcFrame::Wire(WireFrame::Ack {
+                                stream: STREAM_STDIN,
+                                upto: self.written_offset,
+                            }),
+                        );
+                    }
+                }
+            }
+            arbiter::InputAcceptOutcome::AlreadyAcked(_) => {
+                self.send_to_conn(
+                    conn_id,
+                    IpcFrame::Wire(WireFrame::Ack {
+                        stream: STREAM_STDIN,
+                        upto: self.written_offset,
+                    }),
+                );
+            }
+            arbiter::InputAcceptOutcome::RejectedWriteInFlight { .. } => {
+                if self.pending_stdin.len() < 256 {
+                    self.pending_stdin.push_back((conn_id, seq, bytes.to_vec()));
+                } else {
+                    self.send_to_conn(
+                        conn_id,
+                        IpcFrame::Wire(WireFrame::Ack {
+                            stream: STREAM_STDIN,
+                            upto: self.written_offset,
+                        }),
+                    );
+                }
+            }
+            arbiter::InputAcceptOutcome::RejectedQuiescencePending { .. }
+            | arbiter::InputAcceptOutcome::RejectedFenced
+            | arbiter::InputAcceptOutcome::RejectedOutOfOrderGap { .. } => {
+                self.send_to_conn(
+                    conn_id,
+                    IpcFrame::Wire(WireFrame::Ack {
+                        stream: STREAM_STDIN,
+                        upto: self.written_offset,
+                    }),
+                );
+            }
+        }
     }
 
     fn handle_wire(&mut self, conn_id: u64, wf: WireFrame) -> bool {
@@ -1945,7 +3149,7 @@ impl HostCore {
                 st.ypixel = a.ypixel;
             }
             WireFrame::Data { stream, seq, bytes } if stream == STREAM_STDIN && is_active => {
-                if self.stdin_eof || self.pending_controller_attach.is_some() {
+                if self.stdin_tx.is_none() {
                     self.send_to_conn(
                         conn_id,
                         IpcFrame::Wire(WireFrame::Ack {
@@ -1953,53 +3157,11 @@ impl HostCore {
                             upto: self.written_offset,
                         }),
                     );
-                } else if self.stdin_tx.is_some() {
+                } else if self.pending_stdin.is_empty() {
+                    self.submit_legacy_stdin_via_arbiter(conn_id, seq, &bytes);
+                } else if self.pending_stdin.len() < 256 {
+                    self.pending_stdin.push_back((conn_id, seq, bytes));
                     self.drain_pending_stdin();
-                    if self.pending_stdin.is_empty()
-                        && let Some(tx) = &self.stdin_tx
-                        && let Ok(permit) = tx.try_reserve()
-                    {
-                        let (fresh_slice, upto) = self.c2s.queue_fresh(seq, &bytes);
-                        let fresh = fresh_slice.to_vec();
-                        self.queued_offset = upto;
-                        self.received_offset = self.received_offset.max(upto);
-                        if fresh.is_empty() {
-                            drop(permit);
-                            self.send_to_conn(
-                                conn_id,
-                                IpcFrame::Wire(WireFrame::Ack {
-                                    stream: STREAM_STDIN,
-                                    upto: self.c2s.written_offset(),
-                                }),
-                            );
-                        } else {
-                            let base_offset = upto.saturating_sub(fresh.len() as u64);
-                            permit.send(StdinOp::Data {
-                                conn_id,
-                                c2s_gen: self.c2s_gen,
-                                base_offset,
-                                upto,
-                                bytes: fresh,
-                            });
-                        }
-                    } else if self.pending_stdin.len() < 256 {
-                        if seq <= self.received_offset {
-                            self.received_offset =
-                                self.received_offset.max(seq.saturating_add(bytes.len() as u64));
-                        }
-                        self.pending_stdin.push_back((conn_id, seq, bytes));
-                        self.drain_pending_stdin();
-                    } else {
-                        // Overflow past bounded spillover: do NOT advance dedup
-                        // or written_offset past the rejected chunk.
-                        self.send_to_conn(
-                            conn_id,
-                            IpcFrame::Wire(WireFrame::Ack {
-                                stream: STREAM_STDIN,
-                                upto: self.written_offset,
-                            }),
-                        );
-                    }
                 } else {
                     self.send_to_conn(
                         conn_id,
@@ -2023,11 +3185,23 @@ impl HostCore {
                 }
             }
             WireFrame::Resize { cols, rows } if is_active => {
-                let (cols, rows) = clamp_dims(cols, rows);
-                self.vt.resize(cols, rows);
-                self.profile_vt.resize(cols, rows, 0);
-                if let Some(handle) = &self.pty_handle {
-                    let _ = handle.resize(crate::pty::WinSize { cols, rows });
+                if let Some((_, lease, _)) = self.legacy_writer_lease.clone() {
+                    self.legacy_resize_seq = self.legacy_resize_seq.saturating_add(1);
+                    let _ = self.arbiter_dispatch_internal(
+                        meshharbor_node_core::session::SessionControlIntent::Resize {
+                            writer_gen: lease.writer_gen,
+                            binding_gen: lease.binding_gen,
+                            binding_id: lease.binding_id,
+                            resize_seq: self.legacy_resize_seq,
+                            cols,
+                            rows,
+                        },
+                        arbiter::CallerIdentity {
+                            principal_id: self.descriptor.principal.clone(),
+                            device_label: None,
+                        },
+                        now_unix_ms(),
+                    );
                 }
             }
             WireFrame::ResizePx {
@@ -2036,21 +3210,48 @@ impl HostCore {
                 xpixel,
                 ypixel,
             } if is_active => {
-                let (cols, rows) = clamp_dims(cols, rows);
-                self.vt.resize(cols, rows);
-                self.profile_vt.resize(cols, rows, 0);
-                if let Some(handle) = &self.pty_handle {
-                    let _ = handle.resize_with_pixels(
-                        crate::pty::WinSize { cols, rows },
-                        xpixel,
-                        ypixel,
+                if let Some((_, lease, _)) = self.legacy_writer_lease.clone() {
+                    self.legacy_resize_seq = self.legacy_resize_seq.saturating_add(1);
+                    let _ = self.arbiter_dispatch_internal(
+                        meshharbor_node_core::session::SessionControlIntent::Resize {
+                            writer_gen: lease.writer_gen,
+                            binding_gen: lease.binding_gen,
+                            binding_id: lease.binding_id,
+                            resize_seq: self.legacy_resize_seq,
+                            cols,
+                            rows,
+                        },
+                        arbiter::CallerIdentity {
+                            principal_id: self.descriptor.principal.clone(),
+                            device_label: None,
+                        },
+                        now_unix_ms(),
                     );
+                    if let Some(handle) = &self.pty_handle {
+                        let (cols, rows) = clamp_dims(cols, rows);
+                        let _ = handle.resize_with_pixels(
+                            crate::pty::WinSize { cols, rows },
+                            xpixel,
+                            ypixel,
+                        );
+                    }
                 }
             }
             WireFrame::Signal { signal } if is_active => {
-                if let Some(tx) = &self.sig_tx {
-                    let _ = tx.try_send(signal);
-                }
+                let sig = match signal {
+                    SignalKind::Int => meshharbor_node_core::session::ProcessSignal::Int,
+                    SignalKind::Term => meshharbor_node_core::session::ProcessSignal::Term,
+                    SignalKind::Hup => meshharbor_node_core::session::ProcessSignal::Hup,
+                    SignalKind::Kill => meshharbor_node_core::session::ProcessSignal::Kill,
+                };
+                let _ = self.arbiter_dispatch_internal(
+                    meshharbor_node_core::session::SessionControlIntent::Signal { sig },
+                    arbiter::CallerIdentity {
+                        principal_id: self.descriptor.principal.clone(),
+                        device_label: None,
+                    },
+                    now_unix_ms(),
+                );
             }
             WireFrame::Eof { stream } if stream == STREAM_STDIN && is_active => {
                 self.stdin_eof = true;
@@ -2063,8 +3264,23 @@ impl HostCore {
                 if let Some((_, cand, _)) = self.active_attach.take() {
                     self.fence.release_owner(cand);
                 }
+                if let Some((_, lease, _)) = self.legacy_writer_lease.take() {
+                    let _ = self.arbiter_dispatch_internal(
+                        meshharbor_node_core::session::SessionControlIntent::Detach {
+                            writer_gen: lease.writer_gen,
+                            binding_gen: lease.binding_gen,
+                            binding_id: lease.binding_id,
+                        },
+                        arbiter::CallerIdentity {
+                            principal_id: self.descriptor.principal.clone(),
+                            device_label: None,
+                        },
+                        now_unix_ms(),
+                    );
+                }
                 self.enter_detached_state();
                 self.meta_revision = self.meta_revision.saturating_add(1);
+                self.emit_viewer_delta_event();
             }
             WireFrame::Terminate if is_active => {
                 if let Some(status) = self.exit_status.clone() {
@@ -2074,7 +3290,14 @@ impl HostCore {
                 }
                 self.terminating_for_client = true;
                 self.terminating_deadline = Some(Instant::now() + Duration::from_secs(2));
-                self.terminate_child(1500);
+                let _ = self.arbiter_dispatch_internal(
+                    meshharbor_node_core::session::SessionControlIntent::Kill { force: false },
+                    arbiter::CallerIdentity {
+                        principal_id: self.descriptor.principal.clone(),
+                        device_label: None,
+                    },
+                    now_unix_ms(),
+                );
             }
             _ => {}
         }
@@ -2082,39 +3305,11 @@ impl HostCore {
     }
 
     fn drain_pending_stdin(&mut self) {
-        while let Some((conn_id, seq, bytes)) = self.pending_stdin.front() {
-            let Some(tx) = &self.stdin_tx else {
-                self.pending_stdin.clear();
-                break;
-            };
-            let Ok(permit) = tx.try_reserve() else {
-                break;
-            };
-            let (fresh_slice, upto) = self.c2s.queue_fresh(*seq, bytes);
-            let fresh = fresh_slice.to_vec();
-            self.queued_offset = upto;
-            self.received_offset = self.received_offset.max(upto);
-            let cid = *conn_id;
-            self.pending_stdin.pop_front();
-            if fresh.is_empty() {
-                drop(permit);
-                self.send_to_conn(
-                    cid,
-                    IpcFrame::Wire(WireFrame::Ack {
-                        stream: STREAM_STDIN,
-                        upto: self.c2s.written_offset(),
-                    }),
-                );
-            } else {
-                let base_offset = upto.saturating_sub(fresh.len() as u64);
-                permit.send(StdinOp::Data {
-                    conn_id: cid,
-                    c2s_gen: self.c2s_gen,
-                    base_offset,
-                    upto,
-                    bytes: fresh,
-                });
-            }
+        if self.arbiter.has_in_flight_os_write() || self.arbiter.is_quiescence_pending() {
+            return;
+        }
+        if let Some((conn_id, seq, bytes)) = self.pending_stdin.pop_front() {
+            self.submit_legacy_stdin_via_arbiter(conn_id, seq, &bytes);
         }
         self.try_close_stdin_on_eof();
     }
@@ -2344,16 +3539,22 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
     loop {
         let is_flooding = core.flood_coalescer.is_flooding();
         let has_vt_backlog = !core.vt_parse_backlog.is_empty();
-        let pending_attach_deadline = core.pending_controller_attach.as_ref().map(|p| p.deadline);
+        // Optional `quiesce_wait_ms` wait for session-control RPC reply ONLY:
+        // when it elapses, replies `ControlOutcome::QuiescencePending` while LEAVING
+        // `SessionArbiter` in `QuiesceState::Pending` fencing input until OS write resolves!
+        let session_quiesce_reply_deadline = core
+            .pending_session_control_quiesce
+            .as_ref()
+            .and_then(|p| p.wait_deadline);
         tokio::select! {
             biased;
             _ = async {
-                match pending_attach_deadline {
+                match session_quiesce_reply_deadline {
                     Some(dl) => tokio::time::sleep_until(dl).await,
                     None => std::future::pending::<()>().await,
                 }
-            }, if pending_attach_deadline.is_some() => {
-                core.complete_pending_controller_attach();
+            }, if session_quiesce_reply_deadline.is_some() => {
+                core.flush_expired_session_control_quiesce_wait();
             }
             Some((conn_id, out_tx, reader_cancel)) = new_conn_rx.recv() => {
                 core.orphan_since = None;
@@ -2367,11 +3568,23 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                         let now_ms = now_unix_ms();
                         core.ingest_pty_output(data, now_ms);
                     }
-                    InternalEvent::PtyExited(status) => {
+                    InternalEvent::PtyExited { status, drain_status } => {
                         if let Some(flushed) = core.flood_coalescer.force_flush() {
                             core.emit_coalesced(flushed);
                         }
                         core.flush_vt_backlog();
+                        core.incomplete_drain = drain_status.is_incomplete();
+                        if core.incomplete_drain {
+                            tracing::warn!(
+                                sid = %core.descriptor.sid.short_hex(),
+                                ?drain_status,
+                                "ssh-pty-host: post-exit PTY output drain was incomplete"
+                            );
+                        }
+                        if let Some(ref mut rec) = core.recorder {
+                            let _ = rec.finalize();
+                            core.recording_state = rec.manifest().recording_state;
+                        }
                         core.arbiter.mark_exited(status.code);
                         core.state = HostState::Exited;
                         core.child_pid = None;
@@ -2389,46 +3602,71 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                                 status: status.clone(),
                             }
                         };
+                        let session_id = uuid::Uuid::from_bytes(core.descriptor.sid.0);
+                        core.push_session_event(SessionHostEventPush::Exited {
+                            session_id,
+                            host_incarnation: core.host_incarnation,
+                            exit_code: status.code,
+                            exited_at_unix_ms: now_unix_ms(),
+                            incomplete_drain: core.incomplete_drain,
+                        });
                         core.broadcast_output_frame(IpcFrame::Wire(WireFrame::Exited(status)));
                         if core.terminating_for_client {
                             flush_terminal_frame = true;
                             break;
                         }
                     }
-                    InternalEvent::StdinAck {
+                    InternalEvent::OsWriteProgress {
                         conn_id,
-                        c2s_gen,
-                        upto,
+                        is_session_input,
+                        input_stream_id,
+                        bytes_written,
+                        finished,
+                        is_error,
+                        started_at,
                     } => {
-                        // Advance `c2s_acked` STRICTLY AFTER low-level OS write_once accepts bytes!
-                        core.apply_stdin_ack(conn_id, c2s_gen, upto);
-                    }
-                    InternalEvent::StdinWriteFailed { conn_id, c2s_gen, written_upto } => {
-                        // Commit partial prefix accepted before error and roll back ONLY the unwritten suffix (`I5`)!
-                        core.apply_stdin_write_failed(conn_id, c2s_gen, written_upto);
-                    }
-                    InternalEvent::StdinDrainComplete => {
-                        core.complete_pending_controller_attach();
+                        // Advance `written_offset` STRICTLY via `SessionArbiter` after OS `write_once`!
+                        core.apply_os_write_progress(
+                            conn_id,
+                            is_session_input,
+                            input_stream_id,
+                            bytes_written,
+                            finished,
+                            is_error,
+                            started_at,
+                        );
                     }
                     InternalEvent::StdinWriterClosed => {
-                        core.c2s.rollback_unwritten();
-                        core.queued_offset = core.c2s.written_offset();
-                        core.received_offset = core.c2s.written_offset();
-                        core.c2s_gen = core.c2s_gen.wrapping_add(1);
+                        // OS writer thread exited (pipe EOF/EBADF): resolve any in-flight write cleanly!
+                        let now_ms = now_unix_ms();
+                        let report = core.arbiter.on_os_write_error(0, now_ms);
+                        if let Some(promoted) = report.promoted {
+                            core.execute_arbiter_effects(vec![promoted], now_ms);
+                        }
                         core.stdin_tx = None;
                         core.pending_stdin.clear();
-                        core.complete_pending_controller_attach();
                     }
                     InternalEvent::ConnDropped(conn_id) => {
                         core.conn_auth.remove(&conn_id);
                         core.watchers.remove(&conn_id);
+                        core.session_event_subs.remove(&conn_id);
+                        if let Some(obs_id) = core.session_observers.remove(&conn_id) {
+                            core.arbiter.remove_observer(obs_id);
+                        }
                         core.conns.remove(&conn_id);
                         if core
-                            .pending_controller_attach
+                            .pending_legacy_quiesce_attach
                             .as_ref()
                             .is_some_and(|p| p.conn_id == conn_id)
                         {
-                            core.pending_controller_attach = None;
+                            core.pending_legacy_quiesce_attach = None;
+                        }
+                        if core
+                            .pending_session_control_quiesce
+                            .as_ref()
+                            .is_some_and(|p| p.conn_id == conn_id)
+                        {
+                            core.pending_session_control_quiesce = None;
                         }
                         if core
                             .active_attach
@@ -2438,7 +3676,22 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                             if let Some((_, cand, _)) = core.active_attach.take() {
                                 core.fence.release_owner(cand);
                             }
+                            if let Some((_, lease, _)) = core.legacy_writer_lease.take() {
+                                let _ = core.arbiter_dispatch_internal(
+                                    meshharbor_node_core::session::SessionControlIntent::Disconnect {
+                                        writer_gen: lease.writer_gen,
+                                        binding_gen: lease.binding_gen,
+                                        binding_id: lease.binding_id,
+                                    },
+                                    arbiter::CallerIdentity {
+                                        principal_id: core.descriptor.principal.clone(),
+                                        device_label: None,
+                                    },
+                                    now_unix_ms(),
+                                );
+                            }
                             core.enter_detached_state();
+                            core.emit_viewer_delta_event();
                         }
                         if core.conns.is_empty() {
                             core.enter_orphan_state();
@@ -2501,6 +3754,35 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                                     core.handle_query_v2(conn_id, q);
                                 }
                             }
+                            IPC_SESSION_CONTROL_REQ => {
+                                if let Ok(req) =
+                                    serde_json::from_slice::<SessionControlIpcRequest>(&body)
+                                {
+                                    core.handle_session_control_ipc(conn_id, req);
+                                }
+                            }
+                            IPC_SESSION_INPUT_REQ => {
+                                if let Ok(frame) = serde_json::from_slice::<
+                                    meshharbor_node_core::session::InputFrame,
+                                >(&body)
+                                {
+                                    core.handle_session_input_ipc(conn_id, frame);
+                                }
+                            }
+                            IPC_SESSION_HANDOFF_COMMIT => {
+                                if let Ok(req) =
+                                    serde_json::from_slice::<SessionHandoffCommitIpcRequest>(&body)
+                                {
+                                    core.handle_session_handoff_commit_ipc(conn_id, req);
+                                }
+                            }
+                            IPC_SESSION_SUBSCRIBE_EVENTS => {
+                                if let Ok(sub) =
+                                    serde_json::from_slice::<SessionSubscribeEventsRequest>(&body)
+                                {
+                                    core.handle_session_subscribe_events(conn_id, sub);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -2515,6 +3797,7 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                 core.drain_one_vt_slice();
             }
             _ = tick.tick() => {
+                let _ = core.arbiter.expire_timeouts(now_unix_ms());
                 if let Some(flushed) = core.flood_coalescer.flush_due(now_unix_ms()) {
                     core.emit_coalesced(flushed);
                 }
@@ -2541,6 +3824,10 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                 }
             }
         }
+    }
+
+    if let Some(ref mut rec) = core.recorder {
+        let _ = rec.finalize();
     }
 
     let active_tx_for_flush = core.active_tx();
@@ -3066,6 +4353,10 @@ mod tests {
             windows_breakaway_ok: None,
             host_incarnation: None,
             windows_staging_fallback: None,
+            record_opt_out: true,
+            recording_dir: None,
+            local_recording_blob_budget_bytes: 0,
+            recording_session_cap_bytes: None,
         };
         let mut core = HostCore::new(meta).unwrap();
         core.state = HostState::Running;
@@ -3245,9 +4536,13 @@ mod tests {
         ));
         assert_eq!(core.queued_offset, 8);
         assert_eq!(core.written_offset, 0);
-        assert!(stdin_rx.try_recv().is_ok());
+        let in_flight_stream = match stdin_rx.try_recv().unwrap() {
+            StdinOp::Data { input_stream_id, .. } => input_stream_id,
+            _ => panic!("expected StdinOp::Data"),
+        };
 
-        // Reattaching BEFORE StdinAck must report c2s_acked == 0, NOT 8!
+        // Reattaching BEFORE OS write resolution enters `QuiescencePending` (I6):
+        // ownership stays fenced until the OS writer returns, then reports c2s_acked == 0!
         let s2 = [0x77u8; 32];
         let c2 = [0x88u8; 32];
         core.handle_wire(
@@ -3285,12 +4580,19 @@ mod tests {
                 server_proof: proof2,
             },
         );
-        match rx1.try_recv().unwrap() {
-            OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Attached(a))) => {
-                assert_eq!(a.c2s_acked, 0);
+        assert!(core.arbiter.is_quiescence_pending());
+        assert!(rx1.try_recv().is_err());
+
+        // OS write resolves with error (0 bytes accepted) -> arbiter promotes with c2s_acked == 0!
+        core.apply_os_write_progress(1, false, in_flight_stream, 0, true, true, Instant::now());
+        // Drain the error Ack (0) followed by Attached (c2s_acked == 0).
+        let mut saw_attached = None;
+        while let Ok(msg) = rx1.try_recv() {
+            if let OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Attached(a))) = msg {
+                saw_attached = Some(a.c2s_acked);
             }
-            _ => panic!("expected Attached"),
         }
+        assert_eq!(saw_attached, Some(0));
 
         // Now test ExitedPendingAck -> ExitAck -> Closed!
         core.state = HostState::Exited;
@@ -3500,6 +4802,10 @@ mod tests {
             windows_breakaway_ok: None,
             host_incarnation: None,
             windows_staging_fallback: None,
+            record_opt_out: true,
+            recording_dir: None,
+            local_recording_blob_budget_bytes: 0,
+            recording_session_cap_bytes: None,
         };
         let core_7d = HostCore::new(meta_7d).unwrap();
         let orphan_7d = core_7d.orphan_ttl.expect("finite orphan TTL");
@@ -3524,6 +4830,10 @@ mod tests {
             windows_breakaway_ok: None,
             host_incarnation: None,
             windows_staging_fallback: None,
+            record_opt_out: true,
+            recording_dir: None,
+            local_recording_blob_budget_bytes: 0,
+            recording_session_cap_bytes: None,
         };
         let mut core_forever = HostCore::new(meta_forever).unwrap();
         core_forever.state = HostState::Running;
@@ -3612,7 +4922,7 @@ mod tests {
         core.handle_attach_v2(1, req1);
         while rx1.try_recv().is_ok() {}
 
-        // 2. Controller 1 writes 3 unconfirmed bytes ("abc") — NOT yet confirmed by StdinAck!
+        // 2. Controller 1 writes 3 unconfirmed bytes ("abc") — NOT yet confirmed by OS write!
         assert!(!core.handle_wire(
             1,
             WireFrame::Data {
@@ -3621,41 +4931,39 @@ mod tests {
                 bytes: b"abc".to_vec(),
             },
         ));
-        assert_eq!(core.c2s.in_flight_end(), 3);
-        assert_eq!(core.c2s.written_offset(), 0);
-        let stale_gen = match stdin_rx.try_recv().unwrap() {
+        assert!(core.arbiter.has_in_flight_os_write());
+        assert_eq!(core.written_offset, 0);
+        let stream1 = match stdin_rx.try_recv().unwrap() {
             StdinOp::Data {
-                c2s_gen,
+                input_stream_id,
                 upto,
                 bytes,
                 ..
             } => {
                 assert_eq!(upto, 3);
                 assert_eq!(bytes, b"abc");
-                c2s_gen
+                input_stream_id
             }
             _ => panic!("expected StdinOp::Data"),
         };
 
-        // 3. Controller 2 takes over while those 3 bytes remain unconfirmed!
+        // 3. Controller 2 takes over while those 3 bytes remain unresolved!
+        //    Under SessionArbiter I6, ownership stays QuiescencePending fencing input
+        //    until OS write actually resolves (NO 200ms rollback override!).
         let (mut rx2, _c2) = insert_conn(&mut core, 2);
         let req2 = prep_attach(&mut core, 2, AttachRole::Takeover, 2, cand_b);
         core.handle_attach_v2(2, req2);
+        assert!(core.arbiter.is_quiescence_pending());
+        assert!(rx2.try_recv().is_err());
+
+        // OS write resolves with error (0 bytes written) -> arbiter promotes Controller 2 with c2s_acked == 0!
+        core.apply_os_write_progress(1, false, stream1, 0, true, true, Instant::now());
+        assert!(!core.arbiter.is_quiescence_pending());
         let attached_v2: AttachedV2Host = match rx2.try_recv().unwrap() {
             OutboundIpc::Raw(IPC_V2_ATTACHED, body) => serde_json::from_slice(&body).unwrap(),
             other => panic!("expected AttachedV2Host, got {:?}", std::mem::discriminant(&other)),
         };
         assert_eq!(attached_v2.c2s_acked, 0);
-        assert_eq!(
-            core.c2s.in_flight_end(),
-            attached_v2.c2s_acked,
-            "dedup offset must equal published c2s_acked after takeover"
-        );
-
-        // Late stale StdinAck from gen 0 MUST be ignored and not corrupt controller 2's offsets!
-        core.apply_stdin_ack(1, stale_gen, 3);
-        assert_eq!(core.c2s.written_offset(), 0);
-        assert_eq!(core.c2s.in_flight_end(), 0);
 
         // 4. Controller 2 rebases to c2s_acked (0) and writes `echo\n` -> MUST land 100% intact (NOT `o\n`)!
         assert!(!core.handle_wire(
@@ -3669,13 +4977,13 @@ mod tests {
         match stdin_rx.try_recv().unwrap() {
             StdinOp::Data {
                 conn_id,
-                c2s_gen,
+                input_stream_id,
                 upto,
                 bytes,
                 ..
             } => {
                 assert_eq!(conn_id, 2);
-                assert_ne!(c2s_gen, stale_gen);
+                assert_ne!(input_stream_id, stream1);
                 assert_eq!(upto, 5);
                 assert_eq!(
                     bytes, b"echo\n",
@@ -3863,33 +5171,35 @@ mod tests {
                 bytes: b"xyz".to_vec(),
             },
         ));
-        let (gen1, upto1) = match stdin_rx.try_recv().unwrap() {
+        let stream1 = match stdin_rx.try_recv().unwrap() {
             StdinOp::Data {
-                c2s_gen,
+                input_stream_id,
                 upto,
                 bytes,
                 ..
             } => {
                 assert_eq!(bytes, b"xyz");
-                (c2s_gen, upto)
+                assert_eq!(upto, 3);
+                input_stream_id
             }
             _ => panic!("expected StdinOp::Data"),
         };
 
-        // Controller 2 requests Takeover while those 3 bytes are draining -> parks and queues DrainBarrier!
+        // Controller 2 requests Takeover while those 3 bytes are draining -> arbiter enters QuiescencePending!
         let (mut rx2, _c2) = insert_conn(&mut core, 2);
         let req2 = prep_attach(&mut core, 2, AttachRole::Takeover, 2, cand_b);
         core.schedule_or_handle_attach(2, req2, true);
-        assert!(core.pending_controller_attach.is_some());
+        assert!(core.arbiter.is_quiescence_pending());
+        assert!(core.pending_legacy_quiesce_attach.is_some());
         assert!(
             rx2.try_recv().is_err(),
             "AttachedV2 must NOT be published until in-flight writes finish draining"
         );
-        assert!(matches!(stdin_rx.try_recv().unwrap(), StdinOp::DrainBarrier));
 
-        // Once writer finishes those 3 bytes and emits StdinAck, Takeover completes with c2s_acked == 3!
-        core.apply_stdin_ack(1, gen1, upto1);
-        assert!(core.pending_controller_attach.is_none());
+        // Once writer finishes those 3 bytes and reports OS progress, Takeover completes with c2s_acked == 3!
+        core.apply_os_write_progress(1, false, stream1, 3, true, false, Instant::now());
+        assert!(core.pending_legacy_quiesce_attach.is_none());
+        assert!(!core.arbiter.is_quiescence_pending());
         let attached_v2: AttachedV2Host = match rx2.try_recv().unwrap() {
             OutboundIpc::Raw(IPC_V2_ATTACHED, body) => serde_json::from_slice(&body).unwrap(),
             other => panic!("expected AttachedV2Host, got {:?}", std::mem::discriminant(&other)),
@@ -3912,5 +5222,208 @@ mod tests {
             }
             _ => panic!("expected StdinOp::Data"),
         }
+    }
+
+    #[tokio::test]
+    async fn live_host_arbiter_quiescence_wait_expiry_fences_input_and_wires_recorder_and_command_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("live-host-rec");
+        let sid = SessionId::generate();
+        let desc = test_descriptor(sid);
+        let inc = uuid::Uuid::new_v4();
+        let meta = HostBootstrapMeta {
+            endpoint: "/tmp/unused-live.sock".into(),
+            descriptor_json: serde_json::to_vec(&desc).unwrap(),
+            seal: [9u8; 32],
+            scope_unit: None,
+            job_name: None,
+            allowed_uid: None,
+            allowed_sid: None,
+            resume_secret: Some([0x33u8; 32]),
+            sessions_dir: None,
+            v2_ttl: None,
+            v2_expires_at_ms: None,
+            windows_breakaway_ok: None,
+            host_incarnation: Some(inc),
+            windows_staging_fallback: None,
+            record_opt_out: false,
+            recording_dir: Some(rec_dir.clone()),
+            local_recording_blob_budget_bytes: 16 * 1024 * 1024,
+            recording_session_cap_bytes: None,
+        };
+        let mut core = HostCore::new(meta).unwrap();
+        core.state = HostState::Running;
+        core.init_live_recorder(80, 24, now_unix_ms());
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(16);
+        core.stdin_tx = Some(stdin_tx);
+
+        // Verify HostHello carries exact host_incarnation and host_pid (`P1 #11`, `P2 #6`).
+        let IpcFrame::HostHello(hello) = core.make_hello() else {
+            panic!("expected HostHello");
+        };
+        assert_eq!(hello.host_incarnation, Some(inc));
+        assert_eq!(hello.host_pid, Some(std::process::id()));
+
+        // Subscribe daemon event monitor (`P1 #4`).
+        let (mut sub_rx, _sub_c) = insert_conn(&mut core, 100);
+        core.handle_session_subscribe_events(
+            100,
+            SessionSubscribeEventsRequest {
+                include_output: false,
+                include_snapshot: false,
+                include_directory_events: true,
+            },
+        );
+
+        // Attach Writer 1 via IPC_SESSION_CONTROL_REQ -> SessionArbiter grants writer_gen = 1.
+        let (mut rx1, _c1) = insert_conn(&mut core, 1);
+        let now = now_unix_ms();
+        let attach_req = meshharbor_node_core::session::SessionControlRequest {
+            protocol_revision: meshharbor_node_core::session::SESSION_PROTOCOL_REVISION,
+            request_id: uuid::Uuid::new_v4(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            request_digest: [0u8; 32],
+            session: core.arbiter.session_key(),
+            intent: meshharbor_node_core::session::SessionControlIntent::Attach {
+                quiesce_wait_ms: 50,
+            },
+        }
+        .with_computed_digest();
+        core.handle_session_control_ipc(
+            1,
+            SessionControlIpcRequest {
+                request: attach_req,
+                principal_id: "alice".into(),
+                device_label: Some("desktop".into()),
+                include_snapshot: false,
+            },
+        );
+        let lease1 = match rx1.try_recv().unwrap() {
+            OutboundIpc::Raw(IPC_SESSION_CONTROL_RESP, body) => {
+                let resp: SessionControlIpcResponse = serde_json::from_slice(&body).unwrap();
+                match resp.outcome {
+                    meshharbor_node_core::session::ControlOutcome::Granted { lease } => lease,
+                    other => panic!("expected Granted, got {other:?}"),
+                }
+            }
+            _ => panic!("expected IPC_SESSION_CONTROL_RESP"),
+        };
+
+        // Writer 1 submits input -> OS write is now IN FLIGHT!
+        core.handle_session_input_ipc(
+            1,
+            meshharbor_node_core::session::InputFrame {
+                session: core.arbiter.session_key(),
+                writer_gen: lease1.writer_gen,
+                binding_gen: lease1.binding_gen,
+                binding_id: lease1.binding_id,
+                input_stream_id: lease1.input_stream_id,
+                offset: 0,
+                bytes: bytes::Bytes::from_static(b"ls\n"),
+            },
+        );
+        assert!(stdin_rx.try_recv().is_ok());
+
+        // Writer 2 steals while Writer 1's OS write is blocked -> enters QuiescencePending!
+        let (mut rx2, _c2) = insert_conn(&mut core, 2);
+        let steal_req = meshharbor_node_core::session::SessionControlRequest {
+            protocol_revision: meshharbor_node_core::session::SESSION_PROTOCOL_REVISION,
+            request_id: uuid::Uuid::new_v4(),
+            issued_at_unix_ms: now + 1,
+            expires_at_unix_ms: now + 60_000,
+            request_digest: [0u8; 32],
+            session: core.arbiter.session_key(),
+            intent: meshharbor_node_core::session::SessionControlIntent::Steal {
+                expected_writer_gen: Some(lease1.writer_gen),
+                quiesce_wait_ms: 50,
+            },
+        }
+        .with_computed_digest();
+        core.handle_session_control_ipc(
+            2,
+            SessionControlIpcRequest {
+                request: steal_req,
+                principal_id: "alice".into(),
+                device_label: Some("cli".into()),
+                include_snapshot: false,
+            },
+        );
+        // Simulate `quiesce_wait_ms` expiring BEFORE OS write resolves:
+        core.flush_expired_session_control_quiesce_wait();
+        let (pending_wg, pending_bg) = match rx2.try_recv().unwrap() {
+            OutboundIpc::Raw(IPC_SESSION_CONTROL_RESP, body) => {
+                let resp: SessionControlIpcResponse = serde_json::from_slice(&body).unwrap();
+                match resp.outcome {
+                    meshharbor_node_core::session::ControlOutcome::QuiescencePending {
+                        writer_gen,
+                        binding_gen,
+                        ..
+                    } => (writer_gen, binding_gen),
+                    other => panic!("expected QuiescencePending, got {other:?}"),
+                }
+            }
+            _ => panic!("expected IPC_SESSION_CONTROL_RESP"),
+        };
+        assert!(
+            core.arbiter.is_quiescence_pending(),
+            "elapsed quiesce wait MUST leave arbiter QuiescencePending fencing input!"
+        );
+
+        // Input from replacement writer MUST be rejected as QuiescencePending!
+        core.handle_session_input_ipc(
+            2,
+            meshharbor_node_core::session::InputFrame {
+                session: core.arbiter.session_key(),
+                writer_gen: pending_wg,
+                binding_gen: pending_bg,
+                binding_id: uuid::Uuid::new_v4(),
+                input_stream_id: uuid::Uuid::new_v4(),
+                offset: 0,
+                bytes: bytes::Bytes::from_static(b"must-be-fenced\n"),
+            },
+        );
+        match rx2.try_recv().unwrap() {
+            OutboundIpc::Raw(IPC_SESSION_INPUT_ACK, body) => {
+                let resp: SessionInputIpcResponse = serde_json::from_slice(&body).unwrap();
+                assert!(matches!(resp, SessionInputIpcResponse::QuiescencePending { .. }));
+            }
+            _ => panic!("expected QuiescencePending input rejection"),
+        }
+
+        // Now OS write finishes -> arbiter promotes Writer 2 cleanly!
+        core.apply_os_write_progress(
+            1,
+            true,
+            lease1.input_stream_id,
+            3,
+            true,
+            false,
+            Instant::now(),
+        );
+        assert!(!core.arbiter.is_quiescence_pending());
+        assert_eq!(core.arbiter.current_writer_gen(), 2);
+
+        // Feed PTY output containing OSC 133 command block -> MhRecRecorder writes frames AND
+        // daemon event subscriber receives CommandBlockCompleted (`P1 #4`, `P1 #6`)!
+        core.ingest_pty_output(
+            b"\x1b]633;E;echo ok\x07\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07".to_vec(),
+            now + 500,
+        );
+        let mut saw_cmd_block = false;
+        while let Ok(msg) = sub_rx.try_recv() {
+            if let OutboundIpc::Raw(IPC_SESSION_EVENT_PUSH, body) = msg
+                && let Ok(SessionHostEventPush::CommandBlockCompleted(blk)) =
+                    serde_json::from_slice(&body)
+            {
+                assert_eq!(blk.command_text.as_deref(), Some("echo ok"));
+                assert_eq!(blk.exit_code, Some(0));
+                saw_cmd_block = true;
+            }
+        }
+        assert!(saw_cmd_block, "completed CommandBlock MUST be delivered to event subscriber");
+        let rec = core.recorder.as_mut().expect("live MhRecRecorder active");
+        rec.finalize().unwrap();
+        assert!(rec.manifest().frame_count >= 2, "MhRecRecorder must record output + command marker");
     }
 }

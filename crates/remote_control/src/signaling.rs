@@ -2762,6 +2762,12 @@ pub enum ClientMsg {
         request_id: String,
         response: serde_json::Value,
     },
+
+    /// Single-domain ordered SSH session directory envelope (`DirectoryEnvelope`).
+    #[serde(rename = "rc:ssh.directory_envelope")]
+    SshDirectoryEnvelope {
+        envelope: serde_json::Value,
+    },
 }
 
 /// FR-52 P4 — carried in `rc:request` when the session is an EXTERNAL one:
@@ -2920,6 +2926,7 @@ impl ClientMsg {
             ClientMsg::PublicIngressTelemetry { .. } => "rc:ingress.telemetry",
             ClientMsg::PublicIngressDial { .. } => "rc:ingress.dial",
             ClientMsg::VpnCommandResult { .. } => "rc:vpn.command_result",
+            ClientMsg::SshDirectoryEnvelope { .. } => "rc:ssh.directory_envelope",
         }
     }
 
@@ -3030,7 +3037,8 @@ impl ClientMsg {
             | ClientMsg::VpnUsageReport { .. }
             | ClientMsg::PublicIngressTelemetry { .. }
             | ClientMsg::PublicIngressDial { .. }
-            | ClientMsg::VpnCommandResult { .. } => Owner::Network,
+            | ClientMsg::VpnCommandResult { .. }
+            | ClientMsg::SshDirectoryEnvelope { .. } => Owner::Network,
         }
     }
 }
@@ -3137,6 +3145,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:ingress.telemetry", Owner::Network),
     ("rc:ingress.dial", Owner::Network),
     ("rc:vpn.command_result", Owner::Network),
+    ("rc:ssh.directory_envelope", Owner::Network),
 ];
 
 #[cfg(test)]
@@ -5308,6 +5317,13 @@ pub enum ServerMsg {
     PowerControl {
         request_id: String,
         action: String,
+    },
+
+    /// Control Plane request asking the target agent's Directory Publisher to emit
+    /// a fresh consistent `InventorySnapshot` cut for `publisher_epoch`.
+    #[serde(rename = "rc:ssh.directory_resync")]
+    SshDirectoryResync {
+        publisher_epoch: u64,
     },
 }
 

@@ -90,8 +90,59 @@ pub fn decode_utf8_counting_replaced_bytes(mut input: &[u8]) -> (String, u64) {
     (out, replaced_bytes)
 }
 
+/// Incrementally decode UTF-8 bytes, holding back any incomplete trailing multi-byte
+/// UTF-8 sequence (1..=3 bytes) in the returned carry buffer so characters split across
+/// contiguous output frames are never corrupted (`P2 #4`).
+pub fn decode_utf8_streaming(mut input: &[u8]) -> (String, u64, Vec<u8>) {
+    let mut out = String::with_capacity(input.len());
+    let mut replaced_bytes = 0u64;
+    let mut carry = Vec::new();
+    while !input.is_empty() {
+        match std::str::from_utf8(input) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    out.push_str(std::str::from_utf8(&input[..valid_up_to]).unwrap());
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        replaced_bytes = replaced_bytes.saturating_add(bad_len as u64);
+                        out.push('\u{FFFD}');
+                        input = &input[valid_up_to + bad_len..];
+                    }
+                    None => {
+                        // Incomplete multi-byte UTF-8 sequence at frame boundary: carry over!
+                        carry.extend_from_slice(&input[valid_up_to..]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (out, replaced_bytes, carry)
+}
+
+fn parse_resize_payload(plain: &[u8]) -> Option<(u16, u16)> {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(plain)
+        && let (Some(c), Some(r)) = (val.get("cols").and_then(|v| v.as_u64()), val.get("rows").and_then(|v| v.as_u64()))
+    {
+        return Some((c.clamp(1, u16::MAX as u64) as u16, r.clamp(1, u16::MAX as u64) as u16));
+    }
+    let text = std::str::from_utf8(plain).ok()?.trim();
+    let (c, r) = text.split_once('x').or_else(|| text.split_once('X'))?;
+    let cols = c.trim().parse::<u16>().ok()?;
+    let rows = r.trim().parse::<u16>().ok()?;
+    Some((cols.max(1), rows.max(1)))
+}
+
 /// Export an `MHRec` recording directory to Asciicast JSONL (UTF-8), explicitly reporting
-/// exact `replaced_non_utf8_bytes` and `compaction_gaps_encountered`.
+/// exact `replaced_non_utf8_bytes` and `compaction_gaps_encountered`, exporting `Keyframe`
+/// restoration payloads and `Resize` events in exact relative order (`P1 #17`), and carrying
+/// split UTF-8 characters across contiguous `Output` frames (`P2 #4`).
 pub fn export_asciicast(
     dir: &Path,
     override_cols: Option<u16>,
@@ -118,6 +169,28 @@ pub fn export_asciicast(
     let mut event_count = 0u64;
     let mut replaced_non_utf8_bytes = 0u64;
     let mut compaction_gaps_encountered = 0u64;
+    let mut utf8_carry: Vec<u8> = Vec::new();
+    let mut last_output_end_offset: Option<u64> = None;
+    let mut last_output_rel_secs: f64 = 0.0;
+
+    let flush_utf8_carry = |carry: &mut Vec<u8>,
+                            rel_secs: f64,
+                            lines: &mut String,
+                            event_count: &mut u64,
+                            replaced_total: &mut u64| {
+        if carry.is_empty() {
+            return;
+        }
+        let leftover = std::mem::take(carry);
+        let (flushed, replaced) = decode_utf8_counting_replaced_bytes(&leftover);
+        *replaced_total = replaced_total.saturating_add(replaced);
+        if !flushed.is_empty() {
+            let row = serde_json::json!([rel_secs, "o", flushed]).to_string();
+            lines.push_str(&row);
+            lines.push('\n');
+            *event_count += 1;
+        }
+    };
 
     for seg in &manifest.segments {
         let raw = fs::read(dir.join(&seg.file_name))?;
@@ -129,15 +202,83 @@ pub fn export_asciicast(
             let rel_secs = frame.header.ts_start_ms.saturating_sub(base_ts_ms) as f64 / 1_000.0;
             match frame.header.frame_kind {
                 FrameKind::Output => {
+                    if let Some(prev_end) = last_output_end_offset
+                        && frame.header.raw_offset_start != prev_end
+                    {
+                        flush_utf8_carry(
+                            &mut utf8_carry,
+                            last_output_rel_secs,
+                            &mut lines,
+                            &mut event_count,
+                            &mut replaced_non_utf8_bytes,
+                        );
+                    }
+                    let plain = frame.decompress()?;
+                    let combined: Vec<u8> = if utf8_carry.is_empty() {
+                        plain
+                    } else {
+                        let mut buf = std::mem::take(&mut utf8_carry);
+                        buf.extend_from_slice(&plain);
+                        buf
+                    };
+                    let (utf8_text, replaced, next_carry) = decode_utf8_streaming(&combined);
+                    replaced_non_utf8_bytes = replaced_non_utf8_bytes.saturating_add(replaced);
+                    utf8_carry = next_carry;
+                    last_output_end_offset = Some(frame.header.raw_offset_end);
+                    last_output_rel_secs = rel_secs;
+                    if !utf8_text.is_empty() {
+                        let row = serde_json::json!([rel_secs, "o", utf8_text]).to_string();
+                        lines.push_str(&row);
+                        lines.push('\n');
+                        event_count += 1;
+                    }
+                }
+                FrameKind::Keyframe => {
+                    flush_utf8_carry(
+                        &mut utf8_carry,
+                        last_output_rel_secs,
+                        &mut lines,
+                        &mut event_count,
+                        &mut replaced_non_utf8_bytes,
+                    );
+                    last_output_end_offset = None;
                     let plain = frame.decompress()?;
                     let (utf8_text, replaced) = decode_utf8_counting_replaced_bytes(&plain);
                     replaced_non_utf8_bytes = replaced_non_utf8_bytes.saturating_add(replaced);
-                    let row = serde_json::json!([rel_secs, "o", utf8_text]).to_string();
-                    lines.push_str(&row);
-                    lines.push('\n');
-                    event_count += 1;
+                    if !utf8_text.is_empty() {
+                        let row = serde_json::json!([rel_secs, "o", utf8_text]).to_string();
+                        lines.push_str(&row);
+                        lines.push('\n');
+                        event_count += 1;
+                    }
+                }
+                FrameKind::Resize => {
+                    flush_utf8_carry(
+                        &mut utf8_carry,
+                        last_output_rel_secs,
+                        &mut lines,
+                        &mut event_count,
+                        &mut replaced_non_utf8_bytes,
+                    );
+                    last_output_end_offset = None;
+                    let plain = frame.decompress()?;
+                    if let Some((cols, rows)) = parse_resize_payload(&plain) {
+                        let row =
+                            serde_json::json!([rel_secs, "r", format!("{cols}x{rows}")]).to_string();
+                        lines.push_str(&row);
+                        lines.push('\n');
+                        event_count += 1;
+                    }
                 }
                 FrameKind::CompactionGap => {
+                    flush_utf8_carry(
+                        &mut utf8_carry,
+                        last_output_rel_secs,
+                        &mut lines,
+                        &mut event_count,
+                        &mut replaced_non_utf8_bytes,
+                    );
+                    last_output_end_offset = None;
                     compaction_gaps_encountered += 1;
                     let marker = serde_json::json!([
                         rel_secs,
@@ -152,10 +293,28 @@ pub fn export_asciicast(
                     lines.push('\n');
                     event_count += 1;
                 }
-                _ => {}
+                FrameKind::KeyframeOmitted => {
+                    flush_utf8_carry(
+                        &mut utf8_carry,
+                        last_output_rel_secs,
+                        &mut lines,
+                        &mut event_count,
+                        &mut replaced_non_utf8_bytes,
+                    );
+                    last_output_end_offset = None;
+                }
+                FrameKind::CommandMarker => {}
             }
         }
     }
+
+    flush_utf8_carry(
+        &mut utf8_carry,
+        last_output_rel_secs,
+        &mut lines,
+        &mut event_count,
+        &mut replaced_non_utf8_bytes,
+    );
 
     Ok(AsciicastExportReport {
         output_bytes: lines.into_bytes(),
@@ -228,5 +387,112 @@ mod tests {
         assert_eq!(hdr["width"], 100);
         assert_eq!(hdr["height"], 30);
         assert!(lines[2].contains("\\ufffd") || lines[2].contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn asciicast_export_preserves_keyframes_resizes_and_split_multibyte_utf8() {
+        let tmp = TempDir::new().unwrap();
+        let rec_dir = tmp.path().join("exp-rich");
+        let cfg = MhRecConfig::standard(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            80,
+            24,
+            1_700_000_000_000,
+            64 * 1024 * 1024,
+        );
+        let (mut rec, _) = MhRecRecorder::recover_or_open(rec_dir.clone(), cfg).unwrap();
+
+        // Split 4-byte emoji 🚀 (`F0 9F 9A 80`) across two contiguous output frames!
+        let rocket = "🚀".as_bytes();
+        let mut part1 = b"hi ".to_vec();
+        part1.extend_from_slice(&rocket[..2]);
+        let mut part2 = rocket[2..].to_vec();
+        part2.extend_from_slice(b"!");
+
+        rec.append_output::<fn(u64) -> Vec<u8>>(
+            1_700_000_001_000,
+            1_700_000_001_010,
+            0,
+            &part1,
+            None,
+        )
+        .unwrap();
+        rec.append_output::<fn(u64) -> Vec<u8>>(
+            1_700_000_001_020,
+            1_700_000_001_030,
+            part1.len() as u64,
+            &part2,
+            None,
+        )
+        .unwrap();
+        let off = (part1.len() + part2.len()) as u64;
+
+        // Resize frame (`"r"`, `"132x40"`).
+        rec.append_frame_raw(
+            FrameKind::Resize,
+            1_700_000_002_000,
+            1_700_000_002_000,
+            off,
+            off,
+            br#"{"cols":132,"rows":40}"#,
+        )
+        .unwrap();
+
+        // Keyframe restoration payload (`"o"`, escape restoration sequence).
+        rec.append_frame_raw(
+            FrameKind::Keyframe,
+            1_700_000_003_000,
+            1_700_000_003_000,
+            off,
+            off,
+            b"\x1b[2J\x1b[Hrestored",
+        )
+        .unwrap();
+
+        // Incomplete UTF-8 followed by a CompactionGap MUST flush as U+FFFD (2 replaced bytes).
+        rec.append_output::<fn(u64) -> Vec<u8>>(
+            1_700_000_004_000,
+            1_700_000_004_010,
+            off,
+            &rocket[..2],
+            None,
+        )
+        .unwrap();
+        rec.append_frame_raw(
+            FrameKind::CompactionGap,
+            1_700_000_005_000,
+            1_700_000_005_000,
+            off + 2,
+            off + 100,
+            b"{}",
+        )
+        .unwrap();
+
+        let cast = export_asciicast(&rec_dir, None, None).unwrap();
+        assert_eq!(
+            cast.replaced_non_utf8_bytes, 2,
+            "contiguous split emoji must have 0 replacements; only the truncated pre-gap prefix counts"
+        );
+        assert_eq!(cast.compaction_gaps_encountered, 1);
+
+        let text = String::from_utf8(cast.output_bytes).unwrap();
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .skip(1)
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0][1], "o");
+        assert_eq!(rows[0][2], "hi ");
+        assert_eq!(rows[1][1], "o");
+        assert_eq!(rows[1][2], "🚀!");
+        assert_eq!(rows[2][1], "r");
+        assert_eq!(rows[2][2], "132x40");
+        assert_eq!(rows[3][1], "o");
+        assert_eq!(rows[3][2], "\x1b[2J\x1b[Hrestored");
+        assert_eq!(rows[4][1], "o");
+        assert_eq!(rows[4][2], "\u{FFFD}");
+        assert_eq!(rows[5][1], "m");
     }
 }

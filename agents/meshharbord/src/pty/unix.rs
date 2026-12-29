@@ -40,8 +40,15 @@ pub struct PtyProcess {
     hard_kill: bool,
 }
 
+/// Serializes the tiny `openpty() -> fcntl(FD_CLOEXEC)` window (write lock)
+/// against concurrent `fork()/exec()` inside `PtyProcess::spawn_for_ssh` (read
+/// lock) so no spawned child can ever inherit another thread's not-yet-CLOEXEC
+/// `/dev/ptmx` descriptor on either Linux or macOS.
+static PTY_CLOEXEC_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// Open a pty pair. Returns `(master, slave)` as owned fds.
 fn open_pty(size: WinSize) -> io::Result<(OwnedFd, OwnedFd)> {
+    let _cloexec_write_guard = PTY_CLOEXEC_GATE.write().unwrap_or_else(|e| e.into_inner());
     let size = size.sane();
     // ⚠️ `mut`, and `*mut` pointers below, because the two platforms declare
     // this differently: Linux takes `termp`/`winp` as `*const`, macOS as
@@ -334,9 +341,11 @@ impl PtyProcess {
         // FR-97 P5b — a person's shell starts in their home, as sshd's does.
         crate::exec::apply_run_as_at_home(&mut cmd, run_as)?;
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("could not start {shell}: {e}"))?;
+        let child = {
+            let _cloexec_read_guard = PTY_CLOEXEC_GATE.read().unwrap_or_else(|e| e.into_inner());
+            cmd.spawn()
+                .map_err(|e| format!("could not start {shell}: {e}"))?
+        };
 
         // The PARENT must drop the slave. While any process holds it open,
         // reads on the master never report end-of-file — so a session whose
@@ -478,6 +487,69 @@ impl PtyProcess {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Bounded post-exit drain of remaining PTY master bytes until EOF/EIO,
+    /// mirroring Windows ConPTY [`PtyProcess::drain_until_eof`] so `ssh_pty_host`
+    /// shares one unified exit-drain teardown path across platforms.
+    pub async fn drain_until_eof(
+        &mut self,
+        timeout: std::time::Duration,
+        max_bytes: usize,
+    ) -> (Vec<u8>, super::PtyOutputDrainStatus) {
+        let mut collected = Vec::new();
+        let mut clipped = false;
+        let mut buf = [0u8; 8192];
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return (
+                    collected,
+                    super::PtyOutputDrainStatus::IncompleteForcedClose,
+                );
+            }
+            let rem = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(rem, self.read(&mut buf)).await {
+                Ok(Ok(0)) => {
+                    let status = if clipped {
+                        super::PtyOutputDrainStatus::Clipped
+                    } else {
+                        super::PtyOutputDrainStatus::Complete
+                    };
+                    return (collected, status);
+                }
+                Ok(Ok(n)) => {
+                    if collected.len() < max_bytes {
+                        let take = n.min(max_bytes - collected.len());
+                        collected.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            clipped = true;
+                        }
+                    } else {
+                        clipped = true;
+                    }
+                }
+                Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => {
+                    // Linux PTY master returns EIO once all slave fds close — normal EOF.
+                    let status = if clipped {
+                        super::PtyOutputDrainStatus::Clipped
+                    } else {
+                        super::PtyOutputDrainStatus::Complete
+                    };
+                    return (collected, status);
+                }
+                Ok(Err(_)) => {
+                    return (collected, super::PtyOutputDrainStatus::ReadError);
+                }
+                Err(_) => {
+                    return (
+                        collected,
+                        super::PtyOutputDrainStatus::IncompleteForcedClose,
+                    );
+                }
+            }
+        }
     }
 
     /// Signal the whole process group, not just the shell.

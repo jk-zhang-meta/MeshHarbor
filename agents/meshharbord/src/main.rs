@@ -6290,16 +6290,48 @@ async fn run_cmd(
     // continuity records written by the previous daemon generation (120 s TTL).
     let _ = meshharbord::rc_continuity::load_and_consume_on_boot();
 
-    // FR-141 — initialize device-local SSH resume master key and adopt any
-    // surviving detached `ssh-pty-host` sessions from before this restart/update
-    // BEFORE overlay/signaling accepts incoming SSH connections.
+    // Initialize single shared NodeResourceBroker (`P1 #5`) and serialized
+    // DirectoryPublisherActor (`P1 #4`) BEFORE startup adoption so adoption cut `S`
+    // and resource reconciliation govern every surviving & newly opened session!
+    let mut directory_publisher_pair: Option<(
+        meshharbord::ssh_persist::directory_publisher::DirectoryPublisherHandle,
+        std::sync::Arc<
+            tokio::sync::Mutex<
+                tokio::sync::mpsc::Receiver<meshharbor_node_core::session::DirectoryEnvelope>,
+            >,
+        >,
+    )> = None;
     #[cfg(feature = "ssh-server")]
     {
-        if let Err(e) =
-            meshharbord::ssh_persist::init_state_dir(&meshharbord::ssh_persist::state_dir())
-        {
+        let persist_dir = meshharbord::ssh_persist::state_dir();
+        if let Err(e) = meshharbord::ssh_persist::init_state_dir(&persist_dir) {
             tracing::warn!(%e, "fr141: could not initialize ssh-persist state dir");
         } else {
+            let envelope = meshharbord::ssh_persist::default_node_resource_envelope();
+            if let Err(e) =
+                meshharbord::ssh_persist::init_resource_broker(envelope, Some(persist_dir.clone()))
+            {
+                tracing::warn!(%e, "ssh-persist: failed opening persisted NodeResourceBroker ledger; using in-memory broker");
+            }
+            if let Ok(agent_oid) = cfg.agent_id.parse::<meshharbor_id::ObjectId>() {
+                let (dir_tx, dir_rx) = tokio::sync::mpsc::channel(256);
+                match meshharbord::ssh_persist::directory_publisher::DirectoryPublisherHandle::spawn(
+                    agent_oid,
+                    Some(persist_dir.clone()),
+                    dir_tx,
+                ) {
+                    Ok(handle) => {
+                        meshharbord::ssh_persist::set_directory_publisher(Some(handle.clone()));
+                        directory_publisher_pair = Some((
+                            handle,
+                            std::sync::Arc::new(tokio::sync::Mutex::new(dir_rx)),
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::warn!(%e, "ssh-persist: failed spawning DirectoryPublisherHandle");
+                    }
+                }
+            }
             let ssh_enabled = cfg.ssh_enabled;
             let resume_enabled = meshharbord::ssh_persist::resume_enabled_globally();
             let deny_daemon = cfg.ssh_max_privilege.as_deref() == Some("console_user");
@@ -6353,6 +6385,15 @@ async fn run_cmd(
             .await;
             if adopted > 0 {
                 tracing::info!(adopted, "fr141: adopted surviving detached SSH sessions");
+            }
+            // Enforce adoption-before-snapshot cut `S`: publish the authoritative
+            // `FullSnapshot` strictly after `adopt_all` finishes (`P1 #4`).
+            if let Some((ref dir_pub, _)) = directory_publisher_pair {
+                let (live, tombstones) =
+                    meshharbord::ssh_persist::snapshot_adopted_directory_inventory();
+                if let Err(e) = dir_pub.complete_adoption(live, tombstones).await {
+                    tracing::warn!(%e, "ssh-persist: directory publisher complete_adoption failed");
+                }
             }
         }
     }
@@ -6648,6 +6689,9 @@ async fn run_cmd(
         ));
         let session_stream_hub =
             meshharbord::ssh_persist::local_stream::LocalSessionStreamHub::new(1);
+        meshharbord::ssh_persist::session_transport::install_primary_stream_carrier_hook(
+            &session_stream_hub,
+        );
         let local_hub = std::sync::Arc::new(meshharbord::local_http_api::LocalServicesHub {
             vpn_service: device_vpn_service,
             quick_drop: quick_drop_mgr,
@@ -6657,6 +6701,7 @@ async fn run_cmd(
             handoff: handoff_mgr,
             session_stream: session_stream_hub,
         });
+        local_hub.sync_initial_account(&cfg.agent_id);
         meshharbord::vpn::set_primary_vpn_manager(vpn_mgr.clone());
         meshharbord::local_http_api::set_primary_hub(local_hub.clone());
         local_hub.start_background_tasks();
@@ -6719,6 +6764,9 @@ async fn run_cmd(
     }
     if let Some(ref sup) = public_ingress_sup {
         primary_ctx = primary_ctx.with_public_ingress(sup.clone());
+    }
+    if let Some((dir_pub, dir_rx)) = directory_publisher_pair {
+        primary_ctx = primary_ctx.with_directory_publisher(dir_pub, dir_rx);
     }
     let mut org_spawns: Vec<OrgSpawn> = Vec::new();
     // Multi-org — every secondary org.s live overlay view, so `peers` can

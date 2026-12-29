@@ -512,7 +512,7 @@ impl HostStreamFlowController {
             let next_offset = start_offset.saturating_add(allowed as u64);
             self.pending_output.push_front((next_offset, tail));
             self.pending_output_bytes = self.pending_output_bytes.saturating_sub(allowed);
-            self.remaining_credit_bytes = 0;
+            self.remaining_credit_bytes = self.remaining_credit_bytes.saturating_sub(allowed);
             Some(SessionStreamFrame::output(
                 self.account_epoch,
                 self.stream_id,
@@ -814,5 +814,34 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn splitting_chunk_on_frame_cap_subtracts_only_emitted_bytes_from_credit() {
+        let sid = Uuid::new_v4();
+        let initial_credit = (MAX_LIVE_OUTPUT_CHUNK_BYTES * 2) as u32; // 64 KiB
+        let mut host = HostStreamFlowController::new(5, sid, initial_credit);
+        let chunk_len = MAX_LIVE_OUTPUT_CHUNK_BYTES + 10_000; // 42 KiB-ish
+        assert!(host.enqueue_live_output(0, vec![b'x'; chunk_len]));
+
+        let first = host.pop_outbound_output().expect("first 32 KiB chunk");
+        let (off1, data1) = first.decode_output().unwrap();
+        assert_eq!(off1, 0);
+        assert_eq!(data1.len(), MAX_LIVE_OUTPUT_CHUNK_BYTES);
+        assert_eq!(
+            host.remaining_credit_bytes(),
+            MAX_LIVE_OUTPUT_CHUNK_BYTES,
+            "unused credit MUST NOT be zeroed when 32 KiB frame limit splits the chunk"
+        );
+        assert!(!host.is_output_paused());
+
+        let second = host.pop_outbound_output().expect("remaining 10,000 bytes");
+        let (off2, data2) = second.decode_output().unwrap();
+        assert_eq!(off2, MAX_LIVE_OUTPUT_CHUNK_BYTES as u64);
+        assert_eq!(data2.len(), 10_000);
+        assert_eq!(
+            host.remaining_credit_bytes(),
+            MAX_LIVE_OUTPUT_CHUNK_BYTES - 10_000
+        );
     }
 }

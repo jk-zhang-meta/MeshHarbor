@@ -972,6 +972,10 @@ struct RuntimeSlot {
     /// 0.5.0 — always-on lightweight SSH lifecycle sink, repointed alongside
     /// `activity_sink` on control-WS reconnect.
     lifecycle_sink: Option<crate::ssh::ActivitySink>,
+    /// Production `SESSION_QUIC_UDP_PORT` (`19094`) + `SessionCarrierSupervisor`
+    /// lifecycle tied strictly to this overlay runtime slot (`P1 #7`).
+    #[allow(dead_code)]
+    session_transport: Option<crate::ssh_persist::session_transport::SessionTransportRuntime>,
 }
 
 /// FR-139 — drop a tenant's persistent runtime slot (e.g. on `Goodbye` or
@@ -1427,6 +1431,16 @@ pub async fn maybe_start(
                 sink(snap);
             }
         }));
+    let session_transport = match crate::ssh_persist::session_transport::SessionTransportRuntime::start_for_overlay(
+        peer_view.subscribe(),
+        is_primary_org,
+    ) {
+        Ok(st) => Some(st),
+        Err(e) => {
+            warn!(%e, "overlay: failed starting SessionTransportRuntime on ServiceUdpDemux");
+            None
+        }
+    };
     let mut rt = OverlayRuntime::new_relay(keypair, outbound, tun_factory, OVERLAY_MTU)
         .with_tenant_id(meshharbor_id::ObjectId::parse_str(&cfg.tenant_id).ok())
         .with_netmap_snapshot_sink(snapshot_sink)
@@ -1461,6 +1475,9 @@ pub async fn maybe_start(
         .with_peer_view(peer_view)
         .with_org_primary(is_primary_org)
         .with_relay_listener_readiness(crate::relay_server::readiness());
+    if let Some(ref st) = session_transport {
+        rt = rt.with_service_udp_demux(st.demux());
+    }
     if let Some(rgen) = kwg_runtime_gen {
         let lease_org_key = org_key.clone();
         rt = rt
@@ -1499,6 +1516,7 @@ pub async fn maybe_start(
                 evt_tx: evt_tx.clone(),
                 activity_sink: activity_sink_for_slot,
                 lifecycle_sink: lifecycle_sink_for_slot,
+                session_transport,
             },
         );
     Some(evt_tx)

@@ -174,6 +174,7 @@ pub struct CrashRecoveryReport {
     pub recovered_frames: u64,
     pub truncated_corrupt_bytes: u64,
     pub removed_temp_files: usize,
+    pub removed_uncommitted_or_superseded_segments: usize,
     pub rebuilt_index_entries: usize,
 }
 
@@ -301,22 +302,57 @@ impl MhRecRecorder {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
 
-        // Discover segment files in deterministic order: head.mhrec first, then tail-*.mhrec sorted.
+        // Manifest-authoritative segment recovery (`P1 #12`):
+        // - When a valid committed `manifest.json` exists, recover ONLY the committed
+        //   segment list in manifest order and finish unlinking any leftover superseded
+        //   `tail-*.mhrec` segments or uncommitted aborted rotation segments on disk!
+        // - When no manifest has been published yet (crash on very first append), fall
+        //   back to discovering `head.mhrec` + sorted `tail-*.mhrec`.
         let mut segment_names: Vec<String> = Vec::new();
-        if dir.join(HEAD_SEGMENT_NAME).exists() {
-            segment_names.push(HEAD_SEGMENT_NAME.to_string());
-        }
-        let mut tail_names: Vec<String> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for ent in entries.flatten() {
-                let name = ent.file_name().to_string_lossy().to_string();
-                if name.starts_with("tail-") && name.ends_with(".mhrec") {
-                    tail_names.push(name);
+        if let Some(ref prior) = prior_manifest {
+            let committed_set: std::collections::HashSet<&str> = prior
+                .segments
+                .iter()
+                .map(|s| s.file_name.as_str())
+                .collect();
+            for seg in &prior.segments {
+                if dir.join(&seg.file_name).exists() {
+                    segment_names.push(seg.file_name.clone());
                 }
             }
+            if let Ok(entries) = fs::read_dir(&dir) {
+                let mut cleaned = false;
+                for ent in entries.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if name.starts_with("tail-")
+                        && name.ends_with(".mhrec")
+                        && !committed_set.contains(name.as_str())
+                        && fs::remove_file(ent.path()).is_ok()
+                    {
+                        report.removed_uncommitted_or_superseded_segments += 1;
+                        cleaned = true;
+                    }
+                }
+                if cleaned {
+                    sync_dir_best_effort(&dir);
+                }
+            }
+        } else {
+            if dir.join(HEAD_SEGMENT_NAME).exists() {
+                segment_names.push(HEAD_SEGMENT_NAME.to_string());
+            }
+            let mut tail_names: Vec<String> = Vec::new();
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for ent in entries.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if name.starts_with("tail-") && name.ends_with(".mhrec") {
+                        tail_names.push(name);
+                    }
+                }
+            }
+            tail_names.sort();
+            segment_names.extend(tail_names);
         }
-        tail_names.sort();
-        segment_names.extend(tail_names);
 
         let mut index = Vec::new();
         let mut segments = Vec::new();
@@ -459,6 +495,11 @@ impl MhRecRecorder {
             (RecordingState::Active, RecordingCompleteness::Complete)
         };
 
+        let prior_next_tail_id = prior_manifest
+            .as_ref()
+            .map(|m| m.next_tail_segment_id)
+            .unwrap_or(1);
+
         let sha256 = hex::encode(hasher.finalize());
         let manifest = MhRecManifest {
             session_id: config.session_id,
@@ -469,7 +510,7 @@ impl MhRecRecorder {
             recording_state,
             completeness,
             next_frame_seq: max_frame_seq + 1,
-            next_tail_segment_id: max_tail_id + 1,
+            next_tail_segment_id: (max_tail_id + 1).max(prior_next_tail_id),
             head_sealed: prior_head_sealed
                 || segments.iter().any(|s| !s.is_head)
                 || segments
@@ -646,6 +687,35 @@ impl MhRecRecorder {
         let wire_len = frame.header.total_wire_len() as u64;
         let active_cap = self.config.effective_active_cap_bytes();
 
+        // Fail-closed pre-append budget gate (`P1 #13`):
+        // If `active_cap == 0` (e.g., positive local blob budget smaller than
+        // `reserved_publication_headroom_bytes`) or the single frame itself can
+        // never fit `active_cap`, pause cleanly WITHOUT appending unchecked bytes!
+        if active_cap == 0 || wire_len > active_cap {
+            let reason = if active_cap == 0 {
+                format!(
+                    "recording_budget_below_publication_headroom:budget={}<headroom={}",
+                    self.config
+                        .session_cap_bytes
+                        .min(self.config.node_local_blob_budget_bytes),
+                    self.config.reserved_publication_headroom_bytes
+                )
+            } else {
+                format!("frame_exceeds_active_recording_budget:{wire_len}>{active_cap}")
+            };
+            self.manifest.paused = true;
+            if self.manifest.frame_count == 0 && active_cap == 0 {
+                self.manifest.recording_state = RecordingState::Unavailable;
+                self.manifest.completeness = RecordingCompleteness::Unavailable;
+            } else {
+                self.manifest.recording_state = RecordingState::Interrupted;
+                self.manifest.completeness = RecordingCompleteness::Interrupted;
+            }
+            self.manifest.unavailable_reason = Some(reason.clone());
+            self.publish_manifest_atomic(&[])?;
+            return Ok(AppendOutcome::PausedKeyframeOmitted { reason });
+        }
+
         // Decide whether this frame belongs in Head or Rotating Tail.
         let head_len = self
             .manifest
@@ -723,6 +793,33 @@ impl MhRecRecorder {
                         self.config.zstd_level,
                     )
                 });
+
+            // Dry-run check BEFORE evicting any existing tail segment (`P1 #13`):
+            // Verify that at least `head_bytes + wire_len + gap_allowance` fits `active_cap`
+            // and at least one tail segment exists to evict. If not, preserve ALL existing
+            // frames and pause cleanly without appending unchecked bytes!
+            let tail_count = self.manifest.segments.iter().filter(|s| !s.is_head).count();
+            let head_only_bytes: u64 = self
+                .manifest
+                .segments
+                .iter()
+                .filter(|s| s.is_head)
+                .map(|s| s.byte_len)
+                .sum();
+            let min_post_evict_bytes = head_only_bytes.saturating_add(wire_len);
+            if tail_count == 0 || min_post_evict_bytes > active_cap {
+                let reason = format!(
+                    "recording_budget_exhausted_no_evictable_tail:projected={}>active_cap={}",
+                    self.manifest.total_compressed_bytes.saturating_add(wire_len),
+                    active_cap
+                );
+                self.manifest.paused = true;
+                self.manifest.completeness = RecordingCompleteness::Interrupted;
+                self.manifest.recording_state = RecordingState::Interrupted;
+                self.manifest.unavailable_reason = Some(reason.clone());
+                self.publish_manifest_atomic(&[])?;
+                return Ok(AppendOutcome::PausedKeyframeOmitted { reason });
+            }
 
             let kf_needed_bytes = match candidate_kf.as_ref() {
                 Some(Ok(kf)) => kf.header.total_wire_len() as u64,
@@ -893,6 +990,27 @@ impl MhRecRecorder {
                     )?;
                 }
 
+                // Final hard invariant check before writing data frame post-rotation (`P1 #13`).
+                if self
+                    .current_active_bytes()
+                    .saturating_add(frame.header.total_wire_len() as u64)
+                    > active_cap
+                {
+                    let reason = format!(
+                        "recording_budget_exceeded_post_rotation:projected={}>active_cap={}",
+                        self.current_active_bytes()
+                            .saturating_add(frame.header.total_wire_len() as u64),
+                        active_cap
+                    );
+                    self.manifest.paused = true;
+                    self.manifest.completeness = RecordingCompleteness::Interrupted;
+                    self.manifest.recording_state = RecordingState::Interrupted;
+                    self.manifest.unavailable_reason = Some(reason.clone());
+                    self.recompute_totals_and_ranges()?;
+                    self.publish_manifest_atomic(&superseded_files)?;
+                    return Ok(AppendOutcome::PausedKeyframeOmitted { reason });
+                }
+
                 self.manifest.completeness = RecordingCompleteness::Compacted;
                 self.manifest.recording_state = RecordingState::Compacted;
 
@@ -922,6 +1040,21 @@ impl MhRecRecorder {
                     keyframe_written,
                 });
             }
+        }
+
+        // Strict pre-append cap invariant (`P1 #13`): NEVER fall through to an unchecked write!
+        if self.current_active_bytes().saturating_add(wire_len) > active_cap {
+            let reason = format!(
+                "recording_budget_exhausted:projected={}>active_cap={}",
+                self.current_active_bytes().saturating_add(wire_len),
+                active_cap
+            );
+            self.manifest.paused = true;
+            self.manifest.completeness = RecordingCompleteness::Interrupted;
+            self.manifest.recording_state = RecordingState::Interrupted;
+            self.manifest.unavailable_reason = Some(reason.clone());
+            self.publish_manifest_atomic(&[])?;
+            return Ok(AppendOutcome::PausedKeyframeOmitted { reason });
         }
 
         // No rotation needed: select current active tail segment or open a fresh one once segment target reached.
@@ -1337,5 +1470,112 @@ mod tests {
             .append_output::<fn(u64) -> Vec<u8>>(9999, 10000, offset, b"after pause", None)
             .unwrap();
         assert_eq!(skipped, AppendOutcome::SkippedPaused);
+    }
+
+    #[test]
+    fn recovery_ignores_and_cleans_superseded_and_uncommitted_tail_segments() {
+        let tmp = TempDir::new().unwrap();
+        let rec_dir = tmp.path().join("superseded-tail-recovery");
+        let cfg = MhRecConfig::standard(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            80,
+            24,
+            1_700_000_000_000,
+            64 * 1024 * 1024,
+        );
+
+        let valid_frames: u64;
+        {
+            let (mut rec, _) = MhRecRecorder::recover_or_open(rec_dir.clone(), cfg.clone()).unwrap();
+            rec.append_output::<fn(u64) -> Vec<u8>>(10, 11, 0, b"committed-head\r\n", None)
+                .unwrap();
+            valid_frames = rec.manifest().frame_count;
+            assert_eq!(valid_frames, 1);
+        }
+
+        // Simulate crash AFTER atomic manifest publication but BEFORE unlinking a superseded
+        // tail file AND also simulate an uncommitted rotation tail file left on disk.
+        let stale_frame =
+            SealedFrame::seal(99, 100, 101, 500, 510, FrameKind::Output, b"stale-tail", 3)
+                .unwrap();
+        let superseded_path = rec_dir.join("tail-00000000.mhrec");
+        let uncommitted_path = rec_dir.join("tail-00000099.mhrec");
+        fs::write(&superseded_path, stale_frame.to_wire_bytes()).unwrap();
+        fs::write(&uncommitted_path, stale_frame.to_wire_bytes()).unwrap();
+
+        let (recovered, report) = MhRecRecorder::recover_or_open(rec_dir.clone(), cfg).unwrap();
+        assert_eq!(report.removed_uncommitted_or_superseded_segments, 2);
+        assert_eq!(recovered.manifest().frame_count, valid_frames);
+        assert_eq!(recovered.manifest().segments.len(), 1);
+        assert!(!superseded_path.exists(), "superseded tail must be unlinked");
+        assert!(!uncommitted_path.exists(), "uncommitted rotation tail must be unlinked");
+    }
+
+    #[test]
+    fn tiny_positive_budget_below_headroom_pauses_without_appending_unchecked_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let rec_dir = tmp.path().join("tiny-budget");
+        // Positive budget (64 KiB) strictly smaller than 576 KiB reserved headroom -> active_cap == 0!
+        let cfg = MhRecConfig::standard(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            80,
+            24,
+            1_700_000_000_000,
+            64 * 1024,
+        );
+        assert_eq!(cfg.effective_active_cap_bytes(), 0);
+        let (mut rec, _) = MhRecRecorder::recover_or_open(rec_dir.clone(), cfg).unwrap();
+
+        let outcome = rec
+            .append_output::<fn(u64) -> Vec<u8>>(100, 101, 0, b"must not be written", None)
+            .unwrap();
+        assert!(matches!(outcome, AppendOutcome::PausedKeyframeOmitted { .. }));
+        assert_eq!(rec.manifest().total_compressed_bytes, 0);
+        assert_eq!(rec.manifest().frame_count, 0);
+        assert!(rec.manifest().segments.is_empty());
+        assert!(rec.manifest().paused);
+        assert_eq!(rec.manifest().recording_state, RecordingState::Unavailable);
+
+        // Also verify when Head fits but no evictable tail exists and next frame overflows active_cap:
+        let rec_dir2 = tmp.path().join("head-only-full");
+        let mut cfg2 = MhRecConfig::standard(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            80,
+            24,
+            1_700_000_000_000,
+            RESERVED_PUBLICATION_HEADROOM_BYTES + 256,
+        );
+        cfg2.session_cap_bytes = RESERVED_PUBLICATION_HEADROOM_BYTES + 256;
+        cfg2.head_cap_bytes = 256;
+        let (mut rec2, _) = MhRecRecorder::recover_or_open(rec_dir2, cfg2).unwrap();
+        let ok1 = rec2
+            .append_output::<fn(u64) -> Vec<u8>>(100, 101, 0, b"small-head-entry", None)
+            .unwrap();
+        assert!(matches!(ok1, AppendOutcome::Appended { .. }));
+        let saved_bytes = rec2.manifest().total_compressed_bytes;
+        assert!(saved_bytes > 0 && saved_bytes <= 256);
+
+        // Next frame cannot fit within 256 B active_cap and there are 0 tail segments to evict!
+        let mut big = vec![0u8; 400];
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        for b in &mut big {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = (s & 0xFF) as u8;
+        }
+        let overflow = rec2
+            .append_output::<fn(u64) -> Vec<u8>>(200, 201, 16, &big, None)
+            .unwrap();
+        assert!(matches!(overflow, AppendOutcome::PausedKeyframeOmitted { .. }));
+        assert_eq!(
+            rec2.manifest().total_compressed_bytes,
+            saved_bytes,
+            "existing frames must be preserved and ZERO unchecked bytes appended"
+        );
+        assert_eq!(rec2.manifest().recording_state, RecordingState::Interrupted);
     }
 }

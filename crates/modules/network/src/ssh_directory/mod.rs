@@ -410,23 +410,43 @@ pub fn routes() -> Router<NetworkState> {
 /// Trigger startup recovery of any persisted agents needing projection backfill.
 pub fn spawn_backfill_recovery(state: NetworkState) {
     tokio::spawn(async move {
-        let _ = state
+        if let Ok(scheduled) = state
             .ssh_directory_resync
             .scan_and_schedule_backfill(&state.ssh_directory, None, |aid| {
                 state.fleet.rc_hub.is_agent_online(aid)
             })
-            .await;
+            .await
+        {
+            for req in scheduled {
+                let _ = state.fleet.rc_hub.send_to_agent(
+                    req.agent_id,
+                    meshharbor_remote_control::signaling::ServerMsg::SshDirectoryResync {
+                        publisher_epoch: req.publisher_epoch,
+                    },
+                );
+            }
+        }
     });
 }
 
 /// Trigger reconnect backfill check for a newly connected agent.
 pub async fn on_agent_connected(state: &NetworkState, tenant_id: ObjectId, agent_id: ObjectId) {
-    let _ = state
+    if let Ok(scheduled) = state
         .ssh_directory_resync
         .scan_and_schedule_backfill(&state.ssh_directory, Some(tenant_id), |aid| {
             aid == agent_id || state.fleet.rc_hub.is_agent_online(aid)
         })
-        .await;
+        .await
+    {
+        for req in scheduled {
+            let _ = state.fleet.rc_hub.send_to_agent(
+                req.agent_id,
+                meshharbor_remote_control::signaling::ServerMsg::SshDirectoryResync {
+                    publisher_epoch: req.publisher_epoch,
+                },
+            );
+        }
+    }
 }
 
 /// Mark an agent's sessions `connectivity_state = offline` (NEVER `process_state = lost`!).

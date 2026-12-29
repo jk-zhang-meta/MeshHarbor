@@ -1741,6 +1741,13 @@ impl DaemonState {
 
         self.primary_retired.store(true, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
+        // Immediately advance local account_epoch to terminate active binary session
+        // streams and abort in-flight handoffs on sign-out, account switch, or
+        // credential revocation (`P1 #8`).
+        if let Some(hub) = crate::local_http_api::primary_hub() {
+            hub.on_account_transition("", "retire_primary_runtime");
+            hub.clipboard.clear_on_logout().await;
+        }
         if let Some(orgs) = self.orgs.as_ref()
             && let Ok(rows) = orgs.lock()
         {
@@ -4800,16 +4807,22 @@ impl LocalApiState for DaemonState {
                 };
             }
         };
-        // d) Arm supervisor restart and ALWAYS return Response::ProfileSwitched when
-        //    committed so the LocalAPI dispatcher commits the restart.
+        // d) Advance local account epoch onto the newly committed profile so any
+        //    subsequent local stream/handoff binds to the new active profile (`P1 #8`),
+        //    then arm supervisor restart.
+        let active_id = manifest
+            .active_profile_id
+            .clone()
+            .unwrap_or_else(|| profile_id.to_string());
+        if let Some(hub) = crate::local_http_api::primary_hub() {
+            hub.on_account_transition(&active_id, "profile_switch_commit");
+        }
         let (restart_triggered, _restart_needed) =
             self.try_arm_supervisor_restart("switching active profile").await;
         self.bump_config();
         self.bump_status();
         Response::ProfileSwitched {
-            active_profile_id: manifest
-                .active_profile_id
-                .unwrap_or_else(|| profile_id.to_string()),
+            active_profile_id: active_id,
             generation: manifest.generation,
             restart_triggered,
         }

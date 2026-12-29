@@ -619,16 +619,23 @@ impl PtyProcess {
         max_bytes: usize,
     ) -> (Vec<u8>, PtyOutputDrainStatus) {
         let mut out = Vec::new();
+        let mut clipped_pending = false;
         if !self.pending.is_empty() {
             let take = self.pending.len().min(max_bytes);
             out.extend_from_slice(&self.pending[..take]);
-            self.pending.drain(..take);
+            if take < self.pending.len() {
+                clipped_pending = true;
+            }
+            self.pending.clear();
         }
         let rem_cap = max_bytes.saturating_sub(out.len());
-        let (rest, status) =
+        let (rest, mut status) =
             drain_output_channel_until_eof(&mut self.out_rx, timeout, rem_cap).await;
         out.extend_from_slice(&rest);
-        if status.is_incomplete() {
+        if clipped_pending && status == PtyOutputDrainStatus::Complete {
+            status = PtyOutputDrainStatus::Clipped;
+        }
+        if matches!(status, PtyOutputDrainStatus::IncompleteForcedClose) {
             self._pc.close();
         }
         (out, status)

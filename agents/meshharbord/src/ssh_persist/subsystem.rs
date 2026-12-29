@@ -1031,6 +1031,7 @@ async fn handle_open_v2(
         shell_or_cmd: open.command.clone(),
         host_name: None,
         cancel: Some(ctx.cancel.clone()),
+        ..Default::default()
     };
 
     let (eff_ram, _) = catalog_ops::probe_effective_ram_and_avail();

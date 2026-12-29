@@ -6962,6 +6962,7 @@
     "rc:ingress.telemetry",
     "rc:ingress.dial",
     "rc:vpn.command_result",
+    "rc:ssh.directory_envelope",
     "rc:accounts.request",
     "rc:agent.two_factor",
     "rc:share.ssh.setup",
@@ -7071,6 +7072,7 @@
     "rc:account.quick_drop",
     "rc:device.wol_relay",
     "rc:device.power",
+    "rc:ssh.directory_resync",
     "rc:pong",
     "rc:error",
     "rc:overlay.netmap"
@@ -7145,6 +7147,7 @@
     "rc:share.ssh.lease.challenge": "network",
     "rc:share.ssh.prepared": "network",
     "rc:ssh.activity": "network",
+    "rc:ssh.directory_envelope": "network",
     "rc:ssh.grant_ack": "network",
     "rc:ssh.mgmt_resp": "network",
     "rc:ssh.request": "network",

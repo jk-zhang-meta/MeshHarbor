@@ -294,14 +294,7 @@ pub fn probe_linux_live_survival(
     let systemd_present = Path::new("/run/systemd/system").exists();
     let daemon_cgroup_text = std::fs::read_to_string("/proc/self/cgroup").ok();
     let host_cgroup_text = host_pid
-        .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok())
-        .or_else(|| {
-            if host_pid.is_none() {
-                daemon_cgroup_text.clone()
-            } else {
-                None
-            }
-        });
+        .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
 
     let units = [
         "/usr/lib/systemd/system/meshharbord.service",
@@ -341,23 +334,73 @@ pub fn probe_linux_live_survival(
     })
 }
 
+/// Parse a boolean `<key>...</key><true/>|<false/>` entry from an Apple XML plist,
+/// ignoring XML comments and rejecting `<false/>` honestly (`P2 #7`).
+pub fn parse_macos_plist_bool(plist_xml: &str, key: &str) -> Option<bool> {
+    // Strip XML comments (`<!-- ... -->`) first so commented keys never match.
+    let mut cleaned = String::with_capacity(plist_xml.len());
+    let mut rest = plist_xml;
+    while let Some(start) = rest.find("<!--") {
+        cleaned.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+
+    let key_tag = format!("<key>{key}</key>");
+    let mut search = cleaned.as_str();
+    while let Some(pos) = search.find(&key_tag) {
+        let after = search[pos + key_tag.len()..].trim_start();
+        if let Some(tail) = after.strip_prefix("<true") {
+            let t = tail.trim_start();
+            if t.starts_with("/>") {
+                return Some(true);
+            }
+        }
+        if let Some(tail) = after.strip_prefix("<false") {
+            let t = tail.trim_start();
+            if t.starts_with("/>") {
+                return Some(false);
+            }
+        }
+        search = &search[pos + key_tag.len()..];
+    }
+    None
+}
+
 /// Live OS-level macOS survival probe.
 #[cfg(target_os = "macos")]
 pub fn probe_macos_live_survival(ipc_ready: bool) -> PersistenceCapabilities {
-    let plists = [
-        "/Library/LaunchDaemons/fans.itachi.meshharbor.daemon.plist",
-        "/Library/LaunchAgents/fans.itachi.meshharbor.agent.plist",
-    ];
+    let is_root_launch_daemon = unsafe { libc::geteuid() } == 0;
+    let mut candidate_plists: Vec<std::path::PathBuf> = Vec::new();
+    if is_root_launch_daemon {
+        candidate_plists.push(std::path::PathBuf::from(
+            "/Library/LaunchDaemons/fans.itachi.meshharbor.daemon.plist",
+        ));
+    } else {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            candidate_plists.push(
+                std::path::PathBuf::from(home)
+                    .join("Library/LaunchAgents/fans.itachi.meshharbor.agent.plist"),
+            );
+        }
+        candidate_plists.push(std::path::PathBuf::from(
+            "/Library/LaunchAgents/fans.itachi.meshharbor.agent.plist",
+        ));
+    }
     let mut abandon = None;
-    for p in plists {
-        if let Ok(content) = std::fs::read_to_string(p) {
-            abandon = Some(content.contains("AbandonProcessGroup"));
-            if abandon == Some(true) {
-                break;
-            }
+    for p in candidate_plists {
+        if let Ok(content) = std::fs::read_to_string(&p) {
+            abandon = parse_macos_plist_bool(&content, "AbandonProcessGroup");
+            break;
         }
     }
-    let is_root_launch_daemon = unsafe { libc::geteuid() } == 0;
     assess_macos_survival(&MacOsSurvivalInputs {
         abandon_process_group: abandon,
         ipc_ready,
@@ -490,5 +533,57 @@ mod tests {
             trapped.survives_package_upgrade,
             SurvivalAxis::Degraded { .. }
         ));
+    }
+
+    #[test]
+    fn macos_plist_bool_parser_distinguishes_true_false_and_comments() {
+        let plist_true = r#"
+            <plist version="1.0"><dict>
+                <key>Label</key><string>fans.itachi.meshharbor.daemon</string>
+                <key>AbandonProcessGroup</key>
+                <true/>
+            </dict></plist>
+        "#;
+        assert_eq!(parse_macos_plist_bool(plist_true, "AbandonProcessGroup"), Some(true));
+
+        let plist_false = r#"
+            <plist version="1.0"><dict>
+                <key>AbandonProcessGroup</key>
+                <false />
+            </dict></plist>
+        "#;
+        assert_eq!(parse_macos_plist_bool(plist_false, "AbandonProcessGroup"), Some(false));
+
+        let plist_commented = r#"
+            <plist version="1.0"><dict>
+                <!-- <key>AbandonProcessGroup</key><true/> -->
+                <key>KeepAlive</key><true/>
+            </dict></plist>
+        "#;
+        assert_eq!(parse_macos_plist_bool(plist_commented, "AbandonProcessGroup"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_live_survival_probe_with_none_pid_never_substitutes_daemon_cgroup() {
+        // Without a host PID, we cannot verify scope placement when systemd is present;
+        // verify specifically that passing None does not silently copy /proc/self/cgroup
+        // into a Verified scope match.
+        let caps = probe_linux_live_survival(
+            Some("meshharbor-ssh-nonexistent-unit.scope".into()),
+            None,
+            true,
+        );
+        if std::path::Path::new("/run/systemd/system").exists()
+            && !std::path::Path::new("/.dockerenv").exists()
+            && !std::path::Path::new("/run/.containerenv").exists()
+        {
+            assert_eq!(
+                caps.survives_daemon_restart,
+                SurvivalAxis::degraded("cgroup_read_failed")
+            );
+        }
+        assert_eq!(caps.survives_host_crash, SurvivalAxis::No);
+        assert_eq!(caps.survives_reboot, SurvivalAxis::No);
     }
 }

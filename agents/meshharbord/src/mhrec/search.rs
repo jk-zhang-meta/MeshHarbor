@@ -88,10 +88,14 @@ pub fn search_recording_dir(
 
     let manifest_raw = fs::read(dir.join(MANIFEST_FILE_NAME))?;
     let manifest: MhRecManifest = serde_json::from_slice(&manifest_raw)?;
-    let needle = if case_sensitive {
-        trimmed.to_string()
+    let needle_bytes: Vec<u8> = if case_sensitive {
+        trimmed.as_bytes().to_vec()
     } else {
-        trimmed.to_ascii_lowercase()
+        trimmed
+            .as_bytes()
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .collect()
     };
 
     let mut hits = Vec::new();
@@ -132,21 +136,20 @@ pub fn search_recording_dir(
             scanned_decompressed_bytes =
                 scanned_decompressed_bytes.saturating_add(plain.len() as u64);
 
-            let text = String::from_utf8_lossy(&plain);
-            let haystack = if case_sensitive {
-                text.to_string()
-            } else {
-                text.to_ascii_lowercase()
-            };
-
+            // Search raw bytes directly so lossy UTF-8 replacement (`U+FFFD` expanding 1B -> 3B)
+            // NEVER shifts reported `raw_offset` (`P2 #5`).
             let mut search_from = 0usize;
-            while let Some(rel_idx) = haystack[search_from..].find(&needle) {
-                let match_idx = search_from + rel_idx;
-                let snippet = extract_snippet(&text, match_idx, needle.len());
+            while let Some(match_raw_idx) =
+                find_raw_bytes(&plain, &needle_bytes, case_sensitive, search_from)
+            {
+                let snippet = extract_raw_snippet(&plain, match_raw_idx, needle_bytes.len());
                 hits.push(LocalRecordingHit {
                     session_id: manifest.session_id,
                     frame_seq: frame.header.frame_seq,
-                    raw_offset: frame.header.raw_offset_start.saturating_add(match_idx as u64),
+                    raw_offset: frame
+                        .header
+                        .raw_offset_start
+                        .saturating_add(match_raw_idx as u64),
                     ts_ms: frame.header.ts_start_ms,
                     snippet,
                 });
@@ -155,8 +158,8 @@ pub fn search_recording_dir(
                     truncation_reason = Some(SearchTruncationReason::MaxHits);
                     break 'outer;
                 }
-                search_from = match_idx.saturating_add(needle.len().max(1));
-                if search_from >= haystack.len() {
+                search_from = match_raw_idx.saturating_add(needle_bytes.len().max(1));
+                if search_from >= plain.len() {
                     break;
                 }
             }
@@ -179,16 +182,59 @@ pub fn search_recording_dir(
     })
 }
 
-fn extract_snippet(text: &str, match_byte: usize, needle_len: usize) -> String {
-    let mut start = match_byte.saturating_sub(48);
-    while start > 0 && !text.is_char_boundary(start) {
-        start -= 1;
+fn find_raw_bytes(
+    haystack: &[u8],
+    needle_lower_or_exact: &[u8],
+    case_sensitive: bool,
+    from: usize,
+) -> Option<usize> {
+    let nlen = needle_lower_or_exact.len();
+    if nlen == 0 || from >= haystack.len() || haystack.len() - from < nlen {
+        return None;
     }
-    let mut end = (match_byte + needle_len + 48).min(text.len());
-    while end < text.len() && !text.is_char_boundary(end) {
-        end += 1;
+    let slice = &haystack[from..];
+    if case_sensitive {
+        slice
+            .windows(nlen)
+            .position(|w| w == needle_lower_or_exact)
+            .map(|p| from + p)
+    } else {
+        slice
+            .windows(nlen)
+            .position(|w| {
+                w.iter()
+                    .zip(needle_lower_or_exact.iter())
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            })
+            .map(|p| from + p)
     }
-    text[start..end].replace(['\r', '\n'], " ")
+}
+
+fn extract_raw_snippet(raw: &[u8], match_raw_idx: usize, needle_len: usize) -> String {
+    let start = match_raw_idx.saturating_sub(48);
+    let end = match_raw_idx.saturating_add(needle_len + 48).min(raw.len());
+    String::from_utf8_lossy(&raw[start..end]).replace(['\r', '\n'], " ")
+}
+
+/// Broker-guarded local recording search enforcing `max_concurrent_compression_search_workers`.
+pub fn search_recording_dir_guarded(
+    broker: &crate::ssh_persist::resource_broker::NodeResourceBroker,
+    dir: &Path,
+    query: &str,
+    case_sensitive: bool,
+    bounds: LocalSearchBounds,
+) -> Result<LocalSearchReport, MhRecError> {
+    broker
+        .acquire_search_compression_worker()
+        .map_err(|e| MhRecError::Unavailable(e.to_string()))?;
+    struct WorkerRelease<'a>(&'a crate::ssh_persist::resource_broker::NodeResourceBroker);
+    impl Drop for WorkerRelease<'_> {
+        fn drop(&mut self) {
+            self.0.release_search_compression_worker();
+        }
+    }
+    let _guard = WorkerRelease(broker);
+    search_recording_dir(dir, query, case_sensitive, bounds)
 }
 
 #[cfg(test)]
@@ -260,5 +306,43 @@ mod tests {
             Some(SearchTruncationReason::MaxDecompressedBytes)
         );
         assert!(by_bytes.scanned_frames < 10);
+    }
+
+    #[test]
+    fn raw_search_offsets_remain_exact_after_invalid_utf8_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let rec_dir = tmp.path().join("search-invalid-utf8");
+        let cfg = MhRecConfig::standard(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            80,
+            24,
+            1_700_000_000_000,
+            64 * 1024 * 1024,
+        );
+        let (mut rec, _) = MhRecRecorder::recover_or_open(rec_dir.clone(), cfg).unwrap();
+
+        // 3 invalid UTF-8 bytes (0xFF, 0xFE, 0x80) precede `TARGET_TOKEN` at relative raw offset 3!
+        rec.append_output::<fn(u64) -> Vec<u8>>(
+            1_700_000_000_000,
+            1_700_000_000_050,
+            100,
+            b"\xFF\xFE\x80TARGET_TOKEN_END",
+            None,
+        )
+        .unwrap();
+
+        let ci = search_recording_dir(&rec_dir, "target_token", false, LocalSearchBounds::default())
+            .unwrap();
+        assert_eq!(ci.hits.len(), 1);
+        assert_eq!(
+            ci.hits[0].raw_offset, 103,
+            "raw_offset MUST be 100 + 3 = 103, not shifted by lossy U+FFFD expansion"
+        );
+
+        let cs = search_recording_dir(&rec_dir, "TARGET_TOKEN", true, LocalSearchBounds::default())
+            .unwrap();
+        assert_eq!(cs.hits.len(), 1);
+        assert_eq!(cs.hits[0].raw_offset, 103);
     }
 }

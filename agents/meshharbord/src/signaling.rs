@@ -804,6 +804,17 @@ pub struct OrgCtx {
     /// control plane used to register/revoke RC sessions and advertise `quic_endpoint` +
     /// `quic_cert_sha256` into signaling (`rc:consent` -> `rc:ready`).
     pub rc_quic_host: Option<crate::rc_quic_host::RcQuicHostControl>,
+    /// Serialized Directory Publisher Actor emitting authenticated `DirectoryEnvelope`s
+    /// over agent signaling (`P1 #4`).
+    pub directory_publisher: Option<crate::ssh_persist::directory_publisher::DirectoryPublisherHandle>,
+    pub directory_out_rx: Option<
+        Arc<
+            tokio::sync::Mutex<
+                mpsc::Receiver<meshharbor_node_core::session::DirectoryEnvelope>,
+            >,
+        >,
+    >,
+    directory_connected_once: Arc<AtomicBool>,
 }
 
 impl OrgCtx {
@@ -843,6 +854,9 @@ impl OrgCtx {
             vpn: None,
             public_ingress: None,
             rc_quic_host: None,
+            directory_publisher: None,
+            directory_out_rx: None,
+            directory_connected_once: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -867,7 +881,27 @@ impl OrgCtx {
             vpn: None,
             public_ingress: None,
             rc_quic_host: None,
+            directory_publisher: None,
+            directory_out_rx: None,
+            directory_connected_once: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Attach the serialized SSH Session Directory Publisher Actor (`P1 #4`, primary org only).
+    pub fn with_directory_publisher(
+        mut self,
+        publisher: crate::ssh_persist::directory_publisher::DirectoryPublisherHandle,
+        out_rx: Arc<
+            tokio::sync::Mutex<
+                mpsc::Receiver<meshharbor_node_core::session::DirectoryEnvelope>,
+            >,
+        >,
+    ) -> Self {
+        if self.is_primary {
+            self.directory_publisher = Some(publisher);
+            self.directory_out_rx = Some(out_rx);
+        }
+        self
     }
 
     /// Attach the host-side HarborFabric RC QUIC direct media listener handle (P1-R5-10).
@@ -3237,6 +3271,51 @@ async fn connect_once(
     // (failing closed) when this control WS disconnects!
     let _bulk_v3_ws_guard = (!ctx.unenrolled)
         .then(|| crate::bulk_v3_broker::register_signaling_sink(&cfg.tenant_id, outbound_tx.clone()));
+    // Serialized SSH Directory Publisher forwarding (`P1 #4`): drain authenticated
+    // `DirectoryEnvelope`s onto `outbound_tx` while this primary WS is connected,
+    // aborting cleanly on disconnect so the next reconnect resumes without dropping frames.
+    struct DirForwardGuard(tokio::task::JoinHandle<()>);
+    impl Drop for DirForwardGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _directory_forward_guard = if ctx.is_primary && !ctx.unenrolled {
+        if let (Some(dir_pub), Some(dir_rx)) =
+            (ctx.directory_publisher.clone(), ctx.directory_out_rx.clone())
+        {
+            let is_reconnect = ctx
+                .directory_connected_once
+                .swap(true, Ordering::AcqRel);
+            let tx = outbound_tx.clone();
+            Some(DirForwardGuard(tokio::spawn(async move {
+                if is_reconnect {
+                    let _ = dir_pub.on_reconnect().await;
+                }
+                let mut guard = dir_rx.lock().await;
+                while let Some(env) = guard.recv().await {
+                    match serde_json::to_value(&env) {
+                        Ok(val) => {
+                            if tx
+                                .send(ClientMsg::SshDirectoryEnvelope { envelope: val })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(%e, "ssh-directory: failed serializing outbound DirectoryEnvelope");
+                        }
+                    }
+                }
+            })))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // FR-43 P2b — point the delegation channel at THIS connection's outbound
     // queue, so a worker's `SdpAnswer` / `Ice` reach the server.
     //
@@ -7555,6 +7634,7 @@ async fn handle_server_msg(
             // unchanged.
             if ctx.is_primary {
                 if let Some(hub) = crate::local_http_api::primary_hub() {
+                    hub.on_account_transition("", &format!("server_goodbye:{reason:?}"));
                     hub.clipboard.clear_on_logout().await;
                 }
                 tracing::error!(
@@ -9604,6 +9684,19 @@ async fn handle_server_msg(
                     })
                     .await;
             });
+        }
+        ServerMsg::SshDirectoryResync { publisher_epoch } => {
+            if let Some(dir_pub) = ctx
+                .directory_publisher
+                .clone()
+                .or_else(crate::ssh_persist::directory_publisher)
+            {
+                tokio::spawn(async move {
+                    if let Err(e) = dir_pub.handle_resync_request(publisher_epoch).await {
+                        warn!(%e, publisher_epoch, "ssh-directory: failed handling ServerMsg::SshDirectoryResync");
+                    }
+                });
+            }
         }
         ServerMsg::PublicIngressMap {
             revision,

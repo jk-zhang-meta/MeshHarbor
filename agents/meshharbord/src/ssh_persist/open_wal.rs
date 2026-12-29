@@ -493,7 +493,7 @@ impl OpenSessionWal {
                 .map_err(|e| format!("write wal record: {e}"))?;
         }
         file.sync_all().map_err(|e| format!("fsync wal: {e}"))?;
-        sync_dir_best_effort(&self.root_dir);
+        sync_dir_durable(&self.root_dir)?;
         Ok(())
     }
 
@@ -524,7 +524,10 @@ impl OpenSessionWal {
         }
         std::fs::rename(&tmp_path, &self.snapshot_path)
             .map_err(|e| format!("rename wal snapshot: {e}"))?;
-        // Reset WAL after snapshot is safely renamed.
+        // Strict crash-safe barrier (`P1 #16`): durably fsync the parent directory
+        // publishing the new snapshot name BEFORE truncating the WAL!
+        sync_dir_durable(&self.root_dir)?;
+        // Reset WAL ONLY AFTER snapshot rename is durably synced to disk.
         let mut wal_file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -533,7 +536,7 @@ impl OpenSessionWal {
             .map_err(|e| format!("truncate compacted wal: {e}"))?;
         wal_file.flush().map_err(|e| format!("flush wal: {e}"))?;
         wal_file.sync_all().map_err(|e| format!("fsync compacted wal: {e}"))?;
-        sync_dir_best_effort(&self.root_dir);
+        sync_dir_durable(&self.root_dir)?;
         Ok(())
     }
 }
@@ -688,17 +691,19 @@ fn decode_valid_wal_prefix(bytes: &[u8]) -> Vec<OpenWalRecord> {
     out
 }
 
-fn sync_dir_best_effort(dir: &Path) {
+fn sync_dir_durable(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
+        let d = File::open(dir)
+            .map_err(|e| format!("open wal dir {} for fsync: {e}", dir.display()))?;
+        d.sync_all()
+            .map_err(|e| format!("fsync wal dir {}: {e}", dir.display()))?;
     }
     #[cfg(not(unix))]
     {
         let _ = dir;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -866,5 +871,51 @@ mod tests {
                 preassigned_session_id: sid2
             }
         );
+    }
+
+    #[test]
+    fn compaction_durably_syncs_snapshot_before_truncating_wal_and_preserves_all_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = OpenSessionWal::open(dir.path()).expect("open wal");
+        let t0 = 9_000_000u64;
+        let mut expected = Vec::new();
+        // Drive >= AUTO_COMPACT_THRESHOLD records so compact_locked executes.
+        for i in 0..140u64 {
+            let op = Uuid::new_v4();
+            let sid = SessionId::generate();
+            let inc = Uuid::new_v4();
+            let mut digest = [0u8; 32];
+            digest[0..8].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(
+                wal.begin_opening("alice", op, sid, digest, t0 + i, t0 + i + 600_000, t0 + i)
+                    .unwrap(),
+                BeginOpeningDecision::Proceed {
+                    preassigned_session_id: sid
+                }
+            );
+            wal.commit_opened("alice", op, sid, inc, t0 + i + 1).unwrap();
+            expected.push((op, sid, inc));
+        }
+        assert!(dir.path().join("open-session.snapshot.json").exists());
+        drop(wal);
+
+        let reopened = OpenSessionWal::open(dir.path()).expect("reopen after compaction");
+        for (op, sid, inc) in expected {
+            let entry = reopened.get("alice", op).unwrap().expect("entry preserved");
+            assert_eq!(
+                entry.state,
+                OpenEntryState::Opened {
+                    session_id: sid,
+                    host_incarnation: inc,
+                    committed_at_unix_ms: match entry.state {
+                        OpenEntryState::Opened {
+                            committed_at_unix_ms,
+                            ..
+                        } => committed_at_unix_ms,
+                        _ => unreachable!(),
+                    },
+                }
+            );
+        }
     }
 }

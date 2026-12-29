@@ -31,6 +31,15 @@ use crate::ssh_pty_host::{
     HostQueryV2, HostStateRespV2, IPC_V2_QUERY_STATE, IPC_V2_STATE_RESP,
 };
 
+/// Optional durable `OpenSession` WAL envelope fields carried through idempotent open.
+#[derive(Debug, Clone, Default)]
+pub struct OpenSessionWalEnvelope {
+    pub operation_id: uuid::Uuid,
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub caller_request_digest: Option<[u8; 32]>,
+}
+
 /// Optional v2 session creation attributes forwarded from `OpenRequestV2`.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnV2Options {
@@ -40,6 +49,12 @@ pub struct SpawnV2Options {
     pub desired_carrier: Option<CarrierKind>,
     pub shell_or_cmd: Option<String>,
     pub host_name: Option<String>,
+    /// When `true`, opt out of local `.mhrec` recording for this session.
+    pub record_opt_out: bool,
+    /// Optional notification policy included in canonical `OpenSession` request digest.
+    pub notify_policy: Option<meshharbor_node_core::session::NotifyPolicy>,
+    /// Optional explicit durable `OpenSession` WAL envelope (`operation_id`, expiry, digest).
+    pub open_envelope: Option<OpenSessionWalEnvelope>,
     /// Parent SSH session-generation cancellation token carried through
     /// `pending_spawns` reservation and `sessions` publication so a generation
     /// close (`close_all_and_wait`) can never race past an in-flight Open (`Codex R4 F1`).
@@ -2272,6 +2287,8 @@ mod tests {
                 persist: PersistStatus::survives(),
                 scope_unit: None,
                 job_name: None,
+                host_incarnation: Some(uuid::Uuid::new_v4()),
+                host_pid: Some(std::process::id()),
             });
             hello.write_to(&mut stream).await.unwrap();
             let (ty, body) = read_raw_frame(&mut stream).await.unwrap().unwrap();
@@ -2298,6 +2315,8 @@ mod tests {
                 ttl: SessionTtl::default(),
                 expires_at_ms: Some(9_000_000),
                 text: None,
+                incomplete_drain: false,
+                recording_state: Some(meshharbor_node_core::session::RecordingState::Active),
             };
             let resp_bytes = serde_json::to_vec(&resp).unwrap();
             write_raw_frame(&mut stream, IPC_V2_STATE_RESP, &resp_bytes)
