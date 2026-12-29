@@ -1585,6 +1585,50 @@ mod overlay_wired {
                 );
             }
 
+            enum QuicWriteStatus {
+                Written,
+                AccountChanged,
+                WriteFailed(String),
+            }
+
+            async fn write_quic_len_frame_cancellable(
+                send: &mut SessionQuicSendStream,
+                epoch_rx: &mut watch::Receiver<u64>,
+                expected_epoch: u64,
+                payload: &[u8],
+            ) -> QuicWriteStatus {
+                if *epoch_rx.borrow() != expected_epoch {
+                    let _ = send.reset(0u32.into());
+                    return QuicWriteStatus::AccountChanged;
+                }
+                let outcome = {
+                    let write_fut = write_quic_len_frame(send, payload);
+                    tokio::pin!(write_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            changed = epoch_rx.changed() => {
+                                if changed.is_err() || *epoch_rx.borrow() != expected_epoch {
+                                    break QuicWriteStatus::AccountChanged;
+                                }
+                            }
+                            res = &mut write_fut => {
+                                break match res {
+                                    Ok(()) => QuicWriteStatus::Written,
+                                    Err(e) => QuicWriteStatus::WriteFailed(e),
+                                };
+                            }
+                        }
+                    }
+                };
+                if matches!(outcome, QuicWriteStatus::AccountChanged) {
+                    // `write_fut` is dropped; immediately send `RESET_STREAM` so a cancelled
+                    // partial length-prefixed frame can NEVER continue after transition (`Board A R10-P1`)!
+                    let _ = send.reset(0u32.into());
+                }
+                outcome
+            }
+
             let (mut send, recv) = stream_io.into_parts();
             let header = SessionQuicRpcRequest::Stream {
                 hello_wire: hello_wire.clone(),
@@ -1598,9 +1642,25 @@ mod overlay_wired {
             };
             let header_bytes =
                 serde_json::to_vec(&header).map_err(|e| format!("encode stream header: {e}"))?;
-            write_quic_len_frame(&mut send, &header_bytes)
+            match write_quic_len_frame_cancellable(&mut send, epoch_rx, expected_epoch, &header_bytes)
                 .await
-                .map_err(|e| format!("remote_target_unreachable: send stream hello: {e}"))?;
+            {
+                QuicWriteStatus::Written => {}
+                QuicWriteStatus::AccountChanged => {
+                    stream_outbound_grant.take();
+                    drop(send);
+                    drop(recv);
+                    drop(peer_lease);
+                    let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+                    return Err(
+                        "account_epoch_changed: account transitioned while writing initial stream header"
+                            .into(),
+                    );
+                }
+                QuicWriteStatus::WriteFailed(e) => {
+                    return Err(format!("remote_target_unreachable: send stream hello: {e}"));
+                }
+            }
 
             let spawn_quic_reader = |mut r: SessionQuicRecvStream| {
                 let (tx, rx) = mpsc::channel::<Result<Option<Vec<u8>>, String>>(128);
@@ -1853,6 +1913,7 @@ mod overlay_wired {
                     }
                 };
                 let (mut new_send, new_recv) = new_io.into_parts();
+                let request_had_resume_lease = tracked_lease.is_some();
                 let mig_hdr = SessionQuicRpcRequest::Stream {
                     hello_wire: hello_wire.to_vec(),
                     grant_id: mig_proof.grant_id,
@@ -2038,8 +2099,15 @@ mod overlay_wired {
                     || use_migration_proof_mode
                 {
                     TargetMigrationProofMode::MigrationProof
-                } else {
+                } else if request_had_resume_lease {
+                    // Only a lease-bearing (`resume_lease: Some(...)`) ordinary-proof success
+                    // distinguishes a legacy `03411d35b` target from an unflagged proof-capable
+                    // `87c82a733` target (Observer streams send `resume_lease: None`, which
+                    // `87c82a733` also accepts before expiry while supporting `"stream_migrate"`
+                    // after expiry — `Board C R10-P1`)!
                     TargetMigrationProofMode::LegacyStreamProof
+                } else {
+                    TargetMigrationProofMode::Unknown
                 };
 
                 SingleModeOutcome::Cutover(MigratedCutover {
@@ -2285,8 +2353,9 @@ mod overlay_wired {
             }
 
             // Run the proxy loop and unconditionally release ALL QUIC/reader/grant/lease
-            // ownership BEFORE awaiting any bounded WebSocket close (`Board A R9-P1 #3`)!
+            // ownership BEFORE awaiting any bounded WebSocket close (`Board A R9-P1 #3`, `R10-P1`)!
             let mut should_close_ws = false;
+            let mut reset_quic_send = false;
             loop {
                 // Flush backpressured WS Input frame as soon as `InputAck` opens 2 MiB headroom!
                 if let Some((raw, payload)) = stalled_ws_input.take() {
@@ -2294,8 +2363,23 @@ mod overlay_wired {
                     {
                         self.carrier_hub
                             .note_input_dispatched(payload.len().max(1) as u64);
-                        if write_quic_len_frame(&mut send, &raw).await.is_err() {
-                            break;
+                        match write_quic_len_frame_cancellable(
+                            &mut send,
+                            &mut *epoch_rx,
+                            expected_epoch,
+                            &raw,
+                        )
+                        .await
+                        {
+                            QuicWriteStatus::Written => {}
+                            QuicWriteStatus::AccountChanged => {
+                                should_close_ws = true;
+                                reset_quic_send = true;
+                                break;
+                            }
+                            QuicWriteStatus::WriteFailed(_) => {
+                                break;
+                            }
                         }
                     } else {
                         stalled_ws_input = Some((raw, payload));
@@ -2595,16 +2679,50 @@ mod overlay_wired {
                                         }
                                     }
                                 }
-                                if write_quic_len_frame(&mut send, raw.as_ref()).await.is_err() {
-                                    break;
+                                match write_quic_len_frame_cancellable(
+                                    &mut send,
+                                    &mut *epoch_rx,
+                                    expected_epoch,
+                                    raw.as_ref(),
+                                )
+                                .await
+                                {
+                                    QuicWriteStatus::Written => {}
+                                    QuicWriteStatus::AccountChanged => {
+                                        should_close_ws = true;
+                                        reset_quic_send = true;
+                                        break;
+                                    }
+                                    QuicWriteStatus::WriteFailed(_) => {
+                                        break;
+                                    }
                                 }
                             }
                             Some(Ok(Message::Ping(p))) => {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(500),
-                                    ws.send(Message::Pong(p)),
-                                )
-                                .await;
+                                let pong_fut = ws.send(Message::Pong(p));
+                                tokio::pin!(pong_fut);
+                                let mut epoch_changed = false;
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        changed = epoch_rx.changed() => {
+                                            if changed.is_err()
+                                                || *epoch_rx.borrow() != expected_epoch
+                                            {
+                                                epoch_changed = true;
+                                                break;
+                                            }
+                                        }
+                                        _ = tokio::time::timeout(
+                                            Duration::from_millis(500),
+                                            &mut pong_fut,
+                                        ) => break,
+                                    }
+                                }
+                                if epoch_changed {
+                                    should_close_ws = true;
+                                    break;
+                                }
                             }
                             Some(Ok(Message::Pong(_))) => {}
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
@@ -2615,10 +2733,14 @@ mod overlay_wired {
                     }
                 }
             }
-            // Release ALL stream/reader/grant/connection ownership BEFORE bounded WS close (`Board A R9-P1 #3`)!
+            // Release ALL stream/reader/grant/connection ownership BEFORE bounded WS close (`Board A R9-P1 #3`, `R10-P1`)!
             stream_outbound_grant.take();
             reader_handle.abort();
-            let _ = send.finish();
+            if reset_quic_send {
+                let _ = send.reset(0u32.into());
+            } else {
+                let _ = send.finish();
+            }
             drop(send);
             drop(quic_in_rx);
             drop(peer_lease);
@@ -10474,25 +10596,566 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
         // Fire account transition while `client_ws` is still unread/backpressured!
-        // `apply_migrated_cutover` MUST cancel immediately, close the replacement QUIC stream
-        // BEFORE awaiting bounded WS close, and exit promptly (NOT hang forever)!
+        // Assert replacement QUIC stream closes STRICTLY BEFORE `proxy_task` finishes its
+        // 500ms bounded `ws.close(None)` (proving release-before-WS-close ordering — Board A R10 P2)!
         let _epoch_2 = primary.on_account_transition("user-r9-other", "switch_during_cutover");
+        let closed_before_ws_close = tokio::time::Instant::now();
+        let pre_close_dl = closed_before_ws_close + std::time::Duration::from_millis(350);
+        while tokio::time::Instant::now() < pre_close_dl
+            && !mig_stream_closed.load(Ordering::SeqCst)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            mig_stream_closed.load(Ordering::SeqCst),
+            "cancelled cutover MUST close/release replacement QUIC stream BEFORE bounded 500ms WS close completes"
+        );
+        assert!(
+            !proxy_task.is_finished()
+                || closed_before_ws_close.elapsed() < std::time::Duration::from_millis(450),
+            "replacement stream closure must be observed while WS close is still blocked or faster than 500ms timeout"
+        );
+
         tokio::time::timeout(std::time::Duration::from_secs(2), proxy_task)
             .await
             .expect("account transition MUST cancel backpressured WS cutover promptly")
             .unwrap()
             .unwrap();
 
-        let close_dl = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while tokio::time::Instant::now() < close_dl && !mig_stream_closed.load(Ordering::SeqCst) {
+        drop(client_ws);
+        srv.abort();
+        p_os.abort();
+        p_so.abort();
+        drop(rt_orig);
+        primary.session_stream.set_local_tenant_id(prev_tenant);
+        primary.session_stream.set_local_agent_id(prev_agent);
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "ssh-server",
+        any(feature = "overlay-l3", feature = "overlay-netstack")
+    ))]
+    #[tokio::test]
+    async fn observer_migration_keeps_unknown_until_post_expiry_probe_on_87c82a733() {
+        use crate::ssh_persist::local_stream::verify_remote_stream_migration_signature;
+        use futures::{SinkExt, StreamExt};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tunnel_core::localapi::session_stream::{
+            SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello, SessionStreamReady,
+            SessionStreamRole,
+        };
+
+        let empty_view = || OverlayView {
+            path_trials: None,
+            self_ip: None,
+            self_ip6: None,
+            overlay_socks5_port: None,
+            peers: Vec::new(),
+            exit_node: None,
+            route_offer_withheld: None,
+            host_firewall: None,
+            dns: None,
+            srflx: None,
+            warm_relay: None,
+            direct_socks: Vec::new(),
+            derp_inbound_drops: None,
+            services: Vec::new(),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = match crate::local_http_api::primary_hub() {
+            Some(h) => h,
+            None => {
+                let h = crate::local_http_api::test_hub_for_crate(tmp.path());
+                crate::local_http_api::set_primary_hub(Arc::clone(&h));
+                h
+            }
+        };
+
+        let tenant = meshharbor_id::ObjectId::new();
+        let node_a = meshharbor_id::ObjectId::new();
+        let node_b = meshharbor_id::ObjectId::new();
+        let prev_tenant = primary.session_stream.local_tenant_id();
+        let prev_agent = primary.session_stream.local_agent_id();
+        primary
+            .session_stream
+            .set_local_tenant_id(Some(tenant.to_hex()));
+        primary
+            .session_stream
+            .set_local_agent_id(Some(node_a.to_hex()));
+
+        // Short 2_350 ms grant (2_000 ms cache margin + 350 ms usable window) so Migration #1
+        // runs BEFORE expiry with ordinary `"stream"` proof and Migration #2 runs AFTER expiry
+        // proving Observer did NOT prematurely lock into `LegacyStreamProof` (`Board C R10-P1`)!
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let epoch_1 = primary.on_account_transition("user-r10-obs", "init");
+        let (prep_id, pub_str) = primary
+            .session_stream
+            .prepare_outbound_session_grant(epoch_1, "user-r10-obs", now_ms)
+            .unwrap();
+        primary
+            .session_stream
+            .bind_prepared_outbound_session_grant(
+                epoch_1,
+                "user-r10-obs",
+                prep_id,
+                &node_b.to_hex(),
+                "g-r10-obs",
+                now_ms + 2_350,
+                now_ms,
+            )
+            .unwrap();
+
+        let (_tx_orig, rx_orig) = tokio::sync::watch::channel(empty_view());
+        let rt_orig =
+            SessionTransportRuntime::start_for_overlay_with_tenant(rx_orig, tenant, false)
+                .expect("start origin");
+        let demux_orig = rt_orig.demux();
+        let demux_target = tunnel_core::overlay::service_udp_demux::ServiceUdpDemux::new(64);
+        demux_orig.upsert_active_peer(tenant, node_b, Ipv4Addr::new(100, 64, 0, 2));
+        demux_target.upsert_active_peer(tenant, node_a, Ipv4Addr::new(100, 64, 0, 1));
+        let d_o1 = Arc::clone(&demux_orig);
+        let d_t1 = Arc::clone(&demux_target);
+        let p_ot = tokio::spawn(async move {
+            while let Some(out) = d_o1.next_verified_outbound().await {
+                let _ = d_t1.dispatch_ingress(
+                    tenant,
+                    node_a,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+        let d_o2 = Arc::clone(&demux_orig);
+        let d_t2 = Arc::clone(&demux_target);
+        let p_to = tokio::spawn(async move {
+            while let Some(out) = d_t2.next_verified_outbound().await {
+                let _ = d_o2.dispatch_ingress(
+                    tenant,
+                    node_b,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+
+        let ordinary_stream_opens = Arc::new(AtomicUsize::new(0));
+        let migration_proof_opens = Arc::new(AtomicUsize::new(0));
+        let ord_srv = Arc::clone(&ordinary_stream_opens);
+        let mig_srv = Arc::clone(&migration_proof_opens);
+        let pub_srv = pub_str.clone();
+        // Exact `87c82a733` target: Ready omits capability flag (`flags == 0`); accepts
+        // `is_migration: false` + `resume_lease: None` via `"stream"`, AND accepts
+        // `is_migration: true` via `"stream_migrate"` after admission grant expires!
+        let srv = spawn_custom_test_quic_server(Arc::clone(&demux_target), move |mut s, mut r| {
+            let ord_c = Arc::clone(&ord_srv);
+            let mig_c = Arc::clone(&mig_srv);
+            let pub_c = pub_srv.clone();
+            async move {
+                let Ok(Ok(Some(raw_hdr))) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    overlay_wired::read_quic_len_frame(&mut r),
+                )
+                .await else {
+                    return;
+                };
+                let req: SessionQuicRpcRequest = serde_json::from_slice(&raw_hdr).unwrap();
+                let SessionQuicRpcRequest::Stream {
+                    hello_wire,
+                    grant_id,
+                    grant_sig_b64,
+                    grant_nonce,
+                    resume_lease,
+                    is_migration,
+                    ..
+                } = req
+                else {
+                    return;
+                };
+                assert!(resume_lease.is_none(), "observer stream has resume_lease=None");
+                let hf = SessionStreamFrame::decode(&hello_wire).unwrap();
+                let hello: SessionStreamHello = serde_json::from_slice(&hf.payload).unwrap();
+                if is_migration {
+                    verify_remote_stream_migration_signature(
+                        &pub_c,
+                        &grant_sig_b64,
+                        &grant_id,
+                        node_a,
+                        tenant,
+                        hf.stream_id,
+                        hello.session_id,
+                        &grant_nonce,
+                    )
+                    .expect("observer post-expiry migration MUST present valid stream_migrate proof");
+                    mig_c.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    ord_c.fetch_add(1, Ordering::SeqCst);
+                }
+                let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                    initial_offset: 0,
+                    granted_credit_bytes: 65_536,
+                })
+                .unwrap();
+                // Exact `87c82a733`: flags == 0!
+                let ready_frame = SessionStreamFrame::new(
+                    SessionStreamFrameKind::Ready,
+                    hf.account_epoch,
+                    hf.stream_id,
+                    1,
+                    ready_payload,
+                );
+                let _ = overlay_wired::write_quic_len_frame(&mut s, &ready_frame.encode().unwrap())
+                    .await;
+                while let Ok(Some(_)) = overlay_wired::read_quic_len_frame(&mut r).await {}
+            }
+        });
+
+        let (ws_a, ws_b) = tokio::io::duplex(64 * 1024);
+        let mut client_ws = WebSocketStream::from_raw_socket(ws_a, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(ws_b, Role::Server, None).await;
+        let hello = SessionStreamHello {
+            agent_id: node_b.to_hex(),
+            session_id: uuid::Uuid::new_v4(),
+            host_incarnation: uuid::Uuid::new_v4(),
+            role: SessionStreamRole::Observer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            epoch_1,
+            uuid::Uuid::new_v4(),
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        );
+        let dialer = rt_orig.dialer();
+        let hub_orig = Arc::clone(&primary.session_stream);
+        let mut epoch_rx = primary.session_stream.subscribe_account_epoch();
+        let proxy_task = tokio::spawn(async move {
+            dialer
+                .proxy_ws_stream(
+                    &mut server_ws,
+                    &hello_frame,
+                    &hello,
+                    &hub_orig,
+                    &mut epoch_rx,
+                )
+                .await
+        });
+
+        // Wait for initial Ready on Observer stream.
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(msg, Message::Binary(_)));
+        assert_eq!(ordinary_stream_opens.load(Ordering::SeqCst), 1);
+
+        // Migration #1 BEFORE admission grant expires: Observer sends ordinary `"stream"` proof
+        // with `resume_lease: None`, succeeds, and MUST preserve `Unknown` (NOT `LegacyStreamProof`)!
+        let _ = rt_orig
+            .carrier_hub()
+            .force_test_migration(SessionCarrierKind::OrgRelayUdp);
+        let d1 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < d1 && ordinary_stream_opens.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            ordinary_stream_opens.load(Ordering::SeqCst),
+            2,
+            "observer pre-expiry migration #1 must succeed via ordinary stream proof"
+        );
+
+        // Wait past the 2_350 ms grant expiry so ordinary admission proof is expired!
+        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+
+        // Migration #2 AFTER admission grant expiry: because Migration #1 kept `Unknown`,
+        // Observer MUST automatically fall back to `"stream_migrate"` and succeed!
+        let _ = rt_orig
+            .carrier_hub()
+            .force_test_migration(SessionCarrierKind::TurnUdp);
+        let d2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < d2 && migration_proof_opens.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            migration_proof_opens.load(Ordering::SeqCst),
+            1,
+            "observer post-expiry migration #2 MUST succeed via stream_migrate fallback"
+        );
+
+        let _ = client_ws.send(Message::Close(None)).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), proxy_task).await;
+        srv.abort();
+        p_ot.abort();
+        p_to.abort();
+        drop(rt_orig);
+        primary.session_stream.set_local_tenant_id(prev_tenant);
+        primary.session_stream.set_local_agent_id(prev_agent);
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "ssh-server",
+        any(feature = "overlay-l3", feature = "overlay-netstack")
+    ))]
+    #[tokio::test]
+    async fn account_transition_cancels_backpressured_quic_write_and_resets_stream() {
+        use futures::{SinkExt, StreamExt};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tunnel_core::localapi::session_stream::{
+            SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello, SessionStreamReady,
+            SessionStreamRole,
+        };
+
+        let empty_view = || OverlayView {
+            path_trials: None,
+            self_ip: None,
+            self_ip6: None,
+            overlay_socks5_port: None,
+            peers: Vec::new(),
+            exit_node: None,
+            route_offer_withheld: None,
+            host_firewall: None,
+            dns: None,
+            srflx: None,
+            warm_relay: None,
+            direct_socks: Vec::new(),
+            derp_inbound_drops: None,
+            services: Vec::new(),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = match crate::local_http_api::primary_hub() {
+            Some(h) => h,
+            None => {
+                let h = crate::local_http_api::test_hub_for_crate(tmp.path());
+                crate::local_http_api::set_primary_hub(Arc::clone(&h));
+                h
+            }
+        };
+
+        let tenant = meshharbor_id::ObjectId::new();
+        let node_a = meshharbor_id::ObjectId::new();
+        let node_b = meshharbor_id::ObjectId::new();
+        let prev_tenant = primary.session_stream.local_tenant_id();
+        let prev_agent = primary.session_stream.local_agent_id();
+        primary
+            .session_stream
+            .set_local_tenant_id(Some(tenant.to_hex()));
+        primary
+            .session_stream
+            .set_local_agent_id(Some(node_a.to_hex()));
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let epoch_1 = primary.on_account_transition("user-r10-qwrite", "init");
+        let (prep_id, _) = primary
+            .session_stream
+            .prepare_outbound_session_grant(epoch_1, "user-r10-qwrite", now_ms)
+            .unwrap();
+        primary
+            .session_stream
+            .bind_prepared_outbound_session_grant(
+                epoch_1,
+                "user-r10-qwrite",
+                prep_id,
+                &node_b.to_hex(),
+                "g-r10-qwrite",
+                now_ms + 60_000,
+                now_ms,
+            )
+            .unwrap();
+
+        let (_tx_orig, rx_orig) = tokio::sync::watch::channel(empty_view());
+        let rt_orig =
+            SessionTransportRuntime::start_for_overlay_with_tenant(rx_orig, tenant, false)
+                .expect("start origin");
+        let demux_orig = rt_orig.demux();
+        let demux_srv = tunnel_core::overlay::service_udp_demux::ServiceUdpDemux::new(64);
+        demux_orig.upsert_active_peer(tenant, node_b, Ipv4Addr::new(100, 64, 0, 2));
+        demux_srv.upsert_active_peer(tenant, node_a, Ipv4Addr::new(100, 64, 0, 1));
+        let d_o1 = Arc::clone(&demux_orig);
+        let d_s1 = Arc::clone(&demux_srv);
+        let p_os = tokio::spawn(async move {
+            while let Some(out) = d_o1.next_verified_outbound().await {
+                let _ = d_s1.dispatch_ingress(
+                    tenant,
+                    node_a,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+        let d_o2 = Arc::clone(&demux_orig);
+        let d_s2 = Arc::clone(&demux_srv);
+        let p_so = tokio::spawn(async move {
+            while let Some(out) = d_s2.next_verified_outbound().await {
+                let _ = d_o2.dispatch_ingress(
+                    tenant,
+                    node_b,
+                    out.remote_port,
+                    out.binding.local_service_port,
+                    out.is_v6,
+                    out.payload,
+                );
+            }
+        });
+
+        let saw_reset_stream = Arc::new(AtomicBool::new(false));
+        let reset_srv = Arc::clone(&saw_reset_stream);
+        // Server reads initial header, emits Ready, and intentionally NEVER reads further bytes
+        // from `r` so Quinn's stream flow-control window saturates and `write_quic_len_frame`
+        // blocks inside `write_all`; meanwhile `r.received_reset()` observes `RESET_STREAM`!
+        let srv = spawn_custom_test_quic_server(Arc::clone(&demux_srv), move |mut s, mut r| {
+            let reset_c = Arc::clone(&reset_srv);
+            async move {
+                let Ok(Ok(Some(raw_hdr))) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    overlay_wired::read_quic_len_frame(&mut r),
+                )
+                .await else {
+                    return;
+                };
+                let SessionQuicRpcRequest::Stream { hello_wire, .. } =
+                    serde_json::from_slice(&raw_hdr).unwrap()
+                else {
+                    return;
+                };
+                let hf = SessionStreamFrame::decode(&hello_wire).unwrap();
+                let ready_payload = serde_json::to_vec(&SessionStreamReady {
+                    initial_offset: 0,
+                    granted_credit_bytes: 65_536,
+                })
+                .unwrap();
+                let ready_frame = SessionStreamFrame::new(
+                    SessionStreamFrameKind::Ready,
+                    hf.account_epoch,
+                    hf.stream_id,
+                    1,
+                    ready_payload,
+                );
+                let _ = overlay_wired::write_quic_len_frame(&mut s, &ready_frame.encode().unwrap())
+                    .await;
+                // Do NOT read further frames from `r`; only observe `RESET_STREAM`!
+                if let Ok(Some(_code)) = r.received_reset().await {
+                    reset_c.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let (ws_a, ws_b) = tokio::io::duplex(512 * 1024);
+        let mut client_ws = WebSocketStream::from_raw_socket(ws_a, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(ws_b, Role::Server, None).await;
+        let stream_id = uuid::Uuid::new_v4();
+        // Observer role (`tracked_lease == None`) bypasses the 2 MiB writer retention cap so we
+        // saturate the underlying QUIC send window directly (`Board A R10-P1`)!
+        let hello = SessionStreamHello {
+            agent_id: node_b.to_hex(),
+            session_id: uuid::Uuid::new_v4(),
+            host_incarnation: uuid::Uuid::new_v4(),
+            role: SessionStreamRole::Observer,
+            initial_credit_bytes: 65_536,
+            handoff_binding_id: None,
+        };
+        let hello_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Hello,
+            epoch_1,
+            stream_id,
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        );
+        let dialer = rt_orig.dialer();
+        let hub_orig = Arc::clone(&primary.session_stream);
+        let mut epoch_rx = primary.session_stream.subscribe_account_epoch();
+        let proxy_task = tokio::spawn(async move {
+            dialer
+                .proxy_ws_stream(
+                    &mut server_ws,
+                    &hello_frame,
+                    &hello,
+                    &hub_orig,
+                    &mut epoch_rx,
+                )
+                .await
+        });
+
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(msg, Message::Binary(_)));
+
+        // Flood large binary frames until the QUIC stream send window is completely saturated
+        // and `proxy_task` parks inside `write_quic_len_frame_cancellable`!
+        let big_frame = SessionStreamFrame::new(
+            SessionStreamFrameKind::Control,
+            epoch_1,
+            stream_id,
+            1,
+            vec![b'Z'; 128 * 1024],
+        )
+        .encode()
+        .unwrap();
+        let feeder = tokio::spawn(async move {
+            for _ in 0..48 {
+                if client_ws
+                    .send(Message::Binary(big_frame.clone().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            client_ws
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            !proxy_task.is_finished(),
+            "proxy_task must remain blocked in backpressured QUIC write before transition"
+        );
+
+        // Fire account transition -> MUST immediately cancel the blocked QUIC write, send
+        // `RESET_STREAM` (never resume partial frame!), and exit promptly!
+        let _epoch_2 = primary.on_account_transition("user-r10-other", "switch_during_quic_write");
+        tokio::time::timeout(std::time::Duration::from_secs(2), proxy_task)
+            .await
+            .expect("account transition MUST cancel backpressured QUIC write promptly")
+            .unwrap()
+            .unwrap();
+
+        let reset_dl = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < reset_dl && !saw_reset_stream.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(
-            mig_stream_closed.load(Ordering::SeqCst),
-            "cancelled cutover MUST close/release replacement QUIC stream"
+            saw_reset_stream.load(Ordering::SeqCst),
+            "cancelled backpressured QUIC write MUST reset stream via RESET_STREAM"
         );
 
-        drop(client_ws);
+        feeder.abort();
         srv.abort();
         p_os.abort();
         p_so.abort();
