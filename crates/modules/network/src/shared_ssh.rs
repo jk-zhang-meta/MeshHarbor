@@ -1142,6 +1142,7 @@ async fn deliver(
     let mut opened = false;
     let mut flow = None;
     let mut offered = false;
+    let mut session_ice: Vec<meshharbor_remote_control::signaling::IceServer> = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut revocations = state.core.control_cache.revocation_tx.subscribe();
@@ -1201,6 +1202,28 @@ async fn deliver(
                             &meshharbor_remote_control::turn_creds::charged(&sid.to_hex(), &tenant_id.to_hex()),
                             state.turn_map.cfg_for(None),
                         );
+                        // FR-124 — apply strict zone filtering for both shared-session endpoints
+                        // before handing the identical filtered list to TunnelOpened and TunnelSdpOffer.
+                        let ice = crate::overlay::zone_filtered_ice(
+                            &state,
+                            [
+                                (
+                                    origin_tenant_id,
+                                    &meshharbor_remote_control::models::NodeRef::Agent {
+                                        agent_id: origin_agent_id,
+                                    },
+                                ),
+                                (
+                                    s.tenant_id,
+                                    &meshharbor_remote_control::models::NodeRef::Agent {
+                                        agent_id: s.device,
+                                    },
+                                ),
+                            ],
+                            ice,
+                        )
+                        .await;
+                        session_ice = ice.clone();
                         let m = ServerMsg::TunnelOpened {
                             session_id: sid,
                             transport: "webrtc-dc-v1".into(),
@@ -1214,7 +1237,7 @@ async fn deliver(
                     }
                     ClientMsg::TunnelSdpOffer { session_id, sdp } if opened && !offered && session_id == sid => {
                         offered = true;
-                        if !s.send(&state, ServerMsg::TunnelSdpOffer { session_id: sid, sdp, shared_lease: Some(lease.clone()) }) {
+                        if !s.send(&state, ServerMsg::TunnelSdpOffer { session_id: sid, sdp, shared_lease: Some(lease.clone()), ice_servers: session_ice.clone() }) {
                             break;
                         }
                     }

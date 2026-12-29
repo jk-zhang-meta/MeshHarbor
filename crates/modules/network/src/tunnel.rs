@@ -676,6 +676,10 @@ pub struct TunnelSession {
     agent_tenant_id: ObjectId,
     #[allow(dead_code)] // T2.6 will plumb this into the agent-WS relay
     transport: String,
+    /// Zone-filtered STUN/TURN servers minted for this session so
+    /// `relay_sdp_offer_to_agent` hands the answering agent the exact
+    /// same ICE servers the originator received in `TunnelOpened`.
+    ice_servers: Vec<meshharbor_remote_control::signaling::IceServer>,
 }
 
 /// Identity + reply channel of whoever originated a tunnel-CLIENT session
@@ -1100,11 +1104,12 @@ async fn handle_tunnel_open(
     // relay path serves it unchanged. The caller stores the returned
     // session (in its `Option` or its per-agent session map).
     let tunnel_session_id = ObjectId::new();
-    let new_session = TunnelSession {
+    let mut new_session = TunnelSession {
         tunnel_session_id,
         agent_id,
         agent_tenant_id: agent.tenant_id,
         transport: negotiated_transport.clone(),
+        ice_servers: Vec::new(),
     };
     state
         .tunnel_clients_by_session
@@ -1217,6 +1222,7 @@ async fn handle_tunnel_open(
         quic_ice_servers,
     )
     .await;
+    new_session.ice_servers = quic_ice_servers.clone();
 
     // 5. Enqueue `TunnelOpened` to the originator FIRST (while
     // `tunnel_clients_by_session` is already registered) BEFORE standing up
@@ -1948,6 +1954,7 @@ async fn relay_sdp_offer_to_agent(
             shared_lease: None,
             session_id: request_session_id,
             sdp,
+            ice_servers: s.ice_servers.clone(),
         },
     ) {
         warn!(%request_session_id, %e, "SDP offer relay to agent failed");

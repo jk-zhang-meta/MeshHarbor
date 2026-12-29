@@ -10632,10 +10632,11 @@ fn stun_urls_from_turn(state: &NetworkState) -> Vec<String> {
 pub(crate) async fn zone_filtered_ice(
     state: &NetworkState,
     parties: [(ObjectId, &meshharbor_remote_control::models::NodeRef); 2],
-    mut servers: Vec<IceServer>,
+    servers: Vec<IceServer>,
 ) -> Vec<IceServer> {
     let same_tenant = parties[0].0 == parties[1].0;
-    let mut party_zones: [Option<String>; 2] = [None, None];
+    let mut party_policies: [Option<(bool, std::collections::HashSet<String>, Option<String>)>; 2] =
+        [None, None];
     for (idx, (tenant_id, node_ref)) in parties.into_iter().enumerate() {
         let snap = crate::network_zones::TenantZoneSnapshot::load(state, tenant_id).await;
         if snap.read_failed {
@@ -10645,14 +10646,42 @@ pub(crate) async fn zone_filtered_ice(
             continue;
         }
         let policy = snap.ice_policy_for(snap.resolve_ref(state, tenant_id, node_ref).await);
-        if policy.strict {
-            servers = filter_ice_for_allowed_countries(state, servers, &policy.allowed_countries);
+        party_policies[idx] = Some((policy.strict, policy.allowed_countries, policy.zone));
+    }
+    let configured = configured_stun_urls(state);
+    apply_zone_ice_policies(same_tenant, &party_policies, &configured, servers, |u, allowed| {
+        crate::network_zones::url_matches_countries(state, u, allowed)
+    })
+}
+
+fn apply_zone_ice_policies<F>(
+    same_tenant: bool,
+    party_policies: &[Option<(bool, std::collections::HashSet<String>, Option<String>)>; 2],
+    configured_stun: &[(Option<String>, String)],
+    mut servers: Vec<IceServer>,
+    mut url_matches: F,
+) -> Vec<IceServer>
+where
+    F: FnMut(&str, &std::collections::HashSet<String>) -> bool,
+{
+    let mut party_zones: [Option<String>; 2] = [None, None];
+    for (idx, entry) in party_policies.iter().enumerate() {
+        if let Some((strict, allowed_countries, zone)) = entry {
+            if *strict {
+                let mut filtered = Vec::with_capacity(servers.len());
+                for mut srv in servers {
+                    srv.urls.retain(|u| url_matches(u, allowed_countries));
+                    if !srv.urls.is_empty() {
+                        filtered.push(srv);
+                    }
+                }
+                servers = filtered;
+            }
+            party_zones[idx] = zone.clone();
         }
-        party_zones[idx] = policy.zone;
     }
     if let Some(zone) = shared_tenant_zone_for_pinned_stun(same_tenant, &party_zones) {
-        let configured = configured_stun_urls(state);
-        servers = prepend_zone_pinned_stun(&configured, zone, servers);
+        servers = prepend_zone_pinned_stun(configured_stun, zone, servers);
     }
     servers
 }
@@ -12417,6 +12446,51 @@ mod tests {
         assert_eq!(
             shared_tenant_zone_for_pinned_stun(true, &[Some("cn".into()), None]),
             None
+        );
+
+        // FR-124 regression (shared SSH / cross-tenant strict-zone target):
+        // when the target is in a strict CN zone and default ICE servers are
+        // out-of-zone (HK), cross-tenant filtering MUST return empty — never
+        // keeping out-of-zone defaults and never injecting same-zone pinned STUN.
+        let cn_allowed: std::collections::HashSet<String> = ["CN".to_string()].into_iter().collect();
+        let hk_default = vec![IceServer {
+            urls: vec!["turns:hk-turn.example:5349?transport=tcp".into()],
+            username: Some("u".into()),
+            credential: Some("p".into()),
+        }];
+        let shared_strict_out = apply_zone_ice_policies(
+            false,
+            &[
+                None,
+                Some((true, cn_allowed.clone(), Some("cn".to_string()))),
+            ],
+            &cfg,
+            hk_default.clone(),
+            |u, allowed| {
+                // Only CN-tagged URLs match CN; HK default does not.
+                allowed.contains("CN") && u.contains("106.12.251.193")
+            },
+        );
+        assert!(
+            shared_strict_out.is_empty(),
+            "strict-zone shared target must drop out-of-zone default ICE without restoring defaults or pinned STUN"
+        );
+
+        // Same-tenant both-CN strict session drops HK TURN and prepends CN pinned STUN.
+        let same_tenant_cn_out = apply_zone_ice_policies(
+            true,
+            &[
+                Some((true, cn_allowed.clone(), Some("cn".to_string()))),
+                Some((true, cn_allowed, Some("cn".to_string()))),
+            ],
+            &cfg,
+            hk_default,
+            |u, allowed| allowed.contains("CN") && u.contains("106.12.251.193"),
+        );
+        assert_eq!(same_tenant_cn_out.len(), 1);
+        assert_eq!(
+            same_tenant_cn_out[0].urls,
+            vec!["stun:106.12.251.193:3478", "stun:175.6.157.101:3478"]
         );
     }
 

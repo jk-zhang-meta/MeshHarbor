@@ -7869,11 +7869,13 @@ async fn handle_server_msg(
             session_id,
             sdp,
             shared_lease,
+            ice_servers,
         } => {
+            let ice_servers_count = ice_servers.len();
             match crate::tunnel::peer::AgentTunnelPeer::accept_offer(
                 session_id,
                 &sdp,
-                Vec::new(),
+                ice_servers,
                 outbound_tx.clone(),
                 tunnel_reap_tx.clone(),
             )
@@ -7902,7 +7904,7 @@ async fn handle_server_msg(
                             sdp: answer_sdp,
                         })
                         .await;
-                    info!(%session_id, "agent tunnel peer constructed; SDP answer sent");
+                    info!(%session_id, ice_servers = ice_servers_count, "agent tunnel peer constructed; SDP answer sent");
                 }
                 Err(e) => {
                     warn!(%session_id, %e, "tunnel accept_offer failed");

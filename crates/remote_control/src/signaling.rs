@@ -4626,6 +4626,11 @@ pub enum ServerMsg {
         #[serde(with = "oid_hex")]
         session_id: ObjectId,
         sdp: String,
+        /// Zone-filtered STUN/TURN list for the answering agent peer
+        /// (mirror of `TunnelOpened.ice_servers`). Default-empty on
+        /// the wire for backward compatibility with older servers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice_servers: Vec<IceServer>,
     },
 
     /// Server → tunnel-client: relays the agent's SDP answer.
@@ -9676,6 +9681,52 @@ mod tests {
         assert!(s.contains(r#""t":"rc:tunnel.sdp.answer""#));
         let back: ServerMsg = serde_json::from_str(&s).unwrap();
         assert!(matches!(back, ServerMsg::TunnelSdpAnswer { .. }));
+    }
+
+    #[test]
+    fn server_tunnel_sdp_offer_carries_ice_servers_and_defaults_on_legacy_wire() {
+        let sid = ObjectId::new();
+        let m = ServerMsg::TunnelSdpOffer {
+            shared_lease: None,
+            session_id: sid,
+            sdp: "v=0\r\n".into(),
+            ice_servers: vec![IceServer {
+                urls: vec!["stun:106.12.251.193:3478".into()],
+                username: None,
+                credential: None,
+            }],
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.contains("stun:106.12.251.193:3478"));
+        let back: ServerMsg = serde_json::from_str(&s).unwrap();
+        match back {
+            ServerMsg::TunnelSdpOffer {
+                session_id,
+                ice_servers,
+                ..
+            } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(ice_servers.len(), 1);
+                assert_eq!(ice_servers[0].urls, vec!["stun:106.12.251.193:3478"]);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Legacy server payload without `ice_servers` still decodes cleanly.
+        let legacy = format!(r#"{{"t":"rc:tunnel.sdp.offer","session_id":"{sid}","sdp":"v=0\r\n"}}"#);
+        let decoded: ServerMsg = serde_json::from_str(&legacy).unwrap();
+        match decoded {
+            ServerMsg::TunnelSdpOffer { ice_servers, .. } => assert!(ice_servers.is_empty()),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Extra unknown fields on ServerMsg are ignored by Serde (no deny_unknown_fields),
+        // preserving forward wire compatibility with older agents receiving newer fields.
+        let future = format!(
+            r#"{{"t":"rc:tunnel.sdp.offer","session_id":"{sid}","sdp":"v=0\r\n","unknown_future_field":123}}"#
+        );
+        let decoded_future: ServerMsg = serde_json::from_str(&future).unwrap();
+        assert!(matches!(decoded_future, ServerMsg::TunnelSdpOffer { .. }));
     }
 
     #[test]

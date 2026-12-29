@@ -2250,6 +2250,7 @@ mod tests {
             shared_lease: None,
             session_id: sid,
             sdp: "x".into(),
+            ice_servers: Vec::new(),
         };
         assert!(hub.intercept(offer).is_some(), "target-only passes through");
     }

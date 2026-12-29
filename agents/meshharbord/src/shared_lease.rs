@@ -585,6 +585,7 @@ mod shared_ssh_lease_tests {
             session_id: sid,
             sdp: "fixture-only".into(),
             shared_lease: Some(scope.clone()),
+            ice_servers: Vec::new(),
         };
         let (tx, mut rx) = mpsc::channel(8);
         assert!(!r.offer(sid, &offer, &tx));
@@ -609,7 +610,8 @@ mod shared_ssh_lease_tests {
             &ServerMsg::TunnelSdpOffer {
                 session_id: sid,
                 sdp: String::new(),
-                shared_lease: None
+                shared_lease: None,
+                ice_servers: Vec::new(),
             },
             &tx
         ));
@@ -619,7 +621,8 @@ mod shared_ssh_lease_tests {
             &ServerMsg::TunnelSdpOffer {
                 session_id: unknown,
                 sdp: String::new(),
-                shared_lease: Some(scope)
+                shared_lease: Some(scope),
+                ice_servers: Vec::new(),
             },
             &tx
         ));
