@@ -4917,6 +4917,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bytes",
+ "chrono",
  "clap",
  "crossterm",
  "directories",
@@ -4951,9 +4953,13 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "unicode-width",
+ "urlencoding",
+ "uuid",
  "webrtc",
  "zip",
+ "zstd",
 ]
 
 [[package]]

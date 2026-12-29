@@ -130,6 +130,107 @@ pub fn mark_catalog_ended(sid: &SessionId, exit_code: Option<i32>) {
     }
 }
 
+/// Mark a session as unavailable inside Client A's catalog on refusal WITHOUT
+/// erasing the user's `ssh-sessions/*.json` credential file.
+pub fn mark_catalog_unavailable(sid: &SessionId, _reason: &str) {
+    if let Ok(cat) = open_client_catalog()
+        && let Ok(Some(entry)) = cat.get_by_id(sid)
+    {
+        let mut meta = entry.meta;
+        if let Ok(unavailable) = serde_json::from_str("\"unreachable\"") {
+            meta.state = unavailable;
+        }
+        meta.attached_clients = 0;
+        meta.revision = meta.revision.saturating_add(1);
+        let _ = cat.upsert(meta, now_unix_ms());
+    }
+}
+
+/// Flattened snapshot of one entry in Client A's local session catalog.
+#[derive(Debug, Clone)]
+pub struct CatalogSnapshotRecord {
+    pub session_id: String,
+    pub short_id: String,
+    pub host_name: String,
+    pub host_agent_id: String,
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+    pub cwd: Option<String>,
+    pub fg_process: Option<String>,
+    pub shell_or_cmd: Option<String>,
+    pub fg_cmdline: Option<String>,
+    pub state_label: String,
+    pub exit_code: Option<i32>,
+    pub carrier_label: Option<String>,
+    pub watcher_clients: u32,
+    pub created_ms: u64,
+    pub last_activity_ms: u64,
+}
+
+/// List flattened local catalog snapshots (works offline/P2P without Control Plane).
+pub fn list_catalog_snapshots(
+    device_filter: Option<&str>,
+    tag_filter: Option<&str>,
+    include_exited: bool,
+) -> Vec<CatalogSnapshotRecord> {
+    let Ok(cat) = open_client_catalog() else {
+        return Vec::new();
+    };
+    crate::sshcmd::ssh_sessions::seed_catalog_from_legacy_store(&cat);
+    let mut filter = Default::default();
+    let _ = &mut filter;
+    let Ok(entries) = cat.list_filtered(&filter) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .map(|e| e.meta)
+        .filter(|m| {
+            let state = m.state.as_str();
+            if !include_exited && matches!(state, "exited" | "terminated") {
+                return false;
+            }
+            if let Some(dev) = device_filter
+                && !m.host_name.eq_ignore_ascii_case(dev)
+                && !m.host_agent_id.eq_ignore_ascii_case(dev)
+            {
+                return false;
+            }
+            if let Some(tag) = tag_filter
+                && !m.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+            {
+                return false;
+            }
+            true
+        })
+        .map(|m| {
+            let last_activity_ms = m
+                .last_output_ms
+                .max(m.last_attached_ms)
+                .max(m.last_detached_ms.unwrap_or(0))
+                .max(m.created_ms);
+            CatalogSnapshotRecord {
+                session_id: m.session_id.to_hex(),
+                short_id: m.session_id.short_hex(),
+                host_name: m.host_name,
+                host_agent_id: m.host_agent_id,
+                name: m.name,
+                tags: m.tags,
+                cwd: m.cwd,
+                fg_process: m.fg_process,
+                shell_or_cmd: m.shell_or_cmd,
+                fg_cmdline: m.fg_cmdline,
+                state_label: m.state.as_str().to_string(),
+                exit_code: m.exit_status.as_ref().and_then(|es| es.code),
+                carrier_label: m.carrier.map(|c| format!("{c:?}").to_ascii_lowercase()),
+                watcher_clients: m.watcher_clients,
+                created_ms: m.created_ms,
+                last_activity_ms,
+            }
+        })
+        .collect()
+}
+
 pub fn default_store_dir() -> Result<PathBuf> {
     if let Ok(override_dir) = std::env::var("MESHHARBOR_SSH_STORE_DIR")
         && !override_dir.trim().is_empty()

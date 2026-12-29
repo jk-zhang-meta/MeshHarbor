@@ -27,10 +27,41 @@ pub struct ExecArgs {
     #[command(subcommand)]
     pub subcommand: Option<ExecSubcommand>,
 
-    /// Target device — a device name (e.g. `build-box`), dashboard display
-    /// name, or 24-hex agent id.
-    #[arg(value_name = "NODE")]
+    /// Target device, comma-separated host list, or `@tag` (omit when using `--all`).
+    #[arg(value_name = "TARGET")]
     pub node: Option<String>,
+
+    /// Execute across all authorized hosts in the active tenant.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Saved typed snippet name or UUID to execute.
+    #[arg(long, value_name = "SNIPPET")]
+    pub snippet: Option<String>,
+
+    /// Public typed snippet/command parameter (`KEY=VALUE`, repeatable).
+    #[arg(long = "param", value_name = "KEY=VAL")]
+    pub params: Vec<String>,
+
+    /// Short-lived secret parameter (`KEY=VALUE`, encrypted & redacted, repeatable).
+    #[arg(long = "secret-param", value_name = "KEY=VAL")]
+    pub secret_params: Vec<String>,
+
+    /// Maximum concurrent hosts for Fleet Exec fanout.
+    #[arg(long = "parallel", default_value_t = 8)]
+    pub parallel: i32,
+
+    /// Stop dispatching remaining targets after the first failed host.
+    #[arg(long)]
+    pub fail_fast: bool,
+
+    /// Show only failed / unreachable / unknown host result cards.
+    #[arg(long)]
+    pub failed_only: bool,
+
+    /// East Asian Ambiguous character width mode (`auto`, `narrow`, `wide`).
+    #[arg(long, value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+    pub cjk_width: crate::ui_kit::width::CjkWidthMode,
 
     /// `pwsh` | `powershell` | `cmd` | `bash` | `sh`. Default: the target
     /// host's own default shell.
@@ -57,7 +88,7 @@ pub struct ExecArgs {
 
     /// The command to execute on the target node (put after `--` so its flags
     /// are passed verbatim).
-    #[arg(trailing_var_arg = true, value_name = "COMMAND")]
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     pub command: Vec<String>,
 }
 
@@ -72,6 +103,43 @@ pub enum ExecSubcommand {
         /// Include completed, cancelled, and unknown historical jobs.
         #[arg(long)]
         all: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed Buildx result cards for one Fleet Exec job.
+    Show {
+        /// Job ID (UUID or prefix).
+        job_id: String,
+        /// Show only failed / unreachable / unknown hosts.
+        #[arg(long)]
+        failed_only: bool,
+        /// East Asian Ambiguous character width mode.
+        #[arg(long, value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+        cjk_width: crate::ui_kit::width::CjkWidthMode,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-run a Fleet Exec job (defaulting to failed/unreachable targets only).
+    Rerun {
+        /// Job ID (UUID).
+        job_id: String,
+        /// Re-run only failed / unreachable targets (default true).
+        #[arg(long = "failed", default_value_t = true)]
+        failed: bool,
+        /// Explicitly opt in to re-running `unknown` / unconfirmed-containment targets.
+        #[arg(long)]
+        include_unknown: bool,
+        /// Force rerun even when containment is unconfirmed.
+        #[arg(long)]
+        force: bool,
+        /// Fresh secret parameters (`KEY=VALUE`, repeatable) required for secret-bearing reruns.
+        #[arg(long = "secret-param", value_name = "KEY=VAL")]
+        secret_params: Vec<String>,
+        /// East Asian Ambiguous character width mode.
+        #[arg(long, value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+        cjk_width: crate::ui_kit::width::CjkWidthMode,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -116,7 +184,7 @@ pub enum ExecSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Cancel a running remote exec job (sends `RpcCancel` to the target).
+    /// Cancel a running remote exec job (sends `RpcCancel` / Control Plane cancel tombstone).
     Cancel {
         /// Job ID (or unique prefix).
         job_id: String,
@@ -142,10 +210,44 @@ pub async fn run(args: ExecArgs) -> Result<()> {
 /// Execute an `mh exec` invocation and return its process exit code without
 /// calling `std::process::exit` directly (enables deterministic testing).
 pub async fn run_returning_code(args: ExecArgs) -> Result<i32> {
+    let cjk = args.cjk_width;
     match args.subcommand {
         Some(ExecSubcommand::Ls { node, all, json }) => {
-            cmd_ls(node.as_deref(), all, json || args.json).await?;
+            let want_json = json || args.json;
+            if node.is_none()
+                && !all
+                && let Some(code) = crate::fleet_exec::try_cmd_ls_fleet(want_json, cjk).await?
+            {
+                return Ok(code);
+            }
+            cmd_ls(node.as_deref(), all, want_json).await?;
             Ok(0)
+        }
+        Some(ExecSubcommand::Show {
+            job_id,
+            failed_only,
+            cjk_width,
+            json,
+        }) => crate::fleet_exec::cmd_show(&job_id, failed_only, cjk_width, json || args.json).await,
+        Some(ExecSubcommand::Rerun {
+            job_id,
+            failed,
+            include_unknown,
+            force,
+            secret_params,
+            cjk_width,
+            json,
+        }) => {
+            crate::fleet_exec::cmd_rerun(
+                &job_id,
+                failed,
+                include_unknown,
+                force,
+                &secret_params,
+                cjk_width,
+                json || args.json,
+            )
+            .await
         }
         Some(ExecSubcommand::Status { job_id, json }) => {
             cmd_status(&job_id, json || args.json).await
@@ -167,20 +269,82 @@ pub async fn run_returning_code(args: ExecArgs) -> Result<i32> {
             job_id,
             force,
             json,
-        }) => cmd_cancel(&job_id, force, json || args.json).await,
+        }) => {
+            let want_json = json || args.json;
+            if let Some(code) = crate::fleet_exec::try_cmd_cancel_fleet(&job_id, want_json).await? {
+                return Ok(code);
+            }
+            cmd_cancel(&job_id, force, want_json).await
+        }
         None => {
-            let Some(device) = args.node.as_deref() else {
+            let target_selector = if args.all {
+                "--all".to_string()
+            } else if let Some(dev) = args.node.as_deref() {
+                dev.to_string()
+            } else {
                 bail!(
-                    "usage: `mh exec <node> [--stream] [--detach] [--timeout SECS] -- <cmd>` \
-                     or `mh exec <ls|status|logs|attach|cancel>`"
+                    "usage: `mh exec <target|list|@tag|--all> [--snippet S] [--parallel N] -- <cmd>` \
+                     or `mh exec <ls|show|rerun|cancel|status|logs|attach>`"
                 );
             };
+            let use_fleet_orchestrator = args.all
+                || args.snippet.is_some()
+                || !args.params.is_empty()
+                || !args.secret_params.is_empty()
+                || args.fail_fast
+                || args.failed_only
+                || crate::fleet_exec::is_fleet_target_selector(&target_selector);
+
+            if use_fleet_orchestrator {
+                let parsed_params = crate::fleet_exec::parse_kv_pairs(&args.params)?
+                    .into_iter()
+                    .map(|(k, v)| (k, serde_json::Value::String(v)))
+                    .collect();
+                let parsed_secrets = crate::fleet_exec::parse_kv_pairs(&args.secret_params)?;
+                let snippet_id = args
+                    .snippet
+                    .as_deref()
+                    .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok());
+                let snippet_name = args
+                    .snippet
+                    .as_deref()
+                    .filter(|_| snippet_id.is_none())
+                    .map(str::to_string);
+                let command = if args.command.is_empty() {
+                    None
+                } else {
+                    Some(args.command.join(" "))
+                };
+                if snippet_id.is_none() && snippet_name.is_none() && command.is_none() {
+                    bail!("missing command or `--snippet` — pass a command after `--` or specify `--snippet`");
+                }
+                return crate::fleet_exec::execute_fleet_job(crate::fleet_exec::FleetRunRequest {
+                    target_selector,
+                    snippet_id,
+                    snippet_name,
+                    command,
+                    shell: args.shell,
+                    params: parsed_params,
+                    secret_params: parsed_secrets,
+                    parallelism: args.parallel,
+                    timeout_secs: args.timeout.unwrap_or(60).min(3600) as i32,
+                    fail_fast: args.fail_fast,
+                    stream: args.stream,
+                    failed_only: args.failed_only,
+                    cjk_width: args.cjk_width,
+                    json: args.json,
+                })
+                .await;
+            }
+
             if args.command.is_empty() {
-                bail!("missing command — pass it after `--`, e.g. `mh exec {device} -- uptime`");
+                bail!(
+                    "missing command — pass it after `--`, e.g. `mh exec {target_selector} -- uptime`"
+                );
             }
             let cmd_str = args.command.join(" ");
             cmd_start(
-                device,
+                &target_selector,
                 &args.shell,
                 &cmd_str,
                 args.detach,

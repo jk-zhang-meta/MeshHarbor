@@ -26,7 +26,11 @@ pub mod cpcmd;
 pub mod credential;
 /// Durable `mh exec` v2 CLI (`ls`, `status`, `logs`, `attach`, `cancel`, `--stream`, `--detach`).
 pub mod execcmd;
+/// Buildx-style Fleet Exec orchestrator & typed Snippets CLI (`mh exec`, `mh snippet`).
+pub mod fleet_exec;
 pub mod forward;
+/// Isolated pre-upgrade daemon compatibility adapter (`legacy_compat`).
+pub mod legacy_compat;
 /// Shared secret-safe LocalAPI HTTP client helper (`fr135_proxy_guard` compliant).
 pub mod local_http;
 /// Thin-client read verbs (`status`/`peers`/`flows`) over the daemon LocalAPI.
@@ -46,8 +50,12 @@ pub mod ssh_config;
 /// FR-141 — Built-in resumable `mh ssh` client (`meshharbor-pty@v1`), shadow
 /// VT100 top-row reconnect overlay, escapes, and local `0600` session store.
 pub mod ssh_resume;
+/// Agent-style `mh ssh` Mission Control TUI, Replay Player, Two-Tier Search & Handoff.
+pub mod ssh_session;
 pub mod sshcmd;
 pub use crate::sshcmd::ssh_sessions;
+/// Shared Apple-inspired terminal UI kit (grapheme width, OSC 11 theme, responsive layout, DEC 2026).
+pub mod ui_kit;
 pub mod update;
 /// Unified Smart Mesh VPN, Game Boost & Exit-Node CLI (`mh vpn`, `mh exit`) over LocalAPI.
 pub mod vpncmd;

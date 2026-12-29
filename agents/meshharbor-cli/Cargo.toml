@@ -105,6 +105,12 @@ rpassword = "7.5.4"
 # and CJK-accurate display-width column layout.
 crossterm = "0.29"
 unicode-width = "0.2"
+unicode-segmentation = "1"
+uuid = { workspace = true }
+chrono = { workspace = true }
+bytes = "1"
+urlencoding = { workspace = true }
+zstd = { version = "0.13", default-features = false, features = ["arrays", "no_asm"] }
 # FR-141 — built-in resumable `mh ssh` client (`meshharbor-pty@v1` over russh,
 # ring-only, zero OpenSSL / aws-lc-rs) and resumable `mh cp` SFTP transfer.
 russh = { version = "0.62", default-features = false, features = ["ring"] }

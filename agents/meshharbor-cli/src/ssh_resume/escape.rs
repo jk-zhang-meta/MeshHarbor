@@ -3,7 +3,9 @@
 //! FR-141 — OpenSSH-style escape sequences (`~d`, `~.`, `~~`, `~?`) and
 //! human-friendly double-`Ctrl-C` local detach while disconnected.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use crate::ssh_session::escape::{EscapeAction, PasteAwareEscapeParser};
 
 /// Action yielded by [`InputFilter::feed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +16,7 @@ pub enum FilterAction {
     Detach,
     /// `~.` — terminate remote session (if connected) or exit locally with `--kill` hint.
     Terminate,
-    /// `~?` — print short escape reference without sending to remote.
+    /// `~?` — invoke escape command palette / reference without sending to remote.
     Help,
     /// 1st `Ctrl-C` while disconnected: byte was forwarded to queue, arm warning banner.
     CtrlCFirstQueued,
@@ -22,127 +24,49 @@ pub enum FilterAction {
     CtrlCDoubleDetach,
 }
 
-const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_millis(1500);
-
-/// Stateful byte filter for local TTY stdin.
-#[derive(Debug)]
+/// Stateful, bracketed-paste-aware byte filter for local TTY stdin.
+#[derive(Debug, Default)]
 pub struct InputFilter {
-    at_line_start: bool,
-    pending_tilde: bool,
-    first_ctrl_c_at: Option<Instant>,
-}
-
-impl Default for InputFilter {
-    fn default() -> Self {
-        Self::new()
-    }
+    inner: PasteAwareEscapeParser,
 }
 
 impl InputFilter {
     pub fn new() -> Self {
         Self {
-            at_line_start: true,
-            pending_tilde: false,
-            first_ctrl_c_at: None,
+            inner: PasteAwareEscapeParser::new(),
         }
     }
 
     pub fn is_ctrl_c_armed(&self, now: Instant) -> bool {
-        self.first_ctrl_c_at
-            .is_some_and(|t| now.saturating_duration_since(t) <= DOUBLE_CTRL_C_WINDOW)
+        self.inner.is_ctrl_c_armed(now)
     }
 
     pub fn clear_ctrl_c_arm(&mut self) {
-        self.first_ctrl_c_at = None;
+        self.inner.clear_ctrl_c_arm();
     }
 
-    /// Process raw bytes read from local stdin.
+    /// Process raw bytes read from local stdin while tracking bracketed paste
+    /// (`\x1b[200~` ... `\x1b[201~`) so pasted `~d`/`~.` never triggers escapes.
     pub fn feed(&mut self, bytes: &[u8], attached: bool, now: Instant) -> Vec<FilterAction> {
-        let mut actions = Vec::new();
-        let mut out = Vec::new();
-
-        let flush = |out: &mut Vec<u8>, actions: &mut Vec<FilterAction>| {
-            if !out.is_empty() {
-                actions.push(FilterAction::Forward(std::mem::take(out)));
-            }
-        };
-
-        for &b in bytes {
-            // Double Ctrl-C escape hatch while disconnected so the operator is
-            // never trapped in an unreachable terminal.
-            if !attached && b == 0x03 {
-                self.pending_tilde = false;
-                if let Some(prev) = self.first_ctrl_c_at
-                    && now.saturating_duration_since(prev) <= DOUBLE_CTRL_C_WINDOW
-                {
-                    self.first_ctrl_c_at = None;
-                    flush(&mut out, &mut actions);
-                    actions.push(FilterAction::CtrlCDoubleDetach);
-                    return actions;
-                }
-                self.first_ctrl_c_at = Some(now);
-                out.push(b);
-                flush(&mut out, &mut actions);
-                actions.push(FilterAction::CtrlCFirstQueued);
-                self.at_line_start = false;
-                continue;
-            }
-
-            if self.first_ctrl_c_at.is_some() {
-                self.first_ctrl_c_at = None;
-            }
-
-            if self.pending_tilde {
-                self.pending_tilde = false;
-                match b {
-                    b'.' => {
-                        flush(&mut out, &mut actions);
-                        actions.push(FilterAction::Terminate);
-                        return actions;
-                    }
-                    b'd' => {
-                        flush(&mut out, &mut actions);
-                        actions.push(FilterAction::Detach);
-                        return actions;
-                    }
-                    b'?' => {
-                        flush(&mut out, &mut actions);
-                        actions.push(FilterAction::Help);
-                        self.at_line_start = true;
-                        continue;
-                    }
-                    b'~' => {
-                        out.push(b'~');
-                        self.at_line_start = false;
-                        continue;
-                    }
-                    other => {
-                        out.push(b'~');
-                        out.push(other);
-                        self.at_line_start = other == b'\r' || other == b'\n';
-                        continue;
-                    }
-                }
-            }
-
-            if self.at_line_start && b == b'~' {
-                self.pending_tilde = true;
-                self.at_line_start = false;
-                continue;
-            }
-
-            out.push(b);
-            self.at_line_start = b == b'\r' || b == b'\n';
-        }
-
-        flush(&mut out, &mut actions);
-        actions
+        self.inner
+            .feed(bytes, attached, now)
+            .into_iter()
+            .filter_map(|act| match act {
+                EscapeAction::Forward(b) => Some(FilterAction::Forward(b)),
+                EscapeAction::Detach => Some(FilterAction::Detach),
+                EscapeAction::Terminate => Some(FilterAction::Terminate),
+                EscapeAction::Palette | EscapeAction::ToggleNotify => Some(FilterAction::Help),
+                EscapeAction::CtrlCFirstQueued => Some(FilterAction::CtrlCFirstQueued),
+                EscapeAction::CtrlCDoubleDetach => Some(FilterAction::CtrlCDoubleDetach),
+            })
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn fr141_escape_sequences_and_double_ctrl_c() {

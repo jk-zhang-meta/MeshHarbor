@@ -147,12 +147,73 @@ pub async fn run_with_options(
     .await
 }
 
+/// Primary durable SSH entrypoint supporting `--name`, `--tag`, `--ttl`, `--ephemeral`,
+/// `--carrier`, `--title-status`, `--detach`, `--notify`/`--no-notify`, and `--no-record`
+/// on BOTH `mh ssh B` and `mh ssh user@B`.
+///
+/// Invariant:
+/// - Non-interactive OpenSSH routing (`mh ssh B 'cmd'`, piped stdin/stdout, `-W/-J/-N/-X/-o`)
+///   remains 100% preserved through the untouched lossless OpenSSH byte-pipe path.
+/// - Interactive TTY invocations run a capability probe BEFORE any mutating `Open`
+///   (routing pre-upgrade daemons through isolated `legacy_compat` with explicit disclosure)
+///   and ALWAYS create a fresh durable session.
+pub async fn run_durable_open(
+    device: &str,
+    session_secs: u64,
+    args: &[String],
+    open_opts: crate::ssh_session::SessionOpenOptions,
+) -> Result<i32> {
+    let parsed = parse_ssh_target(device)?;
+    if should_use_builtin_durable_route(
+        &parsed,
+        args,
+        open_opts.no_resume,
+        crate::ssh_resume::stdin_is_tty(),
+    )
+    .is_some()
+    {
+        // Execute read-only capability probe strictly BEFORE any mutating `Open`!
+        let cap = crate::legacy_compat::probe_peer_capabilities(parsed.device).await;
+        if let crate::legacy_compat::OpenRouteSelection::LegacyCompat { disclosure } =
+            crate::legacy_compat::select_route_before_open(&cap)
+        {
+            eprintln!("{disclosure}");
+        }
+    }
+    if open_opts.title_status {
+        // Explicit opt-in for advisory OSC 2 window title updates; default stays OFF
+        // so normal attached sessions emit zero unsolicited in-band bytes.
+        // SAFETY: CLI top-level single-session invocation prior to spawning PTY loop.
+        unsafe {
+            std::env::set_var("MESHHARBOR_SSH_TITLE_STATUS", "1");
+        }
+    }
+    let create_opts = ssh_sessions::SshCreateOptions::from_raw_flags(
+        open_opts.name,
+        open_opts.tags,
+        open_opts.ttl.as_deref(),
+        open_opts.ephemeral,
+        open_opts.carrier.as_deref(),
+    )?;
+    run_open_impl(device, session_secs, args, open_opts.no_resume, create_opts).await
+}
+
 /// Primary SSH v2 entrypoint supporting `--name`, `--tag`, `--ttl`, `--ephemeral`,
 /// and `--carrier` on BOTH `mh ssh B` and `mh ssh user@B`.
 ///
 /// Invariant: ALWAYS creates a NEW durable session; NEVER silently auto-resumes
 /// an existing detached session.
 pub async fn run_v2(
+    device: &str,
+    session_secs: u64,
+    args: &[String],
+    no_resume: bool,
+    create_opts: ssh_sessions::SshCreateOptions,
+) -> Result<i32> {
+    run_open_impl(device, session_secs, args, no_resume, create_opts).await
+}
+
+async fn run_open_impl(
     device: &str,
     session_secs: u64,
     args: &[String],

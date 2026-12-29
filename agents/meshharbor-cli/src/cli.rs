@@ -483,28 +483,30 @@ enum Command {
     /// `mh exec build-box --detach -- ./long-job.sh`
     /// `mh exec ls` / `mh exec logs <job-id> -f` / `mh exec cancel <job-id>`
     Exec(crate::execcmd::ExecArgs),
-    /// Open a durable SSH session to a device in this org (over the overlay)
-    /// or a cross-account device shared with you, or manage saved sessions
-    /// (`ls`, `resume`, `attach`, `watch`, `peek`, `tail`, `inspect`, `detach`,
-    /// `rename`, `tag`, `untag`, `set-ttl`, `signal`, `kill`, `delete`,
-    /// `forget`, `prune`, `doctor`).
+    /// Manage and run typed Fleet Exec snippets (`ls`, `add`, `show`, `run`, `rm`).
+    Snippet(crate::fleet_exec::SnippetArgs),
+    /// Open a durable SSH session, launch Mission Control (`mh ssh`), or manage
+    /// saved sessions (`new`, `ls`, `resume`, `attach`, `watch`, `peek`, `tail`,
+    /// `inspect`, `detach`, `rename`, `tag`, `untag`, `set-ttl`, `signal`,
+    /// `kill`, `delete`, `forget`, `prune`, `pin`, `replay`, `search`, `doctor`).
     ///
+    ///   mh ssh
     ///   mh ssh winhost-a
+    ///   mh ssh winhost-a -c
+    ///   mh ssh winhost-a -r
+    ///   mh ssh --device ls
     ///   mh ssh alice@winhost-a --name train --tag gpu --ttl forever
     ///   mh ssh winhost-a -- uptime
-    ///   mh ssh ls
-    ///   mh ssh resume
     #[command(args_conflicts_with_subcommands = true)]
     Ssh {
         /// Durable SSH session management subcommand.
         #[command(subcommand)]
         subcommand: Option<SshSubcommand>,
-        /// Target device (`<device>`, `<user>@<device>`, `<owner>/<device>`,
-        /// or `<share-id>`) — a device name (e.g. `build-box`), a dashboard
-        /// display name, an overlay IP, a hex agent id, or a received share id.
-        /// Same-org devices take precedence over shared devices; ambiguous
-        /// names are refused rather than guessed.
+        /// Target device (`[user@]<device>`, `<owner>/<device>`, or `<share-id>`).
         device: Option<String>,
+        /// Explicit target device flag (disambiguates device names colliding with verbs).
+        #[arg(long = "device", value_name = "DEV", conflicts_with = "device")]
+        explicit_device: Option<String>,
         /// Session lifetime in seconds. 0 = the server's ceiling.
         #[arg(long, default_value_t = 0)]
         session_secs: u64,
@@ -520,23 +522,49 @@ enum Command {
         /// Preferred interactive carrier (`auto`, `quic`, `tcp`, `kwg`).
         #[arg(long, value_name = "CARRIER")]
         carrier: Option<String>,
-        /// FR-141 — bypass built-in resumable SSH and exec system OpenSSH directly.
+        /// Start the new durable session detached without attaching immediately.
+        #[arg(long)]
+        detach: bool,
+        /// Enable long-running / non-zero completion alerts for this session.
+        #[arg(long, conflicts_with = "no_notify")]
+        notify: bool,
+        /// Disable completion alerts for this session.
+        #[arg(long = "no-notify", conflicts_with = "notify")]
+        no_notify: bool,
+        /// Opt out of terminal session recording for this session.
+        #[arg(long = "no-record")]
+        no_record: bool,
+        /// Explicitly opt in to advisory OSC 2 window-title status updates (default OFF).
+        #[arg(long = "title-status")]
+        title_status: bool,
+        /// East Asian Ambiguous character width mode (`auto`, `narrow`, `wide`).
+        #[arg(long = "cjk-width", value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+        cjk_width: crate::ui_kit::width::CjkWidthMode,
+        /// Emit machine-readable JSON (e.g. non-TTY `mh ssh --json`).
+        #[arg(long)]
+        json: bool,
+        /// Explicitly force creating a fresh session (mutually exclusive with `-r`/`-c`).
+        #[arg(long = "new", conflicts_with_all = ["resume", "continue_latest"])]
+        force_new: bool,
+        /// Bypass built-in durable SSH and exec system OpenSSH directly.
         #[arg(long)]
         no_resume: bool,
-        /// FR-141 — keep resumable session credentials in memory only (do not save to disk).
+        /// Keep resumable session credentials in memory only (do not save to disk).
         #[arg(long)]
         ephemeral: bool,
-        /// FR-141 — list saved resumable SSH sessions for this device.
+        /// List saved resumable SSH sessions for this device.
         #[arg(long)]
         sessions: bool,
-        /// FR-141 — reattach to a detached resumable SSH session (latest if ID omitted).
-        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        /// Reattach to a detached session (opens filtered picker if ref omitted).
+        #[arg(short = 'r', long, num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["continue_latest", "force_new"])]
         resume: Option<String>,
-        /// FR-141 — terminate a detached remote resumable SSH session by ID prefix.
+        /// Continue the deterministic latest session (`max(last_activity_at, created_at, session_id)`).
+        #[arg(short = 'c', long = "continue", conflicts_with_all = ["resume", "force_new"])]
+        continue_latest: bool,
+        /// Terminate a detached remote resumable SSH session by ID prefix.
         #[arg(long, value_name = "SESSION_ID")]
         kill: Option<String>,
-        /// Anything after `--` is passed to `ssh` verbatim — a remote command,
-        /// or extra client options: `mh ssh box -- -v uptime`
+        /// Extra OpenSSH flags or remote command passed verbatim.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -629,14 +657,67 @@ enum Command {
 /// `mh ssh <subcommand>` — durable SSH session management surface.
 #[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
 enum SshSubcommand {
-    /// List durable SSH sessions across known hosts.
-    Ls {
-        /// Filter by target host name or agent id.
+    /// Explicitly create a fresh durable session (disambiguates colliding device names).
+    New {
+        /// Target device (`[user@]<device>`).
+        device: String,
+        /// Session lifetime in seconds. 0 = the server's ceiling.
+        #[arg(long, default_value_t = 0)]
+        session_secs: u64,
+        /// Friendly name for this new durable SSH session.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Repeatable tag attached to this new durable SSH session.
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Detached session retention TTL (`7d`, `24h`, `30m`, `forever`).
+        #[arg(long, value_name = "TTL")]
+        ttl: Option<String>,
+        /// Preferred interactive carrier (`auto`, `quic`, `tcp`, `kwg`).
+        #[arg(long, value_name = "CARRIER")]
+        carrier: Option<String>,
+        /// Start detached without attaching immediately.
         #[arg(long)]
+        detach: bool,
+        /// Enable completion alerts.
+        #[arg(long, conflicts_with = "no_notify")]
+        notify: bool,
+        /// Disable completion alerts.
+        #[arg(long = "no-notify", conflicts_with = "notify")]
+        no_notify: bool,
+        /// Opt out of terminal session recording.
+        #[arg(long = "no-record")]
+        no_record: bool,
+        /// Opt in to advisory OSC 2 window-title status updates.
+        #[arg(long = "title-status")]
+        title_status: bool,
+        /// East Asian Ambiguous character width mode.
+        #[arg(long = "cjk-width", value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+        cjk_width: crate::ui_kit::width::CjkWidthMode,
+        /// Keep resumable credentials in memory only.
+        #[arg(long)]
+        ephemeral: bool,
+        /// Optional command or OpenSSH args after `--`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// List durable SSH sessions grouped by device with responsive layout.
+    Ls {
+        /// Filter by target device name or agent id.
+        #[arg(long = "device", alias = "host")]
         host: Option<String>,
         /// Filter by session tag.
         #[arg(long)]
         tag: Option<String>,
+        /// Filter by session state (`attached`, `detached`, `exited`, `offline`).
+        #[arg(long)]
+        state: Option<String>,
+        /// Display hierarchical session tree grouped by device.
+        #[arg(long)]
+        tree: bool,
+        /// Force full wide table layout regardless of terminal width.
+        #[arg(long)]
+        wide: bool,
         /// Include exited/terminated historical sessions.
         #[arg(long)]
         all: bool,
@@ -646,6 +727,9 @@ enum SshSubcommand {
         /// Reconcile live metadata from remote hosts before rendering.
         #[arg(long)]
         refresh: bool,
+        /// East Asian Ambiguous character width mode.
+        #[arg(long = "cjk-width", value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+        cjk_width: crate::ui_kit::width::CjkWidthMode,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -657,14 +741,14 @@ enum SshSubcommand {
         /// Resume the most recently active session without opening the picker.
         #[arg(long)]
         last: bool,
-        /// Narrow session selection to one host.
-        #[arg(long)]
+        /// Narrow session selection to one device.
+        #[arg(long = "device", alias = "host")]
         host: Option<String>,
         /// Attach in read-only watch mode.
         #[arg(long)]
         watch: bool,
-        /// Force control takeover from an already attached client.
-        #[arg(long)]
+        /// Force writer takeover from an already attached client.
+        #[arg(long = "steal", alias = "takeover")]
         takeover: bool,
     },
     /// Attach to a specific durable SSH session by reference.
@@ -674,9 +758,12 @@ enum SshSubcommand {
         /// Attach in read-only watch mode.
         #[arg(long)]
         watch: bool,
-        /// Force control takeover from an already attached client.
-        #[arg(long)]
+        /// Force writer takeover (`--steal` / `--takeover`).
+        #[arg(long = "steal", alias = "takeover", conflicts_with = "handoff")]
         takeover: bool,
+        /// Request graceful writer handoff from the incumbent client.
+        #[arg(long, conflicts_with = "takeover")]
+        handoff: bool,
     },
     /// Attach as a read-only live observer to a durable SSH session.
     Watch {
@@ -702,10 +789,13 @@ enum SshSubcommand {
         #[arg(short = 'f', long)]
         follow: bool,
     },
-    /// Inspect full metadata, persistence status, and ring stats for one session.
+    /// Inspect identity, 5-axis persistence caps, process tree, latency, and recording manifest.
     Inspect {
         /// Session ID prefix, name, or `<host>/<name>`.
         reference: String,
+        /// East Asian Ambiguous character width mode.
+        #[arg(long = "cjk-width", value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+        cjk_width: crate::ui_kit::width::CjkWidthMode,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -786,96 +876,311 @@ enum SshSubcommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// Diagnose durable SSH persistence, memory, systemd KillMode, and session health.
+    /// Pin or unpin a session so Control Plane metadata retention preserves it.
+    Pin {
+        /// Session UUID, prefix, or name.
+        reference: String,
+        /// Unpin instead of pinning.
+        #[arg(long)]
+        unpin: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replay a recorded session interactively or export `.cast` / `.mhrec`.
+    Replay {
+        /// Session ID, name, or local `.mhrec`/`.cast` recording path.
+        reference: String,
+        /// Start playback at timestamp (`MM:SS`, `HH:MM:SS`, or seconds).
+        #[arg(long, value_name = "MM:SS")]
+        at: Option<String>,
+        /// Dump clean ANSI-stripped plain text transcript.
+        #[arg(long)]
+        text: bool,
+        /// Export recording to `.cast` (reports UTF-8 loss count) or `.mhrec`.
+        #[arg(long, value_name = "FILE")]
+        export: Option<PathBuf>,
+        /// East Asian Ambiguous character width mode.
+        #[arg(long = "cjk-width", value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+        cjk_width: crate::ui_kit::width::CjkWidthMode,
+    },
+    /// Two-Tier Search across Control Plane session directory and bounded mesh recordings.
+    Search {
+        /// Search query string.
+        query: String,
+        /// Enable bounded Tier 2 mesh recording scan alongside Tier 1 directory search.
+        #[arg(long)]
+        deep: bool,
+        /// Narrow search to one device or agent ID.
+        #[arg(long = "device", alias = "host")]
+        device: Option<String>,
+        /// Limit matches to sessions active within duration (e.g. `7d`, `24h`).
+        #[arg(long)]
+        since: Option<String>,
+        /// Match case sensitively.
+        #[arg(long)]
+        case_sensitive: bool,
+        /// East Asian Ambiguous character width mode.
+        #[arg(long = "cjk-width", value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+        cjk_width: crate::ui_kit::width::CjkWidthMode,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Actionable diagnostic checklist for durable SSH persistence, directory, and peer protocol.
     Doctor {
-        /// Optional target host to diagnose (defaults to local/known hosts).
+        /// Optional target device or session reference to diagnose.
         host: Option<String>,
+        /// East Asian Ambiguous character width mode.
+        #[arg(long = "cjk-width", value_enum, default_value_t = crate::ui_kit::width::CjkWidthMode::Auto)]
+        cjk_width: crate::ui_kit::width::CjkWidthMode,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Internal zero-credential-on-argv Native Terminal Handoff rendezvous client.
+    #[command(name = "_handoff", hide = true)]
+    Handoff {
+        /// Non-authorizing handoff rendezvous UUID tracked by local `meshharbord`.
+        #[arg(long)]
+        id: uuid::Uuid,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
 }
 
-impl From<SshSubcommand> for crate::sshcmd::ssh_sessions::SshManageCommand {
-    fn from(sub: SshSubcommand) -> Self {
-        use crate::sshcmd::ssh_sessions::SshManageCommand as M;
-        match sub {
-            SshSubcommand::Ls {
-                host,
-                tag,
+async fn dispatch_ssh_subcommand(sub: SshSubcommand) -> Result<i32> {
+    use crate::sshcmd::ssh_sessions::SshManageCommand as M;
+    match sub {
+        SshSubcommand::New {
+            device,
+            session_secs,
+            name,
+            tags,
+            ttl,
+            carrier,
+            detach,
+            notify,
+            no_notify,
+            no_record,
+            title_status,
+            cjk_width,
+            ephemeral,
+            args,
+        } => {
+            let notify_opt = if notify {
+                Some(true)
+            } else if no_notify {
+                Some(false)
+            } else {
+                None
+            };
+            crate::sshcmd::run_durable_open(
+                &device,
+                session_secs,
+                &args,
+                crate::ssh_session::SessionOpenOptions {
+                    name,
+                    tags,
+                    ttl,
+                    carrier,
+                    detach,
+                    notify: notify_opt,
+                    no_record,
+                    title_status,
+                    cjk_width,
+                    ephemeral,
+                    no_resume: false,
+                },
+            )
+            .await
+        }
+        SshSubcommand::Ls {
+            host,
+            tag,
+            state,
+            tree,
+            wide,
+            all,
+            local_only,
+            refresh,
+            cjk_width,
+            json,
+        } => {
+            if refresh {
+                return crate::sshcmd::ssh_sessions::run_command(M::Ls {
+                    host,
+                    tag,
+                    all,
+                    local_only,
+                    refresh,
+                    json,
+                })
+                .await;
+            }
+            crate::ssh_session::cmd_ls_responsive(
+                host.as_deref(),
+                tag.as_deref(),
+                state.as_deref(),
+                tree,
+                wide,
                 all,
                 local_only,
-                refresh,
+                cjk_width,
                 json,
-            } => M::Ls {
-                host,
-                tag,
-                all,
-                local_only,
-                refresh,
-                json,
-            },
-            SshSubcommand::Resume {
+            )
+            .await
+        }
+        SshSubcommand::Resume {
+            reference,
+            last,
+            host,
+            watch,
+            takeover,
+        } => {
+            if reference.is_none() && !last && !watch && !takeover {
+                return crate::ssh_session::cmd_mission_control(
+                    host.as_deref(),
+                    crate::ui_kit::width::CjkWidthMode::Auto,
+                    false,
+                )
+                .await;
+            }
+            crate::sshcmd::ssh_sessions::run_command(M::Resume {
                 reference,
                 last,
                 host,
                 watch,
                 takeover,
-            } => M::Resume {
-                reference,
-                last,
-                host,
-                watch,
-                takeover,
-            },
-            SshSubcommand::Attach {
-                reference,
-                watch,
-                takeover,
-            } => M::Attach {
+            })
+            .await
+        }
+        SshSubcommand::Attach {
+            reference,
+            watch,
+            takeover,
+            handoff: _,
+        } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Attach {
                 reference,
                 watch,
                 takeover,
-            },
-            SshSubcommand::Watch { reference } => M::Watch { reference },
-            SshSubcommand::Peek { reference, lines } => M::Peek { reference, lines },
-            SshSubcommand::Tail {
+            })
+            .await
+        }
+        SshSubcommand::Watch { reference } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Watch { reference }).await
+        }
+        SshSubcommand::Peek { reference, lines } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Peek { reference, lines }).await
+        }
+        SshSubcommand::Tail {
+            reference,
+            lines,
+            follow,
+        } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Tail {
                 reference,
                 lines,
                 follow,
-            } => M::Tail {
-                reference,
-                lines,
-                follow,
-            },
-            SshSubcommand::Inspect { reference, json } => M::Inspect { reference, json },
-            SshSubcommand::Detach { reference } => M::Detach { reference },
-            SshSubcommand::Rename {
+            })
+            .await
+        }
+        SshSubcommand::Inspect {
+            reference,
+            cjk_width,
+            json,
+        } => crate::ssh_session::cmd_inspect_card(&reference, cjk_width, json).await,
+        SshSubcommand::Detach { reference } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Detach { reference }).await
+        }
+        SshSubcommand::Rename {
+            reference,
+            new_name,
+        } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Rename {
                 reference,
                 new_name,
-            } => M::Rename {
-                reference,
-                new_name,
-            },
-            SshSubcommand::Tag { reference, tags } => M::Tag { reference, tags },
-            SshSubcommand::Untag { reference, tags } => M::Untag { reference, tags },
-            SshSubcommand::SetTtl { reference, ttl } => M::SetTtl { reference, ttl },
-            SshSubcommand::Signal { reference, signal } => M::Signal { reference, signal },
-            SshSubcommand::Kill { reference, force } => M::Kill { reference, force },
-            SshSubcommand::Delete { reference } => M::Delete { reference },
-            SshSubcommand::Forget { reference } => M::Forget { reference },
-            SshSubcommand::Prune {
+            })
+            .await
+        }
+        SshSubcommand::Tag { reference, tags } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Tag { reference, tags }).await
+        }
+        SshSubcommand::Untag { reference, tags } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Untag { reference, tags }).await
+        }
+        SshSubcommand::SetTtl { reference, ttl } => {
+            crate::sshcmd::ssh_sessions::run_command(M::SetTtl { reference, ttl }).await
+        }
+        SshSubcommand::Signal { reference, signal } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Signal { reference, signal }).await
+        }
+        SshSubcommand::Kill { reference, force } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Kill { reference, force }).await
+        }
+        SshSubcommand::Delete { reference } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Delete { reference }).await
+        }
+        SshSubcommand::Forget { reference } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Forget { reference }).await
+        }
+        SshSubcommand::Prune {
+            exited,
+            stale,
+            dry_run,
+            yes,
+        } => {
+            crate::sshcmd::ssh_sessions::run_command(M::Prune {
                 exited,
                 stale,
                 dry_run,
                 yes,
-            } => M::Prune {
-                exited,
-                stale,
-                dry_run,
-                yes,
-            },
-            SshSubcommand::Doctor { host, json } => M::Doctor { host, json },
+            })
+            .await
+        }
+        SshSubcommand::Pin {
+            reference,
+            unpin,
+            json,
+        } => crate::ssh_session::cmd_pin(&reference, unpin, json).await,
+        SshSubcommand::Replay {
+            reference,
+            at,
+            text,
+            export,
+            cjk_width,
+        } => {
+            crate::ssh_session::cmd_replay(&reference, at.as_deref(), text, export, cjk_width).await
+        }
+        SshSubcommand::Search {
+            query,
+            deep,
+            device,
+            since,
+            case_sensitive,
+            cjk_width,
+            json,
+        } => {
+            crate::ssh_session::cmd_search(
+                &query,
+                deep,
+                device.as_deref(),
+                since.as_deref(),
+                case_sensitive,
+                cjk_width,
+                json,
+            )
+            .await
+        }
+        SshSubcommand::Doctor {
+            host,
+            cjk_width,
+            json,
+        } => crate::ssh_session::cmd_doctor_checklist(host.as_deref(), cjk_width, json).await,
+        SshSubcommand::Handoff { id, json } => {
+            crate::ssh_session::handoff::run_handoff_command(id, json).await
         }
     }
 }
@@ -1563,51 +1868,115 @@ where
             fmt,
         } => localclient::ping(&target, timeout_ms, prefer_v6, fmt.json).await,
         Command::Exec(args) => crate::execcmd::run(args).await,
+        Command::Snippet(args) => match crate::fleet_exec::snippet::run(args).await? {
+            0 => Ok(()),
+            code => std::process::exit(code),
+        },
         Command::Ssh {
             subcommand,
             device,
+            explicit_device,
             session_secs,
             name,
             tags,
             ttl,
             carrier,
+            detach,
+            notify,
+            no_notify,
+            no_record,
+            title_status,
+            cjk_width,
+            json,
+            force_new,
             no_resume,
             ephemeral,
             sessions,
             resume,
+            continue_latest,
             kill,
             args,
         } => {
             let code = if let Some(sub) = subcommand {
-                crate::sshcmd::ssh_sessions::run_command(sub.into()).await?
+                dispatch_ssh_subcommand(sub).await?
             } else {
-                let Some(device) = device else {
-                    bail!(
-                        "usage: `mh ssh [user@]<device> [--name NAME] [--tag TAG] [--ttl TTL] \
-                         [--carrier auto|quic|tcp|kwg] [--ephemeral] [-- args...]` or \
-                         `mh ssh <ls|resume|attach|watch|peek|tail|inspect|detach|rename|tag|untag|\
-                         set-ttl|signal|kill|delete|forget|prune|doctor>`"
-                    );
-                };
-                let parsed = crate::sshcmd::parse_ssh_target(&device)?;
-                if sessions {
-                    crate::ssh_resume::print_sessions(parsed.device)?
-                } else if let Some(prefix) = kill {
-                    crate::ssh_resume::client::run_kill(parsed.device, &prefix).await?
-                } else if let Some(prefix) = resume {
-                    let id_opt = (!prefix.trim().is_empty()).then_some(prefix.as_str());
-                    crate::ssh_resume::client::run_resume(parsed.device, id_opt).await?
-                } else {
-                    let create_opts =
-                        crate::sshcmd::ssh_sessions::SshCreateOptions::from_raw_flags(
-                            name,
-                            tags,
-                            ttl.as_deref(),
-                            ephemeral,
-                            carrier.as_deref(),
-                        )?;
-                    crate::sshcmd::run_v2(&device, session_secs, &args, no_resume, create_opts)
-                        .await?
+                crate::ssh_session::validate_ssh_mode_flags(
+                    resume.is_some(),
+                    continue_latest,
+                    force_new,
+                )?;
+                let target_device = explicit_device.or(device);
+                match target_device {
+                    None => {
+                        if let Some(prefix) = resume {
+                            let ref_opt = (!prefix.trim().is_empty()).then_some(prefix);
+                            if let Some(r) = ref_opt {
+                                crate::sshcmd::ssh_sessions::run_command(
+                                    crate::sshcmd::ssh_sessions::SshManageCommand::Attach {
+                                        reference: r,
+                                        watch: false,
+                                        takeover: false,
+                                    },
+                                )
+                                .await?
+                            } else {
+                                crate::ssh_session::cmd_mission_control(None, cjk_width, json)
+                                    .await?
+                            }
+                        } else {
+                            // Bare `mh ssh` launches Mission Control TUI (or crisp non-TTY hint / JSON).
+                            crate::ssh_session::cmd_mission_control(None, cjk_width, json).await?
+                        }
+                    }
+                    Some(device) => {
+                        let parsed = crate::sshcmd::parse_ssh_target(&device)?;
+                        if sessions {
+                            crate::ssh_resume::print_sessions(parsed.device)?
+                        } else if let Some(prefix) = kill {
+                            crate::ssh_resume::client::run_kill(parsed.device, &prefix).await?
+                        } else if continue_latest {
+                            crate::ssh_session::cmd_continue(parsed.device).await?
+                        } else if let Some(prefix) = resume {
+                            let id_opt = (!prefix.trim().is_empty()).then_some(prefix.as_str());
+                            if id_opt.is_none() {
+                                crate::ssh_session::cmd_mission_control(
+                                    Some(parsed.device),
+                                    cjk_width,
+                                    json,
+                                )
+                                .await?
+                            } else {
+                                crate::ssh_resume::client::run_resume(parsed.device, id_opt).await?
+                            }
+                        } else {
+                            let notify_opt = if notify {
+                                Some(true)
+                            } else if no_notify {
+                                Some(false)
+                            } else {
+                                None
+                            };
+                            crate::sshcmd::run_durable_open(
+                                &device,
+                                session_secs,
+                                &args,
+                                crate::ssh_session::SessionOpenOptions {
+                                    name,
+                                    tags,
+                                    ttl,
+                                    carrier,
+                                    detach,
+                                    notify: notify_opt,
+                                    no_record,
+                                    title_status,
+                                    cjk_width,
+                                    ephemeral,
+                                    no_resume,
+                                },
+                            )
+                            .await?
+                        }
+                    }
                 }
             };
             match code {
@@ -3369,5 +3738,281 @@ mod tests {
                 "subcommand `{name}` help must not expose v1/v2 labels:\n{help}"
             );
         }
+    }
+
+    #[test]
+    fn agent_style_ssh_grammar_openssh_routing_and_fleet_exec_snippet_parse() {
+        use crate::execcmd::ExecSubcommand;
+        use crate::fleet_exec::SnippetAction;
+
+        // 1. Bare `mh ssh` parses cleanly to Mission Control (no device, no subcommand).
+        match Cli::try_parse_from(["mh", "ssh"]).unwrap().command {
+            Command::Ssh {
+                subcommand: None,
+                device: None,
+                explicit_device: None,
+                ..
+            } => {}
+            other => panic!("expected bare Mission Control Ssh, got {other:?}"),
+        }
+
+        // 2. Disambiguation for device names colliding with verbs (`--device ls` and `mh ssh new ls`).
+        match Cli::try_parse_from(["mh", "ssh", "--device", "ls", "--name", "ops", "--detach", "--no-record", "--title-status", "--cjk-width", "wide"])
+            .unwrap()
+            .command
+        {
+            Command::Ssh {
+                subcommand: None,
+                explicit_device,
+                name,
+                detach,
+                no_record,
+                title_status,
+                cjk_width,
+                ..
+            } => {
+                assert_eq!(explicit_device.as_deref(), Some("ls"));
+                assert_eq!(name.as_deref(), Some("ops"));
+                assert!(detach);
+                assert!(no_record);
+                assert!(title_status);
+                assert_eq!(cjk_width, crate::ui_kit::width::CjkWidthMode::Wide);
+            }
+            other => panic!("expected explicit --device disambiguation, got {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "ssh", "new", "ls", "--no-notify"])
+                .unwrap()
+                .command,
+            Command::Ssh {
+                subcommand: Some(SshSubcommand::New { ref device, no_notify: true, .. }),
+                ..
+            } if device == "ls"
+        ));
+
+        // 3. `-r`/`--resume`, `-c`/`--continue`, and `--new` are strictly mutually exclusive.
+        assert!(Cli::try_parse_from(["mh", "ssh", "gpu-box", "-r", "-c"]).is_err());
+        assert!(Cli::try_parse_from(["mh", "ssh", "gpu-box", "--resume", "--continue"]).is_err());
+        assert!(Cli::try_parse_from(["mh", "ssh", "gpu-box", "-r", "--new"]).is_err());
+        assert!(Cli::try_parse_from(["mh", "ssh", "gpu-box", "-c", "--new"]).is_err());
+        assert!(Cli::try_parse_from(["mh", "ssh", "gpu-box", "--notify", "--no-notify"]).is_err());
+
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "ssh", "alice@gpu-box", "-c"]).unwrap().command,
+            Command::Ssh {
+                device: Some(ref d),
+                continue_latest: true,
+                ..
+            } if d == "alice@gpu-box"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "ssh", "gpu-box", "-r"]).unwrap().command,
+            Command::Ssh {
+                device: Some(ref d),
+                resume: Some(ref r),
+                ..
+            } if d == "gpu-box" && r.is_empty()
+        ));
+
+        // 4. Non-interactive OpenSSH routing preserved verbatim (`cmd`, `-J/-W/-N/-X/-o`, ProxyCommand).
+        let openshh_cases: Vec<Vec<&str>> = vec![
+            vec!["mh", "ssh", "box-b", "uptime"],
+            vec!["mh", "ssh", "box-b", "tar", "x"],
+            vec!["mh", "ssh", "box-b", "-J", "jump-host"],
+            vec!["mh", "ssh", "box-b", "-W", "10.0.0.2:22"],
+            vec!["mh", "ssh", "box-b", "-N"],
+            vec!["mh", "ssh", "box-b", "-X"],
+            vec!["mh", "ssh", "box-b", "-o", "BatchMode=yes"],
+        ];
+        for argv in openshh_cases {
+            match Cli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("failed OpenSSH parse {argv:?}: {e}"))
+                .command
+            {
+                Command::Ssh {
+                    subcommand: None,
+                    device: Some(dev),
+                    args,
+                    ..
+                } => {
+                    assert_eq!(dev, "box-b");
+                    let parsed = crate::sshcmd::parse_ssh_target(&dev).unwrap();
+                    assert!(
+                        crate::sshcmd::should_use_builtin_durable_route(&parsed, &args, false, true)
+                            .is_none(),
+                        "OpenSSH route MUST stay preserved for {argv:?} (parsed args={args:?})"
+                    );
+                }
+                other => panic!("expected positional OpenSSH Ssh for {argv:?}, got {other:?}"),
+            }
+        }
+        // Piped stdin (`stdin_is_tty = false`) MUST always route to lossless OpenSSH!
+        let target_b = crate::sshcmd::parse_ssh_target("box-b").unwrap();
+        assert!(
+            crate::sshcmd::should_use_builtin_durable_route(&target_b, &[], false, false).is_none()
+        );
+        // ProxyCommand stays untouched.
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "proxy", "box-b", "2222"]).unwrap().command,
+            Command::Proxy { ref host, port: 2222, .. } if host == "box-b"
+        ));
+
+        // 5. New SSH subcommands: `_handoff`, `replay`, `search`, `pin`, `ls --tree --wide`, `attach --steal/--handoff`.
+        let hid = uuid::Uuid::new_v4();
+        let hid_str = hid.to_string();
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "ssh", "_handoff", "--id", &hid_str, "--json"])
+                .unwrap()
+                .command,
+            Command::Ssh {
+                subcommand: Some(SshSubcommand::Handoff { id, json: true }),
+                ..
+            } if id == hid
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "mh", "ssh", "replay", "train", "--at", "01:30", "--text", "--export", "out.cast"
+            ])
+            .unwrap()
+            .command,
+            Command::Ssh {
+                subcommand: Some(SshSubcommand::Replay {
+                    ref reference,
+                    at: Some(ref at),
+                    text: true,
+                    export: Some(_),
+                    ..
+                }),
+                ..
+            } if reference == "train" && at == "01:30"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "mh", "ssh", "search", "CUDA error", "--deep", "--device", "gpu-box", "--since", "7d", "--json"
+            ])
+            .unwrap()
+            .command,
+            Command::Ssh {
+                subcommand: Some(SshSubcommand::Search {
+                    ref query,
+                    deep: true,
+                    device: Some(ref d),
+                    since: Some(ref s),
+                    json: true,
+                    ..
+                }),
+                ..
+            } if query == "CUDA error" && d == "gpu-box" && s == "7d"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "ssh", "pin", "train", "--json"])
+                .unwrap()
+                .command,
+            Command::Ssh {
+                subcommand: Some(SshSubcommand::Pin { ref reference, unpin: false, json: true }),
+                ..
+            } if reference == "train"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "ssh", "ls", "--tree", "--wide", "--device", "gpu-box", "--state", "attached"])
+                .unwrap()
+                .command,
+            Command::Ssh {
+                subcommand: Some(SshSubcommand::Ls { tree: true, wide: true, .. }),
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["mh", "ssh", "attach", "train", "--steal", "--handoff"]).is_err());
+
+        // 6. Buildx-style `mh exec` & `mh snippet` grammar.
+        match Cli::try_parse_from([
+            "mh",
+            "exec",
+            "@prod",
+            "--snippet",
+            "restart-svc",
+            "--param",
+            "service=api",
+            "--secret-param",
+            "token=topsecret",
+            "--parallel",
+            "4",
+            "--timeout",
+            "120",
+            "--fail-fast",
+            "--failed-only",
+            "--json",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Exec(args) => {
+                assert_eq!(args.node.as_deref(), Some("@prod"));
+                assert_eq!(args.snippet.as_deref(), Some("restart-svc"));
+                assert_eq!(args.params, vec!["service=api"]);
+                assert_eq!(args.secret_params, vec!["token=topsecret"]);
+                assert_eq!(args.parallel, 4);
+                assert_eq!(args.timeout, Some(120));
+                assert!(args.fail_fast);
+                assert!(args.failed_only);
+                assert!(args.json);
+            }
+            other => panic!("expected Fleet Exec, got {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "exec", "show", "job-1", "--failed-only", "--json"])
+                .unwrap()
+                .command,
+            Command::Exec(args) if matches!(
+                args.subcommand,
+                Some(ExecSubcommand::Show { ref job_id, failed_only: true, json: true, .. })
+                if job_id == "job-1"
+            )
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "mh", "exec", "rerun", "job-1", "--failed", "--include-unknown", "--force"
+            ])
+            .unwrap()
+            .command,
+            Command::Exec(args) if matches!(
+                args.subcommand,
+                Some(ExecSubcommand::Rerun {
+                    ref job_id,
+                    failed: true,
+                    include_unknown: true,
+                    force: true,
+                    ..
+                }) if job_id == "job-1"
+            )
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "snippet", "ls", "--json"]).unwrap().command,
+            Command::Snippet(args) if args.action == SnippetAction::Ls { json: true }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "mh", "snippet", "add", "disk-check", "--mode", "argv", "--program", "df", "--arg", "-h"
+            ])
+            .unwrap()
+            .command,
+            Command::Snippet(args) if matches!(args.action, SnippetAction::Add { ref name, .. } if name == "disk-check")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "mh", "snippet", "run", "disk-check", "--all", "--param", "dir=/data", "--secret-param", "k=v"
+            ])
+            .unwrap()
+            .command,
+            Command::Snippet(args) if matches!(args.action, SnippetAction::Run { ref reference, all: true, .. } if reference == "disk-check")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "snippet", "show", "disk-check"]).unwrap().command,
+            Command::Snippet(args) if matches!(args.action, SnippetAction::Show { ref reference, .. } if reference == "disk-check")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "snippet", "rm", "disk-check"]).unwrap().command,
+            Command::Snippet(args) if matches!(args.action, SnippetAction::Rm { ref reference, .. } if reference == "disk-check")
+        ));
     }
 }

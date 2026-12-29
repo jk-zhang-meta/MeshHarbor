@@ -265,9 +265,10 @@ pub fn format_banner_text_with_options(
 
 /// Produce the complete ANSI escape sequence to draw the top-row overlay bar
 /// without clobbering the application's `DECSC` (`\x1b7` / `\x1b8`) saved
-/// cursor register, optionally pushing the terminal's existing `OSC 2` title.
+/// cursor register, optionally emitting `OSC 2` title updates ONLY when
+/// `allow_osc_title` is explicitly opted in (`--title-status`).
 #[allow(clippy::too_many_arguments)]
-pub fn render_banner_ansi_with_state(
+pub fn render_banner_ansi_with_policy(
     device: &str,
     reason: &OverlayReason,
     disconnected_secs: u64,
@@ -278,6 +279,7 @@ pub fn render_banner_ansi_with_state(
     zh: bool,
     cursor_restore: Option<&[u8]>,
     push_title_first: bool,
+    allow_osc_title: bool,
 ) -> Vec<u8> {
     let text = format_banner_text_with_options(
         device,
@@ -312,7 +314,7 @@ pub fn render_banner_ansi_with_state(
     };
     let extra = cursor_restore.map_or(0, |s| s.len());
     let mut out = Vec::with_capacity(text.len() + title.len() + extra + 64);
-    if push_title_first {
+    if allow_osc_title && push_title_first {
         // Save the terminal's current OSC 2 title on xterm title stack so we
         // can pop it cleanly without clobbering user/app custom titles!
         out.extend_from_slice(b"\x1b[22;2t");
@@ -325,8 +327,39 @@ pub fn render_banner_ansi_with_state(
     if let Some(restore) = cursor_restore {
         out.extend_from_slice(restore);
     }
-    out.extend_from_slice(format!("\x1b]2;{title}\x07").as_bytes());
+    if allow_osc_title {
+        out.extend_from_slice(format!("\x1b]2;{title}\x07").as_bytes());
+    }
     out
+}
+
+/// Backward-compatible wrapper preserving explicit OSC title behavior for callers/tests.
+#[allow(clippy::too_many_arguments)]
+pub fn render_banner_ansi_with_state(
+    device: &str,
+    reason: &OverlayReason,
+    disconnected_secs: u64,
+    queued_bytes: usize,
+    ctrl_c_armed: bool,
+    input_full: bool,
+    cols: u16,
+    zh: bool,
+    cursor_restore: Option<&[u8]>,
+    push_title_first: bool,
+) -> Vec<u8> {
+    render_banner_ansi_with_policy(
+        device,
+        reason,
+        disconnected_secs,
+        queued_bytes,
+        ctrl_c_armed,
+        input_full,
+        cols,
+        zh,
+        cursor_restore,
+        push_title_first,
+        true,
+    )
 }
 
 pub fn render_banner_ansi(

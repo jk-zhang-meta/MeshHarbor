@@ -41,7 +41,7 @@ use tokio::task::JoinHandle;
 use super::ResumeForwardSpec;
 use super::escape::{FilterAction, InputFilter};
 use super::overlay::{
-    OscTitleTracker, OverlayReason, prefers_zh, render_banner_ansi_with_state,
+    OscTitleTracker, OverlayReason, prefers_zh, render_banner_ansi_with_policy,
     restore_title_ansi_preserving,
 };
 use super::store::{self, StoredSession};
@@ -132,19 +132,12 @@ pub(crate) fn auth_reject_should_delete_local_record() -> bool {
     false
 }
 
-/// Only genuinely terminal refusals (`UnknownSession`, `BadProof`, `Expired`,
-/// `Revoked`, `Ended`) may delete local resume credentials or mark Client A's
-/// catalog entry ended. `RefuseReason::Busy` means the remote session IS alive
-/// with an active controller — credentials MUST be preserved!
-pub(crate) fn refuse_reason_should_delete_local_record(reason: &RefuseReason) -> bool {
-    matches!(
-        reason,
-        RefuseReason::UnknownSession
-            | RefuseReason::BadProof
-            | RefuseReason::Expired
-            | RefuseReason::Revoked { .. }
-            | RefuseReason::Ended { .. }
-    )
+/// Policy invariant: refusal responses NEVER destructively delete the user's
+/// local `ssh-sessions/*.json` resume credentials! Refusals mark the session
+/// `unavailable` in the catalog while preserving the last legacy credential
+/// until the user explicitly removes it via `forget` / `delete` / `prune`.
+pub(crate) fn refuse_reason_should_delete_local_record(_reason: &RefuseReason) -> bool {
+    false
 }
 
 /// Resolve the stable make-before-break `candidate_id` for this client process:
@@ -1928,9 +1921,11 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
             if refuse_reason_should_delete_local_record(&reason) {
                 store::mark_catalog_ended(&stored.sid, None);
                 store::delete(&stored.sid);
+            } else {
+                store::mark_catalog_unavailable(&stored.sid, &format_refuse(&reason, false));
             }
             println!(
-                "session {} already ended ({})",
+                "session {} unavailable ({}) — local credential preserved",
                 stored.sid.short_hex(),
                 format_refuse(&reason, prefers_zh())
             );
@@ -2360,9 +2355,11 @@ fn show_overlay_banner(
     cols: u16,
     zh: bool,
 ) -> Result<()> {
-    let push_first = !title_pushed.swap(true, Ordering::SeqCst);
+    let allow_osc_title = std::env::var("MESHHARBOR_SSH_TITLE_STATUS")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+    let push_first = allow_osc_title && !title_pushed.swap(true, Ordering::SeqCst);
     let cursor_restore = shadow_vt.cursor_restore_seq();
-    let bar = render_banner_ansi_with_state(
+    let bar = render_banner_ansi_with_policy(
         device,
         reason,
         disconnected_secs,
@@ -2373,6 +2370,7 @@ fn show_overlay_banner(
         zh,
         cursor_restore.as_deref(),
         push_first,
+        allow_osc_title,
     );
     write_stdout_all(&bar)?;
     *overlay_visible = true;
@@ -3045,13 +3043,20 @@ async fn run_interactive_loop(
                             break;
                         }
                         WireFrame::Refused(reason) => {
-                            if !ephemeral && refuse_reason_should_delete_local_record(&reason) {
-                                let code = match &reason {
-                                    RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
-                                    _ => None,
-                                };
-                                store::mark_catalog_ended(&stored.sid, code);
-                                store::delete(&stored.sid);
+                            if !ephemeral {
+                                if refuse_reason_should_delete_local_record(&reason) {
+                                    let code = match &reason {
+                                        RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
+                                        _ => None,
+                                    };
+                                    store::mark_catalog_ended(&stored.sid, code);
+                                    store::delete(&stored.sid);
+                                } else {
+                                    store::mark_catalog_unavailable(
+                                        &stored.sid,
+                                        &format_refuse(&reason, false),
+                                    );
+                                }
                             }
                             post_exit_msg =
                                 Some(format!("meshharbor: {}", format_refuse(&reason, zh)));
@@ -3171,13 +3176,20 @@ async fn run_interactive_loop(
                                 *suspect_busy_until = Some(Instant::now() + Duration::from_secs(3));
                             }
                             Err(AttachError::TerminalRefused(ref_reason)) => {
-                                if !ephemeral && refuse_reason_should_delete_local_record(&ref_reason) {
-                                    let code = match &ref_reason {
-                                        RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
-                                        _ => None,
-                                    };
-                                    store::mark_catalog_ended(&stored.sid, code);
-                                    store::delete(&stored.sid);
+                                if !ephemeral {
+                                    if refuse_reason_should_delete_local_record(&ref_reason) {
+                                        let code = match &ref_reason {
+                                            RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
+                                            _ => None,
+                                        };
+                                        store::mark_catalog_ended(&stored.sid, code);
+                                        store::delete(&stored.sid);
+                                    } else {
+                                        store::mark_catalog_unavailable(
+                                            &stored.sid,
+                                            &format_refuse(&ref_reason, false),
+                                        );
+                                    }
                                 }
                                 exit_code = match &ref_reason {
                                     RefuseReason::Ended { status } => status.ssh_exit_code(),
@@ -3666,13 +3678,20 @@ async fn run_interactive_loop(
                                 *next_try_at = Instant::now() + Duration::from_millis(base_ms + jitter);
                             }
                             Err(AttachError::TerminalRefused(ref_reason)) => {
-                                if !ephemeral && refuse_reason_should_delete_local_record(&ref_reason) {
-                                    let code = match &ref_reason {
-                                        RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
-                                        _ => None,
-                                    };
-                                    store::mark_catalog_ended(&stored.sid, code);
-                                    store::delete(&stored.sid);
+                                if !ephemeral {
+                                    if refuse_reason_should_delete_local_record(&ref_reason) {
+                                        let code = match &ref_reason {
+                                            RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
+                                            _ => None,
+                                        };
+                                        store::mark_catalog_ended(&stored.sid, code);
+                                        store::delete(&stored.sid);
+                                    } else {
+                                        store::mark_catalog_unavailable(
+                                            &stored.sid,
+                                            &format_refuse(&ref_reason, false),
+                                        );
+                                    }
                                 }
                                 exit_code = match &ref_reason {
                                     RefuseReason::Ended { status } => status.ssh_exit_code(),
@@ -5101,22 +5120,23 @@ mod tests {
             AttachmentEpoch, AttachmentFence, CandidateAction, StreamRole,
         };
 
-        // 1. Policy invariants: Busy NEVER deletes local credentials; terminal refusals do.
+        // 1. Policy invariants: refusal responses NEVER erase the user's last
+        //    local legacy credential (records are marked unavailable instead).
         assert!(!refuse_reason_should_delete_local_record(&RefuseReason::Busy {
             detail: "active controller".into()
         }));
         assert!(!refuse_reason_should_delete_local_record(&RefuseReason::Internal {
             detail: "transient".into()
         }));
-        assert!(refuse_reason_should_delete_local_record(
+        assert!(!refuse_reason_should_delete_local_record(
             &RefuseReason::UnknownSession
         ));
-        assert!(refuse_reason_should_delete_local_record(
+        assert!(!refuse_reason_should_delete_local_record(
             &RefuseReason::Ended {
                 status: ExitStatusInfo::from_code(0)
             }
         ));
-        assert!(refuse_reason_should_delete_local_record(&RefuseReason::Revoked {
+        assert!(!refuse_reason_should_delete_local_record(&RefuseReason::Revoked {
             detail: "admin".into()
         }));
 
