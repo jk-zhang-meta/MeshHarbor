@@ -1403,3 +1403,475 @@ async fn pg_unprojected_session_exited_and_byte_cap_history_shedding_stay_exact(
     assert!(!sync.needs_projection_backfill);
     assert_exact_five_table_accounting(&dao, tid).await;
 }
+
+/// P1 #1: An ordinary tenant member who owns a session initiated via another member's
+/// device share MUST lose read/write/recording access immediately when the share is
+/// revoked OR expires, while explicit device-owner and tenant-admin exceptions hold.
+#[tokio::test]
+async fn pg_session_owner_loses_access_after_share_revocation_and_expiry() {
+    let Some(env) = IsolatedPgEnv::connect().await else {
+        eprintln!("MESHHARBOR_PHASE2_PG_URL unset — skipping real PG P1 #1 test");
+        return;
+    };
+    let db = &env.db;
+    let owner_uid = ObjectId::new();
+    let member_uid = ObjectId::new();
+    let admin_uid = ObjectId::new();
+    let tid = ObjectId::new();
+    let aid = ObjectId::new();
+    seed_user(db, owner_uid, "dev-owner@example.com").await;
+    seed_user(db, member_uid, "ordinary-member@example.com").await;
+    seed_user(db, admin_uid, "tenant-admin@example.com").await;
+    seed_tenant(db, tid, owner_uid, "share-authz-org").await;
+    seed_agent(db, aid, tid, owner_uid, "shared-node").await;
+
+    // Add ordinary member (zero admin permissions) and tenant admin (ADMIN bit) to tenant_members.
+    let now_ts = now_ms_truncated();
+    let admin_role_id = ObjectId::new();
+    sqlx::query(
+        "INSERT INTO roles (id, tenant_id, name, permissions, created_at, updated_at) \
+         VALUES ($1, $2, 'Admin', $3, $4, $4)",
+    )
+    .bind(admin_role_id)
+    .bind(tid)
+    .bind(meshharbor_db::models::role::permissions::ADMINISTRATOR as i64)
+    .bind(now_ts)
+    .execute(db.pool())
+    .await
+    .expect("seed admin role");
+    sqlx::query(
+        "INSERT INTO tenant_members (id, tenant_id, user_id, role_ids, joined_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, '{}'::text[], $4, $4, $4)",
+    )
+    .bind(ObjectId::new())
+    .bind(tid)
+    .bind(member_uid)
+    .bind(now_ts)
+    .execute(db.pool())
+    .await
+    .expect("seed ordinary member");
+    sqlx::query(
+        "INSERT INTO tenant_members (id, tenant_id, user_id, role_ids, joined_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $5, $5)",
+    )
+    .bind(ObjectId::new())
+    .bind(tid)
+    .bind(admin_uid)
+    .bind(vec![admin_role_id])
+    .bind(now_ts)
+    .execute(db.pool())
+    .await
+    .expect("seed tenant admin");
+
+    let tenant_dao = TenantDao::new(db);
+    let dao = SshDirectoryDao::new(db);
+    let share_dao = DeviceShareDao::new(db);
+
+    let now = Utc::now();
+    let grant_id = share_dao
+        .insert(&DeviceShareGrant {
+            id: None,
+            device_id: aid,
+            tenant_id: tid,
+            owner_user_id: owner_uid,
+            recipient_user_id: member_uid,
+            permissions: DeviceSharePermissions {
+                ssh: true,
+                desktop_view: false,
+                desktop_control: false,
+                files_read: false,
+                files_write: false,
+            },
+            tcp_ports: Vec::new(),
+            created_at: now - Duration::minutes(5),
+            expires_at: now + Duration::hours(1),
+            revoked_at: None,
+            revision: 1,
+            ssh_account: Some("dev".into()),
+            ssh_recipient_authorized: true,
+            trusted_share: false,
+        })
+        .await
+        .expect("insert active share");
+
+    // Ordinary member owns the session (`owner_principal_id == member_uid.to_hex()`).
+    let sess = make_live_session(aid, member_uid, "member-owned-shared-sess", 600_000);
+    let sid = sess.session.session_id;
+    dao.apply_directory_envelope(
+        tid,
+        &DirectoryEnvelope {
+            agent_id: aid,
+            publisher_epoch: 1,
+            publisher_seq: 1,
+            event_id: Uuid::new_v4(),
+            payload: DirectoryPayload::InventorySnapshot {
+                snapshot_seq: 1,
+                adoption_complete: true,
+                live_sessions: vec![sess],
+                tombstones: Vec::new(),
+            },
+        },
+        600_000,
+    )
+    .await
+    .unwrap();
+    let row = dao.get_session(tid, sid).await.unwrap();
+    assert_eq!(row.owner_principal_id, member_uid.to_hex());
+
+    // While share is active, ordinary member can read & write own session.
+    authorize_session_access_with_db(db, &tenant_dao, false, tid, member_uid, &row, false)
+        .await
+        .expect("active share allows read");
+    authorize_session_access_with_db(db, &tenant_dao, false, tid, member_uid, &row, true)
+        .await
+        .expect("active share allows write");
+
+    // Expire the share -> ordinary member MUST lose access IMMEDIATELY despite owning the session!
+    sqlx::query("UPDATE device_share_grants SET expires_at = $1 WHERE id = $2")
+        .bind(now - Duration::seconds(5))
+        .bind(grant_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(
+        authorize_session_access_with_db(db, &tenant_dao, false, tid, member_uid, &row, false)
+            .await
+            .is_err(),
+        "expired share MUST deny read even for session owner"
+    );
+    assert!(
+        authorize_session_access_with_db(db, &tenant_dao, false, tid, member_uid, &row, true)
+            .await
+            .is_err(),
+        "expired share MUST deny write even for session owner"
+    );
+
+    // Renew expiry then revoke -> STILL denied immediately!
+    sqlx::query("UPDATE device_share_grants SET expires_at = $1, revoked_at = $2 WHERE id = $3")
+        .bind(now + Duration::hours(1))
+        .bind(now)
+        .bind(grant_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(
+        authorize_session_access_with_db(db, &tenant_dao, false, tid, member_uid, &row, false)
+            .await
+            .is_err(),
+        "revoked share MUST deny read even for session owner"
+    );
+
+    // Explicit device-owner and tenant-admin exceptions STILL succeed!
+    authorize_session_access_with_db(db, &tenant_dao, false, tid, owner_uid, &row, true)
+        .await
+        .expect("device owner keeps access");
+    authorize_session_access_with_db(db, &tenant_dao, false, tid, admin_uid, &row, true)
+        .await
+        .expect("tenant admin keeps access");
+}
+
+/// P1 #9 + P2 #1 + P2 #2:
+/// - Committing `SessionExited` at a tight byte cap NEVER reclaims the target session itself;
+/// - Updating a recording manifest at a tight cap preserves exact 5-table accounting after shedding;
+/// - Rejected session metadata growth restores ALL previous fields including `name` and `tags`.
+#[tokio::test]
+async fn pg_exit_protects_target_session_manifest_delta_exact_and_rejected_growth_restores_all_fields()
+{
+    let Some(env) = IsolatedPgEnv::connect().await else {
+        eprintln!("MESHHARBOR_PHASE2_PG_URL unset — skipping real PG quota edge test");
+        return;
+    };
+    let db = &env.db;
+    let uid = ObjectId::new();
+    let tid = ObjectId::new();
+    let aid = ObjectId::new();
+    seed_user(db, uid, "quota-edge@example.com").await;
+    seed_tenant(db, tid, uid, "quota-edge-org").await;
+    seed_agent(db, aid, tid, uid, "tight-node").await;
+
+    // 1. Seed one session first to measure exact row bytes, then construct a tight quota
+    //    leaving almost zero headroom above that single session.
+    let loose_dao = SshDirectoryDao::new(db);
+    let mut sess = make_live_session(aid, uid, "short", 700_000);
+    sess.tags = vec!["a".into()];
+    let sid = sess.session.session_id;
+    let inc = sess.session.host_incarnation;
+    let init = loose_dao
+        .apply_directory_envelope(
+            tid,
+            &DirectoryEnvelope {
+                agent_id: aid,
+                publisher_epoch: 1,
+                publisher_seq: 1,
+                event_id: Uuid::new_v4(),
+                payload: DirectoryPayload::InventorySnapshot {
+                    snapshot_seq: 1,
+                    adoption_complete: true,
+                    live_sessions: vec![sess.clone()],
+                    tombstones: Vec::new(),
+                },
+            },
+            700_000,
+        )
+        .await
+        .unwrap();
+    let base_bytes = init.usage.accounted_bytes;
+
+    // P2 #2: Tight quota = base_bytes + 16 B -> incoming SessionUpdated with huge name & tags
+    // MUST be rejected AND MUST keep original `name = "short"` and `tags = ["a"]`!
+    let tight_dao = SshDirectoryDao::with_quota(
+        db,
+        SshDirectoryQuotaConfig {
+            max_bytes_per_tenant: base_bytes + 16,
+            max_retained_sessions_per_tenant: 10,
+            max_pinned_sessions_per_tenant: 2,
+            max_events_per_session: 100,
+            max_commands_per_session: 100,
+            minimal_live_stub_bytes: 1_472,
+        },
+    );
+    let mut grown = sess.clone();
+    grown.name = Some("X".repeat(600));
+    grown.tags = vec!["tag-overflow-one".into(), "tag-overflow-two".into()];
+    grown.cwd = Some("/very/long/path/that/exceeds/cap".into());
+    grown.last_activity_unix_ms = 701_000;
+    let upd_res = tight_dao
+        .apply_directory_envelope(
+            tid,
+            &DirectoryEnvelope {
+                agent_id: aid,
+                publisher_epoch: 1,
+                publisher_seq: 2,
+                event_id: Uuid::new_v4(),
+                payload: DirectoryPayload::SessionOpened(grown),
+            },
+            701_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_res.outcome, EnvelopeOutcome::Applied);
+    assert!(
+        upd_res.usage.accounted_bytes <= base_bytes + 16,
+        "accounted_bytes must stay within cap"
+    );
+    let after_upd = tight_dao.get_session(tid, sid).await.unwrap();
+    assert_eq!(
+        after_upd.name.as_str(),
+        "short",
+        "rejected growth MUST restore previous name"
+    );
+    assert_eq!(
+        after_upd.tags,
+        vec!["a".to_string()],
+        "rejected growth MUST restore previous tags"
+    );
+    assert_exact_five_table_accounting(&tight_dao, tid).await;
+
+    // P2 #1: Add a manifest with tail_excerpt, then update it at a tight cap that triggers
+    // reclamation check -> target manifest MUST stay protected and 5-table accounting exact!
+    let manifest_cap = base_bytes + 2_200;
+    let manifest_dao = SshDirectoryDao::with_quota(
+        db,
+        SshDirectoryQuotaConfig {
+            max_bytes_per_tenant: manifest_cap,
+            max_retained_sessions_per_tenant: 10,
+            max_pinned_sessions_per_tenant: 2,
+            max_events_per_session: 100,
+            max_commands_per_session: 100,
+            minimal_live_stub_bytes: 1_472,
+        },
+    );
+    manifest_dao
+        .upsert_recording_manifest(
+            tid,
+            &UpsertRecordingManifestInput {
+                session_id: sid,
+                agent_id: aid,
+                host_incarnation: inc,
+                tail_excerpt: "A".repeat(700),
+                manifest: RecordingManifestDoc::default(),
+                completeness: RecordingCompleteness::Complete,
+                total_compressed_bytes: 512,
+                sha256: "d".repeat(64),
+                pinned: false,
+                expires_at: None,
+            },
+            702_000,
+        )
+        .await
+        .unwrap();
+    // Second manifest update grows tail_excerpt inside cap while triggering ensure_headroom_in_tx.
+    manifest_dao
+        .upsert_recording_manifest(
+            tid,
+            &UpsertRecordingManifestInput {
+                session_id: sid,
+                agent_id: aid,
+                host_incarnation: inc,
+                tail_excerpt: "B".repeat(900),
+                manifest: RecordingManifestDoc::default(),
+                completeness: RecordingCompleteness::Complete,
+                total_compressed_bytes: 640,
+                sha256: "e".repeat(64),
+                pinned: false,
+                expires_at: None,
+            },
+            703_000,
+        )
+        .await
+        .unwrap();
+    assert_exact_five_table_accounting(&manifest_dao, tid).await;
+
+    // P1 #9: Now set quota right at current accounted_bytes so committing `SessionExited`
+    // has ZERO spare room for an exit event AND this session is the ONLY exited session.
+    // Reclamation MUST exclude `sid`, commit the exit + publisher_seq cleanly without FK rollback!
+    let cur_usage = manifest_dao.get_tenant_usage(tid).await.unwrap();
+    let exit_tight_dao = SshDirectoryDao::with_quota(
+        db,
+        SshDirectoryQuotaConfig {
+            max_bytes_per_tenant: cur_usage.accounted_bytes,
+            max_retained_sessions_per_tenant: 10,
+            max_pinned_sessions_per_tenant: 2,
+            max_events_per_session: 100,
+            max_commands_per_session: 100,
+            minimal_live_stub_bytes: 1_472,
+        },
+    );
+    let exit_res = exit_tight_dao
+        .apply_directory_envelope(
+            tid,
+            &DirectoryEnvelope {
+                agent_id: aid,
+                publisher_epoch: 1,
+                publisher_seq: 3,
+                event_id: Uuid::new_v4(),
+                payload: DirectoryPayload::SessionExited {
+                    session_id: sid,
+                    host_incarnation: inc,
+                    exit_code: Some(0),
+                    exited_at_unix_ms: 704_000,
+                },
+            },
+            704_000,
+        )
+        .await
+        .expect("SessionExited MUST NOT self-delete target session or trigger FK rollback");
+    assert_eq!(exit_res.outcome, EnvelopeOutcome::Applied);
+    let exited_row = exit_tight_dao
+        .get_session(tid, sid)
+        .await
+        .expect("exited target session MUST still exist");
+    assert_eq!(exited_row.process_state, ProcessState::Exited);
+    let sync = exit_tight_dao.get_agent_sync_state(tid, aid).await.unwrap();
+    assert_eq!(sync.active_publisher_seq, 3);
+    assert_exact_five_table_accounting(&exit_tight_dao, tid).await;
+}
+
+/// P2 #13: Alert intent is persisted in `ssh_alert_outbox` transactionally with envelope
+/// ingestion; `record_ssh_completion_alert` commits dedup + alert event + outbox deletion
+/// atomically in one transaction so transient failures never lose alerts.
+#[tokio::test]
+async fn pg_alert_outbox_persists_with_envelope_and_commits_atomically() {
+    let Some(env) = IsolatedPgEnv::connect().await else {
+        eprintln!("MESHHARBOR_PHASE2_PG_URL unset — skipping real PG alert outbox test");
+        return;
+    };
+    let db = &env.db;
+    let uid = ObjectId::new();
+    let tid = ObjectId::new();
+    let aid = ObjectId::new();
+    seed_user(db, uid, "outbox-alert@example.com").await;
+    seed_tenant(db, tid, uid, "outbox-alert-org").await;
+    seed_agent(db, aid, tid, uid, "worker-01").await;
+
+    let dao = SshDirectoryDao::new(db);
+    let notif_dao = NotificationDao::new(db);
+    let sess = make_live_session(aid, uid, "compile", 800_000);
+    let sid = sess.session.session_id;
+    let inc = sess.session.host_incarnation;
+
+    dao.apply_directory_envelope(
+        tid,
+        &DirectoryEnvelope {
+            agent_id: aid,
+            publisher_epoch: 1,
+            publisher_seq: 1,
+            event_id: Uuid::new_v4(),
+            payload: DirectoryPayload::InventorySnapshot {
+                snapshot_seq: 1,
+                adoption_complete: true,
+                live_sessions: vec![sess],
+                tombstones: Vec::new(),
+            },
+        },
+        800_000,
+    )
+    .await
+    .unwrap();
+
+    // Ingest a >= 60s command directly via DAO (simulating process crash before alert dispatch).
+    let cmd_id = Uuid::new_v4();
+    dao.apply_directory_envelope(
+        tid,
+        &DirectoryEnvelope {
+            agent_id: aid,
+            publisher_epoch: 1,
+            publisher_seq: 2,
+            event_id: Uuid::new_v4(),
+            payload: DirectoryPayload::CommandBlock(CommandBlockRecord {
+                session_id: sid,
+                host_incarnation: inc,
+                command_block_id: cmd_id,
+                provenance: CommandProvenance::ShellReported,
+                confidence: ProvenanceConfidence::High,
+                command_text: Some("cargo build --release".into()),
+                cwd: Some("/src".into()),
+                exit_code: Some(0),
+                started_at_unix_ms: 801_000,
+                finished_at_unix_ms: Some(890_000),
+            }),
+        },
+        890_000,
+    )
+    .await
+    .unwrap();
+
+    // Durable outbox row MUST already exist before any alert delivery ran!
+    let pending = dao.list_pending_alert_outbox(10).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].source_event_id, cmd_id);
+
+    // Atomic single-transaction alert commit records dedup + event AND clears outbox row!
+    let outcome = record_ssh_completion_alert(
+        db,
+        Some(&notif_dao),
+        &SshCompletionAlertInput {
+            tenant_id: pending[0].tenant_id,
+            agent_id: pending[0].agent_id,
+            device_name: Some("worker-01".into()),
+            owner_user_id: uid,
+            session_id: pending[0].session_id,
+            host_incarnation: pending[0].host_incarnation,
+            source_event_id: pending[0].source_event_id,
+            command_text: pending[0].command_text.clone(),
+            exit_code: pending[0].exit_code,
+            duration_ms: pending[0].duration_ms,
+            notify_policy: NotifyPolicy::Default,
+            is_reconciliation_replay: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        SshAlertDispatchOutcome::Emitted {
+            kind: AlertRuleKind::SshLongTaskCompleted,
+            ..
+        }
+    ));
+    assert!(
+        dao.list_pending_alert_outbox(10).await.unwrap().is_empty(),
+        "outbox row MUST be deleted atomically inside the alert commit transaction"
+    );
+    assert_eq!(list_ssh_completion_alerts(db, tid, None, 10).await.unwrap().len(), 1);
+}

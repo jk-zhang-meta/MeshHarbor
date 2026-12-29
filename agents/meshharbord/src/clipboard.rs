@@ -1618,10 +1618,10 @@ fn worker_read_image(cb: &mut ClipboardBackend) -> Result<Option<PngImage>> {
 
 fn worker_write_image(
     cb: &mut ClipboardBackend,
-    png_bytes: &[u8],
+    image_bytes: &[u8],
     marks: &mut SelfMarks,
 ) -> Result<()> {
-    let (w, h, rgba) = png_to_rgba(png_bytes)?;
+    let (w, h, rgba) = decode_raster_image_to_rgba(image_bytes)?;
     cb.set_image(arboard::ImageData {
         width: w as usize,
         height: h as usize,
@@ -2338,6 +2338,59 @@ pub(crate) fn rgba_to_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
             .context("png write_image_data")?;
     }
     Ok(out)
+}
+
+/// Decode any accepted raster clipboard image format (`PNG`, `JPEG`, `WebP`,
+/// `GIF`, `BMP`) into RGBA8, enforcing [`MAX_IMAGE_PIXELS`] from header
+/// dimensions BEFORE allocating the decoded pixel buffer (`P2 #10`).
+pub(crate) fn decode_raster_image_to_rgba(raw_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if raw_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return png_to_rgba(raw_bytes);
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .context("detect raster image format")?;
+    let format = reader
+        .format()
+        .ok_or_else(|| anyhow::anyhow!("unsupported or unrecognized raster image format"))?;
+    if !matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif
+            | image::ImageFormat::Bmp
+    ) {
+        anyhow::bail!("unsupported clipboard image format: {format:?}");
+    }
+    if format == image::ImageFormat::Png {
+        return png_to_rgba(raw_bytes);
+    }
+    let (w, h) = reader
+        .into_dimensions()
+        .context("read raster image header dimensions")?;
+    if w == 0 || h == 0 {
+        anyhow::bail!("raster image has a zero dimension");
+    }
+    if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+        anyhow::bail!("raster image {w}x{h} exceeds the {MAX_IMAGE_PIXELS}-pixel cap");
+    }
+    let mut decode_reader =
+        image::ImageReader::with_format(std::io::Cursor::new(raw_bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(w.max(1));
+    limits.max_image_height = Some(h.max(1));
+    limits.max_alloc = Some((MAX_IMAGE_PIXELS.saturating_mul(4)).min(256 * 1024 * 1024));
+    decode_reader.limits(limits);
+    let img = decode_reader
+        .decode()
+        .with_context(|| format!("decode {format:?} raster image"))?;
+    let rgba = img.to_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    if rw == 0 || rh == 0 || u64::from(rw) * u64::from(rh) > MAX_IMAGE_PIXELS {
+        anyhow::bail!("decoded raster image {rw}x{rh} exceeds pixel bounds");
+    }
+    Ok((rw, rh, rgba.into_raw()))
 }
 
 /// Decode a PNG into RGBA8. Enforces [`MAX_IMAGE_PIXELS`] from the
@@ -4789,5 +4842,53 @@ mod tests {
         let gnome_bytes = encode_gnome_copied_files(&linux_paths);
         assert!(String::from_utf8_lossy(&gnome_bytes).starts_with("copy\nfile://"));
         assert_eq!(decode_gnome_copied_files(&gnome_bytes), linux_paths);
+    }
+
+    /// P2 #10: `decode_raster_image_to_rgba` MUST decode ALL accepted raster formats
+    /// (PNG, JPEG, WebP, GIF, BMP) cleanly and reject oversized dimensions BEFORE allocation!
+    #[test]
+    fn decode_raster_image_to_rgba_supports_all_accepted_formats_and_enforces_pixel_cap() {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(2, 2, |x, y| {
+            image::Rgba([(x * 100) as u8, (y * 100) as u8, 200, 255])
+        }));
+
+        for (label, fmt) in [
+            ("png", image::ImageFormat::Png),
+            ("jpeg", image::ImageFormat::Jpeg),
+            ("webp", image::ImageFormat::WebP),
+            ("gif", image::ImageFormat::Gif),
+            ("bmp", image::ImageFormat::Bmp),
+        ] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            if matches!(fmt, image::ImageFormat::Jpeg) {
+                img.to_rgb8()
+                    .write_to(&mut buf, fmt)
+                    .unwrap_or_else(|e| panic!("encode {label}: {e}"));
+            } else {
+                img.write_to(&mut buf, fmt)
+                    .unwrap_or_else(|e| panic!("encode {label}: {e}"));
+            }
+            let (w, h, rgba) = decode_raster_image_to_rgba(&buf.into_inner())
+                .unwrap_or_else(|e| panic!("decode {label} failed: {e}"));
+            assert_eq!((w, h), (2, 2), "{label} dimensions mismatch");
+            assert_eq!(rgba.len(), 2 * 2 * 4, "{label} RGBA byte length mismatch");
+        }
+
+        // Oversized BMP header claiming 50_000 x 50_000 pixels MUST be rejected before allocation!
+        let mut huge_bmp = vec![0u8; 54];
+        huge_bmp[0..2].copy_from_slice(b"BM");
+        huge_bmp[2..6].copy_from_slice(&(54u32).to_le_bytes());
+        huge_bmp[10..14].copy_from_slice(&(54u32).to_le_bytes());
+        huge_bmp[14..18].copy_from_slice(&(40u32).to_le_bytes());
+        huge_bmp[18..22].copy_from_slice(&(50_000i32).to_le_bytes());
+        huge_bmp[22..26].copy_from_slice(&(50_000i32).to_le_bytes());
+        huge_bmp[26..28].copy_from_slice(&(1u16).to_le_bytes());
+        huge_bmp[28..30].copy_from_slice(&(24u16).to_le_bytes());
+        let err = decode_raster_image_to_rgba(&huge_bmp)
+            .expect_err("oversized BMP dimensions must be rejected");
+        assert!(
+            err.to_string().contains("pixel cap") || err.to_string().contains("limit"),
+            "unexpected oversized error: {err}"
+        );
     }
 }

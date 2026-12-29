@@ -544,7 +544,7 @@ pub struct ExecOutcome {
 
 impl ExecOutcome {
     /// A refusal / failure that never reached a process.
-    fn failed(error: impl Into<String>) -> Self {
+    pub(crate) fn failed(error: impl Into<String>) -> Self {
         Self {
             error: Some(error.into()),
             process_outcome: ExecProcessOutcome::Unknown,
@@ -623,19 +623,20 @@ impl Redactor {
         }
     }
 
-    /// Return a cloned redactor augmented with per-attempt secret parameter
-    /// literals (accepting any non-empty secret `>= 4` bytes so short runtime
-    /// secrets are also scrubbed before output leaves the host).
+    /// Return a cloned redactor augmented with EVERY accepted nonempty
+    /// per-attempt secret parameter literal (including `< 4` bytes, `P2 #7`),
+    /// sorted longest-first so shorter secrets never split longer matches.
     pub fn with_attempt_secrets(&self, extra: &[String]) -> Self {
         if extra.is_empty() {
             return self.clone();
         }
         let mut literals = self.literals.clone();
         for s in extra {
-            if s.len() >= 4 && !literals.contains(s) {
+            if !s.is_empty() && !literals.contains(s) {
                 literals.push(s.clone());
             }
         }
+        literals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         Self { literals }
     }
 
@@ -663,10 +664,17 @@ impl Redactor {
         if !self.contains_any_literal(input.as_bytes()) {
             return std::borrow::Cow::Borrowed(input);
         }
+        let mut ordered: Vec<&str> = self
+            .literals
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         let mut out = input.to_string();
-        for lit in &self.literals {
-            if out.contains(lit.as_str()) {
-                out = out.replace(lit.as_str(), MASK);
+        for lit in ordered {
+            if out.contains(lit) {
+                out = out.replace(lit, MASK);
             }
         }
         std::borrow::Cow::Owned(out)
@@ -2358,10 +2366,40 @@ impl Drop for ExecCompletion<'_> {
     }
 }
 
+/// Atomic in-flight + pre-spawn cancellation registry guarded by one mutex so
+/// cancellation arriving during owner consent or before process registration
+/// can NEVER race past process admission (`P1 #4`, `P1 #5`).
+#[derive(Default)]
+struct InflightRegistry {
+    active: HashMap<String, oneshot::Sender<()>>,
+    cancelled: HashMap<String, std::time::Instant>,
+}
+
+const ENGINE_CANCEL_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+const ENGINE_CANCEL_MAX: usize = 4_096;
+
+impl InflightRegistry {
+    fn prune_cancelled(&mut self, now: std::time::Instant) {
+        self.cancelled
+            .retain(|_, ts| now.saturating_duration_since(*ts) <= ENGINE_CANCEL_TTL);
+        while self.cancelled.len() > ENGINE_CANCEL_MAX {
+            let Some(oldest) = self
+                .cancelled
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.cancelled.remove(&oldest);
+        }
+    }
+}
+
 /// Serialises + bounds every exec on this device.
 pub struct ExecEngine {
     sem: Arc<Semaphore>,
-    inflight: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    inflight: Mutex<InflightRegistry>,
     closing: AtomicBool,
     cleanup_failed: AtomicBool,
     final_drain_timeout: std::time::Duration,
@@ -2377,7 +2415,7 @@ impl ExecEngine {
     pub fn new() -> Self {
         Self {
             sem: Arc::new(Semaphore::new(exec_limits::MAX_CONCURRENT_PER_AGENT)),
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(InflightRegistry::default()),
             closing: AtomicBool::new(false),
             cleanup_failed: AtomicBool::new(false),
             final_drain_timeout: FINAL_OUTPUT_DRAIN_TIMEOUT,
@@ -2391,11 +2429,16 @@ impl ExecEngine {
         self
     }
 
-    /// Cancel an in-flight request. Returns whether one was found. The run
-    /// itself still answers with an `ExecOutcome` carrying `error`, so a
-    /// cancelled caller is never left waiting.
+    /// Cancel an in-flight or pre-spawn request atomically under the admission
+    /// lock (`P1 #4`, `P1 #5`). Returns whether a running process was signaled.
+    /// Even when no process has spawned yet, records `request_id` so subsequent
+    /// process admission refuses with `cancelled_before_start`!
     pub async fn cancel(&self, request_id: &str) -> bool {
-        match self.inflight.lock().await.remove(request_id) {
+        let mut reg = self.inflight.lock().await;
+        let now = std::time::Instant::now();
+        reg.prune_cancelled(now);
+        reg.cancelled.insert(request_id.to_string(), now);
+        match reg.active.remove(request_id) {
             Some(tx) => {
                 let _ = tx.send(());
                 true
@@ -2404,14 +2447,21 @@ impl ExecEngine {
         }
     }
 
+    /// Check whether `request_id` has already been cancelled in this engine.
+    pub async fn is_cancelled(&self, request_id: &str) -> bool {
+        let mut reg = self.inflight.lock().await;
+        reg.prune_cancelled(std::time::Instant::now());
+        reg.cancelled.contains_key(request_id)
+    }
+
     /// Freeze admission, cancel every command, then wait until every execution
     /// permit is returned AFTER spawn_and_wait has killed and reaped its child.
     /// Sending cancel alone is not completion evidence. Failure stays frozen.
     pub async fn close_all_and_wait(&self) -> Result<(), String> {
         {
-            let mut inflight = self.inflight.lock().await;
+            let mut reg = self.inflight.lock().await;
             self.closing.store(true, Ordering::SeqCst);
-            for (_, cancel) in inflight.drain() {
+            for (_, cancel) in reg.active.drain() {
                 let _ = cancel.send(());
             }
         }
@@ -2511,13 +2561,23 @@ impl ExecEngine {
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
         {
-            let mut inflight = self.inflight.lock().await;
+            let mut reg = self.inflight.lock().await;
+            reg.prune_cancelled(std::time::Instant::now());
             if self.closing.load(Ordering::SeqCst) {
                 return ExecOutcome::failed(
                     "device access is being withdrawn; command admission is paused",
                 );
             }
-            inflight.insert(inflight_key.clone(), cancel_tx);
+            // Atomic pre-spawn cancellation check under the admission lock (`P1 #4`, `P1 #5`):
+            // catches BOTH in-engine cancellation (racing consent/claim) AND durable tombstones!
+            if reg.cancelled.contains_key(&inflight_key)
+                || reg.cancelled.contains_key(&req.request_id)
+                || shared_jobs().is_attempt_cancelled(&inflight_key)
+                || shared_jobs().is_attempt_cancelled(&req.request_id)
+            {
+                return ExecOutcome::cancelled_before_start();
+            }
+            reg.active.insert(inflight_key.clone(), cancel_tx);
         }
         let mut completion = ExecCompletion::new(&self.cleanup_failed);
 
@@ -2547,7 +2607,7 @@ impl ExecEngine {
             .await;
         outcome.duration_ms = started.elapsed().as_millis() as u64;
 
-        self.inflight.lock().await.remove(&inflight_key);
+        self.inflight.lock().await.active.remove(&inflight_key);
 
         // Redact the bytes, tagged chunks, and text views with per-attempt
         // secret literals included.
@@ -2633,13 +2693,17 @@ impl ExecEngine {
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
         {
-            let mut inflight = self.inflight.lock().await;
+            let mut reg = self.inflight.lock().await;
+            reg.prune_cancelled(std::time::Instant::now());
             if self.closing.load(Ordering::SeqCst) {
                 return StreamedOutcome::failed(
                     "device access is being withdrawn; command admission is paused",
                 );
             }
-            inflight.insert(req.request_id.clone(), cancel_tx);
+            if reg.cancelled.contains_key(&req.request_id) {
+                return StreamedOutcome::failed("attempt cancelled before start");
+            }
+            reg.active.insert(req.request_id.clone(), cancel_tx);
         }
         let mut completion = ExecCompletion::new(&self.cleanup_failed);
 
@@ -2682,7 +2746,7 @@ impl ExecEngine {
         // status.
         let bytes = stage.await.unwrap_or(0);
 
-        self.inflight.lock().await.remove(&req.request_id);
+        self.inflight.lock().await.active.remove(&req.request_id);
 
         // The error string leaves the host — see `run_fed`.
         let error = outcome.error.map(|e| redactor.apply(&e));
@@ -2757,7 +2821,16 @@ impl ExecEngine {
                 win_console::StartIn::Dir(req.cwd.clone())
             };
             let outcome = win_console::run(
-                program, args, &command, start_in, timeout_ms, output, cancel, stdin,
+                program,
+                args,
+                &command,
+                req.argv.as_ref(),
+                &req.env,
+                start_in,
+                timeout_ms,
+                output,
+                cancel,
+                stdin,
             )
             .await;
             if outcome
@@ -3968,8 +4041,19 @@ struct PersistedAttemptDedup {
 }
 
 #[derive(Debug)]
+enum AttemptDedupStorage {
+    /// Durable on-disk file persisted via write + fsync + atomic rename.
+    File(std::path::PathBuf),
+    /// Persistent storage initialization failed: MUST fail closed for all durable
+    /// remote attempts (`P1 #6`) — NEVER silently downgrade to memory-only!
+    Unavailable(String),
+    /// Explicit in-memory mode reserved exclusively for unit tests (`new_in_memory`).
+    InMemoryTestOnly,
+}
+
+#[derive(Debug)]
 struct AttemptDedupStore {
-    path: Option<std::path::PathBuf>,
+    storage: AttemptDedupStorage,
     max_entries: usize,
     dedup_evicted_cutoff_unix_ms: u64,
     tombstones: HashMap<String, AttemptTombstone>,
@@ -3978,35 +4062,60 @@ struct AttemptDedupStore {
 impl AttemptDedupStore {
     fn new_in_memory(max_entries: usize) -> Self {
         Self {
-            path: None,
+            storage: AttemptDedupStorage::InMemoryTestOnly,
             max_entries: max_entries.max(1),
             dedup_evicted_cutoff_unix_ms: 0,
             tombstones: HashMap::new(),
         }
     }
 
-    fn open(path: std::path::PathBuf, max_entries: usize) -> Self {
-        let mut cutoff = 0u64;
-        let mut tombstones = HashMap::new();
-        if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(persisted) = serde_json::from_str::<PersistedAttemptDedup>(&raw)
-        {
-            cutoff = persisted.dedup_evicted_cutoff_unix_ms;
-            for entry in persisted.tombstones {
-                tombstones.insert(entry.attempt_id.clone(), entry);
-            }
-        }
+    fn new_unavailable(reason: String, max_entries: usize) -> Self {
         Self {
-            path: Some(path),
+            storage: AttemptDedupStorage::Unavailable(reason),
             max_entries: max_entries.max(1),
-            dedup_evicted_cutoff_unix_ms: cutoff,
-            tombstones,
+            dedup_evicted_cutoff_unix_ms: 0,
+            tombstones: HashMap::new(),
         }
     }
 
+    fn open(path: std::path::PathBuf, max_entries: usize) -> std::io::Result<Self> {
+        let mut cutoff = 0u64;
+        let mut tombstones = HashMap::new();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let persisted = serde_json::from_str::<PersistedAttemptDedup>(&raw).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("corrupt attempt dedup ledger {}: {e}", path.display()),
+                    )
+                })?;
+                cutoff = persisted.dedup_evicted_cutoff_unix_ms;
+                for entry in persisted.tombstones {
+                    tombstones.insert(entry.attempt_id.clone(), entry);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(Self {
+            storage: AttemptDedupStorage::File(path),
+            max_entries: max_entries.max(1),
+            dedup_evicted_cutoff_unix_ms: cutoff,
+            tombstones,
+        })
+    }
+
+    fn is_cancelled(&self, attempt_id: &str) -> bool {
+        self.tombstones
+            .get(attempt_id)
+            .is_some_and(|e| e.cancel_tombstone)
+    }
+
     fn persist_atomic(&self) -> Result<(), String> {
-        let Some(ref path) = self.path else {
-            return Ok(());
+        let path = match &self.storage {
+            AttemptDedupStorage::File(p) => p,
+            AttemptDedupStorage::Unavailable(reason) => return Err(reason.clone()),
+            AttemptDedupStorage::InMemoryTestOnly => return Ok(()),
         };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -4232,6 +4341,37 @@ impl ExecJobManager {
         }
     }
 
+    /// Construct a fail-closed manager when persistent dedup/journal storage
+    /// failed to initialize (`P1 #6`): every durable remote `begin_attempt`
+    /// returns `AttemptDedupDecision::PersistenceFailed` instead of silently
+    /// executing with memory-only state!
+    pub fn new_persistence_unavailable(reason: String) -> Self {
+        Self {
+            inner: Arc::new(ExecJobManagerInner {
+                jobs: Mutex::new(HashMap::new()),
+                attempt_dedup: std::sync::Mutex::new(AttemptDedupStore::new_unavailable(
+                    reason,
+                    MAX_ATTEMPT_TOMBSTONES,
+                )),
+                store_dir: None,
+                log_cap_bytes: default_job_log_cap().max(1024),
+                cancel_confirm_timeout_ms: std::sync::atomic::AtomicU64::new(
+                    DEFAULT_CANCEL_CONFIRM_TIMEOUT_MS,
+                ),
+                outbox: ExecOutbox::new(),
+            }),
+        }
+    }
+
+    /// Check synchronously whether `attempt_id` holds a cancel tombstone.
+    pub fn is_attempt_cancelled(&self, attempt_id: &str) -> bool {
+        self.inner
+            .attempt_dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_cancelled(attempt_id)
+    }
+
     /// Open (or initialize) a disk-persisted durable job store in `store_dir`.
     /// Any previously persisted `Starting` or `Running` job from a crashed
     /// daemon run is transitioned cleanly to [`ExecJobState::Unknown`].
@@ -4313,7 +4453,7 @@ impl ExecJobManager {
             Self::persist_catalog_to_dir(&store_dir, &loaded);
         }
         let dedup_store =
-            AttemptDedupStore::open(store_dir.join("attempt_dedup.json"), max_attempt_tombstones);
+            AttemptDedupStore::open(store_dir.join("attempt_dedup.json"), max_attempt_tombstones)?;
         let mgr = Self {
             inner: Arc::new(ExecJobManagerInner {
                 jobs: Mutex::new(loaded),
@@ -5109,14 +5249,78 @@ impl ExecJobManager {
 
 static SHARED_JOBS: std::sync::OnceLock<ExecJobManager> = std::sync::OnceLock::new();
 
-/// Process-wide durable `mh exec` job manager (backed by the node's state dir
-/// when writable, falling back to bounded in-memory storage).
+/// Process-wide durable `mh exec` job manager.
+///
+/// Fail-closed (`P1 #6`): if persistent state storage cannot be resolved or
+/// initialized, returns a manager whose `AttemptDedupStore` rejects every
+/// durable remote attempt with `PersistenceFailed` instead of silently falling
+/// back to memory-only admission!
 pub fn shared_jobs() -> &'static ExecJobManager {
-    SHARED_JOBS.get_or_init(|| {
-        meshharbor_node_core::appdirs::project_dirs()
-            .and_then(|d| ExecJobManager::open(d.data_local_dir().join("exec-jobs")).ok())
-            .unwrap_or_else(ExecJobManager::new_in_memory)
+    SHARED_JOBS.get_or_init(|| match meshharbor_node_core::appdirs::project_dirs() {
+        Some(d) => match ExecJobManager::open(d.data_local_dir().join("exec-jobs")) {
+            Ok(mgr) => mgr,
+            Err(err) => {
+                let msg = format!("persistent exec-jobs storage initialization failed: {err}");
+                tracing::error!(%msg, "fleet-exec: failing closed for durable remote attempts");
+                ExecJobManager::new_persistence_unavailable(msg)
+            }
+        },
+        None => {
+            let msg = "persistent exec-jobs directory unavailable (no project_dirs)".to_string();
+            tracing::error!(%msg, "fleet-exec: failing closed for durable remote attempts");
+            ExecJobManager::new_persistence_unavailable(msg)
+        }
     })
+}
+
+/// Quote one argument according to Windows `CommandLineToArgvW` rules so direct
+/// `Argv` commands on the Windows console-user path never undergo shell parsing (`P2 #4`).
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Build a Windows `CreateProcessAsUserW` command line directly from an `Argv`
+/// `(program, args)` vector without invoking a shell (`P2 #4`).
+pub(crate) fn build_windows_argv_cmdline(program: &str, args: &[String]) -> Option<String> {
+    if program.is_empty() || program.contains('\0') || program.contains('"') {
+        return None;
+    }
+    let mut out = format!("\"{program}\"");
+    for arg in args {
+        if arg.contains('\0') {
+            return None;
+        }
+        out.push(' ');
+        out.push_str(&quote_windows_arg(arg));
+    }
+    Some(out)
 }
 
 /// Kill the child AND everything it spawned. A diagnostic that shells out
@@ -5720,12 +5924,12 @@ mod tests {
             tokio::spawn(async move { eng.run(request, &Redactor::default()).await })
         };
         for _ in 0..100 {
-            if eng.inflight.lock().await.contains_key("close-all") {
+            if eng.inflight.lock().await.active.contains_key("close-all") {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(eng.inflight.lock().await.contains_key("close-all"));
+        assert!(eng.inflight.lock().await.active.contains_key("close-all"));
         eng.close_all_and_wait().await.unwrap();
         assert_eq!(
             eng.sem.available_permits(),
@@ -5766,7 +5970,7 @@ mod tests {
         };
         // Let it get as far as registering itself.
         for _ in 0..100 {
-            if eng.inflight.lock().await.contains_key("cancel-me") {
+            if eng.inflight.lock().await.active.contains_key("cancel-me") {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -5898,7 +6102,7 @@ mod tests {
         }
         // Wait for the slots to actually be taken.
         for _ in 0..200 {
-            if eng.inflight.lock().await.len() == exec_limits::MAX_CONCURRENT_PER_AGENT {
+            if eng.inflight.lock().await.active.len() == exec_limits::MAX_CONCURRENT_PER_AGENT {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -7373,6 +7577,93 @@ mod tests {
             AttemptDedupDecision::CancelledBeforeStart
         );
     }
+
+    /// P1 #4: Cancellation arriving while consent is pending (before `run_fed` enters process
+    /// admission) MUST persist a pre-admission cancel fence so `run_fed` refuses admission with
+    /// `CancelledBeforeStart` and spawns ZERO child processes!
+    #[tokio::test]
+    async fn cancel_during_pending_consent_prevents_spawn_with_cancelled_before_start() {
+        let eng = Arc::new(engine());
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("must-never-exist.txt");
+        let req_id = uuid::Uuid::new_v4().to_string();
+
+        // Cancel arrives BEFORE `run_fed` reaches process admission (e.g. during owner consent wait).
+        let _ = eng.cancel(&req_id).await;
+
+        let mut r = req(&format!("echo PWNED > '{}'", marker.display()));
+        r.request_id = req_id.clone();
+        let out = eng.run_fed(r, &Redactor::default(), None).await;
+        assert_eq!(
+            out.process_outcome,
+            ExecProcessOutcome::CancelledBeforeStart,
+            "pre-admission cancel must return CancelledBeforeStart, got {out:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "child process MUST NEVER spawn when cancelled during pending consent"
+        );
+    }
+
+    /// P1 #6: When persistent attempt storage fails to initialize, `ExecJobManager` MUST fail
+    /// closed on durable remote attempts instead of silently degrading to in-memory admission!
+    #[tokio::test]
+    async fn persistence_unavailable_job_manager_fails_closed_for_durable_attempts() {
+        let mgr = ExecJobManager::new_persistence_unavailable("disk readonly".into());
+        let now = now_unix_ms();
+        let dec = mgr
+            .begin_attempt("durable-att-1", now, now + 60_000, now)
+            .await;
+        assert!(
+            matches!(dec, AttemptDedupDecision::PersistenceFailed(ref m) if m.contains("disk readonly")),
+            "durable attempt MUST fail closed when persistence is unavailable, got {dec:?}"
+        );
+    }
+
+    /// P2 #4: Windows direct `Argv` command-line quoting preserves spaces, quotes, and
+    /// trailing backslashes while rejecting NUL bytes and quoted executable paths.
+    #[test]
+    fn windows_argv_cmdline_quotes_spaces_backslashes_and_rejects_nul() {
+        assert_eq!(quote_windows_arg("plain"), "plain");
+        assert_eq!(quote_windows_arg("hello world"), "\"hello world\"");
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_windows_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#);
+        assert_eq!(quote_windows_arg(""), "\"\"");
+
+        let line = build_windows_argv_cmdline(
+            r"C:\Program Files\App\tool.exe",
+            &[
+                "--flag".into(),
+                "two words".into(),
+                r#"say "hi""#.into(),
+            ],
+        )
+        .expect("valid argv cmdline");
+        assert_eq!(
+            line,
+            r#""C:\Program Files\App\tool.exe" --flag "two words" "say \"hi\"""#
+        );
+        assert!(build_windows_argv_cmdline(r#"C:\bad"path.exe"#, &[]).is_none());
+        assert!(build_windows_argv_cmdline("ok.exe", &["has\0nul".into()]).is_none());
+    }
+
+    /// P2 #7: `Redactor::with_attempt_secrets` redacts EVERY nonempty secret including `< 4` bytes!
+    #[test]
+    fn redactor_masks_short_nonempty_attempt_secrets_longest_first() {
+        let base = Redactor::default();
+        let red = base.with_attempt_secrets(&[
+            "a".into(),
+            "pw".into(),
+            "pw123".into(),
+            "x9z".into(),
+        ]);
+        let masked = red.apply("first=pw123 second=pw third=x9z fourth=a");
+        assert!(!masked.contains("pw123"));
+        assert!(!masked.contains("pw"));
+        assert!(!masked.contains("x9z"));
+        assert!(!masked.contains("=a"));
+        assert!(masked.contains("[redacted]"));
+    }
 }
 
 /// Running a command as the signed-in console user (meshharbor SSH P5b).
@@ -7476,25 +7767,43 @@ mod win_console {
         let Some(cmdline) = build_program_cmdline(program, fixed_arg) else {
             return ExecOutcome::failed(format!("not a program path: {program}"));
         };
-        run_cmdline(cmdline, StartIn::Profile, None, output, cancel, stdin).await
+        let empty_env = std::collections::BTreeMap::new();
+        run_cmdline(
+            cmdline,
+            &empty_env,
+            StartIn::Profile,
+            None,
+            output,
+            cancel,
+            stdin,
+        )
+        .await
     }
 
-    /// Spawn a shell command as the console user ([`run_cmdline`]), started
-    /// in `start_in`.
-    // 8 params: the same set `spawn_and_wait` hands over, one for one.
+    /// Spawn a shell command OR direct typed `Argv` + validated environment as
+    /// the console user ([`run_cmdline`]), started in `start_in` (`P2 #4`).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run(
         program: &str,
         args: &[&str],
         command: &str,
+        argv: Option<&(String, Vec<String>)>,
+        env: &std::collections::BTreeMap<String, String>,
         start_in: StartIn,
         timeout_ms: Option<u64>,
         output: Output,
         cancel: impl std::future::Future<Output = ()>,
         stdin: Option<super::StdinFeed>,
     ) -> ExecOutcome {
-        let cmdline = build_cmdline(program, args, command);
-        run_cmdline(cmdline, start_in, timeout_ms, output, cancel, stdin).await
+        let cmdline = if let Some((prog, argv_args)) = argv {
+            let Some(line) = super::build_windows_argv_cmdline(prog, argv_args) else {
+                return ExecOutcome::failed(format!("invalid direct argv program or args: {prog:?}"));
+            };
+            line
+        } else {
+            build_cmdline(program, args, command)
+        };
+        run_cmdline(cmdline, env, start_in, timeout_ms, output, cancel, stdin).await
     }
 
     /// Spawn as the console user, drain both pipes, enforce the bounds.
@@ -7507,6 +7816,7 @@ mod win_console {
     /// missing was a drain that hands bytes on instead of collecting them.
     async fn run_cmdline(
         cmdline: String,
+        extra_env: &std::collections::BTreeMap<String, String>,
         start_in: StartIn,
         timeout_ms: Option<u64>,
         output: Output,
@@ -7514,6 +7824,7 @@ mod win_console {
         stdin: Option<super::StdinFeed>,
     ) -> ExecOutcome {
         let with_stdin = stdin.is_some();
+        let extra_env_owned = extra_env.clone();
 
         let Some(session) = supervisor::active_console_session_id() else {
             return ExecOutcome::failed(
@@ -7567,11 +7878,12 @@ mod win_console {
         let spawned = tokio::task::spawn_blocking(move || {
             // SAFETY: `token` is a live user token, alive for the call.
             let child = unsafe {
-                supervisor::spawn_in_session_captured(
+                supervisor::spawn_in_session_captured_with_env(
                     token.raw(),
                     &cmdline,
                     cwd.as_deref().map(std::path::Path::new),
                     with_stdin,
+                    &extra_env_owned,
                 )
             }?;
             let supervisor::CapturedChild {

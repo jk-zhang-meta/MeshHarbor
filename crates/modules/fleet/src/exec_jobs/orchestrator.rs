@@ -26,12 +26,12 @@ use meshharbor_remote_control::{
     signaling::ServerMsg,
 };
 use meshharbor_services::dao::{
-    base::PaginationParams,
+    agent::AgentDao,
     exec_audit::ExecAuditDao,
     exec_jobs::{
         AttemptDispatchGate, CompleteAttemptInput, DEFAULT_ATTEMPT_CHUNK_CAPTURE_CAP_BYTES,
-        ExecJobAttemptRow, ExecJobCounts, ExecJobRow,
-        ExecJobRunRow, ExecJobsDao, ExecJobsError, ExecRunStatus, ExecSecretCipher,
+        ExecJobAttemptRow, ExecJobCounts, ExecJobRow, ExecJobRunRow, ExecJobsDao, ExecJobsError,
+        ExecRunStatus, ExecSecretCipher,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -361,25 +361,43 @@ pub async fn settle_attempt_outcome(
         }
     }
 
-    let process_outcome = outcome.process_outcome.unwrap_or_else(|| {
-        if outcome.exit_code.is_some() {
-            ExecProcessOutcome::Exited
-        } else if outcome
-            .error
-            .as_deref()
-            .is_some_and(|e| e.to_ascii_lowercase().contains("timed out"))
-        {
-            ExecProcessOutcome::TimedOut
-        } else if outcome
-            .error
-            .as_deref()
-            .is_some_and(|e| e.to_ascii_lowercase().contains("cancelled"))
-        {
-            ExecProcessOutcome::Killed
-        } else {
-            ExecProcessOutcome::Unknown
+    // Reject/normalize `Pending` outcomes on terminal-result ingestion so a
+    // consent denial, handoff error, or legacy default payload can NEVER leave
+    // a finished attempt's run permanently `running` (`P2 #5`).
+    let process_outcome = match outcome.process_outcome {
+        Some(ExecProcessOutcome::Pending) | None => {
+            if outcome.exit_code.is_some() {
+                ExecProcessOutcome::Exited
+            } else if outcome
+                .error
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("timed out"))
+            {
+                ExecProcessOutcome::TimedOut
+            } else if outcome
+                .error
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("cancelled before start"))
+            {
+                ExecProcessOutcome::CancelledBeforeStart
+            } else if outcome
+                .error
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("cancelled"))
+            {
+                ExecProcessOutcome::Killed
+            } else if outcome
+                .error
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("secret_expired"))
+            {
+                ExecProcessOutcome::SecretExpired
+            } else {
+                ExecProcessOutcome::Unknown
+            }
         }
-    });
+        Some(concrete) => concrete,
+    };
     let containment_status = outcome.containment_status.unwrap_or(match process_outcome {
         ExecProcessOutcome::Exited
         | ExecProcessOutcome::CancelledBeforeStart
@@ -738,6 +756,18 @@ pub async fn execute_attempts_with_transport<T: ExecAttemptTransport + 'static>(
     }
 }
 
+/// Compute the authoritative admission timestamp window `(issued_at_unix_ms, expires_at_unix_ms)`
+/// for a specific attempt (ensuring reruns transmit their fresh attempt window rather than
+/// the original job's stale window, `P2 #3`).
+pub fn attempt_admission_window_ms(job: &ExecJobRow, attempt: &ExecJobAttemptRow) -> (u64, u64) {
+    let issued_ms =
+        u64::try_from(attempt.created_at.timestamp_millis()).unwrap_or(job.issued_at_unix_ms);
+    let expires_ms = u64::try_from(attempt.redelivery_expires_at.timestamp_millis())
+        .unwrap_or(job.expires_at_unix_ms)
+        .max(issued_ms);
+    (issued_ms, expires_ms)
+}
+
 /// Production [`ExecAttemptTransport`] backed by `FleetState` (`agent_exec::authorize`,
 /// `rc_hub.exec_on_agent`, and `exec_service` Windows SYSTEM claim path).
 pub struct FleetHubTransport {
@@ -814,6 +844,8 @@ impl ExecAttemptTransport for FleetHubTransport {
                 Duration::ZERO
             };
 
+        let (attempt_issued_ms, attempt_expires_ms) = attempt_admission_window_ms(job, attempt);
+
         if via_service {
             let now = now_ms_truncated();
             let claim_by = from_millis(now.timestamp_millis() + 45_000);
@@ -880,8 +912,8 @@ impl ExecAttemptTransport for FleetHubTransport {
                 argv_program: None,
                 argv_args: None,
                 env_bindings: None,
-                issued_at_unix_ms: Some(job.issued_at_unix_ms),
-                expires_at_unix_ms: Some(job.expires_at_unix_ms),
+                issued_at_unix_ms: Some(attempt_issued_ms),
+                expires_at_unix_ms: Some(attempt_expires_ms),
             };
             let started = self
                 .state
@@ -917,8 +949,8 @@ impl ExecAttemptTransport for FleetHubTransport {
                 argv_args: payload.argv_args.clone(),
                 env_bindings: (!payload.env_bindings.is_empty())
                     .then(|| payload.env_bindings.clone()),
-                issued_at_unix_ms: Some(job.issued_at_unix_ms),
-                expires_at_unix_ms: Some(job.expires_at_unix_ms),
+                issued_at_unix_ms: Some(attempt_issued_ms),
+                expires_at_unix_ms: Some(attempt_expires_ms),
             };
             match self
                 .state
@@ -946,8 +978,235 @@ impl ExecAttemptTransport for FleetHubTransport {
     }
 }
 
+/// Claim and dispatch one bounded batch of persisted `queued` attempts from
+/// PostgreSQL's transactional outbox using the supplied transport seam.
+/// Returns the number of claimed attempts dispatched.
+pub async fn run_outbox_cycle_with_transport<T, F>(
+    dao: &ExecJobsDao,
+    audit_dao: Option<ExecAuditDao>,
+    cipher: &ExecSecretCipher,
+    broker: Option<Arc<ExecJobBroker>>,
+    limit: i64,
+    now: DateTime<Utc>,
+    mut build_job_dispatch: F,
+) -> Result<usize, ExecJobsError>
+where
+    T: ExecAttemptTransport + 'static,
+    F: FnMut(&ExecJobRow, &[ExecJobAttemptRow]) -> (Arc<T>, Vec<(ExecJobAttemptRow, OsKind)>),
+{
+    let claimed = dao.claim_pending_outbox_attempts(limit, now).await?;
+    if claimed.is_empty() {
+        return Ok(0);
+    }
+    let total = claimed.len();
+
+    // Group claimed attempts by `(tenant_id, job_id)` so each job's `parallelism`
+    // and `fail_fast` settings are honored cleanly.
+    let mut grouped: BTreeMap<(ObjectId, Uuid), (ExecJobRow, Vec<ExecJobAttemptRow>)> =
+        BTreeMap::new();
+    for (job, _run, attempt) in claimed {
+        let key = (job.tenant_id, job.job_id);
+        grouped
+            .entry(key)
+            .or_insert_with(|| (job, Vec::new()))
+            .1
+            .push(attempt);
+    }
+
+    let mut tasks = Vec::with_capacity(grouped.len());
+    for ((tenant_id, job_id), (job, attempts)) in grouped {
+        let (transport, attempts_with_os) = build_job_dispatch(&job, &attempts);
+        if attempts_with_os.is_empty() {
+            continue;
+        }
+        let dao_c = dao.clone();
+        let audit_c = audit_dao.clone();
+        let cipher_c = cipher.clone();
+        let broker_c = broker.clone();
+        let parallelism = job.parallelism.max(1) as usize;
+        let fail_fast = job.fail_fast;
+        let caller_uid = Some(job.created_by_user_id);
+        tasks.push(tokio::spawn(async move {
+            execute_attempts_with_transport(
+                dao_c,
+                audit_c,
+                cipher_c,
+                broker_c,
+                transport,
+                tenant_id,
+                job_id,
+                attempts_with_os,
+                parallelism,
+                fail_fast,
+                caller_uid,
+            )
+            .await;
+        }));
+    }
+
+    for h in tasks {
+        let _ = h.await;
+    }
+
+    Ok(total)
+}
+
+/// Dispatch one production outbox batch directly from PostgreSQL via `FleetState`.
+pub async fn run_production_outbox_cycle(state: &FleetState) -> usize {
+    let now = Utc::now();
+    let claimed = match state.exec_jobs.claim_pending_outbox_attempts(64, now).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(%e, "fleet-exec outbox: claim_pending_outbox_attempts failed");
+            return 0;
+        }
+    };
+    if claimed.is_empty() {
+        return 0;
+    }
+    let count = claimed.len();
+    let mut grouped: BTreeMap<(ObjectId, Uuid), (ExecJobRow, Vec<ExecJobAttemptRow>)> =
+        BTreeMap::new();
+    for (job, _run, attempt) in claimed {
+        grouped
+            .entry((job.tenant_id, job.job_id))
+            .or_insert_with(|| (job, Vec::new()))
+            .1
+            .push(attempt);
+    }
+
+    for ((tid, job_id), (job, attempts)) in grouped {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let caller_display = st
+                .users
+                .find_by_id(job.created_by_user_id)
+                .await
+                .map(|u| u.display_name)
+                .unwrap_or_else(|_| job.created_by_user_id.to_hex());
+
+            let mut agents_by_id = BTreeMap::new();
+            let mut attempts_with_os = Vec::new();
+            for att in attempts {
+                match st.agents.find_live_in_tenant(tid, att.agent_id).await {
+                    Ok(agent) => {
+                        let os = agent.os;
+                        agents_by_id.insert(att.agent_id, agent);
+                        attempts_with_os.push((att, os));
+                    }
+                    Err(_) => {
+                        let _ = st
+                            .exec_jobs
+                            .mark_run_unreachable(tid, att.run_id, att.attempt_id, Utc::now())
+                            .await;
+                    }
+                }
+            }
+            if attempts_with_os.is_empty() {
+                return;
+            }
+            let transport = Arc::new(FleetHubTransport {
+                state: st.clone(),
+                tenant_id: tid,
+                caller_user_id: job.created_by_user_id,
+                caller_display,
+                agents_by_id,
+            });
+            let dao = (*st.exec_jobs).clone();
+            let audit_dao = Some(ExecAuditDao::new(&st.core.db));
+            let cipher = (*st.exec_secret_cipher).clone();
+            let broker = Some(Arc::clone(&st.exec_job_broker));
+            execute_attempts_with_transport(
+                dao,
+                audit_dao,
+                cipher,
+                broker,
+                transport,
+                tid,
+                job_id,
+                attempts_with_os,
+                job.parallelism.max(1) as usize,
+                job.fail_fast,
+                Some(job.created_by_user_id),
+            )
+            .await;
+        });
+    }
+    count
+}
+
+/// Spawn the recoverable transactional exec outbox worker + conservative
+/// restart reconciler + bounded periodic expired-secret zeroization task
+/// (`P1 #7` & `P2 #6`).
+pub fn spawn_exec_outbox_worker(state: FleetState) {
+    tokio::spawn(async move {
+        // 1. Immediate startup pass: zeroize expired secrets, conservatively
+        //    reconcile interrupted attempts from before restart, and pick up
+        //    any persisted queued attempts!
+        if let Ok(zeroized) = state.exec_jobs.zeroize_expired_secrets(Utc::now()).await
+            && zeroized > 0
+        {
+            info!(zeroized, "fleet-exec: startup expired secret zeroization");
+        }
+        let startup_now = Utc::now();
+        let dispatch_cutoff = startup_now - chrono::Duration::seconds(30);
+        if let Ok((requeued, settled)) = state
+            .exec_jobs
+            .reconcile_interrupted_attempts(dispatch_cutoff, 120, startup_now)
+            .await
+            && (requeued > 0 || settled > 0)
+        {
+            info!(
+                requeued,
+                settled, "fleet-exec: startup interrupted attempt reconciliation"
+            );
+        }
+        let _ = run_production_outbox_cycle(&state).await;
+
+        let mut dispatch_tick = tokio::time::interval(Duration::from_secs(5));
+        dispatch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        dispatch_tick.tick().await;
+
+        let mut maint_tick = tokio::time::interval(Duration::from_secs(30));
+        maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        maint_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = state.exec_outbox_notify.notified() => {
+                    while run_production_outbox_cycle(&state).await >= 64 {}
+                }
+                _ = dispatch_tick.tick() => {
+                    while run_production_outbox_cycle(&state).await >= 64 {}
+                }
+                _ = maint_tick.tick() => {
+                    let now = Utc::now();
+                    if let Ok(zeroized) = state.exec_jobs.zeroize_expired_secrets(now).await
+                        && zeroized > 0
+                    {
+                        info!(zeroized, "fleet-exec: periodic expired secret zeroization");
+                    }
+                    let cutoff = now - chrono::Duration::seconds(60);
+                    if let Ok((requeued, settled)) = state
+                        .exec_jobs
+                        .reconcile_interrupted_attempts(cutoff, 120, now)
+                        .await
+                        && (requeued > 0 || settled > 0)
+                    {
+                        info!(
+                            requeued,
+                            settled, "fleet-exec: periodic interrupted attempt reconciliation"
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Resolve a target selector (single agent, comma list, `@tag`, or `--all`/`all`/`*`)
-/// into a deterministic frozen list of live agents (preserving offline targets!).
+/// against the COMPLETE eligible tenant roster (unclamped by 100-device UI pagination,
+/// `P1 #13`), preserving offline targets.
 pub async fn resolve_targets(
     state: &FleetState,
     tenant_id: ObjectId,
@@ -957,24 +1216,34 @@ pub async fn resolve_targets(
     os_filter: Option<&str>,
 ) -> Result<Vec<Agent>, ApiError> {
     let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, caller_user_id);
-    let page = state
-        .agents
-        .list_for_tenant_filtered_guests(
-            tenant_id,
-            None,
-            is_padmin,
-            &PaginationParams {
-                page: 1,
-                per_page: 500,
-                before: None,
-            },
-        )
-        .await?;
-    let roster: Vec<Agent> = page
-        .items
+    resolve_targets_with_dao(
+        &state.agents,
+        tenant_id,
+        is_padmin,
+        selector,
+        explicit_agent_ids,
+        os_filter,
+    )
+    .await
+}
+
+/// Complete-roster target selector resolver backed directly by [`AgentDao`].
+pub async fn resolve_targets_with_dao(
+    agents: &AgentDao,
+    tenant_id: ObjectId,
+    is_padmin: bool,
+    selector: &str,
+    explicit_agent_ids: &[String],
+    os_filter: Option<&str>,
+) -> Result<Vec<Agent>, ApiError> {
+    let mut roster: Vec<Agent> = agents
+        .list_all_active_for_tenant(tenant_id)
+        .await?
         .into_iter()
-        .filter(|a| a.deleted_at.is_none())
+        .filter(|a| a.deleted_at.is_none() && (is_padmin || !a.is_guest))
         .collect();
+    // Deterministic ordering matching `list_for_tenant_filtered_guests`.
+    roster.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
 
     let mut matched = Vec::new();
     let mut seen: HashSet<ObjectId> = HashSet::new();
@@ -1077,14 +1346,26 @@ fn match_agent_token(roster: &[Agent], token: &str) -> Vec<Agent> {
         .collect()
 }
 
-fn scrub_secrets(input: &str, secrets: &[String]) -> String {
+/// Redact EVERY accepted nonempty secret (including `< 4` bytes, `P2 #7`),
+/// replacing longest secrets first so shorter substrings never break longer matches.
+pub fn scrub_secrets(input: &str, secrets: &[String]) -> String {
     if secrets.is_empty() || input.is_empty() {
         return input.to_string();
     }
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ordered.is_empty() {
+        return input.to_string();
+    }
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ordered.dedup();
     let mut out = input.to_string();
-    for s in secrets {
-        if s.len() >= 4 && out.contains(s.as_str()) {
-            out = out.replace(s.as_str(), "[redacted]");
+    for s in ordered {
+        if out.contains(s) {
+            out = out.replace(s, "[redacted]");
         }
     }
     out

@@ -18,8 +18,10 @@ use meshharbor_db::{Database, sqlx};
 use meshharbor_id::ObjectId;
 use meshharbor_mod_fleet::exec_jobs::{
     ExecAttemptTransport, ExecJobBroker, ResolvedRuntimePayload, SystemClaimCheck,
-    bind_adhoc_submission, bind_snippet_submission, execute_attempts_with_transport,
-    prepare_windows_system_claim, settle_attempt_outcome,
+    attempt_admission_window_ms, authorize_exec_job_read_with_db, bind_adhoc_submission,
+    bind_snippet_submission, execute_attempts_with_transport, prepare_windows_system_claim,
+    resolve_targets_with_dao, run_outbox_cycle_with_transport, scrub_secrets,
+    settle_attempt_outcome,
 };
 use meshharbor_node_core::session::ExpiryReason;
 use meshharbor_remote_control::models::{
@@ -27,6 +29,7 @@ use meshharbor_remote_control::models::{
     OsKind,
 };
 use meshharbor_services::dao::{
+    agent::AgentDao,
     exec_audit::ExecAuditDao,
     exec_jobs::{
         AttemptDispatchGate, CompleteAttemptInput, CreateJobInput, CreateJobOutcome,
@@ -34,6 +37,7 @@ use meshharbor_services::dao::{
         ExecJobRunRow, ExecJobsDao, ExecJobsError, ExecRunStatus, ExecSecretCipher,
         PrepareRerunInput, SnippetParamSpec, SnippetParamType, UpsertSnippetInput,
     },
+    tenant::TenantDao,
 };
 use uuid::Uuid;
 
@@ -1327,4 +1331,544 @@ async fn safe_rerun_enforces_unconfirmed_containment_gate_and_snippet_version_fr
         unconfirmed_timeout_agent
     );
     assert_eq!(opt_in_rerun.new_attempts[0].attempt_no, 2);
+
+    // P2 #3: Rerun admission window MUST use the NEW attempt's fresh timestamps, NOT original job timestamps!
+    let (new_issued, new_expires) =
+        attempt_admission_window_ms(&frozen_job.job, &opt_in_rerun.new_attempts[0]);
+    assert!(
+        new_expires > frozen_job.job.expires_at_unix_ms,
+        "rerun attempt must transmit fresh expiry ({new_expires}) past stale job expiry ({})",
+        frozen_job.job.expires_at_unix_ms
+    );
+    assert!(new_issued >= frozen_job.job.issued_at_unix_ms);
+}
+
+/// P1 #3: Listing, inspecting, and streaming Fleet exec jobs MUST enforce `VIEW_EXEC_AUDIT`
+/// and tenant/guest object scoping.
+#[tokio::test]
+async fn pg_exec_job_read_enforces_view_exec_audit_permission_and_tenant_scoping() {
+    let Some(env) = IsolatedPgEnv::connect().await else {
+        eprintln!("MESHHARBOR_PHASE4_PG_URL unset — skipping PG P1 #3 test");
+        return;
+    };
+    let db = &env.db;
+    let now = meshharbor_id::now_ms_truncated();
+    let tid = ObjectId::new();
+    let other_tid = ObjectId::new();
+    let ordinary_uid = ObjectId::new();
+    let auditor_uid = ObjectId::new();
+    let audit_role_id = ObjectId::new();
+
+    for (uid, email) in [
+        (ordinary_uid, "member@example.com"),
+        (auditor_uid, "auditor@example.com"),
+    ] {
+        sqlx::query(
+            "INSERT INTO users (id, email, email_identity, username, display_name, password_hash, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $4, 'hash', $5, $5)",
+        )
+        .bind(uid)
+        .bind(email)
+        .bind(email)
+        .bind(email.split('@').next().unwrap())
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    for (tenant_id, slug) in [(tid, "audit-org"), (other_tid, "other-org")] {
+        sqlx::query(
+            "INSERT INTO tenants (id, name, slug, owner_id, billing, created_at, updated_at) \
+             VALUES ($1, $2, $2, $3, '{}'::jsonb, $4, $4)",
+        )
+        .bind(tenant_id)
+        .bind(slug)
+        .bind(auditor_uid)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    sqlx::query(
+        "INSERT INTO roles (id, tenant_id, name, permissions, created_at, updated_at) \
+         VALUES ($1, $2, 'ExecAuditor', $3, $4, $4)",
+    )
+    .bind(audit_role_id)
+    .bind(tid)
+    .bind(meshharbor_db::models::role::permissions::VIEW_EXEC_AUDIT as i64)
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO tenant_members (id, tenant_id, user_id, role_ids, joined_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, '{}'::text[], $4, $4, $4)",
+    )
+    .bind(ObjectId::new())
+    .bind(tid)
+    .bind(ordinary_uid)
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO tenant_members (id, tenant_id, user_id, role_ids, joined_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $5, $5)",
+    )
+    .bind(ObjectId::new())
+    .bind(tid)
+    .bind(auditor_uid)
+    .bind(vec![audit_role_id])
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let tenants = TenantDao::new(db);
+    let agents = AgentDao::new(db);
+    let dao = ExecJobsDao::new(db);
+    let cipher = ExecSecretCipher::derive_from_server_secret("p1-3-kek");
+    let target_aid = ObjectId::new();
+    let now_utc = Utc::now();
+    let now_ms = now_utc.timestamp_millis() as u64;
+    let bound = bind_adhoc_submission(
+        ExecExecutionMode::ShellTyped,
+        None,
+        Vec::new(),
+        "bash",
+        Some("echo audit-secret"),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let CreateJobOutcome::Created(detail) = dao
+        .create_job_with_outbox(
+            &CreateJobInput {
+                tenant_id: tid,
+                created_by_user_id: auditor_uid,
+                request_id: Uuid::new_v4(),
+                request_digest: [7u8; 32],
+                issued_at_unix_ms: now_ms,
+                expires_at_unix_ms: now_ms + 60_000,
+                target_selector: "one".into(),
+                snippet_id: None,
+                snippet_version: None,
+                execution_mode: bound.frozen_spec.execution_mode,
+                command_display: bound.command_display,
+                frozen_spec_json: serde_json::to_value(&bound.frozen_spec).unwrap(),
+                public_params_json: bound.public_params_json,
+                shell: bound.shell,
+                timeout_secs: 30,
+                parallelism: 1,
+                fail_fast: false,
+                runs: vec![CreateJobRunSeed {
+                    agent_id: target_aid,
+                    agent_name: "node-1".into(),
+                    dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                    initial_status: ExecRunStatus::Queued,
+                }],
+                secret_params: BTreeMap::new(),
+                secret_ttl_ms: None,
+                now: now_utc,
+            },
+            &cipher,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected fresh job");
+    };
+
+    // Ordinary member without VIEW_EXEC_AUDIT MUST be denied on BOTH list (job=None) and inspect/stream!
+    assert!(
+        authorize_exec_job_read_with_db(&tenants, &agents, false, tid, ordinary_uid, None)
+            .await
+            .is_err(),
+        "ordinary member lacking VIEW_EXEC_AUDIT must be denied job list"
+    );
+    assert!(
+        authorize_exec_job_read_with_db(
+            &tenants,
+            &agents,
+            false,
+            tid,
+            ordinary_uid,
+            Some(&detail.job),
+        )
+        .await
+        .is_err(),
+        "ordinary member lacking VIEW_EXEC_AUDIT must be denied job inspect/stream"
+    );
+
+    // Auditor with VIEW_EXEC_AUDIT succeeds in same tenant, denied cross-tenant!
+    authorize_exec_job_read_with_db(
+        &tenants,
+        &agents,
+        false,
+        tid,
+        auditor_uid,
+        Some(&detail.job),
+    )
+    .await
+    .expect("VIEW_EXEC_AUDIT grants read in tenant");
+    assert!(
+        authorize_exec_job_read_with_db(
+            &tenants,
+            &agents,
+            false,
+            other_tid,
+            auditor_uid,
+            Some(&detail.job),
+        )
+        .await
+        .is_err(),
+        "cross-tenant job access must be denied"
+    );
+}
+
+/// P1 #7 + P2 #5 + P2 #6 + P2 #7:
+/// - Outbox worker claims and dispatches persisted queued attempts cleanly across restarts;
+/// - Interrupted `running` attempt past deadline reconciles conservatively to `unknown/unconfirmed`
+///   without blind replay, while stale unstarted `dispatching` is safely requeued;
+/// - Terminal ingestion normalizes `Pending` outcomes;
+/// - Expired secret zeroization erases envelopes independently of redispatch;
+/// - `scrub_secrets` redacts short (`< 4` byte) nonempty secrets cleanly.
+#[tokio::test]
+async fn pg_outbox_recovery_reconcile_pending_normalization_secret_zeroize_and_short_redaction() {
+    // P2 #7: Short (< 4 byte) secrets MUST be redacted completely!
+    let scrubbed = scrub_secrets(
+        "token=k1 flag=a long=secret-token-xyz",
+        &["a".into(), "k1".into(), "secret-token-xyz".into()],
+    );
+    assert!(!scrubbed.contains("k1"));
+    assert!(!scrubbed.contains("secret-token-xyz"));
+    assert!(scrubbed.contains("[redacted]"));
+
+    let Some(env) = IsolatedPgEnv::connect().await else {
+        eprintln!("MESHHARBOR_PHASE4_PG_URL unset — skipping PG outbox/reconcile test");
+        return;
+    };
+    let dao = ExecJobsDao::new(&env.db);
+    let cipher = ExecSecretCipher::derive_from_server_secret("p1-7-outbox-kek");
+    let tenant = ObjectId::new();
+    let user = ObjectId::new();
+    let a_outbox = ObjectId::new();
+    let a_pending_norm = ObjectId::new();
+    let a_interrupted = ObjectId::new();
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis() as u64;
+
+    let mut secrets = BTreeMap::new();
+    secrets.insert("pin".into(), "k1".into());
+    let bound = bind_adhoc_submission(
+        ExecExecutionMode::ShellTyped,
+        None,
+        Vec::new(),
+        "bash",
+        Some("echo ok"),
+        &BTreeMap::new(),
+        &secrets,
+        None,
+    )
+    .unwrap();
+
+    // Persist job in PG WITHOUT launching any HTTP background task!
+    let CreateJobOutcome::Created(detail) = dao
+        .create_job_with_outbox(
+            &CreateJobInput {
+                tenant_id: tenant,
+                created_by_user_id: user,
+                request_id: Uuid::new_v4(),
+                request_digest: [19u8; 32],
+                issued_at_unix_ms: now_ms,
+                expires_at_unix_ms: now_ms + 300_000,
+                target_selector: "outbox-batch".into(),
+                snippet_id: None,
+                snippet_version: None,
+                execution_mode: bound.frozen_spec.execution_mode,
+                command_display: bound.command_display,
+                frozen_spec_json: serde_json::to_value(&bound.frozen_spec).unwrap(),
+                public_params_json: bound.public_params_json,
+                shell: bound.shell,
+                timeout_secs: 10,
+                parallelism: 3,
+                fail_fast: false,
+                runs: vec![
+                    CreateJobRunSeed {
+                        agent_id: a_outbox,
+                        agent_name: "node-outbox".into(),
+                        dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                        initial_status: ExecRunStatus::Queued,
+                    },
+                    CreateJobRunSeed {
+                        agent_id: a_pending_norm,
+                        agent_name: "node-pending-norm".into(),
+                        dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                        initial_status: ExecRunStatus::Queued,
+                    },
+                    CreateJobRunSeed {
+                        agent_id: a_interrupted,
+                        agent_name: "node-interrupted".into(),
+                        dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                        initial_status: ExecRunStatus::Queued,
+                    },
+                ],
+                secret_params: bound.secret_params,
+                secret_ttl_ms: Some(5_000),
+                now,
+            },
+            &cipher,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+
+    // Mark a_interrupted as `running` (started) to simulate Control Plane crash mid-run,
+    // and mark a_pending_norm as `running` to test P2 #5 terminal normalization.
+    let att_norm = detail
+        .attempts
+        .iter()
+        .find(|a| a.agent_id == a_pending_norm)
+        .unwrap()
+        .attempt_id;
+    let att_interrupted = detail
+        .attempts
+        .iter()
+        .find(|a| a.agent_id == a_interrupted)
+        .unwrap()
+        .attempt_id;
+    dao.prepare_attempt_for_dispatch(tenant, att_norm, &cipher, true, now)
+        .await
+        .unwrap();
+    dao.prepare_attempt_for_dispatch(tenant, att_interrupted, &cipher, true, now)
+        .await
+        .unwrap();
+
+    // P1 #7: Run transactional outbox cycle — MUST claim & execute `a_outbox` cleanly!
+    let mut outcomes = BTreeMap::new();
+    outcomes.insert(
+        a_outbox,
+        ExecOutcome {
+            exit_code: Some(0),
+            stdout: "recovered-from-outbox\n".into(),
+            process_outcome: Some(ExecProcessOutcome::Exited),
+            containment_status: Some(ExecContainmentStatus::ConfirmedClean),
+            output_drain_status: Some(ExecOutputDrainStatus::Complete),
+            ..Default::default()
+        },
+    );
+    let transport = Arc::new(MockFleetTransport::new([a_outbox], outcomes));
+    let claimed = run_outbox_cycle_with_transport(
+        &dao,
+        None,
+        &cipher,
+        None,
+        16,
+        now + Duration::seconds(1),
+        |_job, attempts| {
+            let pairs = attempts.iter().cloned().map(|a| (a, OsKind::Linux)).collect();
+            (Arc::clone(&transport), pairs)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed, 1, "outbox cycle must claim the single queued attempt");
+    assert_eq!(transport.dispatched_count(), 1);
+
+    // P2 #5: Settling terminal failure carrying `Some(ExecProcessOutcome::Pending)` MUST normalize
+    // to a concrete terminal status (NEVER leaving the run stuck in `running`)!
+    settle_attempt_outcome(
+        &dao,
+        None,
+        None,
+        tenant,
+        att_norm,
+        Some(user),
+        &ExecOutcome {
+            exit_code: None,
+            error: Some("consent refused by owner".into()),
+            process_outcome: Some(ExecProcessOutcome::Pending),
+            ..Default::default()
+        },
+        &[],
+        now + Duration::seconds(2),
+    )
+    .await
+    .unwrap();
+    let mid = dao.get_job_detail(tenant, detail.job.job_id).await.unwrap();
+    let norm_run = mid.runs.iter().find(|r| r.agent_id == a_pending_norm).unwrap();
+    assert_ne!(
+        norm_run.status,
+        ExecRunStatus::Running,
+        "Pending outcome on terminal refusal MUST NOT leave run in running state"
+    );
+
+    // P1 #7: Conservative restart reconciliation settles interrupted `running` attempt past
+    // timeout + grace to `unknown` + `unconfirmed` (NEVER blindly replayed!).
+    let after_timeout = now + Duration::seconds(60);
+    let (_requeued, settled_unknown) = dao
+        .reconcile_interrupted_attempts(now, 10, after_timeout)
+        .await
+        .unwrap();
+    assert_eq!(settled_unknown, 1);
+    let final_detail = dao.get_job_detail(tenant, detail.job.job_id).await.unwrap();
+    let intr_run = final_detail
+        .runs
+        .iter()
+        .find(|r| r.agent_id == a_interrupted)
+        .unwrap();
+    assert_eq!(intr_run.status, ExecRunStatus::Unknown);
+    let intr_att = final_detail
+        .attempts
+        .iter()
+        .find(|a| a.attempt_id == att_interrupted)
+        .unwrap();
+    assert_eq!(intr_att.containment_status, ExecContainmentStatus::Unconfirmed);
+
+    // P2 #6: Independent periodic expired-secret zeroization erases unconsumed expired secrets
+    // WITHOUT any redispatch or user activity!
+    let CreateJobOutcome::Created(exp_job) = dao
+        .create_job_with_outbox(
+            &CreateJobInput {
+                tenant_id: tenant,
+                created_by_user_id: user,
+                request_id: Uuid::new_v4(),
+                request_digest: [29u8; 32],
+                issued_at_unix_ms: now_ms,
+                expires_at_unix_ms: now_ms + 300_000,
+                target_selector: "secret-sweep".into(),
+                snippet_id: None,
+                snippet_version: None,
+                execution_mode: ExecExecutionMode::ShellTyped,
+                command_display: "echo hi".into(),
+                frozen_spec_json: serde_json::json!({}),
+                public_params_json: serde_json::json!({}),
+                shell: "bash".into(),
+                timeout_secs: 10,
+                parallelism: 1,
+                fail_fast: false,
+                runs: vec![CreateJobRunSeed {
+                    agent_id: a_outbox,
+                    agent_name: "node-outbox".into(),
+                    dispatch_channel: ExecDispatchChannel::OnlineRpc,
+                    initial_status: ExecRunStatus::Queued,
+                }],
+                secret_params: {
+                    let mut m = BTreeMap::new();
+                    m.insert("api_key".into(), "super-secret-value".into());
+                    m
+                },
+                secret_ttl_ms: Some(2_000),
+                now,
+            },
+            &cipher,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let erased = dao
+        .zeroize_expired_secrets(now + Duration::seconds(10))
+        .await
+        .unwrap();
+    assert!(erased >= 1);
+    let (ct_len, zeroized, _) = dao
+        .secret_envelope_status(tenant, exp_job.attempts[0].attempt_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(zeroized && ct_len == 0);
+}
+
+/// P1 #13: Fleet target selectors (`--all`, `@tag`, explicit agent IDs) MUST resolve
+/// against the COMPLETE eligible tenant roster (> 100 devices, no page-1 clamp!).
+#[tokio::test]
+async fn pg_fleet_selector_resolves_complete_roster_past_hundred_device_page_clamp() {
+    let Some(env) = IsolatedPgEnv::connect().await else {
+        eprintln!("MESHHARBOR_PHASE4_PG_URL unset — skipping PG >100 roster test");
+        return;
+    };
+    let db = &env.db;
+    let tid = ObjectId::new();
+    let owner = ObjectId::new();
+    let now = meshharbor_id::now_ms_truncated();
+    sqlx::query(
+        "INSERT INTO users (id, email, email_identity, username, display_name, password_hash, created_at, updated_at) \
+         VALUES ($1, 'fleet125@example.com', 'fleet125@example.com', 'fleet125', 'fleet125', 'hash', $2, $2)",
+    )
+    .bind(owner)
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tenants (id, name, slug, owner_id, billing, created_at, updated_at) \
+         VALUES ($1, 'fleet125', 'fleet125', $2, '{}'::jsonb, $3, $3)",
+    )
+    .bind(tid)
+    .bind(owner)
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // Seed 125 active agents with descending creation timestamps so agents #105 and #124
+    // fall strictly beyond the legacy page-1 100-item clamp!
+    let mut all_ids = Vec::with_capacity(125);
+    for i in 0..125i64 {
+        let aid = ObjectId::new();
+        all_ids.push(aid);
+        let tags: Vec<String> = if i == 105 || i == 124 {
+            vec!["edge-late".into()]
+        } else {
+            vec!["general".into()]
+        };
+        let created = now - Duration::seconds(i);
+        sqlx::query(
+            "INSERT INTO agents (id, tenant_id, owner_user_id, machine_id, name, os, agent_version, \
+                                 agent_token_hash, status, last_seen_at, tags, capabilities, exec_policy, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, 'linux', '9.1.0', 'tok', 'online', $6, $7, '{}'::jsonb, '{\"mode\":\"on\"}'::jsonb, $8, $8)",
+        )
+        .bind(aid)
+        .bind(tid)
+        .bind(owner)
+        .bind(format!("mach-{i:03}"))
+        .bind(format!("node-{i:03}"))
+        .bind(now)
+        .bind(&tags)
+        .bind(created)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    let agent_dao = AgentDao::new(db);
+
+    // 1. `--all` MUST return ALL 125 devices!
+    let all = resolve_targets_with_dao(&agent_dao, tid, false, "--all", &[], None)
+        .await
+        .expect("--all resolves full roster");
+    assert_eq!(all.len(), 125, "--all must not be clamped at 100 devices");
+
+    // 2. `@edge-late` MUST find BOTH devices past index 100!
+    let tagged = resolve_targets_with_dao(&agent_dao, tid, false, "@edge-late", &[], None)
+        .await
+        .expect("@edge-late resolves devices past index 100");
+    assert_eq!(tagged.len(), 2);
+
+    // 3. Explicit agent ID #124 MUST resolve cleanly (NOT 404 NotFound)!
+    let oldest_id = all_ids[124].to_hex();
+    let explicit = resolve_targets_with_dao(&agent_dao, tid, false, "", &[oldest_id], None)
+        .await
+        .expect("explicit oldest device ID past index 100 must resolve");
+    assert_eq!(explicit.len(), 1);
+    assert_eq!(explicit[0].id, Some(all_ids[124]));
 }

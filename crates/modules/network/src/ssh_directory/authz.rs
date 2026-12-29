@@ -185,7 +185,14 @@ pub async fn authorize_session_access_with_db(
         .is_ok();
 
     if is_member {
-        // Live tenant member who owns the target device or owns the session itself.
+        // Explicit device-owner exception: the current owner of the target device
+        // retains access to sessions on their own device.
+        //
+        // SECURITY (`P1 #1`): Do NOT bypass device-access authorization merely
+        // because `session.owner_principal_id == user_id`! An ordinary tenant
+        // member who initiated a session via another member's share MUST lose
+        // all session, recording, search, export, and mutation access the moment
+        // that share expires or is revoked.
         let device_owner: Option<ObjectId> = sqlx::query_scalar(
             "SELECT owner_user_id FROM agents \
              WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
@@ -197,9 +204,6 @@ pub async fn authorize_session_access_with_db(
         .map_err(map_pg_err)?;
 
         if device_owner == Some(user_id) {
-            return Ok(());
-        }
-        if session.owner_principal_id == user_id.to_hex() {
             return Ok(());
         }
     }

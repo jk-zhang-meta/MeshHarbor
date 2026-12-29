@@ -152,6 +152,9 @@ pub struct NetworkAgentSocket {
     state: NetworkState,
     conns: DashMap<String, Arc<Mutex<NetConn>>>,
     synced_zone_policies: DashMap<ObjectId, AgentSyncedZonePolicy>,
+    /// Per-agent serializer ensuring ordered `ClientMsg::SshDirectoryEnvelope` frames
+    /// apply in exact arrival order without spurious out-of-order `SequenceGap` resyncs.
+    ssh_directory_locks: DashMap<ObjectId, Arc<Mutex<()>>>,
 }
 
 impl NetworkAgentSocket {
@@ -160,7 +163,16 @@ impl NetworkAgentSocket {
             state,
             conns: DashMap::new(),
             synced_zone_policies: DashMap::new(),
+            ssh_directory_locks: DashMap::new(),
         }
+    }
+
+    fn ssh_directory_lock(&self, agent_id: ObjectId) -> Arc<Mutex<()>> {
+        self.ssh_directory_locks
+            .entry(agent_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .value()
+            .clone()
     }
 
     fn conn(&self, ctx: &AgentCtx) -> Option<Arc<Mutex<NetConn>>> {
@@ -552,31 +564,36 @@ impl AgentMsgHandler for NetworkAgentSocket {
                         let state = state.clone();
                         let tenant_id = ctx.tenant_id;
                         let agent_id = ctx.agent_id;
+                        let seq_lock = self.ssh_directory_lock(agent_id);
                         tokio::spawn(async move {
+                            let _order_guard = seq_lock.lock().await;
                             let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
                             let policy = meshharbor_node_core::session::NotifyPolicy::default();
+                            let device_name = state
+                                .fleet
+                                .agents
+                                .find_live_in_tenant(tenant_id, agent_id)
+                                .await
+                                .ok()
+                                .map(|a| a.name);
                             match crate::ssh_directory::ingest_directory_envelope_and_dispatch(
                                 &state.ssh_directory,
-                                None,
+                                Some(&state.core.notifications),
                                 &state.ssh_directory_resync,
                                 tenant_id,
                                 &env,
                                 &policy,
-                                None,
+                                device_name.as_deref(),
                                 now_ms,
                                 |aid| state.fleet.rc_hub.is_agent_online(aid),
                             )
                             .await
                             {
                                 Ok((_res, scheduled)) => {
-                                    for req in scheduled {
-                                        let _ = state.fleet.rc_hub.send_to_agent(
-                                            req.agent_id,
-                                            ServerMsg::SshDirectoryResync {
-                                                publisher_epoch: req.publisher_epoch,
-                                            },
-                                        );
-                                    }
+                                    let _ = crate::ssh_directory::dispatch_resync_requests(
+                                        &state,
+                                        &scheduled,
+                                    );
                                 }
                                 Err(e) => {
                                     tracing::warn!(
@@ -602,6 +619,61 @@ impl AgentMsgHandler for NetworkAgentSocket {
                             "ssh-directory: invalid DirectoryEnvelope JSON"
                         );
                     }
+                }
+                None
+            }
+            ClientMsg::SshSessionStreamFrame {
+                stream_id,
+                payload_b64,
+            } => {
+                use base64::Engine as _;
+                if let Ok(sid) = uuid::Uuid::parse_str(stream_id.trim())
+                    && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&payload_b64)
+                {
+                    let _ = state.ssh_stream_bridge.deliver_agent_stream_frame(
+                        ctx.tenant_id,
+                        ctx.agent_id,
+                        sid,
+                        &raw,
+                    );
+                }
+                None
+            }
+            ClientMsg::SshSessionStreamClosed { stream_id, .. } => {
+                if let Ok(sid) = uuid::Uuid::parse_str(stream_id.trim()) {
+                    let _ = state.ssh_stream_bridge.handle_agent_stream_closed(
+                        ctx.tenant_id,
+                        ctx.agent_id,
+                        sid,
+                    );
+                }
+                None
+            }
+            ClientMsg::SshRecordingSearchResponse {
+                request_id,
+                hits,
+                scanned_decompressed_bytes,
+                elapsed_ms,
+                truncated,
+                error,
+            } => {
+                let delivered = state.fleet.rc_hub.deliver_ssh_recording_search_response(
+                    ctx.agent_id,
+                    &request_id,
+                    meshharbor_mod_fleet::hub::SshRecordingSearchReply {
+                        hits,
+                        scanned_decompressed_bytes,
+                        elapsed_ms,
+                        truncated,
+                        error,
+                    },
+                );
+                if !delivered {
+                    debug!(
+                        agent_id = %ctx.agent_id,
+                        %request_id,
+                        "ssh: recording search response arrived with no awaiting caller or agent mismatch"
+                    );
                 }
                 None
             }
@@ -824,6 +896,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             });
         }
         crate::tunnel::terminate_agent_sessions_now(&self.state, ctx.agent_id);
+        let _ = self.state.ssh_stream_bridge.close_relays_for_agent(ctx.agent_id);
         // Dispatch has been cancelled before this synchronous hook, releasing
         // its per-connection mutex. Leave records for the normal audit cleanup.
         if let Some(conn) = self.conns.get(&ctx.conn_id)
@@ -884,6 +957,8 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             )
             .await;
             // Mark SSH directory rows connectivity_state = offline (NEVER process_state = lost!).
+            let _ = self.state.ssh_stream_bridge.close_relays_for_agent(ctx.agent_id);
+            self.ssh_directory_locks.remove(&ctx.agent_id);
             crate::ssh_directory::on_agent_disconnected(
                 &self.state,
                 ctx.tenant_id,

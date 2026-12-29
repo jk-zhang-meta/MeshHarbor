@@ -815,6 +815,9 @@ pub struct OrgCtx {
         >,
     >,
     directory_connected_once: Arc<AtomicBool>,
+    /// Live remote browser WSS session stream channels keyed by `stream_id` (`P1 #11`).
+    /// Cleared on signaling disconnect so all remote stream relays detach immediately.
+    remote_ssh_streams: Arc<dashmap::DashMap<String, mpsc::Sender<Vec<u8>>>>,
 }
 
 impl OrgCtx {
@@ -857,6 +860,7 @@ impl OrgCtx {
             directory_publisher: None,
             directory_out_rx: None,
             directory_connected_once: Arc::new(AtomicBool::new(false)),
+            remote_ssh_streams: Arc::new(dashmap::DashMap::new()),
         }
     }
 
@@ -884,6 +888,7 @@ impl OrgCtx {
             directory_publisher: None,
             directory_out_rx: None,
             directory_connected_once: Arc::new(AtomicBool::new(false)),
+            remote_ssh_streams: Arc::new(dashmap::DashMap::new()),
         }
     }
 
@@ -3280,6 +3285,13 @@ async fn connect_once(
             self.0.abort();
         }
     }
+    struct RemoteSshStreamsGuard(Arc<dashmap::DashMap<String, mpsc::Sender<Vec<u8>>>>);
+    impl Drop for RemoteSshStreamsGuard {
+        fn drop(&mut self) {
+            self.0.clear();
+        }
+    }
+    let _remote_ssh_streams_guard = RemoteSshStreamsGuard(Arc::clone(&ctx.remote_ssh_streams));
     let _directory_forward_guard = if ctx.is_primary && !ctx.unenrolled {
         if let (Some(dir_pub), Some(dir_rx)) =
             (ctx.directory_publisher.clone(), ctx.directory_out_rx.clone())
@@ -8854,13 +8866,38 @@ async fn handle_server_msg(
                 // native panel down however the question was answered.
                 ind.hide_prompt(&request_id);
                 let outcome = if !decision.granted() {
-                    warn!(%request_id, %caller, ?decision, "rc:rpc.exec denied at the device");
-                    crate::exec::ExecOutcome {
-                        error: Some(format!(
+                    // Check whether cancellation aborted consent vs operator denial (`P1 #4`, `P2 #5`).
+                    let cancel_key = req
+                        .attempt_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(request_id.as_str());
+                    if crate::exec::shared_jobs().is_attempt_cancelled(cancel_key)
+                        || crate::exec::shared_jobs().is_attempt_cancelled(&request_id)
+                        || crate::exec::shared().is_cancelled(cancel_key).await
+                        || crate::exec::shared().is_cancelled(&request_id).await
+                    {
+                        info!(%request_id, %caller, "rc:rpc.exec cancelled while awaiting consent");
+                        crate::exec::ExecOutcome::cancelled_before_start()
+                    } else {
+                        warn!(%request_id, %caller, ?decision, "rc:rpc.exec denied at the device");
+                        crate::exec::ExecOutcome::failed(format!(
                             "the operator at this device did not approve the command ({decision:?})"
-                        )),
-                        ..Default::default()
+                        ))
                     }
+                } else if {
+                    let cancel_key = req
+                        .attempt_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(request_id.as_str());
+                    crate::exec::shared_jobs().is_attempt_cancelled(cancel_key)
+                        || crate::exec::shared_jobs().is_attempt_cancelled(&request_id)
+                        || crate::exec::shared().is_cancelled(cancel_key).await
+                        || crate::exec::shared().is_cancelled(&request_id).await
+                } {
+                    info!(%request_id, %caller, "rc:rpc.exec blocked by cancel tombstone before spawn");
+                    crate::exec::ExecOutcome::cancelled_before_start()
                 } else if via_service {
                     // FR-94 — approved: ring the SYSTEM service with the
                     // request id alone. It claims the command from the server
@@ -8875,9 +8912,10 @@ async fn handle_server_msg(
                         }
                         Err(e) => {
                             warn!(%request_id, %caller, %e, "rc:rpc.exec: the SYSTEM service did not take it");
-                            crate::exec::ExecOutcome {
-                                error: Some(e),
-                                ..Default::default()
+                            if e.contains("cancelled before start") {
+                                crate::exec::ExecOutcome::cancelled_before_start()
+                            } else {
+                                crate::exec::ExecOutcome::failed(e)
                             }
                         }
                     }
@@ -8909,15 +8947,26 @@ async fn handle_server_msg(
             });
         }
 
-        // Fleet RPC — kill an in-flight command. The run itself still answers
-        // with an rc:rpc.result carrying `error`, so the caller isn't left
-        // waiting on a request nobody will finish.
+        // Fleet RPC — persist cancellation tombstone, abort any pending consent
+        // prompt, and atomically prevent/kill execution across both worker & SYSTEM (`P1 #4`).
         ServerMsg::RpcCancel { request_id } => {
+            let broker = consent_broker.clone();
+            let ind = indicator.clone();
             tokio::spawn(async move {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let _ = crate::exec::shared_jobs()
+                    .record_cancel_tombstone(&request_id, now_ms, now_ms)
+                    .await;
+                let consent_aborted = broker.cancel(&request_id);
+                ind.hide_prompt(&request_id);
                 let found = crate::exec::shared().cancel(&request_id).await;
-                // FR-94 — a command the SYSTEM service runs is killed there.
-                let in_service = !found && crate::exec_service::cancel(&request_id).await;
-                info!(%request_id, found, in_service, "rc:rpc.cancel");
+                // FR-94 — always also propagate cancellation to the SYSTEM service
+                // so claimed-but-unstarted SYSTEM attempts receive their tombstone too.
+                let in_service = crate::exec_service::cancel(&request_id).await;
+                info!(%request_id, consent_aborted, found, in_service, "rc:rpc.cancel");
             });
         }
 
@@ -9697,6 +9746,178 @@ async fn handle_server_msg(
                     }
                 });
             }
+        }
+        ServerMsg::SshSessionStreamOpen {
+            stream_id,
+            session_id,
+            mode,
+            principal_id,
+            initial_credits,
+        } => {
+            #[cfg(feature = "ssh-server")]
+            {
+                let parsed_stream = uuid::Uuid::parse_str(stream_id.trim());
+                let parsed_session = uuid::Uuid::parse_str(session_id.trim());
+                if let (Ok(stream_uuid), Ok(session_uuid)) = (parsed_stream, parsed_session) {
+                    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
+                    ctx.remote_ssh_streams.insert(stream_id.clone(), in_tx);
+                    let map = Arc::clone(&ctx.remote_ssh_streams);
+                    let out_tx = outbound_tx.clone();
+                    let sid_key = stream_id.clone();
+                    tokio::spawn(async move {
+                        crate::ssh_persist::local_stream::run_remote_bridge_stream(
+                            stream_uuid,
+                            session_uuid,
+                            mode,
+                            principal_id,
+                            initial_credits,
+                            in_rx,
+                            out_tx,
+                        )
+                        .await;
+                        map.remove(&sid_key);
+                    });
+                } else {
+                    let _ = outbound_tx.try_send(ClientMsg::SshSessionStreamClosed {
+                        stream_id,
+                        reason: "invalid_stream_or_session_id".into(),
+                    });
+                }
+            }
+            #[cfg(not(feature = "ssh-server"))]
+            {
+                let _ = (session_id, mode, principal_id, initial_credits);
+                let _ = outbound_tx.try_send(ClientMsg::SshSessionStreamClosed {
+                    stream_id,
+                    reason: "ssh_server_disabled".into(),
+                });
+            }
+        }
+        ServerMsg::SshSessionStreamFrame {
+            stream_id,
+            payload_b64,
+        } => {
+            use base64::Engine as _;
+            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&payload_b64)
+                && let Some(tx) = ctx.remote_ssh_streams.get(&stream_id)
+            {
+                let _ = tx.try_send(raw);
+            }
+        }
+        ServerMsg::SshSessionStreamClose { stream_id, .. } => {
+            ctx.remote_ssh_streams.remove(&stream_id);
+        }
+        ServerMsg::SshRecordingSearchRequest {
+            request_id,
+            query,
+            case_sensitive,
+            session_ids,
+            max_decompressed_bytes,
+            max_cpu_wall_ms,
+            max_hits,
+        } => {
+            let out_tx = outbound_tx.clone();
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let search_res = tokio::task::spawn_blocking(move || {
+                    #[cfg(feature = "ssh-server")]
+                    let recordings_root =
+                        crate::ssh_persist::recordings_dir_for(&crate::ssh_persist::state_dir());
+                    #[cfg(not(feature = "ssh-server"))]
+                    let recordings_root =
+                        crate::rc_continuity::platform_runtime_state_dir().join("recordings");
+
+                    let mut all_hits: Vec<serde_json::Value> = Vec::new();
+                    let mut scanned_bytes: u64 = 0;
+                    let mut truncated = false;
+                    let hit_cap = (max_hits as usize).clamp(1, 50);
+                    let byte_cap = max_decompressed_bytes
+                        .clamp(1, crate::mhrec::search::DEFAULT_MAX_DECOMPRESSED_SCAN_BYTES);
+                    let wall_cap = max_cpu_wall_ms
+                        .clamp(1, crate::mhrec::search::DEFAULT_MAX_CPU_WALL_MS);
+
+                    for raw_sid in session_ids {
+                        let elapsed = started.elapsed().as_millis() as u64;
+                        if elapsed >= wall_cap || scanned_bytes >= byte_cap || all_hits.len() >= hit_cap {
+                            truncated = true;
+                            break;
+                        }
+                        let Ok(sid) = uuid::Uuid::parse_str(raw_sid.trim()) else {
+                            continue;
+                        };
+                        let rec_dir = recordings_root.join(sid.to_string());
+                        if !rec_dir.is_dir() {
+                            continue;
+                        }
+                        let bounds = crate::mhrec::search::LocalSearchBounds {
+                            max_decompressed_scan_bytes: byte_cap.saturating_sub(scanned_bytes).max(1),
+                            max_cpu_wall_ms: wall_cap.saturating_sub(elapsed).max(1),
+                            max_hits: hit_cap.saturating_sub(all_hits.len()).max(1),
+                        };
+                        #[cfg(feature = "ssh-server")]
+                        let report_res = crate::mhrec::search::search_recording_dir_guarded(
+                            &crate::ssh_persist::resource_broker(),
+                            &rec_dir,
+                            &query,
+                            case_sensitive,
+                            bounds,
+                        );
+                        #[cfg(not(feature = "ssh-server"))]
+                        let report_res = crate::mhrec::search::search_recording_dir(
+                            &rec_dir,
+                            &query,
+                            case_sensitive,
+                            bounds,
+                        );
+                        if let Ok(report) = report_res {
+                            scanned_bytes =
+                                scanned_bytes.saturating_add(report.scanned_decompressed_bytes);
+                            if report.truncated {
+                                truncated = true;
+                            }
+                            for hit in report.hits {
+                                if all_hits.len() >= hit_cap {
+                                    truncated = true;
+                                    break;
+                                }
+                                if let Ok(v) = serde_json::to_value(&hit) {
+                                    all_hits.push(v);
+                                }
+                            }
+                        }
+                    }
+
+                    (
+                        all_hits,
+                        scanned_bytes,
+                        started.elapsed().as_millis() as u64,
+                        truncated,
+                    )
+                })
+                .await;
+
+                let msg = match search_res {
+                    Ok((hits, scanned_decompressed_bytes, elapsed_ms, truncated)) => {
+                        ClientMsg::SshRecordingSearchResponse {
+                            request_id,
+                            hits,
+                            scanned_decompressed_bytes,
+                            elapsed_ms,
+                            truncated,
+                            error: None,
+                        }
+                    }
+                    Err(e) => ClientMsg::SshRecordingSearchResponse {
+                        request_id,
+                        hits: Vec::new(),
+                        scanned_decompressed_bytes: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        truncated: false,
+                        error: Some(format!("recording search task failed: {e}")),
+                    },
+                };
+                let _ = out_tx.send(msg).await;
+            });
         }
         ServerMsg::PublicIngressMap {
             revision,

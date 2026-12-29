@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::NetworkState;
 use authz::{authorize_session_access, resolve_principal_scope};
 use search::{
-    NodeRecordingSearchClient, OfflineOnlyNodeSearchClient, TwoTierSearchBounds,
+    HubNodeRecordingSearchClient, NodeRecordingSearchClient, TwoTierSearchBounds,
     execute_two_tier_search,
 };
 
@@ -226,7 +226,16 @@ where
             notify_policy: notify_policy.clone(),
             is_reconciliation_replay: false,
         };
-        let _ = record_ssh_completion_alert(dao.db(), notifications, &input).await;
+        if let Err(err) = record_ssh_completion_alert(dao.db(), notifications, &input).await {
+            tracing::warn!(
+                tenant_id = %cand.tenant_id,
+                agent_id = %cand.agent_id,
+                session_id = %cand.session_id,
+                source_event_id = %cand.source_event_id,
+                %err,
+                "ssh-directory: alert delivery failed; intent remains persisted in ssh_alert_outbox for retry"
+            );
+        }
     }
 
     Ok((result, scheduled))
@@ -407,46 +416,130 @@ pub fn routes() -> Router<NetworkState> {
         .route("/alerts", get(list_ssh_alerts))
 }
 
-/// Trigger startup recovery of any persisted agents needing projection backfill.
-pub fn spawn_backfill_recovery(state: NetworkState) {
-    tokio::spawn(async move {
-        if let Ok(scheduled) = state
-            .ssh_directory_resync
-            .scan_and_schedule_backfill(&state.ssh_directory, None, |aid| {
-                state.fleet.rc_hub.is_agent_online(aid)
-            })
-            .await
-        {
-            for req in scheduled {
-                let _ = state.fleet.rc_hub.send_to_agent(
-                    req.agent_id,
-                    meshharbor_remote_control::signaling::ServerMsg::SshDirectoryResync {
-                        publisher_epoch: req.publisher_epoch,
-                    },
-                );
-            }
-        }
-    });
-}
-
-/// Trigger reconnect backfill check for a newly connected agent.
-pub async fn on_agent_connected(state: &NetworkState, tenant_id: ObjectId, agent_id: ObjectId) {
-    if let Ok(scheduled) = state
-        .ssh_directory_resync
-        .scan_and_schedule_backfill(&state.ssh_directory, Some(tenant_id), |aid| {
-            aid == agent_id || state.fleet.rc_hub.is_agent_online(aid)
-        })
-        .await
-    {
-        for req in scheduled {
-            let _ = state.fleet.rc_hub.send_to_agent(
+/// Deliver coalesced `ServerMsg::SshDirectoryResync` frames over the live agent
+/// WebSocket hub (`P1 #10`), draining `ResyncScheduler` pending items when requested.
+pub fn dispatch_resync_requests(
+    state: &NetworkState,
+    requests: &[PendingResyncRequest],
+) -> usize {
+    let mut sent = 0usize;
+    for req in requests {
+        if state
+            .fleet
+            .rc_hub
+            .send_to_agent(
                 req.agent_id,
                 meshharbor_remote_control::signaling::ServerMsg::SshDirectoryResync {
                     publisher_epoch: req.publisher_epoch,
                 },
-            );
+            )
+            .is_ok()
+        {
+            sent += 1;
         }
     }
+    sent
+}
+
+/// Drain all pending coalesced resync requests from `state.ssh_directory_resync`
+/// and transmit them to currently online agents over `state.fleet.rc_hub`.
+pub fn drain_and_dispatch_pending_resyncs(state: &NetworkState) -> usize {
+    let pending = state.ssh_directory_resync.drain_pending();
+    dispatch_resync_requests(state, &pending)
+}
+
+/// Scan PostgreSQL for persisted agents needing projection backfill and immediately
+/// deliver coalesced `ServerMsg::SshDirectoryResync` frames to online agents (`P1 #10`).
+pub async fn scan_and_dispatch_backfill(
+    state: &NetworkState,
+    tenant_id: Option<ObjectId>,
+    extra_online_agent: Option<ObjectId>,
+) -> usize {
+    let Ok(scheduled) = state
+        .ssh_directory_resync
+        .scan_and_schedule_backfill(&state.ssh_directory, tenant_id, |aid| {
+            extra_online_agent == Some(aid) || state.fleet.rc_hub.is_agent_online(aid)
+        })
+        .await
+    else {
+        return 0;
+    };
+    dispatch_resync_requests(state, &scheduled)
+}
+
+/// Retry any persisted `ssh_alert_outbox` alert intents whose initial delivery failed
+/// or was interrupted across a pod restart (`P2 #13`).
+pub async fn retry_pending_ssh_alerts(state: &NetworkState) -> usize {
+    let Ok(pending) = state.ssh_directory.list_pending_alert_outbox(50).await else {
+        return 0;
+    };
+    let mut delivered = 0usize;
+    let policy = NotifyPolicy::default();
+    for cand in pending {
+        let owner_uid =
+            ObjectId::parse_str(&cand.owner_principal_id).unwrap_or_else(|_| ObjectId::new());
+        let device_name = state
+            .fleet
+            .agents
+            .find_live_in_tenant(cand.tenant_id, cand.agent_id)
+            .await
+            .ok()
+            .map(|a| a.name);
+        let input = SshCompletionAlertInput {
+            tenant_id: cand.tenant_id,
+            agent_id: cand.agent_id,
+            device_name,
+            owner_user_id: owner_uid,
+            session_id: cand.session_id,
+            host_incarnation: cand.host_incarnation,
+            source_event_id: cand.source_event_id,
+            command_text: cand.command_text.clone(),
+            exit_code: cand.exit_code,
+            duration_ms: cand.duration_ms,
+            notify_policy: policy.clone(),
+            is_reconciliation_replay: false,
+        };
+        if record_ssh_completion_alert(
+            state.ssh_directory.db(),
+            Some(&state.core.notifications),
+            &input,
+        )
+        .await
+        .is_ok()
+        {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
+/// Trigger startup recovery + periodic consumer for persisted SSH directory
+/// projection backfills, pending resync delivery (`P1 #10`), and durable alert
+/// outbox retries (`P2 #13`).
+pub fn spawn_backfill_recovery(state: NetworkState) {
+    tokio::spawn(async move {
+        let _ = scan_and_dispatch_backfill(&state, None, None).await;
+        let _ = drain_and_dispatch_pending_resyncs(&state);
+        let _ = retry_pending_ssh_alerts(&state).await;
+
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let _ = scan_and_dispatch_backfill(&state, None, None).await;
+            let _ = drain_and_dispatch_pending_resyncs(&state);
+            let _ = retry_pending_ssh_alerts(&state).await;
+        }
+    });
+}
+
+/// Trigger reconnect backfill check & coalesced resync delivery for a newly connected agent.
+pub async fn on_agent_connected(state: &NetworkState, tenant_id: ObjectId, agent_id: ObjectId) {
+    if let Some(pending) = state.ssh_directory_resync.pending_for(agent_id) {
+        let _ = dispatch_resync_requests(state, &[pending]);
+    }
+    let _ = scan_and_dispatch_backfill(state, Some(tenant_id), Some(agent_id)).await;
 }
 
 /// Mark an agent's sessions `connectivity_state = offline` (NEVER `process_state = lost`!).
@@ -652,12 +745,7 @@ pub async fn pin_session(
         .await
         .map_err(map_dir_err)?;
     if outcome.capacity_released {
-        let _ = state
-            .ssh_directory_resync
-            .scan_and_schedule_backfill(&state.ssh_directory, Some(tid), |aid| {
-                state.fleet.rc_hub.is_agent_online(aid)
-            })
-            .await;
+        let _ = scan_and_dispatch_backfill(&state, Some(tid), None).await;
     }
     Ok(Json(serde_json::to_value(outcome).unwrap_or_default()))
 }
@@ -682,12 +770,7 @@ pub async fn delete_session(
         .await
         .map_err(map_dir_err)?;
     if res.capacity_released {
-        let _ = state
-            .ssh_directory_resync
-            .scan_and_schedule_backfill(&state.ssh_directory, Some(tid), |aid| {
-                state.fleet.rc_hub.is_agent_online(aid)
-            })
-            .await;
+        let _ = scan_and_dispatch_backfill(&state, Some(tid), None).await;
     }
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
@@ -718,12 +801,7 @@ pub async fn prune_sessions(
         .await
         .map_err(map_dir_err)?;
     if res.capacity_released {
-        let _ = state
-            .ssh_directory_resync
-            .scan_and_schedule_backfill(&state.ssh_directory, Some(tid), |aid| {
-                state.fleet.rc_hub.is_agent_online(aid)
-            })
-            .await;
+        let _ = scan_and_dispatch_backfill(&state, Some(tid), None).await;
     }
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
@@ -781,7 +859,8 @@ pub async fn search_sessions(
         Vec::new()
     };
 
-    let client: Arc<dyn NodeRecordingSearchClient> = Arc::new(OfflineOnlyNodeSearchClient);
+    let client: Arc<dyn NodeRecordingSearchClient> =
+        Arc::new(HubNodeRecordingSearchClient::new(state.fleet.rc_hub.clone(), tid));
     let res = execute_two_tier_search(
         &state.ssh_directory,
         tid,

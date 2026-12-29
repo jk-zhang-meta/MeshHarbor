@@ -9,7 +9,6 @@ pub mod snippets;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
@@ -38,8 +37,10 @@ use crate::FleetState;
 
 pub use orchestrator::{
     ExecAttemptTransport, ExecJobBroker, ExecJobStreamEvent, FleetHubTransport, HydratedSystemClaim,
-    SystemClaimCheck, execute_attempts_with_transport, prepare_windows_system_claim,
-    resolve_targets, settle_attempt_outcome,
+    SystemClaimCheck, attempt_admission_window_ms, execute_attempts_with_transport,
+    prepare_windows_system_claim, resolve_targets, resolve_targets_with_dao,
+    run_outbox_cycle_with_transport, scrub_secrets, settle_attempt_outcome,
+    spawn_exec_outbox_worker,
 };
 pub use snippets::{
     BoundExecSubmission, FrozenExecSpec, ResolvedRuntimePayload, bind_adhoc_submission,
@@ -281,7 +282,6 @@ pub async fn create_job(
     );
 
     let mut runs = Vec::with_capacity(agents.len());
-    let mut agents_by_id = BTreeMap::new();
     for agent in agents {
         let Some(aid) = agent.id else {
             continue;
@@ -297,7 +297,6 @@ pub async fn create_job(
             dispatch_channel: channel,
             initial_status: ExecRunStatus::Queued,
         });
-        agents_by_id.insert(aid, agent);
     }
 
     let frozen_spec_json = serde_json::to_value(&bound.frozen_spec)
@@ -334,62 +333,21 @@ pub async fn create_job(
         .map_err(map_err)?;
 
     match outcome {
-        CreateJobOutcome::Replayed(detail) => Ok(Json(CreateExecJobResponse {
-            replayed: true,
-            detail,
-        })),
+        CreateJobOutcome::Replayed(detail) => {
+            // Wake the recoverable transactional outbox worker on replay too so any
+            // persisted queued attempts whose prior dispatch was interrupted resume cleanly (`P1 #7`).
+            if detail.job.finished_at.is_none() {
+                state.exec_outbox_notify.notify_one();
+            }
+            Ok(Json(CreateExecJobResponse {
+                replayed: true,
+                detail,
+            }))
+        }
         CreateJobOutcome::Created(detail) => {
-            let caller_display = state
-                .users
-                .find_by_id(auth.user_id)
-                .await
-                .map(|u| u.display_name)
-                .unwrap_or_else(|_| auth.user_id.to_hex());
-
-            let attempts_with_os: Vec<_> = detail
-                .attempts
-                .iter()
-                .filter_map(|att| {
-                    agents_by_id
-                        .get(&att.agent_id)
-                        .map(|a| (att.clone(), a.os))
-                })
-                .collect();
-
-            let transport = Arc::new(FleetHubTransport {
-                state: state.clone(),
-                tenant_id: tid,
-                caller_user_id: auth.user_id,
-                caller_display,
-                agents_by_id,
-            });
-            let dao = (*state.exec_jobs).clone();
-            let audit_dao = Some(meshharbor_services::dao::exec_audit::ExecAuditDao::new(
-                &state.core.db,
-            ));
-            let cipher = (*state.exec_secret_cipher).clone();
-            let broker = Some(Arc::clone(&state.exec_job_broker));
-            let job_id = detail.job.job_id;
-            let parallelism = detail.job.parallelism.max(1) as usize;
-            let fail_fast = detail.job.fail_fast;
-            let caller_uid = Some(auth.user_id);
-
-            tokio::spawn(async move {
-                execute_attempts_with_transport(
-                    dao,
-                    audit_dao,
-                    cipher,
-                    broker,
-                    transport,
-                    tid,
-                    job_id,
-                    attempts_with_os,
-                    parallelism,
-                    fail_fast,
-                    caller_uid,
-                )
-                .await;
-            });
+            // Wake the recoverable transactional outbox worker to claim and dispatch
+            // persisted queued attempts from PostgreSQL (`P1 #7`).
+            state.exec_outbox_notify.notify_one();
 
             Ok(Json(CreateExecJobResponse {
                 replayed: false,
@@ -399,6 +357,102 @@ pub async fn create_job(
     }
 }
 
+/// Enforce the `VIEW_EXEC_AUDIT` permission boundary + strict tenant/object scoping
+/// across job listing, job inspect, and live SSE output streaming (`P1 #3`).
+pub async fn authorize_exec_job_read(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    job: Option<&meshharbor_services::dao::exec_jobs::ExecJobRow>,
+) -> Result<(), ApiError> {
+    authorize_exec_job_read_with_core(&state.core, &state.agents, tenant_id, user_id, job).await
+}
+
+pub async fn authorize_exec_job_read_with_core(
+    core: &meshharbor_core::Core,
+    agents: &meshharbor_services::dao::agent::AgentDao,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    job: Option<&meshharbor_services::dao::exec_jobs::ExecJobRow>,
+) -> Result<(), ApiError> {
+    require_permission(
+        core,
+        tenant_id,
+        user_id,
+        permissions::VIEW_EXEC_AUDIT,
+        "VIEW_EXEC_AUDIT",
+    )
+    .await?;
+
+    let Some(job) = job else {
+        return Ok(());
+    };
+    if job.tenant_id != tenant_id {
+        return Err(ApiError::Forbidden(
+            "Exec job does not belong to requested tenant".into(),
+        ));
+    }
+
+    // Object scoping: non-platform-admins cannot inspect jobs targeting guest devices
+    // unless they originated the job themselves.
+    let is_padmin = meshharbor_core::guards::is_platform_admin(core, user_id);
+    if !is_padmin && job.created_by_user_id != user_id {
+        for aid in &job.frozen_target_agent_ids {
+            if let Ok(agent) = agents.find_live_in_tenant(tenant_id, *aid).await
+                && agent.is_guest
+            {
+                return Err(ApiError::Forbidden(
+                    "Not authorized to view execution output for guest devices".into(),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Standalone DB-backed permission check mirroring `authorize_exec_job_read` for
+/// direct integration testing without full HTTP server wiring.
+pub async fn authorize_exec_job_read_with_db(
+    tenants: &meshharbor_services::dao::tenant::TenantDao,
+    agents: &meshharbor_services::dao::agent::AgentDao,
+    is_padmin: bool,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    job: Option<&meshharbor_services::dao::exec_jobs::ExecJobRow>,
+) -> Result<(), ApiError> {
+    if !is_padmin {
+        let perms = tenants
+            .get_member_permissions(tenant_id, user_id)
+            .await
+            .map_err(|_| ApiError::NotAMember)?;
+        if !permissions::has(perms, permissions::VIEW_EXEC_AUDIT) {
+            return Err(ApiError::Forbidden(
+                "Missing VIEW_EXEC_AUDIT permission".into(),
+            ));
+        }
+    }
+    if let Some(job) = job {
+        if job.tenant_id != tenant_id {
+            return Err(ApiError::Forbidden(
+                "Exec job does not belong to requested tenant".into(),
+            ));
+        }
+        if !is_padmin && job.created_by_user_id != user_id {
+            for aid in &job.frozen_target_agent_ids {
+                if let Ok(agent) = agents.find_live_in_tenant(tenant_id, *aid).await
+                    && agent.is_guest
+                {
+                    return Err(ApiError::Forbidden(
+                        "Not authorized to view execution output for guest devices".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn list_jobs(
     State(state): State<FleetState>,
     auth: AuthUser,
@@ -406,14 +460,26 @@ pub async fn list_jobs(
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<ExecJobDetail>>, ApiError> {
     let tid = parse_tenant(&tenant_id)?;
-    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
-        .await?;
+    authorize_exec_job_read(&state, tid, auth.user_id, None).await?;
     let jobs = state
         .exec_jobs
         .list_jobs(tid, q.limit, q.offset)
         .await
         .map_err(map_err)?;
-    Ok(Json(jobs))
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    if is_padmin {
+        return Ok(Json(jobs));
+    }
+    let mut visible = Vec::with_capacity(jobs.len());
+    for detail in jobs {
+        if authorize_exec_job_read(&state, tid, auth.user_id, Some(&detail.job))
+            .await
+            .is_ok()
+        {
+            visible.push(detail);
+        }
+    }
+    Ok(Json(visible))
 }
 
 pub async fn get_job(
@@ -422,15 +488,35 @@ pub async fn get_job(
     Path((tenant_id, job_id)): Path<(String, String)>,
 ) -> Result<Json<ExecJobDetail>, ApiError> {
     let tid = parse_tenant(&tenant_id)?;
-    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
-        .await?;
     let jid = parse_uuid(&job_id, "job_id")?;
     let detail = state
         .exec_jobs
         .get_job_detail(tid, jid)
         .await
         .map_err(map_err)?;
+    authorize_exec_job_read(&state, tid, auth.user_id, Some(&detail.job)).await?;
     Ok(Json(detail))
+}
+
+async fn recheck_exec_stream_auth(
+    state: &FleetState,
+    claims: &meshharbor_services::auth::Claims,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    job: &meshharbor_services::dao::exec_jobs::ExecJobRow,
+) -> bool {
+    if claims.exp <= Utc::now().timestamp() {
+        return false;
+    }
+    if meshharbor_core::admission::authorize_claims(&state.core, claims)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    authorize_exec_job_read(state, tenant_id, user_id, Some(job))
+        .await
+        .is_ok()
 }
 
 pub async fn stream_job(
@@ -439,8 +525,6 @@ pub async fn stream_job(
     Path((tenant_id, job_id)): Path<(String, String)>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let tid = parse_tenant(&tenant_id)?;
-    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
-        .await?;
     let jid = parse_uuid(&job_id, "job_id")?;
 
     // Subscribe BEFORE loading initial snapshot so zero live events are missed.
@@ -450,10 +534,12 @@ pub async fn stream_job(
         .get_job_detail(tid, jid)
         .await
         .map_err(map_err)?;
+    authorize_exec_job_read(&state, tid, auth.user_id, Some(&detail.job)).await?;
 
     let mut backlog: Vec<ExecJobStreamEvent> = Vec::new();
     let is_finished = detail.job.finished_at.is_some();
     let counts = detail.counts.clone();
+    let job_for_reauth = detail.job.clone();
     backlog.push(ExecJobStreamEvent::JobSnapshot {
         job: detail.job.clone(),
         counts: detail.counts.clone(),
@@ -492,22 +578,60 @@ pub async fn stream_job(
         Ok::<Event, Infallible>(Event::default().data(json))
     }));
 
-    let live_stream = stream::unfold((rx, is_finished), |(mut rx, done)| async move {
-        if done {
-            return None;
-        }
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let finish = matches!(ev, ExecJobStreamEvent::JobFinished { .. });
-                    let json = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                    return Some((Ok::<Event, Infallible>(Event::default().data(json)), (rx, finish)));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+    let rev_rx = state.core.control_cache.revocation_tx.subscribe();
+    let mut reauth_tick = tokio::time::interval(Duration::from_secs(2));
+    reauth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    reauth_tick.tick().await;
+
+    let live_state = state.clone();
+    let claims = auth.claims.clone();
+    let uid = auth.user_id;
+
+    let live_stream = stream::unfold(
+        (rx, rev_rx, reauth_tick, is_finished, live_state, claims, job_for_reauth),
+        move |(mut rx, mut rev_rx, mut tick, done, st, claims, job_row)| async move {
+            if done {
+                return None;
             }
-        }
-    });
+            loop {
+                tokio::select! {
+                    biased;
+                    rev = rev_rx.recv() => {
+                        let relevant = match rev {
+                            Ok(meshharbor_core::control_cache::RevocationEvent::UserRevoked { user_id }) => user_id == uid,
+                            Ok(meshharbor_core::control_cache::RevocationEvent::NativeSessionRevoked { user_id, .. }) => user_id == uid,
+                            Ok(meshharbor_core::control_cache::RevocationEvent::TenantSecurityBumped { tenant_id }) => tenant_id == tid,
+                            Ok(_) => false,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
+                        };
+                        if relevant && !recheck_exec_stream_auth(&st, &claims, tid, uid, &job_row).await {
+                            return None;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if !recheck_exec_stream_auth(&st, &claims, tid, uid, &job_row).await {
+                            return None;
+                        }
+                    }
+                    ev_res = rx.recv() => {
+                        match ev_res {
+                            Ok(ev) => {
+                                let finish = matches!(ev, ExecJobStreamEvent::JobFinished { .. });
+                                let json = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                                return Some((
+                                    Ok::<Event, Infallible>(Event::default().data(json)),
+                                    (rx, rev_rx, tick, finish, st, claims, job_row),
+                                ));
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            }
+        },
+    );
 
     use futures::StreamExt as _;
     Ok(Sse::new(initial_stream.chain(live_stream)).keep_alive(
@@ -551,15 +675,16 @@ pub async fn cancel_job(
         .map_err(map_err)?;
 
     // Withdraw any unclaimed Windows SYSTEM pending row and push live RpcCancel
-    // for currently running attempts. Unstarted/offline attempts already carry
-    // durable `cancel_tombstone = TRUE` so delayed dispatch/claim resolves to
+    // for online agents (including attempts currently awaiting owner consent on
+    // the device!). Unstarted/offline attempts already carry durable
+    // `cancel_tombstone = TRUE` so delayed dispatch/claim resolves to
     // `cancelled_before_start` without ever spawning!
     for item in &cancelled {
         let req_id = item.attempt_id.to_string();
         let _ = state.exec_pending.cancel(&req_id, tid).await;
-        if item.was_started {
+        if state.rc_hub.is_agent_online(item.agent_id) {
             let _ = state.rc_hub.cancel_exec(item.agent_id, tid, req_id);
-        } else if !state.rc_hub.is_agent_online(item.agent_id) {
+        } else if !item.was_started {
             // Settle already-offline unstarted attempt directly via unified gate
             // so `cancelled_before_start` is immediately visible while tombstone stays true.
             let _ = state
@@ -618,7 +743,6 @@ pub async fn rerun_job(
         .get_job_detail(tid, jid)
         .await
         .map_err(map_err)?;
-    let mut agents_by_id = BTreeMap::new();
     let mut dispatch_channels = BTreeMap::new();
     for aid in &existing.job.frozen_target_agent_ids {
         if let Ok(agent) = state.agents.find_live_in_tenant(tid, *aid).await {
@@ -628,7 +752,6 @@ pub async fn rerun_job(
                 ExecDispatchChannel::OnlineRpc
             };
             dispatch_channels.insert(*aid, channel);
-            agents_by_id.insert(*aid, agent);
         }
     }
 
@@ -659,56 +782,11 @@ pub async fn rerun_job(
         .map(ObjectId::to_hex)
         .collect();
 
-    let caller_display = state
-        .users
-        .find_by_id(auth.user_id)
-        .await
-        .map(|u| u.display_name)
-        .unwrap_or_else(|_| auth.user_id.to_hex());
-
-    let attempts_with_os: Vec<_> = prepared
-        .new_attempts
-        .iter()
-        .filter_map(|att| {
-            agents_by_id
-                .get(&att.agent_id)
-                .map(|a| (att.clone(), a.os))
-        })
-        .collect();
-
-    let transport = Arc::new(FleetHubTransport {
-        state: state.clone(),
-        tenant_id: tid,
-        caller_user_id: auth.user_id,
-        caller_display,
-        agents_by_id,
-    });
-    let dao = (*state.exec_jobs).clone();
-    let audit_dao = Some(meshharbor_services::dao::exec_audit::ExecAuditDao::new(
-        &state.core.db,
-    ));
-    let cipher = (*state.exec_secret_cipher).clone();
-    let broker = Some(Arc::clone(&state.exec_job_broker));
-    let parallelism = prepared.detail.job.parallelism.max(1) as usize;
-    let fail_fast = prepared.detail.job.fail_fast;
-    let caller_uid = Some(auth.user_id);
-
-    tokio::spawn(async move {
-        execute_attempts_with_transport(
-            dao,
-            audit_dao,
-            cipher,
-            broker,
-            transport,
-            tid,
-            jid,
-            attempts_with_os,
-            parallelism,
-            fail_fast,
-            caller_uid,
-        )
-        .await;
-    });
+    // Wake the recoverable transactional outbox worker to claim and dispatch the
+    // newly persisted rerun attempts from PostgreSQL (`P1 #7`).
+    if !new_attempt_ids.is_empty() {
+        state.exec_outbox_notify.notify_one();
+    }
 
     Ok(Json(RerunExecJobResponse {
         detail: prepared.detail,

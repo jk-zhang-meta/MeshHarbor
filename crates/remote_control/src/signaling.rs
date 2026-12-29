@@ -2768,6 +2768,32 @@ pub enum ClientMsg {
     SshDirectoryEnvelope {
         envelope: serde_json::Value,
     },
+
+    /// Agent -> Control Plane live browser session relay frame (`SessionStreamFrame` bytes, base64).
+    #[serde(rename = "rc:ssh.session_stream_frame")]
+    SshSessionStreamFrame {
+        stream_id: String,
+        payload_b64: String,
+    },
+
+    /// Agent -> Control Plane notice that a live browser session relay ended.
+    #[serde(rename = "rc:ssh.session_stream_closed")]
+    SshSessionStreamClosed {
+        stream_id: String,
+        reason: String,
+    },
+
+    /// Agent -> Control Plane correlated reply to [`ServerMsg::SshRecordingSearchRequest`].
+    #[serde(rename = "rc:ssh.recording_search_resp")]
+    SshRecordingSearchResponse {
+        request_id: String,
+        hits: Vec<serde_json::Value>,
+        scanned_decompressed_bytes: u64,
+        elapsed_ms: u64,
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// FR-52 P4 — carried in `rc:request` when the session is an EXTERNAL one:
@@ -2927,6 +2953,9 @@ impl ClientMsg {
             ClientMsg::PublicIngressDial { .. } => "rc:ingress.dial",
             ClientMsg::VpnCommandResult { .. } => "rc:vpn.command_result",
             ClientMsg::SshDirectoryEnvelope { .. } => "rc:ssh.directory_envelope",
+            ClientMsg::SshSessionStreamFrame { .. } => "rc:ssh.session_stream_frame",
+            ClientMsg::SshSessionStreamClosed { .. } => "rc:ssh.session_stream_closed",
+            ClientMsg::SshRecordingSearchResponse { .. } => "rc:ssh.recording_search_resp",
         }
     }
 
@@ -3038,7 +3067,10 @@ impl ClientMsg {
             | ClientMsg::PublicIngressTelemetry { .. }
             | ClientMsg::PublicIngressDial { .. }
             | ClientMsg::VpnCommandResult { .. }
-            | ClientMsg::SshDirectoryEnvelope { .. } => Owner::Network,
+            | ClientMsg::SshDirectoryEnvelope { .. }
+            | ClientMsg::SshSessionStreamFrame { .. }
+            | ClientMsg::SshSessionStreamClosed { .. }
+            | ClientMsg::SshRecordingSearchResponse { .. } => Owner::Network,
         }
     }
 }
@@ -3146,6 +3178,9 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:ingress.dial", Owner::Network),
     ("rc:vpn.command_result", Owner::Network),
     ("rc:ssh.directory_envelope", Owner::Network),
+    ("rc:ssh.session_stream_frame", Owner::Network),
+    ("rc:ssh.session_stream_closed", Owner::Network),
+    ("rc:ssh.recording_search_resp", Owner::Network),
 ];
 
 #[cfg(test)]
@@ -5324,6 +5359,43 @@ pub enum ServerMsg {
     #[serde(rename = "rc:ssh.directory_resync")]
     SshDirectoryResync {
         publisher_epoch: u64,
+    },
+
+    /// Control Plane -> Agent request to open a live bidirectional browser stream
+    /// bound to an authorized `ssh-pty-host` session.
+    #[serde(rename = "rc:ssh.session_stream_open")]
+    SshSessionStreamOpen {
+        stream_id: String,
+        session_id: String,
+        mode: String,
+        principal_id: String,
+        initial_credits: u32,
+    },
+
+    /// Control Plane -> Agent live browser session relay frame (`SessionStreamFrame` bytes, base64).
+    #[serde(rename = "rc:ssh.session_stream_frame")]
+    SshSessionStreamFrame {
+        stream_id: String,
+        payload_b64: String,
+    },
+
+    /// Control Plane -> Agent notice tearing down a live browser session relay.
+    #[serde(rename = "rc:ssh.session_stream_close")]
+    SshSessionStreamClose {
+        stream_id: String,
+        reason: String,
+    },
+
+    /// Control Plane -> Agent bounded Tier-2 local recording content search RPC.
+    #[serde(rename = "rc:ssh.recording_search_req")]
+    SshRecordingSearchRequest {
+        request_id: String,
+        query: String,
+        case_sensitive: bool,
+        session_ids: Vec<String>,
+        max_decompressed_bytes: u64,
+        max_cpu_wall_ms: u64,
+        max_hits: u32,
     },
 }
 

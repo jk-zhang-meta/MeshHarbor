@@ -164,3 +164,23 @@ CREATE TABLE IF NOT EXISTS ssh_alert_dedup (
 
 CREATE INDEX IF NOT EXISTS idx_ssh_alert_dedup_tenant_created
     ON ssh_alert_dedup (tenant_id, created_at DESC);
+
+-- Durable alert intent outbox persisted transactionally with DirectoryEnvelope application
+-- so failed alert writes are never lost or permanently suppressed.
+CREATE TABLE IF NOT EXISTS ssh_alert_outbox (
+    agent_id TEXT NOT NULL,
+    host_incarnation UUID NOT NULL,
+    source_event_id UUID NOT NULL,
+    tenant_id TEXT NOT NULL,
+    session_id UUID NOT NULL,
+    owner_principal_id TEXT NOT NULL,
+    command_text TEXT,
+    exit_code INTEGER,
+    duration_ms BIGINT NOT NULL DEFAULT 0,
+    is_session_exit BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (agent_id, host_incarnation, source_event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ssh_alert_outbox_created
+    ON ssh_alert_outbox (created_at ASC);

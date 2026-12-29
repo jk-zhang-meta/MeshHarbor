@@ -1335,19 +1335,36 @@ impl ExecServiceJournal {
         }
     }
 
-    /// Transition `Claimed` -> `Running` right before spawning the child.
-    /// Fail-closed: returns `Err` if durable journal persistence fails so the
-    /// caller refuses to spawn!
+    /// Strict conditional `Claimed -> Running` transition right before spawning
+    /// the child (`P1 #5`).
+    ///
+    /// - NEVER overwrites a `CancelledTombstone` (or any non-`Claimed` state)!
+    ///   If cancellation raced between claim and process start, returns
+    ///   `Err("cancelled_before_start")` so the caller reports
+    ///   `ExecOutcome::cancelled_before_start()` without ever spawning!
+    /// - Fail-closed: returns `Err` if durable journal persistence fails.
     pub fn mark_running(&self, request_id: &str, ran_as: &str) -> Result<(), String> {
         let now = journal_now_ms();
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let prev_entries = state.entries.clone();
-        if let Some(entry) = state.entries.get_mut(request_id) {
-            entry.state = JournalEntryState::Running;
-            entry.ran_as = Some(ran_as.to_string());
-            entry.updated_at_ms = now;
-        } else {
-            return Err(format!("attempt {request_id:?} missing from journal"));
+        match state.entries.get_mut(request_id) {
+            Some(entry) if entry.state == JournalEntryState::Claimed => {
+                entry.state = JournalEntryState::Running;
+                entry.ran_as = Some(ran_as.to_string());
+                entry.updated_at_ms = now;
+            }
+            Some(entry) if entry.state == JournalEntryState::CancelledTombstone => {
+                return Err("cancelled_before_start".into());
+            }
+            Some(entry) => {
+                return Err(format!(
+                    "attempt {request_id:?} cannot transition from {:?} to Running",
+                    entry.state
+                ));
+            }
+            None => {
+                return Err(format!("attempt {request_id:?} missing from journal"));
+            }
         }
         if let Err(err) = self.persist_locked(&state) {
             state.entries = prev_entries;
@@ -2035,10 +2052,7 @@ mod svc {
     }
 
     fn failed(error: &str) -> crate::exec::ExecOutcome {
-        crate::exec::ExecOutcome {
-            error: Some(error.to_string()),
-            ..Default::default()
-        }
+        crate::exec::ExecOutcome::failed(error)
     }
 
     /// `total` bounds each request. A claim's is shorter than the worker's
@@ -2114,6 +2128,15 @@ mod svc {
         crate::exec::register_secret(&anchor.service_token);
         let request_id = claimed.request_id.clone();
         if let Err(err) = journal.mark_running(&request_id, ran_as) {
+            if err == "cancelled_before_start" {
+                info!(
+                    %request_id,
+                    "exec-service: cancel tombstone prevented spawn at Claimed->Running gate"
+                );
+                let cancel_out = crate::exec::ExecOutcome::cancelled_before_start();
+                post_result(&anchor, &request_id, &cancel_out, None).await;
+                return;
+            }
             // Fail-closed: NEVER spawn if journal transition fails to persist!
             error!(
                 %request_id,
@@ -3626,6 +3649,46 @@ mod tests {
         assert_eq!(
             reopened.begin_attempt(&att_cancel, base + 6_000, base + 60_000, base + 7_000),
             JournalBeginDecision::CancelledBeforeStart
+        );
+    }
+
+    /// P1 #5: Windows SYSTEM `mark_running` MUST be a strict conditional `Claimed -> Running`
+    /// transition that NEVER overwrites a `CancelledTombstone` recorded between claim and spawn!
+    #[test]
+    fn mark_running_never_overwrites_cancelled_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sys-cancel-race.json");
+        let journal = ExecServiceJournal::open(Some(path));
+        let now = journal_now_ms();
+        let req_id = uuid::Uuid::new_v4().to_string();
+
+        // 1. Service claims the attempt (`Claimed`).
+        assert_eq!(
+            journal.begin_attempt(&req_id, now, now + 60_000, now),
+            JournalBeginDecision::Proceed
+        );
+        assert_eq!(journal.get(&req_id).unwrap().state, JournalEntryState::Claimed);
+
+        // 2. Cancellation arrives BEFORE process registration -> writes `CancelledTombstone`.
+        journal
+            .record_cancel_tombstone(&req_id, now, now + 10)
+            .expect("record cancel tombstone over Claimed");
+        assert_eq!(
+            journal.get(&req_id).unwrap().state,
+            JournalEntryState::CancelledTombstone
+        );
+
+        // 3. Conditional `mark_running` MUST fail closed and MUST NOT overwrite `CancelledTombstone`!
+        let err = journal
+            .mark_running(&req_id, "system")
+            .expect_err("mark_running must refuse cancelled attempt");
+        assert!(
+            err.contains("cancelled_before_start"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            journal.get(&req_id).unwrap().state,
+            JournalEntryState::CancelledTombstone
         );
     }
 

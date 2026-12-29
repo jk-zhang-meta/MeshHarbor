@@ -362,6 +362,9 @@ arboard = { workspace = true, optional = true, features = ["image-data"] }
 # wire format is PNG; arboard speaks raw RGBA). Pure Rust, small,
 # already in the lockfile transitively.
 png = { version = "0.18", optional = true }
+# Multi-format raster image decoding (PNG, JPEG, WebP, GIF, BMP) for
+# universal clipboard sync (`P2 #10`), strictly pure-Rust with dimension caps.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"], optional = true }
 
 # Used by the media pump to wrap encoded NALUs in webrtc Sample.data.
 bytes = "1"
@@ -669,7 +672,7 @@ enigo-input = ["dep:enigo", "dep:x11rb"]
 # enabling it here is a no-op on other platforms.
 # FR-97 P3e-3a adds `dep:x11rb` (Linux-only, already in the lockfile): the
 # change gate for an X11 clipboard is XFixes' selection-owner events.
-clipboard = ["dep:arboard", "dep:png", "dep:clipboard-win", "dep:x11rb"]
+clipboard = ["dep:arboard", "dep:png", "dep:image", "dep:clipboard-win", "dep:x11rb"]
 # Enables the Windows viewer-indicator overlay — topmost layered
 # click-through window drawn on the controlled host to signal "someone
 # is watching". Excluded from screen capture via SetWindowDisplayAffinity

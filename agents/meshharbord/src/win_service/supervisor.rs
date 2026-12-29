@@ -1976,7 +1976,42 @@ pub unsafe fn spawn_in_session_captured(
     cwd: Option<&Path>,
     with_stdin: bool,
 ) -> Result<CapturedChild> {
+    unsafe {
+        spawn_in_session_captured_with_env(
+            token,
+            cmdline,
+            cwd,
+            with_stdin,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+}
+
+/// Variant of [`spawn_in_session_captured`] that merges validated extra
+/// environment bindings onto the console user's token environment block before
+/// calling `CreateProcessAsUserW` (`P2 #4`).
+///
+/// # Safety
+/// Same safety preconditions as [`spawn_in_session_captured`].
+pub unsafe fn spawn_in_session_captured_with_env(
+    token: HANDLE,
+    cmdline: &str,
+    cwd: Option<&Path>,
+    with_stdin: bool,
+    extra_env: &std::collections::BTreeMap<String, String>,
+) -> Result<CapturedChild> {
     let env = EnvBlock::for_token(token).context("CreateEnvironmentBlock")?;
+    let merged_env_buf: Option<Vec<u16>> = if extra_env.is_empty() {
+        None
+    } else {
+        // SAFETY: `env.raw` was produced by `CreateEnvironmentBlock`.
+        let base_entries = unsafe { env_entries(env.raw as *const u16) };
+        Some(merge_unicode_env_block(base_entries, extra_env))
+    };
+    let env_ptr: *mut c_void = match merged_env_buf.as_ref() {
+        Some(buf) => buf.as_ptr() as *mut c_void,
+        None => env.raw,
+    };
 
     // Inheritable by default — each read end is explicitly de-inherited below.
     let mut sa: SECURITY_ATTRIBUTES = unsafe { std::mem::zeroed() };
@@ -2047,7 +2082,7 @@ pub unsafe fn spawn_in_session_captured(
             std::ptr::null_mut(),
             TRUE, // inherit handles — required for the pipes to reach the child
             CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-            env.raw,
+            env_ptr,
             cwd_ptr,
             &startup.si.StartupInfo,
             &mut pi,
@@ -2613,6 +2648,40 @@ impl Drop for InheritOnly {
         // SAFETY: initialised in `new` before `self` existed; deleted once.
         unsafe { DeleteProcThreadAttributeList(self.si.lpAttributeList) };
     }
+}
+
+/// Merge validated `extra_env` overrides (case-insensitive per Windows rules,
+/// rejecting empty/NUL/`=` keys and NUL values) onto a UTF-16 environment entry
+/// list and serialize into the double-NUL-terminated block `CreateProcessAsUserW`
+/// requires under `CREATE_UNICODE_ENVIRONMENT`.
+fn merge_unicode_env_block(
+    mut entries: Vec<Vec<u16>>,
+    extra_env: &std::collections::BTreeMap<String, String>,
+) -> Vec<u16> {
+    for (k, v) in extra_env {
+        if k.is_empty() || k.contains('\0') || k.contains('=') || v.contains('\0') {
+            continue;
+        }
+        let pair: Vec<u16> = format!("{k}={v}").encode_utf16().collect();
+        let key_upper = env_key(&pair);
+        if let Some(slot) = entries.iter_mut().find(|e| env_key(e) == key_upper) {
+            *slot = pair;
+        } else {
+            entries.push(pair);
+        }
+    }
+    // Windows requires sorted Unicode environment blocks.
+    entries.sort_by_key(|e| env_key(e));
+    let mut block = Vec::new();
+    for entry in entries {
+        block.extend_from_slice(&entry);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
 }
 
 /// The entries of an environment block (`NAME=value`, each NUL-terminated, the

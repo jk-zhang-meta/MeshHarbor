@@ -153,6 +153,8 @@ pub struct FleetState {
     pub exec_secret_cipher: Arc<ExecSecretCipher>,
     /// Live broadcast broker for `/tenant/{tenant_id}/exec/jobs/{job_id}/stream` SSE.
     pub exec_job_broker: Arc<exec_jobs::ExecJobBroker>,
+    /// Wakeup signal for the recoverable transactional exec outbox worker (`P1 #7`).
+    pub exec_outbox_notify: Arc<tokio::sync::Notify>,
     /// FR-52 — cross-org access decisions: who opened a device to
     /// outsiders, and every refusal. The server's own record, never the
     /// session's.
@@ -620,6 +622,7 @@ impl Module for FleetState {
                 },
             )),
             exec_job_broker: Arc::new(exec_jobs::ExecJobBroker::new()),
+            exec_outbox_notify: Arc::new(tokio::sync::Notify::new()),
             external_rc_audit: Arc::new(ExternalRcAuditDao::new(db)),
             config_audit: Arc::new(ConfigAuditDao::new(db)),
             keep_busy_events: Arc::new(KeepBusyEventDao::new(db)),
@@ -752,6 +755,8 @@ impl Module for FleetState {
         nudge::register_bus_handler(&state);
         // FR-139 — GPU lease expiry sweep, offline alerts, and 1h/1d rollups.
         state.gpu.spawn_background_tasks(state.clone());
+        // Transactional fleet exec outbox recovery worker + periodic expired-secret zeroizer (`P1 #7`, `P2 #6`).
+        exec_jobs::spawn_exec_outbox_worker(state.clone());
         Ok(state)
     }
 

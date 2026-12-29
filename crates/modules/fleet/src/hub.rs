@@ -598,6 +598,16 @@ pub struct ConnectedController {
 }
 
 /// Deregisters an exec waiter on every exit path from
+/// Correlated reply returned by an agent for `rc:ssh.recording_search_req`.
+#[derive(Debug, Clone)]
+pub struct SshRecordingSearchReply {
+    pub hits: Vec<serde_json::Value>,
+    pub scanned_decompressed_bytes: u64,
+    pub elapsed_ms: u64,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
 /// [`Hub::exec_on_agent`] — an early `send_to_agent` error or an expired
 /// deadline must not leave a slot behind that a later request id could be
 /// delivered into.
@@ -791,6 +801,10 @@ pub struct HubInner {
     /// Durable SSH — callers parked on a `rc:ssh.mgmt_resp` Web UI session
     /// management reply, keyed by `request_id`. Same-pod only.
     ssh_mgmt_waiters: DashMap<String, (ObjectId, oneshot::Sender<serde_json::Value>)>,
+
+    /// Durable SSH — callers parked on a `rc:ssh.recording_search_resp` Tier-2
+    /// bounded recording search reply, keyed by `request_id`.
+    ssh_recording_search_waiters: DashMap<String, (ObjectId, oneshot::Sender<SshRecordingSearchReply>)>,
 
     /// MeshHarbor 8.0.0 — callers parked on a `rc:vpn.command_result` reply
     /// from the device's revisioned `DeviceVPNService`, keyed by `request_id`.
@@ -1080,6 +1094,7 @@ impl Hub {
                 vpn_probe_waiters: DashMap::new(),
                 vpn_local_api_waiters: DashMap::new(),
                 ssh_mgmt_waiters: DashMap::new(),
+                ssh_recording_search_waiters: DashMap::new(),
                 vpn_command_waiters: DashMap::new(),
                 vpn_sync_tx: std::sync::OnceLock::new(),
                 session_slots: std::sync::OnceLock::new(),
@@ -2274,6 +2289,16 @@ impl Hub {
             .collect();
         for req_id in dead_ssh_mgmt {
             let _ = self.inner.ssh_mgmt_waiters.remove(&req_id);
+        }
+
+        let dead_ssh_search: Vec<String> = self
+            .inner
+            .ssh_recording_search_waiters
+            .iter()
+            .filter_map(|e| (e.value().0 == agent_id).then(|| e.key().clone()))
+            .collect();
+        for req_id in dead_ssh_search {
+            let _ = self.inner.ssh_recording_search_waiters.remove(&req_id);
         }
 
         let dead_vpn_cmds: Vec<String> = self
@@ -6037,6 +6062,82 @@ impl Hub {
     pub fn deliver_ssh_mgmt_response(&self, request_id: &str, payload: serde_json::Value) -> bool {
         match self.inner.ssh_mgmt_waiters.remove(request_id) {
             Some((_, (_, tx))) => tx.send(payload).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Dispatch a bounded Tier-2 local recording search RPC (`rc:ssh.recording_search_req` ->
+    /// `rc:ssh.recording_search_resp`) to an online agent in `tenant_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ssh_recording_search_on_agent(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        query: String,
+        case_sensitive: bool,
+        session_ids: Vec<String>,
+        max_decompressed_bytes: u64,
+        max_cpu_wall_ms: u64,
+        max_hits: u32,
+        timeout: std::time::Duration,
+    ) -> Result<SshRecordingSearchReply> {
+        {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            if entry.tenant_id != tenant_id {
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+        }
+        let request_id = ObjectId::new().to_hex();
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .ssh_recording_search_waiters
+            .insert(request_id.clone(), (agent_id, tx));
+        struct UnparkSearch<'a>(&'a Hub, String);
+        impl Drop for UnparkSearch<'_> {
+            fn drop(&mut self) {
+                self.0.inner.ssh_recording_search_waiters.remove(&self.1);
+            }
+        }
+        let _unpark = UnparkSearch(self, request_id.clone());
+        self.send_to_agent(
+            agent_id,
+            ServerMsg::SshRecordingSearchRequest {
+                request_id,
+                query,
+                case_sensitive,
+                session_ids,
+                max_decompressed_bytes,
+                max_cpu_wall_ms,
+                max_hits,
+            },
+        )?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err(Error::AgentOffline(agent_id.to_hex())),
+            Err(_) => Err(Error::ExecTimeout(agent_id.to_hex())),
+        }
+    }
+
+    /// Deliver an authenticated `rc:ssh.recording_search_resp` from `agent_id` to its
+    /// parked caller, strictly verifying the sender `agent_id` matches the target.
+    pub fn deliver_ssh_recording_search_response(
+        &self,
+        agent_id: ObjectId,
+        request_id: &str,
+        reply: SshRecordingSearchReply,
+    ) -> bool {
+        let removed = self
+            .inner
+            .ssh_recording_search_waiters
+            .remove_if(request_id, |_, (expected_agent, _)| {
+                *expected_agent == agent_id
+            });
+        match removed {
+            Some((_, (_, tx))) => tx.send(reply).is_ok(),
             None => false,
         }
     }

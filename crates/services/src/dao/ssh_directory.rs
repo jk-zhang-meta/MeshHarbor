@@ -1146,6 +1146,7 @@ impl SshDirectoryDao {
         needed_bytes: i64,
         now_ms: u64,
         allow_shed_history: bool,
+        protected_session_id: Option<Uuid>,
     ) -> Result<bool, SshDirectoryError> {
         let _ = Self::prune_expired_dedup_in_tx(tx, usage, now_ms).await?;
 
@@ -1159,16 +1160,19 @@ impl SshDirectoryDao {
             return Ok(true);
         }
 
-        // Step 1: Inline-reclaim oldest unpinned exited/lost sessions atomically.
+        // Step 1: Inline-reclaim oldest unpinned exited/lost sessions atomically,
+        // NEVER reclaiming `protected_session_id` (the session currently being mutated!).
         while !fits(usage) {
             let candidate: Option<Uuid> = sqlx::query_scalar(
                 "SELECT session_id \
                  FROM ssh_sessions \
                  WHERE tenant_id = $1 AND NOT pinned AND process_state IN ('exited', 'lost') \
+                   AND ($2::UUID IS NULL OR session_id <> $2) \
                  ORDER BY last_activity_at ASC, session_id ASC \
                  LIMIT 1",
             )
             .bind(usage.tenant_id)
+            .bind(protected_session_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(map_pg_err)?;
@@ -1252,16 +1256,18 @@ impl SshDirectoryDao {
             usage.accounted_bytes = usage.accounted_bytes.saturating_sub(freed).max(0);
         }
 
-        // 2c. ssh_recording_manifests.tail_excerpt (oldest-first)
+        // 2c. ssh_recording_manifests.tail_excerpt (oldest-first, protecting target session manifest)
         while usage.accounted_bytes.saturating_add(needed_bytes) > self.quota.max_bytes_per_tenant {
             let row = sqlx::query(
                 "SELECT session_id, octet_length(tail_excerpt)::BIGINT AS tail_len \
                  FROM ssh_recording_manifests \
                  WHERE tenant_id = $1 AND octet_length(tail_excerpt) > 0 \
+                   AND ($2::UUID IS NULL OR session_id <> $2) \
                  ORDER BY updated_at ASC, session_id ASC \
                  LIMIT 1",
             )
             .bind(usage.tenant_id)
+            .bind(protected_session_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(map_pg_err)?;
@@ -1306,6 +1312,7 @@ impl SshDirectoryDao {
                 self.quota.minimal_live_stub_bytes,
                 now_ms,
                 true,
+                None,
             )
             .await?;
 
@@ -1783,6 +1790,32 @@ impl SshDirectoryDao {
             }
         };
 
+        // Persist alert intent atomically inside the exact same PG transaction
+        // as envelope application so transient alert delivery failures can never
+        // lose an alert or silently swallow it (`P2 #13`).
+        for cand in &alert_candidates {
+            sqlx::query(
+                "INSERT INTO ssh_alert_outbox \
+                 (agent_id, host_incarnation, source_event_id, tenant_id, session_id, \
+                  owner_principal_id, command_text, exit_code, duration_ms, is_session_exit) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                 ON CONFLICT (agent_id, host_incarnation, source_event_id) DO NOTHING",
+            )
+            .bind(cand.agent_id)
+            .bind(cand.host_incarnation)
+            .bind(cand.source_event_id)
+            .bind(cand.tenant_id)
+            .bind(cand.session_id)
+            .bind(&cand.owner_principal_id)
+            .bind(cand.command_text.as_deref())
+            .bind(cand.exit_code)
+            .bind(i64::try_from(cand.duration_ms).unwrap_or(i64::MAX))
+            .bind(cand.is_session_exit)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        }
+
         Self::flush_tenant_usage(&mut tx, &usage).await?;
         let capacity_released =
             usage.has_stub_headroom(&self.quota) && (!had_headroom_before || usage.metadata_quota_degraded);
@@ -1849,8 +1882,8 @@ impl SshDirectoryDao {
             let old_caps: String = row.try_get("persistence_caps_json").map_err(map_pg_err)?;
 
             // Preserve user-edited Control Plane name/tags if agent didn't supply them.
-            let eff_name = if name.is_empty() { old_name.clone() } else { name };
-            let eff_tags = if tags_serialized.is_empty() {
+            let mut eff_name = if name.is_empty() { old_name.clone() } else { name };
+            let mut eff_tags = if tags_serialized.is_empty() {
                 old_tags.clone()
             } else {
                 tags_serialized
@@ -1878,22 +1911,26 @@ impl SshDirectoryDao {
             let byte_delta = target_bytes - old_bytes;
             if byte_delta > 0 {
                 let ok = self
-                    .ensure_headroom_in_tx(tx, usage, 0, byte_delta, now_ms, true)
+                    .ensure_headroom_in_tx(
+                        tx,
+                        usage,
+                        0,
+                        byte_delta,
+                        now_ms,
+                        true,
+                        Some(rec.session.session_id),
+                    )
                     .await?;
                 if !ok {
-                    // Tight byte cap: keep previous variable lengths so existing live row updates safely.
+                    // Tight byte cap: restore ALL previous variable fields (including name & tags!)
+                    // so existing live row updates safely without ever exceeding the byte cap.
+                    eff_name = old_name;
+                    eff_tags = old_tags;
                     eff_cwd = old_cwd;
                     eff_fg = old_fg;
                     eff_writer = old_writer;
                     eff_caps = old_caps;
-                    target_bytes = session_row_accounted_bytes(
-                        &eff_name,
-                        &eff_tags,
-                        &eff_cwd,
-                        &eff_fg,
-                        &eff_writer,
-                        &eff_caps,
-                    );
+                    target_bytes = old_bytes;
                 }
             }
 
@@ -1949,7 +1986,15 @@ impl SshDirectoryDao {
 
         // Brand-new session row: verify BOTH row headroom AND byte headroom.
         let ok = self
-            .ensure_headroom_in_tx(tx, usage, 1, new_bytes, now_ms, true)
+            .ensure_headroom_in_tx(
+                tx,
+                usage,
+                1,
+                new_bytes,
+                now_ms,
+                true,
+                Some(rec.session.session_id),
+            )
             .await?;
         if !ok {
             return Ok(false);
@@ -2053,7 +2098,15 @@ impl SshDirectoryDao {
         let delta_bytes = new_var - old_var;
         if delta_bytes > 0 {
             let ok = self
-                .ensure_headroom_in_tx(tx, usage, 0, delta_bytes, now_ms, true)
+                .ensure_headroom_in_tx(
+                    tx,
+                    usage,
+                    0,
+                    delta_bytes,
+                    now_ms,
+                    true,
+                    Some(delta.session_id),
+                )
                 .await?;
             if !ok {
                 new_cwd = old_cwd;
@@ -2129,7 +2182,15 @@ impl SshDirectoryDao {
         let mut byte_delta = new_writer.len() as i64 - old_writer.len() as i64;
         if byte_delta > 0 {
             let ok = self
-                .ensure_headroom_in_tx(tx, usage, 0, byte_delta, now_ms, true)
+                .ensure_headroom_in_tx(
+                    tx,
+                    usage,
+                    0,
+                    byte_delta,
+                    now_ms,
+                    true,
+                    Some(session_id),
+                )
                 .await?;
             if !ok {
                 new_writer = old_writer;
@@ -2172,7 +2233,7 @@ impl SshDirectoryDao {
         let clamped = clamp_utf8_bytes(payload_json, MAX_EVENT_PAYLOAD_JSON_BYTES);
         let needed = event_row_accounted_bytes(&clamped);
         let ok = self
-            .ensure_headroom_in_tx(tx, usage, 0, needed, now_ms, false)
+            .ensure_headroom_in_tx(tx, usage, 0, needed, now_ms, false, Some(session_id))
             .await?;
         if !ok {
             return Ok(false);
@@ -2286,8 +2347,16 @@ impl SshDirectoryDao {
             let old_bytes = command_row_accounted_bytes(old_cmd.as_deref(), old_cwd.as_deref());
             let delta = new_bytes - old_bytes;
             let ok = if delta > 0 {
-                self.ensure_headroom_in_tx(tx, usage, 0, delta, now_ms, false)
-                    .await?
+                self.ensure_headroom_in_tx(
+                    tx,
+                    usage,
+                    0,
+                    delta,
+                    now_ms,
+                    false,
+                    Some(block.session_id),
+                )
+                .await?
             } else {
                 true
             };
@@ -2313,7 +2382,15 @@ impl SshDirectoryDao {
             }
         } else {
             let ok = self
-                .ensure_headroom_in_tx(tx, usage, 0, new_bytes, now_ms, false)
+                .ensure_headroom_in_tx(
+                    tx,
+                    usage,
+                    0,
+                    new_bytes,
+                    now_ms,
+                    false,
+                    Some(block.session_id),
+                )
                 .await?;
             if ok {
                 sqlx::query(
@@ -2460,12 +2537,51 @@ impl SshDirectoryDao {
             0
         };
 
-        let delta = new_bytes - old_bytes;
+        let mut delta = new_bytes - old_bytes;
         if delta > 0 {
             let ok = self
-                .ensure_headroom_in_tx(&mut tx, &mut usage, 0, delta, now_ms, true)
+                .ensure_headroom_in_tx(
+                    &mut tx,
+                    &mut usage,
+                    0,
+                    delta,
+                    now_ms,
+                    true,
+                    Some(input.session_id),
+                )
                 .await?;
             if !ok {
+                return Err(SshDirectoryError::SessionDirectoryQuotaExceeded {
+                    total_sessions: usage.total_sessions,
+                    max_sessions: self.quota.max_retained_sessions_per_tenant,
+                    accounted_bytes: usage.accounted_bytes,
+                    max_bytes: self.quota.max_bytes_per_tenant,
+                });
+            }
+            // Re-verify existing manifest size after reclamation so `delta` and
+            // `usage.accounted_bytes` can never drift even if the row changed.
+            let post_existing = sqlx::query(
+                "SELECT octet_length(tail_excerpt)::BIGINT AS tail_len, \
+                        octet_length(manifest_json)::BIGINT AS man_len \
+                 FROM ssh_recording_manifests \
+                 WHERE tenant_id = $1 AND session_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(input.session_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            let post_old_bytes = if let Some(row) = post_existing {
+                let t: i64 = row.try_get("tail_len").map_err(map_pg_err)?;
+                let m: i64 = row.try_get("man_len").map_err(map_pg_err)?;
+                FIXED_ROW_ALLOWANCE_BYTES + t + m
+            } else {
+                0
+            };
+            delta = new_bytes - post_old_bytes;
+            if delta > 0
+                && usage.accounted_bytes.saturating_add(delta) > self.quota.max_bytes_per_tenant
+            {
                 return Err(SshDirectoryError::SessionDirectoryQuotaExceeded {
                     total_sessions: usage.total_sessions,
                     max_sessions: self.quota.max_retained_sessions_per_tenant,
@@ -2588,7 +2704,15 @@ impl SshDirectoryDao {
         let bounded = clamp_utf8_bytes(response_json, MAX_DEDUP_RESPONSE_JSON_BYTES);
         let dedup_bytes = dedup_row_accounted_bytes(&bounded);
         let ok = self
-            .ensure_headroom_in_tx(tx, usage, 0, dedup_bytes, meta.now_ms, true)
+            .ensure_headroom_in_tx(
+                tx,
+                usage,
+                0,
+                dedup_bytes,
+                meta.now_ms,
+                true,
+                Some(meta.session_id),
+            )
             .await?;
         if !ok {
             return Err(SshDirectoryError::SessionDirectoryQuotaExceeded {
@@ -2687,7 +2811,15 @@ impl SshDirectoryDao {
         let delta = trimmed.len() as i64 - old_name.len() as i64;
         if delta > 0 {
             let ok = self
-                .ensure_headroom_in_tx(&mut tx, &mut usage, 0, delta, meta.now_ms, true)
+                .ensure_headroom_in_tx(
+                    &mut tx,
+                    &mut usage,
+                    0,
+                    delta,
+                    meta.now_ms,
+                    true,
+                    Some(meta.session_id),
+                )
                 .await?;
             if !ok {
                 return Err(SshDirectoryError::SessionDirectoryQuotaExceeded {
@@ -2793,7 +2925,15 @@ impl SshDirectoryDao {
         let delta = serialized.len() as i64 - old_tags.len() as i64;
         if delta > 0 {
             let ok = self
-                .ensure_headroom_in_tx(&mut tx, &mut usage, 0, delta, meta.now_ms, true)
+                .ensure_headroom_in_tx(
+                    &mut tx,
+                    &mut usage,
+                    0,
+                    delta,
+                    meta.now_ms,
+                    true,
+                    Some(meta.session_id),
+                )
                 .await?;
             if !ok {
                 return Err(SshDirectoryError::SessionDirectoryQuotaExceeded {
@@ -2984,6 +3124,7 @@ impl SshDirectoryDao {
                     self.quota.minimal_live_stub_bytes,
                     meta.now_ms,
                     false,
+                    None,
                 )
                 .await?;
             capacity_released = usage.has_stub_headroom(&self.quota);
@@ -3687,6 +3828,65 @@ impl SshDirectoryDao {
         .await
         .map_err(map_pg_err)?;
         Ok(claimed.is_some())
+    }
+
+    /// List pending alert intents persisted transactionally with envelope application
+    /// so background recovery can retry failed deliveries without losing alerts.
+    pub async fn list_pending_alert_outbox(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<SshAlertCandidate>, SshDirectoryError> {
+        let rows = sqlx::query(
+            "SELECT agent_id, host_incarnation, source_event_id, tenant_id, session_id, \
+                    owner_principal_id, command_text, exit_code, duration_ms, is_session_exit \
+             FROM ssh_alert_outbox \
+             ORDER BY created_at ASC \
+             LIMIT $1",
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(SshAlertCandidate {
+                tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+                agent_id: row.try_get("agent_id").map_err(map_pg_err)?,
+                session_id: row.try_get("session_id").map_err(map_pg_err)?,
+                host_incarnation: row.try_get("host_incarnation").map_err(map_pg_err)?,
+                source_event_id: row.try_get("source_event_id").map_err(map_pg_err)?,
+                owner_principal_id: row.try_get("owner_principal_id").map_err(map_pg_err)?,
+                command_text: row.try_get("command_text").map_err(map_pg_err)?,
+                exit_code: row.try_get("exit_code").map_err(map_pg_err)?,
+                duration_ms: row
+                    .try_get::<i64, _>("duration_ms")
+                    .map_err(map_pg_err)?
+                    .max(0) as u64,
+                is_session_exit: row.try_get("is_session_exit").map_err(map_pg_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Delete a settled alert intent from `ssh_alert_outbox`.
+    pub async fn delete_alert_outbox_entry(
+        &self,
+        agent_id: ObjectId,
+        host_incarnation: Uuid,
+        source_event_id: Uuid,
+    ) -> Result<(), SshDirectoryError> {
+        sqlx::query(
+            "DELETE FROM ssh_alert_outbox \
+             WHERE agent_id = $1 AND host_incarnation = $2 AND source_event_id = $3",
+        )
+        .bind(agent_id)
+        .bind(host_incarnation)
+        .bind(source_event_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(())
     }
 }
 

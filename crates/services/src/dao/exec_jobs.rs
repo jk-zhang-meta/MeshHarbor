@@ -1822,7 +1822,19 @@ impl ExecJobsDao {
         // `refresh_job_finished_tx` and never miss setting `finished_at`.
         Self::lock_job_tx(&mut tx, input.tenant_id, job_id).await?;
 
-        let derived_status = derive_run_status(input.process_outcome, input.exit_code);
+        // Never persist a terminal attempt with `process_outcome = 'pending'`
+        // (which `derive_run_status` would map to `running` alongside `finished_at`!).
+        let effective_outcome = match input.process_outcome {
+            ExecProcessOutcome::Pending => {
+                if input.exit_code.is_some() {
+                    ExecProcessOutcome::Exited
+                } else {
+                    ExecProcessOutcome::Unknown
+                }
+            }
+            other => other,
+        };
+        let derived_status = derive_run_status(effective_outcome, input.exit_code);
 
         // Conditional guard: a delayed result from an older attempt can NEVER
         // overwrite a newer rerun attempt!
@@ -1855,7 +1867,7 @@ impl ExecJobsDao {
         )
         .bind(input.tenant_id)
         .bind(input.attempt_id)
-        .bind(input.process_outcome.as_str())
+        .bind(effective_outcome.as_str())
         .bind(input.exit_code)
         .bind(input.containment_status.as_str())
         .bind(input.output_drain_status.as_str())
@@ -2305,6 +2317,264 @@ impl ExecJobsDao {
             new_attempts,
             skipped_unconfirmed_agent_ids: skipped_unconfirmed_ids,
         })
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Transactional Outbox Recovery & Conservative Interrupted Reconciliation
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Atomically claim a bounded batch of persisted `queued` attempts from the
+    /// transactional outbox (`FOR UPDATE SKIP LOCKED`), marking their runs
+    /// `dispatching` so concurrent workers never double-claim the same attempt.
+    pub async fn claim_pending_outbox_attempts(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(ExecJobRow, ExecJobRunRow, ExecJobAttemptRow)>, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+
+        let picked = sqlx::query(
+            "SELECT r.run_id, r.job_id, r.tenant_id, a.attempt_id \
+             FROM exec_job_runs r \
+             JOIN exec_job_attempts a ON a.attempt_id = r.active_attempt_id \
+             WHERE r.status = 'queued' \
+               AND a.finished_at IS NULL \
+             ORDER BY a.created_at ASC, a.attempt_id ASC \
+             LIMIT $1 \
+             FOR UPDATE OF r, a SKIP LOCKED",
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut claimed = Vec::with_capacity(picked.len());
+        for row in picked {
+            let run_id: Uuid = row.try_get("run_id").map_err(map_pg_err)?;
+            let job_id: Uuid = row.try_get("job_id").map_err(map_pg_err)?;
+            let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+            let attempt_id: Uuid = row.try_get("attempt_id").map_err(map_pg_err)?;
+
+            let updated_run_pg = sqlx::query(
+                "UPDATE exec_job_runs \
+                 SET status = 'dispatching', updated_at = $3 \
+                 WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $4 AND status = 'queued' \
+                 RETURNING *",
+            )
+            .bind(tenant_id)
+            .bind(run_id)
+            .bind(now)
+            .bind(attempt_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            let Some(run_pg) = updated_run_pg else {
+                continue;
+            };
+
+            let job_pg = sqlx::query(
+                "SELECT * FROM exec_jobs WHERE tenant_id = $1 AND job_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(job_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            let attempt_pg = sqlx::query(
+                "SELECT * FROM exec_job_attempts WHERE tenant_id = $1 AND attempt_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(attempt_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            claimed.push((
+                row_to_job(&job_pg)?,
+                row_to_run(&run_pg)?,
+                row_to_attempt(&attempt_pg)?,
+            ));
+        }
+
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(claimed)
+    }
+
+    /// Conservatively reconcile interrupted or stalled attempts across restarts:
+    /// - Stale `dispatching` runs with `started_at IS NULL`:
+    ///   - if `cancel_tombstone` -> `cancelled_before_start`;
+    ///   - else if `redelivery_expires_at <= now` -> explicit `unknown` (`unconfirmed`);
+    ///   - else -> return to `queued` for idempotent worker pickup.
+    /// - Stale `running` / `cancel_requested` runs past `started_at + timeout_secs + grace`
+    ///   (or interrupted `dispatching` with `started_at IS NOT NULL`):
+    ///   - NEVER blindly auto-replayed! Settled conservatively to explicit `unknown`
+    ///     (`ExecContainmentStatus::Unconfirmed`) and secret envelopes zeroized.
+    pub async fn reconcile_interrupted_attempts(
+        &self,
+        dispatch_stale_before: DateTime<Utc>,
+        running_grace_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, u64), ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let rows = sqlx::query(
+            "SELECT r.run_id, r.job_id, r.tenant_id, r.status, r.updated_at, \
+                    a.attempt_id, a.started_at, a.cancel_tombstone, a.redelivery_expires_at, \
+                    j.timeout_secs \
+             FROM exec_job_runs r \
+             JOIN exec_job_attempts a ON a.attempt_id = r.active_attempt_id \
+             JOIN exec_jobs j ON j.job_id = r.job_id \
+             WHERE a.finished_at IS NULL \
+               AND r.status IN ('dispatching', 'running', 'cancel_requested') \
+             FOR UPDATE OF r, a SKIP LOCKED",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut requeued = 0u64;
+        let mut settled_terminal = 0u64;
+        let mut touched_jobs: Vec<(ObjectId, Uuid)> = Vec::new();
+
+        for row in rows {
+            let run_id: Uuid = row.try_get("run_id").map_err(map_pg_err)?;
+            let job_id: Uuid = row.try_get("job_id").map_err(map_pg_err)?;
+            let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+            let status_raw: String = row.try_get("status").map_err(map_pg_err)?;
+            let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_pg_err)?;
+            let attempt_id: Uuid = row.try_get("attempt_id").map_err(map_pg_err)?;
+            let started_at: Option<DateTime<Utc>> = row.try_get("started_at").map_err(map_pg_err)?;
+            let cancel_tombstone: bool = row.try_get("cancel_tombstone").map_err(map_pg_err)?;
+            let redelivery_expires_at: DateTime<Utc> =
+                row.try_get("redelivery_expires_at").map_err(map_pg_err)?;
+            let timeout_secs: i32 = row.try_get("timeout_secs").map_err(map_pg_err)?;
+
+            if status_raw == "dispatching" && started_at.is_none() {
+                if updated_at > dispatch_stale_before {
+                    continue;
+                }
+                if cancel_tombstone {
+                    sqlx::query(
+                        "UPDATE exec_job_attempts \
+                         SET process_outcome = 'cancelled_before_start', \
+                             containment_status = 'confirmed_clean', \
+                             output_drain_status = 'complete', \
+                             finished_at = COALESCE(finished_at, $3) \
+                         WHERE tenant_id = $1 AND attempt_id = $2",
+                    )
+                    .bind(tenant_id)
+                    .bind(attempt_id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+                    sqlx::query(
+                        "UPDATE exec_job_runs \
+                         SET status = 'cancelled', updated_at = $3 \
+                         WHERE run_id = $1 AND active_attempt_id = $2",
+                    )
+                    .bind(run_id)
+                    .bind(attempt_id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+                    Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
+                    touched_jobs.push((tenant_id, job_id));
+                    settled_terminal += 1;
+                } else if redelivery_expires_at <= now {
+                    sqlx::query(
+                        "UPDATE exec_job_attempts \
+                         SET process_outcome = 'unknown', \
+                             containment_status = 'unconfirmed', \
+                             output_drain_status = 'pending', \
+                             finished_at = COALESCE(finished_at, $3) \
+                         WHERE tenant_id = $1 AND attempt_id = $2",
+                    )
+                    .bind(tenant_id)
+                    .bind(attempt_id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+                    sqlx::query(
+                        "UPDATE exec_job_runs \
+                         SET status = 'unknown', updated_at = $3 \
+                         WHERE run_id = $1 AND active_attempt_id = $2",
+                    )
+                    .bind(run_id)
+                    .bind(attempt_id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+                    Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
+                    touched_jobs.push((tenant_id, job_id));
+                    settled_terminal += 1;
+                } else {
+                    sqlx::query(
+                        "UPDATE exec_job_runs \
+                         SET status = 'queued', updated_at = $3 \
+                         WHERE run_id = $1 AND active_attempt_id = $2 AND status = 'dispatching'",
+                    )
+                    .bind(run_id)
+                    .bind(attempt_id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+                    requeued += 1;
+                }
+            } else {
+                // Already started (`running`, `cancel_requested`, or `dispatching` with `started_at`).
+                // NEVER blindly auto-replay! Once past execution deadline + grace, settle conservatively
+                // to explicit `unknown` + `unconfirmed` (Invariant I11).
+                let anchor_ts = started_at.unwrap_or(updated_at);
+                let deadline = anchor_ts
+                    + Duration::seconds(i64::from(timeout_secs.max(1)) + running_grace_secs.max(0));
+                if now < deadline {
+                    continue;
+                }
+                sqlx::query(
+                    "UPDATE exec_job_attempts \
+                     SET process_outcome = 'unknown', \
+                         containment_status = 'unconfirmed', \
+                         output_drain_status = 'pending', \
+                         finished_at = COALESCE(finished_at, $3) \
+                     WHERE tenant_id = $1 AND attempt_id = $2",
+                )
+                .bind(tenant_id)
+                .bind(attempt_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+                sqlx::query(
+                    "UPDATE exec_job_runs \
+                     SET status = 'unknown', updated_at = $3 \
+                     WHERE run_id = $1 AND active_attempt_id = $2",
+                )
+                .bind(run_id)
+                .bind(attempt_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+                Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
+                touched_jobs.push((tenant_id, job_id));
+                settled_terminal += 1;
+            }
+        }
+
+        touched_jobs.sort();
+        touched_jobs.dedup();
+        for (tid, jid) in touched_jobs {
+            let _ = Self::refresh_job_finished_tx(&mut tx, tid, jid, now).await?;
+        }
+
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok((requeued, settled_terminal))
     }
 
     // ────────────────────────────────────────────────────────────────────────

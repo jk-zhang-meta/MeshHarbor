@@ -112,8 +112,127 @@ pub trait NodeRecordingSearchClient: Send + Sync {
     ) -> Result<NodeSearchResponse, NodeSearchError>;
 }
 
-/// Default no-op client used when direct mesh Tier 2 fanout is not attached to a test/route
-/// (reports online status from a provided list or marks nodes offline cleanly).
+/// Production Tier-2 recording search client dispatching bounded recording-search
+/// RPCs (`rc:ssh.recording_search_req` -> `rc:ssh.recording_search_resp`) to
+/// online agents over the live `fleet::Hub` agent WebSocket transport while
+/// preserving truthful partial-coverage reporting for offline/timed-out nodes (`P1 #12`).
+pub struct HubNodeRecordingSearchClient {
+    rc_hub: Arc<meshharbor_mod_fleet::hub::Hub>,
+    tenant_id: ObjectId,
+    per_node_timeout: Duration,
+}
+
+impl HubNodeRecordingSearchClient {
+    pub fn new(rc_hub: Arc<meshharbor_mod_fleet::hub::Hub>, tenant_id: ObjectId) -> Self {
+        Self {
+            rc_hub,
+            tenant_id,
+            per_node_timeout: Duration::from_millis(DEFAULT_PER_NODE_SEARCH_TIMEOUT_MS),
+        }
+    }
+
+    pub fn with_timeout(
+        rc_hub: Arc<meshharbor_mod_fleet::hub::Hub>,
+        tenant_id: ObjectId,
+        per_node_timeout: Duration,
+    ) -> Self {
+        Self {
+            rc_hub,
+            tenant_id,
+            per_node_timeout,
+        }
+    }
+}
+
+#[async_trait]
+impl NodeRecordingSearchClient for HubNodeRecordingSearchClient {
+    async fn is_node_online(&self, agent_id: ObjectId) -> bool {
+        self.rc_hub.is_agent_online(agent_id)
+    }
+
+    async fn search_node_recordings(
+        &self,
+        agent_id: ObjectId,
+        request: &NodeSearchRequest,
+    ) -> Result<NodeSearchResponse, NodeSearchError> {
+        let session_ids: Vec<String> = request.session_ids.iter().map(Uuid::to_string).collect();
+        let reply = self
+            .rc_hub
+            .ssh_recording_search_on_agent(
+                agent_id,
+                self.tenant_id,
+                request.query.clone(),
+                request.case_sensitive,
+                session_ids,
+                request.max_decompressed_bytes,
+                request.max_cpu_wall_ms,
+                u32::try_from(request.max_hits).unwrap_or(50),
+                self.per_node_timeout,
+            )
+            .await
+            .map_err(|err| match err {
+                meshharbor_remote_control::error::Error::AgentOffline(_) => {
+                    NodeSearchError::Offline
+                }
+                meshharbor_remote_control::error::Error::ExecTimeout(_) => {
+                    NodeSearchError::TimedOut
+                }
+                other => NodeSearchError::Failed(other.to_string()),
+            })?;
+
+        if let Some(err) = reply.error {
+            return Err(NodeSearchError::Failed(err));
+        }
+
+        let mut hits = Vec::with_capacity(reply.hits.len());
+        for raw in reply.hits {
+            let Some(session_id) = raw
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            // Only accept hits for sessions the caller was actually authorized to search!
+            if !request.session_ids.is_empty() && !request.session_ids.contains(&session_id) {
+                continue;
+            }
+            let frame_seq = raw
+                .get("frame_seq")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let raw_offset = raw
+                .get("raw_offset")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let ts_ms = raw.get("ts_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let snippet = raw
+                .get("snippet")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            hits.push(NodeSearchHit {
+                // Force authoritative `agent_id` from the authenticated hub target.
+                agent_id,
+                session_id,
+                frame_seq,
+                raw_offset,
+                ts_ms,
+                snippet,
+            });
+        }
+
+        Ok(NodeSearchResponse {
+            hits,
+            scanned_decompressed_bytes: reply.scanned_decompressed_bytes,
+            elapsed_ms: reply.elapsed_ms,
+            truncated: reply.truncated,
+        })
+    }
+}
+
+/// Default no-op client used only in offline unit tests (production routes use
+/// [`HubNodeRecordingSearchClient`]).
 pub struct OfflineOnlyNodeSearchClient;
 
 #[async_trait]
@@ -399,5 +518,119 @@ mod tests {
         assert!(total <= bounds.max_total_response_bytes);
         assert!(!hits.is_empty());
         assert!(cov.truncated.contains(&all_nodes[0]));
+    }
+
+    /// P1 #12: `HubNodeRecordingSearchClient` dispatches real `ServerMsg::SshRecordingSearchRequest`
+    /// over `Hub` to online agents, enforces authorized `session_ids` + authoritative `agent_id`,
+    /// and truthfully reports offline and timed-out nodes.
+    #[tokio::test]
+    async fn hub_node_recording_search_client_dispatches_online_and_reports_offline_and_timeout() {
+        use meshharbor_mod_fleet::hub::{Hub, SshRecordingSearchReply};
+        use meshharbor_remote_control::audit::AuditSink;
+        use meshharbor_remote_control::models::OsKind;
+        use meshharbor_remote_control::signaling::ServerMsg;
+
+        let (audit, _audit_rx) = AuditSink::channel_for_tests();
+        let hub = Arc::new(Hub::new(audit, None));
+        let tid = ObjectId::new();
+        let owner = ObjectId::new();
+        let online_agent = ObjectId::new();
+        let slow_agent = ObjectId::new();
+        let offline_agent = ObjectId::new();
+        let allowed_sid = Uuid::new_v4();
+        let unauthorized_sid = Uuid::new_v4();
+
+        let (_tx1, _cancel1, mut rx1) =
+            hub.register_agent(online_agent, tid, owner, OsKind::Linux, 4, true, true);
+        let (_tx2, _cancel2, mut rx2) =
+            hub.register_agent(slow_agent, tid, owner, OsKind::Linux, 4, true, true);
+
+        let hub_resp = Arc::clone(&hub);
+        let responder = tokio::spawn(async move {
+            while let Some(msg) = rx1.recv().await {
+                if let ServerMsg::SshRecordingSearchRequest {
+                    request_id,
+                    query,
+                    ..
+                } = msg
+                {
+                    assert_eq!(query, "needle");
+                    // Attempt to spoof a wrong agent_id and smuggle an unauthorized session_id!
+                    let hits = vec![
+                        serde_json::json!({
+                            "agent_id": ObjectId::new(),
+                            "session_id": allowed_sid,
+                            "frame_seq": 7,
+                            "raw_offset": 256,
+                            "ts_ms": 99_000,
+                            "snippet": "found needle in allowed session"
+                        }),
+                        serde_json::json!({
+                            "agent_id": online_agent,
+                            "session_id": unauthorized_sid,
+                            "frame_seq": 8,
+                            "raw_offset": 512,
+                            "ts_ms": 99_500,
+                            "snippet": "smuggled unauthorized session hit"
+                        }),
+                    ];
+                    let delivered = hub_resp.deliver_ssh_recording_search_response(
+                        online_agent,
+                        &request_id,
+                        SshRecordingSearchReply {
+                            hits,
+                            scanned_decompressed_bytes: 4096,
+                            elapsed_ms: 4,
+                            truncated: false,
+                            error: None,
+                        },
+                    );
+                    assert!(delivered);
+                    break;
+                }
+            }
+        });
+
+        let client = HubNodeRecordingSearchClient::with_timeout(
+            Arc::clone(&hub),
+            tid,
+            Duration::from_millis(80),
+        );
+        assert!(client.is_node_online(online_agent).await);
+        assert!(client.is_node_online(slow_agent).await);
+        assert!(!client.is_node_online(offline_agent).await);
+
+        let req = NodeSearchRequest {
+            query: "needle".into(),
+            case_sensitive: false,
+            session_ids: vec![allowed_sid],
+            max_decompressed_bytes: 1_000_000,
+            max_cpu_wall_ms: 500,
+            max_hits: 10,
+        };
+
+        // 1. Online node succeeds, forces authoritative `online_agent`, and drops unauthorized session hit!
+        let resp = client
+            .search_node_recordings(online_agent, &req)
+            .await
+            .expect("online node search succeeds");
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.hits[0].agent_id, online_agent);
+        assert_eq!(resp.hits[0].session_id, allowed_sid);
+        assert_eq!(resp.scanned_decompressed_bytes, 4096);
+
+        // 2. Offline node reports Offline truthfully.
+        assert!(matches!(
+            client.search_node_recordings(offline_agent, &req).await,
+            Err(NodeSearchError::Offline)
+        ));
+
+        // 3. Stalled online node times out cleanly without leaking waiter!
+        assert!(matches!(
+            client.search_node_recordings(slow_agent, &req).await,
+            Err(NodeSearchError::TimedOut)
+        ));
+        let _ = rx2.try_recv();
+        responder.await.unwrap();
     }
 }

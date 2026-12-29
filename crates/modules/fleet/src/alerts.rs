@@ -2360,6 +2360,10 @@ pub fn format_ssh_completion_summary(
 
 /// Deduplicated long-task (`>= 60s`) & non-zero exit alert emitter keyed strictly on
 /// `(agent_id, host_incarnation, source_event_id)` and suppressing reconciliation replays.
+///
+/// Atomically persists the `ssh_alert_dedup` claim, `unified_alert_events` row, and
+/// `ssh_alert_outbox` clearance inside ONE PostgreSQL transaction so a failed event
+/// insertion can NEVER commit a dedup claim that permanently suppresses the alert.
 pub async fn record_ssh_completion_alert(
     db: &meshharbor_db::Database,
     notifications: Option<&meshharbor_services::dao::notification::NotificationDao>,
@@ -2372,25 +2376,18 @@ pub async fn record_ssh_completion_alert(
     let Some(kind) =
         evaluate_ssh_completion_trigger(&input.notify_policy, input.duration_ms, input.exit_code)
     else {
+        let dir_dao = meshharbor_services::dao::ssh_directory::SshDirectoryDao::new(db);
+        let _ = dir_dao
+            .delete_alert_outbox_entry(
+                input.agent_id,
+                input.host_incarnation,
+                input.source_event_id,
+            )
+            .await;
         return Ok(SshAlertDispatchOutcome::BelowThreshold);
     };
 
     ensure_tables(db.pool()).await?;
-
-    let dir_dao = meshharbor_services::dao::ssh_directory::SshDirectoryDao::new(db);
-    let claimed = dir_dao
-        .try_claim_alert_dedup(
-            input.tenant_id,
-            input.agent_id,
-            input.host_incarnation,
-            input.source_event_id,
-            input.session_id,
-        )
-        .await
-        .map_err(|e| ApiError::Internal(format!("ssh alert dedup error: {e}")))?;
-    if !claimed {
-        return Ok(SshAlertDispatchOutcome::Deduplicated);
-    }
 
     let event_id = ObjectId::new().to_hex();
     let rule_id = format!("ssh_session:{}", input.session_id);
@@ -2412,6 +2409,38 @@ pub async fn record_ssh_completion_alert(
     };
     let now = now_ms_truncated();
 
+    let mut tx = db.pool().begin().await.map_err(map_pg_err)?;
+
+    let claimed: Option<uuid::Uuid> = sqlx::query_scalar(
+        "INSERT INTO ssh_alert_dedup \
+         (agent_id, host_incarnation, source_event_id, tenant_id, session_id) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (agent_id, host_incarnation, source_event_id) DO NOTHING \
+         RETURNING source_event_id",
+    )
+    .bind(input.agent_id)
+    .bind(input.host_incarnation)
+    .bind(input.source_event_id)
+    .bind(input.tenant_id)
+    .bind(input.session_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_pg_err)?;
+
+    if claimed.is_none() {
+        let _ = sqlx::query(
+            "DELETE FROM ssh_alert_outbox \
+             WHERE agent_id = $1 AND host_incarnation = $2 AND source_event_id = $3",
+        )
+        .bind(input.agent_id)
+        .bind(input.host_incarnation)
+        .bind(input.source_event_id)
+        .execute(&mut *tx)
+        .await;
+        tx.commit().await.map_err(map_pg_err)?;
+        return Ok(SshAlertDispatchOutcome::Deduplicated);
+    }
+
     sqlx::query(
         "INSERT INTO unified_alert_events
          (id, rule_id, tenant_id, owner_user_id, agent_id, device_name, kind, severity,
@@ -2430,9 +2459,21 @@ pub async fn record_ssh_completion_alert(
     .bind((input.duration_ms as f64) / 1_000.0)
     .bind(threshold_secs)
     .bind(now)
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await
     .map_err(map_pg_err)?;
+
+    let _ = sqlx::query(
+        "DELETE FROM ssh_alert_outbox \
+         WHERE agent_id = $1 AND host_incarnation = $2 AND source_event_id = $3",
+    )
+    .bind(input.agent_id)
+    .bind(input.host_incarnation)
+    .bind(input.source_event_id)
+    .execute(&mut *tx)
+    .await;
+
+    tx.commit().await.map_err(map_pg_err)?;
 
     if let Some(notif_dao) = notifications {
         let title = match kind {

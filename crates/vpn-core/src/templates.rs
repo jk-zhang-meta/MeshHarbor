@@ -648,10 +648,13 @@ fn match_region_segment(segment: &str, allow_ambiguous_iso2: bool) -> Option<&'s
                 Some("🇬🇧 英国")
             }
             // FRA is Frankfurt Airport (Germany), NEVER France!
-            // NUE / Nuremberg / Nuernberg / Netcup are Germany (DE).
+            // NUE / Nuremberg / Nuernberg are Germany (DE).
+            // Note: bare provider name `Netcup` is intentionally NOT matched here so
+            // `Netcup(US)` resolves to `🇺🇸 美国` instead of being overridden by Germany!
             "de" | "deu" | "germany" | "german" | "deutschland" | "fra" | "frankfurt"
-            | "berlin" | "ber" | "munich" | "muc" | "nue" | "nuremberg" | "nuernberg"
-            | "netcup" => Some("🇩🇪 德国"),
+            | "berlin" | "ber" | "munich" | "muc" | "nue" | "nuremberg" | "nuernberg" => {
+                Some("🇩🇪 德国")
+            }
             "fr" | "france" | "french" | "paris" | "par" | "cdg" | "marseille" | "mrs" => {
                 Some("🇫🇷 法国")
             }
@@ -714,12 +717,17 @@ pub fn infer_region_group_from_name(name: &str) -> Option<&'static str> {
     if let Some(region) = match_region_segment(prefix, false) {
         return Some(region);
     }
-    // Priority 2: parenthesized IATA/ISO tag (e.g. `Isvoro(HK)`, `RuVDS(FRA)`, `Hyonix(SYD)`).
+    // Priority 2: parenthesized IATA/ISO tag (e.g. `Isvoro(HK)`, `RuVDS(FRA)`, `Hyonix(SYD)`, `Netcup(US)`).
     if let Some(inner) = paren {
         let is_short_code = inner.len() <= 4 && inner.chars().all(|c| c.is_ascii_alphanumeric());
         if let Some(region) = match_region_segment(inner, is_short_code) {
             return Some(region);
         }
+    }
+    // Priority 3: bare provider default ONLY when no parenthesized location cue is present
+    // (so `Netcup(US)` or `Netcup(VIE)` is NEVER misclassified as Germany).
+    if paren.is_none() && ascii_tokens(prefix).iter().any(|t| t == "netcup") {
+        return Some("🇩🇪 德国");
     }
     None
 }
@@ -2365,5 +2373,14 @@ mod tests {
             resolve_exit_region_group("Netcup(NUE)", "", None),
             "🇩🇪 德国"
         );
+        // Explicit non-DE location cues MUST override provider name (`Netcup(US)` -> US, never DE).
+        assert_eq!(infer_region_group_from_name("Netcup(US)"), Some("🇺🇸 美国"));
+        assert_eq!(
+            resolve_exit_region_group("Netcup(US)", "", None),
+            "🇺🇸 美国"
+        );
+        assert_eq!(infer_region_group_from_name("Netcup(SG)"), Some("🇸🇬 新加坡"));
+        assert_eq!(infer_region_group_from_name("Netcup(TYO)"), Some("🇯🇵 日本"));
+        assert_eq!(infer_region_group_from_name("Netcup(VIE)"), None);
     }
 }
