@@ -578,9 +578,9 @@ fn validate_forwarded_target_agent_id(payload: &mut Value, op: &str) -> Result<(
 /// 3. NEVER substitutes a newer daemon `account_epoch` or `principal_id` when
 ///    the caller explicitly bound an older daemon identity.
 /// 4. When targeting a remote agent (different from local daemon's `agent_id`),
-///    acquires and binds a signed-in-account SSH grant (`prepare` -> Control Plane
-///    `POST /api/tenant/{tid}/agent/{aid}/ssh` -> `bind`) and attaches
-///    `grant_prepare_id`, `grant_id`, and `grant_expires_at_ms` before dispatch.
+///    acquires and explicitly binds a signed-in-account SSH grant (`prepare` -> Control Plane
+///    `POST /api/tenant/{tid}/agent/{aid}/ssh` -> `bind`) and strips inline `grant_prepare_id`
+///    fields before dispatch so the daemon binds the consumed preparation strictly once.
 /// 5. Forwards target `agent_id` faithfully and surfaces remote daemon errors verbatim.
 #[allow(clippy::too_many_arguments)]
 async fn execute_fenced_local_session_mutation_with_grant<
@@ -727,14 +727,15 @@ where
         if !effective_principal_id.is_empty() {
             obj.insert("principal_id".to_string(), json!(effective_principal_id));
         }
-        if let Some((tid, bound)) = bound_grant {
+        if let Some((tid, _bound)) = bound_grant {
             obj.insert("tenant_id".to_string(), json!(tid));
-            obj.insert("grant_prepare_id".to_string(), json!(bound.prepare_id));
-            obj.insert("grant_id".to_string(), json!(bound.grant_id));
-            obj.insert(
-                "grant_expires_at_ms".to_string(),
-                json!(bound.expires_at_ms),
-            );
+            // Explicit `/api/local/session/remote-grant/bind` already consumed `prepare_id`
+            // and stored the bound grant in the daemon's `(account_epoch, target_agent_id,
+            // principal_id)` cache. Strip inline preparation fields so the open/control
+            // handler never attempts a duplicate bind against the consumed `prepare_id`.
+            obj.remove("grant_prepare_id");
+            obj.remove("grant_id");
+            obj.remove("grant_expires_at_ms");
         }
     }
 
@@ -1653,9 +1654,18 @@ mod tests {
             let sent = dispatched_body.lock().unwrap().clone().unwrap();
             assert_eq!(sent["agent_id"], remote_agent);
             assert_eq!(sent["tenant_id"], tenant_id);
-            assert_eq!(sent["grant_prepare_id"], "prep-abc-123");
-            assert_eq!(sent["grant_id"], "grant-signed-in-99");
-            assert_eq!(sent["grant_expires_at_ms"], future_exp_ms);
+            assert!(
+                sent.get("grant_prepare_id").is_none(),
+                "already-consumed grant_prepare_id MUST NOT be re-sent after explicit /bind"
+            );
+            assert!(
+                sent.get("grant_id").is_none(),
+                "inline grant_id MUST NOT trigger re-bind after explicit /bind"
+            );
+            assert!(
+                sent.get("grant_expires_at_ms").is_none(),
+                "inline grant_expires_at_ms MUST NOT be re-sent after explicit /bind"
+            );
         }
 
         // Local target (target_agent_id == local_agent_id) MUST bypass remote grant flow!

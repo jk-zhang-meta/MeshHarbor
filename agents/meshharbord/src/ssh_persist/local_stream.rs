@@ -55,6 +55,16 @@ const MAX_REMOTE_SESSION_GRANTS: usize = 512;
 /// Maximum used grant nonces tracked for replay prevention per target hub.
 const MAX_USED_GRANT_NONCES: usize = 4_096;
 
+/// Anti-replay retention window for signed active-stream migration nonces past the 60s
+/// initial admission grant TTL (`Board A R7-A3`).
+const MIGRATION_GRANT_NONCE_TTL_MS: u64 = 3_600_000;
+
+/// Maximum concurrent active remote stream authorization records held per target hub (`Board A R7-A3`).
+const MAX_ACTIVE_REMOTE_STREAM_AUTHS: usize = 2_048;
+
+/// Maximum revoked grant IDs retained per target hub (`Board A R7-A3`).
+const MAX_REVOKED_GRANTS: usize = 4_096;
+
 /// Lifetime of an ephemeral Ed25519 keypair prepared by `POST /api/local/session/remote-grant/prepare`
 /// awaiting binding with a user-authenticated server grant (`Board A N4`).
 const PREPARED_OUTBOUND_GRANT_TTL_MS: u64 = 120_000;
@@ -194,6 +204,80 @@ pub struct RemoteSessionGrantProof {
     pub grant_nonce: String,
 }
 
+/// Target-side authorization record for an already-established remote QUIC session stream
+/// that passed full server-delivered `RemoteSessionGrant` verification at initial stream open
+/// (`Board A R7-A3`). Permits authenticated make-before-break carrier migration past the 60s
+/// initial admission grant TTL while remaining immediately revocable on grant, principal,
+/// tenant, overlay ACL, or session-exit teardown!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRemoteStreamAuth {
+    pub stream_id: Uuid,
+    pub session_id: Uuid,
+    pub tenant_id: meshharbor_id::ObjectId,
+    pub peer_agent_id: meshharbor_id::ObjectId,
+    pub grant_id: String,
+    pub principal_id: String,
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRemoteStreamAuthEntry {
+    auth: ActiveRemoteStreamAuth,
+    session_grant_id: Option<String>,
+    auth_rev_seq: u64,
+    active_holders: usize,
+}
+
+/// Stream-scoped authorized outbound grant captured when a remote proxied stream opens
+/// (`Board A R7-A3`). Fenced strictly to `expected_account_epoch` and owned solely by that
+/// live stream so automatic carrier migrations can sign migration proofs past the 60s initial
+/// admission cache TTL; dropped and zeroized immediately on stream close or account transition!
+#[derive(Clone)]
+pub struct StreamOwnedOutboundGrant {
+    expected_account_epoch: u64,
+    tenant_id: meshharbor_id::ObjectId,
+    local_agent_id: meshharbor_id::ObjectId,
+    grant_id: String,
+    pkcs8_der: Zeroizing<Vec<u8>>,
+}
+
+impl StreamOwnedOutboundGrant {
+    pub fn grant_id(&self) -> &str {
+        &self.grant_id
+    }
+
+    pub fn expected_account_epoch(&self) -> u64 {
+        self.expected_account_epoch
+    }
+
+    /// Sign a fresh anti-replay migration proof for `(stream_id, session_id)`, failing closed
+    /// immediately if `hub.account_epoch()` has advanced past `expected_account_epoch`!
+    pub fn sign_migration_proof(
+        &self,
+        hub: &LocalSessionStreamHub,
+        stream_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<RemoteSessionGrantProof, (&'static str, String)> {
+        if hub.account_epoch() != self.expected_account_epoch {
+            return Err((
+                "account_epoch_changed",
+                "account epoch changed before signing stream migration proof".to_string(),
+            ));
+        }
+        let nonce = Uuid::new_v4().simple().to_string();
+        sign_remote_stream_migration_proof(
+            self.pkcs8_der.as_slice(),
+            &self.grant_id,
+            self.local_agent_id,
+            self.tenant_id,
+            stream_id,
+            session_id,
+            &nonce,
+        )
+        .map_err(|e| ("remote_grant_signing_failed", e))
+    }
+}
+
 #[derive(Clone)]
 struct CachedOutboundSessionGrant {
     grant_id: String,
@@ -326,6 +410,105 @@ pub fn verify_remote_session_grant_signature(
         .map_err(|_| "Ed25519 remote session grant signature verification failed".to_string())
 }
 
+/// Build the domain-separated canonical signing transcript for active-stream carrier migration
+/// proofs (`Board A R7-A3`):
+/// `b"meshharbor-remote-stream-migration:" || len_prefixed(grant_id, peer_agent_id, tenant_id, stream_id, session_id, nonce)`.
+pub fn build_remote_stream_migration_transcript(
+    grant_id: &str,
+    peer_agent_id: meshharbor_id::ObjectId,
+    tenant_id: meshharbor_id::ObjectId,
+    stream_id: Uuid,
+    session_id: Uuid,
+    nonce: &str,
+) -> Vec<u8> {
+    let peer_hex = peer_agent_id.to_hex();
+    let tenant_hex = tenant_id.to_hex();
+    let stream_str = stream_id.to_string();
+    let session_str = session_id.to_string();
+    let fields: [&[u8]; 6] = [
+        grant_id.as_bytes(),
+        peer_hex.as_bytes(),
+        tenant_hex.as_bytes(),
+        stream_str.as_bytes(),
+        session_str.as_bytes(),
+        nonce.as_bytes(),
+    ];
+    let prefix = b"meshharbor-remote-stream-migration:";
+    let total_len = prefix.len() + fields.iter().map(|f| 4 + f.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(prefix);
+    for f in fields {
+        out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        out.extend_from_slice(f);
+    }
+    out
+}
+
+/// Sign a canonical active-stream migration proof with the stream-owned ephemeral Ed25519
+/// PKCS#8 private key (`Board A R7-A3`).
+pub fn sign_remote_stream_migration_proof(
+    pkcs8_der: &[u8],
+    grant_id: &str,
+    peer_agent_id: meshharbor_id::ObjectId,
+    tenant_id: meshharbor_id::ObjectId,
+    stream_id: Uuid,
+    session_id: Uuid,
+    nonce: &str,
+) -> Result<RemoteSessionGrantProof, String> {
+    let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8_der)
+        .map_err(|_| "invalid Ed25519 PKCS#8 keypair for stream migration".to_string())?;
+    let transcript = build_remote_stream_migration_transcript(
+        grant_id,
+        peer_agent_id,
+        tenant_id,
+        stream_id,
+        session_id,
+        nonce,
+    );
+    let sig = kp.sign(&transcript);
+    Ok(RemoteSessionGrantProof {
+        grant_id: grant_id.to_string(),
+        grant_sig_b64: base64::engine::general_purpose::STANDARD.encode(sig.as_ref()),
+        grant_nonce: nonce.to_string(),
+    })
+}
+
+/// Verify an Ed25519 active-stream migration proof signature against the `ActiveRemoteStreamAuth`'s
+/// server-delivered OpenSSH `ssh-ed25519` public key (`Board A R7-A3`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_remote_stream_migration_signature(
+    openssh_public_key: &str,
+    grant_sig_b64: &str,
+    grant_id: &str,
+    peer_agent_id: meshharbor_id::ObjectId,
+    tenant_id: meshharbor_id::ObjectId,
+    stream_id: Uuid,
+    session_id: Uuid,
+    nonce: &str,
+) -> Result<(), String> {
+    let raw_pub = crate::ssh_origin::parse_openssh_ed25519_public_key(openssh_public_key)?;
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(grant_sig_b64.trim())
+        .map_err(|e| format!("invalid base64 migration grant signature: {e}"))?;
+    if sig_bytes.len() != 64 {
+        return Err(format!(
+            "invalid Ed25519 migration signature length: expected 64, got {}",
+            sig_bytes.len()
+        ));
+    }
+    let transcript = build_remote_stream_migration_transcript(
+        grant_id,
+        peer_agent_id,
+        tenant_id,
+        stream_id,
+        session_id,
+        nonce,
+    );
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &raw_pub)
+        .verify(&transcript, &sig_bytes)
+        .map_err(|_| "Ed25519 remote stream migration signature verification failed".to_string())
+}
+
 struct SubscriberSlot {
     tx: mpsc::Sender<LocalStreamBackendEvent>,
     overflowed: Arc<AtomicBool>,
@@ -377,6 +560,18 @@ pub struct LocalSessionStreamHub {
     /// Server-verified account-level SSH grants delivered via `ServerMsg::SshGrant` keyed by
     /// `grant_id` (`Board A N4`). Strictly required for ALL inbound remote QUIC session RPCs!
     remote_session_grants: Mutex<HashMap<String, RemoteSessionGrant>>,
+    /// Active established remote QUIC streams authorized past the 60s initial admission TTL
+    /// solely for make-before-break migration of their own `(stream_id, session_id)`, keyed by
+    /// `stream_id` and purged immediately on grant/principal/tenant revocation or exit (`Board A R7-A3`).
+    active_remote_stream_auths: Mutex<HashMap<Uuid, ActiveRemoteStreamAuthEntry>>,
+    /// Monotonic revocation sequence eliminating wall-clock ties between revocation and admission (`Board A R7-A3`).
+    revocation_seq: AtomicU64,
+    /// Explicitly revoked `grant_id`s mapped to revocation sequence (`Board A R7-A3`).
+    revoked_grant_ids: Mutex<HashMap<String, u64>>,
+    /// Explicitly revoked `(tenant_id, principal_id)`s mapped to revocation sequence (`Board A R7-A3`).
+    revoked_principals: Mutex<HashMap<(meshharbor_id::ObjectId, String), u64>>,
+    /// Explicitly torn-down `tenant_id`s mapped to revocation sequence (`Board A R7-A3`).
+    revoked_tenants: Mutex<HashMap<meshharbor_id::ObjectId, u64>>,
     /// Replay-prevention table mapping `(grant_id, grant_nonce) -> expires_at_ms` (`Board A N4`).
     used_grant_nonces: Mutex<HashMap<(String, String), u64>>,
     /// Epoch-fenced ephemeral Ed25519 keypairs prepared via
@@ -424,6 +619,11 @@ impl LocalSessionStreamHub {
             remote_ssh_enabled: AtomicBool::new(true),
             authorized_remote_peers: Mutex::new(HashMap::new()),
             remote_session_grants: Mutex::new(HashMap::new()),
+            active_remote_stream_auths: Mutex::new(HashMap::new()),
+            revocation_seq: AtomicU64::new(0),
+            revoked_grant_ids: Mutex::new(HashMap::new()),
+            revoked_principals: Mutex::new(HashMap::new()),
+            revoked_tenants: Mutex::new(HashMap::new()),
             used_grant_nonces: Mutex::new(HashMap::new()),
             prepared_outbound_grants: Mutex::new(HashMap::new()),
             outbound_session_grants: Mutex::new(HashMap::new()),
@@ -582,17 +782,117 @@ impl LocalSessionStreamHub {
         );
     }
 
-    /// Revoke a single server-delivered `RemoteSessionGrant` by `grant_id` and broadcast
-    /// immediate teardown to any active remote QUIC stream using it (`Board A N4`, `R6-A2`).
+    /// Check whether an already-established remote QUIC stream still holds an unrevoked
+    /// authorization record (survives past the 60s initial admission TTL while failing closed
+    /// immediately on grant, principal, or tenant revocation — `Board A R7-A3`).
+    pub fn is_active_remote_stream_still_authorized(
+        &self,
+        stream_id: Uuid,
+        session_id: Uuid,
+        tenant_id: meshharbor_id::ObjectId,
+        principal_id: &str,
+        grant_id: &str,
+        session_grant_id: Option<&str>,
+    ) -> bool {
+        let gid = grant_id.trim();
+        let pid = principal_id.trim();
+        if gid.is_empty() || pid.is_empty() {
+            return false;
+        }
+        {
+            let rev_g = self
+                .revoked_grant_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if rev_g.contains_key(gid)
+                || session_grant_id
+                    .map(str::trim)
+                    .is_some_and(|sg| !sg.is_empty() && rev_g.contains_key(sg))
+            {
+                return false;
+            }
+        }
+        let active = self
+            .active_remote_stream_auths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = active.get(&stream_id) else {
+            return false;
+        };
+        if entry.auth.session_id != session_id
+            || entry.auth.tenant_id != tenant_id
+            || entry.auth.principal_id != pid
+            || !entry.auth.grant_id.eq_ignore_ascii_case(gid)
+        {
+            return false;
+        }
+        let rev_p = self
+            .revoked_principals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if rev_p
+            .get(&(tenant_id, pid.to_string()))
+            .is_some_and(|&seq| seq > entry.auth_rev_seq)
+        {
+            return false;
+        }
+        let rev_t = self
+            .revoked_tenants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if rev_t
+            .get(&tenant_id)
+            .is_some_and(|&seq| seq > entry.auth_rev_seq)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn record_revoked_grant_id(&self, grant_id: &str, rev_seq: u64) {
+        let gid = grant_id.trim();
+        if gid.is_empty() {
+            return;
+        }
+        let mut rev = self
+            .revoked_grant_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if rev.len() >= MAX_REVOKED_GRANTS
+            && let Some(oldest) = rev
+                .iter()
+                .min_by_key(|(_, seq)| **seq)
+                .map(|(k, _)| k.clone())
+        {
+            rev.remove(&oldest);
+        }
+        rev.insert(gid.to_string(), rev_seq);
+    }
+
+    /// Revoke a single server-delivered `RemoteSessionGrant` by `grant_id`, immediately purge
+    /// matching [`ActiveRemoteStreamAuth`] records, and broadcast teardown to every active
+    /// remote QUIC stream using it (`Board A N4`, `R6-A2`, `R7-A3`).
     pub fn revoke_remote_session_grant(&self, grant_id: &str) {
         let gid = grant_id.trim();
         if gid.is_empty() {
             return;
         }
+        let rev_seq = self.revocation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.record_revoked_grant_id(gid, rev_seq);
         self.remote_session_grants
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(gid);
+        self.active_remote_stream_auths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| {
+                !entry.auth.grant_id.eq_ignore_ascii_case(gid)
+                    && !entry
+                        .session_grant_id
+                        .as_deref()
+                        .is_some_and(|sg| sg.eq_ignore_ascii_case(gid))
+            });
         self.used_grant_nonces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -602,8 +902,9 @@ impl LocalSessionStreamHub {
         });
     }
 
-    /// Revoke all server-delivered `RemoteSessionGrant` records belonging to `(tenant_id, principal_id)`
-    /// and broadcast immediate teardown to all active remote QUIC streams for that principal (`Board A R6-A2`).
+    /// Revoke all server-delivered `RemoteSessionGrant` records belonging to `(tenant_id, principal_id)`,
+    /// immediately purge matching [`ActiveRemoteStreamAuth`] records, and broadcast teardown to all
+    /// active remote QUIC streams for that principal (`Board A R6-A2`, `R7-A3`).
     pub fn revoke_remote_session_grants_for_principal(
         &self,
         tenant_id: meshharbor_id::ObjectId,
@@ -613,6 +914,11 @@ impl LocalSessionStreamHub {
         if pid.is_empty() {
             return;
         }
+        let rev_seq = self.revocation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.revoked_principals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((tenant_id, pid.to_string()), rev_seq);
         let mut revoked_ids = Vec::new();
         {
             let mut grants = self
@@ -626,6 +932,22 @@ impl LocalSessionStreamHub {
                 }
                 !remove
             });
+        }
+        {
+            let mut active = self
+                .active_remote_stream_auths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, entry| {
+                let remove = entry.auth.tenant_id == tenant_id && entry.auth.principal_id == pid;
+                if remove {
+                    revoked_ids.push(entry.auth.grant_id.clone());
+                }
+                !remove
+            });
+        }
+        for gid in &revoked_ids {
+            self.record_revoked_grant_id(gid, rev_seq);
         }
         if !revoked_ids.is_empty() {
             let mut nonces = self
@@ -645,9 +967,15 @@ impl LocalSessionStreamHub {
     }
 
     /// Clear all server-delivered `RemoteSessionGrant` records for `tenant_id` (e.g. on
-    /// `drop_runtime_slot` or org-wide `ServerMsg::SshRevoke`) and broadcast immediate teardown
-    /// to every active remote QUIC stream in that tenant (`Board A N4`, `R6-A2`).
+    /// `drop_runtime_slot` or org-wide `ServerMsg::SshRevoke`), immediately purge every
+    /// [`ActiveRemoteStreamAuth`] in that tenant, and broadcast immediate teardown to every
+    /// active remote QUIC stream in that tenant (`Board A N4`, `R6-A2`, `R7-A3`).
     pub fn clear_remote_session_grants_for_tenant(&self, tenant_id: meshharbor_id::ObjectId) {
+        let rev_seq = self.revocation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.revoked_tenants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tenant_id, rev_seq);
         let mut revoked_ids = Vec::new();
         {
             let mut grants = self
@@ -661,6 +989,22 @@ impl LocalSessionStreamHub {
                 }
                 !remove
             });
+        }
+        {
+            let mut active = self
+                .active_remote_stream_auths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, entry| {
+                let remove = entry.auth.tenant_id == tenant_id;
+                if remove {
+                    revoked_ids.push(entry.auth.grant_id.clone());
+                }
+                !remove
+            });
+        }
+        for gid in &revoked_ids {
+            self.record_revoked_grant_id(gid, rev_seq);
         }
         if !revoked_ids.is_empty() {
             let mut nonces = self
@@ -974,6 +1318,108 @@ impl LocalSessionStreamHub {
         .map_err(|e| ("remote_grant_signing_failed", e))
     }
 
+    /// Acquire BOTH the initial `"stream"` admission proof AND a stream-owned
+    /// [`StreamOwnedOutboundGrant`] fenced to `expected_epoch` (`Board A R7-A3`).
+    ///
+    /// Strictly requires an unexpired bound grant in `outbound_session_grants` at initial
+    /// stream open. The returned [`StreamOwnedOutboundGrant`] is held ONLY for the lifetime
+    /// of that one live proxied stream so automatic carrier migration can sign migration
+    /// proofs past the 60s initial admission TTL, and is dropped immediately on stream close
+    /// or account epoch transition!
+    pub fn acquire_stream_outbound_grant_and_proof(
+        &self,
+        expected_epoch: u64,
+        principal_id: &str,
+        target_agent_id: &str,
+    ) -> Result<(RemoteSessionGrantProof, StreamOwnedOutboundGrant), (&'static str, String)> {
+        if self.account_epoch() != expected_epoch {
+            return Err((
+                "account_epoch_changed",
+                "account epoch changed before acquiring outbound stream grant".to_string(),
+            ));
+        }
+        let target = target_agent_id.trim();
+        let pid = principal_id.trim();
+        if target.is_empty() || pid.is_empty() {
+            return Err((
+                "remote_session_grant_required",
+                "signed-in account remote session grant is required before opening a remote stream"
+                    .to_string(),
+            ));
+        }
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let grant = {
+            let mut cache = self
+                .outbound_session_grants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.retain(|(ep, _, _), g| *ep == expected_epoch && g.expires_at_ms > now_ms + 2_000);
+            cache
+                .get(&(expected_epoch, target.to_string(), pid.to_string()))
+                .cloned()
+        };
+
+        let Some(grant) = grant else {
+            return Err((
+                "remote_session_grant_required",
+                format!(
+                    "no active signed-in-account remote session grant bound for target `{target}` (principal `{pid}`, epoch {expected_epoch}); prepare and bind a user-authenticated server SSH grant first"
+                ),
+            ));
+        };
+
+        let tenant_hex = self.local_tenant_id().ok_or_else(|| {
+            (
+                "remote_grant_unavailable",
+                "local tenant_id is unset".to_string(),
+            )
+        })?;
+        let local_agent_hex = self.local_agent_id().ok_or_else(|| {
+            (
+                "remote_grant_unavailable",
+                "local agent_id is unset".to_string(),
+            )
+        })?;
+        let tenant_oid = meshharbor_id::ObjectId::parse_str(&tenant_hex).map_err(|_| {
+            (
+                "remote_grant_unavailable",
+                "invalid local tenant_id".to_string(),
+            )
+        })?;
+        let local_agent_oid =
+            meshharbor_id::ObjectId::parse_str(&local_agent_hex).map_err(|_| {
+                (
+                    "remote_grant_unavailable",
+                    "invalid local agent_id".to_string(),
+                )
+            })?;
+
+        let nonce = Uuid::new_v4().simple().to_string();
+        let proof = sign_remote_session_grant_proof(
+            grant.pkcs8_der.as_slice(),
+            &grant.grant_id,
+            local_agent_oid,
+            tenant_oid,
+            "stream",
+            &nonce,
+        )
+        .map_err(|e| ("remote_grant_signing_failed", e))?;
+
+        let owned = StreamOwnedOutboundGrant {
+            expected_account_epoch: expected_epoch,
+            tenant_id: tenant_oid,
+            local_agent_id: local_agent_oid,
+            grant_id: grant.grant_id,
+            pkcs8_der: grant.pkcs8_der,
+        };
+        Ok((proof, owned))
+    }
+
     /// Strictly verify and authorize an inbound remote QUIC session caller against BOTH
     /// overlay peer authentication AND a server-delivered account-level [`RemoteSessionGrant`]
     /// (`Board A N4`).
@@ -1002,6 +1448,34 @@ impl LocalSessionStreamHub {
         grant_nonce: &str,
         now_ms: u64,
     ) -> Result<String, (&'static str, String)> {
+        self.verify_and_authorize_remote_session_grant_details(
+            local_tenant_id,
+            peer_tenant_id,
+            peer_agent_id,
+            action,
+            grant_id,
+            grant_sig_b64,
+            grant_nonce,
+            now_ms,
+        )
+        .map(|(principal, _, _)| principal)
+    }
+
+    /// Same strict verification as [`Self::verify_and_authorize_remote_session_grant`], also
+    /// returning `(verified_principal_id, grant_public_key, auth_rev_seq)` so freshly admitted
+    /// remote QUIC streams can register an [`ActiveRemoteStreamAuth`] record (`Board A R7-A3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_authorize_remote_session_grant_details(
+        &self,
+        local_tenant_id: meshharbor_id::ObjectId,
+        peer_tenant_id: meshharbor_id::ObjectId,
+        peer_agent_id: meshharbor_id::ObjectId,
+        action: &str,
+        grant_id: &str,
+        grant_sig_b64: &str,
+        grant_nonce: &str,
+        now_ms: u64,
+    ) -> Result<(String, String, u64), (&'static str, String)> {
         if !self.remote_ssh_enabled() {
             return Err((
                 "remote_ssh_disabled",
@@ -1063,11 +1537,12 @@ impl LocalSessionStreamHub {
             ));
         }
 
-        let grant = {
+        let (grant, auth_rev_seq) = {
             let mut grants = self
                 .remote_session_grants
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let seq = self.revocation_seq.load(Ordering::Acquire);
             let Some(found) = grants.get(gid).cloned() else {
                 return Err((
                     "remote_grant_not_found",
@@ -1081,7 +1556,7 @@ impl LocalSessionStreamHub {
                     format!("server-verified SSH grant `{gid}` has expired"),
                 ));
             }
-            found
+            (found, seq)
         };
 
         if grant.tenant_id != peer_tenant_id {
@@ -1148,7 +1623,356 @@ impl LocalSessionStreamHub {
             used.insert(nonce_key, grant.expires_at_ms);
         }
 
-        Ok(verified_principal.to_string())
+        Ok((
+            verified_principal.to_string(),
+            grant.public_key,
+            auth_rev_seq,
+        ))
+    }
+
+    /// Register an [`ActiveRemoteStreamAuth`] ONLY AFTER a fresh stream has passed full
+    /// server-delivered `RemoteSessionGrant` verification and session ownership checks (`Board A R7-A3`).
+    pub fn register_active_remote_stream_auth(
+        &self,
+        auth: ActiveRemoteStreamAuth,
+        session_grant_id: Option<String>,
+        auth_rev_seq: u64,
+    ) -> Result<(), (&'static str, String)> {
+        let gid = auth.grant_id.trim();
+        let pid = auth.principal_id.trim();
+        if gid.is_empty() || pid.is_empty() {
+            return Err((
+                "remote_grant_invalid",
+                "active stream auth requires non-empty grant_id and principal_id".to_string(),
+            ));
+        }
+        {
+            let rev_g = self
+                .revoked_grant_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if rev_g.contains_key(gid)
+                || session_grant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|sg| !sg.is_empty() && rev_g.contains_key(sg))
+            {
+                return Err((
+                    "session_grant_revoked",
+                    format!("remote session grant `{gid}` was revoked before stream registration"),
+                ));
+            }
+        }
+        {
+            let rev_p = self
+                .revoked_principals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if rev_p
+                .get(&(auth.tenant_id, pid.to_string()))
+                .is_some_and(|&seq| seq > auth_rev_seq)
+            {
+                return Err((
+                    "session_grant_revoked",
+                    "principal was revoked before stream registration".to_string(),
+                ));
+            }
+        }
+        {
+            let rev_t = self
+                .revoked_tenants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if rev_t
+                .get(&auth.tenant_id)
+                .is_some_and(|&seq| seq > auth_rev_seq)
+            {
+                return Err((
+                    "session_grant_revoked",
+                    "tenant grants were revoked before stream registration".to_string(),
+                ));
+            }
+        }
+
+        let mut active = self
+            .active_remote_stream_auths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = active.get_mut(&auth.stream_id) {
+            if existing.auth != auth {
+                return Err((
+                    "remote_stream_id_conflict",
+                    "active stream_id is already registered to a different remote stream"
+                        .to_string(),
+                ));
+            }
+            existing.active_holders = existing.active_holders.saturating_add(1);
+            return Ok(());
+        }
+        if active.len() >= MAX_ACTIVE_REMOTE_STREAM_AUTHS {
+            active.retain(|_, e| e.active_holders > 0);
+        }
+        if active.len() >= MAX_ACTIVE_REMOTE_STREAM_AUTHS {
+            return Err((
+                "remote_stream_capacity_exceeded",
+                "too many active remote stream authorizations on target".to_string(),
+            ));
+        }
+        active.insert(
+            auth.stream_id,
+            ActiveRemoteStreamAuthEntry {
+                auth,
+                session_grant_id,
+                auth_rev_seq,
+                active_holders: 1,
+            },
+        );
+        Ok(())
+    }
+
+    /// Release one active stream holder for `stream_id`; removes the [`ActiveRemoteStreamAuth`]
+    /// entry immediately once `active_holders` reaches `0` (i.e. after the stream ends with no
+    /// overlapping make-before-break replacement holder — `Board A R7-A3`).
+    pub fn release_active_remote_stream_auth(&self, stream_id: Uuid) {
+        let mut active = self
+            .active_remote_stream_auths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = active.get_mut(&stream_id) {
+            entry.active_holders = entry.active_holders.saturating_sub(1);
+            if entry.active_holders == 0 {
+                active.remove(&stream_id);
+            }
+        }
+    }
+
+    /// Immediately purge all [`ActiveRemoteStreamAuth`] records bound to `session_id`
+    /// (called when the target session exits — `Board A R7-A3`).
+    pub fn purge_active_remote_stream_auths_for_session(&self, session_id: Uuid) {
+        self.active_remote_stream_auths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| entry.auth.session_id != session_id);
+    }
+
+    /// Authorize an inbound make-before-break `SessionQuicRpcRequest::Stream` carrier migration
+    /// for an already-established `(stream_id, session_id)` even after the 60s initial admission
+    /// `RemoteSessionGrant` has expired (`Board A R7-A3`).
+    ///
+    /// Strictly enforces ALL security invariants:
+    /// 1. `remote_ssh_enabled == true`.
+    /// 2. Authenticated `PeerBinding` matches `local_tenant_id`, overlay netmap ACL
+    ///    `ssh_allowed == true`, AND `(active.tenant_id, active.peer_agent_id)`.
+    /// 3. `active_remote_stream_auths` holds an unrevoked entry for `(stream_id, session_id, proof.grant_id)`.
+    /// 4. Valid Ed25519 signature against `active.public_key` over the domain-separated canonical
+    ///    migration transcript with fresh anti-replay `proof.grant_nonce`.
+    /// 5. Atomically increments `active_holders` under lock after re-verifying non-revocation so
+    ///    make-before-break teardown of the old stream preserves authorization for future migrations!
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_authorize_remote_stream_migration(
+        &self,
+        local_tenant_id: meshharbor_id::ObjectId,
+        peer_tenant_id: meshharbor_id::ObjectId,
+        peer_agent_id: meshharbor_id::ObjectId,
+        stream_id: Uuid,
+        session_id: Uuid,
+        proof: &RemoteSessionGrantProof,
+        now_ms: u64,
+    ) -> Result<String, (&'static str, String)> {
+        if !self.remote_ssh_enabled() {
+            return Err((
+                "remote_ssh_disabled",
+                "remote SSH/session management is disabled on this target device".to_string(),
+            ));
+        }
+        if peer_tenant_id != local_tenant_id {
+            return Err((
+                "remote_tenant_mismatch",
+                "remote peer tenant does not match target daemon tenant".to_string(),
+            ));
+        }
+        if let Some(local_tid) = self.local_tenant_id()
+            && !local_tid.eq_ignore_ascii_case(&peer_tenant_id.to_hex())
+        {
+            return Err((
+                "remote_tenant_mismatch",
+                "remote peer tenant does not match target hub tenant".to_string(),
+            ));
+        }
+        {
+            let peers = self
+                .authorized_remote_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = peers.get(&(peer_tenant_id, peer_agent_id)) else {
+                return Err((
+                    "remote_peer_unauthorized",
+                    format!(
+                        "authenticated overlay peer {}:{} is not authorized on overlay netmap",
+                        peer_tenant_id.to_hex(),
+                        peer_agent_id.to_hex()
+                    ),
+                ));
+            };
+            if !entry.ssh_allowed {
+                return Err((
+                    "remote_peer_ssh_forbidden",
+                    format!(
+                        "overlay peer {} is denied inbound SSH/session access by server ACL policy",
+                        peer_agent_id.to_hex()
+                    ),
+                ));
+            }
+        }
+
+        let gid = proof.grant_id.trim();
+        if gid.is_empty() {
+            return Err((
+                "remote_grant_required",
+                "remote stream migration requires grant_id".to_string(),
+            ));
+        }
+        let nonce = proof.grant_nonce.trim();
+        if nonce.is_empty() || nonce.len() > 128 {
+            return Err((
+                "remote_grant_nonce_required",
+                "remote stream migration requires a non-empty grant_nonce (<= 128 bytes)"
+                    .to_string(),
+            ));
+        }
+        {
+            let rev_g = self
+                .revoked_grant_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if rev_g.contains_key(gid) {
+                return Err((
+                    "session_grant_revoked",
+                    format!("remote session grant `{gid}` has been revoked"),
+                ));
+            }
+        }
+
+        let snapshot = {
+            let active = self
+                .active_remote_stream_auths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = active.get(&stream_id) else {
+                return Err((
+                    "remote_stream_migration_unauthorized",
+                    format!("no active authorized stream `{stream_id}` eligible for migration"),
+                ));
+            };
+            if entry.auth.session_id != session_id
+                || entry.auth.tenant_id != peer_tenant_id
+                || entry.auth.peer_agent_id != peer_agent_id
+                || !entry.auth.grant_id.eq_ignore_ascii_case(gid)
+            {
+                return Err((
+                    "remote_stream_migration_mismatch",
+                    "stream migration proof does not match active stream binding".to_string(),
+                ));
+            }
+            entry.clone()
+        };
+
+        if let Some(ref sg) = snapshot.session_grant_id
+            && self
+                .revoked_grant_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(sg.trim())
+        {
+            return Err((
+                "session_grant_revoked",
+                "underlying session grant has been revoked".to_string(),
+            ));
+        }
+        if self
+            .revoked_principals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(peer_tenant_id, snapshot.auth.principal_id.clone()))
+            .is_some_and(|&seq| seq > snapshot.auth_rev_seq)
+        {
+            return Err((
+                "session_grant_revoked",
+                "principal has been revoked".to_string(),
+            ));
+        }
+        if self
+            .revoked_tenants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer_tenant_id)
+            .is_some_and(|&seq| seq > snapshot.auth_rev_seq)
+        {
+            return Err((
+                "session_grant_revoked",
+                "tenant grants have been cleared".to_string(),
+            ));
+        }
+
+        verify_remote_stream_migration_signature(
+            &snapshot.auth.public_key,
+            &proof.grant_sig_b64,
+            gid,
+            peer_agent_id,
+            peer_tenant_id,
+            stream_id,
+            session_id,
+            nonce,
+        )
+        .map_err(|detail| ("remote_grant_signature_invalid", detail))?;
+
+        {
+            let mut used = self
+                .used_grant_nonces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            used.retain(|_, exp| *exp > now_ms);
+            let nonce_key = (gid.to_string(), nonce.to_string());
+            if used.contains_key(&nonce_key) {
+                return Err((
+                    "remote_grant_nonce_replayed",
+                    format!("replayed remote stream migration nonce for grant `{gid}`"),
+                ));
+            }
+            if used.len() >= MAX_USED_GRANT_NONCES
+                && let Some(oldest_k) = used
+                    .iter()
+                    .min_by_key(|(_, exp)| *exp)
+                    .map(|(k, _)| k.clone())
+            {
+                used.remove(&oldest_k);
+            }
+            used.insert(
+                nonce_key,
+                now_ms.saturating_add(MIGRATION_GRANT_NONCE_TTL_MS),
+            );
+        }
+
+        // Re-verify active entry + increment holder count atomically to eliminate TOCTOU races
+        // with concurrent revocation or teardown!
+        let mut active = self
+            .active_remote_stream_auths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = active.get_mut(&stream_id) else {
+            return Err((
+                "session_grant_revoked",
+                format!("active stream `{stream_id}` was revoked or closed during migration"),
+            ));
+        };
+        if entry.auth != snapshot.auth || entry.auth_rev_seq != snapshot.auth_rev_seq {
+            return Err((
+                "remote_stream_migration_mismatch",
+                "active stream binding changed during migration".to_string(),
+            ));
+        }
+        entry.active_holders = entry.active_holders.saturating_add(1);
+        Ok(entry.auth.principal_id.clone())
     }
 
     /// Cache an authoritative writer lease for a remote peer principal (`Board A F13`).
@@ -1339,7 +2163,7 @@ impl LocalSessionStreamHub {
         cache.leases.remove(&(session_id, host_incarnation));
     }
 
-    fn lookup_local_writer_lease(
+    pub(crate) fn lookup_local_writer_lease(
         &self,
         captured_epoch: u64,
         session_id: Uuid,
@@ -6246,5 +7070,219 @@ mod tests {
         crate::ssh_persist::remove_test_session_entry_for_stream(&sid);
         broker.release_session(sid_uuid);
         let _ = host_task.await;
+    }
+
+    #[test]
+    fn active_remote_stream_migration_survives_past_60s_grant_and_fails_closed_on_revocation_or_fresh_rpc()
+    {
+        let origin_hub = LocalSessionStreamHub::new(5);
+        let target_hub = LocalSessionStreamHub::new(1);
+        let tenant = meshharbor_id::ObjectId::new();
+        let origin_agent = meshharbor_id::ObjectId::new();
+        let target_agent = meshharbor_id::ObjectId::new();
+        origin_hub.set_local_tenant_id(Some(tenant.to_hex()));
+        origin_hub.set_local_agent_id(Some(origin_agent.to_hex()));
+        target_hub.set_local_tenant_id(Some(tenant.to_hex()));
+        target_hub.set_remote_ssh_enabled(true);
+        target_hub.upsert_authorized_remote_peer(AuthorizedRemotePeer {
+            tenant_id: tenant,
+            peer_agent_id: origin_agent,
+            ssh_allowed: true,
+        });
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1_700_000_000_000);
+        let (prep_id, pub_key) = origin_hub
+            .prepare_outbound_session_grant(5, "acct-alice", now_ms)
+            .unwrap();
+        let grant_expires_ms = now_ms + 60_000;
+        origin_hub
+            .bind_prepared_outbound_session_grant(
+                5,
+                "acct-alice",
+                prep_id,
+                &target_agent.to_hex(),
+                "g-r7-a3-unit",
+                grant_expires_ms,
+                now_ms,
+            )
+            .unwrap();
+        target_hub.register_remote_session_grant(RemoteSessionGrant {
+            grant_id: "g-r7-a3-unit".into(),
+            tenant_id: tenant,
+            principal_id: "acct-alice".into(),
+            public_key: pub_key,
+            expires_at_ms: grant_expires_ms,
+            resume_allowed: true,
+            one_command: false,
+        });
+
+        let (initial_proof, owned_grant) = origin_hub
+            .acquire_stream_outbound_grant_and_proof(5, "acct-alice", &target_agent.to_hex())
+            .expect("initial stream grant acquisition must succeed within 60s TTL");
+        let (principal, grant_pk, auth_rev_seq) = target_hub
+            .verify_and_authorize_remote_session_grant_details(
+                tenant,
+                tenant,
+                origin_agent,
+                "stream",
+                &initial_proof.grant_id,
+                &initial_proof.grant_sig_b64,
+                &initial_proof.grant_nonce,
+                now_ms + 1_000,
+            )
+            .expect("fresh stream must pass initial 60s grant check");
+        assert_eq!(principal, "acct-alice");
+
+        let stream_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        target_hub
+            .register_active_remote_stream_auth(
+                ActiveRemoteStreamAuth {
+                    stream_id,
+                    session_id,
+                    tenant_id: tenant,
+                    peer_agent_id: origin_agent,
+                    grant_id: "g-r7-a3-unit".into(),
+                    principal_id: principal,
+                    public_key: grant_pk,
+                },
+                None,
+                auth_rev_seq,
+            )
+            .unwrap();
+
+        // Advance past the 60s initial admission grant TTL!
+        let after_60s = grant_expires_ms + 30_000;
+
+        // 1. Fresh non-migration Open/Control/Stream MUST still fail closed after 60s!
+        assert_eq!(
+            target_hub
+                .verify_and_authorize_remote_session_grant(
+                    tenant,
+                    tenant,
+                    origin_agent,
+                    "open",
+                    &initial_proof.grant_id,
+                    &initial_proof.grant_sig_b64,
+                    "fresh-open-after-60s",
+                    after_60s,
+                )
+                .unwrap_err()
+                .0,
+            "remote_grant_expired"
+        );
+        assert_eq!(
+            target_hub
+                .verify_and_authorize_remote_session_grant(
+                    tenant,
+                    tenant,
+                    origin_agent,
+                    "stream",
+                    &initial_proof.grant_id,
+                    &initial_proof.grant_sig_b64,
+                    "fresh-stream-after-60s",
+                    after_60s,
+                )
+                .unwrap_err()
+                .0,
+            "remote_grant_not_found"
+        );
+
+        // 2. Active-stream migration signed with `StreamOwnedOutboundGrant` SUCCEEDS past 60s!
+        let mig_proof = owned_grant
+            .sign_migration_proof(&origin_hub, stream_id, session_id)
+            .unwrap();
+        let migrated_principal = target_hub
+            .verify_and_authorize_remote_stream_migration(
+                tenant,
+                tenant,
+                origin_agent,
+                stream_id,
+                session_id,
+                &mig_proof,
+                after_60s,
+            )
+            .expect("active stream migration must succeed past 60s initial grant TTL");
+        assert_eq!(migrated_principal, "acct-alice");
+
+        // Replaying the same migration nonce MUST fail closed!
+        assert_eq!(
+            target_hub
+                .verify_and_authorize_remote_stream_migration(
+                    tenant,
+                    tenant,
+                    origin_agent,
+                    stream_id,
+                    session_id,
+                    &mig_proof,
+                    after_60s + 1,
+                )
+                .unwrap_err()
+                .0,
+            "remote_grant_nonce_replayed"
+        );
+
+        // Releasing old stream holder leaves replacement holder active for a 2nd migration!
+        target_hub.release_active_remote_stream_auth(stream_id);
+        let mig_proof_second = owned_grant
+            .sign_migration_proof(&origin_hub, stream_id, session_id)
+            .unwrap();
+        assert_eq!(
+            target_hub
+                .verify_and_authorize_remote_stream_migration(
+                    tenant,
+                    tenant,
+                    origin_agent,
+                    stream_id,
+                    session_id,
+                    &mig_proof_second,
+                    after_60s + 2_000,
+                )
+                .unwrap(),
+            "acct-alice"
+        );
+        target_hub.release_active_remote_stream_auth(stream_id);
+
+        // 3. Revoking grant immediately blocks migration AND marks active stream unauthorized!
+        target_hub.revoke_remote_session_grant("g-r7-a3-unit");
+        assert!(!target_hub.is_active_remote_stream_still_authorized(
+            stream_id,
+            session_id,
+            tenant,
+            "acct-alice",
+            "g-r7-a3-unit",
+            None,
+        ));
+        let mig_after_revoke = owned_grant
+            .sign_migration_proof(&origin_hub, stream_id, session_id)
+            .unwrap();
+        assert_eq!(
+            target_hub
+                .verify_and_authorize_remote_stream_migration(
+                    tenant,
+                    tenant,
+                    origin_agent,
+                    stream_id,
+                    session_id,
+                    &mig_after_revoke,
+                    after_60s + 3_000,
+                )
+                .unwrap_err()
+                .0,
+            "session_grant_revoked"
+        );
+
+        // 4. Account transition on origin immediately fences `StreamOwnedOutboundGrant`!
+        origin_hub.set_account_epoch(6);
+        assert_eq!(
+            owned_grant
+                .sign_migration_proof(&origin_hub, stream_id, session_id)
+                .unwrap_err()
+                .0,
+            "account_epoch_changed"
+        );
     }
 }

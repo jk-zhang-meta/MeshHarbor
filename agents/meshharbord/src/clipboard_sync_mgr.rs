@@ -5346,16 +5346,12 @@ mod tests {
             }
         }));
 
-        // Put manager into logged-out state with the obstructed file queued and reaper running.
+        // Put manager into logged-out state and queue the obstructed file.
+        // Start the competing drain and await its entry barrier FIRST BEFORE arming
+        // the reaper so the reaper can never steal the single-shot blocking hook and
+        // deadlock the single-thread Tokio executor (`Board B P2 #1`)!
         mgr.logged_out.store(true, Ordering::Release);
         mgr.enqueue_pending_staging_cleanup(staged_file.clone());
-        mgr.ensure_staging_cleanup_reaper();
-        let initial_owner_gen = mgr
-            .staging_cleanup
-            .lock()
-            .unwrap()
-            .reaper_owner_gen
-            .expect("reaper must own supervision");
 
         // Launch competing consumer that takes `staged_file` out of `pending_paths` and blocks.
         let mgr_drainer = Arc::clone(&mgr);
@@ -5370,6 +5366,15 @@ mod tests {
             assert_eq!(st.pending_paths.len(), 0);
             assert_eq!(st.active_drains, 1);
         }
+
+        // Now arm the reaper while `pending_paths` is empty and `active_drains == 1`.
+        mgr.ensure_staging_cleanup_reaper();
+        let initial_owner_gen = mgr
+            .staging_cleanup
+            .lock()
+            .unwrap()
+            .reaper_owner_gen
+            .expect("reaper must own supervision");
 
         // Let the background reaper run multiple ticks while `pending_paths` is empty and
         // `active_drains == 1`: reaper MUST NOT exit!

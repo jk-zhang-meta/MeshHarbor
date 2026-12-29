@@ -132,7 +132,7 @@ impl LocalServicesHub {
             .set_active_principal_id(new_principal_id);
         self.session_stream.set_account_epoch(next_epoch);
         #[cfg(feature = "ssh-server")]
-        if !disposed_pending.is_empty() {
+        if !disposed_pending.is_empty() || self.handoff.pending_cancellation_count() > 0 {
             let reason_str = format!("account_epoch_changed:{reason}");
             for item in &disposed_pending {
                 self.handoff.enqueue_pending_cancellation(
@@ -205,37 +205,20 @@ impl LocalServicesHub {
                                         confirmed_input_offset,
                                     } => {
                                         let now = handoff_now_unix_ms();
-                                        let active_auth = handoff_i.current_auth();
-                                        stream_i.remove_prepared_handoff_binding(item.handoff_id);
-                                        if item.revoke_if_committed
-                                            || !stream_i.record_local_writer_lease_if_epoch(
-                                                active_auth.account_epoch,
-                                                item.session_key.session_id,
-                                                item.session_key.host_incarnation,
-                                                lease.clone(),
-                                            )
-                                        {
-                                            rollback_writer_lease_on_host(
-                                                item.session_key,
-                                                &lease,
-                                                &active_auth.principal_id,
-                                            )
-                                            .await;
-                                        } else {
-                                            let wg = lease.writer_gen;
-                                            handoff_i.record_committed_lease(
-                                                item.handoff_id,
-                                                lease,
-                                                confirmed_input_offset,
-                                            );
-                                            let _ = handoff_i.apply_reconciled_host_outcome(
-                                                item.handoff_id,
-                                                now,
-                                                Some(wg),
-                                                None,
-                                            );
-                                        }
-                                        Ok(true)
+                                        let confirmed = apply_cancellation_already_committed(
+                                            &handoff_i,
+                                            &stream_i,
+                                            &item,
+                                            lease,
+                                            confirmed_input_offset,
+                                            now,
+                                            |skey, lease, pid| async move {
+                                                rollback_writer_lease_on_host(skey, &lease, &pid)
+                                                    .await
+                                            },
+                                        )
+                                        .await;
+                                        Ok(confirmed)
                                     }
                                 }
                             }
@@ -1696,7 +1679,7 @@ pub async fn dispatch_local_api(
                                             // transient IPC errors NEVER drop revocation (`Board A F7`)!
                                             let now_c = handoff_now_unix_ms();
                                             handoff_mgr.mark_handoff_disposed(hid, now_c);
-                                            handoff_mgr.enqueue_pending_cancellation(
+                                            let obl_gen = handoff_mgr.enqueue_pending_cancellation(
                                                 hid,
                                                 skey,
                                                 "account_epoch_changed",
@@ -1713,7 +1696,8 @@ pub async fn dispatch_local_api(
                                                 )
                                                 .await
                                             {
-                                                handoff_mgr.mark_cancellation_confirmed(hid);
+                                                handoff_mgr
+                                                    .mark_cancellation_confirmed_if_gen(hid, obl_gen);
                                             }
                                             return Err(
                                                 "account_epoch_changed: account epoch changed while handoff entered quiescence"
@@ -1870,6 +1854,7 @@ pub async fn dispatch_local_api(
                 {
                     use crate::ssh_pty_host::arbiter::HostHandoffCancelOutcome;
                     let skey = inspected.session_key;
+                    let prior_cancel = hub.handoff.pending_cancellation_for(handoff_id);
                     match crate::ssh_persist::cancel_session_handoff_authoritative(
                         skey,
                         handoff_id,
@@ -1880,7 +1865,11 @@ pub async fn dispatch_local_api(
                     {
                         Ok(HostHandoffCancelOutcome::Cancelled)
                         | Ok(HostHandoffCancelOutcome::SessionExited { .. }) => {
-                            hub.handoff.mark_cancellation_confirmed(handoff_id);
+                            let _ = hub.handoff.confirm_aborted_from_host_cancellation(
+                                handoff_id,
+                                req.reason.clone(),
+                                now,
+                            );
                             hub.session_stream
                                 .remove_prepared_handoff_binding(handoff_id);
                             return match hub
@@ -1904,21 +1893,42 @@ pub async fn dispatch_local_api(
                             lease,
                             confirmed_input_offset,
                         }) => {
-                            hub.handoff.mark_cancellation_confirmed(handoff_id);
                             hub.session_stream
                                 .remove_prepared_handoff_binding(handoff_id);
-                            if !hub.session_stream.record_local_writer_lease_if_epoch(
-                                captured_epoch,
-                                skey.session_id,
-                                skey.host_incarnation,
-                                lease.clone(),
-                            ) {
-                                rollback_writer_lease_on_host(
-                                    skey,
-                                    &lease,
-                                    &caller.principal_id,
+                            let live_cancel = hub.handoff.pending_cancellation_for(handoff_id);
+                            let same_epoch = hub.session_stream.account_epoch() == captured_epoch
+                                && hub.handoff.current_auth().account_epoch == captured_epoch;
+                            let obligation_unchanged = !hub
+                                .handoff
+                                .is_handoff_disposed_by_account_transition(handoff_id, now)
+                                && live_cancel.as_ref().is_none_or(|live| {
+                                    !live.revoke_if_committed
+                                        && prior_cancel
+                                            .as_ref()
+                                            .is_some_and(|p| p.obligation_gen == live.obligation_gen)
+                                });
+                            if !same_epoch
+                                || !obligation_unchanged
+                                || !hub.session_stream.record_local_writer_lease_if_epoch(
+                                    captured_epoch,
+                                    skey.session_id,
+                                    skey.host_incarnation,
+                                    lease.clone(),
                                 )
-                                .await;
+                            {
+                                hub.handoff.enqueue_pending_cancellation(
+                                    handoff_id,
+                                    skey,
+                                    "account_epoch_changed",
+                                    now,
+                                );
+                                hub.ensure_handoff_cancellation_retry_worker();
+                                let revoke_pid = if lease.principal_id.trim().is_empty() {
+                                    caller.principal_id.as_str()
+                                } else {
+                                    lease.principal_id.as_str()
+                                };
+                                let _ = rollback_writer_lease_on_host(skey, &lease, revoke_pid).await;
                                 return (
                                     StatusCode::CONFLICT,
                                     serde_json::json!({
@@ -1927,6 +1937,10 @@ pub async fn dispatch_local_api(
                                         "error": "account epoch changed while handoff abort discovered host commit",
                                     }),
                                 );
+                            }
+                            if let Some(prev) = prior_cancel {
+                                hub.handoff
+                                    .mark_cancellation_confirmed_if_gen(handoff_id, prev.obligation_gen);
                             }
                             let wg = lease.writer_gen;
                             let lease_json = serde_json::json!({
@@ -2048,33 +2062,22 @@ pub async fn dispatch_local_api(
                             lease,
                             confirmed_input_offset,
                         } => {
-                            hub.handoff.mark_cancellation_confirmed(handoff_id);
-                            hub.session_stream
-                                .remove_prepared_handoff_binding(handoff_id);
-                            if !hub.session_stream.record_local_writer_lease_if_epoch(
-                                captured_epoch,
-                                pending_cancel.session_key.session_id,
-                                pending_cancel.session_key.host_incarnation,
-                                lease.clone(),
-                            ) {
-                                rollback_writer_lease_on_host(
-                                    pending_cancel.session_key,
-                                    &lease,
-                                    &caller.principal_id,
-                                )
-                                .await;
-                            } else {
-                                let wg = lease.writer_gen;
-                                hub.handoff.record_committed_lease(
+                            let confirmed = apply_cancellation_already_committed(
+                                &hub.handoff,
+                                &hub.session_stream,
+                                &pending_cancel,
+                                lease,
+                                confirmed_input_offset,
+                                q_now,
+                                |skey, lease, pid| async move {
+                                    rollback_writer_lease_on_host(skey, &lease, &pid).await
+                                },
+                            )
+                            .await;
+                            if confirmed {
+                                hub.handoff.mark_cancellation_confirmed_if_gen(
                                     handoff_id,
-                                    lease,
-                                    confirmed_input_offset,
-                                );
-                                hub.handoff.apply_reconciled_host_outcome(
-                                    handoff_id,
-                                    q_now,
-                                    Some(wg),
-                                    None,
+                                    pending_cancel.obligation_gen,
                                 );
                             }
                         }
@@ -2224,15 +2227,74 @@ pub(crate) async fn execute_remote_session_control_on_primary(
     handle_local_session_control_inner(&hub, &bytes, false, Some(&remote_ctx)).await
 }
 
+/// Reconcile a host `AlreadyCommitted` response for a snapshotted [`PendingHandoffCancellation`]
+/// under strict originating-epoch and obligation-revision fencing (`R7-A2`, `Board C #2`).
+///
+/// Guarantees:
+/// - NEVER reads `session_stream.account_epoch()` as the epoch to cache the committed lease!
+/// - Adopts the lease ONLY IF `session_stream.account_epoch() == item.originating_account_epoch`,
+///   `handoff.current_auth().account_epoch == item.originating_account_epoch`, the handoff was
+///   NOT disposed by an account transition, AND the live stored obligation still matches
+///   `!revoke_if_committed && obligation_gen == item.obligation_gen`.
+/// - Otherwise NEVER pollutes the newer epoch's lease cache; actively revokes/disconnects the
+///   committed lease on the host (`SessionControlIntent::Disconnect`), returning `false` if
+///   host disconnect fails so the upgraded obligation remains queued until host confirmation!
+#[cfg(feature = "ssh-server")]
+async fn apply_cancellation_already_committed<F, Fut>(
+    handoff: &HandoffManager,
+    session_stream: &LocalSessionStreamHub,
+    item: &crate::ssh_persist::handoff::PendingHandoffCancellation,
+    lease: meshharbor_node_core::session::WriterLease,
+    confirmed_input_offset: u64,
+    now_ms: u64,
+    revoke_on_host: F,
+) -> bool
+where
+    F: FnOnce(SessionKey, meshharbor_node_core::session::WriterLease, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    session_stream.remove_prepared_handoff_binding(item.handoff_id);
+    let live_obligation = handoff.pending_cancellation_for(item.handoff_id);
+    let same_epoch = session_stream.account_epoch() == item.originating_account_epoch
+        && handoff.current_auth().account_epoch == item.originating_account_epoch;
+    let obligation_unchanged_non_revoking = !item.revoke_if_committed
+        && !handoff.is_handoff_disposed_by_account_transition(item.handoff_id, now_ms)
+        && live_obligation.as_ref().is_some_and(|live| {
+            !live.revoke_if_committed && live.obligation_gen == item.obligation_gen
+        });
+
+    if same_epoch
+        && obligation_unchanged_non_revoking
+        && session_stream.record_local_writer_lease_if_epoch(
+            item.originating_account_epoch,
+            item.session_key.session_id,
+            item.session_key.host_incarnation,
+            lease.clone(),
+        )
+    {
+        let wg = lease.writer_gen;
+        handoff.record_committed_lease(item.handoff_id, lease, confirmed_input_offset);
+        let _ = handoff.apply_reconciled_host_outcome(item.handoff_id, now_ms, Some(wg), None);
+        return true;
+    }
+
+    let revoke_principal = if lease.principal_id.trim().is_empty() {
+        handoff.current_auth().principal_id
+    } else {
+        lease.principal_id.clone()
+    };
+    revoke_on_host(item.session_key, lease, revoke_principal).await
+}
+
 #[cfg(feature = "ssh-server")]
 async fn rollback_writer_lease_on_host(
     session_key: SessionKey,
     lease: &meshharbor_node_core::session::WriterLease,
     principal_id: &str,
-) {
+) -> bool {
     use meshharbor_node_core::pty_resume::now_unix_ms;
     use meshharbor_node_core::session::{
-        SESSION_PROTOCOL_REVISION, SessionControlIntent, SessionControlRequest,
+        ControlOutcome, SESSION_PROTOCOL_REVISION, SessionControlIntent, SessionControlRequest,
     };
     let now = now_unix_ms();
     let rb_req = SessionControlRequest {
@@ -2249,14 +2311,26 @@ async fn rollback_writer_lease_on_host(
         },
     }
     .with_computed_digest();
-    let _ = crate::ssh_persist::send_session_control(
+    match crate::ssh_persist::send_session_control(
         session_key,
         rb_req,
         principal_id.to_string(),
         Some("epoch-fence-rollback".to_string()),
         false,
     )
-    .await;
+    .await
+    {
+        Ok(resp) => matches!(
+            resp.outcome,
+            ControlOutcome::Ok
+                | ControlOutcome::SessionExited { .. }
+                | ControlOutcome::SessionNotFound
+                | ControlOutcome::BindingMismatch
+                | ControlOutcome::Superseded { .. }
+        ),
+        Err(_) => crate::ssh_persist::lookup_session_entry_by_uuid(session_key.session_id)
+            .is_none_or(|entry| entry.host_incarnation != session_key.host_incarnation),
+    }
 }
 
 async fn handle_local_session_open(
@@ -7139,6 +7213,214 @@ mod tests {
                 .unwrap_err()
                 .0,
             "remote_session_grant_required"
+        );
+    }
+
+    #[cfg(feature = "ssh-server")]
+    #[tokio::test]
+    async fn cancellation_retry_across_account_transition_never_pollutes_new_epoch_and_retains_upgraded_revocation()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = test_hub_for_crate(tmp.path());
+        let epoch_1 = hub.on_account_transition("acct-alice", "login_alice");
+        assert_eq!(hub.session_stream.account_epoch(), epoch_1);
+        assert_eq!(hub.handoff.current_auth().account_epoch, epoch_1);
+
+        let now = handoff_now_unix_ms();
+        let alice = LocalCallerAuth {
+            principal_id: "acct-alice".into(),
+            account_epoch: epoch_1,
+        };
+        let skey = SessionKey {
+            agent_id: meshharbor_id::ObjectId::new(),
+            session_id: Uuid::new_v4(),
+            host_incarnation: Uuid::new_v4(),
+        };
+        let tx = hub.handoff.create_handoff(&alice, skey, 1, now).unwrap();
+        let prep = hub
+            .handoff
+            .claim_recipient(tx.handoff_id, &alice, 4242, now + 10)
+            .unwrap();
+        let recipient_binding_id = match prep.state {
+            meshharbor_node_core::session::HandoffState::Prepared {
+                recipient_binding_id,
+                ..
+            } => recipient_binding_id,
+            other => panic!("expected Prepared, got {other:?}"),
+        };
+
+        // Enqueue non-revoking `/abort` cancellation obligation in epoch 1 (`revoke_if_committed = false`).
+        let gen1 = hub.handoff.enqueue_pending_cancellation_with_mode(
+            tx.handoff_id,
+            skey,
+            "client_abort",
+            false,
+            now + 20,
+        );
+        let snap = hub.handoff.pending_cancellation_for(tx.handoff_id).unwrap();
+        assert_eq!(snap.originating_account_epoch, epoch_1);
+        assert!(!snap.revoke_if_committed);
+        assert_eq!(snap.obligation_gen, gen1);
+
+        let old_alice_lease = meshharbor_node_core::session::WriterLease {
+            writer_id: Uuid::new_v4(),
+            writer_gen: 2,
+            binding_gen: 1,
+            binding_id: recipient_binding_id,
+            principal_id: "acct-alice".into(),
+            device_label: Some("native-cli".into()),
+            input_stream_id: Uuid::new_v4(),
+            capability_token: meshharbor_node_core::session::OpaqueRevocableToken::new(
+                "alice-lease-tok",
+            ),
+        };
+
+        // Sweep 1: snapshot taken with `(revoke_if_committed = false, epoch = epoch_1, gen = gen1)`.
+        // While host IPC is in flight, account transitions to `acct-bob` (`epoch_2`), upgrading the
+        // obligation to `revoke_if_committed = true` (`gen2 > gen1`), AND host IPC returns `AlreadyCommitted`.
+        // First simulate host `Disconnect` failing transiently -> obligation MUST stay queued and
+        // epoch_2's lease cache MUST NEVER be polluted!
+        let disconnect_calls = Arc::new(AtomicUsize::new(0));
+        let disconnect_succeeds = Arc::new(AtomicBool::new(false));
+        let epoch_2_holder = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let (confirmed_1, remaining_1) = hub
+            .handoff
+            .drain_pending_cancellations_with({
+                let hub_c = Arc::clone(&hub);
+                let lease_c = old_alice_lease.clone();
+                let disc_calls = Arc::clone(&disconnect_calls);
+                let disc_ok = Arc::clone(&disconnect_succeeds);
+                let ep2_out = Arc::clone(&epoch_2_holder);
+                move |item| {
+                    let hub_i = Arc::clone(&hub_c);
+                    let lease_i = lease_c.clone();
+                    let disc_calls_i = Arc::clone(&disc_calls);
+                    let disc_ok_i = Arc::clone(&disc_ok);
+                    let ep2_i = Arc::clone(&ep2_out);
+                    async move {
+                        assert_eq!(item.originating_account_epoch, epoch_1);
+                        assert!(!item.revoke_if_committed);
+                        assert_eq!(item.obligation_gen, gen1);
+
+                        // Account transition fires while host IPC is in flight!
+                        let ep2 = hub_i.on_account_transition("acct-bob", "switch_to_bob");
+                        ep2_i.store(ep2, Ordering::SeqCst);
+
+                        // Host IPC returns `AlreadyCommitted` for epoch 1's lease!
+                        let ok = apply_cancellation_already_committed(
+                            &hub_i.handoff,
+                            &hub_i.session_stream,
+                            &item,
+                            lease_i,
+                            256,
+                            now + 50,
+                            |_skey, lease_arg, pid_arg| {
+                                let calls = Arc::clone(&disc_calls_i);
+                                let allow = Arc::clone(&disc_ok_i);
+                                async move {
+                                    assert_eq!(pid_arg, "acct-alice");
+                                    assert_eq!(lease_arg.writer_gen, 2);
+                                    calls.fetch_add(1, Ordering::SeqCst);
+                                    allow.load(Ordering::SeqCst)
+                                }
+                            },
+                        )
+                        .await;
+                        assert!(
+                            !ok,
+                            "failed host Disconnect MUST return false so upgraded obligation stays queued"
+                        );
+                        Ok(ok)
+                    }
+                }
+            })
+            .await;
+
+        let epoch_2 = epoch_2_holder.load(Ordering::SeqCst);
+        assert!(epoch_2 > epoch_1);
+        assert_eq!(confirmed_1, 0);
+        assert_eq!(remaining_1, 1);
+        assert_eq!(disconnect_calls.load(Ordering::SeqCst), 1);
+
+        // Epoch 2's lease cache MUST NEVER contain epoch 1's lease!
+        assert!(
+            hub.session_stream
+                .lookup_local_writer_lease(epoch_2, skey.session_id, skey.host_incarnation, 2)
+                .is_none(),
+            "epoch 2 lease cache MUST NEVER be polluted with epoch 1's AlreadyCommitted lease"
+        );
+        assert!(
+            hub.handoff.committed_lease(tx.handoff_id).is_none(),
+            "disposed epoch 1 handoff MUST NOT repopulate committed_leases"
+        );
+
+        let upgraded = hub.handoff.pending_cancellation_for(tx.handoff_id).unwrap();
+        assert!(upgraded.revoke_if_committed);
+        assert_eq!(upgraded.originating_account_epoch, epoch_1);
+        assert!(upgraded.obligation_gen > gen1);
+
+        // Even if the stale `gen1` attempt had succeeded on Disconnect and returned `Ok(true)`,
+        // generation-fenced removal MUST retain the upgraded obligation until the upgraded attempt confirms!
+        assert!(
+            !hub.handoff
+                .mark_cancellation_confirmed_if_gen(tx.handoff_id, gen1),
+            "stale gen1 confirmation must NOT erase upgraded obligation"
+        );
+        assert_eq!(hub.handoff.pending_cancellation_count(), 1);
+
+        // Sweep 2 runs with the upgraded `revoke_if_committed = true` obligation and host confirms revocation!
+        disconnect_succeeds.store(true, Ordering::SeqCst);
+        let (confirmed_2, remaining_2) = hub
+            .handoff
+            .drain_pending_cancellations_with({
+                let hub_c = Arc::clone(&hub);
+                let lease_c = old_alice_lease.clone();
+                let disc_calls = Arc::clone(&disconnect_calls);
+                let disc_ok = Arc::clone(&disconnect_succeeds);
+                move |item| {
+                    let hub_i = Arc::clone(&hub_c);
+                    let lease_i = lease_c.clone();
+                    let disc_calls_i = Arc::clone(&disc_calls);
+                    let disc_ok_i = Arc::clone(&disc_ok);
+                    async move {
+                        assert!(item.revoke_if_committed);
+                        assert_eq!(item.originating_account_epoch, epoch_1);
+                        assert_eq!(item.obligation_gen, upgraded.obligation_gen);
+                        let ok = apply_cancellation_already_committed(
+                            &hub_i.handoff,
+                            &hub_i.session_stream,
+                            &item,
+                            lease_i,
+                            256,
+                            now + 100,
+                            |_skey, _lease_arg, _pid_arg| {
+                                let calls = Arc::clone(&disc_calls_i);
+                                let allow = Arc::clone(&disc_ok_i);
+                                async move {
+                                    calls.fetch_add(1, Ordering::SeqCst);
+                                    allow.load(Ordering::SeqCst)
+                                }
+                            },
+                        )
+                        .await;
+                        assert!(ok);
+                        Ok(ok)
+                    }
+                }
+            })
+            .await;
+
+        assert_eq!(confirmed_2, 1);
+        assert_eq!(remaining_2, 0);
+        assert_eq!(disconnect_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            hub.session_stream
+                .lookup_local_writer_lease(epoch_2, skey.session_id, skey.host_incarnation, 2)
+                .is_none(),
+            "epoch 2 lease cache must remain unpolluted after host-confirmed revocation"
         );
     }
 }

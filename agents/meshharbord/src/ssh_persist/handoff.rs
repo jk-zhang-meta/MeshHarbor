@@ -100,13 +100,19 @@ pub struct DisposedPendingHandoff {
 
 /// Durable cancellation obligation retained until `ssh-pty-host` positively confirms
 /// cancellation/revocation, reports `AlreadyCommitted`, OR the session is positively
-/// confirmed exited (`Board A F2`, `Board A F7`, `Board C #1`).
+/// confirmed exited (`Board A F2`, `Board A F7`, `Board C #1`, `R7-A2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingHandoffCancellation {
     pub handoff_id: Uuid,
     pub session_key: SessionKey,
     pub reason: String,
     pub revoke_if_committed: bool,
+    /// Account epoch that created this handoff transaction; cancellation retries MUST fence
+    /// `AlreadyCommitted` lease adoption strictly against this epoch (`R7-A2`, `Board C #2`).
+    pub originating_account_epoch: u64,
+    /// Monotonic obligation revision incremented on creation and on every strength upgrade
+    /// (e.g. `revoke_if_committed: false -> true` on account transition — `R7-A2`, `Board C #2`).
+    pub obligation_gen: u64,
     pub queued_at_unix_ms: u64,
     pub attempts: u32,
 }
@@ -145,6 +151,8 @@ struct HandoffStore {
     /// Retained cancellation obligations retried until the target host positively confirms
     /// cancellation/revocation OR the target session is confirmed exited (`Board A F7`).
     pending_handoff_cancellations: HashMap<Uuid, PendingHandoffCancellation>,
+    /// Monotonic generator for [`PendingHandoffCancellation::obligation_gen`] (`R7-A2`).
+    next_obligation_gen: u64,
 }
 
 /// Local-daemon owner of transactional native-terminal handoffs.
@@ -167,10 +175,17 @@ impl HandoffManager {
                 committed_leases: HashMap::new(),
                 disposed_handoffs: HashMap::new(),
                 pending_handoff_cancellations: HashMap::new(),
+                next_obligation_gen: 1,
             }),
             cancel_notify: Arc::new(Notify::new()),
             cancel_worker_started: AtomicBool::new(false),
         }
+    }
+
+    fn alloc_obligation_gen(store: &mut HandoffStore) -> u64 {
+        let allocated = store.next_obligation_gen;
+        store.next_obligation_gen = allocated.saturating_add(1);
+        allocated
     }
 
     pub fn cancel_notifier(&self) -> Arc<Notify> {
@@ -209,6 +224,7 @@ impl HandoffManager {
         guard.current_principal_id = new_principal;
         guard.current_account_epoch = account_epoch;
         let mut disposed = Vec::new();
+        let mut upgraded_existing_obligation = false;
         if changed {
             let prior_ids: Vec<Uuid> = guard
                 .records
@@ -221,6 +237,7 @@ impl HandoffManager {
                 let had_in_flight = guard.in_flight_commits.contains(id);
                 guard.committed_leases.remove(id);
                 let disposed_entry = if let Some(tx) = guard.records.get_mut(id) {
+                    let tx_origin_epoch = tx.account_epoch;
                     let recipient_binding_id = match tx.state {
                         HandoffState::Prepared {
                             recipient_binding_id,
@@ -237,39 +254,70 @@ impl HandoffManager {
                             .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
                     }
                     if had_pending_commit || had_in_flight {
-                        Some(DisposedPendingHandoff {
-                            handoff_id: *id,
-                            session_key: tx.session_key,
-                            principal_id: tx.principal_id.clone(),
-                            recipient_binding_id,
-                        })
+                        Some((
+                            DisposedPendingHandoff {
+                                handoff_id: *id,
+                                session_key: tx.session_key,
+                                principal_id: tx.principal_id.clone(),
+                                recipient_binding_id,
+                            },
+                            tx_origin_epoch,
+                        ))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                if let Some(entry) = disposed_entry {
+                if let Some((entry, tx_origin_epoch)) = disposed_entry {
                     guard.disposed_handoffs.insert(
                         *id,
                         now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
                     );
+                    let next_gen = Self::alloc_obligation_gen(&mut guard);
                     guard
                         .pending_handoff_cancellations
                         .entry(*id)
                         .and_modify(|existing| {
                             existing.reason = "account_epoch_changed".to_string();
                             existing.revoke_if_committed = true;
+                            existing.obligation_gen = next_gen;
                         })
                         .or_insert_with(|| PendingHandoffCancellation {
                             handoff_id: *id,
                             session_key: entry.session_key,
                             reason: "account_epoch_changed".to_string(),
                             revoke_if_committed: true,
+                            originating_account_epoch: tx_origin_epoch,
+                            obligation_gen: next_gen,
                             queued_at_unix_ms: now_ms,
                             attempts: 0,
                         });
                     disposed.push(entry);
+                }
+            }
+            // Upgrade ANY pre-existing non-revoking cancellation obligation from a prior epoch
+            // (e.g. from `/abort` or recipient disconnect retry) to `revoke_if_committed = true`
+            // with a strictly incremented `obligation_gen` (`R7-A2`, `Board C #2`)!
+            let upgrade_ids: Vec<Uuid> = guard
+                .pending_handoff_cancellations
+                .iter()
+                .filter(|(_, item)| {
+                    item.originating_account_epoch != account_epoch && !item.revoke_if_committed
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            for id in upgrade_ids {
+                let next_gen = Self::alloc_obligation_gen(&mut guard);
+                guard.disposed_handoffs.insert(
+                    id,
+                    now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
+                );
+                if let Some(existing) = guard.pending_handoff_cancellations.get_mut(&id) {
+                    existing.reason = "account_epoch_changed".to_string();
+                    existing.revoke_if_committed = true;
+                    existing.obligation_gen = next_gen;
+                    upgraded_existing_obligation = true;
                 }
             }
             // Prune any orphaned auxiliary entries belonging to prior epochs (`Board A P2-E`).
@@ -303,7 +351,7 @@ impl HandoffManager {
             }
             Self::gc_expired_retention(&mut guard, now_ms);
         }
-        let notify = !disposed.is_empty();
+        let notify = !disposed.is_empty() || upgraded_existing_obligation;
         drop(guard);
         if notify {
             self.cancel_notify.notify_one();
@@ -313,7 +361,9 @@ impl HandoffManager {
 
     /// Enqueue a durable host-cancellation obligation with explicit `revoke_if_committed`
     /// policy (`false` for client `/abort` so a raced commit is adopted cleanly; `true` for
-    /// account transitions so a disposed account's lease is always revoked — `Board A F2`, `F7`).
+    /// account transitions so a disposed account's lease is always revoked — `Board A F2`, `F7`, `R7-A2`).
+    ///
+    /// Returns the stored monotonic `obligation_gen` for generation-fenced confirmation.
     pub fn enqueue_pending_cancellation_with_mode(
         &self,
         handoff_id: Uuid,
@@ -321,9 +371,9 @@ impl HandoffManager {
         reason: impl Into<String>,
         revoke_if_committed: bool,
         now_ms: u64,
-    ) {
+    ) -> u64 {
         let reason_str = reason.into();
-        {
+        let stored_gen = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if revoke_if_committed {
                 guard.disposed_handoffs.insert(
@@ -331,19 +381,36 @@ impl HandoffManager {
                     now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS),
                 );
             }
-            if let Some(tx) = guard.records.get_mut(&handoff_id) {
+            let originating_account_epoch = if let Some(tx) = guard.records.get_mut(&handoff_id) {
                 tx.status_retention_until_unix_ms = tx
                     .status_retention_until_unix_ms
                     .max(now_ms.saturating_add(HANDOFF_STATUS_RETENTION_TTL_MS));
-            }
-            guard
+                tx.account_epoch
+            } else {
+                guard.current_account_epoch
+            };
+            let needs_new_gen = match guard.pending_handoff_cancellations.get(&handoff_id) {
+                None => true,
+                Some(existing) => !existing.revoke_if_committed && revoke_if_committed,
+            };
+            let allocated_gen = if needs_new_gen {
+                Some(Self::alloc_obligation_gen(&mut guard))
+            } else {
+                None
+            };
+            let entry = guard
                 .pending_handoff_cancellations
                 .entry(handoff_id)
                 .and_modify(|existing| {
                     if revoke_if_committed || !existing.revoke_if_committed {
                         existing.reason = reason_str.clone();
                     }
-                    existing.revoke_if_committed |= revoke_if_committed;
+                    if !existing.revoke_if_committed && revoke_if_committed {
+                        existing.revoke_if_committed = true;
+                        if let Some(new_gen) = allocated_gen {
+                            existing.obligation_gen = new_gen;
+                        }
+                    }
                     existing.session_key = session_key;
                 })
                 .or_insert_with(|| PendingHandoffCancellation {
@@ -351,11 +418,15 @@ impl HandoffManager {
                     session_key,
                     reason: reason_str,
                     revoke_if_committed,
+                    originating_account_epoch,
+                    obligation_gen: allocated_gen.unwrap_or(1),
                     queued_at_unix_ms: now_ms,
                     attempts: 0,
                 });
-        }
+            entry.obligation_gen
+        };
         self.cancel_notify.notify_one();
+        stored_gen
     }
 
     /// Enqueue a durable host-cancellation obligation (with `revoke_if_committed = true`,
@@ -366,8 +437,8 @@ impl HandoffManager {
         session_key: SessionKey,
         reason: impl Into<String>,
         now_ms: u64,
-    ) {
-        self.enqueue_pending_cancellation_with_mode(handoff_id, session_key, reason, true, now_ms);
+    ) -> u64 {
+        self.enqueue_pending_cancellation_with_mode(handoff_id, session_key, reason, true, now_ms)
     }
 
     pub fn is_cancellation_pending(&self, handoff_id: Uuid) -> bool {
@@ -446,8 +517,32 @@ impl HandoffManager {
         guard.pending_handoff_cancellations.len()
     }
 
-    /// Remove a pending cancellation obligation ONLY after positive host confirmation
-    /// or confirmed session termination (`Board A F7`).
+    /// Remove a pending cancellation obligation ONLY IF the currently stored
+    /// `obligation_gen` matches `expected_obligation_gen` (`R7-A2`, `Board C #2`).
+    ///
+    /// If an account transition upgraded the obligation while host IPC was in flight
+    /// (`current.obligation_gen > expected_obligation_gen`), this returns `false` and
+    /// retains the stronger obligation queued for retry!
+    pub fn mark_cancellation_confirmed_if_gen(
+        &self,
+        handoff_id: Uuid,
+        expected_obligation_gen: u64,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = guard
+            .pending_handoff_cancellations
+            .get(&handoff_id)
+            .is_some_and(|entry| entry.obligation_gen == expected_obligation_gen);
+        if matches {
+            guard.pending_handoff_cancellations.remove(&handoff_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove a pending cancellation obligation ONLY after positive host-confirmed revocation
+    /// or session exit (convenience helper for callers that already confirmed `revoke_if_committed = true`).
     pub fn mark_cancellation_confirmed(&self, handoff_id: Uuid) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -477,6 +572,9 @@ impl HandoffManager {
     /// `try_cancel` returns `Ok(true)` ONLY when the target host positively confirmed
     /// cancellation/revocation OR the session is positively confirmed exited. Any `Ok(false)`
     /// or `Err(_)` retains the obligation for future retries (NEVER discarded!).
+    /// Removal is strictly fenced by `item.obligation_gen` via
+    /// [`Self::mark_cancellation_confirmed_if_gen`] so an in-flight stale attempt can NEVER
+    /// erase an obligation upgraded concurrently during an account transition (`R7-A2`, `Board C #2`)!
     /// Returns `(confirmed_count, still_pending_count)`.
     pub async fn drain_pending_cancellations_with<F, Fut>(&self, mut try_cancel: F) -> (usize, usize)
     where
@@ -494,7 +592,8 @@ impl HandoffManager {
             }
             match try_cancel(item.clone()).await {
                 Ok(true) => {
-                    if self.mark_cancellation_confirmed(item.handoff_id) {
+                    if self.mark_cancellation_confirmed_if_gen(item.handoff_id, item.obligation_gen)
+                    {
                         confirmed += 1;
                     }
                 }
@@ -990,6 +1089,9 @@ impl HandoffManager {
 
     /// Record the committed [`WriterLease`] + `confirmed_input_offset` for `handoff_id`
     /// so `POST /commit` and `GET /handoff/{id}` return complete authoritative lease metadata.
+    ///
+    /// Ignores stale-epoch or disposed transactions so a late async completion can NEVER
+    /// repopulate `committed_leases` after an account transition (`R7-A2`).
     pub fn record_committed_lease(
         &self,
         handoff_id: Uuid,
@@ -997,6 +1099,14 @@ impl HandoffManager {
         confirmed_input_offset: u64,
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.disposed_handoffs.contains_key(&handoff_id)
+            || guard
+                .records
+                .get(&handoff_id)
+                .is_some_and(|tx| tx.account_epoch != guard.current_account_epoch)
+        {
+            return;
+        }
         guard
             .committed_leases
             .insert(handoff_id, (lease, confirmed_input_offset));
@@ -1529,5 +1639,51 @@ mod tests {
         assert_eq!(run_sweep().await, (1, 0));
         assert_eq!(mgr.pending_cancellation_count(), 0);
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn upgraded_cancellation_obligation_bumps_gen_and_rejects_stale_confirmation() {
+        let mgr = HandoffManager::new("user-alice", 1);
+        let auth = LocalCallerAuth {
+            principal_id: "user-alice".into(),
+            account_epoch: 1,
+        };
+        let t0 = 30_000_000u64;
+        let key = sample_key();
+
+        let tx = mgr.create_handoff(&auth, key, 1, t0).unwrap();
+        let _prep = mgr.claim_recipient(tx.handoff_id, &auth, 901, t0 + 100).unwrap();
+
+        // Enqueue non-revoking `/abort` cancellation obligation in epoch 1.
+        let gen1 = mgr.enqueue_pending_cancellation_with_mode(
+            tx.handoff_id,
+            key,
+            "client_abort",
+            false,
+            t0 + 200,
+        );
+        let snap1 = mgr.pending_cancellation_for(tx.handoff_id).unwrap();
+        assert_eq!(snap1.originating_account_epoch, 1);
+        assert!(!snap1.revoke_if_committed);
+        assert_eq!(snap1.obligation_gen, gen1);
+
+        // Account transitions to epoch 2 -> upgrades stored obligation to `revoke_if_committed = true`
+        // and monotonically increments `obligation_gen` while preserving `originating_account_epoch = 1`!
+        let _ = mgr.set_active_account("user-bob", 2, t0 + 300);
+        let snap2 = mgr.pending_cancellation_for(tx.handoff_id).unwrap();
+        assert_eq!(snap2.originating_account_epoch, 1);
+        assert!(snap2.revoke_if_committed);
+        assert!(snap2.obligation_gen > gen1);
+
+        // Stale gen1 confirmation MUST NOT remove the upgraded obligation!
+        assert!(
+            !mgr.mark_cancellation_confirmed_if_gen(tx.handoff_id, gen1),
+            "stale obligation_gen must never clear an upgraded cancellation obligation"
+        );
+        assert!(mgr.is_cancellation_pending(tx.handoff_id));
+
+        // Matching upgraded obligation_gen removes it cleanly!
+        assert!(mgr.mark_cancellation_confirmed_if_gen(tx.handoff_id, snap2.obligation_gen));
+        assert!(!mgr.is_cancellation_pending(tx.handoff_id));
     }
 }
