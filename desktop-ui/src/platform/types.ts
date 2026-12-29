@@ -1557,3 +1557,475 @@ export interface AlertEvent {
   triggered_at_ms: number
   resolved_at_ms?: number | null
 }
+
+// ── Next-Gen SSH Sessions, Replay, Two-Tier Search & Fleet Exec ────────────
+
+export type SessionProcessState = 'starting' | 'running' | 'exited' | 'lost' | 'unknown'
+export type SessionConnectivityState = 'online' | 'offline'
+export type SessionAttachmentState = 'detached' | 'attached' | 'handoff_pending' | 'quiescing'
+export type SessionRecordingState =
+  | 'active'
+  | 'compacted'
+  | 'complete'
+  | 'interrupted'
+  | 'disabled'
+  | 'unavailable'
+
+export type PersistenceAxisVerdict = 'yes' | 'degraded' | 'no' | 'unknown'
+
+export interface PersistenceCapabilities {
+  survives_daemon_restart: PersistenceAxisVerdict
+  survives_package_upgrade: PersistenceAxisVerdict
+  survives_user_logout: PersistenceAxisVerdict
+  survives_host_crash: PersistenceAxisVerdict
+  survives_reboot: PersistenceAxisVerdict
+  detail?: string
+}
+
+export type CommandBlockProvenance =
+  | 'ShellReported'
+  | 'TerminalMarkerDerived'
+  | 'ProcessTransitionEstimate'
+
+export type CommandBlockConfidence = 'high' | 'medium' | 'low'
+
+export interface SessionCommandBlock {
+  block_id: string
+  provenance: CommandBlockProvenance
+  confidence: CommandBlockConfidence
+  command_text: string | null
+  cwd?: string | null
+  exit_code: number | null
+  started_at_ms: number
+  ended_at_ms?: number | null
+  duration_ms?: number | null
+  replay_offset_ms?: number
+}
+
+export interface SessionProcessNode {
+  pid: number
+  ppid: number
+  name: string
+  cmdline: string
+  cpu_pct: number
+  rss_mb: number
+}
+
+export interface SessionLatencyTelemetry {
+  local_sched_ms: number | null
+  transport_rtt_ms: number | null
+  pty_commit_ms: number | null
+}
+
+export interface RecordingRetainedRange {
+  start_offset: number
+  end_offset: number
+  start_ms: number
+  end_ms: number
+  frame_count: number
+}
+
+export interface RecordingCompactionGap {
+  raw_offset_start: number
+  raw_offset_end: number
+  reason: string
+  dropped_bytes: number
+}
+
+export interface RecordingManifest {
+  session_id: string
+  recording_state: SessionRecordingState
+  completeness: 'complete' | 'compacted' | 'interrupted' | 'unavailable'
+  unavailable_reason?: string | null
+  pinned: boolean
+  total_bytes: number
+  duration_ms: number
+  cols: number
+  rows: number
+  retained_ranges: RecordingRetainedRange[]
+  compaction_gaps: RecordingCompactionGap[]
+  tail_excerpt?: string
+  non_utf8_replacements?: number
+}
+
+export interface SshSessionSummary {
+  session_id: string
+  short_id: string
+  agent_id: string
+  host_incarnation: string
+  device_name: string
+  device_os?: string
+  name: string | null
+  tags: string[]
+  remote_user: string
+  principal_id: string
+  cwd: string | null
+  fg_process: string | null
+  process_state: SessionProcessState
+  connectivity_state: SessionConnectivityState
+  attachment_state: SessionAttachmentState
+  recording_state: SessionRecordingState
+  recording_unavailable_reason?: string | null
+  pinned: boolean
+  writer_gen: number
+  writer_device: string | null
+  writer_principal: string | null
+  watcher_count: number
+  carrier_kind: 'direct' | 'relay' | 'derp' | 'offline'
+  carrier_rtt_ms: number | null
+  created_at_ms: number
+  last_activity_ms: number
+  duration_secs: number
+  exit_code: number | null
+  cols: number
+  rows: number
+  metadata_revision: number
+  persistence_caps: PersistenceCapabilities
+  latency: SessionLatencyTelemetry
+  process_tree: SessionProcessNode[]
+  command_blocks: SessionCommandBlock[]
+  recording_manifest: RecordingManifest
+  tail_lines: string[]
+}
+
+export interface SessionPeekPreview {
+  session_id: string
+  cwd: string | null
+  fg_process: string | null
+  cols: number
+  rows: number
+  captured_at_ms: number
+  lines: string[]
+}
+
+export interface OpenSessionInput {
+  agent_id: string
+  remote_user?: string
+  command?: string
+  name?: string
+  tags?: string[]
+  initial_cols?: number
+  initial_rows?: number
+  record_opt_out?: boolean
+  notify_min_secs?: number
+  notify_on_nonzero?: boolean
+}
+
+export interface WriterConflictDetail {
+  session_id: string
+  holder_device: string
+  holder_principal: string
+  writer_gen: number
+  active_binding_connected: boolean
+  idle_secs: number
+}
+
+export type SessionControlAction =
+  | 'attach'
+  | 'watch'
+  | 'handoff'
+  | 'steal'
+  | 'detach'
+  | 'signal'
+  | 'kill'
+  | 'query_status'
+
+export interface SessionControlRequestInput {
+  session_id: string
+  agent_id: string
+  host_incarnation: string
+  action: SessionControlAction
+  expected_writer_gen?: number
+  deadline_ms?: number
+  quiesce_wait_ms?: number
+  signal?: 'INT' | 'TERM' | 'HUP' | 'KILL' | 'QUIT' | 'WINCH'
+  force?: boolean
+}
+
+export interface SessionControlOutcome {
+  ok: boolean
+  status: 'active' | 'watching' | 'detached' | 'killed' | 'writer_occupied' | 'quiescence_pending' | 'request_expired'
+  writer_gen?: number
+  binding_gen?: number
+  binding_id?: string
+  conflict?: WriterConflictDetail
+  blocked_since_ms?: number
+  message?: string
+}
+
+export type NativeTerminalApp =
+  | 'auto'
+  | 'iterm2'
+  | 'ghostty'
+  | 'terminal_app'
+  | 'windows_terminal'
+  | 'conhost'
+  | 'powershell'
+  | 'linux_default'
+
+export interface NativeTerminalAppOption {
+  id: NativeTerminalApp
+  label: string
+  available: boolean
+  recommended: boolean
+}
+
+export type HandoffTxState = 'pending' | 'prepared' | 'committed' | 'expired' | 'aborted'
+
+export interface HandoffTransactionView {
+  handoff_id: string
+  account_epoch: number
+  principal_id: string
+  session_id: string
+  expected_writer_gen: number
+  state: HandoffTxState
+  new_writer_gen?: number
+  recipient_binding_id?: string
+  prepare_expires_at_ms: number
+  status_retention_until_ms: number
+}
+
+export interface LaunchNativeHandoffResult {
+  ok: boolean
+  handoff_id: string
+  launched_app: NativeTerminalApp
+  kept_embedded_writer: boolean
+  error?: string
+}
+
+export interface ReplayChunkEvent {
+  offset_ms: number
+  raw_offset: number
+  data: string
+  block_id?: string
+  gap_dropped_bytes?: number
+}
+
+export interface ReplaySessionBundle {
+  session: SshSessionSummary
+  manifest: RecordingManifest
+  events: ReplayChunkEvent[]
+}
+
+export interface RecordingExportResult {
+  format: 'cast' | 'mhrec'
+  filename: string
+  mime_type: string
+  content_text: string
+  byte_length: number
+  non_utf8_replacements: number
+  compaction_gaps: number
+}
+
+export interface TwoTierSearchHit {
+  hit_id: string
+  session_id: string
+  device_name: string
+  session_name: string | null
+  tier: 'metadata' | 'recording'
+  matched_at_ms: number
+  replay_offset_ms: number
+  line_excerpt: string
+  highlight_term: string
+  command_text?: string | null
+  exit_code?: number | null
+}
+
+export interface TwoTierSearchCoverage {
+  searched_nodes: number
+  offline_nodes: number
+  timed_out_nodes: number
+  truncated: boolean
+  elapsed_ms: number
+}
+
+export interface TwoTierSearchResponse {
+  query: string
+  hits: TwoTierSearchHit[]
+  coverage: TwoTierSearchCoverage
+}
+
+export interface SessionDirectoryUsage {
+  accounted_bytes: number
+  max_bytes: number
+  live_sessions: number
+  total_sessions: number
+  max_sessions: number
+  pinned_sessions: number
+  max_pinned_sessions: number
+  metadata_quota_degraded: boolean
+}
+
+// ── Fleet Exec Jobs & Typed Snippets ───────────────────────────────────────
+
+export type SnippetExecutionMode = 'Argv' | 'ShellTyped' | 'RawShellTemplate'
+export type SnippetParamType = 'string' | 'integer' | 'enum' | 'secret'
+
+export interface SnippetParamSpec {
+  name: string
+  label: string
+  param_type: SnippetParamType
+  required: boolean
+  default_value?: string
+  description?: string
+  enum_options?: string[]
+  env_name?: string
+}
+
+export interface ExecSnippet {
+  id: string
+  name: string
+  description: string
+  execution_mode: SnippetExecutionMode
+  command_template: string
+  argv?: string[]
+  tags: string[]
+  params: SnippetParamSpec[]
+  timeout_secs: number
+  updated_at_ms: number
+}
+
+export type ExecRunStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'unreachable'
+  | 'unknown'
+  | 'cancel_requested'
+  | 'cancelled_before_start'
+  | 'secret_expired'
+
+export type ExecContainmentStatus = 'confirmed_clean' | 'best_effort_pgid' | 'unconfirmed'
+export type ExecDrainStatus = 'complete' | 'incomplete_inherited_fd' | 'truncated'
+
+export interface ExecOutputChunk {
+  stream: 'stdout' | 'stderr'
+  stream_offset: number
+  ts_ms: number
+  text: string
+}
+
+export interface ExecJobTargetRun {
+  attempt_id: string
+  agent_id: string
+  device_name: string
+  device_os?: string
+  status: ExecRunStatus
+  exit_code: number | null
+  containment_status: ExecContainmentStatus
+  output_drain_status: ExecDrainStatus
+  started_at_ms: number | null
+  ended_at_ms: number | null
+  duration_ms: number
+  error_detail?: string | null
+  chunks: ExecOutputChunk[]
+}
+
+export interface ExecJobView {
+  job_id: string
+  title: string
+  command_preview: string
+  execution_mode: SnippetExecutionMode
+  snippet_id?: string | null
+  snippet_name?: string | null
+  has_secret_params: boolean
+  public_params: Record<string, string>
+  redacted_param_names: string[]
+  created_at_ms: number
+  created_by: string
+  timeout_secs: number
+  runs: ExecJobTargetRun[]
+}
+
+export interface CreateExecJobInput {
+  title?: string
+  target_agent_ids: string[]
+  command: string
+  execution_mode: SnippetExecutionMode
+  snippet_id?: string | null
+  public_params?: Record<string, string>
+  secret_params?: Record<string, string>
+  timeout_secs?: number
+  concurrency?: number
+}
+
+export interface RerunExecJobInput {
+  job_id: string
+  include_unknown: boolean
+  secret_params?: Record<string, string>
+}
+
+// ── Dedicated Terminal Binary Stream Events & Error Banners ────────────────
+
+export type TerminalStreamRole = 'writer' | 'observer' | 'replay'
+
+export interface TerminalStreamOpenInput {
+  account_epoch: number
+  agent_id: string
+  session_id: string
+  host_incarnation: string
+  role: TerminalStreamRole
+  initial_credit_bytes?: number
+}
+
+export interface TerminalStreamOpenResult {
+  stream_id: string
+  account_epoch: number
+  output_generation: number
+  initial_credit_bytes: number
+}
+
+export interface SnapshotBarrierData {
+  barrier_seq: number
+  at_offset: number
+  resize_seq: number
+  cols: number
+  rows: number
+  degraded: boolean
+  state_b64: string
+  parser_carry_b64: string
+}
+
+export interface TerminalStreamFrameEvent {
+  account_epoch: number
+  stream_id: string
+  output_generation: number
+  kind: 'ready' | 'output' | 'snapshot_barrier' | 'input_ack' | 'control' | 'error' | 'close'
+  start_offset?: number
+  data_b64?: string
+  written_offset?: number
+  pty_commit_ms?: number
+  local_sched_ms?: number
+  barrier?: SnapshotBarrierData
+  error?: string
+  close_reason?: string
+}
+
+export type TerminalBannerCode =
+  | 'WriterOccupied'
+  | 'QuiescencePending'
+  | 'RequestExpired'
+  | 'secret_expired'
+  | 'offline_host'
+  | 'zero_local_blob_budget'
+  | 'PinQuotaExceeded'
+  | 'webgl_fallback'
+
+export interface TerminalNotifyCompletionInput {
+  dedup_key: string
+  title: string
+  body: string
+  duration_ms: number
+  exit_code: number | null
+  force?: boolean
+  session_id?: string
+  job_id?: string
+}
+
+export interface TerminalNotifyCompletionResult {
+  dispatched: boolean
+  deduplicated: boolean
+  skipped_below_threshold: boolean
+}

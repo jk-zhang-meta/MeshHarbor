@@ -483,6 +483,12 @@ const routes: RouteRecordRaw[] = [
             meta: { module: 'fleet', titleKey: 'nav.gpuServers' },
           },
           {
+            path: 'terminal',
+            name: 'terminal-hub',
+            component: routeLoaders.terminalHub,
+            meta: { titleKey: 'mh.terminal.title' },
+          },
+          {
             // Unified Smart Mesh VPN & Proxy (zero-subscription template groups, remote router gateways, admin RBAC/transit).
             path: 'vpn',
             name: 'vpn',

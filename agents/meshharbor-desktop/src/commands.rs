@@ -1227,6 +1227,7 @@ fn bump_auth_epoch() -> u64 {
     invalidate_consent_snapshot_cache();
     crate::native_viewer::stop_all_viewers();
     crate::safe_browser::stop_all_safe_browsers();
+    crate::terminal_stream::dispose_all_streams("auth_epoch_changed");
     crate::route_b_bridge::clear_sensitive_session_caches();
     CONSENT_WATCH_WAKE.notify_one();
     crate::tray::wake_on_auth_epoch_bump();

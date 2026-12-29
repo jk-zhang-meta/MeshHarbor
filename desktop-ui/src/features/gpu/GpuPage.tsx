@@ -23,6 +23,8 @@ import {
   RefreshCw,
   RotateCcw,
   Server,
+  Terminal,
+  TerminalSquare,
   Thermometer,
   Users,
   Zap,
@@ -69,6 +71,8 @@ import {
 } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/cn'
+import { useOptionalDesktopRouter } from '@/app/RouterContext'
+import { formatHashUrl } from '@/app/routes'
 
 type GpuTab = 'cluster' | 'users'
 type KpiFilter = 'all' | 'free' | 'busy' | 'fault' | 'online'
@@ -735,7 +739,11 @@ interface GpuHostBayCardProps {
   visibleCards: GpuCardView[]
   nowMs: number
   copiedKey: string | null
+  liveSessionCount: number
   onCopyCmd: (key: string, cmd: string) => void
+  onOpenTerminal: (agentId: string) => void
+  onQuickExec: (agentId: string) => void
+  onViewSessions: (agentId: string) => void
 }
 
 function GpuHostBayCard({
@@ -743,7 +751,11 @@ function GpuHostBayCard({
   visibleCards,
   nowMs,
   copiedKey,
+  liveSessionCount,
   onCopyCmd,
+  onOpenTerminal,
+  onQuickExec,
+  onViewSessions,
 }: GpuHostBayCardProps) {
   const { tr } = useI18n()
   const presence = hostPresence(host, tr)
@@ -830,10 +842,47 @@ function GpuHostBayCard({
             {tr(`${freeCards.length}/${host.total_count} 空闲`, `${freeCards.length}/${host.total_count} Free`)}
           </Badge>
 
+          {liveSessionCount > 0 && (
+            <button
+              type="button"
+              data-testid={`gpu-host-sessions-${host.agent_id}`}
+              onClick={() => onViewSessions(host.agent_id)}
+              title={tr('查看该 GPU 主机活跃终端会话', 'View active terminal sessions')}
+            >
+              <Badge tone="primary" size="xs" mono>
+                <TerminalSquare className="h-2.5 w-2.5" aria-hidden="true" />
+                {tr(`${liveSessionCount} 会话`, `${liveSessionCount} live`)}
+              </Badge>
+            </button>
+          )}
+
           {visibleCards.length !== host.gpus.length && (
             <Badge tone="primary" size="xs" mono>
               {tr(`筛出 ${visibleCards.length}/${host.gpus.length}`, `Showing ${visibleCards.length}/${host.gpus.length}`)}
             </Badge>
+          )}
+
+          {host.is_online && (
+            <>
+              <Button
+                variant="tonal"
+                size="xs"
+                data-testid={`gpu-open-terminal-${host.agent_id}`}
+                icon={<TerminalSquare className="h-3 w-3" aria-hidden="true" />}
+                onClick={() => onOpenTerminal(host.agent_id)}
+              >
+                {tr('终端', 'Terminal')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                data-testid={`gpu-quick-exec-${host.agent_id}`}
+                icon={<Terminal className="h-3 w-3" aria-hidden="true" />}
+                onClick={() => onQuickExec(host.agent_id)}
+              >
+                {tr('快速执行', 'Quick Exec')}
+              </Button>
+            </>
           )}
 
           <Button
@@ -1195,8 +1244,33 @@ function UsersUsagePanel({
 export default function GpuPage() {
   const { tr, locale } = useI18n()
   const toast = useToast()
+  const router = useOptionalDesktopRouter()
+  const navigateTerminal = (params: Record<string, string>) => {
+    if (router) {
+      router.navigate('terminal', params)
+    } else if (typeof window !== 'undefined') {
+      window.location.hash = formatHashUrl('terminal', params)
+    }
+  }
   const epoch = useAccountEpoch()
   const visible = useDocumentVisible()
+
+  const gpuSessionsQuery = useQuery({
+    queryKey: queryKeys.terminal.sessions(epoch),
+    queryFn: () => desktopApi.terminal.listSessions(),
+    staleTime: 10_000,
+    refetchInterval: visible ? 15_000 : false,
+  })
+
+  const liveSessionsByHost = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const s of gpuSessionsQuery.data ?? []) {
+      if (s.process_state === 'running') {
+        counts.set(s.agent_id, (counts.get(s.agent_id) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [gpuSessionsQuery.data])
 
   const [activeTab, setActiveTab] = useState<GpuTab>('cluster')
   const [isTabPending, startTransition] = useTransition()
@@ -1606,7 +1680,17 @@ export default function GpuPage() {
                   visibleCards={cards}
                   nowMs={nowMs}
                   copiedKey={copiedKey}
+                  liveSessionCount={liveSessionsByHost.get(host.agent_id) ?? 0}
                   onCopyCmd={(key, cmd) => void handleCopyCmd(key, cmd)}
+                  onOpenTerminal={(agentId) =>
+                    navigateTerminal({ tab: 'sessions', openDevice: agentId })
+                  }
+                  onQuickExec={(agentId) =>
+                    navigateTerminal({ tab: 'exec', target: agentId })
+                  }
+                  onViewSessions={(agentId) =>
+                    navigateTerminal({ tab: 'sessions', openDevice: agentId })
+                  }
                 />
               ))}
             </div>

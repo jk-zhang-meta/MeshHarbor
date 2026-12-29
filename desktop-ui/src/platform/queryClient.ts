@@ -110,6 +110,18 @@ export const queryKeys = {
     rules: (epoch: number, tenantId: string) => ['alerts', epoch, 'rules', tenantId] as const,
     events: (epoch: number, tenantId: string) => ['alerts', epoch, 'events', tenantId] as const,
   },
+  terminal: {
+    all: (epoch: number) => ['terminal', epoch] as const,
+    sessions: (epoch: number) => ['terminal', epoch, 'sessions'] as const,
+    sessionDetail: (epoch: number, sessionId: string) =>
+      ['terminal', epoch, 'session', sessionId] as const,
+    usage: (epoch: number) => ['terminal', epoch, 'usage'] as const,
+    nativeApps: (epoch: number) => ['terminal', epoch, 'nativeApps'] as const,
+    execJobs: (epoch: number) => ['terminal', epoch, 'execJobs'] as const,
+    snippets: (epoch: number) => ['terminal', epoch, 'snippets'] as const,
+    replay: (epoch: number, sessionId: string) =>
+      ['terminal', epoch, 'replay', sessionId] as const,
+  },
 } as const
 
 function subscribeDocumentVisibility(callback: () => void): () => void {

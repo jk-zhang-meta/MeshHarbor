@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Copyright (C) 2026 G ROX EOOD */
 @import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
 
 /*
  * MeshHarbor 9.0 — Apple Native Experience (macOS Sequoia / iOS 18 HIG)

@@ -5037,6 +5037,7 @@ name = "meshharbor-desktop"
 version = "9.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "gethostname 0.5.0",
  "gio",
  "meshharbor-localapi",
@@ -5045,9 +5046,12 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "rand 0.9.4",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha1 0.10.6",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -5057,6 +5061,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "webkit2gtk",
  "webview2-com",
  "windows-core 0.61.2",

@@ -59,7 +59,7 @@ fn desktop_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-fn validate_oid(raw: &str, label: &str) -> Result<String, String> {
+pub(crate) fn validate_oid(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.len() == 24 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(trimmed)
@@ -68,19 +68,22 @@ fn validate_oid(raw: &str, label: &str) -> Result<String, String> {
     }
 }
 
-/// Clear all in-memory sensitive caches (clipboard history ring) on sign-out or account switch.
+/// Clear all in-memory sensitive caches (clipboard history ring, terminal streams,
+/// and notification dedup ring) on sign-out or account switch.
 pub fn clear_sensitive_session_caches() {
     CLIPBOARD_RING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    crate::terminal_stream::dispose_all_streams("account_session_cleared");
+    crate::terminal_bridge::clear_notification_dedup();
 }
 
 /// Build an authenticated request against the device's validated primary server origin,
 /// fenced by an optional caller-captured `expected_epoch` (falling back to the current
 /// `auth_epoch`). Explicitly forbids `X-MeshHarbor-Platform-Proxy-Secret` and enforces
 /// bounded JSON replies.
-async fn central_authed_json_for_epoch(
+pub(crate) async fn central_authed_json_for_epoch(
     method: reqwest::Method,
     route: &str,
     body: Option<&Value>,
@@ -349,6 +352,13 @@ async fn probe_local_daemon_candidates(
         }
     }
     None
+}
+
+/// Resolve the authenticated loopback HTTP `(port, bearer_token)` for local `meshharbord`.
+/// Used exclusively by the dedicated terminal binary stream channel (`terminal_stream.rs`).
+pub(crate) async fn resolve_local_daemon_http_endpoint(bypass_cache: bool) -> Option<(u16, String)> {
+    let (ep, _) = discover_local_daemon_http_endpoint_inner(bypass_cache).await?;
+    Some((ep.port, ep.token))
 }
 
 async fn discover_local_daemon_http_endpoint_inner(

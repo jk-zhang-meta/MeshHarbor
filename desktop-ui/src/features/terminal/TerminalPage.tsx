@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+/**
+ * Top-level Desktop Terminal Screen (`Terminal` / `终端与任务`) — Apple Sequoia HIG.
+ *
+ * Crisp 3-tab Apple Segmented Switcher:
+ *  1. Sessions (会话中心) — Multi-tab & side-by-side split-pane `@xterm/xterm` workbench
+ *  2. Exec Studio (批量执行与指令库) — Multi-host / @tag runner + Typed Snippets + Split Matrix
+ *  3. Recordings & Search (录制回放与审计) — Two-Tier Search + Teleport-Style Replay Player
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Film, Plus, Terminal, TerminalSquare } from 'lucide-react'
+import {
+  desktopApi,
+  queryKeys,
+  useAccountEpoch,
+  useDocumentVisible,
+  type CreateExecJobInput,
+  type ExecSnippet,
+  type OpenSessionInput,
+  type ReplaySessionBundle,
+  type SessionPeekPreview,
+  type SshSessionSummary,
+  type TerminalBannerCode,
+  type TwoTierSearchResponse,
+  type WriterConflictDetail,
+} from '@/platform'
+import { readMockTerminalScenario } from '@/platform/mockTerminalData'
+import { Badge, Button, PageHeader, SegmentedControl, useToast } from '@/design-system'
+import { useI18n } from '@/lib/i18n'
+import { useDesktopRouter } from '@/app/RouterContext'
+import { terminalStreamManager } from './engine/terminalStreamManager'
+import { SessionsWorkbench } from './SessionsWorkbench'
+import { ExecStudioTab } from './ExecStudioTab'
+import { RecordingsSearchTab } from './RecordingsSearchTab'
+import {
+  ExportRecordingDialog,
+  KillConfirmDialog,
+  NewSessionDialog,
+  PeekPreviewDialog,
+  SessionInspectorDrawer,
+  SnippetParamFormDialog,
+  SnippetsDrawer,
+  WriterConflictDialog,
+} from './TerminalModals'
+
+type TerminalTabId = 'sessions' | 'exec' | 'recordings'
+
+export function TerminalPage() {
+  const { tr } = useI18n()
+  const toast = useToast()
+  const epoch = useAccountEpoch()
+  const visible = useDocumentVisible()
+  const queryClient = useQueryClient()
+  const { params, setRouteParams } = useDesktopRouter()
+
+  const initialTab: TerminalTabId =
+    params.tab === 'exec'
+      ? 'exec'
+      : params.tab === 'recordings'
+        ? 'recordings'
+        : 'sessions'
+  const [activeTab, setActiveTab] = useState<TerminalTabId>(initialTab)
+  const [activeBanner, setActiveBanner] = useState<{
+    code: TerminalBannerCode
+    detail?: string
+  } | null>(null)
+
+  // Modal & Drawer state
+  const [newSessionOpen, setNewSessionOpen] = useState(false)
+  const [newSessionDefaultAgent, setNewSessionDefaultAgent] = useState<string | undefined>(
+    undefined,
+  )
+  const [conflictSession, setConflictSession] = useState<SshSessionSummary | null>(null)
+  const [conflictDetail, setConflictDetail] = useState<WriterConflictDetail | null>(null)
+  const [killSession, setKillSession] = useState<SshSessionSummary | null>(null)
+  const [inspectorSession, setInspectorSession] = useState<SshSessionSummary | null>(null)
+  const [peekSession, setPeekSession] = useState<SshSessionSummary | null>(null)
+  const [peekPreview, setPeekPreview] = useState<SessionPeekPreview | null>(null)
+  const [exportSession, setExportSession] = useState<SshSessionSummary | null>(null)
+  const [snippetsDrawerOpen, setSnippetsDrawerOpen] = useState(false)
+  const [paramModalSnippet, setParamModalSnippet] = useState<ExecSnippet | null>(null)
+  const [snippetDraft, setSnippetDraft] = useState<{
+    snippet: ExecSnippet
+    renderedCommand: string
+    publicParams: Record<string, string>
+    secretParams: Record<string, string>
+  } | null>(null)
+
+  // Recordings & Search state
+  const [selectedReplay, setSelectedReplay] = useState<ReplaySessionBundle | null>(null)
+  const [searchResult, setSearchResult] = useState<TwoTierSearchResponse | null>(null)
+  const [searchLoading, setSearchLoading] = useState(false)
+
+  const deepLinkHandledRef = useRef<string>('')
+  const autoOpenedSessionRef = useRef<number>(-1)
+
+  const statusQuery = useQuery({
+    queryKey: queryKeys.daemon.status(epoch),
+    queryFn: () => desktopApi.daemon.getStatus(),
+    staleTime: 10_000,
+  })
+  const tenantId = statusQuery.data?.tenant_id ?? undefined
+
+  const devicesQuery = useQuery({
+    queryKey: queryKeys.daemon.devices(epoch),
+    queryFn: () => desktopApi.daemon.getDevices(1, 100),
+    staleTime: 10_000,
+  })
+
+  const sessionsQuery = useQuery({
+    queryKey: queryKeys.terminal.sessions(epoch),
+    queryFn: () => desktopApi.terminal.listSessions(tenantId),
+    refetchInterval: visible ? 10_000 : false,
+  })
+
+  const nativeAppsQuery = useQuery({
+    queryKey: queryKeys.terminal.nativeApps(epoch),
+    queryFn: () => desktopApi.terminal.listNativeApps(),
+    staleTime: 60_000,
+  })
+
+  const execJobsQuery = useQuery({
+    queryKey: queryKeys.terminal.execJobs(epoch),
+    queryFn: () => desktopApi.terminal.listExecJobs(tenantId),
+    refetchInterval: visible && activeTab === 'exec' ? 6_000 : false,
+  })
+
+  const snippetsQuery = useQuery({
+    queryKey: queryKeys.terminal.snippets(epoch),
+    queryFn: () => desktopApi.terminal.listSnippets(tenantId),
+    staleTime: 15_000,
+  })
+
+  const sessions = sessionsQuery.data ?? []
+  const devices = devicesQuery.data ?? []
+  const nativeApps = nativeAppsQuery.data ?? []
+  const jobs = execJobsQuery.data ?? []
+  const snippets = snippetsQuery.data ?? []
+
+  // Sync external URL `?tab=` changes cleanly.
+  useEffect(() => {
+    if (params.tab === 'exec' || params.tab === 'recordings' || params.tab === 'sessions') {
+      setActiveTab(params.tab)
+    }
+  }, [params.tab])
+
+  const handleOpenSession = useCallback(
+    async (session: SshSessionSummary, opts?: { inSplit?: boolean }) => {
+      if (session.connectivity_state === 'offline') {
+        setActiveBanner({ code: 'offline_host' })
+      } else if (session.recording_unavailable_reason === 'zero_local_blob_budget') {
+        setActiveBanner({ code: 'zero_local_blob_budget' })
+      }
+      await terminalStreamManager.openOrFocusSession(session, { inSplit: opts?.inSplit })
+    },
+    [],
+  )
+
+  // Auto-open the first live session once per accountEpoch so workbench opens immediately ready.
+  useEffect(() => {
+    if (sessions.length === 0) return
+    if (autoOpenedSessionRef.current === epoch) return
+    const snap = terminalStreamManager.getSnapshot()
+    if (snap.openTabIds.length > 0) {
+      autoOpenedSessionRef.current = epoch
+      return
+    }
+    autoOpenedSessionRef.current = epoch
+    const first = sessions.find((s) => s.process_state === 'running') ?? sessions[0]!
+    void handleOpenSession(first).then(() => {
+      if (readMockTerminalScenario() === 'webgl-loss') {
+        terminalStreamManager.handleWebglContextLoss(first.session_id, 'webglcontextlost')
+        setActiveBanner({ code: 'webgl_fallback' })
+      }
+    })
+  }, [sessions, epoch, handleOpenSession])
+
+  // Load initial replay & search hits when entering Recordings & Search tab.
+  useEffect(() => {
+    if (activeTab !== 'recordings' || sessions.length === 0) return
+    if (!selectedReplay) {
+      const target = sessions[0]!
+      void desktopApi.terminal
+        .getReplay(target.session_id, tenantId)
+        .then((bundle) => setSelectedReplay(bundle))
+        .catch(() => {})
+    }
+    if (!searchResult) {
+      void desktopApi.terminal
+        .searchSessions('nvidia-smi', tenantId)
+        .then((res) => setSearchResult(res))
+        .catch(() => {})
+    }
+  }, [activeTab, sessions, selectedReplay, searchResult, tenantId])
+
+  // Handle cross-screen deep-links & deterministic Playwright scenario params.
+  useEffect(() => {
+    const sig = JSON.stringify(params)
+    if (sig === deepLinkHandledRef.current || (sessions.length === 0 && devices.length === 0)) {
+      return
+    }
+    deepLinkHandledRef.current = sig
+
+    if (params.openDevice) {
+      const existing = sessions.find((s) => s.agent_id === params.openDevice)
+      if (existing) {
+        void handleOpenSession(existing)
+      } else {
+        setNewSessionDefaultAgent(params.openDevice)
+        setNewSessionOpen(true)
+      }
+    }
+    if (params.split === '1' && sessions.length >= 2) {
+      void handleOpenSession(sessions[0]!).then(() =>
+        handleOpenSession(sessions[1]!, { inSplit: true }),
+      )
+    }
+    if (params.banner) {
+      const b = params.banner as TerminalBannerCode
+      setActiveBanner({ code: b })
+      if (b === 'webgl_fallback' && sessions[0]) {
+        void handleOpenSession(sessions[0]).then(() => {
+          terminalStreamManager.handleWebglContextLoss(sessions[0]!.session_id, 'webglcontextlost')
+        })
+      }
+    }
+    if (params.modal === 'new') setNewSessionOpen(true)
+    if (params.modal === 'conflict' && sessions[0]) {
+      setConflictSession(sessions[0])
+      setConflictDetail({
+        session_id: sessions[0].session_id,
+        holder_device: sessions[0].writer_device ?? 'macbook-pro-m4',
+        holder_principal: sessions[0].writer_principal ?? 'alex@meshharbor.dev',
+        writer_gen: sessions[0].writer_gen,
+        active_binding_connected: true,
+        idle_secs: 14,
+      })
+    }
+    if (params.modal === 'kill' && sessions[0]) setKillSession(sessions[0])
+    if (params.modal === 'export' && sessions[0]) setExportSession(sessions[0])
+    if (params.modal === 'params' && snippets[1]) setParamModalSnippet(snippets[1])
+    if (params.drawer === 'inspector' && sessions[0]) setInspectorSession(sessions[0])
+    if (params.drawer === 'snippets') setSnippetsDrawerOpen(true)
+    if (params.peek === '1' && sessions[0]) {
+      setPeekSession(sessions[0])
+      void desktopApi.terminal
+        .peekSession(sessions[0].session_id, tenantId)
+        .then(setPeekPreview)
+        .catch(() => {})
+    }
+    if (params.reconnecting === '1' && sessions[0]) {
+      void handleOpenSession(sessions[0]).then(() => {
+        terminalStreamManager.setReconnecting(sessions[0]!.session_id, true)
+      })
+    }
+  }, [params, sessions, devices, snippets, tenantId, handleOpenSession])
+
+  const liveCount = useMemo(
+    () => sessions.filter((s) => s.process_state === 'running').length,
+    [sessions],
+  )
+
+  const handleTabChange = (next: TerminalTabId) => {
+    setActiveTab(next)
+    setRouteParams({ tab: next })
+  }
+
+  const handleCreateSession = async (input: OpenSessionInput) => {
+    const created = await desktopApi.terminal.openSession(input)
+    await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.sessions(epoch) })
+    await handleOpenSession(created)
+    toast.success(tr(`已创建会话 ${created.name || created.short_id}`, `Opened ${created.name || created.short_id}`))
+  }
+
+  const handleNativeHandoff = async (session: SshSessionSummary) => {
+    try {
+      const tx = await desktopApi.terminal.createNativeHandoff(
+        session.session_id,
+        session.writer_gen,
+        {
+          agentId: session.agent_id,
+          hostIncarnation: session.host_incarnation,
+          principalId: session.principal_id,
+        },
+      )
+      const launch = await desktopApi.terminal.launchNativeHandoff(tx.handoff_id, 'auto')
+      if (!launch.ok) {
+        toast.error(
+          launch.error ||
+            tr('原生终端启动失败，已保留内置写入控制权', 'Native launch failed; embedded writer kept'),
+        )
+        return
+      }
+      const status = await desktopApi.terminal.queryNativeHandoffStatus(
+        tx.handoff_id,
+        session.principal_id,
+      )
+      if (status.state === 'committed') {
+        terminalStreamManager.setRole(session.session_id, 'observer', status.new_writer_gen)
+        toast.success(
+          tr(
+            `已以无凭据事务移交至 ${launch.launched_app} (writer_gen=${status.new_writer_gen ?? session.writer_gen + 1})`,
+            `Handed off to ${launch.launched_app} (writer_gen=${status.new_writer_gen ?? session.writer_gen + 1})`,
+          ),
+        )
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : tr('原生终端移交失败', 'Native handoff failed'))
+    }
+  }
+
+  const handleControlAction = async (
+    session: SshSessionSummary,
+    action: 'handoff' | 'steal' | 'watch',
+  ) => {
+    try {
+      const outcome = await desktopApi.terminal.controlSession({
+        session_id: session.session_id,
+        agent_id: session.agent_id,
+        host_incarnation: session.host_incarnation,
+        action,
+        expected_writer_gen: session.writer_gen,
+      })
+      if (outcome.status === 'quiescence_pending') {
+        setActiveBanner({ code: 'QuiescencePending', detail: outcome.message })
+        return
+      }
+      if (outcome.status === 'request_expired') {
+        setActiveBanner({ code: 'RequestExpired', detail: outcome.message })
+        return
+      }
+      terminalStreamManager.setRole(
+        session.session_id,
+        action === 'watch' ? 'observer' : 'writer',
+        outcome.writer_gen,
+      )
+      await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.sessions(epoch) })
+      toast.success(
+        action === 'watch'
+          ? tr('已切换为只读观察者', 'Joined as read-only watcher')
+          : tr(`已获取写入控制权 (gen ${outcome.writer_gen ?? session.writer_gen + 1})`, `Acquired writer seat (gen ${outcome.writer_gen ?? session.writer_gen + 1})`),
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : tr('控制操作失败', 'Control action failed'))
+    }
+  }
+
+  const handleRunExecJob = async (input: CreateExecJobInput) => {
+    const created = await desktopApi.terminal.createExecJob(input, tenantId)
+    await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.execJobs(epoch) })
+    const failedRun = created.runs.find((r) => r.exit_code !== null && r.exit_code !== 0)
+    if (failedRun) {
+      void desktopApi.terminal.notifyCompletion({
+        dedup_key: `${created.job_id}:${failedRun.attempt_id}`,
+        title: `Fleet Exec · ${created.title}`,
+        body: `${failedRun.device_name} exited with code ${failedRun.exit_code}`,
+        duration_ms: failedRun.duration_ms,
+        exit_code: failedRun.exit_code,
+        job_id: created.job_id,
+      })
+    }
+    toast.success(tr(`已下发至 ${created.runs.length} 台主机`, `Dispatched to ${created.runs.length} hosts`))
+    return created
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3.5" data-testid="terminal-page">
+      <PageHeader
+        title={tr('终端与任务', 'Terminal')}
+        subtitle={tr(
+          '持久化多端 SSH 会话控制面、类型化批量执行与受限录制回放',
+          'Durable SSH session control plane, typed Fleet Exec studio, and restricted replay',
+        )}
+        badge={
+          <Badge tone="success" size="xs" mono>
+            {tr(`${liveCount} 活跃`, `${liveCount} Live`)}
+          </Badge>
+        }
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedControl
+              value={activeTab}
+              onChange={handleTabChange}
+              size="md"
+              testId="terminal-tab-switcher"
+              ariaLabel={tr('终端工作区切换', 'Terminal section switcher')}
+              options={[
+                {
+                  value: 'sessions',
+                  label: tr('会话中心', 'Sessions'),
+                  icon: <TerminalSquare className="h-3.5 w-3.5" />,
+                  testId: 'terminal-seg-sessions',
+                },
+                {
+                  value: 'exec',
+                  label: tr('批量执行', 'Exec Studio'),
+                  icon: <Terminal className="h-3.5 w-3.5" />,
+                  testId: 'terminal-seg-exec',
+                },
+                {
+                  value: 'recordings',
+                  label: tr('录制与检索', 'Recordings & Search'),
+                  icon: <Film className="h-3.5 w-3.5" />,
+                  testId: 'terminal-seg-recordings',
+                },
+              ]}
+            />
+
+            {activeTab === 'sessions' && (
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Plus className="h-3.5 w-3.5" />}
+                data-testid="btn-new-session"
+                onClick={() => {
+                  setNewSessionDefaultAgent(undefined)
+                  setNewSessionOpen(true)
+                }}
+              >
+                {tr('新建会话', 'New Session')}
+              </Button>
+            )}
+          </div>
+        }
+      />
+
+      {activeTab === 'sessions' && (
+        <SessionsWorkbench
+          sessions={sessions}
+          nativeApps={nativeApps}
+          activeBanner={activeBanner}
+          onDismissBanner={() => setActiveBanner(null)}
+          onOpenNewSession={() => setNewSessionOpen(true)}
+          onOpenSession={handleOpenSession}
+          onOpenNativeHandoff={handleNativeHandoff}
+          onOpenWriterConflict={(sess) => {
+            setConflictSession(sess)
+            setConflictDetail({
+              session_id: sess.session_id,
+              holder_device: sess.writer_device ?? 'macbook-pro-m4',
+              holder_principal: sess.writer_principal ?? 'alex@meshharbor.dev',
+              writer_gen: sess.writer_gen,
+              active_binding_connected: true,
+              idle_secs: 18,
+            })
+          }}
+          onToggleWatch={async (sess) => {
+            const cur = terminalStreamManager.getSnapshot().panes[sess.session_id]
+            const nextRole = cur?.role === 'writer' ? 'watch' : 'handoff'
+            await handleControlAction(sess, nextRole)
+          }}
+          onSendSignal={async (sess, sig) => {
+            await desktopApi.terminal.controlSession({
+              session_id: sess.session_id,
+              agent_id: sess.agent_id,
+              host_incarnation: sess.host_incarnation,
+              action: 'signal',
+              signal: sig,
+            })
+            toast.info(tr(`已发送 SIG${sig} 至 ${sess.name || sess.short_id}`, `Sent SIG${sig} to ${sess.name || sess.short_id}`))
+          }}
+          onRequestKill={(sess) => setKillSession(sess)}
+          onRequestPeek={async (sess) => {
+            setPeekSession(sess)
+            const preview = await desktopApi.terminal.peekSession(sess.session_id, tenantId)
+            setPeekPreview(preview)
+          }}
+          onOpenInspector={(sess) => setInspectorSession(sess)}
+        />
+      )}
+
+      {activeTab === 'exec' && (
+        <ExecStudioTab
+          devices={devices}
+          jobs={jobs}
+          snippets={snippets}
+          preselectedTargetId={params.target}
+          selectedSnippetDraft={snippetDraft}
+          onClearSnippetDraft={() => setSnippetDraft(null)}
+          onOpenSnippetsDrawer={() => setSnippetsDrawerOpen(true)}
+          onOpenSnippetParamModal={(snip) => setParamModalSnippet(snip)}
+          onRunJob={handleRunExecJob}
+          onRerunJob={async (jobId, includeUnknown) => {
+            await desktopApi.terminal.rerunExecJob({ job_id: jobId, include_unknown: includeUnknown }, tenantId)
+            await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.execJobs(epoch) })
+            toast.success(
+              includeUnknown
+                ? tr('已重新调度失败与 Unknown 目标', 'Re-ran failed and unknown targets')
+                : tr('已重新调度失败目标', 'Re-ran failed targets'),
+            )
+          }}
+        />
+      )}
+
+      {activeTab === 'recordings' && (
+        <RecordingsSearchTab
+          sessions={sessions}
+          selectedReplay={selectedReplay}
+          searchResult={searchResult}
+          searchLoading={searchLoading}
+          onSelectRecording={async (sessionId) => {
+            const bundle = await desktopApi.terminal.getReplay(sessionId, tenantId)
+            setSelectedReplay(bundle)
+          }}
+          onRunSearch={async (q) => {
+            setSearchLoading(true)
+            try {
+              const res = await desktopApi.terminal.searchSessions(q, tenantId)
+              setSearchResult(res)
+            } finally {
+              setSearchLoading(false)
+            }
+          }}
+          onTogglePin={async (sess) => {
+            try {
+              await desktopApi.terminal.pinSession(sess.session_id, !sess.pinned, tenantId)
+              await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.sessions(epoch) })
+              const refreshed = await desktopApi.terminal.getReplay(sess.session_id, tenantId)
+              setSelectedReplay(refreshed)
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : ''
+              if (msg.includes('PinQuotaExceeded')) {
+                setActiveBanner({ code: 'PinQuotaExceeded', detail: msg })
+              }
+              toast.error(msg || tr('固定状态更新失败', 'Failed to update pin'))
+            }
+          }}
+          onDeleteRecording={async (sess) => {
+            await desktopApi.terminal.deleteSession(sess.session_id, tenantId)
+            await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.sessions(epoch) })
+            if (selectedReplay?.session.session_id === sess.session_id) {
+              setSelectedReplay(null)
+            }
+            toast.info(tr(`已删除录制 ${sess.name || sess.short_id}`, `Deleted ${sess.name || sess.short_id}`))
+          }}
+          onOpenExportModal={(sess) => setExportSession(sess)}
+        />
+      )}
+
+      {/* Modals & Drawers */}
+      <NewSessionDialog
+        open={newSessionOpen}
+        onOpenChange={setNewSessionOpen}
+        devices={devices}
+        defaultAgentId={newSessionDefaultAgent}
+        onSubmit={handleCreateSession}
+      />
+
+      <WriterConflictDialog
+        open={Boolean(conflictSession)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setConflictSession(null)
+            setConflictDetail(null)
+          }
+        }}
+        conflict={conflictDetail}
+        sessionLabel={conflictSession?.name || conflictSession?.short_id || ''}
+        onHandoff={() => {
+          if (conflictSession) void handleControlAction(conflictSession, 'handoff')
+        }}
+        onSteal={() => {
+          if (conflictSession) void handleControlAction(conflictSession, 'steal')
+        }}
+        onWatch={() => {
+          if (conflictSession) void handleControlAction(conflictSession, 'watch')
+        }}
+      />
+
+      <KillConfirmDialog
+        open={Boolean(killSession)}
+        onOpenChange={(open) => {
+          if (!open) setKillSession(null)
+        }}
+        session={killSession}
+        onConfirmKill={async (force) => {
+          if (!killSession) return
+          await desktopApi.terminal.controlSession({
+            session_id: killSession.session_id,
+            agent_id: killSession.agent_id,
+            host_incarnation: killSession.host_incarnation,
+            action: 'kill',
+            force,
+          })
+          terminalStreamManager.closeTab(killSession.session_id)
+          await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.sessions(epoch) })
+          toast.info(tr(`已终止会话 ${killSession.name || killSession.short_id}`, `Terminated ${killSession.name || killSession.short_id}`))
+        }}
+      />
+
+      <ExportRecordingDialog
+        open={Boolean(exportSession)}
+        onOpenChange={(open) => {
+          if (!open) setExportSession(null)
+        }}
+        session={exportSession}
+        onExport={(fmt) =>
+          desktopApi.terminal.exportRecording(exportSession!.session_id, fmt, tenantId)
+        }
+      />
+
+      <SessionInspectorDrawer
+        open={Boolean(inspectorSession)}
+        onOpenChange={(open) => {
+          if (!open) setInspectorSession(null)
+        }}
+        session={inspectorSession}
+        onTogglePin={async (pinned) => {
+          if (!inspectorSession) return
+          const updated = await desktopApi.terminal.pinSession(
+            inspectorSession.session_id,
+            pinned,
+            tenantId,
+          )
+          setInspectorSession(updated)
+          await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.sessions(epoch) })
+        }}
+        onOpenExport={() => {
+          if (inspectorSession) setExportSession(inspectorSession)
+        }}
+      />
+
+      <SnippetsDrawer
+        open={snippetsDrawerOpen}
+        onOpenChange={setSnippetsDrawerOpen}
+        snippets={snippets}
+        onUseSnippet={(snip) => {
+          setSnippetsDrawerOpen(false)
+          if (snip.params.length > 0) {
+            setParamModalSnippet(snip)
+          } else {
+            setSnippetDraft({
+              snippet: snip,
+              renderedCommand: snip.command_template,
+              publicParams: {},
+              secretParams: {},
+            })
+            setActiveTab('exec')
+          }
+        }}
+        onSaveSnippet={async (snip) => {
+          await desktopApi.terminal.saveSnippet(snip, tenantId)
+          await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.snippets(epoch) })
+          toast.success(tr(`已保存指令「${snip.name}」`, `Saved snippet "${snip.name}"`))
+        }}
+        onDeleteSnippet={async (id) => {
+          await desktopApi.terminal.deleteSnippet(id, tenantId)
+          await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.snippets(epoch) })
+        }}
+      />
+
+      <SnippetParamFormDialog
+        open={Boolean(paramModalSnippet)}
+        onOpenChange={(open) => {
+          if (!open) setParamModalSnippet(null)
+        }}
+        snippet={paramModalSnippet}
+        onApply={(draft) => {
+          setSnippetDraft(draft)
+          setActiveTab('exec')
+          toast.success(tr(`已载入参数化指令「${draft.snippet.name}」`, `Loaded "${draft.snippet.name}"`))
+        }}
+      />
+
+      <PeekPreviewDialog
+        open={Boolean(peekSession && peekPreview)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPeekSession(null)
+            setPeekPreview(null)
+          }
+        }}
+        preview={peekPreview}
+        session={peekSession}
+        onAttach={() => {
+          if (peekSession) void handleOpenSession(peekSession)
+        }}
+      />
+    </div>
+  )
+}
+
+export default TerminalPage

@@ -45,6 +45,7 @@ mod first_run;
 mod game_library;
 mod globe_url;
 mod localapi_pool;
+mod native_handoff;
 mod native_viewer;
 mod panels;
 #[cfg(target_os = "linux")]
@@ -53,6 +54,8 @@ mod pmtiles_proxy;
 mod route_b_bridge;
 mod safe_browser;
 mod singleton;
+mod terminal_bridge;
+mod terminal_stream;
 mod tray;
 mod tray_i18n;
 mod user_account;
@@ -370,6 +373,43 @@ fn main() {
             route_b_bridge::cmd_safe_browser_stop,
             route_b_bridge::cmd_safe_browser_status,
             route_b_bridge::cmd_safe_browser_probe_exit,
+            // Next-Gen SSH Session Stream, Zero-Credential Native Handoff & Fleet Exec Studio.
+            terminal_stream::cmd_terminal_stream_open,
+            terminal_stream::cmd_terminal_stream_send_input,
+            terminal_stream::cmd_terminal_stream_ack_bytes,
+            terminal_stream::cmd_terminal_stream_ack_barrier,
+            terminal_stream::cmd_terminal_stream_control,
+            terminal_stream::cmd_terminal_stream_close,
+            terminal_stream::cmd_terminal_stream_dispose_epoch,
+            native_handoff::cmd_terminal_native_apps,
+            native_handoff::cmd_terminal_handoff_create,
+            native_handoff::cmd_terminal_handoff_launch,
+            native_handoff::cmd_terminal_handoff_status,
+            native_handoff::cmd_terminal_handoff_abort,
+            terminal_bridge::cmd_ssh_sessions_list,
+            terminal_bridge::cmd_ssh_session_inspect,
+            terminal_bridge::cmd_ssh_session_open,
+            terminal_bridge::cmd_ssh_session_control,
+            terminal_bridge::cmd_ssh_session_rename,
+            terminal_bridge::cmd_ssh_session_tag,
+            terminal_bridge::cmd_ssh_session_pin,
+            terminal_bridge::cmd_ssh_session_delete,
+            terminal_bridge::cmd_ssh_session_prune,
+            terminal_bridge::cmd_ssh_recording_manifest,
+            terminal_bridge::cmd_ssh_recording_export,
+            terminal_bridge::cmd_ssh_sessions_search,
+            terminal_bridge::cmd_ssh_directory_usage,
+            terminal_bridge::cmd_ssh_completion_alerts,
+            terminal_bridge::cmd_exec_jobs_list,
+            terminal_bridge::cmd_exec_job_create,
+            terminal_bridge::cmd_exec_job_get,
+            terminal_bridge::cmd_exec_job_cancel,
+            terminal_bridge::cmd_exec_job_rerun,
+            terminal_bridge::cmd_exec_snippets_list,
+            terminal_bridge::cmd_exec_snippet_create,
+            terminal_bridge::cmd_exec_snippet_update,
+            terminal_bridge::cmd_exec_snippet_delete,
+            terminal_bridge::cmd_terminal_notify_completion,
         ])
         .on_window_event(|window, event| {
             // Close-to-hide (Tier 1 warm hide -> Tier 2 90 s safe eviction):
@@ -492,6 +532,7 @@ fn main() {
                 window_mgr::on_app_exit_cleanup();
                 native_viewer::stop_all_viewers();
                 safe_browser::stop_all_safe_browsers();
+                terminal_stream::dispose_all_streams("app_exit");
                 route_b_bridge::clear_sensitive_session_caches();
                 singleton::clear_own_instance_record();
             }

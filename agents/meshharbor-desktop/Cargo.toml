@@ -65,6 +65,11 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 gethostname = "0.5"
+uuid = { workspace = true }
+base64 = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
 
 # FR-27 — `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on the two panel
 # windows, so the "Being viewed by …" banner never appears in the video going

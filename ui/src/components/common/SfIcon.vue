@@ -198,6 +198,12 @@
       <path d="M10 9.25l3 .95v1.85c0 1.45-1.15 2.7-3 3.2-1.85-.5-3-1.75-3-3.2V10.2l3-.95z" />
     </template>
 
+    <!-- terminal (Terminal & Fleet Exec) -->
+    <template v-else-if="name === 'terminal'">
+      <rect x="2.75" y="3.5" width="14.5" height="13" rx="2.2" />
+      <path d="M6.25 8l2.5 2-2.5 2M10.5 12h3.25" />
+    </template>
+
     <!-- fallback dot -->
     <template v-else>
       <circle cx="10" cy="10" r="3" />
@@ -220,6 +226,7 @@ export type SfIconName =
   | 'quickdrop'
   | 'clipboard'
   | 'gpu'
+  | 'terminal'
   | 'alerts'
   | 'accounts'
   | 'settings'

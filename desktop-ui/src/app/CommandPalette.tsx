@@ -18,6 +18,7 @@ import {
   RefreshCw,
   Search,
   Sun,
+  TerminalSquare,
 } from 'lucide-react'
 import {
   desktopApi,
@@ -139,6 +140,18 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     }
 
     out.push(
+      {
+        id: 'action:new-terminal',
+        group: 'actions',
+        label: tr('新建持久化终端会话', 'New Durable Terminal Session'),
+        subtitle: tr('终端与任务', 'Terminal'),
+        keywords: 'terminal ssh new session shell 新建 终端 会话',
+        iconNode: <TerminalSquare className="h-4 w-4 shrink-0 text-[var(--mh-primary-ink)]" strokeWidth={1.75} />,
+        onSelect: () => {
+          navigate('terminal', { tab: 'sessions', modal: 'new' })
+          onOpenChange(false)
+        },
+      },
       {
         id: 'action:theme',
         group: 'actions',

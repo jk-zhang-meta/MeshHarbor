@@ -10,6 +10,11 @@
  */
 import { computeGpuFleetSummary, normalizeDesktopInvitations } from '@/lib/format'
 import { CURATED_GAME_PRESETS, DEFAULT_GAME_BOOST_PRESETS } from '@/lib/gamePresets'
+import {
+  createMockTerminalDomain,
+  createMockTerminalState,
+  type MockTerminalState,
+} from './mockTerminalData'
 import type { DesktopApi } from './ipc'
 import {
   DEFAULT_CLIPBOARD_EXCLUDED_APPS,
@@ -812,6 +817,7 @@ interface MockInternalState {
   invitationsRaw: RawDesktopInvitationsPayload
   alertRules: AlertRule[]
   alertEvents: AlertEvent[]
+  terminal: MockTerminalState
   eventListeners: Map<EventHubTopic, Set<(payload: unknown) => void>>
   nextId: number
   activeDocGen: number
@@ -1682,6 +1688,7 @@ function createInitialMockState(): MockInternalState {
     invitationsRaw,
     alertRules,
     alertEvents,
+    terminal: createMockTerminalState(),
     eventListeners: new Map(),
     nextId: 1000,
     activeDocGen: 1,
@@ -2964,6 +2971,11 @@ export function createMockDesktopApi(): DesktopApi {
         return getState().alertEvents.map((e) => ({ ...e }))
       },
     },
+
+    terminal: createMockTerminalDomain(
+      () => getState().terminal,
+      () => getState().authEpoch,
+    ),
 
     lifecycle: {
       async allocateDocGen() {

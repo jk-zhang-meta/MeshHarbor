@@ -30,6 +30,8 @@ import {
   Monitor,
   Radio,
   RefreshCw,
+  Terminal,
+  TerminalSquare,
   Zap,
 } from 'lucide-react'
 import {
@@ -86,7 +88,7 @@ export function DevicesPage() {
   const { tr, locale, isZh } = useI18n()
   const { theme } = useTheme()
   const toast = useToast()
-  const { params, setRouteParams } = useDesktopRouter()
+  const { params, setRouteParams, navigate } = useDesktopRouter()
   const epoch = useAccountEpoch()
   const visible = useDocumentVisible()
 
@@ -157,6 +159,23 @@ export function DevicesPage() {
     queryFn: () => desktopApi.daemon.getMesh(),
     refetchInterval: visible ? 15_000 : false,
   })
+
+  const terminalSessionsQuery = useQuery({
+    queryKey: queryKeys.terminal.sessions(epoch),
+    queryFn: () => desktopApi.terminal.listSessions(statusQuery.data?.tenant_id ?? undefined),
+    staleTime: 10_000,
+    refetchInterval: visible ? 15_000 : false,
+  })
+
+  const liveSessionsByDevice = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const s of terminalSessionsQuery.data ?? []) {
+      if (s.process_state === 'running') {
+        counts.set(s.agent_id, (counts.get(s.agent_id) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [terminalSessionsQuery.data])
 
   const status = statusQuery.data ?? null
   const deviceView = deviceViewQuery.data ?? null
@@ -638,7 +657,7 @@ export function DevicesPage() {
         ) : (
           <Card padding="none" className="overflow-hidden" data-testid="devices-list-card">
             {/* Desktop Column Header */}
-            <div className="hidden items-center gap-3 border-b [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)] px-4 py-2 text-[11.5px] font-semibold [color:var(--mh-ink-muted)] md:grid md:grid-cols-[minmax(0,1fr)_104px_138px_132px_164px] xl:grid-cols-[minmax(0,1.4fr)_112px_156px_146px_88px_174px]">
+            <div className="hidden items-center gap-2 border-b [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)] px-4 py-2 text-[11.5px] font-semibold [color:var(--mh-ink-muted)] md:grid md:grid-cols-[minmax(0,1.4fr)_82px_118px_102px_198px] xl:grid-cols-[minmax(0,1.45fr)_98px_138px_126px_72px_228px] xl:gap-3">
               <span>{tr('设备', 'Device')}</span>
               <span>{tr('状态', 'Status')}</span>
               <span>{tr('组网 IP', 'Mesh IP')}</span>
@@ -675,9 +694,9 @@ export function DevicesPage() {
                     data-testid={`device-row-${dev.id}`}
                     onClick={() => setInspectedDeviceId(dev.id)}
                     className={cn(
-                      'grid cursor-pointer grid-cols-1 items-center gap-2.5 px-4 py-3 transition-colors duration-100',
-                      'md:grid-cols-[minmax(0,1fr)_104px_138px_132px_164px] md:gap-3',
-                      'xl:grid-cols-[minmax(0,1.4fr)_112px_156px_146px_88px_174px]',
+                      'grid cursor-pointer grid-cols-1 items-center gap-2 px-4 py-3 transition-colors duration-100',
+                      'md:grid-cols-[minmax(0,1.4fr)_82px_118px_102px_198px] md:gap-2',
+                      'xl:grid-cols-[minmax(0,1.45fr)_98px_138px_126px_72px_228px] xl:gap-3',
                       inspectedDeviceId === dev.id
                         ? '[background:var(--mh-tonal-primary)]'
                         : 'hover:[background:var(--mh-surface-hover)]',
@@ -719,6 +738,25 @@ export function DevicesPage() {
                               <Cpu className="h-2.5 w-2.5" aria-hidden="true" />
                               {dev.gpu_count ? `${dev.gpu_count}×GPU` : 'GPU'}
                             </Badge>
+                          )}
+                          {(liveSessionsByDevice.get(dev.id) ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              data-testid={`device-sessions-badge-${dev.id}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                navigate('terminal', { tab: 'sessions', openDevice: dev.id })
+                              }}
+                              title={tr('查看该主机活跃终端会话', 'View live terminal sessions on this host')}
+                            >
+                              <Badge tone="primary" size="xs" mono>
+                                <TerminalSquare className="h-2.5 w-2.5" aria-hidden="true" />
+                                {tr(
+                                  `${liveSessionsByDevice.get(dev.id)} 会话`,
+                                  `${liveSessionsByDevice.get(dev.id)} live`,
+                                )}
+                              </Badge>
+                            </button>
                           )}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] [color:var(--mh-ink-muted)]">
@@ -836,19 +874,44 @@ export function DevicesPage() {
 
                     {/* Col 6: Actions */}
                     <div
-                      className="flex items-center justify-end gap-1.5"
+                      className="flex items-center justify-end gap-1"
                       onClick={(e) => e.stopPropagation()}
                     >
+                      {online && (
+                        <>
+                          <Button
+                            variant="tonal"
+                            size="xs"
+                            icon={<TerminalSquare className="h-3 w-3" aria-hidden="true" />}
+                            onClick={() => navigate('terminal', { tab: 'sessions', openDevice: dev.id })}
+                            title={tr('打开持久化终端', 'Open Terminal')}
+                            data-testid={`device-open-terminal-${dev.id}`}
+                          >
+                            {tr('终端', 'SSH')}
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            icon={<Terminal className="h-3 w-3" aria-hidden="true" />}
+                            onClick={() => navigate('terminal', { tab: 'exec', target: dev.id })}
+                            title={tr('在此主机快速执行命令', 'Quick Exec on host')}
+                            data-testid={`device-quick-exec-${dev.id}`}
+                          >
+                            {tr('执行', 'Exec')}
+                          </Button>
+                        </>
+                      )}
                       {!isSelf && online && (
                         <Button
-                          variant="tonal"
+                          variant="ghost"
                           size="xs"
                           loading={openingRemoteId === dev.id}
                           icon={<Monitor className="h-3 w-3" aria-hidden="true" />}
                           onClick={() => void handleOpenRemote(dev)}
+                          title={tr('远程桌面', 'Remote Desktop')}
                           data-testid={`device-remote-${dev.id}`}
                         >
-                          {tr('远控', 'Remote')}
+                          {tr('远控', 'RC')}
                         </Button>
                       )}
                       {!isSelf && !online && (
@@ -869,9 +932,8 @@ export function DevicesPage() {
                         iconRight={<ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
                         onClick={() => setInspectedDeviceId(dev.id)}
                         data-testid={`device-details-${dev.id}`}
-                      >
-                        {tr('详情', 'Details')}
-                      </Button>
+                        aria-label={tr('详情', 'Details')}
+                      />
                     </div>
                   </div>
                 )

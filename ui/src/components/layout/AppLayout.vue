@@ -227,6 +227,13 @@
           <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="gpu" :size="17" /></span></template>
         </v-list-item>
         <v-list-item
+          :to="`/tenant/${tenantId}/terminal`"
+          :title="t('mh.terminal.title')"
+          data-testid="nav-terminal"
+        >
+          <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="terminal" :size="17" /></span></template>
+        </v-list-item>
+        <v-list-item
           v-if="caps.has('network')"
           :to="`/tenant/${tenantId}/vpn`"
           :title="t('nav.vpn')"

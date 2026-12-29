@@ -18,9 +18,11 @@ import { useDesktopRouter } from './RouterContext'
 import { Sidebar } from './Sidebar'
 import { TopBar } from './TopBar'
 import { useDesktopBridge } from './useDesktopBridge'
+import { terminalStreamManager } from '@/features/terminal/engine/terminalStreamManager'
 
 const OverviewPage = lazy(() => import('@/features/overview/OverviewPage'))
 const DevicesPage = lazy(() => import('@/features/devices/DevicesPage'))
+const TerminalPage = lazy(() => import('@/features/terminal/TerminalPage'))
 const VpnPage = lazy(() => import('@/features/vpn/VpnPage'))
 const GameBoostPage = lazy(() => import('@/features/game-boost/GameBoostPage'))
 const SafeBrowserPage = lazy(() => import('@/features/safe-browser/SafeBrowserPage'))
@@ -38,6 +40,7 @@ function preloadFrequentRoutes() {
   if (routesPreloaded) return
   routesPreloaded = true
   void import('@/features/devices/DevicesPage')
+  void import('@/features/terminal/TerminalPage')
   void import('@/features/vpn/VpnPage')
   void import('@/features/gpu/GpuPage')
   void import('@/features/settings/SettingsPage')
@@ -49,6 +52,8 @@ function renderActiveScreen(route: DesktopRouteId) {
       return <OverviewPage />
     case 'devices':
       return <DevicesPage />
+    case 'terminal':
+      return <TerminalPage />
     case 'vpn':
       return <VpnPage />
     case 'game-boost':
@@ -84,6 +89,13 @@ export function AppShell() {
   const epoch = useAccountEpoch()
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [narrowNavOpen, setNarrowNavOpen] = useState(false)
+
+  // Route-independent TerminalStreamManager epoch fence: lives OUTSIDE route
+  // mount boundaries so navigating Terminal -> Devices -> VPN -> Terminal keeps
+  // every stream intact, while account switch / sign-out disposes all streams immediately!
+  useEffect(() => {
+    terminalStreamManager.disposeForAccountEpoch(epoch, 'account_epoch_fence')
+  }, [epoch])
 
   // Warm-preload top frequent lazy screens during idle time so first clicks commit < 25ms.
   useEffect(() => {

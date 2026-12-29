@@ -18,6 +18,28 @@ import { queryClient } from './queryClient'
 import type {
   AlertEvent,
   AlertRule,
+  CreateExecJobInput,
+  ExecJobView,
+  ExecSnippet,
+  HandoffTransactionView,
+  LaunchNativeHandoffResult,
+  NativeTerminalApp,
+  NativeTerminalAppOption,
+  OpenSessionInput,
+  RecordingExportResult,
+  ReplaySessionBundle,
+  RerunExecJobInput,
+  SessionControlOutcome,
+  SessionControlRequestInput,
+  SessionDirectoryUsage,
+  SessionPeekPreview,
+  SshSessionSummary,
+  TerminalNotifyCompletionInput,
+  TerminalNotifyCompletionResult,
+  TerminalStreamFrameEvent,
+  TerminalStreamOpenInput,
+  TerminalStreamOpenResult,
+  TwoTierSearchResponse,
   ClipboardApplyOptions,
   ClipboardApplyResponse,
   ClipboardConfig,
@@ -524,6 +546,81 @@ export interface DesktopApi {
     updateRule(tenantId: string, id: string, patch: Partial<AlertRule>): Promise<AlertRule>
     deleteRule(tenantId: string, id: string): Promise<void>
     listEvents(tenantId: string): Promise<AlertEvent[]>
+  }
+
+  readonly terminal: {
+    listSessions(tenantId?: string): Promise<SshSessionSummary[]>
+    inspectSession(sessionId: string, tenantId?: string): Promise<SshSessionSummary>
+    peekSession(sessionId: string, tenantId?: string): Promise<SessionPeekPreview>
+    openSession(input: OpenSessionInput): Promise<SshSessionSummary>
+    controlSession(input: SessionControlRequestInput): Promise<SessionControlOutcome>
+    renameSession(sessionId: string, name: string, tenantId?: string): Promise<SshSessionSummary>
+    tagSession(sessionId: string, tags: string[], tenantId?: string): Promise<SshSessionSummary>
+    pinSession(sessionId: string, pinned: boolean, tenantId?: string): Promise<SshSessionSummary>
+    deleteSession(sessionId: string, tenantId?: string): Promise<{ ok: boolean }>
+    getUsage(tenantId?: string): Promise<SessionDirectoryUsage>
+    getReplay(sessionId: string, tenantId?: string): Promise<ReplaySessionBundle>
+    exportRecording(
+      sessionId: string,
+      format: 'cast' | 'mhrec',
+      tenantId?: string,
+    ): Promise<RecordingExportResult>
+    searchSessions(query: string, tenantId?: string): Promise<TwoTierSearchResponse>
+    listNativeApps(): Promise<NativeTerminalAppOption[]>
+    createNativeHandoff(
+      sessionId: string,
+      expectedWriterGen: number,
+      meta?: { agentId: string; hostIncarnation: string; principalId?: string },
+    ): Promise<HandoffTransactionView>
+    launchNativeHandoff(
+      handoffId: string,
+      preferredApp?: NativeTerminalApp,
+    ): Promise<LaunchNativeHandoffResult>
+    queryNativeHandoffStatus(
+      handoffId: string,
+      principalId?: string,
+    ): Promise<HandoffTransactionView>
+    listExecJobs(tenantId?: string): Promise<ExecJobView[]>
+    createExecJob(input: CreateExecJobInput, tenantId?: string): Promise<ExecJobView>
+    cancelExecJob(jobId: string, tenantId?: string): Promise<ExecJobView>
+    rerunExecJob(input: RerunExecJobInput, tenantId?: string): Promise<ExecJobView>
+    listSnippets(tenantId?: string): Promise<ExecSnippet[]>
+    saveSnippet(
+      snippet: Omit<ExecSnippet, 'id' | 'updated_at_ms'> & { id?: string },
+      tenantId?: string,
+    ): Promise<ExecSnippet>
+    deleteSnippet(snippetId: string, tenantId?: string): Promise<{ ok: boolean }>
+    notifyCompletion(input: TerminalNotifyCompletionInput): Promise<TerminalNotifyCompletionResult>
+    openStream?(input: TerminalStreamOpenInput): Promise<TerminalStreamOpenResult>
+    sendStreamInput?(
+      accountEpoch: number,
+      streamId: string,
+      outputGeneration: number,
+      dataB64: string,
+    ): Promise<void>
+    ackStreamBytes?(
+      accountEpoch: number,
+      streamId: string,
+      outputGeneration: number,
+      creditBytes: number,
+    ): Promise<void>
+    ackSnapshotBarrier?(
+      accountEpoch: number,
+      streamId: string,
+      outputGeneration: number,
+      barrierSeq: number,
+    ): Promise<void>
+    sendStreamControl?(
+      accountEpoch: number,
+      streamId: string,
+      outputGeneration: number,
+      control: Record<string, unknown>,
+    ): Promise<void>
+    closeStream?(accountEpoch: number, streamId: string): Promise<void>
+    disposeStreamEpoch?(reason?: string): Promise<number>
+    subscribeStreamFrames?(
+      handler: (event: TerminalStreamFrameEvent) => void,
+    ): Promise<UnsubscribeFn>
   }
 
   readonly lifecycle: {
@@ -2032,6 +2129,233 @@ function createTauriDesktopApi(): DesktopApi {
       },
     },
 
+    terminal: {
+      async listSessions(tenantId = '') {
+        const res = await invokeTauri<{ sessions?: SshSessionSummary[]; items?: SshSessionSummary[] }>(
+          'cmd_ssh_sessions_list',
+          { tenantId, agentId: null, state: null, tag: null, includeExited: true },
+        )
+        return res?.sessions ?? res?.items ?? []
+      },
+      async inspectSession(sessionId, tenantId = '') {
+        return invokeTauri<SshSessionSummary>('cmd_ssh_session_inspect', { tenantId, sessionId })
+      },
+      async peekSession(sessionId, tenantId = '') {
+        const detail = await invokeTauri<SshSessionSummary>('cmd_ssh_session_inspect', {
+          tenantId,
+          sessionId,
+        })
+        return {
+          session_id: detail.session_id,
+          cwd: detail.cwd,
+          fg_process: detail.fg_process,
+          cols: detail.cols,
+          rows: detail.rows,
+          captured_at_ms: Date.now(),
+          lines: detail.tail_lines ?? [],
+        }
+      },
+      async openSession(input) {
+        return invokeTauri<SshSessionSummary>('cmd_ssh_session_open', { payload: input })
+      },
+      async controlSession(input) {
+        return invokeTauri<SessionControlOutcome>('cmd_ssh_session_control', { payload: input })
+      },
+      async renameSession(sessionId, name, tenantId = '') {
+        return invokeTauri<SshSessionSummary>('cmd_ssh_session_rename', {
+          tenantId,
+          sessionId,
+          payload: { name },
+        })
+      },
+      async tagSession(sessionId, tags, tenantId = '') {
+        return invokeTauri<SshSessionSummary>('cmd_ssh_session_tag', {
+          tenantId,
+          sessionId,
+          payload: { tags },
+        })
+      },
+      async pinSession(sessionId, pinned, tenantId = '') {
+        return invokeTauri<SshSessionSummary>('cmd_ssh_session_pin', {
+          tenantId,
+          sessionId,
+          payload: { pinned },
+        })
+      },
+      async deleteSession(sessionId, tenantId = '') {
+        await invokeTauri('cmd_ssh_session_delete', { tenantId, sessionId })
+        return { ok: true }
+      },
+      async getUsage(tenantId = '') {
+        return invokeTauri<SessionDirectoryUsage>('cmd_ssh_directory_usage', { tenantId })
+      },
+      async getReplay(sessionId, tenantId = '') {
+        const [session, manifest] = await Promise.all([
+          invokeTauri<SshSessionSummary>('cmd_ssh_session_inspect', { tenantId, sessionId }),
+          invokeTauri<SshSessionSummary['recording_manifest']>('cmd_ssh_recording_manifest', {
+            tenantId,
+            sessionId,
+          }),
+        ])
+        return { session, manifest, events: [] }
+      },
+      async exportRecording(sessionId, format, tenantId = '') {
+        return invokeTauri<RecordingExportResult>('cmd_ssh_recording_export', {
+          tenantId,
+          sessionId,
+          format,
+        })
+      },
+      async searchSessions(query, tenantId = '') {
+        return invokeTauri<TwoTierSearchResponse>('cmd_ssh_sessions_search', {
+          tenantId,
+          payload: { query },
+        })
+      },
+      async listNativeApps() {
+        return invokeTauri<NativeTerminalAppOption[]>('cmd_terminal_native_apps')
+      },
+      async createNativeHandoff(sessionId, expectedWriterGen, meta) {
+        const res = await invokeTauri<{ transaction?: HandoffTransactionView }>('cmd_terminal_handoff_create', {
+          input: {
+            account_epoch: getAccountEpoch(),
+            principal_id: meta?.principalId ?? null,
+            agent_id: meta?.agentId ?? '',
+            session_id: sessionId,
+            host_incarnation: meta?.hostIncarnation ?? '',
+            expected_writer_gen: expectedWriterGen,
+          },
+        })
+        if (res?.transaction) return res.transaction
+        return res as unknown as HandoffTransactionView
+      },
+      async launchNativeHandoff(handoffId, preferredApp = 'auto') {
+        return invokeTauri<LaunchNativeHandoffResult>('cmd_terminal_handoff_launch', {
+          input: {
+            account_epoch: getAccountEpoch(),
+            handoff_id: handoffId,
+            preferred_app: preferredApp,
+          },
+        })
+      },
+      async queryNativeHandoffStatus(handoffId, principalId) {
+        const res = await invokeTauri<{ transaction?: HandoffTransactionView }>('cmd_terminal_handoff_status', {
+          accountEpoch: getAccountEpoch(),
+          handoffId,
+          principalId: principalId ?? null,
+        })
+        if (res?.transaction) return res.transaction
+        return res as unknown as HandoffTransactionView
+      },
+      async listExecJobs(tenantId = '') {
+        const res = await invokeTauri<{ jobs?: ExecJobView[]; items?: ExecJobView[] }>(
+          'cmd_exec_jobs_list',
+          { tenantId, limit: 50 },
+        )
+        return res?.jobs ?? res?.items ?? []
+      },
+      async createExecJob(input, tenantId = '') {
+        return invokeTauri<ExecJobView>('cmd_exec_job_create', { tenantId, payload: input })
+      },
+      async cancelExecJob(jobId, tenantId = '') {
+        return invokeTauri<ExecJobView>('cmd_exec_job_cancel', {
+          tenantId,
+          jobId,
+          payload: {},
+        })
+      },
+      async rerunExecJob(input, tenantId = '') {
+        return invokeTauri<ExecJobView>('cmd_exec_job_rerun', {
+          tenantId,
+          jobId: input.job_id,
+          payload: {
+            include_unknown: input.include_unknown,
+            secret_params: input.secret_params,
+          },
+        })
+      },
+      async listSnippets(tenantId = '') {
+        const res = await invokeTauri<{ snippets?: ExecSnippet[]; items?: ExecSnippet[] }>(
+          'cmd_exec_snippets_list',
+          { tenantId },
+        )
+        return res?.snippets ?? res?.items ?? []
+      },
+      async saveSnippet(snippet, tenantId = '') {
+        if (snippet.id) {
+          return invokeTauri<ExecSnippet>('cmd_exec_snippet_update', {
+            tenantId,
+            snippetId: snippet.id,
+            payload: snippet,
+          })
+        }
+        return invokeTauri<ExecSnippet>('cmd_exec_snippet_create', {
+          tenantId,
+          payload: snippet,
+        })
+      },
+      async deleteSnippet(snippetId, tenantId = '') {
+        await invokeTauri('cmd_exec_snippet_delete', { tenantId, snippetId })
+        return { ok: true }
+      },
+      async notifyCompletion(input) {
+        return invokeTauri<TerminalNotifyCompletionResult>('cmd_terminal_notify_completion', {
+          input,
+        })
+      },
+      async openStream(input) {
+        return invokeTauri<TerminalStreamOpenResult>('cmd_terminal_stream_open', { input })
+      },
+      async sendStreamInput(accountEpoch, streamId, outputGeneration, dataB64) {
+        await invokeTauri('cmd_terminal_stream_send_input', {
+          accountEpoch,
+          streamId,
+          outputGeneration,
+          dataB64,
+        })
+      },
+      async ackStreamBytes(accountEpoch, streamId, outputGeneration, creditBytes) {
+        await invokeTauri('cmd_terminal_stream_ack_bytes', {
+          accountEpoch,
+          streamId,
+          outputGeneration,
+          creditBytes,
+        })
+      },
+      async ackSnapshotBarrier(accountEpoch, streamId, outputGeneration, barrierSeq) {
+        await invokeTauri('cmd_terminal_stream_ack_barrier', {
+          accountEpoch,
+          streamId,
+          outputGeneration,
+          barrierSeq,
+        })
+      },
+      async sendStreamControl(accountEpoch, streamId, outputGeneration, control) {
+        await invokeTauri('cmd_terminal_stream_control', {
+          accountEpoch,
+          streamId,
+          outputGeneration,
+          control,
+        })
+      },
+      async closeStream(accountEpoch, streamId) {
+        await invokeTauri('cmd_terminal_stream_close', { accountEpoch, streamId })
+      },
+      async disposeStreamEpoch(reason) {
+        return invokeTauri<number>('cmd_terminal_stream_dispose_epoch', {
+          reason: reason ?? null,
+        })
+      },
+      async subscribeStreamFrames(handler) {
+        const tauri = getTauri()
+        if (!tauri.event?.listen) return () => {}
+        return tauri.event.listen<TerminalStreamFrameEvent>(
+          'meshharbor:terminal-stream-frame',
+          (ev) => handler(ev.payload),
+        )
+      },
+    },
+
     lifecycle: {
       async allocateDocGen() {
         try {
@@ -2159,5 +2483,6 @@ export const desktopApi: DesktopApi = {
   gpu: createDomainProxy('gpu'),
   sharing: createDomainProxy('sharing'),
   alerts: createDomainProxy('alerts'),
+  terminal: createDomainProxy('terminal'),
   lifecycle: createDomainProxy('lifecycle'),
 }

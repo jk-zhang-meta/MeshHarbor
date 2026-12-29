@@ -18,6 +18,7 @@ import {
   Settings,
   Share2,
   Shield,
+  TerminalSquare,
   UserCircle2,
 } from 'lucide-react'
 import { isDesktopGameBoostSupported, isDesktopSafeBrowserSupported } from '@/platform'
@@ -25,6 +26,7 @@ import { isDesktopGameBoostSupported, isDesktopSafeBrowserSupported } from '@/pl
 export type DesktopRouteId =
   | 'overview'
   | 'devices'
+  | 'terminal'
   | 'vpn'
   | 'game-boost'
   | 'safe-browser'
@@ -106,6 +108,16 @@ export const DESKTOP_ROUTES: readonly DesktopRouteMeta[] = [
     desktopSafeBrowserOnly: true,
   },
   {
+    id: 'terminal',
+    path: '/terminal',
+    section: 'workspace',
+    icon: TerminalSquare,
+    titleZh: '终端与任务',
+    titleEn: 'Terminal',
+    keywords: ['terminal', 'ssh', 'shell', 'exec', 'snippets', 'replay', 'recordings', '终端', '会话', '批量执行', '指令库', '回放'],
+    shortcutDigit: '6',
+  },
+  {
     id: 'forwards',
     path: '/forwards',
     section: 'workspace',
@@ -113,7 +125,7 @@ export const DESKTOP_ROUTES: readonly DesktopRouteMeta[] = [
     titleZh: '端口转发',
     titleEn: 'Port Forwards',
     keywords: ['forwards', 'tunnel', 'port', 'ingress', 'public', '端口', '转发', '隧道', '公网'],
-    shortcutDigit: '6',
+    shortcutDigit: '7',
   },
   {
     id: 'quickdrop',
@@ -123,7 +135,7 @@ export const DESKTOP_ROUTES: readonly DesktopRouteMeta[] = [
     titleZh: '快传',
     titleEn: 'Quick Drop',
     keywords: ['quickdrop', 'drop', 'transfer', 'file', 'send', '快传', '传书', '文件'],
-    shortcutDigit: '7',
+    shortcutDigit: '8',
   },
   {
     id: 'clipboard',
@@ -133,7 +145,7 @@ export const DESKTOP_ROUTES: readonly DesktopRouteMeta[] = [
     titleZh: '剪贴板',
     titleEn: 'Clipboard',
     keywords: ['clipboard', 'paste', 'sync', 'history', '剪贴板', '复制', '同步'],
-    shortcutDigit: '8',
+    shortcutDigit: '9',
   },
   {
     id: 'sharing',
@@ -143,7 +155,6 @@ export const DESKTOP_ROUTES: readonly DesktopRouteMeta[] = [
     titleZh: '设备分享',
     titleEn: 'Sharing',
     keywords: ['sharing', 'share', 'invite', 'guest', '分享', '邀请', '协作'],
-    shortcutDigit: '9',
   },
   {
     id: 'gpu',
@@ -209,6 +220,11 @@ const ROUTE_ALIASES: Record<string, { route: DesktopRouteId; defaultParams?: Rec
   home: { route: 'overview' },
   devices: { route: 'devices' },
   network: { route: 'devices', defaultParams: { view: 'map' } },
+  terminal: { route: 'terminal' },
+  ssh: { route: 'terminal' },
+  sessions: { route: 'terminal', defaultParams: { tab: 'sessions' } },
+  exec: { route: 'terminal', defaultParams: { tab: 'exec' } },
+  recordings: { route: 'terminal', defaultParams: { tab: 'recordings' } },
   vpn: { route: 'vpn' },
   'game-boost': { route: 'game-boost' },
   gameboost: { route: 'game-boost' },

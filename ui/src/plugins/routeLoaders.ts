@@ -54,6 +54,7 @@ export const routeLoaders = {
   devices: onceLoader(() => import('@/views/devices/DevicesView.vue')),
   sharing: onceLoader(() => import('@/views/sharing/SharingInvitationsView.vue')),
   gpuServers: onceLoader(() => import('@/views/gpu/GpuServersView.vue')),
+  terminalHub: onceLoader(() => import('@/views/terminal/TerminalHub.vue')),
   webVpn: onceLoader(() => import('@/views/vpn/VpnView.vue')),
   webGameBoost: onceLoader(() => import('@/views/vpn/WebGameBoostView.vue')),
   publicIngress: onceLoader(() => import('@/views/ingress/PublicIngressView.vue')),
@@ -115,6 +116,7 @@ export function resolveLoadersForPath(rawPath: string): ModuleLoader[] {
     if (sub === 'devices') return [routeLoaders.devices]
     if (sub === 'sharing') return [routeLoaders.sharing]
     if (sub === 'gpu') return [routeLoaders.gpuServers]
+    if (sub === 'terminal') return [routeLoaders.terminalHub]
     if (sub === 'vpn') return [loadVpnView]
     if (sub === 'game-boost') return [routeLoaders.webGameBoost]
     if (sub === 'public-ingress') return [routeLoaders.publicIngress]

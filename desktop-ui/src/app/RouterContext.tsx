@@ -190,3 +190,7 @@ export function useDesktopRouter(): RouterContextValue {
   }
   return ctx
 }
+
+export function useOptionalDesktopRouter(): RouterContextValue | null {
+  return useContext(RouterContext)
+}
