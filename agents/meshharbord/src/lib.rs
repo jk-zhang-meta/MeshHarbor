@@ -16,7 +16,7 @@
 pub use meshharbor_node_core::{
     appdirs, clipboard_sync, config, config_surface, crash_recorder, enrollment, files_dir,
     logging, logs_upload, machine, personal_system, port_forward, quick_drop, route_planner,
-    token_slot, vpn_policy,
+    session, token_slot, vpn_policy,
 };
 
 pub mod apps;

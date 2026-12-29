@@ -525,18 +525,35 @@ pub struct PtyHandle {
 }
 
 impl PtyHandle {
+    /// Execute a SINGLE low-level OS `write(2)` against the PTY master fd and
+    /// immediately return the exact byte count accepted by the kernel (`I5`).
+    ///
+    /// Loops only on `WouldBlock` / `EINTR` (when 0 bytes were transferred);
+    /// every partial or full write returns `Ok(n)` immediately so callers can
+    /// advance `written_offset += n` without ever replaying already-written bytes.
+    pub async fn write_once(&self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let mut guard = self.master.writable().await?;
+            match guard.try_io(|inner| raw_write(inner.as_raw_fd(), buf)) {
+                Ok(Ok(0)) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(Ok(n)) => return Ok(n),
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
     /// Write client input into the terminal, looping until all of it lands —
     /// a short write on a pty is normal when the line discipline's buffer is
     /// full, and dropping the remainder would silently eat keystrokes.
     pub async fn write_all(&self, mut buf: &[u8]) -> io::Result<()> {
         while !buf.is_empty() {
-            let mut guard = self.master.writable().await?;
-            match guard.try_io(|inner| raw_write(inner.as_raw_fd(), buf)) {
-                Ok(Ok(0)) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                Ok(Ok(n)) => buf = &buf[n..],
-                Ok(Err(e)) => return Err(e),
-                Err(_would_block) => continue,
-            }
+            let n = self.write_once(buf).await?;
+            buf = &buf[n..];
         }
         Ok(())
     }
@@ -1007,5 +1024,43 @@ mod tests {
             !login_text.contains("setlocale"),
             "login shell must not emit setlocale warnings; got:\n{login_text}"
         );
+    }
+
+    #[tokio::test]
+    async fn write_once_reports_exact_bytes_written_for_keystrokes() {
+        let mut pty = PtyProcess::spawn(
+            Some("stty -echo; IFS= read -r line; printf 'GOT:%s\\n' \"$line\""),
+            "xterm",
+            WinSize { cols: 80, rows: 24 },
+            &crate::exec::RunAs::Daemon,
+        )
+        .expect("spawn pty");
+        let handle = pty.handle();
+        let payload = b"partial-fence-ok\n";
+        let mut written = 0usize;
+        while written < payload.len() {
+            let n = handle
+                .write_once(&payload[written..])
+                .await
+                .expect("write_once");
+            assert!(n > 0 && written + n <= payload.len());
+            written += n;
+        }
+        assert_eq!(written, payload.len());
+
+        let mut output = Vec::new();
+        let mut buf = [0u8; 512];
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Ok(n) = pty.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await;
+        assert_eq!(pty.wait().await, 0);
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("GOT:partial-fence-ok"), "got:\n{text}");
     }
 }

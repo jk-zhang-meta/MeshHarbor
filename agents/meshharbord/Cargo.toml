@@ -117,6 +117,8 @@ thiserror = { workspace = true }
 # Hashing (for machine_id derivation)
 sha2 = { workspace = true }
 hex = { workspace = true }
+blake3 = "1.8"
+uuid = { workspace = true }
 # FR-120 P4: the packaged desktop runtime (`meshharbor-vd.so.tar.xz`) is
 # unpacked in-process — a minimal Debian host has no `xz` (field, 2026-11-19),
 # so `tar -xJf` cannot be relied on. Pure Rust, so the arm64 cross needs no C.

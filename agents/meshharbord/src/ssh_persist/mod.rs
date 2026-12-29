@@ -6,8 +6,12 @@
 
 #[cfg(feature = "ssh-server")]
 pub mod catalog_ops;
+/// Crash-safe daemon-owned `OpenSession` WAL & startup adoption reconciler (`I4`).
+pub mod open_wal;
 #[cfg(feature = "ssh-server")]
 pub mod subsystem;
+/// Truthful 5-axis `PersistenceCapabilities` probing across Linux, macOS, and Windows.
+pub mod survival;
 #[cfg(feature = "ssh-server")]
 pub mod v2_proto;
 
@@ -127,11 +131,13 @@ pub type HostIpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
 #[derive(Debug, Clone)]
 pub struct SessionEntry {
     pub sid: SessionId,
+    pub host_incarnation: uuid::Uuid,
     pub endpoint: String,
     pub descriptor: SessionDescriptor,
     pub descriptor_json: Vec<u8>,
     pub seal: [u8; 32],
     pub persist: PersistStatus,
+    pub persistence_caps: meshharbor_node_core::session::PersistenceCapabilities,
     pub host_supports_resize_px: bool,
     pub host_supports_v2: bool,
     pub scope_unit: Option<String>,
@@ -143,6 +149,40 @@ pub struct SessionEntry {
     pub revoking: bool,
     pub failed_revoke: bool,
     pub meta: SessionMetadataV2,
+}
+
+#[cfg(feature = "ssh-server")]
+pub(crate) fn fallback_persistence_caps(
+    persist: &PersistStatus,
+) -> meshharbor_node_core::session::PersistenceCapabilities {
+    use meshharbor_node_core::session::{PersistenceCapabilities, SurvivalAxis};
+    if persist.survives_restart {
+        PersistenceCapabilities::new(
+            SurvivalAxis::Verified,
+            SurvivalAxis::Verified,
+            SurvivalAxis::unknown("legacy_adopted_host"),
+        )
+    } else {
+        let reason = persist
+            .reason
+            .clone()
+            .unwrap_or_else(|| "degraded_isolation".into());
+        PersistenceCapabilities::new(
+            SurvivalAxis::degraded(reason.clone()),
+            SurvivalAxis::degraded(reason),
+            SurvivalAxis::unknown("legacy_adopted_host"),
+        )
+    }
+}
+
+#[cfg(feature = "ssh-server")]
+pub fn open_wal_dir(base_state_dir: &Path) -> PathBuf {
+    base_state_dir.join("open-wal")
+}
+
+#[cfg(feature = "ssh-server")]
+pub fn open_session_wal() -> Result<open_wal::OpenSessionWal, String> {
+    open_wal::OpenSessionWal::open(open_wal_dir(&state_dir()))
 }
 
 #[cfg(feature = "ssh-server")]
@@ -1083,6 +1123,46 @@ async fn spawn_session_inner(
         .to_ms()
         .map(|ms| now_unix_ms().saturating_add(ms));
 
+    let host_incarnation = uuid::Uuid::new_v4();
+    let wal_op_id = open_request_id.map(|r| uuid::Uuid::from_bytes(r.0));
+    let wal_handle = open_session_wal().ok();
+    if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
+        let now_ms = now_unix_ms();
+        let mut h = Sha256::new();
+        h.update(b"meshharbor-open-session-spawn\0");
+        h.update(&descriptor_json);
+        let digest: [u8; 32] = h.finalize().into();
+        let exp_ms = now_ms.saturating_add(meshharbor_node_core::session::MAX_TTL_LONG_MS);
+        match wal.begin_opening(
+            &descriptor.principal,
+            op_id,
+            sid,
+            digest,
+            now_ms,
+            exp_ms,
+            now_ms,
+        ) {
+            Ok(open_wal::BeginOpeningDecision::Proceed { .. }) => {}
+            Ok(open_wal::BeginOpeningDecision::Conflict) => {
+                let r = RefuseReason::Policy {
+                    detail: "open operation_id reused with conflicting payload digest".into(),
+                };
+                record_pre_spawn_reject(&mut open_guard, &r);
+                return Err(r);
+            }
+            Ok(open_wal::BeginOpeningDecision::RequestExpired { .. }) => {
+                let r = RefuseReason::Expired;
+                record_pre_spawn_reject(&mut open_guard, &r);
+                return Err(r);
+            }
+            Ok(
+                open_wal::BeginOpeningDecision::AlreadyOpened { .. }
+                | open_wal::BeginOpeningDecision::AlreadyOpening { .. },
+            )
+            | Err(_) => {}
+        }
+    }
+
     let meta = HostBootstrapMeta {
         endpoint: endpoint.clone(),
         descriptor_json: descriptor_json.clone(),
@@ -1096,10 +1176,15 @@ async fn spawn_session_inner(
         v2_ttl: Some(effective_ttl),
         v2_expires_at_ms: effective_expires_at_ms,
         windows_breakaway_ok: None,
+        host_incarnation: Some(host_incarnation),
+        windows_staging_fallback: None,
     };
 
     let meta_path = sessions_dir.join(format!("{}.boot.json", sid.to_hex()));
     if let Err(e) = write_private_json(&meta_path, &meta) {
+        if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
+            let _ = wal.mark_failed(&descriptor.principal, op_id, format!("write bootstrap meta: {e}"), now_unix_ms());
+        }
         let r = RefuseReason::Internal {
             detail: format!("write host bootstrap meta: {e}"),
         };
@@ -1113,10 +1198,13 @@ async fn spawn_session_inner(
     // If `systemd-run --scope` fell back to `setsid`, clear `scope_unit` so we
     // never trust a systemd unit query for an unscoped fallback process.
     let mut scope_unit = scope_unit;
-    let used_systemd_run = match spawn_detached_host(&base_dir, &meta_path, scope_unit.as_deref()) {
-        Ok(used) => used,
+    let spawn_outcome = match spawn_detached_host(&base_dir, &meta_path, scope_unit.as_deref()) {
+        Ok(outcome) => outcome,
         Err(e) => {
             let _ = std::fs::remove_file(&meta_path);
+            if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
+                let _ = wal.mark_failed(&descriptor.principal, op_id, format!("spawn failed: {e}"), now_unix_ms());
+            }
             let r = RefuseReason::Internal {
                 detail: format!("spawn ssh-pty-host failed: {e}"),
             };
@@ -1124,7 +1212,7 @@ async fn spawn_session_inner(
             return Err(r);
         }
     };
-    if !used_systemd_run {
+    if !spawn_outcome.used_systemd_run {
         scope_unit = None;
     }
     let placeholder_persist = PersistStatus::degraded("spawn_cancelled");
@@ -1138,11 +1226,13 @@ async fn spawn_session_inner(
     );
     slot_guard.launched = Some(SessionEntry {
         sid,
+        host_incarnation,
         endpoint: endpoint.clone(),
         descriptor: descriptor.clone(),
         descriptor_json: descriptor_json.clone(),
         seal,
-        persist: placeholder_persist,
+        persist: placeholder_persist.clone(),
+        persistence_caps: fallback_persistence_caps(&placeholder_persist),
         host_supports_resize_px: false,
         host_supports_v2: false,
         scope_unit: scope_unit.clone(),
@@ -1272,6 +1362,9 @@ async fn spawn_session_inner(
                     f.store(true, std::sync::atomic::Ordering::Release);
                     d.notify_waiters();
                 }
+                if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
+                    let _ = wal.mark_failed(&descriptor.principal, op_id, format!("boot_failed: {boot_err:?}"), now_unix_ms());
+                }
             } else {
                 // Keep tracked as unconfirmed revoking session atomically under the
                 // SAME lock that removes `pending_spawns`!
@@ -1286,11 +1379,13 @@ async fn spawn_session_inner(
                 );
                 let failed_entry = SessionEntry {
                     sid,
+                    host_incarnation,
                     endpoint: endpoint.clone(),
                     descriptor,
                     descriptor_json,
                     seal,
-                    persist: failed_persist,
+                    persist: failed_persist.clone(),
+                    persistence_caps: fallback_persistence_caps(&failed_persist),
                     host_supports_resize_px: false,
                     host_supports_v2: false,
                     scope_unit,
@@ -1340,6 +1435,7 @@ async fn spawn_session_inner(
 
     let host_supports_resize_px = host_hello_supports_resize_px(&hello);
     let host_supports_v2 = hello.ipc_max >= HOST_IPC_MAX_V2;
+    let persistence_caps = assess_spawned_persistence_caps(&hello, &spawn_outcome, child_pid);
     let mut session_meta = catalog_ops::build_session_metadata(
         &descriptor,
         &hello.persist,
@@ -1352,11 +1448,13 @@ async fn spawn_session_inner(
     session_meta.expires_at_ms = effective_expires_at_ms;
     let entry = SessionEntry {
         sid,
+        host_incarnation,
         endpoint: endpoint.clone(),
         descriptor,
         descriptor_json,
         seal,
         persist: hello.persist,
+        persistence_caps,
         host_supports_resize_px,
         host_supports_v2,
         scope_unit: hello.scope_unit,
@@ -1465,6 +1563,9 @@ async fn spawn_session_inner(
                 f.store(true, std::sync::atomic::Ordering::Release);
                 d.notify_waiters();
             }
+            if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
+                let _ = wal.mark_failed(&entry.descriptor.principal, op_id, format!("revoked_during_spawn: {rev_reason:?}"), now_unix_ms());
+            }
         } else {
             let mut failed_entry = entry;
             failed_entry.attached = false;
@@ -1498,6 +1599,9 @@ async fn spawn_session_inner(
     }
     start_keepalive_monitor(sid, endpoint);
     catalog_ops::persist_meta(&entry.meta);
+    if let (Some(wal), Some(op_id)) = (&wal_handle, wal_op_id) {
+        let _ = wal.commit_opened(&entry.descriptor.principal, op_id, sid, host_incarnation, now_unix_ms());
+    }
 
     let (warnings, detached_count_on_host) = {
         let warnings = catalog_ops::evaluate_live_host_warnings(
@@ -2681,6 +2785,7 @@ where
     };
 
     let mut adopted = 0usize;
+    let mut surviving_hosts: HashMap<SessionId, uuid::Uuid> = HashMap::new();
     let now = now_unix_ms();
 
     for ent in entries.flatten() {
@@ -2780,11 +2885,13 @@ where
                 );
                 SessionEntry {
                     sid,
+                    host_incarnation: uuid::Uuid::new_v4(),
                     endpoint,
                     descriptor: desc,
                     descriptor_json: Vec::new(),
                     seal: [0u8; 32],
-                    persist,
+                    persist: persist.clone(),
+                    persistence_caps: fallback_persistence_caps(&persist),
                     host_supports_resize_px: false,
                     host_supports_v2: false,
                     scope_unit,
@@ -2998,11 +3105,13 @@ where
                 );
                 let failed_entry = SessionEntry {
                     sid,
+                    host_incarnation: uuid::Uuid::new_v4(),
                     endpoint: endpoint.clone(),
                     descriptor: desc,
                     descriptor_json: hello.descriptor_json,
                     seal: hello.seal,
-                    persist: hello.persist,
+                    persist: hello.persist.clone(),
+                    persistence_caps: fallback_persistence_caps(&hello.persist),
                     host_supports_resize_px,
                     host_supports_v2,
                     scope_unit: hello.scope_unit,
@@ -3046,13 +3155,17 @@ where
             meta.state = SessionStateV2::Exited;
             meta.exit_status = Some(st.clone());
         }
+        let adopted_incarnation = uuid::Uuid::new_v4();
+        let adopted_caps = fallback_persistence_caps(&hello.persist);
         let entry = SessionEntry {
             sid: desc.sid,
+            host_incarnation: adopted_incarnation,
             endpoint: endpoint.clone(),
             descriptor: desc,
             descriptor_json: hello.descriptor_json,
             seal: hello.seal,
             persist: hello.persist,
+            persistence_caps: adopted_caps,
             host_supports_resize_px,
             host_supports_v2,
             scope_unit: hello.scope_unit,
@@ -3066,6 +3179,7 @@ where
             meta: meta.clone(),
         };
         let sid = entry.sid;
+        surviving_hosts.insert(sid, adopted_incarnation);
         reg()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3074,6 +3188,13 @@ where
         catalog_ops::persist_meta(&meta);
         start_keepalive_monitor(sid, endpoint);
         adopted += 1;
+    }
+
+    // Reconcile unresolved `OPENING` WAL entries against surviving adopted `pty-host`
+    // processes by `preassigned_session_id` and prune expired records atomically!
+    if let Ok(wal) = open_session_wal() {
+        let _ = wal.reconcile_opening_against_adopted(&surviving_hosts, now);
+        let _ = wal.prune_expired(now);
     }
 
     if adopted > 0 {
@@ -3944,6 +4065,56 @@ type TestHostSpawnerFn = Box<dyn Fn(&Path, &Path) -> Result<bool, String> + Send
 static TEST_HOST_SPAWNER: std::sync::Mutex<Option<TestHostSpawnerFn>> =
     std::sync::Mutex::new(None);
 
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, Default)]
+struct DetachedHostSpawnOutcome {
+    used_systemd_run: bool,
+    windows_breakaway_ok: Option<bool>,
+    windows_staging_fallback: bool,
+    spawned_pid: Option<u32>,
+}
+
+#[cfg(feature = "ssh-server")]
+fn assess_spawned_persistence_caps(
+    hello: &HostHelloFrame,
+    spawn: &DetachedHostSpawnOutcome,
+    child_pid: Option<u32>,
+) -> meshharbor_node_core::session::PersistenceCapabilities {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (spawn, child_pid);
+        survival::probe_linux_live_survival(hello.scope_unit.clone(), None, true)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (hello, spawn, child_pid);
+        survival::probe_macos_live_survival(true)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (hello, child_pid);
+        let breakaway_ok = spawn.windows_breakaway_ok.unwrap_or(false);
+        let escape = match spawn.spawned_pid {
+            Some(pid) => survival::probe_windows_parent_job_escape(pid, breakaway_ok),
+            None => survival::WindowsParentJobEscape::Unverified,
+        };
+        let (is_local_system, win_session_id) = survival::probe_windows_token_session();
+        survival::assess_windows_survival(&survival::WindowsSurvivalInputs {
+            parent_job_escape: escape,
+            breakaway_flag_succeeded: breakaway_ok,
+            staging_fallback_used: spawn.windows_staging_fallback,
+            ipc_ready: true,
+            is_local_system,
+            win_session_id,
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (spawn, child_pid);
+        fallback_persistence_caps(&hello.persist)
+    }
+}
+
 /// Launch `meshharbord ssh-pty-host --meta-file <meta_path>` outside the
 /// daemon's restart/update kill domain.
 #[cfg(feature = "ssh-server")]
@@ -3951,14 +4122,17 @@ fn spawn_detached_host(
     base_dir: &Path,
     meta_path: &Path,
     scope_unit: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<DetachedHostSpawnOutcome, String> {
     #[cfg(test)]
     if let Some(spawner) = TEST_HOST_SPAWNER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
     {
-        return spawner(base_dir, meta_path);
+        return spawner(base_dir, meta_path).map(|used_systemd_run| DetachedHostSpawnOutcome {
+            used_systemd_run,
+            ..Default::default()
+        });
     }
     let exe = if cfg!(debug_assertions)
         && let Ok(override_bin) = std::env::var("MESHHARBORD_SSH_PTY_HOST_BIN")
@@ -3989,11 +4163,16 @@ fn spawn_detached_host(
                 .stderr(std::process::Stdio::null());
             match cmd.spawn() {
                 Ok(mut child) => {
+                    let pid = child.id();
                     // Reap launcher child in background so it never sits as a zombie.
                     std::thread::spawn(move || {
                         let _ = child.wait();
                     });
-                    return Ok(true);
+                    return Ok(DetachedHostSpawnOutcome {
+                        used_systemd_run: true,
+                        spawned_pid: Some(pid),
+                        ..Default::default()
+                    });
                 }
                 Err(e) => {
                     debug!(%e, "ssh-persist: systemd-run --scope failed; falling back to setsid");
@@ -4001,15 +4180,23 @@ fn spawn_detached_host(
             }
         }
         // Fallback for non-systemd Linux, WSL, containers, or tests.
-        spawn_unix_setsid(&exe, meta_path)?;
-        Ok(false)
+        let pid = spawn_unix_setsid(&exe, meta_path)?;
+        Ok(DetachedHostSpawnOutcome {
+            used_systemd_run: false,
+            spawned_pid: Some(pid),
+            ..Default::default()
+        })
     }
 
     #[cfg(target_os = "macos")]
     {
         let _ = (base_dir, scope_unit);
-        spawn_unix_setsid(&exe, meta_path)?;
-        Ok(false)
+        let pid = spawn_unix_setsid(&exe, meta_path)?;
+        Ok(DetachedHostSpawnOutcome {
+            used_systemd_run: false,
+            spawned_pid: Some(pid),
+            ..Default::default()
+        })
     }
 
     #[cfg(windows)]
@@ -4017,7 +4204,14 @@ fn spawn_detached_host(
         let _ = scope_unit;
         use std::os::windows::process::CommandExt;
         // Stage binary outside MSI install dir so Restart Manager never terminates it.
-        let staged = stage_windows_host_binary(base_dir, &exe).unwrap_or(exe);
+        // Track fallback honestly so `survives_package_upgrade` is marked `Degraded`!
+        let (staged, windows_staging_fallback) = match stage_windows_host_binary(base_dir, &exe) {
+            Ok(path) => (path, false),
+            Err(e) => {
+                warn!(%e, "ssh-persist: Windows host binary staging failed; falling back to install binary (upgrade survival degraded)");
+                (exe, true)
+            }
+        };
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
@@ -4039,26 +4233,36 @@ fn spawn_detached_host(
         };
         // Try job breakaway FIRST; if Windows forbids breakaway, pass
         // `--breakaway-degraded` so the host reports `SurvivesNetworkOnly` honestly!
-        try_flags(
+        match try_flags(
             DETACHED_PROCESS
                 | CREATE_NEW_PROCESS_GROUP
                 | CREATE_BREAKAWAY_FROM_JOB
                 | CREATE_NO_WINDOW,
             false,
-        )
-        .or_else(|_| {
-            try_flags(
+        ) {
+            Ok(child) => Ok(DetachedHostSpawnOutcome {
+                used_systemd_run: false,
+                windows_breakaway_ok: Some(true),
+                windows_staging_fallback,
+                spawned_pid: Some(child.id()),
+            }),
+            Err(_) => try_flags(
                 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
                 true,
             )
-        })
-        .map(|_| false)
-        .map_err(|e| format!("CreateProcess ssh-pty-host: {e}"))
+            .map(|child| DetachedHostSpawnOutcome {
+                used_systemd_run: false,
+                windows_breakaway_ok: Some(false),
+                windows_staging_fallback,
+                spawned_pid: Some(child.id()),
+            })
+            .map_err(|e| format!("CreateProcess ssh-pty-host: {e}")),
+        }
     }
 }
 
 #[cfg(all(unix, feature = "ssh-server"))]
-fn spawn_unix_setsid(exe: &Path, meta_path: &Path) -> Result<(), String> {
+fn spawn_unix_setsid(exe: &Path, meta_path: &Path) -> Result<u32, String> {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(crate::ssh_pty_host::SUBCOMMAND)
@@ -4079,10 +4283,11 @@ fn spawn_unix_setsid(exe: &Path, meta_path: &Path) -> Result<(), String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn setsid ssh-pty-host: {e}"))?;
+    let pid = child.id();
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(())
+    Ok(pid)
 }
 
 #[cfg(all(windows, feature = "ssh-server"))]
@@ -4177,6 +4382,8 @@ mod tests {
             v2_ttl: None,
             v2_expires_at_ms: None,
             windows_breakaway_ok: None,
+            host_incarnation: None,
+            windows_staging_fallback: None,
         };
         let host_task = tokio::spawn(crate::ssh_pty_host::run_host_for_test(meta));
 
@@ -4219,11 +4426,13 @@ mod tests {
         );
         let entry = SessionEntry {
             sid,
+            host_incarnation: uuid::Uuid::new_v4(),
             endpoint: endpoint.clone(),
             descriptor: desc,
             descriptor_json,
             seal,
-            persist: hello.persist,
+            persist: hello.persist.clone(),
+            persistence_caps: fallback_persistence_caps(&hello.persist),
             host_supports_resize_px,
             host_supports_v2,
             scope_unit: None,
@@ -4866,11 +5075,13 @@ mod tests {
         let desc = make_test_descriptor("org-idemp", "SHA256:idemp-fp", 600_000);
         let entry = SessionEntry {
             sid: desc.sid,
+            host_incarnation: uuid::Uuid::new_v4(),
             endpoint: endpoint_for(tmp.path(), &desc.sid),
             descriptor_json: serde_json::to_vec(&desc).unwrap(),
             descriptor: desc.clone(),
             seal: [0u8; 32],
             persist: PersistStatus::survives(),
+            persistence_caps: fallback_persistence_caps(&PersistStatus::survives()),
             host_supports_resize_px: true,
             host_supports_v2: true,
             scope_unit: None,
@@ -5275,11 +5486,13 @@ mod tests {
             );
             let entry = SessionEntry {
                 sid: desc.sid,
+                host_incarnation: uuid::Uuid::new_v4(),
                 endpoint: endpoint_for(tmp.path(), &desc.sid),
                 descriptor_json: serde_json::to_vec(&desc).unwrap(),
                 descriptor: desc.clone(),
                 seal: [0u8; 32],
                 persist: PersistStatus::survives(),
+                persistence_caps: fallback_persistence_caps(&PersistStatus::survives()),
                 host_supports_resize_px: true,
                 host_supports_v2: true,
                 scope_unit: None,
@@ -5492,5 +5705,88 @@ mod tests {
 
         drop(guard);
         assert!(grant_ownership_status(org, &grant_id).is_complete());
+    }
+
+    #[tokio::test]
+    async fn open_wal_reconciles_surviving_pty_host_and_absent_host_on_adopt_all() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let desc_alive = make_test_descriptor("org-wal-recon", "SHA256:wal-fp", 600_000);
+        let sid_alive = desc_alive.sid;
+        let sid_absent = SessionId::generate();
+        let op_alive = uuid::Uuid::new_v4();
+        let op_absent = uuid::Uuid::new_v4();
+        let now = now_unix_ms();
+
+        // Persist two OPENING records BEFORE crash simulation.
+        let wal = open_session_wal().expect("open wal");
+        assert_eq!(
+            wal.begin_opening(
+                &desc_alive.principal,
+                op_alive,
+                sid_alive,
+                [0xA1u8; 32],
+                now,
+                now + 300_000,
+                now,
+            )
+            .unwrap(),
+            open_wal::BeginOpeningDecision::Proceed {
+                preassigned_session_id: sid_alive
+            }
+        );
+        assert_eq!(
+            wal.begin_opening(
+                &desc_alive.principal,
+                op_absent,
+                sid_absent,
+                [0xB2u8; 32],
+                now,
+                now + 300_000,
+                now,
+            )
+            .unwrap(),
+            open_wal::BeginOpeningDecision::Proceed {
+                preassigned_session_id: sid_absent
+            }
+        );
+
+        // Only `sid_alive` actually spawned and survived daemon crash!
+        let (entry_alive, _secret, stream, host_task) =
+            start_real_pty_host_session(desc_alive.clone(), Some("sleep 30".into())).await;
+        drop(stream);
+
+        // Simulate daemon restart (in-memory registry cleared, pty-host still running).
+        reset_in_memory_registry_for_restart_simulation();
+        init_state_dir(tmp.path()).unwrap();
+        let adopted = adopt_all(|_| Ok(())).await;
+        assert_eq!(adopted, 1);
+
+        // Verify WAL promoted `op_alive -> Opened(sid_alive, incarnation)` and marked `op_absent -> Failed`!
+        let wal_after = open_session_wal().expect("reopen wal");
+        let rec_alive = wal_after
+            .get(&desc_alive.principal, op_alive)
+            .unwrap()
+            .expect("alive wal entry");
+        assert!(matches!(
+            rec_alive.state,
+            open_wal::OpenEntryState::Opened { session_id, .. } if session_id == sid_alive
+        ));
+
+        let rec_absent = wal_after
+            .get(&desc_alive.principal, op_absent)
+            .unwrap()
+            .expect("absent wal entry");
+        assert!(matches!(
+            rec_absent.state,
+            open_wal::OpenEntryState::Failed { .. }
+        ));
+
+        // Clean up live host cleanly.
+        let _ = terminate_entry(&entry_alive, TerminateReason::Shutdown).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
     }
 }

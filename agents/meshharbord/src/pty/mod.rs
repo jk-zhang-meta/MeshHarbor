@@ -56,6 +56,56 @@ pub struct WinSize {
     pub rows: u16,
 }
 
+/// Outcome of draining PTY output to EOF after child exit / pseudo-console close.
+///
+/// On Windows 11 24H2+, `ClosePseudoConsole` can return non-blockingly while
+/// buffered output continues flushing through the output pipe. Draining until
+/// pipe EOF up to a bounded budget returns [`Self::Complete`]; hitting the
+/// forced-close timeout reports [`Self::IncompleteForcedClose`] truthfully.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtyOutputDrainStatus {
+    Complete,
+    IncompleteForcedClose,
+}
+
+impl PtyOutputDrainStatus {
+    pub const fn is_incomplete(self) -> bool {
+        matches!(self, Self::IncompleteForcedClose)
+    }
+}
+
+/// Bounded EOF drain over a PTY output channel (shared logic tested cross-platform
+/// and used by Windows ConPTY 24H2 non-blocking `ClosePseudoConsole` teardown).
+pub async fn drain_output_channel_until_eof(
+    rx: &mut tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> (Vec<u8>, PtyOutputDrainStatus) {
+    let mut collected = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return (collected, PtyOutputDrainStatus::IncompleteForcedClose);
+        }
+        let rem = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(rem, rx.recv()).await {
+            Ok(Some(Ok(chunk))) => {
+                if collected.len() < max_bytes {
+                    let take = chunk.len().min(max_bytes - collected.len());
+                    collected.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Ok(Some(Err(_))) | Ok(None) => {
+                return (collected, PtyOutputDrainStatus::Complete);
+            }
+            Err(_) => {
+                return (collected, PtyOutputDrainStatus::IncompleteForcedClose);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "ssh-server")]
 impl WinSize {
     /// Clamp to something a terminal can actually be.
@@ -69,6 +119,35 @@ impl WinSize {
             cols: if self.cols == 0 { 80 } else { self.cols },
             rows: if self.rows == 0 { 24 } else { self.rows },
         }
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn drain_output_channel_reports_complete_on_eof_and_incomplete_on_timeout() {
+        // Complete EOF case (non-blocking ClosePseudoConsole flushes then closes pipe).
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        tx.send(Ok(b"final-".to_vec())).await.unwrap();
+        tx.send(Ok(b"output\n".to_vec())).await.unwrap();
+        drop(tx);
+        let (buf, status) =
+            drain_output_channel_until_eof(&mut rx, Duration::from_millis(200), 4096).await;
+        assert_eq!(buf, b"final-output\n");
+        assert_eq!(status, PtyOutputDrainStatus::Complete);
+        assert!(!status.is_incomplete());
+
+        // Forced-close timeout case (inherited handle holds pipe open past drain budget).
+        let (_tx_held, mut rx_held) = tokio::sync::mpsc::channel(8);
+        _tx_held.send(Ok(b"partial".to_vec())).await.unwrap();
+        let (buf2, status2) =
+            drain_output_channel_until_eof(&mut rx_held, Duration::from_millis(30), 4096).await;
+        assert_eq!(buf2, b"partial");
+        assert_eq!(status2, PtyOutputDrainStatus::IncompleteForcedClose);
+        assert!(status2.is_incomplete());
     }
 }
 

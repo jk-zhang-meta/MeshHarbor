@@ -61,7 +61,7 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use super::WinSize;
+use super::{PtyOutputDrainStatus, WinSize, drain_output_channel_until_eof};
 
 /// An owned Win32 handle. Closing is the only thing we need from it, but we
 /// need that to be automatic — a leaked pipe end is exactly the bug that turns
@@ -153,9 +153,15 @@ pub struct PtyProcess {
 }
 
 #[derive(Debug)]
-struct PtyWriteCmd {
-    bytes: Vec<u8>,
-    done: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
+enum PtyWriteCmd {
+    WriteAll {
+        bytes: Vec<u8>,
+        done: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
+    },
+    WriteOnce {
+        bytes: Vec<u8>,
+        done: tokio::sync::oneshot::Sender<io::Result<usize>>,
+    },
 }
 
 /// Write + resize half, cloneable across tasks.
@@ -473,14 +479,26 @@ impl PtyProcess {
         tokio::task::spawn_blocking(move || {
             // Whole-value capture, for the same reason as the reader above.
             let writer = writer;
-            while let Some(PtyWriteCmd { bytes, done }) = in_rx.blocking_recv() {
-                let res = write_pipe_all(writer.0, &bytes);
-                let failed = res.is_err();
-                if let Some(tx) = done {
-                    let _ = tx.send(res);
-                }
-                if failed {
-                    return;
+            while let Some(cmd) = in_rx.blocking_recv() {
+                match cmd {
+                    PtyWriteCmd::WriteAll { bytes, done } => {
+                        let res = write_pipe_all(writer.0, &bytes);
+                        let failed = res.is_err();
+                        if let Some(tx) = done {
+                            let _ = tx.send(res);
+                        }
+                        if failed {
+                            return;
+                        }
+                    }
+                    PtyWriteCmd::WriteOnce { bytes, done } => {
+                        let res = write_pipe_once(writer.0, &bytes);
+                        let failed = res.is_err();
+                        let _ = done.send(res);
+                        if failed {
+                            return;
+                        }
+                    }
                 }
             }
         });
@@ -589,6 +607,33 @@ impl PtyProcess {
         Ok(code)
     }
 
+    /// Drain remaining ConPTY output until pipe EOF after child exit / non-blocking
+    /// `ClosePseudoConsole` (Windows 11 24H2+), bounded by `timeout`.
+    ///
+    /// If the output pipe does not reach EOF within `timeout` (e.g., an inherited
+    /// handle held open by a grandchild), forces pseudo-console close and reports
+    /// [`PtyOutputDrainStatus::IncompleteForcedClose`] truthfully.
+    pub async fn drain_until_eof(
+        &mut self,
+        timeout: std::time::Duration,
+        max_bytes: usize,
+    ) -> (Vec<u8>, PtyOutputDrainStatus) {
+        let mut out = Vec::new();
+        if !self.pending.is_empty() {
+            let take = self.pending.len().min(max_bytes);
+            out.extend_from_slice(&self.pending[..take]);
+            self.pending.drain(..take);
+        }
+        let rem_cap = max_bytes.saturating_sub(out.len());
+        let (rest, status) =
+            drain_output_channel_until_eof(&mut self.out_rx, timeout, rem_cap).await;
+        out.extend_from_slice(&rest);
+        if status.is_incomplete() {
+            self._pc.close();
+        }
+        (out, status)
+    }
+
     pub fn kill_group(&self) {
         if !self.job.0.is_null() {
             // SAFETY: a job handle this struct owns.
@@ -631,10 +676,30 @@ impl Drop for PtyProcess {
 }
 
 impl PtyHandle {
+    /// Execute a SINGLE low-level `WriteFile` against the ConPTY input pipe on
+    /// the dedicated single-owner writer thread, immediately reporting the exact
+    /// byte count accepted by Windows (`I5`).
+    pub async fn write_once(&self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        self.in_tx
+            .send(PtyWriteCmd::WriteOnce {
+                bytes: buf.to_vec(),
+                done: done_tx,
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pty input closed"))?;
+        done_rx
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pty input closed"))?
+    }
+
     pub async fn write_all(&self, buf: &[u8]) -> io::Result<()> {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         self.in_tx
-            .send(PtyWriteCmd {
+            .send(PtyWriteCmd::WriteAll {
                 bytes: buf.to_vec(),
                 done: Some(done_tx),
             })
@@ -648,7 +713,7 @@ impl PtyHandle {
     /// Deliver Ctrl-C (`0x03`) through ConPTY input without tearing down the session.
     pub fn send_ctrl_c(&self) -> io::Result<()> {
         self.in_tx
-            .try_send(PtyWriteCmd {
+            .try_send(PtyWriteCmd::WriteAll {
                 bytes: vec![0x03],
                 done: None,
             })
@@ -681,29 +746,39 @@ impl PtyHandle {
     }
 }
 
-/// Synchronously drain `bytes` to a Win32 pipe handle using `WriteFile`.
+/// Execute a SINGLE synchronous `WriteFile` against a Win32 pipe handle and
+/// immediately return the exact number of bytes written (`I5`).
+fn write_pipe_once(handle: HANDLE, bytes: &[u8]) -> io::Result<usize> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    let mut wrote: u32 = 0;
+    let len = bytes.len().min(u32::MAX as usize) as u32;
+    // SAFETY: writing a slice we own to a handle we own.
+    let ok = unsafe {
+        WriteFile(
+            handle,
+            bytes.as_ptr(),
+            len,
+            &mut wrote,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if wrote == 0 {
+        return Err(io::Error::from(io::ErrorKind::WriteZero));
+    }
+    Ok(wrote as usize)
+}
+
+/// Synchronously drain `bytes` to a Win32 pipe handle using repeated [`write_pipe_once`].
 fn write_pipe_all(handle: HANDLE, bytes: &[u8]) -> io::Result<()> {
     let mut off = 0usize;
     while off < bytes.len() {
-        let mut wrote: u32 = 0;
-        let len = (bytes.len() - off).min(u32::MAX as usize) as u32;
-        // SAFETY: writing a subslice we own to a handle we own.
-        let ok = unsafe {
-            WriteFile(
-                handle,
-                bytes[off..].as_ptr(),
-                len,
-                &mut wrote,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if wrote == 0 {
-            return Err(io::Error::from(io::ErrorKind::WriteZero));
-        }
-        off += wrote as usize;
+        let n = write_pipe_once(handle, &bytes[off..])?;
+        off += n;
     }
     Ok(())
 }

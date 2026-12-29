@@ -77,6 +77,9 @@ pub mod recording_dir;
 /// MeshHarbor 8.0.0 Unified RoutePlanner for loop-free VPN/TUN + HarborFabric
 /// + Dual-Stack IPv4/IPv6 coexistence and pre-existing route restoration.
 pub mod route_planner;
+/// Shared interactive session wire contracts, request idempotency/cutoff dedup,
+/// and continuation-equivalent terminal profile snapshots.
+pub mod session;
 /// macOS privacy-permission probes. Here rather than in `meshharbord`
 /// because the desktop companion needs them too and deliberately does NOT
 /// depend on the agent (P3e lever E) — the whole point of that split is that

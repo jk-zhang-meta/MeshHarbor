@@ -113,6 +113,16 @@ pub fn merge_metadata_with_osc(
     )
 }
 
+/// Interpret a raw `proc_pidinfo` return value cleanly: negative error (`EPERM`/`ESRCH`),
+/// `0` (denied / unavailable), or truncated struct returns `None` (`unknown`) without error.
+pub fn interpret_proc_pidinfo_return(ret: i32, expected_size: usize) -> Option<usize> {
+    if ret <= 0 {
+        return None;
+    }
+    let got = ret as usize;
+    (got == expected_size).then_some(got)
+}
+
 /// Query OS-level CWD, foreground process name, and command line for `child_pid`.
 pub fn introspect_pty_child(child_pid: u32) -> ProcessMetadata {
     if child_pid == 0 {
@@ -330,7 +340,7 @@ mod macos {
                 size_of::<ProcBsdInfo>() as libc::c_int,
             )
         };
-        if ret == size_of::<ProcBsdInfo>() as libc::c_int {
+        if super::interpret_proc_pidinfo_return(ret, size_of::<ProcBsdInfo>()).is_some() {
             Some(unsafe { info.assume_init() })
         } else {
             None
@@ -348,7 +358,7 @@ mod macos {
                 size_of::<ProcVnodePathInfo>() as libc::c_int,
             )
         };
-        if ret != size_of::<ProcVnodePathInfo>() as libc::c_int {
+        if super::interpret_proc_pidinfo_return(ret, size_of::<ProcVnodePathInfo>()).is_none() {
             return None;
         }
         let info = unsafe { info.assume_init() };
@@ -471,6 +481,14 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_proc_pidinfo_denial_returns_none_unknown_cleanly() {
+        assert_eq!(interpret_proc_pidinfo_return(-1, 136), None);
+        assert_eq!(interpret_proc_pidinfo_return(0, 136), None);
+        assert_eq!(interpret_proc_pidinfo_return(64, 136), None);
+        assert_eq!(interpret_proc_pidinfo_return(136, 136), Some(136));
+    }
 
     #[test]
     fn parse_proc_stat_handles_spaces_and_parens_in_comm() {

@@ -2222,11 +2222,13 @@ mod tests {
             meta.title = None;
             SessionEntry {
                 sid,
+                host_incarnation: uuid::Uuid::new_v4(),
                 endpoint: ep.to_string_lossy().into_owned(),
                 descriptor: desc,
                 descriptor_json: Vec::new(),
                 seal: [0u8; 32],
                 persist: PersistStatus::survives(),
+                persistence_caps: crate::ssh_persist::fallback_persistence_caps(&PersistStatus::survives()),
                 host_supports_resize_px: true,
                 host_supports_v2: true,
                 scope_unit: None,

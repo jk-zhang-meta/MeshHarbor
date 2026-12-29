@@ -17,6 +17,7 @@
 //! - Independently enforces wall+monotonic deadline, detach TTL, and 10 min
 //!   orphan TTL (fails closed if the daemon disappears or is downgraded).
 
+pub mod arbiter;
 pub mod introspect;
 
 #[cfg(feature = "ssh-server")]
@@ -212,6 +213,13 @@ pub struct HostBootstrapMeta {
     /// `Some(false)` forces honest degraded persistence reporting!
     #[serde(default)]
     pub windows_breakaway_ok: Option<bool>,
+    /// Fresh host incarnation UUID minted per spawned `ssh-pty-host`.
+    #[serde(default)]
+    pub host_incarnation: Option<uuid::Uuid>,
+    /// Explicit Windows binary staging fallback indicator (`Some(true)` marks
+    /// `survives_package_upgrade = Degraded` honestly).
+    #[serde(default)]
+    pub windows_staging_fallback: Option<bool>,
 }
 
 /// Returns `true` when invoked as `<exe> ssh-pty-host ...`.
@@ -502,7 +510,8 @@ impl C2sWriteTracker {
         (fresh, end)
     }
 
-    /// Commit `written_offset` ONLY AFTER bytes have been actually written to PTY.
+    /// Commit `written_offset` ONLY AFTER bytes have been actually accepted by
+    /// the low-level OS PTY write syscall (supports partial write increments).
     pub(crate) fn confirm_written(&mut self, upto: u64) -> u64 {
         let clamped = upto.min(self.in_flight_end);
         if clamped > self.written_offset {
@@ -511,9 +520,17 @@ impl C2sWriteTracker {
         self.written_offset
     }
 
+    /// Commit any partial prefix accepted before an OS write error (`written_upto`)
+    /// and roll `in_flight_end` back strictly to the committed `written_offset`
+    /// so the already-written prefix is NEVER replayed (`I5`).
+    pub(crate) fn rollback_unwritten_after(&mut self, written_upto: u64) -> u64 {
+        let committed = self.confirm_written(written_upto);
+        self.in_flight_end = committed;
+        committed
+    }
+
     /// Roll back unconfirmed in-flight bytes if the PTY write failed before
-    /// completing so a subsequent client retransmit from `written_offset` is NOT
-    /// silently discarded!
+    /// writing any additional bytes.
     pub(crate) fn rollback_unwritten(&mut self) {
         self.in_flight_end = self.written_offset;
     }
@@ -535,6 +552,7 @@ enum StdinOp {
     Data {
         conn_id: u64,
         c2s_gen: u64,
+        base_offset: u64,
         upto: u64,
         bytes: Vec<u8>,
     },
@@ -576,7 +594,7 @@ enum InternalEvent {
     PtyOutput(Vec<u8>),
     PtyExited(ExitStatusInfo),
     StdinAck { conn_id: u64, c2s_gen: u64, upto: u64 },
-    StdinWriteFailed { conn_id: u64, c2s_gen: u64 },
+    StdinWriteFailed { conn_id: u64, c2s_gen: u64, written_upto: u64 },
     StdinDrainComplete,
     StdinWriterClosed,
     ConnDropped(u64),
@@ -595,6 +613,8 @@ enum OutboundIpc {
 struct HostCore {
     descriptor_json: Vec<u8>,
     descriptor: SessionDescriptor,
+    host_incarnation: uuid::Uuid,
+    arbiter: arbiter::SessionArbiter,
     seal: [u8; 32],
     resume_secret: Option<Zeroizing<[u8; 32]>>,
     persist: PersistStatus,
@@ -605,6 +625,11 @@ struct HostCore {
     termination_phase: TerminationPhase,
     ring: ByteRing,
     vt: VtV2TerminalEngine,
+    /// Continuation-equivalent shadow VT engine producing exact `[0, N)` `SnapshotFrame`s (`I7`).
+    profile_vt: meshharbor_node_core::session::TerminalProfileEngine,
+    /// Bounded `64 KiB` parse slices pending application to `profile_vt` so flood bursts
+    /// yield cleanly to control/input frames (`I12`).
+    vt_parse_backlog: std::collections::VecDeque<Vec<u8>>,
     flood_coalescer: OutputFloodCoalescer,
     c2s: C2sWriteTracker,
     /// Monotonic generation bumped whenever unconfirmed in-flight c2s writes are
@@ -725,9 +750,24 @@ impl HostCore {
             None
         };
 
+        let host_incarnation = meta.host_incarnation.unwrap_or_else(uuid::Uuid::new_v4);
+        let session_uuid = uuid::Uuid::from_bytes(descriptor.sid.0);
+        let agent_oid = descriptor
+            .agent_id
+            .parse::<meshharbor_id::ObjectId>()
+            .unwrap_or_else(|_| meshharbor_id::ObjectId::new());
+        let session_key = meshharbor_node_core::session::SessionKey {
+            agent_id: agent_oid,
+            session_id: session_uuid,
+            host_incarnation,
+        };
+        let arbiter = arbiter::SessionArbiter::new(session_key, 80, 24);
+
         Ok(Self {
             descriptor_json: meta.descriptor_json,
             descriptor,
+            host_incarnation,
+            arbiter,
             seal: meta.seal,
             resume_secret,
             persist,
@@ -738,6 +778,8 @@ impl HostCore {
             termination_phase: TerminationPhase::Running,
             ring: ByteRing::new(DEFAULT_RING_BYTES),
             vt: VtV2TerminalEngine::new(80, 24, 1000),
+            profile_vt: meshharbor_node_core::session::TerminalProfileEngine::new(80, 24),
+            vt_parse_backlog: std::collections::VecDeque::new(),
             flood_coalescer: OutputFloodCoalescer::default_30hz(),
             c2s: C2sWriteTracker::new(),
             c2s_gen: 0,
@@ -880,6 +922,66 @@ impl HostCore {
         }
     }
 
+    /// Apply at most one bounded `64 KiB` slice from `vt_parse_backlog` to
+    /// `profile_vt` so flood output yields cleanly to control/input frames (`I12`).
+    fn drain_one_vt_slice(&mut self) -> bool {
+        let Some(mut front) = self.vt_parse_backlog.pop_front() else {
+            return false;
+        };
+        let cap = meshharbor_node_core::session::DEFAULT_VT_PARSE_SLICE_BYTES;
+        if front.len() <= cap {
+            self.profile_vt.process(&front);
+        } else {
+            let taken = self.profile_vt.process_bounded(&front, cap);
+            let rest = front.split_off(taken);
+            if !rest.is_empty() {
+                self.vt_parse_backlog.push_front(rest);
+            }
+        }
+        true
+    }
+
+    /// Drain all queued VT parse slices so `profile_vt.applied_offset()` catches
+    /// up to exact `ring.head_offset()` right before constructing an immutable
+    /// `[0, N)` [`SnapshotFrame`] (`I7`).
+    fn flush_vt_backlog(&mut self) {
+        while self.drain_one_vt_slice() {}
+    }
+
+    /// Construct an immutable continuation-equivalent [`SnapshotFrame`] strictly
+    /// at `[0, at_offset)` where `at_offset == profile_vt.applied_offset()` (`I7`).
+    fn capture_exact_snapshot(&mut self) -> meshharbor_node_core::session::SnapshotFrame {
+        self.flush_vt_backlog();
+        self.profile_vt.capture_snapshot()
+    }
+
+    /// Ingest raw PTY output bytes with exact `[0, N)` snapshot ordering (`I7`, `I12`):
+    ///
+    /// 1. Flush any elapsed flood-coalescer window BEFORE pushing or applying `data`,
+    ///    so a `SnapshotNeeded { end_seq }` for the prior window captures state
+    ///    strictly after `[0, end_seq)` and BEFORE byte `end_seq`!
+    /// 2. Push `data` into `ring` and enqueue bounded `64 KiB` slices for `profile_vt`.
+    /// 3. Apply at most one `64 KiB` slice immediately, yielding remaining slices to
+    ///    the event loop so control/input/terminate are never starved.
+    fn ingest_pty_output(&mut self, data: Vec<u8>, now_ms: u64) {
+        if let Some(prev_flushed) = self.flood_coalescer.flush_due(now_ms) {
+            self.emit_coalesced(prev_flushed);
+        }
+        let seq = self.ring.push(&data);
+        self.vt.process(&data);
+        if !data.is_empty() {
+            self.vt_parse_backlog.push_back(data.clone());
+            self.drain_one_vt_slice();
+        }
+        self.arbiter.set_output_cursor(
+            self.profile_vt.output_generation(),
+            self.ring.head_offset(),
+        );
+        if let Some(coalesced) = self.flood_coalescer.ingest(seq, &data, now_ms) {
+            self.emit_coalesced(coalesced);
+        }
+    }
+
     fn emit_coalesced(&mut self, out: CoalescedOutput) {
         match out {
             CoalescedOutput::Bytes {
@@ -904,17 +1006,19 @@ impl HostCore {
                 }
                 let max_snap_bytes =
                     meshharbor_node_core::pty_resume::MAX_FRAME_BYTES.saturating_sub(1024);
-                if let Some(snap) = self.vt.snapshot(0, 0)
-                    && snap.len() <= max_snap_bytes
-                {
-                    let (cols, rows) = self.vt.size();
-                    let alt = self.vt.is_alternate_screen();
+                let snap = self.capture_exact_snapshot();
+                debug_assert_eq!(
+                    snap.at_offset, end_seq,
+                    "SnapshotFrame at_offset must match exact coalesced end_seq"
+                );
+                let safe_state = suppress_osc52_in_replay(snap.state.as_ref());
+                if safe_state.len() <= max_snap_bytes {
                     self.broadcast_output_frame(IpcFrame::Wire(WireFrame::Snapshot {
-                        at_seq: end_seq,
-                        alt_screen: alt,
-                        cols,
-                        rows,
-                        bytes: snap,
+                        at_seq: snap.at_offset,
+                        alt_screen: snap.terminal_profile.active_is_alternate,
+                        cols: snap.cols,
+                        rows: snap.rows,
+                        bytes: safe_state,
                     }));
                 }
             }
@@ -1080,6 +1184,7 @@ impl HostCore {
         let (cols, rows) = clamp_dims(spec.cols, spec.rows);
         self.ring = ByteRing::new((spec.ring_bytes as usize).clamp(64 * 1024, 16 * 1024 * 1024));
         self.vt.resize(cols, rows);
+        self.profile_vt.resize(cols, rows, 0);
         let run_as = Self::run_as_from_spec(&spec.run_as);
         let size = crate::pty::WinSize { cols, rows };
         #[cfg(unix)]
@@ -1130,9 +1235,10 @@ impl HostCore {
         self.state = HostState::Running;
         self.termination_phase = TerminationPhase::Running;
 
-        // Dedicated non-blocking stdin writer task: writes to PTY slave without
-        // ever stalling `HostCore` control/terminate/deadline processing!
-        // Only emits `StdinAck` AFTER `write_handle.write_all` actually succeeds!
+        // Dedicated single-owner OS writer task (`I5`): executes single low-level
+        // `write_once()` (`libc::write` / `WriteFile`) calls and reports exact
+        // `written_offset += n` IMMEDIATELY on every partial or full write return
+        // so a mid-buffer error NEVER replays an already-written prefix!
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinOp>(256);
         self.stdin_tx = Some(stdin_tx);
         let ack_tx = ev_tx.clone();
@@ -1142,22 +1248,59 @@ impl HostCore {
                     StdinOp::Data {
                         conn_id: cid,
                         c2s_gen,
+                        base_offset,
                         upto,
                         bytes,
                     } => {
-                        if !bytes.is_empty() && write_handle.write_all(&bytes).await.is_err() {
+                        let mut written: usize = 0;
+                        let mut failed = false;
+                        while written < bytes.len() {
+                            match write_handle.write_once(&bytes[written..]).await {
+                                Ok(0) => {
+                                    failed = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    written = written.saturating_add(n);
+                                    let partial_upto = base_offset
+                                        .saturating_add(written as u64)
+                                        .min(upto);
+                                    let _ = ack_tx
+                                        .send(InternalEvent::StdinAck {
+                                            conn_id: cid,
+                                            c2s_gen,
+                                            upto: partial_upto,
+                                        })
+                                        .await;
+                                }
+                                Err(_) => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if failed {
+                            let written_upto = base_offset
+                                .saturating_add(written as u64)
+                                .min(upto);
                             let _ = ack_tx
-                                .send(InternalEvent::StdinWriteFailed { conn_id: cid, c2s_gen })
+                                .send(InternalEvent::StdinWriteFailed {
+                                    conn_id: cid,
+                                    c2s_gen,
+                                    written_upto,
+                                })
                                 .await;
                             break;
                         }
-                        let _ = ack_tx
-                            .send(InternalEvent::StdinAck {
-                                conn_id: cid,
-                                c2s_gen,
-                                upto,
-                            })
-                            .await;
+                        if bytes.is_empty() {
+                            let _ = ack_tx
+                                .send(InternalEvent::StdinAck {
+                                    conn_id: cid,
+                                    c2s_gen,
+                                    upto,
+                                })
+                                .await;
+                        }
                     }
                     StdinOp::DrainBarrier => {
                         let _ = ack_tx.send(InternalEvent::StdinDrainComplete).await;
@@ -1445,18 +1588,19 @@ impl HostCore {
         }
     }
 
-    fn apply_stdin_write_failed(&mut self, conn_id: u64, c2s_gen: u64) {
+    fn apply_stdin_write_failed(&mut self, conn_id: u64, c2s_gen: u64, written_upto: u64) {
         if c2s_gen != self.c2s_gen {
             return;
         }
-        self.c2s.rollback_unwritten();
-        self.queued_offset = self.c2s.written_offset();
-        self.received_offset = self.c2s.written_offset();
+        let committed = self.c2s.rollback_unwritten_after(written_upto);
+        self.written_offset = committed;
+        self.queued_offset = committed;
+        self.received_offset = committed;
         self.send_to_conn(
             conn_id,
             IpcFrame::Wire(WireFrame::Ack {
                 stream: STREAM_STDIN,
-                upto: self.c2s.written_offset(),
+                upto: committed,
             }),
         );
         if self.pending_controller_attach.is_some() {
@@ -1582,17 +1726,25 @@ impl HostCore {
         let max_snap_bytes = meshharbor_node_core::pty_resume::MAX_FRAME_BYTES.saturating_sub(1024);
         let (replay_kind, snapshot_payload) = if can_replay {
             (ReplayKind::Bytes, None)
-        } else if req.snapshot_allowed && self.vt.is_healthy() {
-            match self.vt.snapshot(gap_bytes, offline_secs) {
-                Some(snap) if snap.len() <= max_snap_bytes => (ReplayKind::Snapshot, Some(snap)),
-                _ => (ReplayKind::Bytes, None),
+        } else if req.snapshot_allowed {
+            let exact_snap = self.capture_exact_snapshot();
+            let safe_bytes = suppress_osc52_in_replay(exact_snap.state.as_ref());
+            if safe_bytes.len() <= max_snap_bytes {
+                (ReplayKind::Snapshot, Some((exact_snap, safe_bytes)))
+            } else if self.vt.is_healthy()
+                && let Some(fallback) = self.vt.snapshot(gap_bytes, offline_secs)
+                && fallback.len() <= max_snap_bytes
+            {
+                (ReplayKind::Snapshot, Some((exact_snap, fallback)))
+            } else {
+                (ReplayKind::Bytes, None)
             }
         } else {
             (ReplayKind::Bytes, None)
         };
 
-        let replay_base_seq = if snapshot_payload.is_some() {
-            self.ring.head_offset()
+        let replay_base_seq = if let Some((ref snap, _)) = snapshot_payload {
+            snap.at_offset
         } else {
             req.last_rx.max(self.ring.base_offset())
         };
@@ -1646,15 +1798,14 @@ impl HostCore {
         }
 
         match snapshot_payload {
-            Some(bytes) => {
-                let alt = self.vt.is_alternate_screen();
-                let (vt_cols, vt_rows) = self.vt.size();
+            Some((exact_snap, bytes)) => {
+                let alt = exact_snap.terminal_profile.active_is_alternate;
                 if tx
                     .try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Snapshot {
-                        at_seq: self.ring.head_offset(),
+                        at_seq: exact_snap.at_offset,
                         alt_screen: alt,
-                        cols: vt_cols,
-                        rows: vt_rows,
+                        cols: exact_snap.cols,
+                        rows: exact_snap.rows,
                         bytes,
                     })))
                     .is_err()
@@ -1721,6 +1872,7 @@ impl HostCore {
             let xp = if req.xpixel > 0 { req.xpixel } else { auth.xpixel };
             let yp = if req.ypixel > 0 { req.ypixel } else { auth.ypixel };
             self.vt.resize(cols, rows);
+            self.profile_vt.resize(cols, rows, 0);
             if let Some(handle) = &self.pty_handle {
                 let _ = handle.resize_with_pixels(crate::pty::WinSize { cols, rows }, xp, yp);
             }
@@ -1790,9 +1942,11 @@ impl HostCore {
                                 }),
                             );
                         } else {
+                            let base_offset = upto.saturating_sub(fresh.len() as u64);
                             permit.send(StdinOp::Data {
                                 conn_id,
                                 c2s_gen: self.c2s_gen,
+                                base_offset,
                                 upto,
                                 bytes: fresh,
                             });
@@ -1840,6 +1994,7 @@ impl HostCore {
             WireFrame::Resize { cols, rows } if is_active => {
                 let (cols, rows) = clamp_dims(cols, rows);
                 self.vt.resize(cols, rows);
+                self.profile_vt.resize(cols, rows, 0);
                 if let Some(handle) = &self.pty_handle {
                     let _ = handle.resize(crate::pty::WinSize { cols, rows });
                 }
@@ -1852,6 +2007,7 @@ impl HostCore {
             } if is_active => {
                 let (cols, rows) = clamp_dims(cols, rows);
                 self.vt.resize(cols, rows);
+                self.profile_vt.resize(cols, rows, 0);
                 if let Some(handle) = &self.pty_handle {
                     let _ = handle.resize_with_pixels(
                         crate::pty::WinSize { cols, rows },
@@ -1919,9 +2075,11 @@ impl HostCore {
                     }),
                 );
             } else {
+                let base_offset = upto.saturating_sub(fresh.len() as u64);
                 permit.send(StdinOp::Data {
                     conn_id: cid,
                     c2s_gen: self.c2s_gen,
+                    base_offset,
                     upto,
                     bytes: fresh,
                 });
@@ -2154,8 +2312,10 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
 
     loop {
         let is_flooding = core.flood_coalescer.is_flooding();
+        let has_vt_backlog = !core.vt_parse_backlog.is_empty();
         let pending_attach_deadline = core.pending_controller_attach.as_ref().map(|p| p.deadline);
         tokio::select! {
+            biased;
             _ = async {
                 match pending_attach_deadline {
                     Some(dl) => tokio::time::sleep_until(dl).await,
@@ -2173,17 +2333,15 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
             Some(ev) = ev_rx.recv() => {
                 match ev {
                     InternalEvent::PtyOutput(data) => {
-                        let seq = core.ring.push(&data);
-                        core.vt.process(&data);
                         let now_ms = now_unix_ms();
-                        if let Some(coalesced) = core.flood_coalescer.ingest(seq, &data, now_ms) {
-                            core.emit_coalesced(coalesced);
-                        }
+                        core.ingest_pty_output(data, now_ms);
                     }
                     InternalEvent::PtyExited(status) => {
                         if let Some(flushed) = core.flood_coalescer.force_flush() {
                             core.emit_coalesced(flushed);
                         }
+                        core.flush_vt_backlog();
+                        core.arbiter.mark_exited(status.code);
                         core.state = HostState::Exited;
                         core.child_pid = None;
                         core.exit_status = Some(status.clone());
@@ -2211,13 +2369,12 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                         c2s_gen,
                         upto,
                     } => {
-                        // Advance `c2s_acked` STRICTLY AFTER PTY write_all succeeds!
+                        // Advance `c2s_acked` STRICTLY AFTER low-level OS write_once accepts bytes!
                         core.apply_stdin_ack(conn_id, c2s_gen, upto);
                     }
-                    InternalEvent::StdinWriteFailed { conn_id, c2s_gen } => {
-                        // Roll back unconfirmed in-flight bytes so client retransmits
-                        // starting at `written_offset` are never lost!
-                        core.apply_stdin_write_failed(conn_id, c2s_gen);
+                    InternalEvent::StdinWriteFailed { conn_id, c2s_gen, written_upto } => {
+                        // Commit partial prefix accepted before error and roll back ONLY the unwritten suffix (`I5`)!
+                        core.apply_stdin_write_failed(conn_id, c2s_gen, written_upto);
                     }
                     InternalEvent::StdinDrainComplete => {
                         core.complete_pending_controller_attach();
@@ -2322,6 +2479,9 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                 if let Some(flushed) = core.flood_coalescer.flush_due(now_unix_ms()) {
                     core.emit_coalesced(flushed);
                 }
+            }
+            _ = tokio::task::yield_now(), if has_vt_backlog => {
+                core.drain_one_vt_slice();
             }
             _ = tick.tick() => {
                 if let Some(flushed) = core.flood_coalescer.flush_due(now_unix_ms()) {
@@ -2873,6 +3033,8 @@ mod tests {
             v2_ttl: None,
             v2_expires_at_ms: None,
             windows_breakaway_ok: None,
+            host_incarnation: None,
+            windows_staging_fallback: None,
         };
         let mut core = HostCore::new(meta).unwrap();
         core.state = HostState::Running;
@@ -3305,6 +3467,8 @@ mod tests {
             v2_ttl: Some(SessionTtl::DurationSecs(seven_days_secs)),
             v2_expires_at_ms: None,
             windows_breakaway_ok: None,
+            host_incarnation: None,
+            windows_staging_fallback: None,
         };
         let core_7d = HostCore::new(meta_7d).unwrap();
         let orphan_7d = core_7d.orphan_ttl.expect("finite orphan TTL");
@@ -3327,6 +3491,8 @@ mod tests {
             v2_ttl: Some(SessionTtl::Forever),
             v2_expires_at_ms: None,
             windows_breakaway_ok: None,
+            host_incarnation: None,
+            windows_staging_fallback: None,
         };
         let mut core_forever = HostCore::new(meta_forever).unwrap();
         core_forever.state = HostState::Running;
@@ -3475,6 +3641,7 @@ mod tests {
                 c2s_gen,
                 upto,
                 bytes,
+                ..
             } => {
                 assert_eq!(conn_id, 2);
                 assert_ne!(c2s_gen, stale_gen);
@@ -3486,6 +3653,113 @@ mod tests {
             }
             _ => panic!("expected StdinOp::Data for controller 2"),
         }
+    }
+
+    #[test]
+    fn partial_write_mid_buffer_error_commits_prefix_and_never_replays() {
+        let mut tracker = C2sWriteTracker::new();
+        let (fresh, end) = tracker.queue_fresh(0, b"0123456789");
+        assert_eq!(fresh, b"0123456789");
+        assert_eq!(end, 10);
+        assert_eq!(tracker.written_offset(), 0);
+
+        // OS write_once writes 4 bytes, then 2 more bytes and fails with EIO mid-buffer!
+        assert_eq!(tracker.confirm_written(4), 4);
+        assert_eq!(tracker.rollback_unwritten_after(6), 6);
+        assert_eq!(tracker.written_offset(), 6);
+        assert_eq!(tracker.in_flight_end(), 6);
+
+        // Client retransmits [0..10): ONLY [6..10) is queued, ZERO replay of [0..6)!
+        let (retry_fresh, retry_end) = tracker.queue_fresh(0, b"0123456789");
+        assert_eq!(retry_fresh, b"6789");
+        assert_eq!(retry_end, 10);
+        assert_eq!(tracker.confirm_written(10), 10);
+    }
+
+    #[test]
+    fn flood_coalescer_snapshot_captures_exact_prefix_before_applying_new_window_bytes() {
+        let secret = [0x81u8; 32];
+        let mut core = make_test_core(secret);
+        let (mut rx1, _c1) = insert_conn(&mut core, 1);
+        let s_nonce = [0x11u8; 32];
+        let c_nonce = [0x22u8; 32];
+        core.handle_wire(
+            1,
+            WireFrame::Hello(HelloFrame {
+                proto_max: PROTO_VERSION,
+                server_nonce: s_nonce,
+                caps: vec![],
+            }),
+        );
+        core.handle_wire(
+            1,
+            WireFrame::Attach(AttachFrame {
+                session_id: core.descriptor.sid,
+                client_nonce: c_nonce,
+                proof: [0u8; 32],
+                last_rx: 0,
+                last_rx_stderr: 0,
+                c2s_next: 0,
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            }),
+        );
+        let proof = compute_server_proof(&secret, &core.descriptor.sid, &c_nonce, &s_nonce);
+        core.handle_attach(
+            1,
+            AttachStartFrame {
+                last_rx: 0,
+                c2s_next_client: 0,
+                cols: 80,
+                rows: 24,
+                snapshot_allowed: true,
+                server_proof: proof,
+            },
+        );
+        while rx1.try_recv().is_ok() {}
+
+        // Trigger flood overflow inside window starting at t=1000.
+        core.flood_coalescer = OutputFloodCoalescer::new(33, 1024, 4096);
+        let chunk_a = vec![b'A'; 5000];
+        core.ingest_pty_output(chunk_a.clone(), 1000);
+        assert!(core.flood_coalescer.is_flooding());
+
+        // New chunk B arrives AFTER window elapsed (t=1050):
+        // Snapshot for window 1 MUST be captured at at_seq == 5000 (strictly BEFORE applying chunk B)!
+        let chunk_b = b"\x1b[2J\x1b[1;1HAFTER-CUT-MARKER".to_vec();
+        core.ingest_pty_output(chunk_b.clone(), 1050);
+
+        let mut saw_snap = None;
+        while let Ok(msg) = rx1.try_recv() {
+            if let OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Snapshot {
+                at_seq, bytes, ..
+            })) = msg
+            {
+                saw_snap = Some((at_seq, bytes));
+            }
+        }
+        let (snap_at_seq, snap_bytes) = saw_snap.expect("expected exact [0, 5000) snapshot");
+        assert_eq!(
+            snap_at_seq, 5000,
+            "snapshot offset MUST equal end of flushed window (5000), NOT 5000 + chunk_b.len()"
+        );
+
+        // Verify snapshot reflects ONLY [0, 5000) (contains 'A', does NOT contain AFTER-CUT-MARKER),
+        // and applying chunk_b after snap_bytes converges identically to uninterrupted [chunk_a + chunk_b]!
+        let mut restored = meshharbor_node_core::session::TerminalProfileEngine::new(80, 24);
+        restored.process(&snap_bytes);
+        assert!(
+            !restored.plain_text().contains("AFTER-CUT-MARKER"),
+            "snapshot at 5000 must NOT leak bytes from >= 5000!"
+        );
+        restored.process(&chunk_b);
+
+        let mut uninterrupted = meshharbor_node_core::session::TerminalProfileEngine::new(80, 24);
+        uninterrupted.process(&chunk_a);
+        uninterrupted.process(&chunk_b);
+        assert_eq!(restored.profile(), uninterrupted.profile());
     }
 
     #[tokio::test]
