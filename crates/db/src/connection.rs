@@ -34,6 +34,8 @@ const SSH_ACTIVE_LEASES_SQL: &str =
     include_str!("../migrations/0014_ssh_active_leases.sql");
 const SSH_SESSION_DIRECTORY_SQL: &str =
     include_str!("../migrations/0015_ssh_session_directory.sql");
+const FLEET_EXEC_JOBS_SQL: &str =
+    include_str!("../migrations/0016_fleet_exec_jobs.sql");
 
 /// Single-block invariant index name toggled by [`Database::ensure_multi_block_index`].
 pub const OVERLAY_BLOCKS_SINGLE_ASSIGNED_INDEX: &str = "uq_overlay_blocks_single_assigned";
@@ -419,6 +421,14 @@ impl Database {
                 let res = match res {
                     Ok(_) => {
                         sqlx::raw_sql(SSH_SESSION_DIRECTORY_SQL)
+                            .execute(&mut *conn)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                let res = match res {
+                    Ok(_) => {
+                        sqlx::raw_sql(FLEET_EXEC_JOBS_SQL)
                             .execute(&mut *conn)
                             .await
                     }

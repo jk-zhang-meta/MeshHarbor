@@ -12079,6 +12079,12 @@ mod tests {
             consent_mode: Some(ConsentMode::Auto),
             via_service: false,
             run_as: None,
+            attempt_id: None,
+            argv_program: None,
+            argv_args: None,
+            env_bindings: None,
+            issued_at_unix_ms: None,
+            expires_at_unix_ms: None,
         }
     }
 

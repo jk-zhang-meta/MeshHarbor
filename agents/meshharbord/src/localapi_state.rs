@@ -6300,6 +6300,7 @@ impl LocalApiState for DaemonState {
                                     truncated,
                                     duration_ms,
                                     error,
+                                    ..Default::default()
                                 }
                             }
                             Response::Error { message } => crate::exec::ExecOutcome {
@@ -17136,6 +17137,7 @@ mod tests {
                     caller: "test".into(),
                     run_as: crate::exec::RunAs::default(),
                     start_in_home: false,
+                    ..Default::default()
                 },
                 &crate::exec::Redactor::new(std::iter::empty::<String>()),
             )

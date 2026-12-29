@@ -4958,6 +4958,7 @@ pub(crate) mod sshd {
             caller: caller.clone(),
             run_as: run_as.clone(),
             start_in_home: true,
+            ..Default::default()
         };
 
         let finished = if streaming {

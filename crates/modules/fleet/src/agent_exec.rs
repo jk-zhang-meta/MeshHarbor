@@ -668,6 +668,7 @@ pub async fn dispatch_with_request_id(
         user_id: caller.user_id,
         origin_agent_id: caller.origin_agent_id,
         request_id: request_id.clone(),
+        attempt_id: uuid::Uuid::parse_str(&request_id).ok().map(|u| u.to_string()),
         source: caller.source.to_string(),
         shell: shell.clone(),
         command: body.command.clone(),
@@ -770,6 +771,12 @@ pub async fn dispatch_with_request_id(
                 consent_mode: Some(consent_mode),
                 via_service,
                 run_as: as_person.then(|| run_as.wire().to_string()),
+                attempt_id: uuid::Uuid::parse_str(&request_id).ok().map(|u| u.to_string()),
+                argv_program: None,
+                argv_args: None,
+                env_bindings: None,
+                issued_at_unix_ms: None,
+                expires_at_unix_ms: None,
             };
             // An attended device spends up to the prompt window waiting for a
             // human BEFORE the command's own budget starts, so the two are
@@ -966,6 +973,7 @@ async fn run_via_service(
     let row = ExecPending {
         id: None,
         request_id: request_id.to_string(),
+        attempt_id: uuid::Uuid::parse_str(request_id).ok().map(|u| u.to_string()),
         tenant_id,
         agent_id,
         shell: shell.to_string(),

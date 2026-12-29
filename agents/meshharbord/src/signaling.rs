@@ -3171,6 +3171,11 @@ async fn connect_once(
                             truncated: item.outcome.truncated,
                             duration_ms: item.outcome.duration_ms,
                             error: item.outcome.error,
+                            process_outcome: Some(item.outcome.process_outcome),
+                            containment_status: Some(item.outcome.containment_status),
+                            output_drain_status: Some(item.outcome.output_drain_status),
+                            truncated_stdout_bytes: item.outcome.truncated_stdout_bytes,
+                            truncated_stderr_bytes: item.outcome.truncated_stderr_bytes,
                         })
                         .await
                         .map_err(|_| ())
@@ -4283,6 +4288,11 @@ async fn connect_once(
                             truncated,
                             duration_ms,
                             error,
+                            process_outcome,
+                            containment_status,
+                            output_drain_status,
+                            truncated_stdout_bytes,
+                            truncated_stderr_bytes,
                         } => {
                             let stdout_bytes = stdout.as_bytes().to_vec();
                             let stderr_bytes = stderr.as_bytes().to_vec();
@@ -4297,6 +4307,12 @@ async fn connect_once(
                                     truncated,
                                     duration_ms,
                                     error,
+                                    process_outcome: process_outcome.unwrap_or_default(),
+                                    containment_status: containment_status.unwrap_or_default(),
+                                    output_drain_status: output_drain_status.unwrap_or_default(),
+                                    truncated_stdout_bytes,
+                                    truncated_stderr_bytes,
+                                    ..Default::default()
                                 },
                             );
                         }
@@ -8562,13 +8578,19 @@ async fn handle_server_msg(
             via_service,
             run_as,
             two_factor_code,
+            attempt_id,
+            argv_program,
+            argv_args,
+            env_bindings,
+            issued_at_unix_ms,
+            expires_at_unix_ms,
         } => {
             let prompt_org_label = if !ctx.is_primary || !agent_cfg.orgs.is_empty() {
                 ctx.label.clone()
             } else {
                 String::new()
             };
-            let admitted = match crate::exec::admit(
+            let mut admitted = match crate::exec::admit(
                 crate::exec::ExecAdmitInput {
                     request_id: request_id.clone(),
                     shell,
@@ -8600,6 +8622,17 @@ async fn handle_server_msg(
                         truncated: false,
                         duration_ms: 0,
                         error: Some(why.clone()),
+                        process_outcome: Some(
+                            meshharbor_remote_control::models::ExecProcessOutcome::Unknown,
+                        ),
+                        containment_status: Some(
+                            meshharbor_remote_control::models::ExecContainmentStatus::ConfirmedClean,
+                        ),
+                        output_drain_status: Some(
+                            meshharbor_remote_control::models::ExecOutputDrainStatus::Complete,
+                        ),
+                        truncated_stdout_bytes: 0,
+                        truncated_stderr_bytes: 0,
                     };
                     if outbound_tx.send(msg).await.is_err() {
                         crate::exec::shared_outbox().enqueue_result(
@@ -8613,6 +8646,110 @@ async fn handle_server_msg(
                     return Ok(());
                 }
             };
+            if let Some(ref aid) = attempt_id {
+                admitted.req.attempt_id = Some(aid.clone());
+            }
+            if let Some(prog) = argv_program {
+                admitted.req.argv = Some((prog, argv_args.unwrap_or_default()));
+            }
+            if let Some(env_map) = env_bindings {
+                admitted.req.env = env_map;
+            }
+            // Node-side attempt_id dedup & cutoff check for durable fleet exec attempts.
+            if let Some(ref aid) = attempt_id {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let issued = issued_at_unix_ms.unwrap_or(now_ms);
+                let expires = expires_at_unix_ms
+                    .unwrap_or_else(|| issued.saturating_add(crate::exec::ATTEMPT_MAX_REDELIVERY_AGE_MS));
+                match crate::exec::shared_jobs()
+                    .begin_attempt(aid, issued, expires, now_ms)
+                    .await
+                {
+                    crate::exec::AttemptDedupDecision::Proceed => {}
+                    crate::exec::AttemptDedupDecision::CancelledBeforeStart => {
+                        let outcome = crate::exec::ExecOutcome::cancelled_before_start();
+                        let _ = outbound_tx
+                            .send(ClientMsg::RpcResult {
+                                request_id,
+                                exit_code: None,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                truncated: false,
+                                duration_ms: 0,
+                                error: outcome.error,
+                                process_outcome: Some(outcome.process_outcome),
+                                containment_status: Some(outcome.containment_status),
+                                output_drain_status: Some(outcome.output_drain_status),
+                                truncated_stdout_bytes: 0,
+                                truncated_stderr_bytes: 0,
+                            })
+                            .await;
+                        return Ok(());
+                    }
+                    crate::exec::AttemptDedupDecision::RequestExpired {
+                        cutoff_unix_ms,
+                        reason,
+                    } => {
+                        let _ = outbound_tx
+                            .send(ClientMsg::RpcResult {
+                                request_id,
+                                exit_code: None,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                truncated: false,
+                                duration_ms: 0,
+                                error: Some(format!(
+                                    "RequestExpired (cutoff_unix_ms={cutoff_unix_ms}, reason={reason:?})"
+                                )),
+                                process_outcome: Some(
+                                    meshharbor_remote_control::models::ExecProcessOutcome::Unknown,
+                                ),
+                                containment_status: Some(
+                                    meshharbor_remote_control::models::ExecContainmentStatus::ConfirmedClean,
+                                ),
+                                output_drain_status: Some(
+                                    meshharbor_remote_control::models::ExecOutputDrainStatus::Complete,
+                                ),
+                                truncated_stdout_bytes: 0,
+                                truncated_stderr_bytes: 0,
+                            })
+                            .await;
+                        return Ok(());
+                    }
+                    crate::exec::AttemptDedupDecision::Duplicate => {
+                        info!(%request_id, attempt_id = %aid, "rc:rpc.exec duplicate attempt_id suppressed");
+                        return Ok(());
+                    }
+                    crate::exec::AttemptDedupDecision::PersistenceFailed(err) => {
+                        let _ = outbound_tx
+                            .send(ClientMsg::RpcResult {
+                                request_id,
+                                exit_code: None,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                truncated: false,
+                                duration_ms: 0,
+                                error: Some(format!("attempt journal persistence failed: {err}")),
+                                process_outcome: Some(
+                                    meshharbor_remote_control::models::ExecProcessOutcome::Unknown,
+                                ),
+                                containment_status: Some(
+                                    meshharbor_remote_control::models::ExecContainmentStatus::ConfirmedClean,
+                                ),
+                                output_drain_status: Some(
+                                    meshharbor_remote_control::models::ExecOutputDrainStatus::Complete,
+                                ),
+                                truncated_stdout_bytes: 0,
+                                truncated_stderr_bytes: 0,
+                            })
+                            .await;
+                        return Ok(());
+                    }
+                }
+            }
 
             let broker = consent_broker.clone();
             let outbound = outbound_tx.clone();
@@ -8678,6 +8815,11 @@ async fn handle_server_msg(
                         truncated: outcome.truncated,
                         duration_ms: outcome.duration_ms,
                         error: outcome.error.clone(),
+                        process_outcome: Some(outcome.process_outcome),
+                        containment_status: Some(outcome.containment_status),
+                        output_drain_status: Some(outcome.output_drain_status),
+                        truncated_stdout_bytes: outcome.truncated_stdout_bytes,
+                        truncated_stderr_bytes: outcome.truncated_stderr_bytes,
                     })
                     .await
                 {
@@ -9042,6 +9184,7 @@ async fn handle_server_msg(
                     truncated,
                     duration_ms,
                     error,
+                    ..Default::default()
                 },
             );
             if !delivered {

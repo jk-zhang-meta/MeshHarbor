@@ -18,6 +18,7 @@ use sqlx::{Row, postgres::PgRow};
 
 use super::base::{DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err};
 
+#[derive(Clone)]
 pub struct ExecAuditDao {
     db: Database,
 }
@@ -30,11 +31,15 @@ impl ExecAuditDao {
     pub async fn record(&self, mut event: ExecAuditEvent) -> DaoResult<ObjectId> {
         let id = event.id.unwrap_or_else(ObjectId::new);
         event.id = Some(id);
+        let attempt_uuid = event
+            .attempt_id
+            .as_deref()
+            .and_then(|raw| uuid::Uuid::parse_str(raw).ok());
         let payload = PgDaoHelpers::to_jsonb_sanitized(&event)?;
 
         sqlx::query(
-            "INSERT INTO exec_audit (id, tenant_id, agent_id, user_id, at, payload) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO exec_audit (id, tenant_id, agent_id, user_id, at, payload, attempt_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
         .bind(event.tenant_id)
@@ -42,11 +47,34 @@ impl ExecAuditDao {
         .bind(event.user_id)
         .bind(event.at)
         .bind(payload)
+        .bind(attempt_uuid)
         .execute(self.db.pool())
         .await
         .map_err(map_pg_err)?;
 
         Ok(id)
+    }
+
+    /// Look up the audit record linked to a durable fleet exec `attempt_id`.
+    pub async fn find_by_attempt_id(
+        &self,
+        tenant_id: ObjectId,
+        attempt_id: uuid::Uuid,
+    ) -> DaoResult<Option<ExecAuditEvent>> {
+        let row = sqlx::query(
+            "SELECT id, tenant_id, agent_id, user_id, at, payload, attempt_id \
+             FROM exec_audit \
+             WHERE tenant_id = $1 AND attempt_id = $2 \
+             ORDER BY at DESC, id DESC \
+             LIMIT 1",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        row.as_ref().map(row_to_event).transpose()
     }
 
     /// Org-wide "what ran on my fleet?", newest first.

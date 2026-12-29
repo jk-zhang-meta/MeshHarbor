@@ -1144,6 +1144,21 @@ pub enum ClientMsg {
         /// Set when the command never ran or was killed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Explicit process outcome classification for durable fleet exec attempts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_outcome: Option<crate::models::ExecProcessOutcome>,
+        /// Process-tree containment guarantee reported by the node runner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        containment_status: Option<crate::models::ExecContainmentStatus>,
+        /// Bounded final output drain status reported by the node runner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_drain_status: Option<crate::models::ExecOutputDrainStatus>,
+        /// Exact stdout bytes drained past the capture cap.
+        #[serde(default, skip_serializing_if = "crate::models::is_zero_u64")]
+        truncated_stdout_bytes: u64,
+        /// Exact stderr bytes drained past the capture cap.
+        #[serde(default, skip_serializing_if = "crate::models::is_zero_u64")]
+        truncated_stderr_bytes: u64,
     },
 
     /// Device-originated exec against ANOTHER device — the `mh exec`
@@ -4241,6 +4256,24 @@ pub enum ServerMsg {
         /// device and checked there; the centre never checks or keeps it. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         two_factor_code: Option<crate::models::Confidential>,
+        /// Unified durable fleet exec attempt identifier for node-side dedup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: Option<String>,
+        /// Direct-exec program path for `argv` execution mode (zero shell parsing).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argv_program: Option<String>,
+        /// Direct-exec argument vector for `argv` execution mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argv_args: Option<Vec<String>>,
+        /// Validated typed environment bindings for `shell_typed` / `argv` runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env_bindings: Option<std::collections::BTreeMap<String, String>>,
+        /// Request issuance timestamp (unix ms) for node-side cutoff dedup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issued_at_unix_ms: Option<u64>,
+        /// Request expiry timestamp (unix ms) for node-side expiry enforcement.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_unix_ms: Option<u64>,
     },
 
     /// Kill an in-flight [`Self::RpcExec`] and its whole process tree. The
@@ -10401,6 +10434,12 @@ mod tests {
             consent_mode: Some(crate::models::ConsentMode::Auto),
             via_service: false,
             run_as: None,
+            attempt_id: None,
+            argv_program: None,
+            argv_args: None,
+            env_bindings: None,
+            issued_at_unix_ms: None,
+            expires_at_unix_ms: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:rpc.exec""#));
@@ -10496,6 +10535,11 @@ mod tests {
             truncated: false,
             duration_ms: 12,
             error: None,
+            process_outcome: None,
+            containment_status: None,
+            output_drain_status: None,
+            truncated_stdout_bytes: 0,
+            truncated_stderr_bytes: 0,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:rpc.result""#));
@@ -10529,6 +10573,11 @@ mod tests {
             truncated: false,
             duration_ms: 30_000,
             error: Some("timed out after 30000ms".into()),
+            process_outcome: None,
+            containment_status: None,
+            output_drain_status: None,
+            truncated_stdout_bytes: 0,
+            truncated_stderr_bytes: 0,
         };
         let s = serde_json::to_string(&m).unwrap();
         match serde_json::from_str::<ClientMsg>(&s).unwrap() {

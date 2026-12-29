@@ -1,0 +1,2821 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+//! Unified Durable Fleet Exec Job Orchestrator DAO, Typed Snippets,
+//! Transactional Attempt Outbox, Tagged Output Chunks, Short-Lived
+//! AES-256-GCM Encrypted Attempt Secrets, and Atomic Dispatch Dedup Cutoff.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Duration, Utc};
+use meshharbor_db::{
+    Database,
+    sqlx::{self, Postgres, Row, Transaction, postgres::PgRow},
+};
+use meshharbor_id::ObjectId;
+use meshharbor_node_core::session::{
+    ExpiryReason, MAX_CLOCK_SKEW_MS, MAX_TTL_LONG_MS, MAX_TTL_SECRET_EXEC_MS,
+};
+use meshharbor_remote_control::models::{
+    ExecContainmentStatus, ExecOutputDrainStatus, ExecProcessOutcome, ExecStreamKind,
+};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use super::base::{DaoError, map_pg_err};
+
+/// Default short-lived secret TTL (`15 min`).
+pub const DEFAULT_SECRET_TTL_MS: u64 = MAX_TTL_SECRET_EXEC_MS;
+
+/// Default bounded output capture cap per attempt across stdout+stderr (`2 MiB`).
+pub const DEFAULT_ATTEMPT_CHUNK_CAPTURE_CAP_BYTES: i64 = 2 * 1024 * 1024;
+
+/// Maximum length of a snippet name.
+pub const MAX_SNIPPET_NAME_BYTES: usize = 128;
+
+/// Execution mode frozen on snippets and jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecExecutionMode {
+    Argv,
+    ShellTyped,
+    RawShellTemplate,
+}
+
+impl ExecExecutionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Argv => "argv",
+            Self::ShellTyped => "shell_typed",
+            Self::RawShellTemplate => "raw_shell_template",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "argv" => Some(Self::Argv),
+            "shell_typed" => Some(Self::ShellTyped),
+            "raw_shell_template" => Some(Self::RawShellTemplate),
+            _ => None,
+        }
+    }
+}
+
+/// Dispatch channel recorded on each attempt row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecDispatchChannel {
+    OnlineRpc,
+    WindowsSystemClaim,
+}
+
+impl ExecDispatchChannel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnlineRpc => "online_rpc",
+            Self::WindowsSystemClaim => "windows_system_claim",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "online_rpc" => Some(Self::OnlineRpc),
+            "windows_system_claim" => Some(Self::WindowsSystemClaim),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle status of one per-target run (`exec_job_runs.status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecRunStatus {
+    Queued,
+    Dispatching,
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    CancelRequested,
+    Cancelled,
+    Unreachable,
+    Skipped,
+    Unknown,
+    SecretExpired,
+}
+
+impl ExecRunStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Dispatching => "dispatching",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::CancelRequested => "cancel_requested",
+            Self::Cancelled => "cancelled",
+            Self::Unreachable => "unreachable",
+            Self::Skipped => "skipped",
+            Self::Unknown => "unknown",
+            Self::SecretExpired => "secret_expired",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "queued" => Some(Self::Queued),
+            "dispatching" => Some(Self::Dispatching),
+            "running" => Some(Self::Running),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "timed_out" => Some(Self::TimedOut),
+            "cancel_requested" => Some(Self::CancelRequested),
+            "cancelled" => Some(Self::Cancelled),
+            "unreachable" => Some(Self::Unreachable),
+            "skipped" => Some(Self::Skipped),
+            "unknown" => Some(Self::Unknown),
+            "secret_expired" => Some(Self::SecretExpired),
+            _ => None,
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded
+                | Self::Failed
+                | Self::TimedOut
+                | Self::Cancelled
+                | Self::Unreachable
+                | Self::Skipped
+                | Self::Unknown
+                | Self::SecretExpired
+        )
+    }
+}
+
+/// Derive the canonical `exec_job_runs.status` from an attempt's process outcome and exit code.
+pub fn derive_run_status(
+    process_outcome: ExecProcessOutcome,
+    exit_code: Option<i32>,
+) -> ExecRunStatus {
+    match process_outcome {
+        ExecProcessOutcome::Pending => ExecRunStatus::Running,
+        ExecProcessOutcome::Exited => {
+            if exit_code == Some(0) {
+                ExecRunStatus::Succeeded
+            } else {
+                ExecRunStatus::Failed
+            }
+        }
+        ExecProcessOutcome::TimedOut => ExecRunStatus::TimedOut,
+        ExecProcessOutcome::Killed | ExecProcessOutcome::CancelledBeforeStart => {
+            ExecRunStatus::Cancelled
+        }
+        ExecProcessOutcome::Unknown => ExecRunStatus::Unknown,
+        ExecProcessOutcome::SecretExpired => ExecRunStatus::SecretExpired,
+    }
+}
+
+/// Errors returned by [`ExecJobsDao`].
+#[derive(Debug, Error)]
+pub enum ExecJobsError {
+    #[error("exec job or snippet not found")]
+    NotFound,
+    #[error("invalid fleet exec input: {0}")]
+    InvalidInput(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("RequestExpired (cutoff={cutoff_unix_ms}, reason={reason:?})")]
+    RequestExpired {
+        cutoff_unix_ms: u64,
+        reason: ExpiryReason,
+    },
+    #[error("attempt secret material expired or unavailable")]
+    SecretExpired,
+    #[error("attempt cancelled before start")]
+    CancelledBeforeStart,
+    #[error("rerun requires explicit include_unknown or force for unconfirmed agents: {agent_ids:?}")]
+    UnsafeRerunRequiresConfirmation { agent_ids: Vec<String> },
+    #[error("fresh secret parameters required for rerun: missing {missing:?}")]
+    FreshSecretsRequired { missing: Vec<String> },
+    #[error("secret encryption failure: {0}")]
+    Crypto(String),
+    #[error(transparent)]
+    Dao(#[from] DaoError),
+}
+
+/// Decrypted secret parameters held strictly in memory and zeroized on drop.
+#[derive(Clone, Default)]
+pub struct DecryptedSecretParams {
+    inner: BTreeMap<String, String>,
+}
+
+impl DecryptedSecretParams {
+    pub fn new(inner: BTreeMap<String, String>) -> Self {
+        Self { inner }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.inner.get(key).map(String::as_str)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.inner.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    pub fn values_vec(&self) -> Vec<String> {
+        self.inner.values().cloned().collect()
+    }
+}
+
+impl Drop for DecryptedSecretParams {
+    fn drop(&mut self) {
+        let map = std::mem::take(&mut self.inner);
+        for (mut k, mut v) in map {
+            k.zeroize();
+            v.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for DecryptedSecretParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&String> = self.inner.keys().collect();
+        f.debug_struct("DecryptedSecretParams")
+            .field("keys", &keys)
+            .finish()
+    }
+}
+
+/// Server-side AES-256-GCM cipher encrypting short-lived `exec_attempt_secrets`.
+#[derive(Clone)]
+pub struct ExecSecretCipher {
+    key_id: String,
+    key_bytes: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for ExecSecretCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecSecretCipher")
+            .field("key_id", &self.key_id)
+            .finish()
+    }
+}
+
+impl ExecSecretCipher {
+    /// Construct from explicit raw 256-bit key material.
+    pub fn from_raw_key(key_id: impl Into<String>, key_bytes: [u8; 32]) -> Self {
+        Self {
+            key_id: key_id.into(),
+            key_bytes: Zeroizing::new(key_bytes),
+        }
+    }
+
+    /// Derive a domain-separated 256-bit KEK from server secret material
+    /// (`vault.kek` when configured, otherwise `jwt.secret`).
+    pub fn derive_from_server_secret(secret_material: &str) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"meshharbor/exec-attempt-secrets/aes-256-gcm/kek:");
+        h.update(secret_material.as_bytes());
+        let digest = h.finalize();
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&digest);
+
+        let mut id_h = Sha256::new();
+        id_h.update(b"meshharbor/exec-attempt-secrets/key-id:");
+        id_h.update(key);
+        let id_hex = hex::encode(id_h.finalize());
+        let key_id = format!("kek-{}", &id_hex[..16]);
+
+        Self::from_raw_key(key_id, key)
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    fn aad_bytes(tenant_id: ObjectId, attempt_id: Uuid, key_id: &str) -> Vec<u8> {
+        format!("tenant={tenant_id}:attempt={attempt_id}:key={key_id}").into_bytes()
+    }
+
+    pub fn encrypt_params(
+        &self,
+        tenant_id: ObjectId,
+        attempt_id: Uuid,
+        params: &BTreeMap<String, String>,
+    ) -> Result<(Vec<u8>, Vec<u8>, String), ExecJobsError> {
+        let rng = SystemRandom::new();
+        let mut nonce_bytes = [0u8; 12];
+        rng.fill(&mut nonce_bytes)
+            .map_err(|_| ExecJobsError::Crypto("failed to generate AES-GCM nonce".into()))?;
+
+        let unbound = UnboundKey::new(&AES_256_GCM, &*self.key_bytes)
+            .map_err(|_| ExecJobsError::Crypto("invalid AES-256-GCM key".into()))?;
+        let key = LessSafeKey::new(unbound);
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let aad = Self::aad_bytes(tenant_id, attempt_id, &self.key_id);
+
+        let mut buf = Zeroizing::new(
+            serde_json::to_vec(params)
+                .map_err(|e| ExecJobsError::Crypto(format!("serialize secrets: {e}")))?,
+        );
+        key.seal_in_place_append_tag(nonce, Aad::from(&aad), &mut *buf)
+            .map_err(|_| ExecJobsError::Crypto("AES-256-GCM seal failed".into()))?;
+
+        Ok((buf.to_vec(), nonce_bytes.to_vec(), self.key_id.clone()))
+    }
+
+    pub fn decrypt_params(
+        &self,
+        tenant_id: ObjectId,
+        attempt_id: Uuid,
+        key_id: &str,
+        nonce_slice: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<DecryptedSecretParams, ExecJobsError> {
+        if key_id != self.key_id {
+            return Err(ExecJobsError::Crypto(format!(
+                "key_id mismatch: expected {}, got {key_id}",
+                self.key_id
+            )));
+        }
+        if nonce_slice.len() != 12 {
+            return Err(ExecJobsError::Crypto(
+                "invalid AES-256-GCM nonce length".into(),
+            ));
+        }
+        let mut nonce_arr = [0u8; 12];
+        nonce_arr.copy_from_slice(nonce_slice);
+
+        let unbound = UnboundKey::new(&AES_256_GCM, &*self.key_bytes)
+            .map_err(|_| ExecJobsError::Crypto("invalid AES-256-GCM key".into()))?;
+        let key = LessSafeKey::new(unbound);
+        let nonce = Nonce::assume_unique_for_key(nonce_arr);
+        let aad = Self::aad_bytes(tenant_id, attempt_id, key_id);
+
+        let mut buf = Zeroizing::new(ciphertext.to_vec());
+        let plaintext = key
+            .open_in_place(nonce, Aad::from(&aad), &mut *buf)
+            .map_err(|_| ExecJobsError::Crypto("AES-256-GCM authentication failed".into()))?;
+
+        let map: BTreeMap<String, String> = serde_json::from_slice(plaintext)
+            .map_err(|e| ExecJobsError::Crypto(format!("decode secrets: {e}")))?;
+        Ok(DecryptedSecretParams::new(map))
+    }
+}
+
+/// Typed parameter type declared inside `exec_snippets.params_schema_json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnippetParamType {
+    String,
+    Int,
+    Bool,
+    Enum,
+    Secret,
+}
+
+/// Typed parameter schema item for `exec_snippets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetParamSpec {
+    pub name: String,
+    pub param_type: SnippetParamType,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_name: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Persisted `exec_snippets` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecSnippetRow {
+    pub snippet_id: Uuid,
+    pub tenant_id: ObjectId,
+    pub owner_user_id: ObjectId,
+    pub name: String,
+    pub snippet_version: i32,
+    pub category: String,
+    pub description: String,
+    pub execution_mode: ExecExecutionMode,
+    pub program: String,
+    pub args: Vec<String>,
+    pub shell: String,
+    pub script: String,
+    pub params_schema: Vec<SnippetParamSpec>,
+    pub default_targets: serde_json::Value,
+    pub tags: Vec<String>,
+    pub os_filter: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Input payload for creating or updating an `exec_snippets` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertSnippetInput {
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    pub execution_mode: ExecExecutionMode,
+    #[serde(default)]
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub shell: String,
+    #[serde(default)]
+    pub script: String,
+    #[serde(default)]
+    pub params_schema: Vec<SnippetParamSpec>,
+    #[serde(default)]
+    pub default_targets: serde_json::Value,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_os_filter")]
+    pub os_filter: String,
+}
+
+fn default_os_filter() -> String {
+    "any".to_string()
+}
+
+/// Status counts ALWAYS derived directly from `exec_job_runs` (never competing manual counters).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecJobCounts {
+    pub total: usize,
+    pub queued: usize,
+    pub dispatching: usize,
+    pub running: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub timed_out: usize,
+    pub cancel_requested: usize,
+    pub cancelled: usize,
+    pub unreachable: usize,
+    pub skipped: usize,
+    pub unknown: usize,
+    pub secret_expired: usize,
+}
+
+impl ExecJobCounts {
+    pub fn from_runs(runs: &[ExecJobRunRow]) -> Self {
+        let mut counts = Self {
+            total: runs.len(),
+            ..Default::default()
+        };
+        for r in runs {
+            match r.status {
+                ExecRunStatus::Queued => counts.queued += 1,
+                ExecRunStatus::Dispatching => counts.dispatching += 1,
+                ExecRunStatus::Running => counts.running += 1,
+                ExecRunStatus::Succeeded => counts.succeeded += 1,
+                ExecRunStatus::Failed => counts.failed += 1,
+                ExecRunStatus::TimedOut => counts.timed_out += 1,
+                ExecRunStatus::CancelRequested => counts.cancel_requested += 1,
+                ExecRunStatus::Cancelled => counts.cancelled += 1,
+                ExecRunStatus::Unreachable => counts.unreachable += 1,
+                ExecRunStatus::Skipped => counts.skipped += 1,
+                ExecRunStatus::Unknown => counts.unknown += 1,
+                ExecRunStatus::SecretExpired => counts.secret_expired += 1,
+            }
+        }
+        counts
+    }
+}
+
+/// Persisted `exec_jobs` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecJobRow {
+    pub job_id: Uuid,
+    pub tenant_id: ObjectId,
+    pub created_by_user_id: ObjectId,
+    pub request_id: Uuid,
+    pub request_digest: Vec<u8>,
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub target_selector: String,
+    pub frozen_target_agent_ids: Vec<ObjectId>,
+    pub snippet_id: Option<Uuid>,
+    pub snippet_version: Option<i32>,
+    pub execution_mode: ExecExecutionMode,
+    pub command_display: String,
+    pub frozen_spec_json: serde_json::Value,
+    pub public_params_json: serde_json::Value,
+    pub shell: String,
+    pub timeout_secs: i32,
+    pub parallelism: i32,
+    pub fail_fast: bool,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Persisted `exec_job_runs` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecJobRunRow {
+    pub run_id: Uuid,
+    pub job_id: Uuid,
+    pub tenant_id: ObjectId,
+    pub agent_id: ObjectId,
+    pub agent_name: String,
+    pub active_attempt_id: Uuid,
+    pub status: ExecRunStatus,
+    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Persisted `exec_job_attempts` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecJobAttemptRow {
+    pub attempt_id: Uuid,
+    pub run_id: Uuid,
+    pub job_id: Uuid,
+    pub tenant_id: ObjectId,
+    pub agent_id: ObjectId,
+    pub attempt_no: i32,
+    pub dispatch_channel: ExecDispatchChannel,
+    pub requires_secrets: bool,
+    pub redelivery_expires_at: DateTime<Utc>,
+    pub process_outcome: ExecProcessOutcome,
+    pub exit_code: Option<i32>,
+    pub containment_status: ExecContainmentStatus,
+    pub output_drain_status: ExecOutputDrainStatus,
+    pub truncated_stdout_bytes: i64,
+    pub truncated_stderr_bytes: i64,
+    pub cancel_tombstone: bool,
+    pub audit_id: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Persisted `exec_attempt_output_chunks` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecAttemptOutputChunkRow {
+    pub attempt_id: Uuid,
+    pub stream: ExecStreamKind,
+    pub stream_offset: i64,
+    pub data: Vec<u8>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Full hydrated job view with derived counts, per-host runs, and attempts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecJobDetail {
+    pub job: ExecJobRow,
+    pub counts: ExecJobCounts,
+    pub runs: Vec<ExecJobRunRow>,
+    pub attempts: Vec<ExecJobAttemptRow>,
+}
+
+/// Seed description for one target run created inside [`ExecJobsDao::create_job_with_outbox`].
+#[derive(Debug, Clone)]
+pub struct CreateJobRunSeed {
+    pub agent_id: ObjectId,
+    pub agent_name: String,
+    pub dispatch_channel: ExecDispatchChannel,
+    pub initial_status: ExecRunStatus,
+}
+
+/// Atomic job creation + transactional outbox input.
+#[derive(Debug, Clone)]
+pub struct CreateJobInput {
+    pub tenant_id: ObjectId,
+    pub created_by_user_id: ObjectId,
+    pub request_id: Uuid,
+    pub request_digest: [u8; 32],
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub target_selector: String,
+    pub snippet_id: Option<Uuid>,
+    pub snippet_version: Option<i32>,
+    pub execution_mode: ExecExecutionMode,
+    pub command_display: String,
+    pub frozen_spec_json: serde_json::Value,
+    pub public_params_json: serde_json::Value,
+    pub shell: String,
+    pub timeout_secs: i32,
+    pub parallelism: i32,
+    pub fail_fast: bool,
+    pub runs: Vec<CreateJobRunSeed>,
+    pub secret_params: BTreeMap<String, String>,
+    pub secret_ttl_ms: Option<u64>,
+    pub now: DateTime<Utc>,
+}
+
+/// Outcome of [`ExecJobsDao::create_job_with_outbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateJobOutcome {
+    Created(ExecJobDetail),
+    Replayed(ExecJobDetail),
+}
+
+/// Decision returned by [`ExecJobsDao::prepare_attempt_for_dispatch`], shared
+/// identically across online dispatch / outbox redelivery and Windows SYSTEM claims.
+#[derive(Debug)]
+pub enum AttemptDispatchGate {
+    Ready {
+        job: ExecJobRow,
+        run: ExecJobRunRow,
+        attempt: ExecJobAttemptRow,
+        secrets: DecryptedSecretParams,
+    },
+    CancelledBeforeStart {
+        run: ExecJobRunRow,
+        attempt: ExecJobAttemptRow,
+    },
+    SecretExpired {
+        run: ExecJobRunRow,
+        attempt: ExecJobAttemptRow,
+    },
+    Superseded,
+}
+
+/// Input to [`ExecJobsDao::complete_attempt`].
+#[derive(Debug, Clone)]
+pub struct CompleteAttemptInput {
+    pub tenant_id: ObjectId,
+    pub attempt_id: Uuid,
+    pub process_outcome: ExecProcessOutcome,
+    pub exit_code: Option<i32>,
+    pub containment_status: ExecContainmentStatus,
+    pub output_drain_status: ExecOutputDrainStatus,
+    pub truncated_stdout_bytes: i64,
+    pub truncated_stderr_bytes: i64,
+    pub audit_id: Option<String>,
+    pub now: DateTime<Utc>,
+}
+
+/// Result of [`ExecJobsDao::complete_attempt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompleteAttemptResult {
+    /// `true` iff `exec_job_runs` matched `WHERE active_attempt_id = $attempt_id`.
+    /// `false` proves a stale older attempt was rejected from overwriting a newer rerun.
+    pub applied_to_run: bool,
+    pub run_id: Uuid,
+    pub job_id: Uuid,
+    pub agent_id: ObjectId,
+    pub derived_status: ExecRunStatus,
+    pub job_finished: bool,
+}
+
+/// Affected attempt descriptor returned by [`ExecJobsDao::cancel_job`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelledAttemptInfo {
+    pub run_id: Uuid,
+    pub attempt_id: Uuid,
+    pub agent_id: ObjectId,
+    pub dispatch_channel: ExecDispatchChannel,
+    pub previous_status: ExecRunStatus,
+    pub was_started: bool,
+}
+
+/// Input to [`ExecJobsDao::prepare_rerun`].
+#[derive(Debug, Clone)]
+pub struct PrepareRerunInput {
+    pub tenant_id: ObjectId,
+    pub job_id: Uuid,
+    pub failed_only: bool,
+    pub include_unknown: bool,
+    pub force: bool,
+    pub agent_ids: Vec<ObjectId>,
+    pub dispatch_channels: BTreeMap<ObjectId, ExecDispatchChannel>,
+    pub fresh_secret_params: BTreeMap<String, String>,
+    pub secret_ttl_ms: Option<u64>,
+    pub now: DateTime<Utc>,
+}
+
+/// Result of [`ExecJobsDao::prepare_rerun`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareRerunResult {
+    pub detail: ExecJobDetail,
+    pub new_attempts: Vec<ExecJobAttemptRow>,
+    pub skipped_unconfirmed_agent_ids: Vec<ObjectId>,
+}
+
+/// Summary of pruning expired entries from `exec_dispatch_dedup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrunedExecDedupSummary {
+    pub deleted_rows: u64,
+    pub new_cutoff_unix_ms: u64,
+}
+
+/// PostgreSQL DAO for unified durable fleet exec orchestration.
+#[derive(Clone)]
+pub struct ExecJobsDao {
+    db: Database,
+}
+
+impl ExecJobsDao {
+    pub fn new(db: &Database) -> Self {
+        Self { db: db.clone() }
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.db
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Typed Snippets CRUD
+    // ────────────────────────────────────────────────────────────────────────
+
+    pub async fn create_snippet(
+        &self,
+        tenant_id: ObjectId,
+        owner_user_id: ObjectId,
+        input: &UpsertSnippetInput,
+    ) -> Result<ExecSnippetRow, ExecJobsError> {
+        validate_snippet_input(input)?;
+        let snippet_id = Uuid::new_v4();
+        let now = Utc::now();
+        let args_json = serde_json::to_value(&input.args)
+            .map_err(|e| ExecJobsError::InvalidInput(format!("args json: {e}")))?;
+        let params_schema_json = serde_json::to_value(&input.params_schema)
+            .map_err(|e| ExecJobsError::InvalidInput(format!("params_schema json: {e}")))?;
+        let tags_json = serde_json::to_value(&input.tags)
+            .map_err(|e| ExecJobsError::InvalidInput(format!("tags json: {e}")))?;
+        let default_targets_json = if input.default_targets.is_null() {
+            serde_json::json!({})
+        } else {
+            input.default_targets.clone()
+        };
+
+        let row = sqlx::query(
+            "INSERT INTO exec_snippets ( \
+                snippet_id, tenant_id, owner_user_id, name, snippet_version, category, \
+                description, execution_mode, program, args_json, shell, script, \
+                params_schema_json, default_targets_json, tags_json, os_filter, \
+                created_at, updated_at \
+             ) VALUES ( \
+                $1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16 \
+             ) RETURNING *",
+        )
+        .bind(snippet_id)
+        .bind(tenant_id)
+        .bind(owner_user_id)
+        .bind(input.name.trim())
+        .bind(input.category.trim())
+        .bind(input.description.trim())
+        .bind(input.execution_mode.as_str())
+        .bind(input.program.trim())
+        .bind(args_json)
+        .bind(input.shell.trim())
+        .bind(&input.script)
+        .bind(params_schema_json)
+        .bind(default_targets_json)
+        .bind(tags_json)
+        .bind(input.os_filter.trim())
+        .bind(now)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(|e| {
+            if let sqlx::Error::Database(db_err) = &e
+                && db_err.code().as_deref() == Some("23505")
+            {
+                return ExecJobsError::Conflict(format!(
+                    "snippet {:?} already exists in this tenant",
+                    input.name.trim()
+                ));
+            }
+            ExecJobsError::Dao(map_pg_err(e))
+        })?;
+
+        row_to_snippet(&row)
+    }
+
+    pub async fn get_snippet(
+        &self,
+        tenant_id: ObjectId,
+        snippet_id: Uuid,
+    ) -> Result<ExecSnippetRow, ExecJobsError> {
+        let row = sqlx::query(
+            "SELECT * FROM exec_snippets WHERE tenant_id = $1 AND snippet_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(snippet_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(ExecJobsError::NotFound)?;
+
+        row_to_snippet(&row)
+    }
+
+    pub async fn get_snippet_by_name(
+        &self,
+        tenant_id: ObjectId,
+        name: &str,
+    ) -> Result<ExecSnippetRow, ExecJobsError> {
+        let row =
+            sqlx::query("SELECT * FROM exec_snippets WHERE tenant_id = $1 AND name = $2")
+                .bind(tenant_id)
+                .bind(name.trim())
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(map_pg_err)?
+                .ok_or(ExecJobsError::NotFound)?;
+
+        row_to_snippet(&row)
+    }
+
+    pub async fn list_snippets(
+        &self,
+        tenant_id: ObjectId,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ExecSnippetRow>, ExecJobsError> {
+        let rows = sqlx::query(
+            "SELECT * FROM exec_snippets \
+             WHERE tenant_id = $1 \
+             ORDER BY updated_at DESC, snippet_id DESC \
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(tenant_id)
+        .bind(limit.clamp(1, 500))
+        .bind(offset.max(0))
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        rows.iter().map(row_to_snippet).collect()
+    }
+
+    pub async fn update_snippet(
+        &self,
+        tenant_id: ObjectId,
+        snippet_id: Uuid,
+        input: &UpsertSnippetInput,
+    ) -> Result<ExecSnippetRow, ExecJobsError> {
+        validate_snippet_input(input)?;
+        let now = Utc::now();
+        let args_json = serde_json::to_value(&input.args)
+            .map_err(|e| ExecJobsError::InvalidInput(format!("args json: {e}")))?;
+        let params_schema_json = serde_json::to_value(&input.params_schema)
+            .map_err(|e| ExecJobsError::InvalidInput(format!("params_schema json: {e}")))?;
+        let tags_json = serde_json::to_value(&input.tags)
+            .map_err(|e| ExecJobsError::InvalidInput(format!("tags json: {e}")))?;
+        let default_targets_json = if input.default_targets.is_null() {
+            serde_json::json!({})
+        } else {
+            input.default_targets.clone()
+        };
+
+        let row = sqlx::query(
+            "UPDATE exec_snippets \
+             SET name = $3, \
+                 snippet_version = snippet_version + 1, \
+                 category = $4, \
+                 description = $5, \
+                 execution_mode = $6, \
+                 program = $7, \
+                 args_json = $8, \
+                 shell = $9, \
+                 script = $10, \
+                 params_schema_json = $11, \
+                 default_targets_json = $12, \
+                 tags_json = $13, \
+                 os_filter = $14, \
+                 updated_at = $15 \
+             WHERE tenant_id = $1 AND snippet_id = $2 \
+             RETURNING *",
+        )
+        .bind(tenant_id)
+        .bind(snippet_id)
+        .bind(input.name.trim())
+        .bind(input.category.trim())
+        .bind(input.description.trim())
+        .bind(input.execution_mode.as_str())
+        .bind(input.program.trim())
+        .bind(args_json)
+        .bind(input.shell.trim())
+        .bind(&input.script)
+        .bind(params_schema_json)
+        .bind(default_targets_json)
+        .bind(tags_json)
+        .bind(input.os_filter.trim())
+        .bind(now)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(|e| {
+            if let sqlx::Error::Database(db_err) = &e
+                && db_err.code().as_deref() == Some("23505")
+            {
+                return ExecJobsError::Conflict(format!(
+                    "snippet {:?} already exists in this tenant",
+                    input.name.trim()
+                ));
+            }
+            ExecJobsError::Dao(map_pg_err(e))
+        })?
+        .ok_or(ExecJobsError::NotFound)?;
+
+        row_to_snippet(&row)
+    }
+
+    pub async fn delete_snippet(
+        &self,
+        tenant_id: ObjectId,
+        snippet_id: Uuid,
+    ) -> Result<bool, ExecJobsError> {
+        let res = sqlx::query(
+            "DELETE FROM exec_snippets WHERE tenant_id = $1 AND snippet_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(snippet_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(res.rows_affected() > 0)
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Atomic Dispatch Dedup Cutoff & Transactional Outbox Job Creation
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Lock and read `dedup_evicted_cutoff_unix_ms` for `tenant_id`.
+    async fn lock_dedup_cutoff(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: ObjectId,
+    ) -> Result<u64, ExecJobsError> {
+        sqlx::query(
+            "INSERT INTO exec_dispatch_dedup_state (tenant_id, dedup_evicted_cutoff_unix_ms) \
+             VALUES ($1, 0) ON CONFLICT (tenant_id) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let cutoff: i64 = sqlx::query_scalar(
+            "SELECT dedup_evicted_cutoff_unix_ms \
+             FROM exec_dispatch_dedup_state \
+             WHERE tenant_id = $1 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(u64::try_from(cutoff).unwrap_or(0))
+    }
+
+    /// Prune expired rows from `exec_dispatch_dedup` and atomically advance
+    /// `dedup_evicted_cutoff_unix_ms` inside the exact same PG transaction.
+    pub async fn prune_dispatch_dedup(
+        &self,
+        tenant_id: ObjectId,
+        now_ms: u64,
+    ) -> Result<PrunedExecDedupSummary, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let current_cutoff = Self::lock_dedup_cutoff(&mut tx, tenant_id).await?;
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+
+        let evicted_issued: Vec<i64> = sqlx::query_scalar(
+            "DELETE FROM exec_dispatch_dedup \
+             WHERE tenant_id = $1 AND expires_at_unix_ms < $2 \
+             RETURNING issued_at_unix_ms",
+        )
+        .bind(tenant_id)
+        .bind(now_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let deleted_rows = evicted_issued.len() as u64;
+        let max_evicted = evicted_issued
+            .into_iter()
+            .filter_map(|v| u64::try_from(v).ok())
+            .max()
+            .unwrap_or(0);
+        let new_cutoff = current_cutoff.max(max_evicted);
+
+        if new_cutoff > current_cutoff {
+            sqlx::query(
+                "UPDATE exec_dispatch_dedup_state \
+                 SET dedup_evicted_cutoff_unix_ms = $2, updated_at = now() \
+                 WHERE tenant_id = $1",
+            )
+            .bind(tenant_id)
+            .bind(i64::try_from(new_cutoff).unwrap_or(i64::MAX))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        }
+
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(PrunedExecDedupSummary {
+            deleted_rows,
+            new_cutoff_unix_ms: new_cutoff,
+        })
+    }
+
+    /// Persist a frozen fleet exec job, all target runs, all initial outbox
+    /// attempt rows, optional AES-256-GCM encrypted `exec_attempt_secrets`, and
+    /// dispatch idempotency record atomically BEFORE any RPC/claim dispatch.
+    pub async fn create_job_with_outbox(
+        &self,
+        input: &CreateJobInput,
+        cipher: &ExecSecretCipher,
+    ) -> Result<CreateJobOutcome, ExecJobsError> {
+        if input.runs.is_empty() {
+            return Err(ExecJobsError::InvalidInput(
+                "at least one target agent is required".into(),
+            ));
+        }
+        let requires_secrets = !input.secret_params.is_empty();
+        let now_ms = u64::try_from(input.now.timestamp_millis()).unwrap_or(0);
+        let max_ttl_ms = if requires_secrets {
+            MAX_TTL_SECRET_EXEC_MS
+        } else {
+            MAX_TTL_LONG_MS
+        };
+
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let cutoff = Self::lock_dedup_cutoff(&mut tx, input.tenant_id).await?;
+
+        // 1. Validate clock skew, class TTL, expiry, and inclusive cutoff (`<=`).
+        validate_dispatch_window(
+            input.issued_at_unix_ms,
+            input.expires_at_unix_ms,
+            now_ms,
+            cutoff,
+            max_ttl_ms,
+        )?;
+
+        // 2. Check existing dedup ledger entry for `(tenant_id, request_id)`.
+        let existing_dedup = sqlx::query(
+            "SELECT request_digest, job_id \
+             FROM exec_dispatch_dedup \
+             WHERE tenant_id = $1 AND request_id = $2",
+        )
+        .bind(input.tenant_id)
+        .bind(input.request_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        if let Some(row) = existing_dedup {
+            let stored_digest: Vec<u8> = row.try_get("request_digest").map_err(map_pg_err)?;
+            let existing_job_id: Uuid = row.try_get("job_id").map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
+            if stored_digest.as_slice() != input.request_digest.as_slice() {
+                return Err(ExecJobsError::Conflict(format!(
+                    "request_id {} reused with different payload digest",
+                    input.request_id
+                )));
+            }
+            let detail = self.get_job_detail(input.tenant_id, existing_job_id).await?;
+            return Ok(CreateJobOutcome::Replayed(detail));
+        }
+
+        // 3. Insert frozen `exec_jobs` row.
+        let job_id = Uuid::new_v4();
+        let frozen_ids: Vec<String> = input.runs.iter().map(|r| r.agent_id.to_hex()).collect();
+        let frozen_ids_json = serde_json::to_value(&frozen_ids)
+            .map_err(|e| ExecJobsError::InvalidInput(format!("frozen target ids: {e}")))?;
+
+        let all_terminal = input.runs.iter().all(|r| r.initial_status.is_terminal());
+        let finished_at = all_terminal.then_some(input.now);
+
+        sqlx::query(
+            "INSERT INTO exec_jobs ( \
+                job_id, tenant_id, created_by_user_id, request_id, request_digest, \
+                issued_at_unix_ms, expires_at_unix_ms, target_selector, \
+                frozen_target_agent_ids_json, snippet_id, snippet_version, \
+                execution_mode, command_display, frozen_spec_json, public_params_json, \
+                shell, timeout_secs, parallelism, fail_fast, created_at, finished_at \
+             ) VALUES ( \
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
+                $12, $13, $14, $15, $16, $17, $18, $19, $20, $21 \
+             )",
+        )
+        .bind(job_id)
+        .bind(input.tenant_id)
+        .bind(input.created_by_user_id)
+        .bind(input.request_id)
+        .bind(input.request_digest.as_slice())
+        .bind(i64::try_from(input.issued_at_unix_ms).unwrap_or(i64::MAX))
+        .bind(i64::try_from(input.expires_at_unix_ms).unwrap_or(i64::MAX))
+        .bind(&input.target_selector)
+        .bind(frozen_ids_json)
+        .bind(input.snippet_id)
+        .bind(input.snippet_version)
+        .bind(input.execution_mode.as_str())
+        .bind(&input.command_display)
+        .bind(&input.frozen_spec_json)
+        .bind(&input.public_params_json)
+        .bind(&input.shell)
+        .bind(input.timeout_secs.max(1))
+        .bind(input.parallelism.max(1))
+        .bind(input.fail_fast)
+        .bind(input.now)
+        .bind(finished_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        // Compute bounded redelivery / secret expiry deadline.
+        let req_expires_at = DateTime::<Utc>::from_timestamp_millis(
+            i64::try_from(input.expires_at_unix_ms).unwrap_or(i64::MAX),
+        )
+        .unwrap_or(input.now + Duration::hours(24));
+        let secret_ttl_ms = input
+            .secret_ttl_ms
+            .unwrap_or(DEFAULT_SECRET_TTL_MS)
+            .min(MAX_TTL_SECRET_EXEC_MS);
+        let secret_expires_at =
+            (input.now + Duration::milliseconds(i64::try_from(secret_ttl_ms).unwrap_or(900_000)))
+                .min(req_expires_at);
+        let attempt_redelivery_expires_at = if requires_secrets {
+            req_expires_at.min(secret_expires_at)
+        } else {
+            req_expires_at
+        };
+
+        // 4. Insert `exec_job_runs`, transactional outbox `exec_job_attempts`,
+        //    and optional AES-256-GCM encrypted `exec_attempt_secrets`.
+        for seed in &input.runs {
+            let run_id = Uuid::new_v4();
+            let attempt_id = Uuid::new_v4();
+
+            sqlx::query(
+                "INSERT INTO exec_job_runs ( \
+                    run_id, job_id, tenant_id, agent_id, agent_name, active_attempt_id, \
+                    status, cancel_requested_at, created_at, updated_at \
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $8)",
+            )
+            .bind(run_id)
+            .bind(job_id)
+            .bind(input.tenant_id)
+            .bind(seed.agent_id)
+            .bind(&seed.agent_name)
+            .bind(attempt_id)
+            .bind(seed.initial_status.as_str())
+            .bind(input.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            sqlx::query(
+                "INSERT INTO exec_job_attempts ( \
+                    attempt_id, run_id, job_id, tenant_id, agent_id, attempt_no, \
+                    dispatch_channel, requires_secrets, redelivery_expires_at, \
+                    process_outcome, containment_status, output_drain_status, \
+                    truncated_stdout_bytes, truncated_stderr_bytes, cancel_tombstone, \
+                    created_at \
+                 ) VALUES ( \
+                    $1, $2, $3, $4, $5, 1, $6, $7, $8, \
+                    'pending', 'pending', 'pending', 0, 0, FALSE, $9 \
+                 )",
+            )
+            .bind(attempt_id)
+            .bind(run_id)
+            .bind(job_id)
+            .bind(input.tenant_id)
+            .bind(seed.agent_id)
+            .bind(seed.dispatch_channel.as_str())
+            .bind(requires_secrets)
+            .bind(attempt_redelivery_expires_at)
+            .bind(input.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            if requires_secrets {
+                let (ciphertext, nonce, key_id) =
+                    cipher.encrypt_params(input.tenant_id, attempt_id, &input.secret_params)?;
+                sqlx::query(
+                    "INSERT INTO exec_attempt_secrets ( \
+                        attempt_id, tenant_id, ciphertext, nonce, key_id, expires_at, \
+                        consumed_or_zeroized \
+                     ) VALUES ($1, $2, $3, $4, $5, $6, FALSE)",
+                )
+                .bind(attempt_id)
+                .bind(input.tenant_id)
+                .bind(ciphertext)
+                .bind(nonce)
+                .bind(key_id)
+                .bind(secret_expires_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+            }
+        }
+
+        // 5. Record dispatch idempotency entry atomically in the same transaction.
+        sqlx::query(
+            "INSERT INTO exec_dispatch_dedup ( \
+                tenant_id, request_id, request_digest, issued_at_unix_ms, \
+                expires_at_unix_ms, job_id, response_json, created_at \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(input.tenant_id)
+        .bind(input.request_id)
+        .bind(input.request_digest.as_slice())
+        .bind(i64::try_from(input.issued_at_unix_ms).unwrap_or(i64::MAX))
+        .bind(i64::try_from(input.expires_at_unix_ms).unwrap_or(i64::MAX))
+        .bind(job_id)
+        .bind(serde_json::json!({ "job_id": job_id }))
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        tx.commit().await.map_err(map_pg_err)?;
+
+        let detail = self.get_job_detail(input.tenant_id, job_id).await?;
+        Ok(CreateJobOutcome::Created(detail))
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Read Queries (Derived Counts Only — Never Competing Manual Counters)
+    // ────────────────────────────────────────────────────────────────────────
+
+    pub async fn get_job_detail(
+        &self,
+        tenant_id: ObjectId,
+        job_id: Uuid,
+    ) -> Result<ExecJobDetail, ExecJobsError> {
+        let job_row =
+            sqlx::query("SELECT * FROM exec_jobs WHERE tenant_id = $1 AND job_id = $2")
+                .bind(tenant_id)
+                .bind(job_id)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(map_pg_err)?
+                .ok_or(ExecJobsError::NotFound)?;
+        let job = row_to_job(&job_row)?;
+
+        let run_rows = sqlx::query(
+            "SELECT * FROM exec_job_runs \
+             WHERE tenant_id = $1 AND job_id = $2 \
+             ORDER BY created_at ASC, run_id ASC",
+        )
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let runs: Vec<ExecJobRunRow> = run_rows.iter().map(row_to_run).collect::<Result<_, _>>()?;
+
+        let attempt_rows = sqlx::query(
+            "SELECT * FROM exec_job_attempts \
+             WHERE tenant_id = $1 AND job_id = $2 \
+             ORDER BY attempt_no ASC, created_at ASC",
+        )
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let attempts: Vec<ExecJobAttemptRow> = attempt_rows
+            .iter()
+            .map(row_to_attempt)
+            .collect::<Result<_, _>>()?;
+
+        let counts = ExecJobCounts::from_runs(&runs);
+        Ok(ExecJobDetail {
+            job,
+            counts,
+            runs,
+            attempts,
+        })
+    }
+
+    pub async fn list_jobs(
+        &self,
+        tenant_id: ObjectId,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ExecJobDetail>, ExecJobsError> {
+        let rows = sqlx::query(
+            "SELECT job_id FROM exec_jobs \
+             WHERE tenant_id = $1 \
+             ORDER BY created_at DESC, job_id DESC \
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(tenant_id)
+        .bind(limit.clamp(1, 200))
+        .bind(offset.max(0))
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let job_id: Uuid = row.try_get("job_id").map_err(map_pg_err)?;
+            out.push(self.get_job_detail(tenant_id, job_id).await?);
+        }
+        Ok(out)
+    }
+
+    pub async fn find_attempt(
+        &self,
+        tenant_id: ObjectId,
+        attempt_id: Uuid,
+    ) -> Result<Option<ExecJobAttemptRow>, ExecJobsError> {
+        let row = sqlx::query(
+            "SELECT * FROM exec_job_attempts WHERE tenant_id = $1 AND attempt_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        row.as_ref().map(row_to_attempt).transpose()
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Unified Pre-Dispatch / Pre-Claim Gate (Online RPC & Windows SYSTEM Claim)
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Atomically verify cancel tombstone and short-lived encrypted secret
+    /// availability BEFORE spawning on EITHER online RPC dispatch OR Windows
+    /// SYSTEM claim!
+    ///
+    /// - If `cancel_tombstone` is set -> transitions attempt to
+    ///   `cancelled_before_start` and run to `cancelled` (`WHERE active_attempt_id = $attempt_id`).
+    /// - If `requires_secrets` and secret is missing, already zeroized, or
+    ///   expired -> refuses to spawn, atomically transitions attempt + run to
+    ///   `secret_expired`, and zeroizes the secret row!
+    /// - Otherwise returns decrypted transient secrets and advances run state
+    ///   conditionally (`dispatching` or `running`).
+    pub async fn prepare_attempt_for_dispatch(
+        &self,
+        tenant_id: ObjectId,
+        attempt_id: Uuid,
+        cipher: &ExecSecretCipher,
+        mark_started: bool,
+        now: DateTime<Utc>,
+    ) -> Result<AttemptDispatchGate, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+
+        // Canonical lock hierarchy: lock parent `exec_jobs` row first so
+        // concurrent finalize/cancel/rerun transactions never observe MVCC
+        // write-skew on `exec_jobs.finished_at` or invert row lock order.
+        let ids_pg = sqlx::query(
+            "SELECT job_id, run_id FROM exec_job_attempts \
+             WHERE tenant_id = $1 AND attempt_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(ExecJobsError::NotFound)?;
+        let job_id: Uuid = ids_pg.try_get("job_id").map_err(map_pg_err)?;
+        let run_id: Uuid = ids_pg.try_get("run_id").map_err(map_pg_err)?;
+
+        let job_pg = sqlx::query(
+            "SELECT * FROM exec_jobs WHERE tenant_id = $1 AND job_id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let run_pg = sqlx::query(
+            "SELECT * FROM exec_job_runs \
+             WHERE tenant_id = $1 AND run_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        let run = row_to_run(&run_pg)?;
+
+        let attempt_pg = sqlx::query(
+            "SELECT * FROM exec_job_attempts \
+             WHERE tenant_id = $1 AND attempt_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(ExecJobsError::NotFound)?;
+        let attempt = row_to_attempt(&attempt_pg)?;
+
+        if run.active_attempt_id != attempt_id {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(AttemptDispatchGate::Superseded);
+        }
+
+        // 1. Offline cancel tombstone gate: NEVER spawn a tombstoned attempt!
+        if attempt.cancel_tombstone {
+            let updated_attempt_pg = sqlx::query(
+                "UPDATE exec_job_attempts \
+                 SET process_outcome = 'cancelled_before_start', \
+                     containment_status = 'confirmed_clean', \
+                     output_drain_status = 'complete', \
+                     finished_at = COALESCE(finished_at, $3) \
+                 WHERE tenant_id = $1 AND attempt_id = $2 \
+                 RETURNING *",
+            )
+            .bind(tenant_id)
+            .bind(attempt_id)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            let updated_run_pg = sqlx::query(
+                "UPDATE exec_job_runs \
+                 SET status = 'cancelled', updated_at = $3 \
+                 WHERE run_id = $1 AND active_attempt_id = $2 \
+                 RETURNING *",
+            )
+            .bind(run.run_id)
+            .bind(attempt_id)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
+            Self::refresh_job_finished_tx(&mut tx, tenant_id, attempt.job_id, now).await?;
+            tx.commit().await.map_err(map_pg_err)?;
+
+            return Ok(AttemptDispatchGate::CancelledBeforeStart {
+                run: row_to_run(&updated_run_pg)?,
+                attempt: row_to_attempt(&updated_attempt_pg)?,
+            });
+        }
+
+        // 2. Short-lived encrypted secret gate across BOTH online & Windows claim paths!
+        let decrypted_secrets = if attempt.requires_secrets {
+            let secret_row = sqlx::query(
+                "SELECT ciphertext, nonce, key_id, expires_at, consumed_or_zeroized \
+                 FROM exec_attempt_secrets \
+                 WHERE tenant_id = $1 AND attempt_id = $2 \
+                 FOR UPDATE",
+            )
+            .bind(tenant_id)
+            .bind(attempt_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            let secret_available = match &secret_row {
+                Some(row) => {
+                    let expires_at: DateTime<Utc> =
+                        row.try_get("expires_at").map_err(map_pg_err)?;
+                    let consumed_or_zeroized: bool =
+                        row.try_get("consumed_or_zeroized").map_err(map_pg_err)?;
+                    let ciphertext: Vec<u8> = row.try_get("ciphertext").map_err(map_pg_err)?;
+                    !consumed_or_zeroized
+                        && !ciphertext.is_empty()
+                        && expires_at > now
+                        && attempt.redelivery_expires_at > now
+                }
+                None => false,
+            };
+
+            if !secret_available {
+                let updated_attempt_pg = sqlx::query(
+                    "UPDATE exec_job_attempts \
+                     SET process_outcome = 'secret_expired', \
+                         containment_status = 'confirmed_clean', \
+                         output_drain_status = 'complete', \
+                         finished_at = COALESCE(finished_at, $3) \
+                     WHERE tenant_id = $1 AND attempt_id = $2 \
+                     RETURNING *",
+                )
+                .bind(tenant_id)
+                .bind(attempt_id)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+
+                let updated_run_pg = sqlx::query(
+                    "UPDATE exec_job_runs \
+                     SET status = 'secret_expired', updated_at = $3 \
+                     WHERE run_id = $1 AND active_attempt_id = $2 \
+                     RETURNING *",
+                )
+                .bind(run.run_id)
+                .bind(attempt_id)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+
+                Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
+                Self::refresh_job_finished_tx(&mut tx, tenant_id, attempt.job_id, now).await?;
+                tx.commit().await.map_err(map_pg_err)?;
+
+                return Ok(AttemptDispatchGate::SecretExpired {
+                    run: row_to_run(&updated_run_pg)?,
+                    attempt: row_to_attempt(&updated_attempt_pg)?,
+                });
+            }
+
+            let row = secret_row.expect("checked available");
+            let ciphertext: Vec<u8> = row.try_get("ciphertext").map_err(map_pg_err)?;
+            let nonce: Vec<u8> = row.try_get("nonce").map_err(map_pg_err)?;
+            let key_id: String = row.try_get("key_id").map_err(map_pg_err)?;
+            cipher.decrypt_params(tenant_id, attempt_id, &key_id, &nonce, &ciphertext)?
+        } else {
+            DecryptedSecretParams::default()
+        };
+
+        // 3. Advance state conditionally (`WHERE active_attempt_id = $attempt_id`).
+        let next_status = if mark_started {
+            ExecRunStatus::Running
+        } else {
+            ExecRunStatus::Dispatching
+        };
+        let updated_attempt_pg = if mark_started {
+            sqlx::query(
+                "UPDATE exec_job_attempts \
+                 SET started_at = COALESCE(started_at, $3) \
+                 WHERE tenant_id = $1 AND attempt_id = $2 \
+                 RETURNING *",
+            )
+            .bind(tenant_id)
+            .bind(attempt_id)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?
+        } else {
+            attempt_pg
+        };
+
+        let updated_run_pg = sqlx::query(
+            "UPDATE exec_job_runs \
+             SET status = $3, updated_at = $4 \
+             WHERE run_id = $1 AND active_attempt_id = $2 \
+             RETURNING *",
+        )
+        .bind(run.run_id)
+        .bind(attempt_id)
+        .bind(next_status.as_str())
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        tx.commit().await.map_err(map_pg_err)?;
+
+        Ok(AttemptDispatchGate::Ready {
+            job: row_to_job(&job_pg)?,
+            run: row_to_run(&updated_run_pg)?,
+            attempt: row_to_attempt(&updated_attempt_pg)?,
+            secrets: decrypted_secrets,
+        })
+    }
+
+    /// Conditionally mark a run `running` (`WHERE active_attempt_id = $attempt_id`).
+    pub async fn mark_run_running(
+        &self,
+        tenant_id: ObjectId,
+        run_id: Uuid,
+        attempt_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let res = sqlx::query(
+            "UPDATE exec_job_runs \
+             SET status = 'running', updated_at = $4 \
+             WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $3 \
+               AND status IN ('queued', 'dispatching')",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .bind(attempt_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        if res.rows_affected() > 0 {
+            sqlx::query(
+                "UPDATE exec_job_attempts \
+                 SET started_at = COALESCE(started_at, $3) \
+                 WHERE tenant_id = $1 AND attempt_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(attempt_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Conditionally mark a run `unreachable` (offline target kept explicitly visible).
+    pub async fn mark_run_unreachable(
+        &self,
+        tenant_id: ObjectId,
+        run_id: Uuid,
+        attempt_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let job_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT job_id FROM exec_job_runs WHERE tenant_id = $1 AND run_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        let Some(jid) = job_id else {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(false);
+        };
+        Self::lock_job_tx(&mut tx, tenant_id, jid).await?;
+
+        let updated: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE exec_job_runs \
+             SET status = 'unreachable', updated_at = $4 \
+             WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $3 \
+             RETURNING job_id",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .bind(attempt_id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        if updated.is_some() {
+            Self::refresh_job_finished_tx(&mut tx, tenant_id, jid, now).await?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(updated.is_some())
+    }
+
+    /// Conditionally mark a run `skipped` (e.g., `fail_fast` triggered before dispatch).
+    pub async fn mark_run_skipped(
+        &self,
+        tenant_id: ObjectId,
+        run_id: Uuid,
+        attempt_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let job_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT job_id FROM exec_job_runs WHERE tenant_id = $1 AND run_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        let Some(jid) = job_id else {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(false);
+        };
+        Self::lock_job_tx(&mut tx, tenant_id, jid).await?;
+
+        let updated: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE exec_job_runs \
+             SET status = 'skipped', updated_at = $4 \
+             WHERE tenant_id = $1 AND run_id = $2 AND active_attempt_id = $3 \
+             RETURNING job_id",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .bind(attempt_id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        if updated.is_some() {
+            Self::zeroize_secret_tx(&mut tx, tenant_id, attempt_id).await?;
+            Self::refresh_job_finished_tx(&mut tx, tenant_id, jid, now).await?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(updated.is_some())
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Tagged Output Chunks (Independent Monotonic Offsets Per Stream)
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Persist a tagged output chunk (`stdout` or `stderr`) with bounded capture
+    /// cap per attempt. Returns `(stored_bytes, dropped_bytes)`.
+    pub async fn append_output_chunk(
+        &self,
+        attempt_id: Uuid,
+        stream: ExecStreamKind,
+        stream_offset: i64,
+        data: &[u8],
+        capture_cap_bytes: i64,
+    ) -> Result<(usize, usize), ExecJobsError> {
+        if data.is_empty() {
+            return Ok((0, 0));
+        }
+        let cap = capture_cap_bytes.max(1024);
+        let existing_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(octet_length(data)), 0)::bigint \
+             FROM exec_attempt_output_chunks \
+             WHERE attempt_id = $1",
+        )
+        .bind(attempt_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let remaining = usize::try_from((cap - existing_bytes).max(0)).unwrap_or(0);
+        if remaining == 0 {
+            return Ok((0, data.len()));
+        }
+        let take = data.len().min(remaining);
+        let dropped = data.len() - take;
+
+        sqlx::query(
+            "INSERT INTO exec_attempt_output_chunks (attempt_id, stream, stream_offset, data) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (attempt_id, stream, stream_offset) DO NOTHING",
+        )
+        .bind(attempt_id)
+        .bind(stream.as_str())
+        .bind(stream_offset.max(0))
+        .bind(&data[..take])
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok((take, dropped))
+    }
+
+    pub async fn list_attempt_output_chunks(
+        &self,
+        attempt_id: Uuid,
+    ) -> Result<Vec<ExecAttemptOutputChunkRow>, ExecJobsError> {
+        let rows = sqlx::query(
+            "SELECT attempt_id, stream, stream_offset, data, created_at \
+             FROM exec_attempt_output_chunks \
+             WHERE attempt_id = $1 \
+             ORDER BY created_at ASC, stream ASC, stream_offset ASC",
+        )
+        .bind(attempt_id)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        rows.iter().map(row_to_chunk).collect()
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Conditional Attempt Completion (`WHERE active_attempt_id = $attempt_id`)
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Settle one attempt and conditionally update its parent run ONLY when
+    /// `exec_job_runs.active_attempt_id = $attempt_id`. Immediately zeroizes
+    /// any `exec_attempt_secrets` row for `attempt_id`.
+    pub async fn complete_attempt(
+        &self,
+        input: &CompleteAttemptInput,
+    ) -> Result<CompleteAttemptResult, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+
+        let ids_pg = sqlx::query(
+            "SELECT run_id, job_id, agent_id FROM exec_job_attempts \
+             WHERE tenant_id = $1 AND attempt_id = $2",
+        )
+        .bind(input.tenant_id)
+        .bind(input.attempt_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(ExecJobsError::NotFound)?;
+
+        let run_id: Uuid = ids_pg.try_get("run_id").map_err(map_pg_err)?;
+        let job_id: Uuid = ids_pg.try_get("job_id").map_err(map_pg_err)?;
+        let agent_id: ObjectId = ids_pg.try_get("agent_id").map_err(map_pg_err)?;
+
+        // Canonical lock hierarchy: lock `exec_jobs` BEFORE `exec_job_runs` and
+        // `exec_job_attempts` so concurrent attempt completions serialize on
+        // `refresh_job_finished_tx` and never miss setting `finished_at`.
+        Self::lock_job_tx(&mut tx, input.tenant_id, job_id).await?;
+
+        let derived_status = derive_run_status(input.process_outcome, input.exit_code);
+
+        // Conditional guard: a delayed result from an older attempt can NEVER
+        // overwrite a newer rerun attempt!
+        let run_res = sqlx::query(
+            "UPDATE exec_job_runs \
+             SET status = $3, updated_at = $4 \
+             WHERE run_id = $1 AND active_attempt_id = $2",
+        )
+        .bind(run_id)
+        .bind(input.attempt_id)
+        .bind(derived_status.as_str())
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let applied_to_run = run_res.rows_affected() > 0;
+
+        sqlx::query(
+            "UPDATE exec_job_attempts \
+             SET process_outcome = $3, \
+                 exit_code = $4, \
+                 containment_status = $5, \
+                 output_drain_status = $6, \
+                 truncated_stdout_bytes = $7, \
+                 truncated_stderr_bytes = $8, \
+                 audit_id = COALESCE($9, audit_id), \
+                 finished_at = COALESCE(finished_at, $10) \
+             WHERE tenant_id = $1 AND attempt_id = $2",
+        )
+        .bind(input.tenant_id)
+        .bind(input.attempt_id)
+        .bind(input.process_outcome.as_str())
+        .bind(input.exit_code)
+        .bind(input.containment_status.as_str())
+        .bind(input.output_drain_status.as_str())
+        .bind(input.truncated_stdout_bytes.max(0))
+        .bind(input.truncated_stderr_bytes.max(0))
+        .bind(input.audit_id.as_deref())
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        // Immediately zeroize encrypted secret envelope upon terminal completion.
+        Self::zeroize_secret_tx(&mut tx, input.tenant_id, input.attempt_id).await?;
+        let job_finished =
+            Self::refresh_job_finished_tx(&mut tx, input.tenant_id, job_id, input.now).await?;
+
+        tx.commit().await.map_err(map_pg_err)?;
+
+        Ok(CompleteAttemptResult {
+            applied_to_run,
+            run_id,
+            job_id,
+            agent_id,
+            derived_status,
+            job_finished,
+        })
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Offline Cancel Tombstones & Active Run Cancellation
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Persist `cancel_tombstone = TRUE` in PostgreSQL immediately for all
+    /// matching non-terminal (or unreachable/queued) runs of `job_id`.
+    ///
+    /// - Unstarted/offline attempts receive `cancel_tombstone = TRUE` immediately
+    ///   so any delayed dispatch or Windows SYSTEM claim is blocked and resolves
+    ///   to `cancelled_before_start`.
+    /// - Active `running` runs transition to `cancel_requested` (NEVER silently
+    ///   `cancelled` until node containment confirmation arrives!).
+    pub async fn cancel_job(
+        &self,
+        tenant_id: ObjectId,
+        job_id: Uuid,
+        agent_ids_filter: &[ObjectId],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<CancelledAttemptInfo>, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+
+        // Verify job exists in tenant and lock parent job row first (canonical
+        // lock order: `exec_jobs` -> `exec_job_runs` -> `exec_job_attempts`).
+        let locked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT job_id FROM exec_jobs WHERE tenant_id = $1 AND job_id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        if locked.is_none() {
+            return Err(ExecJobsError::NotFound);
+        }
+
+        let rows = sqlx::query(
+            "SELECT r.run_id, r.agent_id, r.active_attempt_id, r.status, \
+                    a.dispatch_channel, a.started_at, a.process_outcome \
+             FROM exec_job_runs r \
+             JOIN exec_job_attempts a ON a.attempt_id = r.active_attempt_id \
+             WHERE r.tenant_id = $1 AND r.job_id = $2 \
+             FOR UPDATE OF r, a",
+        )
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut affected = Vec::new();
+        for row in rows {
+            let run_id: Uuid = row.try_get("run_id").map_err(map_pg_err)?;
+            let agent_id: ObjectId = row.try_get("agent_id").map_err(map_pg_err)?;
+            if !agent_ids_filter.is_empty() && !agent_ids_filter.contains(&agent_id) {
+                continue;
+            }
+            let attempt_id: Uuid = row.try_get("active_attempt_id").map_err(map_pg_err)?;
+            let status_raw: String = row.try_get("status").map_err(map_pg_err)?;
+            let status = ExecRunStatus::parse(&status_raw).unwrap_or(ExecRunStatus::Unknown);
+            let channel_raw: String = row.try_get("dispatch_channel").map_err(map_pg_err)?;
+            let dispatch_channel =
+                ExecDispatchChannel::parse(&channel_raw).unwrap_or(ExecDispatchChannel::OnlineRpc);
+            let started_at: Option<DateTime<Utc>> = row.try_get("started_at").map_err(map_pg_err)?;
+            let outcome_raw: String = row.try_get("process_outcome").map_err(map_pg_err)?;
+            let outcome =
+                ExecProcessOutcome::parse(&outcome_raw).unwrap_or(ExecProcessOutcome::Pending);
+
+            // Allow tombstoning active runs AND unstarted/unreachable runs so
+            // delayed dispatch or outbox redelivery can never spawn them.
+            let cancellable = matches!(
+                status,
+                ExecRunStatus::Queued
+                    | ExecRunStatus::Dispatching
+                    | ExecRunStatus::Running
+                    | ExecRunStatus::CancelRequested
+                    | ExecRunStatus::Unreachable
+            ) && outcome == ExecProcessOutcome::Pending;
+
+            if !cancellable {
+                continue;
+            }
+
+            sqlx::query(
+                "UPDATE exec_job_attempts \
+                 SET cancel_tombstone = TRUE \
+                 WHERE tenant_id = $1 AND attempt_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(attempt_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            sqlx::query(
+                "UPDATE exec_job_runs \
+                 SET status = 'cancel_requested', \
+                     cancel_requested_at = COALESCE(cancel_requested_at, $3), \
+                     updated_at = $3 \
+                 WHERE run_id = $1 AND active_attempt_id = $2",
+            )
+            .bind(run_id)
+            .bind(attempt_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            affected.push(CancelledAttemptInfo {
+                run_id,
+                attempt_id,
+                agent_id,
+                dispatch_channel,
+                previous_status: status,
+                was_started: started_at.is_some() || status == ExecRunStatus::Running,
+            });
+        }
+
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(affected)
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Safe Rerun (Preserves Prior Attempt History & Enforces Containment Gate)
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Prepare safe rerun attempts for `job_id`, creating fresh `attempt_id`s
+    /// with `attempt_no + 1` while preserving all prior `exec_job_attempts`.
+    ///
+    /// Safety gates:
+    /// 1. Refuses to rerun `timed_out` or `unknown` runs whose latest attempt has
+    ///    `containment_status != confirmed_clean` unless `include_unknown || force`.
+    /// 2. Refuses secret-bearing reruns without fresh `secret_params` when prior
+    ///    secrets are expired/zeroized.
+    pub async fn prepare_rerun(
+        &self,
+        input: &PrepareRerunInput,
+        cipher: &ExecSecretCipher,
+    ) -> Result<PrepareRerunResult, ExecJobsError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+
+        let job_pg = sqlx::query(
+            "SELECT * FROM exec_jobs WHERE tenant_id = $1 AND job_id = $2 FOR UPDATE",
+        )
+        .bind(input.tenant_id)
+        .bind(input.job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(ExecJobsError::NotFound)?;
+        let job = row_to_job(&job_pg)?;
+
+        // Identify required secret param names from `public_params_json` (`{"$secret_ref":"<name>"}`).
+        let required_secret_names = extract_secret_ref_names(&job.public_params_json);
+        let requires_secrets = !required_secret_names.is_empty();
+
+        let rows = sqlx::query(
+            "SELECT r.run_id, r.agent_id, r.active_attempt_id, r.status, \
+                    a.attempt_no, a.dispatch_channel, a.process_outcome, \
+                    a.containment_status, a.requires_secrets \
+             FROM exec_job_runs r \
+             JOIN exec_job_attempts a ON a.attempt_id = r.active_attempt_id \
+             WHERE r.tenant_id = $1 AND r.job_id = $2 \
+             ORDER BY r.created_at ASC, r.run_id ASC \
+             FOR UPDATE OF r, a",
+        )
+        .bind(input.tenant_id)
+        .bind(input.job_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let explicit_subset = !input.agent_ids.is_empty();
+        let mut candidates = Vec::new();
+        let mut blocked_unconfirmed = Vec::new();
+        let mut skipped_unconfirmed_ids = Vec::new();
+
+        for row in rows {
+            let run_id: Uuid = row.try_get("run_id").map_err(map_pg_err)?;
+            let agent_id: ObjectId = row.try_get("agent_id").map_err(map_pg_err)?;
+            let prev_attempt_id: Uuid = row.try_get("active_attempt_id").map_err(map_pg_err)?;
+            let status = ExecRunStatus::parse(&row.try_get::<String, _>("status").map_err(map_pg_err)?)
+                .unwrap_or(ExecRunStatus::Unknown);
+            let prev_attempt_no: i32 = row.try_get("attempt_no").map_err(map_pg_err)?;
+            let prev_channel = ExecDispatchChannel::parse(
+                &row.try_get::<String, _>("dispatch_channel").map_err(map_pg_err)?,
+            )
+            .unwrap_or(ExecDispatchChannel::OnlineRpc);
+            let prev_outcome = ExecProcessOutcome::parse(
+                &row.try_get::<String, _>("process_outcome").map_err(map_pg_err)?,
+            )
+            .unwrap_or(ExecProcessOutcome::Unknown);
+            let prev_containment = ExecContainmentStatus::parse(
+                &row.try_get::<String, _>("containment_status").map_err(map_pg_err)?,
+            )
+            .unwrap_or(ExecContainmentStatus::Unconfirmed);
+            let prev_requires_secrets: bool =
+                row.try_get("requires_secrets").map_err(map_pg_err)?;
+
+            if explicit_subset && !input.agent_ids.contains(&agent_id) {
+                continue;
+            }
+            if input.failed_only
+                && !matches!(
+                    status,
+                    ExecRunStatus::Failed
+                        | ExecRunStatus::TimedOut
+                        | ExecRunStatus::Unknown
+                        | ExecRunStatus::Unreachable
+                        | ExecRunStatus::Cancelled
+                        | ExecRunStatus::SecretExpired
+                )
+            {
+                continue;
+            }
+
+            // Containment safety gate: refuse rerunning timed_out / unknown runs
+            // whose containment_status != confirmed_clean unless explicitly opted in.
+            let is_uncertain = matches!(
+                status,
+                ExecRunStatus::TimedOut | ExecRunStatus::Unknown
+            ) || matches!(
+                prev_outcome,
+                ExecProcessOutcome::TimedOut | ExecProcessOutcome::Unknown
+            );
+            let unconfirmed_containment =
+                prev_containment != ExecContainmentStatus::ConfirmedClean;
+
+            if is_uncertain && unconfirmed_containment && !input.include_unknown && !input.force {
+                blocked_unconfirmed.push(agent_id.to_hex());
+                skipped_unconfirmed_ids.push(agent_id);
+                continue;
+            }
+
+            candidates.push((
+                run_id,
+                agent_id,
+                prev_attempt_id,
+                prev_attempt_no,
+                prev_channel,
+                prev_requires_secrets || requires_secrets,
+            ));
+        }
+
+        // If explicit targets were blocked OR every eligible run was blocked by
+        // the unconfirmed-containment gate, fail loudly with 409!
+        if !blocked_unconfirmed.is_empty() && (explicit_subset || candidates.is_empty()) {
+            return Err(ExecJobsError::UnsafeRerunRequiresConfirmation {
+                agent_ids: blocked_unconfirmed,
+            });
+        }
+
+        if candidates.is_empty() {
+            return Err(ExecJobsError::InvalidInput(
+                "no eligible runs to rerun".into(),
+            ));
+        }
+
+        // Secret gate: if any rerun candidate requires secrets, verify either fresh
+        // secrets were supplied covering all required names, OR a non-expired
+        // secret still exists (otherwise reject with FreshSecretsRequired!).
+        let any_requires_secrets = candidates.iter().any(|c| c.5);
+        if any_requires_secrets {
+            let missing: Vec<String> = required_secret_names
+                .iter()
+                .filter(|name| {
+                    input
+                        .fresh_secret_params
+                        .get(*name)
+                        .is_none_or(|v| v.is_empty())
+                })
+                .cloned()
+                .collect();
+            if !missing.is_empty() || input.fresh_secret_params.is_empty() {
+                // Check whether all candidates still have an unexpired unzeroized secret;
+                // once terminal or TTL-expired, fresh secrets MUST be provided!
+                let mut all_live = true;
+                for (_, _, prev_attempt_id, _, _, req_sec) in &candidates {
+                    if !*req_sec {
+                        continue;
+                    }
+                    let live: bool = sqlx::query_scalar(
+                        "SELECT EXISTS( \
+                            SELECT 1 FROM exec_attempt_secrets \
+                            WHERE tenant_id = $1 AND attempt_id = $2 \
+                              AND NOT consumed_or_zeroized \
+                              AND expires_at > $3 \
+                              AND octet_length(ciphertext) > 0 \
+                         )",
+                    )
+                    .bind(input.tenant_id)
+                    .bind(*prev_attempt_id)
+                    .bind(input.now)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+                    if !live {
+                        all_live = false;
+                        break;
+                    }
+                }
+                if !all_live || !missing.is_empty() {
+                    let missing_list = if missing.is_empty() {
+                        vec!["secret_params".to_string()]
+                    } else {
+                        missing
+                    };
+                    return Err(ExecJobsError::FreshSecretsRequired {
+                        missing: missing_list,
+                    });
+                }
+            }
+        }
+
+        let secret_ttl_ms = input
+            .secret_ttl_ms
+            .unwrap_or(DEFAULT_SECRET_TTL_MS)
+            .min(MAX_TTL_SECRET_EXEC_MS);
+        let secret_expires_at =
+            input.now + Duration::milliseconds(i64::try_from(secret_ttl_ms).unwrap_or(900_000));
+        let normal_expires_at = input.now + Duration::hours(24);
+
+        let mut new_attempts = Vec::with_capacity(candidates.len());
+
+        for (run_id, agent_id, _, prev_attempt_no, prev_channel, req_secrets) in candidates {
+            let new_attempt_id = Uuid::new_v4();
+            let next_no = prev_attempt_no + 1;
+            let channel = input
+                .dispatch_channels
+                .get(&agent_id)
+                .copied()
+                .unwrap_or(prev_channel);
+            let redelivery_expires_at = if req_secrets {
+                secret_expires_at
+            } else {
+                normal_expires_at
+            };
+
+            let attempt_pg = sqlx::query(
+                "INSERT INTO exec_job_attempts ( \
+                    attempt_id, run_id, job_id, tenant_id, agent_id, attempt_no, \
+                    dispatch_channel, requires_secrets, redelivery_expires_at, \
+                    process_outcome, containment_status, output_drain_status, \
+                    truncated_stdout_bytes, truncated_stderr_bytes, cancel_tombstone, \
+                    created_at \
+                 ) VALUES ( \
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9, \
+                    'pending', 'pending', 'pending', 0, 0, FALSE, $10 \
+                 ) RETURNING *",
+            )
+            .bind(new_attempt_id)
+            .bind(run_id)
+            .bind(input.job_id)
+            .bind(input.tenant_id)
+            .bind(agent_id)
+            .bind(next_no)
+            .bind(channel.as_str())
+            .bind(req_secrets)
+            .bind(redelivery_expires_at)
+            .bind(input.now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            if req_secrets {
+                let (ciphertext, nonce, key_id) = cipher.encrypt_params(
+                    input.tenant_id,
+                    new_attempt_id,
+                    &input.fresh_secret_params,
+                )?;
+                sqlx::query(
+                    "INSERT INTO exec_attempt_secrets ( \
+                        attempt_id, tenant_id, ciphertext, nonce, key_id, expires_at, \
+                        consumed_or_zeroized \
+                     ) VALUES ($1, $2, $3, $4, $5, $6, FALSE)",
+                )
+                .bind(new_attempt_id)
+                .bind(input.tenant_id)
+                .bind(ciphertext)
+                .bind(nonce)
+                .bind(key_id)
+                .bind(secret_expires_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+            }
+
+            sqlx::query(
+                "UPDATE exec_job_runs \
+                 SET active_attempt_id = $2, \
+                     status = 'queued', \
+                     cancel_requested_at = NULL, \
+                     updated_at = $3 \
+                 WHERE run_id = $1",
+            )
+            .bind(run_id)
+            .bind(new_attempt_id)
+            .bind(input.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            new_attempts.push(row_to_attempt(&attempt_pg)?);
+        }
+
+        sqlx::query(
+            "UPDATE exec_jobs SET finished_at = NULL WHERE tenant_id = $1 AND job_id = $2",
+        )
+        .bind(input.tenant_id)
+        .bind(input.job_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        tx.commit().await.map_err(map_pg_err)?;
+
+        let detail = self.get_job_detail(input.tenant_id, input.job_id).await?;
+        Ok(PrepareRerunResult {
+            detail,
+            new_attempts,
+            skipped_unconfirmed_agent_ids: skipped_unconfirmed_ids,
+        })
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Secret Zeroization & Maintenance
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Zeroize all expired secret envelopes (`expires_at <= now`) immediately.
+    pub async fn zeroize_expired_secrets(&self, now: DateTime<Utc>) -> Result<u64, ExecJobsError> {
+        let res = sqlx::query(
+            "UPDATE exec_attempt_secrets \
+             SET ciphertext = '\\x'::bytea, consumed_or_zeroized = TRUE \
+             WHERE NOT consumed_or_zeroized AND expires_at <= $1",
+        )
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(res.rows_affected())
+    }
+
+    /// Inspect raw encrypted secret metadata (for verification tests, never exposing plaintext).
+    pub async fn secret_envelope_status(
+        &self,
+        tenant_id: ObjectId,
+        attempt_id: Uuid,
+    ) -> Result<Option<(usize, bool, DateTime<Utc>)>, ExecJobsError> {
+        let row = sqlx::query(
+            "SELECT octet_length(ciphertext)::bigint AS ct_len, consumed_or_zeroized, expires_at \
+             FROM exec_attempt_secrets \
+             WHERE tenant_id = $1 AND attempt_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let len: i64 = r.try_get("ct_len").map_err(map_pg_err)?;
+        let zeroized: bool = r.try_get("consumed_or_zeroized").map_err(map_pg_err)?;
+        let expires_at: DateTime<Utc> = r.try_get("expires_at").map_err(map_pg_err)?;
+        Ok(Some((usize::try_from(len).unwrap_or(0), zeroized, expires_at)))
+    }
+
+    async fn zeroize_secret_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: ObjectId,
+        attempt_id: Uuid,
+    ) -> Result<(), ExecJobsError> {
+        sqlx::query(
+            "UPDATE exec_attempt_secrets \
+             SET ciphertext = '\\x'::bytea, consumed_or_zeroized = TRUE \
+             WHERE tenant_id = $1 AND attempt_id = $2 AND NOT consumed_or_zeroized",
+        )
+        .bind(tenant_id)
+        .bind(attempt_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn lock_job_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: ObjectId,
+        job_id: Uuid,
+    ) -> Result<(), ExecJobsError> {
+        let locked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT job_id FROM exec_jobs WHERE tenant_id = $1 AND job_id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_pg_err)?;
+        if locked.is_none() {
+            return Err(ExecJobsError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn refresh_job_finished_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: ObjectId,
+        job_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ExecJobsError> {
+        let non_terminal: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) \
+             FROM exec_job_runs \
+             WHERE tenant_id = $1 AND job_id = $2 \
+               AND status IN ('queued', 'dispatching', 'running', 'cancel_requested')",
+        )
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        if non_terminal == 0 {
+            sqlx::query(
+                "UPDATE exec_jobs \
+                 SET finished_at = COALESCE(finished_at, $3) \
+                 WHERE tenant_id = $1 AND job_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(job_id)
+            .bind(now)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_pg_err)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+/// Extract all parameter names redacted as `{"$secret_ref": "<name>"}` in `public_params_json`.
+pub fn extract_secret_ref_names(public_params: &serde_json::Value) -> Vec<String> {
+    let Some(obj) = public_params.as_object() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for (key, val) in obj {
+        if let Some(inner) = val.as_object()
+            && let Some(ref_name) = inner.get("$secret_ref").and_then(|v| v.as_str())
+        {
+            names.push(if ref_name.is_empty() {
+                key.clone()
+            } else {
+                ref_name.to_string()
+            });
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn validate_dispatch_window(
+    issued_at_unix_ms: u64,
+    expires_at_unix_ms: u64,
+    now_ms: u64,
+    cutoff_unix_ms: u64,
+    max_ttl_ms: u64,
+) -> Result<(), ExecJobsError> {
+    if issued_at_unix_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+        return Err(ExecJobsError::RequestExpired {
+            cutoff_unix_ms,
+            reason: ExpiryReason::ClockSkewExceeded,
+        });
+    }
+    if expires_at_unix_ms < issued_at_unix_ms
+        || (expires_at_unix_ms - issued_at_unix_ms) > max_ttl_ms
+    {
+        return Err(ExecJobsError::RequestExpired {
+            cutoff_unix_ms,
+            reason: ExpiryReason::TtlExceeded,
+        });
+    }
+    if expires_at_unix_ms < now_ms {
+        return Err(ExecJobsError::RequestExpired {
+            cutoff_unix_ms,
+            reason: ExpiryReason::PastExpiresAt,
+        });
+    }
+    // Strictly inclusive (`<=`): retries issued at or before the evicted cutoff
+    // are always deterministically rejected with `RequestExpired`.
+    if issued_at_unix_ms <= cutoff_unix_ms {
+        return Err(ExecJobsError::RequestExpired {
+            cutoff_unix_ms,
+            reason: ExpiryReason::AtOrBeforeEvictedCutoff,
+        });
+    }
+    Ok(())
+}
+
+fn validate_snippet_input(input: &UpsertSnippetInput) -> Result<(), ExecJobsError> {
+    let name = input.name.trim();
+    if name.is_empty() || name.len() > MAX_SNIPPET_NAME_BYTES {
+        return Err(ExecJobsError::InvalidInput(format!(
+            "snippet name must be 1..={MAX_SNIPPET_NAME_BYTES} bytes"
+        )));
+    }
+    if !matches!(
+        input.os_filter.trim(),
+        "any" | "linux" | "macos" | "windows" | "unix"
+    ) {
+        return Err(ExecJobsError::InvalidInput(format!(
+            "unsupported os_filter {:?}",
+            input.os_filter
+        )));
+    }
+    match input.execution_mode {
+        ExecExecutionMode::Argv => {
+            if input.program.trim().is_empty() {
+                return Err(ExecJobsError::InvalidInput(
+                    "argv snippet requires a non-empty program".into(),
+                ));
+            }
+            if input.program.contains('\0') || input.args.iter().any(|a| a.contains('\0')) {
+                return Err(ExecJobsError::InvalidInput(
+                    "argv program/args must not contain NUL bytes".into(),
+                ));
+            }
+        }
+        ExecExecutionMode::ShellTyped | ExecExecutionMode::RawShellTemplate => {
+            if input.script.trim().is_empty() {
+                return Err(ExecJobsError::InvalidInput(
+                    "shell snippet requires a non-empty script".into(),
+                ));
+            }
+            if input.script.contains('\0') {
+                return Err(ExecJobsError::InvalidInput(
+                    "snippet script must not contain NUL bytes".into(),
+                ));
+            }
+        }
+    }
+    let mut seen_params = std::collections::HashSet::new();
+    for spec in &input.params_schema {
+        let pname = spec.name.trim();
+        if pname.is_empty()
+            || !pname
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(ExecJobsError::InvalidInput(format!(
+                "invalid snippet parameter name {:?}",
+                spec.name
+            )));
+        }
+        if !seen_params.insert(pname.to_string()) {
+            return Err(ExecJobsError::InvalidInput(format!(
+                "duplicate snippet parameter {pname:?}"
+            )));
+        }
+        if spec.param_type == SnippetParamType::Enum && spec.enum_values.is_empty() {
+            return Err(ExecJobsError::InvalidInput(format!(
+                "enum parameter {pname:?} must specify enum_values"
+            )));
+        }
+        if let Some(env_name) = &spec.env_name {
+            if !is_valid_env_ident(env_name) {
+                return Err(ExecJobsError::InvalidInput(format!(
+                    "invalid env_name {env_name:?} for parameter {pname:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a POSIX/Windows-safe environment variable identifier (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`).
+pub fn is_valid_env_ident(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+    first_ok
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn row_to_snippet(row: &PgRow) -> Result<ExecSnippetRow, ExecJobsError> {
+    let mode_raw: String = row.try_get("execution_mode").map_err(map_pg_err)?;
+    let execution_mode = ExecExecutionMode::parse(&mode_raw)
+        .ok_or_else(|| ExecJobsError::InvalidInput(format!("invalid execution_mode {mode_raw}")))?;
+    let args_val: serde_json::Value = row.try_get("args_json").map_err(map_pg_err)?;
+    let args: Vec<String> = serde_json::from_value(args_val).unwrap_or_default();
+    let params_val: serde_json::Value = row.try_get("params_schema_json").map_err(map_pg_err)?;
+    let params_schema: Vec<SnippetParamSpec> =
+        serde_json::from_value(params_val).unwrap_or_default();
+    let tags_val: serde_json::Value = row.try_get("tags_json").map_err(map_pg_err)?;
+    let tags: Vec<String> = serde_json::from_value(tags_val).unwrap_or_default();
+
+    Ok(ExecSnippetRow {
+        snippet_id: row.try_get("snippet_id").map_err(map_pg_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        owner_user_id: row.try_get("owner_user_id").map_err(map_pg_err)?,
+        name: row.try_get("name").map_err(map_pg_err)?,
+        snippet_version: row.try_get("snippet_version").map_err(map_pg_err)?,
+        category: row.try_get("category").map_err(map_pg_err)?,
+        description: row.try_get("description").map_err(map_pg_err)?,
+        execution_mode,
+        program: row.try_get("program").map_err(map_pg_err)?,
+        args,
+        shell: row.try_get("shell").map_err(map_pg_err)?,
+        script: row.try_get("script").map_err(map_pg_err)?,
+        params_schema,
+        default_targets: row.try_get("default_targets_json").map_err(map_pg_err)?,
+        tags,
+        os_filter: row.try_get("os_filter").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_job(row: &PgRow) -> Result<ExecJobRow, ExecJobsError> {
+    let mode_raw: String = row.try_get("execution_mode").map_err(map_pg_err)?;
+    let execution_mode = ExecExecutionMode::parse(&mode_raw)
+        .ok_or_else(|| ExecJobsError::InvalidInput(format!("invalid execution_mode {mode_raw}")))?;
+    let frozen_val: serde_json::Value = row
+        .try_get("frozen_target_agent_ids_json")
+        .map_err(map_pg_err)?;
+    let frozen_strs: Vec<String> = serde_json::from_value(frozen_val).unwrap_or_default();
+    let frozen_target_agent_ids: Vec<ObjectId> = frozen_strs
+        .iter()
+        .filter_map(|s| ObjectId::parse_str(s).ok())
+        .collect();
+    let issued_i64: i64 = row.try_get("issued_at_unix_ms").map_err(map_pg_err)?;
+    let expires_i64: i64 = row.try_get("expires_at_unix_ms").map_err(map_pg_err)?;
+
+    Ok(ExecJobRow {
+        job_id: row.try_get("job_id").map_err(map_pg_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        created_by_user_id: row.try_get("created_by_user_id").map_err(map_pg_err)?,
+        request_id: row.try_get("request_id").map_err(map_pg_err)?,
+        request_digest: row.try_get("request_digest").map_err(map_pg_err)?,
+        issued_at_unix_ms: u64::try_from(issued_i64).unwrap_or(0),
+        expires_at_unix_ms: u64::try_from(expires_i64).unwrap_or(0),
+        target_selector: row.try_get("target_selector").map_err(map_pg_err)?,
+        frozen_target_agent_ids,
+        snippet_id: row.try_get("snippet_id").map_err(map_pg_err)?,
+        snippet_version: row.try_get("snippet_version").map_err(map_pg_err)?,
+        execution_mode,
+        command_display: row.try_get("command_display").map_err(map_pg_err)?,
+        frozen_spec_json: row.try_get("frozen_spec_json").map_err(map_pg_err)?,
+        public_params_json: row.try_get("public_params_json").map_err(map_pg_err)?,
+        shell: row.try_get("shell").map_err(map_pg_err)?,
+        timeout_secs: row.try_get("timeout_secs").map_err(map_pg_err)?,
+        parallelism: row.try_get("parallelism").map_err(map_pg_err)?,
+        fail_fast: row.try_get("fail_fast").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        finished_at: row.try_get("finished_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_run(row: &PgRow) -> Result<ExecJobRunRow, ExecJobsError> {
+    let status_raw: String = row.try_get("status").map_err(map_pg_err)?;
+    let status = ExecRunStatus::parse(&status_raw)
+        .ok_or_else(|| ExecJobsError::InvalidInput(format!("invalid run status {status_raw}")))?;
+    Ok(ExecJobRunRow {
+        run_id: row.try_get("run_id").map_err(map_pg_err)?,
+        job_id: row.try_get("job_id").map_err(map_pg_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        agent_id: row.try_get("agent_id").map_err(map_pg_err)?,
+        agent_name: row.try_get("agent_name").map_err(map_pg_err)?,
+        active_attempt_id: row.try_get("active_attempt_id").map_err(map_pg_err)?,
+        status,
+        cancel_requested_at: row.try_get("cancel_requested_at").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_attempt(row: &PgRow) -> Result<ExecJobAttemptRow, ExecJobsError> {
+    let channel_raw: String = row.try_get("dispatch_channel").map_err(map_pg_err)?;
+    let dispatch_channel = ExecDispatchChannel::parse(&channel_raw).ok_or_else(|| {
+        ExecJobsError::InvalidInput(format!("invalid dispatch_channel {channel_raw}"))
+    })?;
+    let outcome_raw: String = row.try_get("process_outcome").map_err(map_pg_err)?;
+    let process_outcome = ExecProcessOutcome::parse(&outcome_raw).ok_or_else(|| {
+        ExecJobsError::InvalidInput(format!("invalid process_outcome {outcome_raw}"))
+    })?;
+    let containment_raw: String = row.try_get("containment_status").map_err(map_pg_err)?;
+    let containment_status = ExecContainmentStatus::parse(&containment_raw).ok_or_else(|| {
+        ExecJobsError::InvalidInput(format!("invalid containment_status {containment_raw}"))
+    })?;
+    let drain_raw: String = row.try_get("output_drain_status").map_err(map_pg_err)?;
+    let output_drain_status = ExecOutputDrainStatus::parse(&drain_raw).ok_or_else(|| {
+        ExecJobsError::InvalidInput(format!("invalid output_drain_status {drain_raw}"))
+    })?;
+
+    Ok(ExecJobAttemptRow {
+        attempt_id: row.try_get("attempt_id").map_err(map_pg_err)?,
+        run_id: row.try_get("run_id").map_err(map_pg_err)?,
+        job_id: row.try_get("job_id").map_err(map_pg_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        agent_id: row.try_get("agent_id").map_err(map_pg_err)?,
+        attempt_no: row.try_get("attempt_no").map_err(map_pg_err)?,
+        dispatch_channel,
+        requires_secrets: row.try_get("requires_secrets").map_err(map_pg_err)?,
+        redelivery_expires_at: row.try_get("redelivery_expires_at").map_err(map_pg_err)?,
+        process_outcome,
+        exit_code: row.try_get("exit_code").map_err(map_pg_err)?,
+        containment_status,
+        output_drain_status,
+        truncated_stdout_bytes: row.try_get("truncated_stdout_bytes").map_err(map_pg_err)?,
+        truncated_stderr_bytes: row.try_get("truncated_stderr_bytes").map_err(map_pg_err)?,
+        cancel_tombstone: row.try_get("cancel_tombstone").map_err(map_pg_err)?,
+        audit_id: row.try_get("audit_id").map_err(map_pg_err)?,
+        started_at: row.try_get("started_at").map_err(map_pg_err)?,
+        finished_at: row.try_get("finished_at").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_chunk(row: &PgRow) -> Result<ExecAttemptOutputChunkRow, ExecJobsError> {
+    let stream_raw: String = row.try_get("stream").map_err(map_pg_err)?;
+    let stream = ExecStreamKind::parse(&stream_raw)
+        .ok_or_else(|| ExecJobsError::InvalidInput(format!("invalid stream {stream_raw}")))?;
+    Ok(ExecAttemptOutputChunkRow {
+        attempt_id: row.try_get("attempt_id").map_err(map_pg_err)?,
+        stream,
+        stream_offset: row.try_get("stream_offset").map_err(map_pg_err)?,
+        data: row.try_get("data").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aes_256_gcm_secret_envelope_roundtrip_and_aad_binding() {
+        let cipher = ExecSecretCipher::derive_from_server_secret("test-master-kek-material");
+        let tenant = ObjectId::new();
+        let other_tenant = ObjectId::new();
+        let attempt = Uuid::new_v4();
+        let other_attempt = Uuid::new_v4();
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert("api_token".to_string(), "sk-live-secret-999".to_string());
+        secrets.insert("db_password".to_string(), "hunter2-super-secret".to_string());
+
+        let (ct, nonce, key_id) = cipher
+            .encrypt_params(tenant, attempt, &secrets)
+            .expect("encrypt secrets");
+        assert_eq!(nonce.len(), 12);
+        assert!(!ct.is_empty());
+        // Ciphertext must never contain plaintext secret bytes.
+        assert!(!String::from_utf8_lossy(&ct).contains("sk-live-secret-999"));
+
+        let decrypted = cipher
+            .decrypt_params(tenant, attempt, &key_id, &nonce, &ct)
+            .expect("decrypt secrets");
+        assert_eq!(decrypted.get("api_token"), Some("sk-live-secret-999"));
+        assert_eq!(decrypted.get("db_password"), Some("hunter2-super-secret"));
+
+        // Cross-attempt or cross-tenant AAD tampering MUST fail closed!
+        assert!(
+            cipher
+                .decrypt_params(tenant, other_attempt, &key_id, &nonce, &ct)
+                .is_err()
+        );
+        assert!(
+            cipher
+                .decrypt_params(other_tenant, attempt, &key_id, &nonce, &ct)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dispatch_window_enforces_inclusive_cutoff_and_class_ttl() {
+        let now = 10_000_000u64;
+        let cutoff = 9_990_000u64;
+        // Exact boundary `issued_at == cutoff` MUST be rejected as RequestExpired.
+        let err = validate_dispatch_window(cutoff, now + 60_000, now, cutoff, MAX_TTL_LONG_MS)
+            .expect_err("inclusive cutoff must reject");
+        assert!(matches!(
+            err,
+            ExecJobsError::RequestExpired {
+                reason: ExpiryReason::AtOrBeforeEvictedCutoff,
+                ..
+            }
+        ));
+        // Over-TTL for secret dispatch (> 15m) MUST be rejected.
+        let err = validate_dispatch_window(
+            now,
+            now + MAX_TTL_SECRET_EXEC_MS + 1,
+            now,
+            cutoff,
+            MAX_TTL_SECRET_EXEC_MS,
+        )
+        .expect_err("over 15m TTL for secret dispatch must reject");
+        assert!(matches!(
+            err,
+            ExecJobsError::RequestExpired {
+                reason: ExpiryReason::TtlExceeded,
+                ..
+            }
+        ));
+        // Valid dispatch succeeds.
+        validate_dispatch_window(
+            cutoff + 1,
+            cutoff + 1 + MAX_TTL_SECRET_EXEC_MS,
+            now,
+            cutoff,
+            MAX_TTL_SECRET_EXEC_MS,
+        )
+        .expect("valid window");
+    }
+
+    #[test]
+    fn extract_secret_refs_identifies_redacted_placeholders() {
+        let public_params = serde_json::json!({
+            "region": "eu-central",
+            "api_token": { "$secret_ref": "api_token" },
+            "db_pass": { "$secret_ref": "db_pass" }
+        });
+        assert_eq!(
+            extract_secret_ref_names(&public_params),
+            vec!["api_token".to_string(), "db_pass".to_string()]
+        );
+    }
+}

@@ -9,6 +9,7 @@ pub mod consent_request;
 pub mod enroll_token_issued;
 pub mod enrollment_key;
 pub mod exec_audit;
+pub mod exec_jobs;
 pub mod exec_pending;
 pub mod external_rc_audit;
 pub mod invite;
@@ -346,6 +347,7 @@ mod wave1a_dao_tests {
             .insert(&ExecPending {
                 id: None,
                 request_id: req_id.to_string(),
+                attempt_id: None,
                 tenant_id: t1,
                 agent_id: a1,
                 shell: "bash".to_string(),
@@ -384,6 +386,7 @@ mod wave1a_dao_tests {
                     duration_ms: 12,
                     error: None,
                     ran_as: Some("system".to_string()),
+                    ..Default::default()
                 },
             )
             .await
@@ -406,6 +409,7 @@ mod wave1a_dao_tests {
                 user_id: u1,
                 origin_agent_id: None,
                 request_id: req_id.to_string(),
+                attempt_id: None,
                 source: "cli".to_string(),
                 shell: "bash".to_string(),
                 command: "echo hi\0there".to_string(),

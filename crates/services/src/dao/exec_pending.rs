@@ -24,7 +24,7 @@ use sqlx::{Row, postgres::PgRow};
 use super::base::{DaoResult, PgDaoHelpers, map_pg_err};
 
 const SELECT_COLS: &str = "\
-    id, request_id, tenant_id, agent_id, shell, command, \
+    id, request_id, attempt_id, tenant_id, agent_id, shell, command, \
     timeout_ms, max_output_bytes, cwd, caller, run_as, state, \
     created_at, claim_by, expires_at, claimed_at, outcome";
 
@@ -49,16 +49,21 @@ impl ExecPendingDao {
         let shell = PgDaoHelpers::strip_nul_str(&row.shell);
         let command = PgDaoHelpers::strip_nul_str(&row.command);
         let cwd = row.cwd.as_deref().map(PgDaoHelpers::strip_nul_str);
+        let attempt_uuid = row
+            .attempt_id
+            .as_deref()
+            .and_then(|raw| uuid::Uuid::parse_str(raw).ok());
 
         sqlx::query(
             "INSERT INTO exec_pending \
-             (id, request_id, tenant_id, agent_id, shell, command, \
+             (id, request_id, attempt_id, tenant_id, agent_id, shell, command, \
               timeout_ms, max_output_bytes, cwd, caller, run_as, state, \
               created_at, claim_by, expires_at, claimed_at, outcome) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
         )
         .bind(id)
         .bind(&row.request_id)
+        .bind(attempt_uuid)
         .bind(row.tenant_id)
         .bind(row.agent_id)
         .bind(shell.as_ref())
@@ -221,9 +226,12 @@ fn row_to_pending(row: &PgRow) -> DaoResult<ExecPending> {
     let outcome_val: Option<serde_json::Value> = row.try_get("outcome").map_err(map_pg_err)?;
     let outcome: Option<ExecOutcome> = PgDaoHelpers::from_opt_jsonb(outcome_val)?;
 
+    let attempt_id: Option<uuid::Uuid> = row.try_get("attempt_id").map_err(map_pg_err)?;
+
     Ok(ExecPending {
         id: Some(id),
         request_id: row.try_get("request_id").map_err(map_pg_err)?,
+        attempt_id: attempt_id.map(|u| u.to_string()),
         tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
         agent_id: row.try_get("agent_id").map_err(map_pg_err)?,
         shell: row.try_get("shell").map_err(map_pg_err)?,

@@ -51,7 +51,8 @@ use meshharbor_services::dao::{
     agent::AgentDao, agent_crash::AgentCrashDao, agent_log::AgentLogDao,
     config_audit::ConfigAuditDao, consent_request::ConsentRequestDao,
     enroll_token_issued::EnrollTokenIssuedDao, enrollment_key::EnrollmentKeyDao,
-    exec_audit::ExecAuditDao, exec_pending::ExecPendingDao, external_rc_audit::ExternalRcAuditDao,
+    exec_audit::ExecAuditDao, exec_jobs::{ExecJobsDao, ExecSecretCipher},
+    exec_pending::ExecPendingDao, external_rc_audit::ExternalRcAuditDao,
     keep_busy_event::KeepBusyEventDao, rc_resume_scope::RcResumeScopeDao,
     setup_diagnostics::SetupDiagnosticsDao,
 };
@@ -76,6 +77,7 @@ pub mod management_consent;
 pub mod device_login;
 pub mod device_move;
 pub mod enroll_key;
+pub mod exec_jobs;
 pub mod exec_service;
 pub mod external_access;
 pub mod guest_enroll;
@@ -144,6 +146,13 @@ pub struct FleetState {
     /// claim them, and the results it posts back. Shared through PostgreSQL:
     /// the service's calls can land on any pod.
     pub exec_pending: Arc<ExecPendingDao>,
+    /// Unified durable fleet exec job orchestrator, typed snippets, attempt
+    /// outbox, tagged output chunks, and encrypted secret envelope DAO.
+    pub exec_jobs: Arc<ExecJobsDao>,
+    /// Server-side AES-256-GCM cipher for short-lived `exec_attempt_secrets`.
+    pub exec_secret_cipher: Arc<ExecSecretCipher>,
+    /// Live broadcast broker for `/tenant/{tenant_id}/exec/jobs/{job_id}/stream` SSE.
+    pub exec_job_broker: Arc<exec_jobs::ExecJobBroker>,
     /// FR-52 — cross-org access decisions: who opened a device to
     /// outsiders, and every refusal. The server's own record, never the
     /// session's.
@@ -602,6 +611,15 @@ impl Module for FleetState {
             consent_requests,
             exec_audit: Arc::new(ExecAuditDao::new(db)),
             exec_pending: Arc::new(ExecPendingDao::new(db)),
+            exec_jobs: Arc::new(ExecJobsDao::new(db)),
+            exec_secret_cipher: Arc::new(ExecSecretCipher::derive_from_server_secret(
+                if !settings.vault.kek.trim().is_empty() {
+                    settings.vault.kek.as_str()
+                } else {
+                    settings.jwt.secret.as_str()
+                },
+            )),
+            exec_job_broker: Arc::new(exec_jobs::ExecJobBroker::new()),
             external_rc_audit: Arc::new(ExternalRcAuditDao::new(db)),
             config_audit: Arc::new(ConfigAuditDao::new(db)),
             keep_busy_events: Arc::new(KeepBusyEventDao::new(db)),
@@ -1022,6 +1040,7 @@ impl Module for FleetState {
 
         Router::new()
             .nest("/tenant/{tenant_id}/agent", agent)
+            .nest("/tenant/{tenant_id}/exec", exec_jobs::routes())
             .nest("/tenant/{tenant_id}/agents", agents_v8)
             .nest("/tenant/{tenant_id}/alerts", alerts_routes)
             .nest("/tenant/{tenant_id}/gpu", gpu_routes)

@@ -55,7 +55,26 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, Semaphore, oneshot};
 use tracing::{info, warn};
 
-use meshharbor_remote_control::models::exec_limits;
+use meshharbor_remote_control::models::{
+    ExecContainmentStatus, ExecOutputDrainStatus, ExecProcessOutcome, exec_limits,
+};
+
+/// Bounded final pipe drain timeout (`2,000 ms`) after the tracked child exits
+/// or cancellation/timeout fires. Prevents hanging forever when an escaped
+/// background descendant inherits stdout or stderr pipe descriptors.
+pub const FINAL_OUTPUT_DRAIN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(2_000);
+
+/// Seven-day tombstone retention window for node-side `attempt_id` dedup.
+pub const ATTEMPT_TOMBSTONE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// Maximum redelivery age (`24h`) accepted for a fresh attempt before returning
+/// standardized `RequestExpired`.
+pub const ATTEMPT_MAX_REDELIVERY_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Maximum tracked attempt tombstones before FIFO capacity eviction advances
+/// `dedup_evicted_cutoff_unix_ms`.
+const MAX_ATTEMPT_TOMBSTONES: usize = 2_048;
 
 /// Bytes for a command's stdin, in order; dropping the sender is end-of-input.
 /// MeshHarbor SSH feeds a client's stdin through this. Fleet RPC passes none, so
@@ -72,10 +91,20 @@ pub type StdinFeed = tokio::sync::mpsc::Receiver<Vec<u8>>;
 // the shared spawn path rather than a second engine.
 
 /// Which of a command's two output streams a chunk came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OutStream {
     Stdout,
     Stderr,
+}
+
+/// Tagged output chunk carrying an independent monotonic byte offset per stream
+/// (`stdout` vs `stderr`) so streams are never inseparably conflated.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TaggedOutputChunk {
+    pub stream: OutStream,
+    pub stream_offset: u64,
+    pub data: Vec<u8>,
 }
 
 /// One piece of a streamed command's output, redacted. Chunks of ONE stream
@@ -296,6 +325,7 @@ pub fn admit(input: ExecAdmitInput, svc: &ExecAdmitServices<'_>) -> Result<Admit
             caller,
             run_as,
             start_in_home: false,
+            ..Default::default()
         },
         consent_mode: effective_consent,
         via_service,
@@ -418,10 +448,26 @@ mod fr139_exec_admit_tests {
 #[derive(Debug, Clone)]
 pub struct ExecRequest {
     pub request_id: String,
+    /// Optional unified durable fleet exec `attempt_id`.
+    pub attempt_id: Option<String>,
     /// `pwsh` | `powershell` | `cmd` | `bash` | `sh`, or empty for the host
     /// default.
     pub shell: String,
     pub command: String,
+    /// Optional direct-exec `(program, args)` vector for `argv` execution mode
+    /// (zero shell interpretation).
+    pub argv: Option<(String, Vec<String>)>,
+    /// Optional validated environment variable bindings (`shell_typed` / `argv`).
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Transient runtime secret literals added to the per-run redactor so echoed
+    /// secret parameters are always scrubbed before leaving the host.
+    pub secret_values: Vec<String>,
+    /// If true, this attempt was cancelled before start and MUST refuse to spawn.
+    pub cancel_tombstone: bool,
+    /// Whether this attempt requires secret material to spawn.
+    pub requires_secrets: bool,
+    /// Whether required secret material is present and unexpired at spawn time.
+    pub secrets_available: bool,
     pub timeout_ms: u64,
     pub max_output_bytes: u64,
     pub cwd: Option<String>,
@@ -442,6 +488,29 @@ pub struct ExecRequest {
     pub start_in_home: bool,
 }
 
+impl Default for ExecRequest {
+    fn default() -> Self {
+        Self {
+            request_id: String::new(),
+            attempt_id: None,
+            shell: String::new(),
+            command: String::new(),
+            argv: None,
+            env: std::collections::BTreeMap::new(),
+            secret_values: Vec::new(),
+            cancel_tombstone: false,
+            requires_secrets: false,
+            secrets_available: true,
+            timeout_ms: 0,
+            max_output_bytes: 0,
+            cwd: None,
+            caller: String::new(),
+            run_as: RunAs::Daemon,
+            start_in_home: false,
+        }
+    }
+}
+
 /// What came back. Mirrors `ClientMsg::RpcResult` one-for-one.
 #[derive(Debug, Clone, Default)]
 pub struct ExecOutcome {
@@ -459,6 +528,18 @@ pub struct ExecOutcome {
     pub duration_ms: u64,
     /// Set when the command never ran, timed out, or was cancelled.
     pub error: Option<String>,
+    /// Explicit process outcome classification.
+    pub process_outcome: ExecProcessOutcome,
+    /// Process-tree containment guarantee reported by the runner.
+    pub containment_status: ExecContainmentStatus,
+    /// Final bounded pipe drain status after exit/cancellation.
+    pub output_drain_status: ExecOutputDrainStatus,
+    /// Exact stdout bytes drained past the capture cap.
+    pub truncated_stdout_bytes: u64,
+    /// Exact stderr bytes drained past the capture cap.
+    pub truncated_stderr_bytes: u64,
+    /// Tagged `stdout`/`stderr` chunks with independent monotonic offsets.
+    pub output_chunks: Vec<TaggedOutputChunk>,
 }
 
 impl ExecOutcome {
@@ -466,6 +547,31 @@ impl ExecOutcome {
     fn failed(error: impl Into<String>) -> Self {
         Self {
             error: Some(error.into()),
+            process_outcome: ExecProcessOutcome::Unknown,
+            containment_status: ExecContainmentStatus::ConfirmedClean,
+            output_drain_status: ExecOutputDrainStatus::Complete,
+            ..Default::default()
+        }
+    }
+
+    /// Explicit pre-spawn refusal for a tombstoned cancellation.
+    pub fn cancelled_before_start() -> Self {
+        Self {
+            error: Some("attempt cancelled before start".into()),
+            process_outcome: ExecProcessOutcome::CancelledBeforeStart,
+            containment_status: ExecContainmentStatus::ConfirmedClean,
+            output_drain_status: ExecOutputDrainStatus::Complete,
+            ..Default::default()
+        }
+    }
+
+    /// Explicit pre-spawn refusal when required secrets are missing or expired.
+    pub fn secret_expired() -> Self {
+        Self {
+            error: Some("attempt secret material expired or unavailable".into()),
+            process_outcome: ExecProcessOutcome::SecretExpired,
+            containment_status: ExecContainmentStatus::ConfirmedClean,
+            output_drain_status: ExecOutputDrainStatus::Complete,
             ..Default::default()
         }
     }
@@ -515,6 +621,22 @@ impl Redactor {
                 .filter(|s| s.len() >= MIN_LITERAL_LEN)
                 .collect(),
         }
+    }
+
+    /// Return a cloned redactor augmented with per-attempt secret parameter
+    /// literals (accepting any non-empty secret `>= 4` bytes so short runtime
+    /// secrets are also scrubbed before output leaves the host).
+    pub fn with_attempt_secrets(&self, extra: &[String]) -> Self {
+        if extra.is_empty() {
+            return self.clone();
+        }
+        let mut literals = self.literals.clone();
+        for s in extra {
+            if s.len() >= 4 && !literals.contains(s) {
+                literals.push(s.clone());
+            }
+        }
+        Self { literals }
     }
 
     pub fn apply(&self, input: &str) -> String {
@@ -2242,6 +2364,7 @@ pub struct ExecEngine {
     inflight: Mutex<HashMap<String, oneshot::Sender<()>>>,
     closing: AtomicBool,
     cleanup_failed: AtomicBool,
+    final_drain_timeout: std::time::Duration,
 }
 
 impl Default for ExecEngine {
@@ -2257,7 +2380,15 @@ impl ExecEngine {
             inflight: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             cleanup_failed: AtomicBool::new(false),
+            final_drain_timeout: FINAL_OUTPUT_DRAIN_TIMEOUT,
         }
+    }
+
+    /// Override the bounded final pipe drain timeout (defaults to
+    /// [`FINAL_OUTPUT_DRAIN_TIMEOUT`] = `2,000 ms`).
+    pub fn with_final_drain_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.final_drain_timeout = timeout.max(std::time::Duration::from_millis(50));
+        self
     }
 
     /// Cancel an in-flight request. Returns whether one was found. The run
@@ -2334,6 +2465,15 @@ impl ExecEngine {
         redactor: &Redactor,
         stdin: Option<StdinFeed>,
     ) -> ExecOutcome {
+        // Pre-spawn refusal gates: never spawn if cancelled before start or if
+        // required secret material is missing/expired.
+        if req.cancel_tombstone {
+            return ExecOutcome::cancelled_before_start();
+        }
+        if req.requires_secrets && !req.secrets_available {
+            return ExecOutcome::secret_expired();
+        }
+
         // FR-55 — hold the machine awake for as long as this command runs.
         // Dropped on EVERY return below (timeout, refusal, spawn failure, a
         // clean exit), which is why it is a guard and not a pair of calls.
@@ -2344,9 +2484,13 @@ impl ExecEngine {
         let timeout_ms = exec_limits::clamp_timeout_ms(req.timeout_ms);
         let max_output = exec_limits::clamp_output_bytes(req.max_output_bytes);
 
-        let (program, args) = match resolve_shell(&req.shell) {
-            Ok(v) => v,
-            Err(e) => return ExecOutcome::failed(e),
+        let (program, args) = if req.argv.is_some() {
+            ("", Vec::new())
+        } else {
+            match resolve_shell(&req.shell) {
+                Ok(v) => v,
+                Err(e) => return ExecOutcome::failed(e),
+            }
         };
 
         // Refuse rather than queue: a caller blocked on a deadline would
@@ -2358,6 +2502,13 @@ impl ExecEngine {
             ));
         };
 
+        let effective_redactor = redactor.with_attempt_secrets(&req.secret_values);
+        let inflight_key = req
+            .attempt_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| req.request_id.clone());
+
         let (cancel_tx, cancel_rx) = oneshot::channel();
         {
             let mut inflight = self.inflight.lock().await;
@@ -2366,12 +2517,13 @@ impl ExecEngine {
                     "device access is being withdrawn; command admission is paused",
                 );
             }
-            inflight.insert(req.request_id.clone(), cancel_tx);
+            inflight.insert(inflight_key.clone(), cancel_tx);
         }
         let mut completion = ExecCompletion::new(&self.cleanup_failed);
 
         info!(
             request_id = %req.request_id,
+            attempt_id = ?req.attempt_id,
             caller = %req.caller,
             shell = %req.shell,
             timeout_ms,
@@ -2395,27 +2547,39 @@ impl ExecEngine {
             .await;
         outcome.duration_ms = started.elapsed().as_millis() as u64;
 
-        self.inflight.lock().await.remove(&req.request_id);
+        self.inflight.lock().await.remove(&inflight_key);
 
-        // Redact the bytes, then decode once for the text wire: both views
-        // stay the same output, and the byte view stays byte-exact.
-        outcome.stdout_bytes = redactor.apply_bytes(&outcome.stdout_bytes);
-        outcome.stderr_bytes = redactor.apply_bytes(&outcome.stderr_bytes);
+        // Redact the bytes, tagged chunks, and text views with per-attempt
+        // secret literals included.
+        outcome.stdout_bytes = effective_redactor.apply_bytes(&outcome.stdout_bytes);
+        outcome.stderr_bytes = effective_redactor.apply_bytes(&outcome.stderr_bytes);
+        let mut out_off = 0u64;
+        let mut err_off = 0u64;
+        for chunk in &mut outcome.output_chunks {
+            chunk.data = effective_redactor.apply_bytes(&chunk.data);
+            match chunk.stream {
+                OutStream::Stdout => {
+                    chunk.stream_offset = out_off;
+                    out_off = out_off.saturating_add(chunk.data.len() as u64);
+                }
+                OutStream::Stderr => {
+                    chunk.stream_offset = err_off;
+                    err_off = err_off.saturating_add(chunk.data.len() as u64);
+                }
+            }
+        }
         outcome.stdout = String::from_utf8_lossy(&outcome.stdout_bytes).into_owned();
         outcome.stderr = String::from_utf8_lossy(&outcome.stderr_bytes).into_owned();
-        // The error string leaves the host too — it is streamed to an SSH
-        // client's stderr and persisted in `exec_audit` for 90 days — so it
-        // gets the same treatment as the output. It is agent-generated today
-        // and unlikely to carry a secret, but "unlikely" is not a property
-        // worth relying on when the redactor is already in hand: an error that
-        // interpolates a command line, a path or an env value is one edit away.
         if let Some(err) = outcome.error.take() {
-            outcome.error = Some(redactor.apply(&err));
+            outcome.error = Some(effective_redactor.apply(&err));
         }
 
         info!(
             request_id = %req.request_id,
             exit_code = ?outcome.exit_code,
+            process_outcome = ?outcome.process_outcome,
+            containment = ?outcome.containment_status,
+            drain = ?outcome.output_drain_status,
             duration_ms = outcome.duration_ms,
             truncated = outcome.truncated,
             error = ?outcome.error,
@@ -2606,11 +2770,19 @@ impl ExecEngine {
             return outcome;
         }
 
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args)
-            // The caller's command is ONE argv element. Nothing in it can
-            // escape into our own argv.
-            .arg(&command)
+        let (mut cmd, display_program) = if let Some((ref prog, ref argv_args)) = req.argv {
+            let mut c = tokio::process::Command::new(prog);
+            c.args(argv_args);
+            (c, prog.as_str())
+        } else {
+            let mut c = tokio::process::Command::new(program);
+            c.args(args)
+                // The caller's command is ONE argv element. Nothing in it can
+                // escape into our own argv.
+                .arg(&command);
+            (c, program)
+        };
+        cmd
             // A pipe only when someone feeds it; otherwise NUL, as ever, so a
             // command that reads stdin sees end-of-input at once.
             .stdin(if stdin.is_some() {
@@ -2655,17 +2827,30 @@ impl ExecEngine {
             );
             return ExecOutcome::failed(e);
         }
+        // Apply validated typed environment bindings AFTER credential sanitization.
+        for (k, v) in &req.env {
+            if !k.is_empty() && !k.contains('\0') && !k.contains('=') && !v.contains('\0') {
+                cmd.env(k, v);
+            }
+        }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return ExecOutcome::failed(format!(
-                    "shell {program:?} is not installed on this device"
+                    "shell {display_program:?} is not installed on this device"
                 ));
             }
-            Err(e) => return ExecOutcome::failed(format!("failed to start {program:?}: {e}")),
+            Err(e) => {
+                return ExecOutcome::failed(format!("failed to start {display_program:?}: {e}"));
+            }
         };
         let pid = child.id();
+
+        // On Windows attach the spawned child to a KILL_ON_JOB_CLOSE Job Object
+        // so timeout/cancel confirms tree containment cleanly.
+        #[cfg(windows)]
+        let win_job = WinChildJob::attach_child(&child);
 
         let child_stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -2684,15 +2869,27 @@ impl ExecEngine {
             }
         }
         let feeder = stdin.map(|feed| tokio::spawn(feed_child_stdin(child_stdin, feed)));
-        let (out_task, err_task) = match output {
+        let shared_capture = Arc::new(std::sync::Mutex::new(PipeCaptureBuffer::default()));
+        let (mut out_task, mut err_task) = match output {
             // One shared budget across both streams — "combined ceiling" is
-            // what the wire promises, so per-stream caps would silently
-            // double it.
+            // what the wire promises, while capturing tagged stdout/stderr
+            // chunks with independent monotonic offsets and exact per-stream
+            // truncation counts.
             Output::Buffered { max_output } => {
                 let budget = Arc::new(AtomicU64::new(max_output));
                 (
-                    tokio::spawn(read_capped(stdout, budget.clone())),
-                    tokio::spawn(read_capped(stderr, budget)),
+                    tokio::spawn(read_capped_tagged(
+                        stdout,
+                        OutStream::Stdout,
+                        budget.clone(),
+                        Arc::clone(&shared_capture),
+                    )),
+                    tokio::spawn(read_capped_tagged(
+                        stderr,
+                        OutStream::Stderr,
+                        budget,
+                        Arc::clone(&shared_capture),
+                    )),
                 )
             }
             Output::Streamed { raw } => (
@@ -2712,19 +2909,32 @@ impl ExecEngine {
         tokio::pin!(timeout);
         tokio::pin!(cancel);
 
-        let (status, error) = tokio::select! {
-            res = child.wait() => self.observed_child_exit(res),
+        enum WaitKind {
+            Exited(Option<std::process::ExitStatus>, Option<String>),
+            TimedOut(Result<ExecContainmentStatus, String>),
+            Cancelled(Result<ExecContainmentStatus, String>),
+        }
+
+        let wait_kind = tokio::select! {
+            res = child.wait() => {
+                let (st, err) = self.observed_child_exit(res);
+                WaitKind::Exited(st, err)
+            }
             _ = &mut timeout => {
-                let cleanup = kill_tree(&mut child, pid).await;
-                if cleanup.is_err() { self.cleanup_failed.store(true, Ordering::SeqCst); }
-                (None, Some(cleanup.err().map(|e| format!("cleanup unconfirmed: {e}"))
-                    .unwrap_or_else(|| format!("timed out after {}ms", timeout_ms.unwrap_or_default()))))
+                #[cfg(windows)]
+                let containment = kill_tree_with_job(&mut child, pid, win_job.as_ref()).await;
+                #[cfg(not(windows))]
+                let containment = kill_tree(&mut child, pid).await.map(|()| ExecContainmentStatus::BestEffortPgid);
+                if containment.is_err() { self.cleanup_failed.store(true, Ordering::SeqCst); }
+                WaitKind::TimedOut(containment)
             }
             _ = &mut cancel => {
-                let cleanup = kill_tree(&mut child, pid).await;
-                if cleanup.is_err() { self.cleanup_failed.store(true, Ordering::SeqCst); }
-                (None, Some(cleanup.err().map(|e| format!("cleanup unconfirmed: {e}"))
-                    .unwrap_or_else(|| "cancelled by the caller".to_string())))
+                #[cfg(windows)]
+                let containment = kill_tree_with_job(&mut child, pid, win_job.as_ref()).await;
+                #[cfg(not(windows))]
+                let containment = kill_tree(&mut child, pid).await.map(|()| ExecContainmentStatus::BestEffortPgid);
+                if containment.is_err() { self.cleanup_failed.store(true, Ordering::SeqCst); }
+                WaitKind::Cancelled(containment)
             }
         };
         // The command is gone. A feeder still waiting on a client that has
@@ -2734,19 +2944,108 @@ impl ExecEngine {
             feeder.abort();
         }
 
-        let (stdout_bytes, out_trunc) = out_task.await.unwrap_or_default();
-        let (stderr_bytes, err_trunc) = err_task.await.unwrap_or_default();
+        // Enforce the `2,000 ms` bounded final drain timeout so an escaped
+        // descendant holding stdout/stderr FDs open can never hang the runner.
+        let drain_completed = tokio::time::timeout(self.final_drain_timeout, async {
+            let _ = (&mut out_task).await;
+            let _ = (&mut err_task).await;
+        })
+        .await
+        .is_ok();
+        if !drain_completed {
+            out_task.abort();
+            err_task.abort();
+        }
+
+        let captured = {
+            let mut g = shared_capture.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        let truncated_stdout_bytes = captured.truncated_stdout_bytes;
+        let truncated_stderr_bytes = captured.truncated_stderr_bytes;
+        let any_truncated = truncated_stdout_bytes > 0 || truncated_stderr_bytes > 0;
+
+        let output_drain_status = if !drain_completed {
+            ExecOutputDrainStatus::IncompleteInheritedFd
+        } else if any_truncated {
+            ExecOutputDrainStatus::Truncated
+        } else {
+            ExecOutputDrainStatus::Complete
+        };
+
+        let (status, error, process_outcome, mut containment_status) = match wait_kind {
+            WaitKind::Exited(st, err) => {
+                if err.is_some() {
+                    (
+                        st,
+                        err,
+                        ExecProcessOutcome::Unknown,
+                        ExecContainmentStatus::Unconfirmed,
+                    )
+                } else {
+                    let proc_out = if st.and_then(|s| s.code()).is_some() {
+                        ExecProcessOutcome::Exited
+                    } else {
+                        ExecProcessOutcome::Killed
+                    };
+                    (st, None, proc_out, ExecContainmentStatus::ConfirmedClean)
+                }
+            }
+            WaitKind::TimedOut(res) => match res {
+                Ok(c) => (
+                    None,
+                    Some(format!(
+                        "timed out after {}ms",
+                        timeout_ms.unwrap_or_default()
+                    )),
+                    ExecProcessOutcome::TimedOut,
+                    c,
+                ),
+                Err(e) => (
+                    None,
+                    Some(format!("cleanup unconfirmed: {e}")),
+                    ExecProcessOutcome::TimedOut,
+                    ExecContainmentStatus::Unconfirmed,
+                ),
+            },
+            WaitKind::Cancelled(res) => match res {
+                Ok(c) => (
+                    None,
+                    Some("cancelled by the caller".to_string()),
+                    ExecProcessOutcome::Killed,
+                    c,
+                ),
+                Err(e) => (
+                    None,
+                    Some(format!("cleanup unconfirmed: {e}")),
+                    ExecProcessOutcome::Killed,
+                    ExecContainmentStatus::Unconfirmed,
+                ),
+            },
+        };
+
+        // If an escaped descendant kept stdout/stderr open past the 2,000 ms
+        // drain deadline, containment is demonstrably unconfirmed!
+        if !drain_completed {
+            containment_status = ExecContainmentStatus::Unconfirmed;
+        }
 
         // The text views are filled after redaction (`run_fed`).
         ExecOutcome {
             exit_code: status.and_then(|s| s.code()),
             stdout: String::new(),
             stderr: String::new(),
-            stdout_bytes,
-            stderr_bytes,
-            truncated: out_trunc || err_trunc,
+            stdout_bytes: captured.stdout_bytes,
+            stderr_bytes: captured.stderr_bytes,
+            truncated: any_truncated,
             duration_ms: 0,
             error,
+            process_outcome,
+            containment_status,
+            output_drain_status,
+            truncated_stdout_bytes,
+            truncated_stderr_bytes,
+            output_chunks: captured.chunks,
         }
     }
 }
@@ -2913,16 +3212,35 @@ async fn redact_stage(
     }
 }
 
-/// Drain one pipe, stopping once the shared budget is spent. Returns
-/// `(bytes, truncated)`: the bytes exactly as written, never decoded here.
-async fn read_capped<R>(reader: Option<R>, budget: Arc<AtomicU64>) -> (Vec<u8>, bool)
+/// Shared buffer populated incrementally by `read_capped_tagged` so bytes
+/// captured before a `2,000 ms` inherited-FD drain timeout are preserved.
+#[derive(Debug, Default)]
+struct PipeCaptureBuffer {
+    stdout_bytes: Vec<u8>,
+    stderr_bytes: Vec<u8>,
+    stdout_offset: u64,
+    stderr_offset: u64,
+    truncated_stdout_bytes: u64,
+    truncated_stderr_bytes: u64,
+    chunks: Vec<TaggedOutputChunk>,
+}
+
+/// Drain one pipe with tagged `stdout`/`stderr` chunks and independent monotonic
+/// stream offsets. Once the shared capture budget is exhausted, continues
+/// draining to EOF (or until aborted on the `2,000 ms` final drain timeout) so
+/// the child NEVER deadlocks on a full pipe, recording exact truncated bytes.
+async fn read_capped_tagged<R>(
+    reader: Option<R>,
+    stream: OutStream,
+    budget: Arc<AtomicU64>,
+    sink: Arc<std::sync::Mutex<PipeCaptureBuffer>>,
+) -> (Vec<u8>, bool)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let Some(mut reader) = reader else {
         return (Vec::new(), false);
     };
-    let mut collected: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
     loop {
@@ -2930,13 +3248,19 @@ where
             Ok(0) => break,
             Ok(n) => {
                 if truncated {
-                    // Drain-past-cap: keep draining the pipe to EOF instead of
-                    // closing the read end, so the child NEVER dies with SIGPIPE
-                    // when stdout/stderr exceeds the capture cap.
+                    let mut g = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    match stream {
+                        OutStream::Stdout => {
+                            g.truncated_stdout_bytes =
+                                g.truncated_stdout_bytes.saturating_add(n as u64);
+                        }
+                        OutStream::Stderr => {
+                            g.truncated_stderr_bytes =
+                                g.truncated_stderr_bytes.saturating_add(n as u64);
+                        }
+                    }
                     continue;
                 }
-                // Claim from the shared budget; whatever we can't claim is
-                // the truncation point.
                 let allowed = loop {
                     let left = budget.load(Ordering::Relaxed);
                     let take = (n as u64).min(left);
@@ -2952,17 +3276,133 @@ where
                         break take as usize;
                     }
                 };
+                let dropped = n - allowed;
+                let mut g = sink.lock().unwrap_or_else(|e| e.into_inner());
                 if allowed > 0 {
-                    collected.extend_from_slice(&chunk[..allowed]);
+                    let slice = &chunk[..allowed];
+                    let stream_offset = match stream {
+                        OutStream::Stdout => {
+                            let off = g.stdout_offset;
+                            g.stdout_bytes.extend_from_slice(slice);
+                            g.stdout_offset = g.stdout_offset.saturating_add(allowed as u64);
+                            off
+                        }
+                        OutStream::Stderr => {
+                            let off = g.stderr_offset;
+                            g.stderr_bytes.extend_from_slice(slice);
+                            g.stderr_offset = g.stderr_offset.saturating_add(allowed as u64);
+                            off
+                        }
+                    };
+                    g.chunks.push(TaggedOutputChunk {
+                        stream,
+                        stream_offset,
+                        data: slice.to_vec(),
+                    });
                 }
-                if allowed < n {
+                if dropped > 0 {
                     truncated = true;
+                    match stream {
+                        OutStream::Stdout => {
+                            g.truncated_stdout_bytes =
+                                g.truncated_stdout_bytes.saturating_add(dropped as u64);
+                        }
+                        OutStream::Stderr => {
+                            g.truncated_stderr_bytes =
+                                g.truncated_stderr_bytes.saturating_add(dropped as u64);
+                        }
+                    }
                 }
             }
             Err(_) => break,
         }
     }
-    (collected, truncated)
+    (Vec::new(), truncated)
+}
+
+#[cfg(windows)]
+struct WinChildJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for WinChildJob {}
+#[cfg(windows)]
+unsafe impl Sync for WinChildJob {}
+
+#[cfg(windows)]
+impl WinChildJob {
+    fn attach_child(child: &tokio::process::Child) -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        let raw_proc = child.raw_handle()?;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if set_ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let assign_ok = AssignProcessToJobObject(job, raw_proc as _);
+            if assign_ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn terminate(&self) -> Result<(), String> {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        let ok = unsafe { TerminateJobObject(self.0, 1) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "TerminateJobObject failed: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinChildJob {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn kill_tree_with_job(
+    child: &mut tokio::process::Child,
+    pid: Option<u32>,
+    job: Option<&WinChildJob>,
+) -> Result<ExecContainmentStatus, String> {
+    if let Some(j) = job {
+        j.terminate()?;
+        let _ = child.wait().await;
+        return Ok(ExecContainmentStatus::ConfirmedClean);
+    }
+    kill_tree(child, pid).await?;
+    Ok(ExecContainmentStatus::Unconfirmed)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -3028,7 +3468,9 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Bounded rolling log ring tracking monotonic absolute byte offsets.
+/// Bounded rolling log ring tracking monotonic absolute byte offsets PLUS
+/// tagged `stdout`/`stderr` chunks with independent per-stream offsets so
+/// streams are never inseparably conflated.
 #[derive(Debug, Clone)]
 struct JobLogRing {
     cap_bytes: usize,
@@ -3036,6 +3478,8 @@ struct JobLogRing {
     buf: std::collections::VecDeque<u8>,
     stdout_bytes: u64,
     stderr_bytes: u64,
+    tagged_chunks: std::collections::VecDeque<TaggedOutputChunk>,
+    tagged_retained_bytes: usize,
     truncated: bool,
 }
 
@@ -3048,6 +3492,8 @@ impl JobLogRing {
             buf: std::collections::VecDeque::new(),
             stdout_bytes: 0,
             stderr_bytes: 0,
+            tagged_chunks: std::collections::VecDeque::new(),
+            tagged_retained_bytes: 0,
             truncated: false,
         }
     }
@@ -3067,6 +3513,8 @@ impl JobLogRing {
             buf: std::collections::VecDeque::new(),
             stdout_bytes,
             stderr_bytes,
+            tagged_chunks: std::collections::VecDeque::new(),
+            tagged_retained_bytes: 0,
             truncated,
         };
         if bytes.len() > cap {
@@ -3088,14 +3536,38 @@ impl JobLogRing {
         if bytes.is_empty() {
             return;
         }
-        match stream {
+        let stream_offset = match stream {
             OutStream::Stdout => {
+                let off = self.stdout_bytes;
                 self.stdout_bytes = self.stdout_bytes.saturating_add(bytes.len() as u64);
+                off
             }
             OutStream::Stderr => {
+                let off = self.stderr_bytes;
                 self.stderr_bytes = self.stderr_bytes.saturating_add(bytes.len() as u64);
+                off
             }
+        };
+        let keep_slice = if bytes.len() > self.cap_bytes {
+            &bytes[bytes.len() - self.cap_bytes..]
+        } else {
+            bytes
+        };
+        let keep_offset = stream_offset.saturating_add((bytes.len() - keep_slice.len()) as u64);
+        self.tagged_chunks.push_back(TaggedOutputChunk {
+            stream,
+            stream_offset: keep_offset,
+            data: keep_slice.to_vec(),
+        });
+        self.tagged_retained_bytes = self.tagged_retained_bytes.saturating_add(keep_slice.len());
+        while self.tagged_retained_bytes > self.cap_bytes {
+            let Some(dropped) = self.tagged_chunks.pop_front() else {
+                break;
+            };
+            self.tagged_retained_bytes =
+                self.tagged_retained_bytes.saturating_sub(dropped.data.len());
         }
+
         if bytes.len() >= self.cap_bytes {
             let drop_total = self.buf.len() + (bytes.len() - self.cap_bytes);
             self.base_offset = self.base_offset.saturating_add(drop_total as u64);
@@ -3111,6 +3583,22 @@ impl JobLogRing {
             self.truncated = true;
         }
         self.buf.extend(bytes);
+    }
+
+    fn read_tagged_chunks(
+        &self,
+        stream_filter: Option<OutStream>,
+        min_offset: u64,
+        max_chunks: usize,
+    ) -> Vec<TaggedOutputChunk> {
+        let cap = max_chunks.max(1);
+        self.tagged_chunks
+            .iter()
+            .filter(|c| stream_filter.is_none_or(|s| c.stream == s))
+            .filter(|c| c.stream_offset.saturating_add(c.data.len() as u64) > min_offset)
+            .take(cap)
+            .cloned()
+            .collect()
     }
 
     /// Read up to `max_bytes` starting at `offset` (clamped up to `base_offset`
@@ -3447,7 +3935,247 @@ pub fn shared_outbox() -> &'static ExecOutbox {
     SHARED_OUTBOX.get_or_init(ExecOutbox::new)
 }
 
-/// Durable `mh exec` v2 job supervisor & bounded rolling log store.
+/// Node-side attempt deduplication decision enforcing `7d` tombstone retention,
+/// `24h` redelivery limit, atomic persisted `dedup_evicted_cutoff_unix_ms`, and
+/// fail-closed persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttemptDedupDecision {
+    Proceed,
+    Duplicate,
+    CancelledBeforeStart,
+    RequestExpired {
+        cutoff_unix_ms: u64,
+        reason: meshharbor_node_core::session::ExpiryReason,
+    },
+    PersistenceFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct AttemptTombstone {
+    attempt_id: String,
+    issued_at_unix_ms: u64,
+    expires_at_unix_ms: u64,
+    updated_at_ms: u64,
+    cancel_tombstone: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedAttemptDedup {
+    #[serde(default)]
+    dedup_evicted_cutoff_unix_ms: u64,
+    #[serde(default)]
+    tombstones: Vec<AttemptTombstone>,
+}
+
+#[derive(Debug)]
+struct AttemptDedupStore {
+    path: Option<std::path::PathBuf>,
+    max_entries: usize,
+    dedup_evicted_cutoff_unix_ms: u64,
+    tombstones: HashMap<String, AttemptTombstone>,
+}
+
+impl AttemptDedupStore {
+    fn new_in_memory(max_entries: usize) -> Self {
+        Self {
+            path: None,
+            max_entries: max_entries.max(1),
+            dedup_evicted_cutoff_unix_ms: 0,
+            tombstones: HashMap::new(),
+        }
+    }
+
+    fn open(path: std::path::PathBuf, max_entries: usize) -> Self {
+        let mut cutoff = 0u64;
+        let mut tombstones = HashMap::new();
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(persisted) = serde_json::from_str::<PersistedAttemptDedup>(&raw)
+        {
+            cutoff = persisted.dedup_evicted_cutoff_unix_ms;
+            for entry in persisted.tombstones {
+                tombstones.insert(entry.attempt_id.clone(), entry);
+            }
+        }
+        Self {
+            path: Some(path),
+            max_entries: max_entries.max(1),
+            dedup_evicted_cutoff_unix_ms: cutoff,
+            tombstones,
+        }
+    }
+
+    fn persist_atomic(&self) -> Result<(), String> {
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create attempt dedup dir: {e}"))?;
+        }
+        let payload = PersistedAttemptDedup {
+            dedup_evicted_cutoff_unix_ms: self.dedup_evicted_cutoff_unix_ms,
+            tombstones: self.tombstones.values().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("serialize attempt dedup: {e}"))?;
+        let tmp = path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)
+                .map_err(|e| format!("create attempt dedup tmp: {e}"))?;
+            file.write_all(&bytes)
+                .map_err(|e| format!("write attempt dedup tmp: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("fsync attempt dedup tmp: {e}"))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("rename attempt dedup file: {e}")
+        })?;
+        Ok(())
+    }
+
+    fn prune_and_advance_cutoff(&mut self, now_ms: u64, protected_id: Option<&str>) {
+        let expired_ids: Vec<String> = self
+            .tombstones
+            .values()
+            .filter(|e| {
+                protected_id != Some(e.attempt_id.as_str())
+                    && now_ms.saturating_sub(e.updated_at_ms) > ATTEMPT_TOMBSTONE_TTL_MS
+            })
+            .map(|e| e.attempt_id.clone())
+            .collect();
+        for id in expired_ids {
+            if let Some(evicted) = self.tombstones.remove(&id) {
+                self.dedup_evicted_cutoff_unix_ms = self
+                    .dedup_evicted_cutoff_unix_ms
+                    .max(evicted.issued_at_unix_ms);
+            }
+        }
+        while self.tombstones.len() > self.max_entries {
+            let victim = self
+                .tombstones
+                .values()
+                .filter(|e| protected_id != Some(e.attempt_id.as_str()))
+                .min_by_key(|e| (e.updated_at_ms, e.issued_at_unix_ms))
+                .map(|e| e.attempt_id.clone());
+            let Some(id) = victim else {
+                break;
+            };
+            if let Some(evicted) = self.tombstones.remove(&id) {
+                self.dedup_evicted_cutoff_unix_ms = self
+                    .dedup_evicted_cutoff_unix_ms
+                    .max(evicted.issued_at_unix_ms);
+            }
+        }
+    }
+
+    fn begin_attempt(
+        &mut self,
+        attempt_id: &str,
+        issued_at_unix_ms: u64,
+        expires_at_unix_ms: u64,
+        now_ms: u64,
+    ) -> AttemptDedupDecision {
+        use meshharbor_node_core::session::{ExpiryReason, MAX_CLOCK_SKEW_MS};
+
+        if issued_at_unix_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+            return AttemptDedupDecision::RequestExpired {
+                cutoff_unix_ms: self.dedup_evicted_cutoff_unix_ms,
+                reason: ExpiryReason::ClockSkewExceeded,
+            };
+        }
+        if expires_at_unix_ms < issued_at_unix_ms {
+            return AttemptDedupDecision::RequestExpired {
+                cutoff_unix_ms: self.dedup_evicted_cutoff_unix_ms,
+                reason: ExpiryReason::TtlExceeded,
+            };
+        }
+        if expires_at_unix_ms < now_ms
+            || now_ms.saturating_sub(issued_at_unix_ms) > ATTEMPT_MAX_REDELIVERY_AGE_MS
+        {
+            return AttemptDedupDecision::RequestExpired {
+                cutoff_unix_ms: self.dedup_evicted_cutoff_unix_ms,
+                reason: ExpiryReason::PastExpiresAt,
+            };
+        }
+        if issued_at_unix_ms <= self.dedup_evicted_cutoff_unix_ms {
+            return AttemptDedupDecision::RequestExpired {
+                cutoff_unix_ms: self.dedup_evicted_cutoff_unix_ms,
+                reason: ExpiryReason::AtOrBeforeEvictedCutoff,
+            };
+        }
+        if let Some(existing) = self.tombstones.get(attempt_id) {
+            if existing.cancel_tombstone {
+                return AttemptDedupDecision::CancelledBeforeStart;
+            }
+            return AttemptDedupDecision::Duplicate;
+        }
+
+        let prev_cutoff = self.dedup_evicted_cutoff_unix_ms;
+        let prev_map = self.tombstones.clone();
+
+        self.tombstones.insert(
+            attempt_id.to_string(),
+            AttemptTombstone {
+                attempt_id: attempt_id.to_string(),
+                issued_at_unix_ms,
+                expires_at_unix_ms,
+                updated_at_ms: now_ms,
+                cancel_tombstone: false,
+            },
+        );
+        self.prune_and_advance_cutoff(now_ms, Some(attempt_id));
+        if let Err(e) = self.persist_atomic() {
+            self.dedup_evicted_cutoff_unix_ms = prev_cutoff;
+            self.tombstones = prev_map;
+            return AttemptDedupDecision::PersistenceFailed(e);
+        }
+        AttemptDedupDecision::Proceed
+    }
+
+    fn record_cancel_tombstone(
+        &mut self,
+        attempt_id: &str,
+        issued_at_unix_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let prev_cutoff = self.dedup_evicted_cutoff_unix_ms;
+        let prev_map = self.tombstones.clone();
+
+        let entry = self
+            .tombstones
+            .entry(attempt_id.to_string())
+            .or_insert_with(|| AttemptTombstone {
+                attempt_id: attempt_id.to_string(),
+                issued_at_unix_ms,
+                expires_at_unix_ms: issued_at_unix_ms.saturating_add(ATTEMPT_TOMBSTONE_TTL_MS),
+                updated_at_ms: now_ms,
+                cancel_tombstone: true,
+            });
+        entry.cancel_tombstone = true;
+        entry.updated_at_ms = now_ms;
+        self.prune_and_advance_cutoff(now_ms, Some(attempt_id));
+        if let Err(e) = self.persist_atomic() {
+            self.dedup_evicted_cutoff_unix_ms = prev_cutoff;
+            self.tombstones = prev_map;
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// Durable fleet exec job supervisor, tagged output store, and unified
+/// `attempt_id` dedup ledger.
 ///
 /// Tracks both local durable jobs (spawned through [`ExecEngine`] with
 /// drain-past-cap streaming) and remote jobs originated by this daemon's
@@ -3459,6 +4187,7 @@ pub struct ExecJobManager {
 
 struct ExecJobManagerInner {
     jobs: Mutex<HashMap<String, ManagedJob>>,
+    attempt_dedup: std::sync::Mutex<AttemptDedupStore>,
     store_dir: Option<std::path::PathBuf>,
     log_cap_bytes: usize,
     cancel_confirm_timeout_ms: std::sync::atomic::AtomicU64,
@@ -3490,6 +4219,9 @@ impl ExecJobManager {
         Self {
             inner: Arc::new(ExecJobManagerInner {
                 jobs: Mutex::new(HashMap::new()),
+                attempt_dedup: std::sync::Mutex::new(AttemptDedupStore::new_in_memory(
+                    MAX_ATTEMPT_TOMBSTONES,
+                )),
                 store_dir: None,
                 log_cap_bytes: log_cap_bytes.max(1024),
                 cancel_confirm_timeout_ms: std::sync::atomic::AtomicU64::new(
@@ -3510,6 +4242,16 @@ impl ExecJobManager {
     pub fn open_with_cap(
         store_dir: std::path::PathBuf,
         log_cap_bytes: usize,
+    ) -> std::io::Result<Self> {
+        Self::open_with_limits(store_dir, log_cap_bytes, MAX_ATTEMPT_TOMBSTONES)
+    }
+
+    /// Open a disk-persisted durable job store with an explicit attempt dedup
+    /// tombstone cap (useful for deterministic FIFO eviction cutoff tests).
+    pub fn open_with_limits(
+        store_dir: std::path::PathBuf,
+        log_cap_bytes: usize,
+        max_attempt_tombstones: usize,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&store_dir)?;
         let cap = log_cap_bytes.max(1024);
@@ -3570,9 +4312,12 @@ impl ExecJobManager {
         if dirty {
             Self::persist_catalog_to_dir(&store_dir, &loaded);
         }
+        let dedup_store =
+            AttemptDedupStore::open(store_dir.join("attempt_dedup.json"), max_attempt_tombstones);
         let mgr = Self {
             inner: Arc::new(ExecJobManagerInner {
                 jobs: Mutex::new(loaded),
+                attempt_dedup: std::sync::Mutex::new(dedup_store),
                 store_dir: Some(store_dir),
                 log_cap_bytes: cap,
                 cancel_confirm_timeout_ms: std::sync::atomic::AtomicU64::new(
@@ -3582,6 +4327,65 @@ impl ExecJobManager {
             }),
         };
         Ok(mgr)
+    }
+
+    /// Deduplicate and claim a durable `attempt_id` with `7d` tombstone
+    /// retention, `24h` max redelivery age, and atomic persisted
+    /// `dedup_evicted_cutoff_unix_ms`.
+    pub async fn begin_attempt(
+        &self,
+        attempt_id: &str,
+        issued_at_unix_ms: u64,
+        expires_at_unix_ms: u64,
+        now_ms: u64,
+    ) -> AttemptDedupDecision {
+        let mut store = self
+            .inner
+            .attempt_dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store.begin_attempt(attempt_id, issued_at_unix_ms, expires_at_unix_ms, now_ms)
+    }
+
+    /// Persist a cancel tombstone for `attempt_id` so delayed dispatches are
+    /// rejected before spawn (`CancelledBeforeStart`).
+    pub async fn record_cancel_tombstone(
+        &self,
+        attempt_id: &str,
+        issued_at_unix_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let mut store = self
+            .inner
+            .attempt_dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store.record_cancel_tombstone(attempt_id, issued_at_unix_ms, now_ms)
+    }
+
+    /// Current persisted `dedup_evicted_cutoff_unix_ms`.
+    pub fn evicted_cutoff_unix_ms(&self) -> u64 {
+        self.inner
+            .attempt_dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dedup_evicted_cutoff_unix_ms
+    }
+
+    /// Read tagged `stdout`/`stderr` chunks retained for `job_id` with
+    /// independent per-stream monotonic offsets.
+    pub async fn job_tagged_chunks(
+        &self,
+        job_id: &str,
+        stream_filter: Option<OutStream>,
+        min_offset: u64,
+        max_chunks: usize,
+    ) -> Result<Vec<TaggedOutputChunk>, String> {
+        let jobs = self.inner.jobs.lock().await;
+        let job = Self::resolve_job_locked(&jobs, job_id)?;
+        Ok(job
+            .logs
+            .read_tagged_chunks(stream_filter, min_offset, max_chunks))
     }
 
     /// Override how long [`Self::cancel_job`] waits for remote/local termination
@@ -4601,6 +5405,7 @@ mod tests {
             caller: "test".into(),
             run_as: RunAs::Daemon,
             start_in_home: false,
+            ..Default::default()
         }
     }
 
@@ -6355,6 +7160,219 @@ mod tests {
         );
         assert_eq!(outbox.pending_chunks(), 0);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tagged_stdout_and_stderr_preserve_independent_monotonic_offsets() {
+        let mut r = req("printf 'OUT-ONE\\n'; printf 'ERR-ONE\\n' >&2; printf 'OUT-TWO\\n'; printf 'ERR-TWO\\n' >&2");
+        r.max_output_bytes = 64 * 1024;
+        let out = engine().run(r, &Redactor::default()).await;
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.process_outcome, ExecProcessOutcome::Exited);
+        assert_eq!(out.containment_status, ExecContainmentStatus::ConfirmedClean);
+        assert_eq!(out.output_drain_status, ExecOutputDrainStatus::Complete);
+        assert_eq!(out.stdout, "OUT-ONE\nOUT-TWO\n");
+        assert_eq!(out.stderr, "ERR-ONE\nERR-TWO\n");
+
+        // Reconstruct stdout and stderr independently from tagged chunks and
+        // verify independent monotonic offsets per stream!
+        let mut stdout_rebuilt = Vec::new();
+        let mut stderr_rebuilt = Vec::new();
+        let mut expected_out_off = 0u64;
+        let mut expected_err_off = 0u64;
+        for chunk in &out.output_chunks {
+            match chunk.stream {
+                OutStream::Stdout => {
+                    assert_eq!(chunk.stream_offset, expected_out_off);
+                    expected_out_off += chunk.data.len() as u64;
+                    stdout_rebuilt.extend_from_slice(&chunk.data);
+                }
+                OutStream::Stderr => {
+                    assert_eq!(chunk.stream_offset, expected_err_off);
+                    expected_err_off += chunk.data.len() as u64;
+                    stderr_rebuilt.extend_from_slice(&chunk.data);
+                }
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&stdout_rebuilt), "OUT-ONE\nOUT-TWO\n");
+        assert_eq!(String::from_utf8_lossy(&stderr_rebuilt), "ERR-ONE\nERR-TWO\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_final_drain_times_out_at_two_seconds_on_inherited_fd() {
+        // Spawn a child that writes to stdout, launches a detached background
+        // sleeper inheriting stdout FD, and exits immediately! Without the
+        // 2,000 ms bounded final drain, `run()` would hang for 15 seconds.
+        let started = std::time::Instant::now();
+        let mut r = req("printf 'BEFORE-EXIT\\n'; (sleep 15) & exit 0");
+        r.timeout_ms = 15_000;
+        r.max_output_bytes = 64 * 1024;
+        let out = engine().run(r, &Redactor::default()).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.process_outcome, ExecProcessOutcome::Exited);
+        assert_eq!(
+            out.output_drain_status,
+            ExecOutputDrainStatus::IncompleteInheritedFd,
+            "inherited FD held past 2,000 ms must report IncompleteInheritedFd: {out:?}"
+        );
+        assert_eq!(
+            out.containment_status,
+            ExecContainmentStatus::Unconfirmed,
+            "escaped descendant holding pipe FD must report Unconfirmed containment"
+        );
+        assert!(
+            out.stdout.contains("BEFORE-EXIT"),
+            "bytes written prior to exit must still be preserved: {:?}",
+            out.stdout
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1_800)
+                && elapsed < std::time::Duration::from_secs(6),
+            "expected ~2,000 ms bounded final drain, actual elapsed={elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exact_truncated_stream_byte_counts_and_argv_plus_secret_redaction() {
+        // 1. Exact per-stream truncation count with drain-past-cap.
+        let mut r = req("dd if=/dev/zero bs=1024 count=20 2>/dev/null | tr '\\0' 'X'; exit 0");
+        r.max_output_bytes = 4096;
+        let out = engine().run(r, &Redactor::default()).await;
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.output_drain_status, ExecOutputDrainStatus::Truncated);
+        assert_eq!(out.stdout_bytes.len(), 4096);
+        assert_eq!(
+            out.truncated_stdout_bytes,
+            (20 * 1024 - 4096) as u64,
+            "must track exact truncated stdout byte count"
+        );
+        assert_eq!(out.truncated_stderr_bytes, 0);
+
+        // 2. Direct `argv` execution: zero shell parsing even with metacharacters.
+        let mut argv_req = ExecRequest {
+            request_id: "argv-test".into(),
+            argv: Some((
+                "/bin/echo".into(),
+                vec!["literal-$(id); uname".into(), "safe-arg".into()],
+            )),
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+            caller: "test".into(),
+            ..Default::default()
+        };
+        let argv_out = engine().run(argv_req.clone(), &Redactor::default()).await;
+        assert_eq!(argv_out.exit_code, Some(0));
+        assert_eq!(argv_out.stdout.trim(), "literal-$(id); uname safe-arg");
+
+        // 3. Per-attempt secret env binding + automatic redaction in stdout & chunks.
+        let mut sec_req = req("printf 'TOKEN=%s\\n' \"$MH_SECRET_API\"");
+        sec_req
+            .env
+            .insert("MH_SECRET_API".into(), "super-secret-xyz-789".into());
+        sec_req.secret_values.push("super-secret-xyz-789".into());
+        let sec_out = engine().run(sec_req, &Redactor::default()).await;
+        assert_eq!(sec_out.exit_code, Some(0));
+        assert!(!sec_out.stdout.contains("super-secret-xyz-789"));
+        assert!(sec_out.stdout.contains("[redacted]"));
+        for chunk in &sec_out.output_chunks {
+            assert!(!String::from_utf8_lossy(&chunk.data).contains("super-secret-xyz-789"));
+        }
+
+        // 4. Pre-spawn refusals for cancel_tombstone and secret_expired.
+        argv_req.cancel_tombstone = true;
+        let cancelled = engine().run(argv_req.clone(), &Redactor::default()).await;
+        assert_eq!(
+            cancelled.process_outcome,
+            ExecProcessOutcome::CancelledBeforeStart
+        );
+        assert_eq!(cancelled.exit_code, None);
+
+        argv_req.cancel_tombstone = false;
+        argv_req.requires_secrets = true;
+        argv_req.secrets_available = false;
+        let expired = engine().run(argv_req, &Redactor::default()).await;
+        assert_eq!(expired.process_outcome, ExecProcessOutcome::SecretExpired);
+        assert_eq!(expired.exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn exec_job_manager_attempt_dedup_persists_cutoff_and_enforces_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = ExecJobManager::open_with_limits(dir.path().to_path_buf(), 64 * 1024, 2).unwrap();
+
+        let base = 1_700_000_000_000u64;
+        // Claim two attempts so the 2-entry store is full.
+        assert_eq!(
+            mgr.begin_attempt("att-a", base + 1_000, base + 60_000, base + 2_000)
+                .await,
+            AttemptDedupDecision::Proceed
+        );
+        assert_eq!(
+            mgr.begin_attempt("att-a", base + 1_000, base + 60_000, base + 2_000)
+                .await,
+            AttemptDedupDecision::Duplicate
+        );
+        assert_eq!(
+            mgr.begin_attempt("att-b", base + 2_000, base + 60_000, base + 2_500)
+                .await,
+            AttemptDedupDecision::Proceed
+        );
+        // Third attempt evicts oldest (`att-a`, issued_at = base + 1_000) and
+        // advances `dedup_evicted_cutoff_unix_ms` atomically to `base + 1_000`.
+        assert_eq!(
+            mgr.begin_attempt("att-c", base + 3_000, base + 60_000, base + 3_500)
+                .await,
+            AttemptDedupDecision::Proceed
+        );
+        assert_eq!(mgr.evicted_cutoff_unix_ms(), base + 1_000);
+
+        // Reload from disk and verify cutoff survived restart and inclusive `<=` rejects!
+        let reloaded =
+            ExecJobManager::open_with_limits(dir.path().to_path_buf(), 64 * 1024, 2).unwrap();
+        assert_eq!(reloaded.evicted_cutoff_unix_ms(), base + 1_000);
+        assert!(matches!(
+            reloaded
+                .begin_attempt("att-a", base + 1_000, base + 60_000, base + 4_000)
+                .await,
+            AttemptDedupDecision::RequestExpired {
+                cutoff_unix_ms,
+                reason: meshharbor_node_core::session::ExpiryReason::AtOrBeforeEvictedCutoff,
+            } if cutoff_unix_ms == base + 1_000
+        ));
+
+        // Redelivery > 24h old MUST be rejected as RequestExpired.
+        let over_24h = base + ATTEMPT_MAX_REDELIVERY_AGE_MS + 10_000;
+        assert!(matches!(
+            reloaded
+                .begin_attempt(
+                    "att-stale",
+                    base + 5_000,
+                    over_24h + 60_000,
+                    over_24h,
+                )
+                .await,
+            AttemptDedupDecision::RequestExpired {
+                reason: meshharbor_node_core::session::ExpiryReason::PastExpiresAt,
+                ..
+            }
+        ));
+
+        // Cancel tombstone blocks delayed spawn.
+        reloaded
+            .record_cancel_tombstone("att-cancel", base + 6_000, base + 6_500)
+            .await
+            .expect("persist cancel tombstone");
+        assert_eq!(
+            reloaded
+                .begin_attempt("att-cancel", base + 6_000, base + 60_000, base + 7_000)
+                .await,
+            AttemptDedupDecision::CancelledBeforeStart
+        );
+    }
 }
 
 /// Running a command as the signed-in console user (meshharbor SSH P5b).
@@ -6718,17 +7736,18 @@ mod win_console {
             feeder.abort();
         }
 
-        // The drain threads end when the pipes hit EOF, which the kill above
-        // guarantees even in the timeout path — the child's handles close when
-        // it dies. Joining on a blocking pool keeps the runtime free.
-        let joined = tokio::task::spawn_blocking(move || {
+        // Enforce the `2,000 ms` bounded final drain timeout on Windows console
+        // runs too so an escaped descendant holding pipe handles cannot hang.
+        let join_task = tokio::task::spawn_blocking(move || {
             let (o, ot) = out_t.join().unwrap_or_default();
             let (e, et) = err_t.join().unwrap_or_default();
             (o, ot, e, et)
-        })
-        .await
-        .unwrap_or_default();
-        let (out_bytes, out_trunc, err_bytes, err_trunc) = joined;
+        });
+        let (drain_completed, (out_bytes, out_trunc, err_bytes, err_trunc)) =
+            match tokio::time::timeout(super::FINAL_OUTPUT_DRAIN_TIMEOUT, join_task).await {
+                Ok(Ok(tuple)) => (true, tuple),
+                Ok(Err(_)) | Err(_) => (false, (Vec::new(), false, Vec::new(), false)),
+            };
 
         let exit_code = match process.try_wait() {
             Ok(Some(code)) => Some(code as i32),
@@ -6737,6 +7756,38 @@ mod win_console {
         if exit_code.is_none() {
             error = Some("cleanup unconfirmed: console process exit was not observed".into());
         }
+
+        let output_drain_status = if !drain_completed {
+            super::ExecOutputDrainStatus::IncompleteInheritedFd
+        } else if out_trunc || err_trunc {
+            super::ExecOutputDrainStatus::Truncated
+        } else {
+            super::ExecOutputDrainStatus::Complete
+        };
+        let process_outcome = if error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("timed out after"))
+        {
+            super::ExecProcessOutcome::TimedOut
+        } else if error
+            .as_deref()
+            .is_some_and(|e| e.contains("cancelled"))
+        {
+            super::ExecProcessOutcome::Killed
+        } else if error.is_some() {
+            super::ExecProcessOutcome::Unknown
+        } else {
+            super::ExecProcessOutcome::Exited
+        };
+        let containment_status = if !drain_completed
+            || error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("cleanup unconfirmed:"))
+        {
+            super::ExecContainmentStatus::Unconfirmed
+        } else {
+            super::ExecContainmentStatus::ConfirmedClean
+        };
 
         // The text views are filled after redaction (`run_fed`).
         ExecOutcome {
@@ -6748,6 +7799,10 @@ mod win_console {
             truncated: out_trunc || err_trunc,
             duration_ms: 0,
             error,
+            process_outcome,
+            containment_status,
+            output_drain_status,
+            ..Default::default()
         }
     }
 

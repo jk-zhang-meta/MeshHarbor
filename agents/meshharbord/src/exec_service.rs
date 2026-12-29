@@ -64,10 +64,17 @@ pub fn disabled_by(value: Option<&str>) -> bool {
 }
 
 /// A Mongo ObjectId in hex: every id this module puts in a URL path or
-/// compares (request, device, org). Strict, so a ring cannot smuggle a path
-/// into the claim URL.
+/// compares (device, org, grant, invite). Strict, so a ring cannot smuggle a
+/// path into the claim URL.
 pub fn valid_object_id(s: &str) -> bool {
     s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// An execution attempt identifier allowed on the doorbell & claim URLs:
+/// accepts either a legacy 24-hex ObjectId or a canonical 36-char UUID
+/// (`attempt_id`), strictly rejecting path separators or control characters.
+pub fn valid_exec_attempt_id(s: &str) -> bool {
+    valid_object_id(s) || (s.len() == 36 && uuid::Uuid::parse_str(s).is_ok())
 }
 
 /// The server origin the service may talk to, normalised (no trailing `/`).
@@ -700,7 +707,7 @@ pub fn spawn_health_watch() {
 /// the service's [`ExecServiceJournal`] enforces strict idempotency per
 /// `request_id` so a retry never duplicates or orphans execution.
 pub async fn ring(request_id: &str) -> Result<(), String> {
-    if !valid_object_id(request_id) {
+    if !valid_exec_attempt_id(request_id) {
         return Err("a malformed request id".into());
     }
     #[cfg(windows)]
@@ -796,7 +803,10 @@ where
 // ────────────────────────────────────────────────────────────────────────────
 
 const MAX_JOURNAL_ENTRIES: usize = 256;
-const JOURNAL_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// Seven-day tombstone retention window for unified `attempt_id` dedup.
+pub const JOURNAL_TOMBSTONE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+/// Maximum redelivery age (`24h`) accepted before returning `RequestExpired`.
+pub const JOURNAL_MAX_REDELIVERY_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
 const JOURNAL_MAX_POST_ATTEMPTS: u32 = 12;
 
 fn journal_now_ms() -> u64 {
@@ -813,8 +823,13 @@ pub enum JournalEntryState {
     Claimed,
     Running,
     CompletedPendingPost,
+    /// Recovered after crash/restart while an attempt was in flight: explicit
+    /// `unknown` outcome (NEVER a synthetic restart error!).
+    UnknownPendingPost,
     Posted,
     PermanentlyFailed,
+    /// Cancelled before start via tombstone; refuses to spawn.
+    CancelledTombstone,
 }
 
 /// Serializable snapshot of [`crate::exec::ExecOutcome`] stored in the journal
@@ -828,6 +843,16 @@ pub struct PersistedExecOutcome {
     pub truncated: bool,
     pub duration_ms: u64,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_outcome: Option<meshharbor_remote_control::models::ExecProcessOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_status: Option<meshharbor_remote_control::models::ExecContainmentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_drain_status: Option<meshharbor_remote_control::models::ExecOutputDrainStatus>,
+    #[serde(default)]
+    pub truncated_stdout_bytes: u64,
+    #[serde(default)]
+    pub truncated_stderr_bytes: u64,
 }
 
 impl From<&crate::exec::ExecOutcome> for PersistedExecOutcome {
@@ -839,6 +864,11 @@ impl From<&crate::exec::ExecOutcome> for PersistedExecOutcome {
             truncated: o.truncated,
             duration_ms: o.duration_ms,
             error: o.error.clone(),
+            process_outcome: Some(o.process_outcome),
+            containment_status: Some(o.containment_status),
+            output_drain_status: Some(o.output_drain_status),
+            truncated_stdout_bytes: o.truncated_stdout_bytes,
+            truncated_stderr_bytes: o.truncated_stderr_bytes,
         }
     }
 }
@@ -854,15 +884,25 @@ impl PersistedExecOutcome {
             truncated: self.truncated,
             duration_ms: self.duration_ms,
             error: self.error.clone(),
+            process_outcome: self.process_outcome.unwrap_or_default(),
+            containment_status: self.containment_status.unwrap_or_default(),
+            output_drain_status: self.output_drain_status.unwrap_or_default(),
+            truncated_stdout_bytes: self.truncated_stdout_bytes,
+            truncated_stderr_bytes: self.truncated_stderr_bytes,
+            ..Default::default()
         }
     }
 }
 
-/// One persisted journal entry for a `request_id`.
+/// One persisted journal entry keyed by unified `attempt_id` (`request_id`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub request_id: String,
     pub state: JournalEntryState,
+    #[serde(default)]
+    pub issued_at_unix_ms: u64,
+    #[serde(default)]
+    pub expires_at_unix_ms: u64,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default)]
@@ -875,23 +915,43 @@ pub struct JournalEntry {
     pub next_retry_at_ms: u64,
 }
 
-/// Idempotency decision returned by [`ExecServiceJournal::begin_request`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedJournalState {
+    #[serde(default)]
+    dedup_evicted_cutoff_unix_ms: u64,
+    #[serde(default)]
+    entries: Vec<JournalEntry>,
+}
+
+/// Idempotency decision returned by [`ExecServiceJournal::begin_attempt`] /
+/// [`ExecServiceJournal::begin_request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalBeginDecision {
-    /// Fresh `request_id`, atomically recorded as `Claimed`. Proceed to claim
+    /// Fresh `attempt_id`, durably persisted as `Claimed`. Proceed to claim
     /// and run the command.
     Proceed,
-    /// Duplicate ring for a command already claimed or running. Do NOT spawn a
+    /// Duplicate ring for an attempt already claimed or running. Do NOT spawn a
     /// second copy.
     AlreadyInFlight,
-    /// Command already finished locally and its outcome is waiting to be posted
-    /// to the server — replay the persisted outcome without re-running.
+    /// Attempt already finished locally (or recovered as explicit `unknown`)
+    /// and its outcome is waiting to be posted — replay without re-running.
     ReplayPendingPost {
         outcome: PersistedExecOutcome,
         ran_as: Option<String>,
     },
-    /// Command already finished and was posted (or definitively rejected).
+    /// Attempt already finished and was posted (or definitively rejected).
     AlreadyFinished,
+    /// Attempt carries a cancel tombstone; refuse to spawn (`cancelled_before_start`).
+    CancelledBeforeStart,
+    /// Redelivery exceeds `24h`, is past `expires_at_unix_ms`, or has
+    /// `issued_at_unix_ms <= dedup_evicted_cutoff_unix_ms`.
+    RequestExpired {
+        cutoff_unix_ms: u64,
+        reason: meshharbor_node_core::session::ExpiryReason,
+    },
+    /// Fail-closed: durable journal persistence failed BEFORE spawning! Caller
+    /// MUST NOT spawn the child process.
+    PersistenceFailed(String),
 }
 
 /// Bounded exponential backoff (1s -> 2s -> 4s -> 8s -> 15s -> 30s) for
@@ -907,115 +967,264 @@ pub fn journal_retry_backoff_ms(attempt: u32) -> u64 {
     }
 }
 
-/// Crash-safe, idempotent execution journal for the Windows SYSTEM exec
-/// service. Prevents duplicate spawns on retried rings and guarantees completed
-/// outcomes are retried across transient server/network failures or restarts.
+struct JournalInner {
+    dedup_evicted_cutoff_unix_ms: u64,
+    entries: std::collections::HashMap<String, JournalEntry>,
+}
+
+/// Crash-safe, fail-closed, idempotent execution journal for the Windows SYSTEM
+/// exec service. Enforces:
+/// 1. Fail-closed atomic persistence (`write + fsync + rename`) BEFORE spawn;
+/// 2. Explicit `unknown` recovery on restart (NEVER synthetic restart error!);
+/// 3. Unified `attempt_id` dedup with `7d` tombstone retention and atomic
+///    persisted `dedup_evicted_cutoff_unix_ms` rejecting `> 24h` or `<= cutoff`
+///    with standardized `RequestExpired`.
 pub struct ExecServiceJournal {
     path: Option<std::path::PathBuf>,
-    entries: std::sync::Mutex<std::collections::HashMap<String, JournalEntry>>,
+    max_entries: usize,
+    inner: std::sync::Mutex<JournalInner>,
 }
 
 impl ExecServiceJournal {
-    /// Open or create a journal backed by `path` (or purely in-memory if
-    /// `None`). Any entry left in `Claimed` or `Running` from a previous
-    /// crashed service process is transitioned to `CompletedPendingPost` with
-    /// an explicit restart error outcome so callers are never orphaned.
+    /// Open or create a journal backed by `path` (or purely in-memory if `None`).
     pub fn open(path: Option<std::path::PathBuf>) -> Self {
+        Self::open_with_max_entries(path, MAX_JOURNAL_ENTRIES)
+    }
+
+    /// Open with an explicit entry cap (useful for deterministic FIFO eviction tests).
+    pub fn open_with_max_entries(path: Option<std::path::PathBuf>, max_entries: usize) -> Self {
         let now = journal_now_ms();
+        let mut cutoff = 0u64;
         let mut entries = std::collections::HashMap::new();
         let mut dirty = false;
 
         if let Some(ref p) = path
             && let Ok(raw) = std::fs::read_to_string(p)
-            && let Ok(list) = serde_json::from_str::<Vec<JournalEntry>>(&raw)
         {
-            for mut entry in list {
-                if now.saturating_sub(entry.updated_at_ms) > JOURNAL_TTL_MS {
-                    dirty = true;
-                    continue;
+            let loaded_list = if let Ok(envelope) =
+                serde_json::from_str::<PersistedJournalState>(&raw)
+            {
+                cutoff = envelope.dedup_evicted_cutoff_unix_ms;
+                Some(envelope.entries)
+            } else if let Ok(legacy_list) = serde_json::from_str::<Vec<JournalEntry>>(&raw) {
+                Some(legacy_list)
+            } else {
+                None
+            };
+
+            if let Some(list) = loaded_list {
+                for mut entry in list {
+                    let issued = if entry.issued_at_unix_ms == 0 {
+                        entry.created_at_ms
+                    } else {
+                        entry.issued_at_unix_ms
+                    };
+                    entry.issued_at_unix_ms = issued;
+                    if now.saturating_sub(entry.updated_at_ms) > JOURNAL_TOMBSTONE_TTL_MS
+                        && matches!(
+                            entry.state,
+                            JournalEntryState::Posted
+                                | JournalEntryState::PermanentlyFailed
+                                | JournalEntryState::CancelledTombstone
+                        )
+                    {
+                        cutoff = cutoff.max(issued);
+                        dirty = true;
+                        continue;
+                    }
+                    if matches!(
+                        entry.state,
+                        JournalEntryState::Claimed | JournalEntryState::Running
+                    ) {
+                        // Interrupted attempts recover as EXPLICIT `unknown` —
+                        // NEVER a synthetic restart error string!
+                        entry.state = JournalEntryState::UnknownPendingPost;
+                        entry.updated_at_ms = now;
+                        entry.next_retry_at_ms = now;
+                        entry.outcome = Some(PersistedExecOutcome {
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            truncated: false,
+                            duration_ms: 0,
+                            error: None,
+                            process_outcome: Some(
+                                meshharbor_remote_control::models::ExecProcessOutcome::Unknown,
+                            ),
+                            containment_status: Some(
+                                meshharbor_remote_control::models::ExecContainmentStatus::Unconfirmed,
+                            ),
+                            output_drain_status: Some(
+                                meshharbor_remote_control::models::ExecOutputDrainStatus::Pending,
+                            ),
+                            truncated_stdout_bytes: 0,
+                            truncated_stderr_bytes: 0,
+                        });
+                        dirty = true;
+                    }
+                    entries.insert(entry.request_id.clone(), entry);
                 }
-                if matches!(
-                    entry.state,
-                    JournalEntryState::Claimed | JournalEntryState::Running
-                ) {
-                    entry.state = JournalEntryState::CompletedPendingPost;
-                    entry.updated_at_ms = now;
-                    entry.next_retry_at_ms = now;
-                    entry.outcome = Some(PersistedExecOutcome {
-                        error: Some(
-                            "the SYSTEM service restarted while this command was in flight".into(),
-                        ),
-                        ..Default::default()
-                    });
-                    dirty = true;
-                }
-                entries.insert(entry.request_id.clone(), entry);
             }
         }
 
         let journal = Self {
             path,
-            entries: std::sync::Mutex::new(entries),
+            max_entries: max_entries.max(1),
+            inner: std::sync::Mutex::new(JournalInner {
+                dedup_evicted_cutoff_unix_ms: cutoff,
+                entries,
+            }),
         };
         if dirty {
-            let g = journal.entries.lock().unwrap_or_else(|e| e.into_inner());
-            journal.persist_locked(&g);
+            let g = journal.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = journal.persist_locked(&g) {
+                tracing::error!(%e, "exec-service journal recovery persist failed");
+            }
         }
         journal
     }
 
-    fn persist_locked(&self, map: &std::collections::HashMap<String, JournalEntry>) {
-        let Some(ref path) = self.path else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let rows: Vec<&JournalEntry> = map.values().collect();
-        let Ok(bytes) = serde_json::to_vec_pretty(&rows) else {
-            return;
-        };
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+    pub fn evicted_cutoff_unix_ms(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dedup_evicted_cutoff_unix_ms
     }
 
-    fn prune_locked(map: &mut std::collections::HashMap<String, JournalEntry>, now_ms: u64) {
-        map.retain(|_, e| {
-            !matches!(
-                e.state,
-                JournalEntryState::Posted | JournalEntryState::PermanentlyFailed
-            ) || now_ms.saturating_sub(e.updated_at_ms) <= JOURNAL_TTL_MS
-        });
-        while map.len() > MAX_JOURNAL_ENTRIES {
-            let victim = map
+    fn persist_locked(&self, state: &JournalInner) -> Result<(), String> {
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create exec journal dir failed: {e}"))?;
+        }
+        let envelope = PersistedJournalState {
+            dedup_evicted_cutoff_unix_ms: state.dedup_evicted_cutoff_unix_ms,
+            entries: state.entries.values().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&envelope)
+            .map_err(|e| format!("serialize exec journal failed: {e}"))?;
+        let tmp = path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            journal_now_ms()
+        ));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)
+                .map_err(|e| format!("create exec journal tmp failed: {e}"))?;
+            file.write_all(&bytes)
+                .map_err(|e| format!("write exec journal tmp failed: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("fsync exec journal tmp failed: {e}"))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("rename exec journal failed: {e}")
+        })?;
+        Ok(())
+    }
+
+    fn prune_locked(
+        state: &mut JournalInner,
+        max_entries: usize,
+        now_ms: u64,
+        protected_id: Option<&str>,
+    ) {
+        let expired: Vec<String> = state
+            .entries
+            .values()
+            .filter(|e| {
+                protected_id != Some(e.request_id.as_str())
+                    && matches!(
+                        e.state,
+                        JournalEntryState::Posted
+                            | JournalEntryState::PermanentlyFailed
+                            | JournalEntryState::CancelledTombstone
+                    )
+                    && now_ms.saturating_sub(e.updated_at_ms) > JOURNAL_TOMBSTONE_TTL_MS
+            })
+            .map(|e| e.request_id.clone())
+            .collect();
+        for id in expired {
+            if let Some(evicted) = state.entries.remove(&id) {
+                state.dedup_evicted_cutoff_unix_ms = state
+                    .dedup_evicted_cutoff_unix_ms
+                    .max(evicted.issued_at_unix_ms);
+            }
+        }
+        while state.entries.len() > max_entries {
+            let victim = state
+                .entries
                 .values()
                 .filter(|e| {
-                    matches!(
-                        e.state,
-                        JournalEntryState::Posted | JournalEntryState::PermanentlyFailed
-                    )
+                    protected_id != Some(e.request_id.as_str())
+                        && matches!(
+                            e.state,
+                            JournalEntryState::Posted
+                                | JournalEntryState::PermanentlyFailed
+                                | JournalEntryState::CancelledTombstone
+                        )
                 })
-                .min_by_key(|e| e.updated_at_ms)
+                .min_by_key(|e| (e.updated_at_ms, e.issued_at_unix_ms))
                 .map(|e| e.request_id.clone());
             let Some(id) = victim else {
                 break;
             };
-            map.remove(&id);
+            if let Some(evicted) = state.entries.remove(&id) {
+                state.dedup_evicted_cutoff_unix_ms = state
+                    .dedup_evicted_cutoff_unix_ms
+                    .max(evicted.issued_at_unix_ms);
+            }
         }
     }
 
-    /// Check idempotency for `request_id` and atomically claim a fresh slot.
-    pub fn begin_request(&self, request_id: &str) -> JournalBeginDecision {
-        let now = journal_now_ms();
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(request_id) {
+    /// Check idempotency, redelivery window, and inclusive evicted cutoff for
+    /// `attempt_id`, then durably persist `Claimed` BEFORE claiming/spawning
+    /// (fail-closed on any persistence error!).
+    pub fn begin_attempt(
+        &self,
+        attempt_id: &str,
+        issued_at_unix_ms: u64,
+        expires_at_unix_ms: u64,
+        now_ms: u64,
+    ) -> JournalBeginDecision {
+        use meshharbor_node_core::session::{ExpiryReason, MAX_CLOCK_SKEW_MS};
+
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if issued_at_unix_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+            return JournalBeginDecision::RequestExpired {
+                cutoff_unix_ms: state.dedup_evicted_cutoff_unix_ms,
+                reason: ExpiryReason::ClockSkewExceeded,
+            };
+        }
+        if expires_at_unix_ms < issued_at_unix_ms {
+            return JournalBeginDecision::RequestExpired {
+                cutoff_unix_ms: state.dedup_evicted_cutoff_unix_ms,
+                reason: ExpiryReason::TtlExceeded,
+            };
+        }
+        if expires_at_unix_ms < now_ms
+            || now_ms.saturating_sub(issued_at_unix_ms) > JOURNAL_MAX_REDELIVERY_AGE_MS
+        {
+            return JournalBeginDecision::RequestExpired {
+                cutoff_unix_ms: state.dedup_evicted_cutoff_unix_ms,
+                reason: ExpiryReason::PastExpiresAt,
+            };
+        }
+        if issued_at_unix_ms <= state.dedup_evicted_cutoff_unix_ms {
+            return JournalBeginDecision::RequestExpired {
+                cutoff_unix_ms: state.dedup_evicted_cutoff_unix_ms,
+                reason: ExpiryReason::AtOrBeforeEvictedCutoff,
+            };
+        }
+        if let Some(existing) = state.entries.get(attempt_id) {
             return match existing.state {
                 JournalEntryState::Claimed | JournalEntryState::Running => {
                     JournalBeginDecision::AlreadyInFlight
                 }
-                JournalEntryState::CompletedPendingPost => {
+                JournalEntryState::CompletedPendingPost | JournalEntryState::UnknownPendingPost => {
                     JournalBeginDecision::ReplayPendingPost {
                         outcome: existing.outcome.clone().unwrap_or_default(),
                         ran_as: existing.ran_as.clone(),
@@ -1024,49 +1233,127 @@ impl ExecServiceJournal {
                 JournalEntryState::Posted | JournalEntryState::PermanentlyFailed => {
                     JournalBeginDecision::AlreadyFinished
                 }
+                JournalEntryState::CancelledTombstone => {
+                    JournalBeginDecision::CancelledBeforeStart
+                }
             };
         }
-        map.insert(
-            request_id.to_string(),
+
+        let prev_cutoff = state.dedup_evicted_cutoff_unix_ms;
+        let prev_entries = state.entries.clone();
+
+        state.entries.insert(
+            attempt_id.to_string(),
             JournalEntry {
-                request_id: request_id.to_string(),
+                request_id: attempt_id.to_string(),
                 state: JournalEntryState::Claimed,
-                created_at_ms: now,
-                updated_at_ms: now,
+                issued_at_unix_ms,
+                expires_at_unix_ms,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
                 ran_as: None,
                 outcome: None,
                 post_attempts: 0,
                 next_retry_at_ms: 0,
             },
         );
-        Self::prune_locked(&mut map, now);
-        self.persist_locked(&map);
+        Self::prune_locked(&mut state, self.max_entries, now_ms, Some(attempt_id));
+        if let Err(err) = self.persist_locked(&state) {
+            // Fail-closed rollback: never leave unpersisted state in memory.
+            state.dedup_evicted_cutoff_unix_ms = prev_cutoff;
+            state.entries = prev_entries;
+            return JournalBeginDecision::PersistenceFailed(err);
+        }
         JournalBeginDecision::Proceed
     }
 
+    /// Convenience wrapper for legacy doorbell calls that supply only `request_id`.
+    pub fn begin_request(&self, request_id: &str) -> JournalBeginDecision {
+        let now = journal_now_ms();
+        self.begin_attempt(
+            request_id,
+            now,
+            now.saturating_add(JOURNAL_MAX_REDELIVERY_AGE_MS),
+            now,
+        )
+    }
+
+    /// Persist a cancel tombstone for `attempt_id` so delayed claims refuse to spawn.
+    pub fn record_cancel_tombstone(
+        &self,
+        attempt_id: &str,
+        issued_at_unix_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cutoff = state.dedup_evicted_cutoff_unix_ms;
+        let prev_entries = state.entries.clone();
+
+        if let Some(existing) = state.entries.get_mut(attempt_id) {
+            if matches!(existing.state, JournalEntryState::Claimed) {
+                existing.state = JournalEntryState::CancelledTombstone;
+                existing.updated_at_ms = now_ms;
+            }
+        } else {
+            state.entries.insert(
+                attempt_id.to_string(),
+                JournalEntry {
+                    request_id: attempt_id.to_string(),
+                    state: JournalEntryState::CancelledTombstone,
+                    issued_at_unix_ms,
+                    expires_at_unix_ms: issued_at_unix_ms
+                        .saturating_add(JOURNAL_TOMBSTONE_TTL_MS),
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                    ran_as: None,
+                    outcome: None,
+                    post_attempts: 0,
+                    next_retry_at_ms: 0,
+                },
+            );
+        }
+        Self::prune_locked(&mut state, self.max_entries, now_ms, Some(attempt_id));
+        if let Err(err) = self.persist_locked(&state) {
+            state.dedup_evicted_cutoff_unix_ms = prev_cutoff;
+            state.entries = prev_entries;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Roll back a `Claimed` slot when the server refused the claim before any
-    /// command ever ran (e.g., transient server error before execution started).
+    /// command ever ran.
     pub fn abort_unclaimed(&self, request_id: &str) {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if map
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .entries
             .get(request_id)
             .is_some_and(|e| e.state == JournalEntryState::Claimed)
         {
-            map.remove(request_id);
-            self.persist_locked(&map);
+            state.entries.remove(request_id);
+            let _ = self.persist_locked(&state);
         }
     }
 
     /// Transition `Claimed` -> `Running` right before spawning the child.
-    pub fn mark_running(&self, request_id: &str, ran_as: &str) {
+    /// Fail-closed: returns `Err` if durable journal persistence fails so the
+    /// caller refuses to spawn!
+    pub fn mark_running(&self, request_id: &str, ran_as: &str) -> Result<(), String> {
         let now = journal_now_ms();
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get_mut(request_id) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_entries = state.entries.clone();
+        if let Some(entry) = state.entries.get_mut(request_id) {
             entry.state = JournalEntryState::Running;
             entry.ran_as = Some(ran_as.to_string());
             entry.updated_at_ms = now;
-            self.persist_locked(&map);
+        } else {
+            return Err(format!("attempt {request_id:?} missing from journal"));
         }
+        if let Err(err) = self.persist_locked(&state) {
+            state.entries = prev_entries;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Persist the finished outcome as `CompletedPendingPost` BEFORE attempting
@@ -1078,12 +1365,15 @@ impl ExecServiceJournal {
         ran_as: Option<&str>,
     ) {
         let now = journal_now_ms();
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state
+            .entries
             .entry(request_id.to_string())
             .or_insert_with(|| JournalEntry {
                 request_id: request_id.to_string(),
                 state: JournalEntryState::CompletedPendingPost,
+                issued_at_unix_ms: now,
+                expires_at_unix_ms: now.saturating_add(JOURNAL_MAX_REDELIVERY_AGE_MS),
                 created_at_ms: now,
                 updated_at_ms: now,
                 ran_as: None,
@@ -1098,64 +1388,74 @@ impl ExecServiceJournal {
         }
         entry.updated_at_ms = now;
         entry.next_retry_at_ms = now;
-        self.persist_locked(&map);
+        if let Err(e) = self.persist_locked(&state) {
+            tracing::error!(%request_id, %e, "exec-service journal record_completed persist failed");
+        }
     }
 
     /// Record a transient result-post failure and compute the next exponential
     /// retry timestamp (or mark `PermanentlyFailed` after max attempts).
     pub fn record_post_retry(&self, request_id: &str, now_ms: u64) -> Option<u64> {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get_mut(request_id)?;
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state.entries.get_mut(request_id)?;
         entry.post_attempts = entry.post_attempts.saturating_add(1);
         entry.updated_at_ms = now_ms;
         if entry.post_attempts >= JOURNAL_MAX_POST_ATTEMPTS {
             entry.state = JournalEntryState::PermanentlyFailed;
-            self.persist_locked(&map);
+            let _ = self.persist_locked(&state);
             return None;
         }
         let backoff = journal_retry_backoff_ms(entry.post_attempts.saturating_sub(1));
         entry.next_retry_at_ms = now_ms.saturating_add(backoff);
-        self.persist_locked(&map);
+        let _ = self.persist_locked(&state);
         Some(backoff)
     }
 
     /// Mark an entry as durably posted to the server (`2xx`).
     pub fn mark_posted(&self, request_id: &str) {
         let now = journal_now_ms();
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get_mut(request_id) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.entries.get_mut(request_id) {
             entry.state = JournalEntryState::Posted;
             entry.updated_at_ms = now;
-            self.persist_locked(&map);
+            let _ = self.persist_locked(&state);
         }
     }
 
     /// Mark an entry as permanently failed (e.g., server returned `4xx`).
     pub fn mark_permanently_failed(&self, request_id: &str) {
         let now = journal_now_ms();
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get_mut(request_id) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.entries.get_mut(request_id) {
             entry.state = JournalEntryState::PermanentlyFailed;
             entry.updated_at_ms = now;
-            self.persist_locked(&map);
+            let _ = self.persist_locked(&state);
         }
     }
 
-    /// Return all `CompletedPendingPost` entries whose retry backoff has elapsed.
+    /// Return all `CompletedPendingPost` and recovered `UnknownPendingPost`
+    /// entries whose retry backoff has elapsed.
     pub fn due_pending_posts(&self, now_ms: u64) -> Vec<JournalEntry> {
-        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.values()
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .entries
+            .values()
             .filter(|e| {
-                e.state == JournalEntryState::CompletedPendingPost && now_ms >= e.next_retry_at_ms
+                matches!(
+                    e.state,
+                    JournalEntryState::CompletedPendingPost
+                        | JournalEntryState::UnknownPendingPost
+                ) && now_ms >= e.next_retry_at_ms
             })
             .cloned()
             .collect()
     }
 
     pub fn get(&self, request_id: &str) -> Option<JournalEntry> {
-        self.entries
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .get(request_id)
             .cloned()
     }
@@ -1192,7 +1492,7 @@ pub async fn ring_ssh(grant_id: &str) -> Result<(), String> {
 
 /// Ask the service to kill `request_id`. `true` = it was running there.
 pub async fn cancel(request_id: &str) -> bool {
-    if !valid_object_id(request_id) {
+    if !valid_exec_attempt_id(request_id) {
         return false;
     }
     #[cfg(windows)]
@@ -1290,8 +1590,18 @@ pub fn ensure_host_key() -> Result<String, String> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Claimed {
     pub request_id: String,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
     pub shell: String,
     pub command: String,
+    #[serde(default)]
+    pub argv_program: Option<String>,
+    #[serde(default)]
+    pub argv_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub env_bindings: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    pub secret_values: Vec<String>,
     pub timeout_ms: u64,
     pub max_output_bytes: u64,
     #[serde(default)]
@@ -1315,6 +1625,16 @@ pub struct Posted<'a> {
     /// The identity it ran as; absent when it never ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ran_as: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_outcome: Option<meshharbor_remote_control::models::ExecProcessOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub containment_status: Option<meshharbor_remote_control::models::ExecContainmentStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_drain_status: Option<meshharbor_remote_control::models::ExecOutputDrainStatus>,
+    #[serde(skip_serializing_if = "meshharbor_remote_control::models::is_zero_u64")]
+    pub truncated_stdout_bytes: u64,
+    #[serde(skip_serializing_if = "meshharbor_remote_control::models::is_zero_u64")]
+    pub truncated_stderr_bytes: u64,
 }
 
 /// The identity a claim's `run_as` names, and since FR-97 P5a an
@@ -1370,7 +1690,7 @@ mod svc {
     use super::{
         Anchor, Claimed, DoorbellReply, DoorbellRequest, ExecServiceJournal, JournalBeginDecision,
         Posted, RingLimiter, journal_now_ms, load_anchor, renewal_due, run_as_of, token_expiry,
-        valid_object_id,
+        valid_exec_attempt_id, valid_object_id,
     };
 
     /// Connections handled at once; the accept loop waits beyond it.
@@ -1420,8 +1740,15 @@ mod svc {
             DoorbellRequest::Health => health(),
             DoorbellRequest::Ring { request_id } => ring(request_id, limiter).await,
             DoorbellRequest::Cancel { request_id } => {
-                let found =
-                    valid_object_id(&request_id) && crate::exec::shared().cancel(&request_id).await;
+                let valid = valid_exec_attempt_id(&request_id);
+                if valid {
+                    let _ = shared_journal().record_cancel_tombstone(
+                        &request_id,
+                        journal_now_ms(),
+                        journal_now_ms(),
+                    );
+                }
+                let found = valid && crate::exec::shared().cancel(&request_id).await;
                 info!(%request_id, found, "exec-service: cancel");
                 DoorbellReply::Cancelled { found }
             }
@@ -1575,7 +1902,7 @@ mod svc {
     }
 
     async fn ring(request_id: String, limiter: Arc<Mutex<RingLimiter>>) -> DoorbellReply {
-        if !valid_object_id(&request_id) {
+        if !valid_exec_attempt_id(&request_id) {
             return DoorbellReply::Refused {
                 error: "a malformed request id".into(),
             };
@@ -1643,6 +1970,36 @@ mod svc {
                     claimed: true,
                     error: None,
                 };
+            }
+            JournalBeginDecision::CancelledBeforeStart => {
+                info!(
+                    %request_id,
+                    "exec-service: cancel tombstone prevented spawn (cancelled_before_start)"
+                );
+                return refused("attempt cancelled before start");
+            }
+            JournalBeginDecision::RequestExpired {
+                cutoff_unix_ms,
+                reason,
+            } => {
+                warn!(
+                    %request_id,
+                    cutoff_unix_ms,
+                    ?reason,
+                    "exec-service: ring rejected (RequestExpired)"
+                );
+                return refused(format!(
+                    "RequestExpired (cutoff_unix_ms={cutoff_unix_ms}, reason={reason:?})"
+                ));
+            }
+            JournalBeginDecision::PersistenceFailed(err) => {
+                // Fail-closed: NEVER spawn when journal write fails!
+                error!(
+                    %request_id,
+                    %err,
+                    "exec-service: fail-closed refusal — journal persistence failed before spawn"
+                );
+                return refused(format!("journal persistence failed: {err}"));
             }
         }
         let claimed = match claim(&anchor, &request_id).await {
@@ -1756,11 +2113,28 @@ mod svc {
         // Masked out of whatever the command prints, as the agent token is.
         crate::exec::register_secret(&anchor.service_token);
         let request_id = claimed.request_id.clone();
-        journal.mark_running(&request_id, ran_as);
+        if let Err(err) = journal.mark_running(&request_id, ran_as) {
+            // Fail-closed: NEVER spawn if journal transition fails to persist!
+            error!(
+                %request_id,
+                %err,
+                "exec-service: fail-closed refusal — mark_running persistence failed before spawn"
+            );
+            let fail_out = failed(&format!("journal persistence failed: {err}"));
+            post_result(&anchor, &request_id, &fail_out, None).await;
+            return;
+        }
+        let argv = claimed
+            .argv_program
+            .map(|prog| (prog, claimed.argv_args.unwrap_or_default()));
         let req = crate::exec::ExecRequest {
             request_id: claimed.request_id,
+            attempt_id: claimed.attempt_id,
             shell: claimed.shell,
             command: claimed.command,
+            argv,
+            env: claimed.env_bindings.unwrap_or_default(),
+            secret_values: claimed.secret_values,
             timeout_ms: claimed.timeout_ms,
             max_output_bytes: claimed.max_output_bytes,
             cwd: claimed.cwd,
@@ -1768,6 +2142,7 @@ mod svc {
             run_as,
             // Fleet RPC: where it always started (FR-97 P5b is SSH's).
             start_in_home: false,
+            ..Default::default()
         };
         let outcome = crate::exec::shared()
             .run(req, &crate::exec::redactor())
@@ -1796,6 +2171,11 @@ mod svc {
             duration_ms: outcome.duration_ms,
             error: outcome.error.as_deref(),
             ran_as,
+            process_outcome: Some(outcome.process_outcome),
+            containment_status: Some(outcome.containment_status),
+            output_drain_status: Some(outcome.output_drain_status),
+            truncated_stdout_bytes: outcome.truncated_stdout_bytes,
+            truncated_stderr_bytes: outcome.truncated_stderr_bytes,
         };
         let client = match client(POST_TIMEOUT) {
             Ok(c) => c,
@@ -3098,7 +3478,7 @@ mod tests {
             journal.begin_request(req_a),
             JournalBeginDecision::AlreadyInFlight
         );
-        journal.mark_running(req_a, "system");
+        journal.mark_running(req_a, "system").unwrap();
         assert_eq!(
             journal.begin_request(req_a),
             JournalBeginDecision::AlreadyInFlight
@@ -3124,11 +3504,12 @@ mod tests {
         // Start a second command and simulate a service crash while it is Running.
         let req_b = "6ace07367d06cf41e19e54b2";
         assert_eq!(journal.begin_request(req_b), JournalBeginDecision::Proceed);
-        journal.mark_running(req_b, "system");
+        journal.mark_running(req_b, "system").unwrap();
         drop(journal);
 
-        // Reloading after crash preserves req_a's completed outcome AND converts
-        // req_b's orphaned Running entry into a CompletedPendingPost restart error!
+        // Reloading after crash preserves req_a's completed outcome AND recovers
+        // req_b's interrupted Running entry as EXPLICIT `unknown` (NEVER synthetic
+        // restart error!).
         let reloaded = ExecServiceJournal::open(Some(path));
         let entry_a = reloaded.get(req_a).expect("req_a persisted");
         assert_eq!(entry_a.state, JournalEntryState::CompletedPendingPost);
@@ -3138,15 +3519,26 @@ mod tests {
         );
 
         let entry_b = reloaded.get(req_b).expect("req_b recovered");
-        assert_eq!(entry_b.state, JournalEntryState::CompletedPendingPost);
+        assert_eq!(entry_b.state, JournalEntryState::UnknownPendingPost);
+        let outcome_b = entry_b.outcome.as_ref().expect("unknown outcome present");
+        assert_eq!(
+            outcome_b.process_outcome,
+            Some(meshharbor_remote_control::models::ExecProcessOutcome::Unknown)
+        );
+        assert_eq!(
+            outcome_b.containment_status,
+            Some(meshharbor_remote_control::models::ExecContainmentStatus::Unconfirmed)
+        );
+        assert_eq!(
+            outcome_b.error, None,
+            "interrupted entry must recover as explicit unknown, never synthetic error: {entry_b:?}"
+        );
         assert!(
-            entry_b
-                .outcome
-                .as_ref()
-                .and_then(|o| o.error.as_deref())
-                .unwrap_or_default()
-                .contains("restarted"),
-            "orphaned Running entry must emit restart error outcome: {entry_b:?}"
+            reloaded
+                .due_pending_posts(journal_now_ms())
+                .iter()
+                .any(|e| e.request_id == req_b),
+            "UnknownPendingPost must remain queued for replay to Control Plane"
         );
 
         // Marking req_a posted suppresses all future re-runs permanently.
@@ -3154,6 +3546,86 @@ mod tests {
         assert_eq!(
             reloaded.begin_request(req_a),
             JournalBeginDecision::AlreadyFinished
+        );
+    }
+
+    #[test]
+    fn journal_fail_closed_on_persistence_error_and_enforces_attempt_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        // Create a regular file at `blocker`, then point journal at `blocker/journal.json`
+        // so creating parent directory / writing MUST fail!
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not-a-directory").unwrap();
+        let unwritable_path = blocker.join("exec-journal.json");
+
+        let fail_journal = ExecServiceJournal::open(Some(unwritable_path));
+        let attempt_uuid = uuid::Uuid::new_v4().to_string();
+        assert!(valid_exec_attempt_id(&attempt_uuid));
+        let decision = fail_journal.begin_request(&attempt_uuid);
+        assert!(
+            matches!(decision, JournalBeginDecision::PersistenceFailed(_)),
+            "unwritable journal path must fail closed before spawn, got {decision:?}"
+        );
+        assert!(
+            fail_journal.get(&attempt_uuid).is_none(),
+            "failed persist must roll back in-memory state cleanly"
+        );
+
+        // Cutoff eviction + 24h redelivery check + cancel tombstone persistence.
+        let path = dir.path().join("cutoff-journal.json");
+        let journal = ExecServiceJournal::open_with_max_entries(Some(path.clone()), 2);
+        let base = journal_now_ms().saturating_sub(60_000);
+        let att_a = uuid::Uuid::new_v4().to_string();
+        let att_b = uuid::Uuid::new_v4().to_string();
+        let att_c = uuid::Uuid::new_v4().to_string();
+
+        assert_eq!(
+            journal.begin_attempt(&att_a, base + 1_000, base + 60_000, base + 1_500),
+            JournalBeginDecision::Proceed
+        );
+        journal.mark_posted(&att_a);
+        assert_eq!(
+            journal.begin_attempt(&att_b, base + 2_000, base + 60_000, base + 2_500),
+            JournalBeginDecision::Proceed
+        );
+        journal.mark_posted(&att_b);
+        // Third attempt evicts `att_a` (issued_at = base + 1_000) and persists cutoff!
+        assert_eq!(
+            journal.begin_attempt(&att_c, base + 3_000, base + 60_000, base + 3_500),
+            JournalBeginDecision::Proceed
+        );
+        assert_eq!(journal.evicted_cutoff_unix_ms(), base + 1_000);
+        drop(journal);
+
+        let reopened = ExecServiceJournal::open_with_max_entries(Some(path), 2);
+        assert_eq!(reopened.evicted_cutoff_unix_ms(), base + 1_000);
+        assert!(matches!(
+            reopened.begin_attempt(&att_a, base + 1_000, base + 60_000, base + 4_000),
+            JournalBeginDecision::RequestExpired {
+                cutoff_unix_ms,
+                reason: meshharbor_node_core::session::ExpiryReason::AtOrBeforeEvictedCutoff,
+            } if cutoff_unix_ms == base + 1_000
+        ));
+
+        // Redelivery > 24h old MUST be rejected as RequestExpired.
+        let over_24h = base + JOURNAL_MAX_REDELIVERY_AGE_MS + 10_000;
+        let att_old = uuid::Uuid::new_v4().to_string();
+        assert!(matches!(
+            reopened.begin_attempt(&att_old, base + 5_000, over_24h + 60_000, over_24h),
+            JournalBeginDecision::RequestExpired {
+                reason: meshharbor_node_core::session::ExpiryReason::PastExpiresAt,
+                ..
+            }
+        ));
+
+        // Cancel tombstone blocks delayed claim (protected from evicting itself).
+        let att_cancel = uuid::Uuid::new_v4().to_string();
+        reopened
+            .record_cancel_tombstone(&att_cancel, base + 6_000, base + 6_500)
+            .expect("record cancel tombstone");
+        assert_eq!(
+            reopened.begin_attempt(&att_cancel, base + 6_000, base + 60_000, base + 7_000),
+            JournalBeginDecision::CancelledBeforeStart
         );
     }
 

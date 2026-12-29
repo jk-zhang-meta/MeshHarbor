@@ -1509,6 +1509,11 @@ async fn handle_agent_socket_with_agent(
                                         truncated,
                                         duration_ms,
                                         error,
+                                        process_outcome,
+                                        containment_status,
+                                        output_drain_status,
+                                        truncated_stdout_bytes,
+                                        truncated_stderr_bytes,
                                     } => {
                                         let delivered = state.rc_hub.deliver_exec_result(
                                             &request_id,
@@ -1524,6 +1529,11 @@ async fn handle_agent_socket_with_agent(
                                                 // audit's `ran_as` is the server's
                                                 // own routing decision.
                                                 ran_as: None,
+                                                process_outcome,
+                                                containment_status,
+                                                output_drain_status,
+                                                truncated_stdout_bytes,
+                                                truncated_stderr_bytes,
                                             },
                                         );
                                         if !delivered {

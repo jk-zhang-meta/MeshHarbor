@@ -5379,6 +5379,7 @@ dependencies = [
  "uuid",
  "validator",
  "web-push",
+ "zeroize",
 ]
 
 [[package]]

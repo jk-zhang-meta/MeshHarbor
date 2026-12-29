@@ -313,8 +313,18 @@ pub async fn unanchor(
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ClaimedExec {
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     pub shell: String,
     pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv_program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_bindings: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_values: Vec<String>,
     pub timeout_ms: u64,
     pub max_output_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,14 +386,117 @@ pub async fn claim(
                 ));
             }
 
+            // Unified fleet exec attempt gate on the Windows SYSTEM claim path:
+            // enforces cancel_tombstone (`cancelled_before_start`) and
+            // `exec_attempt_secrets` non-expiry (`secret_expired`) BEFORE
+            // handing any command/secrets to the SYSTEM service!
+            let linked_attempt = row
+                .attempt_id
+                .as_deref()
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .or_else(|| uuid::Uuid::parse_str(&row.request_id).ok());
+
+            let mut resolved_command = row.command;
+            let mut argv_program = None;
+            let mut argv_args = None;
+            let mut env_bindings = None;
+            let mut secret_values = Vec::new();
+
+            if let Some(attempt_uuid) = linked_attempt {
+                match crate::exec_jobs::prepare_windows_system_claim(
+                    &state.exec_jobs,
+                    &state.exec_secret_cipher,
+                    Some(&state.exec_job_broker),
+                    svc.tenant_id,
+                    attempt_uuid,
+                    OsKind::Windows,
+                    chrono::Utc::now(),
+                )
+                .await
+                {
+                    Ok(crate::exec_jobs::SystemClaimCheck::NotJobAttempt) => {}
+                    Ok(crate::exec_jobs::SystemClaimCheck::Ready(hydrated)) => {
+                        resolved_command = hydrated.command;
+                        argv_program = hydrated.argv_program;
+                        argv_args = hydrated.argv_args;
+                        env_bindings =
+                            (!hydrated.env_bindings.is_empty()).then_some(hydrated.env_bindings);
+                        secret_values = hydrated.secret_values;
+                    }
+                    Ok(crate::exec_jobs::SystemClaimCheck::CancelledBeforeStart) => {
+                        let outcome = ExecOutcome {
+                            error: Some("attempt cancelled before start".into()),
+                            process_outcome: Some(
+                                meshharbor_remote_control::models::ExecProcessOutcome::CancelledBeforeStart,
+                            ),
+                            containment_status: Some(
+                                meshharbor_remote_control::models::ExecContainmentStatus::ConfirmedClean,
+                            ),
+                            output_drain_status: Some(
+                                meshharbor_remote_control::models::ExecOutputDrainStatus::Complete,
+                            ),
+                            ..Default::default()
+                        };
+                        let _ = state
+                            .exec_pending
+                            .complete(&request_id, svc.agent_id, svc.tenant_id, &outcome)
+                            .await;
+                        let _ = state.rc_hub.deliver_exec_result(&request_id, outcome);
+                        return Err(ApiError::Conflict(
+                            "cancelled_before_start: attempt cancelled before Windows SYSTEM claim"
+                                .into(),
+                        ));
+                    }
+                    Ok(crate::exec_jobs::SystemClaimCheck::SecretExpired) => {
+                        let outcome = ExecOutcome {
+                            error: Some("secret_expired: attempt secret material expired".into()),
+                            process_outcome: Some(
+                                meshharbor_remote_control::models::ExecProcessOutcome::SecretExpired,
+                            ),
+                            containment_status: Some(
+                                meshharbor_remote_control::models::ExecContainmentStatus::ConfirmedClean,
+                            ),
+                            output_drain_status: Some(
+                                meshharbor_remote_control::models::ExecOutputDrainStatus::Complete,
+                            ),
+                            ..Default::default()
+                        };
+                        let _ = state
+                            .exec_pending
+                            .complete(&request_id, svc.agent_id, svc.tenant_id, &outcome)
+                            .await;
+                        let _ = state.rc_hub.deliver_exec_result(&request_id, outcome);
+                        return Err(ApiError::Conflict(
+                            "secret_expired: attempt secret material expired before Windows SYSTEM claim"
+                                .into(),
+                        ));
+                    }
+                    Ok(crate::exec_jobs::SystemClaimCheck::Superseded) => {
+                        return Err(ApiError::NotFound(
+                            "attempt was superseded by a newer rerun".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(ApiError::Internal(format!(
+                            "fleet exec attempt claim check failed: {e}"
+                        )));
+                    }
+                }
+            }
+
             info!(
                 agent = %svc.agent_id, %request_id, run_as = %row.run_as,
                 "fleet-rpc: SYSTEM service claimed a command"
             );
             Ok(Json(ClaimedExec {
                 request_id: row.request_id,
+                attempt_id: row.attempt_id,
                 shell: row.shell,
-                command: row.command,
+                command: resolved_command,
+                argv_program,
+                argv_args,
+                env_bindings,
+                secret_values,
                 timeout_ms: row.timeout_ms,
                 max_output_bytes: row.max_output_bytes,
                 cwd: row.cwd,
@@ -404,6 +517,7 @@ pub async fn claim(
                 user_id: ObjectId::from_bytes([0; 12]),
                 origin_agent_id: None,
                 request_id: request_id.clone(),
+                attempt_id: uuid::Uuid::parse_str(&request_id).ok().map(|u| u.to_string()),
                 source: "service-claim".to_string(),
                 shell: String::new(),
                 command: String::new(),
@@ -443,6 +557,23 @@ pub async fn result(
         .await
     {
         Ok(true) => {
+            // If this SYSTEM result belongs to a durable fleet exec attempt,
+            // settle the attempt & run conditionally (`WHERE active_attempt_id`)
+            // and immediately zeroize any `exec_attempt_secrets` row.
+            if let Ok(attempt_uuid) = uuid::Uuid::parse_str(&request_id) {
+                let _ = crate::exec_jobs::settle_attempt_outcome(
+                    &state.exec_jobs,
+                    Some(&state.exec_audit),
+                    Some(&state.exec_job_broker),
+                    svc.tenant_id,
+                    attempt_uuid,
+                    None,
+                    &outcome,
+                    &[],
+                    chrono::Utc::now(),
+                )
+                .await;
+            }
             let delivered_here = state.rc_hub.deliver_exec_result(&request_id, outcome);
             Ok(Json(
                 serde_json::json!({ "ok": true, "delivered_here": delivered_here }),

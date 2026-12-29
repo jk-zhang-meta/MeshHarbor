@@ -5132,6 +5132,137 @@ impl TunnelAuditEvent {
 // Fleet-RPC audit
 // ────────────────────────────────────────────────────────────────────────────
 
+/// Process-level outcome of one fleet exec attempt, separated explicitly from
+/// process-tree containment and final pipe drain status.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecProcessOutcome {
+    #[default]
+    Pending,
+    Exited,
+    TimedOut,
+    Killed,
+    Unknown,
+    CancelledBeforeStart,
+    SecretExpired,
+}
+
+impl ExecProcessOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Exited => "exited",
+            Self::TimedOut => "timed_out",
+            Self::Killed => "killed",
+            Self::Unknown => "unknown",
+            Self::CancelledBeforeStart => "cancelled_before_start",
+            Self::SecretExpired => "secret_expired",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "exited" => Some(Self::Exited),
+            "timed_out" => Some(Self::TimedOut),
+            "killed" => Some(Self::Killed),
+            "unknown" => Some(Self::Unknown),
+            "cancelled_before_start" => Some(Self::CancelledBeforeStart),
+            "secret_expired" => Some(Self::SecretExpired),
+            _ => None,
+        }
+    }
+}
+
+/// Process-tree containment guarantee reported by the target node runner.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecContainmentStatus {
+    #[default]
+    Pending,
+    ConfirmedClean,
+    BestEffortPgid,
+    Unconfirmed,
+}
+
+impl ExecContainmentStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::ConfirmedClean => "confirmed_clean",
+            Self::BestEffortPgid => "best_effort_pgid",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "confirmed_clean" => Some(Self::ConfirmedClean),
+            "best_effort_pgid" => Some(Self::BestEffortPgid),
+            "unconfirmed" => Some(Self::Unconfirmed),
+            _ => None,
+        }
+    }
+}
+
+/// Final pipe drain status after tracked child exit or cancellation.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecOutputDrainStatus {
+    #[default]
+    Pending,
+    Complete,
+    IncompleteInheritedFd,
+    Truncated,
+}
+
+impl ExecOutputDrainStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Complete => "complete",
+            Self::IncompleteInheritedFd => "incomplete_inherited_fd",
+            Self::Truncated => "truncated",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "complete" => Some(Self::Complete),
+            "incomplete_inherited_fd" => Some(Self::IncompleteInheritedFd),
+            "truncated" => Some(Self::Truncated),
+            _ => None,
+        }
+    }
+}
+
+/// Tagged output stream identifier (`stdout` vs `stderr`) for independent offsets.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecStreamKind {
+    Stdout,
+    Stderr,
+}
+
+impl ExecStreamKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "stdout" => Some(Self::Stdout),
+            "stderr" => Some(Self::Stderr),
+            _ => None,
+        }
+    }
+}
+
 /// The result of one remote command — the Hub's currency, the HTTP response
 /// body, and the payload of the cross-pod `exec.dispatch` reply. Mirrors
 /// `ClientMsg::RpcResult` minus the correlation id.
@@ -5160,6 +5291,21 @@ pub struct ExecOutcome {
     /// the device's claim beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_as: Option<String>,
+    /// Explicit process outcome classification for durable fleet exec attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_outcome: Option<ExecProcessOutcome>,
+    /// Process-tree containment verification reported by the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_status: Option<ExecContainmentStatus>,
+    /// Bounded final output drain status reported by the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_drain_status: Option<ExecOutputDrainStatus>,
+    /// Exact stdout bytes drained past the capture cap.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub truncated_stdout_bytes: u64,
+    /// Exact stderr bytes drained past the capture cap.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub truncated_stderr_bytes: u64,
 }
 
 /// Why an exec request was refused. `None` on the audit row means it ran.
@@ -5445,6 +5591,10 @@ pub struct ExecAuditEvent {
     pub origin_agent_id: Option<ObjectId>,
     /// Correlates the audit row with the wire `request_id`.
     pub request_id: String,
+    /// Optional unified durable fleet exec `attempt_id` linking audit to
+    /// `exec_job_attempts` (audit remains audit, never transactional state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     /// `cli` | `ui` | `api`.
     pub source: String,
     pub shell: String,
@@ -5522,6 +5672,10 @@ pub struct ExecPending {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub request_id: String,
+    /// Optional unified fleet exec `attempt_id` linking the Windows SYSTEM
+    /// claim path to `exec_job_attempts` and `exec_attempt_secrets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     pub tenant_id: ObjectId,
     pub agent_id: ObjectId,
     pub shell: String,
@@ -6239,7 +6393,7 @@ fn is_zero_u32(n: &u32) -> bool {
 }
 
 /// `skip_serializing_if` for a u64 counter whose zero is its absence.
-fn is_zero_u64(n: &u64) -> bool {
+pub fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
