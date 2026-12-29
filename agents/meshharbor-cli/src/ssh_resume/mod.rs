@@ -73,6 +73,11 @@ pub struct BuiltinPtyOptions {
     pub tags: Vec<String>,
     pub ttl: Option<meshharbor_node_core::pty_resume::v2::types::SessionTtl>,
     pub carrier: Option<meshharbor_node_core::pty_resume::v2::types::CarrierKind>,
+    pub detach: bool,
+    pub notify: Option<bool>,
+    pub no_record: bool,
+    pub cjk_width: crate::ui_kit::width::CjkWidthMode,
+    pub force_legacy_compat: bool,
 }
 
 /// Launch built-in resumable SSH PTY alongside any requested `-L`/`-R`/`-D`/`-A`
@@ -94,6 +99,11 @@ pub async fn run_builtin_pty(opts: BuiltinPtyOptions) -> Result<i32> {
             tags: opts.tags,
             ttl: opts.ttl,
             carrier: opts.carrier,
+            detach: opts.detach,
+            notify: opts.notify,
+            no_record: opts.no_record,
+            cjk_width: opts.cjk_width,
+            force_legacy_compat: opts.force_legacy_compat,
         },
         opts.forwards,
         opts.tenant_id,

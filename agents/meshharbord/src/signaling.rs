@@ -9919,6 +9919,392 @@ async fn handle_server_msg(
                 let _ = out_tx.send(msg).await;
             });
         }
+        ServerMsg::SshRecordingEventsRequest {
+            request_id,
+            session_id,
+            format,
+            max_bytes,
+        } => {
+            let out_tx = outbound_tx.clone();
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    let Ok(sid) = uuid::Uuid::parse_str(session_id.trim()) else {
+                        return Err("invalid session_id UUID".to_string());
+                    };
+                    #[cfg(feature = "ssh-server")]
+                    let recordings_root =
+                        crate::ssh_persist::recordings_dir_for(&crate::ssh_persist::state_dir());
+                    #[cfg(not(feature = "ssh-server"))]
+                    let recordings_root =
+                        crate::rc_continuity::platform_runtime_state_dir().join("recordings");
+                    let rec_dir = recordings_root.join(sid.to_string());
+                    if !rec_dir.is_dir() {
+                        return Err("recording directory not found on target node".to_string());
+                    }
+                    let cap = (max_bytes as usize).clamp(4096, 2 * 1024 * 1024);
+                    match format.trim().to_ascii_lowercase().as_str() {
+                        "cast" => {
+                            let rep = crate::mhrec::export::export_asciicast(&rec_dir, None, None)
+                                .map_err(|e| e.to_string())?;
+                            if rep.output_bytes.len() > cap {
+                                return Err(format!(
+                                    "cast export {} bytes exceeds in-memory cap {}",
+                                    rep.output_bytes.len(),
+                                    cap
+                                ));
+                            }
+                            let text = String::from_utf8_lossy(&rep.output_bytes).into_owned();
+                            Ok((
+                                Vec::new(),
+                                Some(text),
+                                None,
+                                0u16,
+                                0u16,
+                                0u64,
+                                rep.replaced_non_utf8_bytes,
+                                rep.compaction_gaps_encountered,
+                                false,
+                            ))
+                        }
+                        "mhrec" => {
+                            use base64::Engine as _;
+                            let rep = crate::mhrec::export::export_mhrec(&rec_dir)
+                                .map_err(|e| e.to_string())?;
+                            if rep.bytes.len() > cap {
+                                return Err(format!(
+                                    "mhrec export {} bytes exceeds in-memory cap {}",
+                                    rep.bytes.len(),
+                                    cap
+                                ));
+                            }
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&rep.bytes);
+                            Ok((
+                                Vec::new(),
+                                None,
+                                Some(b64),
+                                0u16,
+                                0u16,
+                                0u64,
+                                0u64,
+                                rep.gap_markers.len() as u64,
+                                false,
+                            ))
+                        }
+                        _ => {
+                            let rep = crate::mhrec::export::export_replay_events(
+                                &rec_dir, 10_000, cap,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let events_val: Vec<serde_json::Value> = rep
+                                .events
+                                .into_iter()
+                                .filter_map(|ev| serde_json::to_value(ev).ok())
+                                .collect();
+                            Ok((
+                                events_val,
+                                None,
+                                None,
+                                rep.cols,
+                                rep.rows,
+                                rep.duration_ms,
+                                rep.replaced_non_utf8_bytes,
+                                rep.compaction_gaps,
+                                rep.truncated,
+                            ))
+                        }
+                    }
+                })
+                .await;
+
+                let msg = match res {
+                    Ok(Ok((
+                        events,
+                        content_text,
+                        content_b64,
+                        cols,
+                        rows,
+                        duration_ms,
+                        replaced_non_utf8_bytes,
+                        compaction_gaps,
+                        truncated,
+                    ))) => ClientMsg::SshRecordingEventsResponse {
+                        request_id,
+                        ok: true,
+                        events,
+                        content_text,
+                        content_b64,
+                        cols,
+                        rows,
+                        duration_ms,
+                        replaced_non_utf8_bytes,
+                        compaction_gaps,
+                        truncated,
+                        error: None,
+                    },
+                    Ok(Err(err)) => ClientMsg::SshRecordingEventsResponse {
+                        request_id,
+                        ok: false,
+                        events: Vec::new(),
+                        content_text: None,
+                        content_b64: None,
+                        cols: 0,
+                        rows: 0,
+                        duration_ms: 0,
+                        replaced_non_utf8_bytes: 0,
+                        compaction_gaps: 0,
+                        truncated: false,
+                        error: Some(err),
+                    },
+                    Err(e) => ClientMsg::SshRecordingEventsResponse {
+                        request_id,
+                        ok: false,
+                        events: Vec::new(),
+                        content_text: None,
+                        content_b64: None,
+                        cols: 0,
+                        rows: 0,
+                        duration_ms: 0,
+                        replaced_non_utf8_bytes: 0,
+                        compaction_gaps: 0,
+                        truncated: false,
+                        error: Some(format!("recording events task failed: {e}")),
+                    },
+                };
+                let _ = out_tx.send(msg).await;
+            });
+        }
+        ServerMsg::SshSessionControlRequest {
+            request_id,
+            session_id,
+            host_incarnation,
+            principal_id,
+            action,
+            expected_writer_gen,
+            device_label,
+        } => {
+            let out_tx = outbound_tx.clone();
+            let self_agent_id = agent_cfg.agent_id.clone();
+            tokio::spawn(async move {
+                #[cfg(not(feature = "ssh-server"))]
+                {
+                    let _ = (
+                        session_id,
+                        host_incarnation,
+                        principal_id,
+                        action,
+                        expected_writer_gen,
+                        device_label,
+                        self_agent_id,
+                    );
+                    let _ = out_tx
+                        .send(ClientMsg::SshSessionControlResponse {
+                            request_id,
+                            ok: false,
+                            status: "unavailable".into(),
+                            role: None,
+                            writer_gen: None,
+                            binding_gen: None,
+                            binding_id: None,
+                            message: Some("ssh-server feature disabled on target daemon".into()),
+                            conflict: None,
+                        })
+                        .await;
+                }
+                #[cfg(feature = "ssh-server")]
+                {
+                    use meshharbor_node_core::pty_resume::now_unix_ms;
+                    use meshharbor_node_core::session::{
+                        ControlOutcome, DEFAULT_HANDOFF_DEADLINE_MS, DEFAULT_QUIESCE_WAIT_MS,
+                        SESSION_PROTOCOL_REVISION, SessionControlIntent, SessionControlRequest,
+                        SessionKey,
+                    };
+                    let parsed_sid = uuid::Uuid::parse_str(session_id.trim());
+                    let parsed_inc = uuid::Uuid::parse_str(host_incarnation.trim());
+                    let parsed_aid = self_agent_id
+                        .parse::<meshharbor_id::ObjectId>()
+                        .unwrap_or_else(|_| meshharbor_id::ObjectId::new());
+                    let (Ok(sid), Ok(inc)) = (parsed_sid, parsed_inc) else {
+                        let _ = out_tx
+                            .send(ClientMsg::SshSessionControlResponse {
+                                request_id,
+                                ok: false,
+                                status: "invalid_request".into(),
+                                role: None,
+                                writer_gen: None,
+                                binding_gen: None,
+                                binding_id: None,
+                                message: Some("invalid session_id or host_incarnation UUID".into()),
+                                conflict: None,
+                            })
+                            .await;
+                        return;
+                    };
+                    let session_key = SessionKey {
+                        agent_id: parsed_aid,
+                        session_id: sid,
+                        host_incarnation: inc,
+                    };
+                    let intent = match action.trim().to_ascii_lowercase().as_str() {
+                        "watch" => SessionControlIntent::Watch,
+                        "attach" => SessionControlIntent::Attach {
+                            quiesce_wait_ms: DEFAULT_QUIESCE_WAIT_MS,
+                        },
+                        "steal" => SessionControlIntent::Steal {
+                            expected_writer_gen,
+                            quiesce_wait_ms: DEFAULT_QUIESCE_WAIT_MS,
+                        },
+                        "handoff" => SessionControlIntent::Handoff {
+                            expected_writer_gen: expected_writer_gen.unwrap_or(0),
+                            deadline_ms: DEFAULT_HANDOFF_DEADLINE_MS,
+                            recipient_binding_id: uuid::Uuid::new_v4(),
+                        },
+                        "kill" => SessionControlIntent::Kill { force: false },
+                        "query_status" => SessionControlIntent::QueryStatus,
+                        other => {
+                            let _ = out_tx
+                                .send(ClientMsg::SshSessionControlResponse {
+                                    request_id,
+                                    ok: false,
+                                    status: "invalid_action".into(),
+                                    role: None,
+                                    writer_gen: None,
+                                    binding_gen: None,
+                                    binding_id: None,
+                                    message: Some(format!("unsupported action: {other}")),
+                                    conflict: None,
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    let now = now_unix_ms();
+                    let ctrl_req = SessionControlRequest {
+                        protocol_revision: SESSION_PROTOCOL_REVISION,
+                        request_id: uuid::Uuid::new_v4(),
+                        issued_at_unix_ms: now,
+                        expires_at_unix_ms: now.saturating_add(60_000),
+                        request_digest: [0u8; 32],
+                        session: session_key,
+                        intent,
+                    }
+                    .with_computed_digest();
+                    let reply = match crate::ssh_persist::send_session_control(
+                        session_key,
+                        ctrl_req,
+                        principal_id,
+                        device_label,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(resp) => match resp.outcome {
+                            ControlOutcome::Granted { lease }
+                            | ControlOutcome::HandoffCommitted { lease } => {
+                                ClientMsg::SshSessionControlResponse {
+                                    request_id,
+                                    ok: true,
+                                    status: "active".into(),
+                                    role: Some("writer".into()),
+                                    writer_gen: Some(lease.writer_gen),
+                                    binding_gen: Some(lease.binding_gen),
+                                    binding_id: Some(lease.binding_id.to_string()),
+                                    message: None,
+                                    conflict: None,
+                                }
+                            }
+                            ControlOutcome::ObserverAttached { .. } => {
+                                ClientMsg::SshSessionControlResponse {
+                                    request_id,
+                                    ok: true,
+                                    status: "watching".into(),
+                                    role: Some("observer".into()),
+                                    writer_gen: None,
+                                    binding_gen: None,
+                                    binding_id: None,
+                                    message: None,
+                                    conflict: None,
+                                }
+                            }
+                            ControlOutcome::WriterOccupied {
+                                holder_device,
+                                holder_principal,
+                                writer_gen,
+                                active_binding_connected,
+                                idle_secs,
+                            } => ClientMsg::SshSessionControlResponse {
+                                request_id,
+                                ok: false,
+                                status: "writer_occupied".into(),
+                                role: None,
+                                writer_gen: Some(writer_gen),
+                                binding_gen: None,
+                                binding_id: None,
+                                message: Some("writer seat currently occupied".into()),
+                                conflict: Some(serde_json::json!({
+                                    "session_id": sid.to_string(),
+                                    "holder_device": holder_device.unwrap_or_else(|| "unknown".into()),
+                                    "holder_principal": holder_principal,
+                                    "writer_gen": writer_gen,
+                                    "active_binding_connected": active_binding_connected,
+                                    "idle_secs": idle_secs,
+                                })),
+                            },
+                            ControlOutcome::QuiescencePending {
+                                writer_gen,
+                                binding_gen,
+                                blocked_since_ms,
+                            } => ClientMsg::SshSessionControlResponse {
+                                request_id,
+                                ok: false,
+                                status: "quiescence_pending".into(),
+                                role: None,
+                                writer_gen: Some(writer_gen),
+                                binding_gen: Some(binding_gen),
+                                binding_id: None,
+                                message: Some(format!(
+                                    "quiescence pending since {blocked_since_ms}"
+                                )),
+                                conflict: None,
+                            },
+                            ControlOutcome::Ok => ClientMsg::SshSessionControlResponse {
+                                request_id,
+                                ok: true,
+                                status: "ok".into(),
+                                role: None,
+                                writer_gen: None,
+                                binding_gen: None,
+                                binding_id: None,
+                                message: None,
+                                conflict: None,
+                            },
+                            other => ClientMsg::SshSessionControlResponse {
+                                request_id,
+                                ok: false,
+                                status: "rejected".into(),
+                                role: None,
+                                writer_gen: None,
+                                binding_gen: None,
+                                binding_id: None,
+                                message: Some(format!("{other:?}")),
+                                conflict: None,
+                            },
+                        },
+                        Err(detail) => ClientMsg::SshSessionControlResponse {
+                            request_id,
+                            ok: false,
+                            status: "error".into(),
+                            role: None,
+                            writer_gen: None,
+                            binding_gen: None,
+                            binding_id: None,
+                            message: Some(detail),
+                            conflict: None,
+                        },
+                    };
+                    let _ = out_tx.send(reply).await;
+                }
+            });
+        }
         ServerMsg::PublicIngressMap {
             revision,
             hmac_key_b64,

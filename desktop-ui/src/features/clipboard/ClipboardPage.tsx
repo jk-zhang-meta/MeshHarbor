@@ -32,8 +32,11 @@ import {
   DEFAULT_CLIPBOARD_FILES_MAX_BYTES,
   DEFAULT_CLIPBOARD_MAX_BYTES,
   desktopApi,
+  getAccountEpoch,
+  getWireAuthEpoch,
   isTauriRuntime,
   queryKeys,
+  syncWireAuthContext,
   useAccountEpoch,
   useDocumentVisible,
   type ClipboardApplyOptions,
@@ -351,10 +354,21 @@ export function ClipboardPage() {
     setStagedBrowserFiles([])
   }
 
+  // Board C P1 #1: immediately purge staged clipboard payloads whenever accountEpoch changes
+  // so files/images staged under Account A can never leak into Account B!
+  useEffect(() => {
+    setPushText('')
+    setStagedImage(null)
+    setStagedNativeFiles([])
+    setStagedBrowserFiles([])
+  }, [epoch])
+
   const handlePickFiles = async () => {
+    const initiatingEpoch = getAccountEpoch()
     if (isTauriRuntime()) {
       try {
         const picked = await desktopApi.clipboard.pickFiles()
+        if (getAccountEpoch() !== initiatingEpoch) return
         if (picked.length > 0) {
           setStagedImage(null)
           setStagedBrowserFiles([])
@@ -371,6 +385,7 @@ export function ClipboardPage() {
           })
         }
       } catch (err) {
+        if (getAccountEpoch() !== initiatingEpoch) return
         toast.error(
           err instanceof Error ? err.message : tr('选择文件失败', 'Failed to pick files'),
         )
@@ -382,6 +397,7 @@ export function ClipboardPage() {
 
   const handleBrowserFilesSelected = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return
+    const initiatingEpoch = getAccountEpoch()
     const files = Array.from(fileList)
     // Single raster image dropped/picked via image button -> stage as image preview!
     if (files.length === 1 && SAFE_RASTER_MIMES.has((files[0]!.type || '').toLowerCase())) {
@@ -390,6 +406,7 @@ export function ClipboardPage() {
         toast.error(tr('图片超过 20 MiB 上限，将作为文件传输', 'Image exceeds 20 MiB — staging as file'))
       } else {
         const img = await readImageFileForClipboard(f)
+        if (getAccountEpoch() !== initiatingEpoch) return
         setStagedNativeFiles([])
         setStagedBrowserFiles([])
         setStagedImage(img)
@@ -401,6 +418,7 @@ export function ClipboardPage() {
       toast.error(tr('所选文件总大小超过 512 MiB 上限', 'Selected files exceed 512 MiB limit'))
       return
     }
+    if (getAccountEpoch() !== initiatingEpoch) return
     setStagedImage(null)
     setStagedNativeFiles([])
     setStagedBrowserFiles((prev) => [
@@ -412,6 +430,7 @@ export function ClipboardPage() {
   const handleComposerPaste = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const dt = e.clipboardData
     if (!dt) return
+    const initiatingEpoch = getAccountEpoch()
     const pastedFiles = Array.from(dt.files ?? [])
     if (pastedFiles.length === 0) return
 
@@ -423,6 +442,7 @@ export function ClipboardPage() {
         return
       }
       const staged = await readImageFileForClipboard(imageFile)
+      if (getAccountEpoch() !== initiatingEpoch) return
       setStagedNativeFiles([])
       setStagedBrowserFiles([])
       setStagedImage(staged)
@@ -454,29 +474,51 @@ export function ClipboardPage() {
   }
 
   const handlePush = async () => {
+    // Board C P1 #1: capture initiating account epoch & wire auth context BEFORE
+    // any async file reading/hashing, and fence EVERY continuation before submission!
+    const initiatingEpoch = getAccountEpoch()
+    const wireCtx = isTauriRuntime() ? await syncWireAuthContext() : null
+    if (getAccountEpoch() !== initiatingEpoch) return
+    const expectedAuthEpoch = wireCtx ? wireCtx.desktop_auth_epoch : getWireAuthEpoch()
+    const expectedDaemonEpoch = wireCtx ? wireCtx.daemon_account_epoch : expectedAuthEpoch
+    const expectedPrincipalId = wireCtx ? wireCtx.daemon_principal_id : null
+
+    const epochFence = {
+      expected_auth_epoch: expectedAuthEpoch,
+      expected_account_epoch: expectedDaemonEpoch,
+      expected_principal_id: expectedPrincipalId,
+    }
+
     if (stagedImage) {
+      if (getAccountEpoch() !== initiatingEpoch) return
       pushMutation.mutate({
         kind: 'image_png',
         content_b64: stagedImage.b64,
         image_mime: stagedImage.mime,
+        ...epochFence,
       })
       return
     }
 
     if (stagedNativeFiles.length > 0) {
+      if (getAccountEpoch() !== initiatingEpoch) return
       pushMutation.mutate({
         kind: 'files',
         file_paths: stagedNativeFiles.map((f) => f.path),
+        ...epochFence,
       })
       return
     }
 
     if (stagedBrowserFiles.length > 0) {
+      const filesSnapshot = [...stagedBrowserFiles]
       const descriptors: ClipboardFileDescriptor[] = []
       const inlineB64: string[] = []
-      for (const entry of stagedBrowserFiles) {
+      for (const entry of filesSnapshot) {
         const buf = await entry.file.arrayBuffer()
+        if (getAccountEpoch() !== initiatingEpoch) return
         const sha = await sha256Hex(buf)
+        if (getAccountEpoch() !== initiatingEpoch) return
         descriptors.push({
           name: entry.name,
           size_bytes: buf.byteLength,
@@ -485,10 +527,12 @@ export function ClipboardPage() {
         })
         inlineB64.push(bytesToBase64(new Uint8Array(buf)))
       }
+      if (getAccountEpoch() !== initiatingEpoch) return
       pushMutation.mutate({
         kind: 'files',
         files: descriptors,
         inline_files_b64: inlineB64,
+        ...epochFence,
       })
       return
     }
@@ -505,9 +549,11 @@ export function ClipboardPage() {
       )
       return
     }
+    if (getAccountEpoch() !== initiatingEpoch) return
     pushMutation.mutate({
       kind: 'text',
       content_b64: encodeUtf8Base64(clean),
+      ...epochFence,
     })
   }
 

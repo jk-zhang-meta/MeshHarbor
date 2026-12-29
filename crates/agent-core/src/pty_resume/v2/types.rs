@@ -372,6 +372,10 @@ pub struct OpenRequestV2 {
     pub client_nonce: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_carrier: Option<CarrierKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_opt_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_enabled: Option<bool>,
 }
 
 /// Explicit resume / attach / watch / takeover request for an existing v2 session.

@@ -608,6 +608,35 @@ pub struct SshRecordingSearchReply {
     pub error: Option<String>,
 }
 
+/// Correlated reply returned by an agent for `rc:ssh.recording_events_req`.
+#[derive(Debug, Clone)]
+pub struct SshRecordingEventsReply {
+    pub ok: bool,
+    pub events: Vec<serde_json::Value>,
+    pub content_text: Option<String>,
+    pub content_b64: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub duration_ms: u64,
+    pub replaced_non_utf8_bytes: u64,
+    pub compaction_gaps: u64,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// Correlated reply returned by an agent for `rc:ssh.session_control_req`.
+#[derive(Debug, Clone)]
+pub struct SshSessionControlReply {
+    pub ok: bool,
+    pub status: String,
+    pub role: Option<String>,
+    pub writer_gen: Option<u64>,
+    pub binding_gen: Option<u64>,
+    pub binding_id: Option<String>,
+    pub message: Option<String>,
+    pub conflict: Option<serde_json::Value>,
+}
+
 /// [`Hub::exec_on_agent`] — an early `send_to_agent` error or an expired
 /// deadline must not leave a slot behind that a later request id could be
 /// delivered into.
@@ -805,6 +834,14 @@ pub struct HubInner {
     /// Durable SSH — callers parked on a `rc:ssh.recording_search_resp` Tier-2
     /// bounded recording search reply, keyed by `request_id`.
     ssh_recording_search_waiters: DashMap<String, (ObjectId, oneshot::Sender<SshRecordingSearchReply>)>,
+
+    /// Durable SSH — callers parked on a `rc:ssh.recording_events_resp` zero-disk
+    /// replay events / export reply, keyed by `request_id`.
+    ssh_recording_events_waiters: DashMap<String, (ObjectId, oneshot::Sender<SshRecordingEventsReply>)>,
+
+    /// Durable SSH — callers parked on a `rc:ssh.session_control_resp` authoritative
+    /// `SessionArbiter` control reply, keyed by `request_id`.
+    ssh_session_control_waiters: DashMap<String, (ObjectId, oneshot::Sender<SshSessionControlReply>)>,
 
     /// MeshHarbor 8.0.0 — callers parked on a `rc:vpn.command_result` reply
     /// from the device's revisioned `DeviceVPNService`, keyed by `request_id`.
@@ -1095,6 +1132,8 @@ impl Hub {
                 vpn_local_api_waiters: DashMap::new(),
                 ssh_mgmt_waiters: DashMap::new(),
                 ssh_recording_search_waiters: DashMap::new(),
+                ssh_recording_events_waiters: DashMap::new(),
+                ssh_session_control_waiters: DashMap::new(),
                 vpn_command_waiters: DashMap::new(),
                 vpn_sync_tx: std::sync::OnceLock::new(),
                 session_slots: std::sync::OnceLock::new(),
@@ -2299,6 +2338,26 @@ impl Hub {
             .collect();
         for req_id in dead_ssh_search {
             let _ = self.inner.ssh_recording_search_waiters.remove(&req_id);
+        }
+
+        let dead_ssh_events: Vec<String> = self
+            .inner
+            .ssh_recording_events_waiters
+            .iter()
+            .filter_map(|e| (e.value().0 == agent_id).then(|| e.key().clone()))
+            .collect();
+        for req_id in dead_ssh_events {
+            let _ = self.inner.ssh_recording_events_waiters.remove(&req_id);
+        }
+
+        let dead_ssh_ctrl: Vec<String> = self
+            .inner
+            .ssh_session_control_waiters
+            .iter()
+            .filter_map(|e| (e.value().0 == agent_id).then(|| e.key().clone()))
+            .collect();
+        for req_id in dead_ssh_ctrl {
+            let _ = self.inner.ssh_session_control_waiters.remove(&req_id);
         }
 
         let dead_vpn_cmds: Vec<String> = self
@@ -6133,6 +6192,149 @@ impl Hub {
         let removed = self
             .inner
             .ssh_recording_search_waiters
+            .remove_if(request_id, |_, (expected_agent, _)| {
+                *expected_agent == agent_id
+            });
+        match removed {
+            Some((_, (_, tx))) => tx.send(reply).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Dispatch a bounded zero-disk recording events / export RPC (`rc:ssh.recording_events_req`)
+    /// directly to an online agent and await its correlated reply.
+    pub async fn ssh_recording_events_on_agent(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        session_id: String,
+        format: String,
+        max_bytes: u64,
+        timeout: std::time::Duration,
+    ) -> Result<SshRecordingEventsReply> {
+        {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            if entry.tenant_id != tenant_id {
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+        }
+        let request_id = ObjectId::new().to_hex();
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .ssh_recording_events_waiters
+            .insert(request_id.clone(), (agent_id, tx));
+        struct UnparkEvents<'a>(&'a Hub, String);
+        impl Drop for UnparkEvents<'_> {
+            fn drop(&mut self) {
+                self.0.inner.ssh_recording_events_waiters.remove(&self.1);
+            }
+        }
+        let _unpark = UnparkEvents(self, request_id.clone());
+        self.send_to_agent(
+            agent_id,
+            ServerMsg::SshRecordingEventsRequest {
+                request_id,
+                session_id,
+                format,
+                max_bytes,
+            },
+        )?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err(Error::AgentOffline(agent_id.to_hex())),
+            Err(_) => Err(Error::ExecTimeout(agent_id.to_hex())),
+        }
+    }
+
+    /// Deliver an authenticated `rc:ssh.recording_events_resp` from `agent_id`.
+    pub fn deliver_ssh_recording_events_response(
+        &self,
+        agent_id: ObjectId,
+        request_id: &str,
+        reply: SshRecordingEventsReply,
+    ) -> bool {
+        let removed = self
+            .inner
+            .ssh_recording_events_waiters
+            .remove_if(request_id, |_, (expected_agent, _)| {
+                *expected_agent == agent_id
+            });
+        match removed {
+            Some((_, (_, tx))) => tx.send(reply).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Dispatch an authoritative session control transition (`handoff`/`steal`/`watch`/`attach`/`detach`/`kill`)
+    /// directly to an online target agent's live `ssh-pty-host` `SessionArbiter`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ssh_session_control_on_agent(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        session_id: String,
+        host_incarnation: String,
+        principal_id: String,
+        action: String,
+        expected_writer_gen: Option<u64>,
+        device_label: Option<String>,
+        timeout: std::time::Duration,
+    ) -> Result<SshSessionControlReply> {
+        {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            if entry.tenant_id != tenant_id {
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+        }
+        let request_id = ObjectId::new().to_hex();
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .ssh_session_control_waiters
+            .insert(request_id.clone(), (agent_id, tx));
+        struct UnparkControl<'a>(&'a Hub, String);
+        impl Drop for UnparkControl<'_> {
+            fn drop(&mut self) {
+                self.0.inner.ssh_session_control_waiters.remove(&self.1);
+            }
+        }
+        let _unpark = UnparkControl(self, request_id.clone());
+        self.send_to_agent(
+            agent_id,
+            ServerMsg::SshSessionControlRequest {
+                request_id,
+                session_id,
+                host_incarnation,
+                principal_id,
+                action,
+                expected_writer_gen,
+                device_label,
+            },
+        )?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err(Error::AgentOffline(agent_id.to_hex())),
+            Err(_) => Err(Error::ExecTimeout(agent_id.to_hex())),
+        }
+    }
+
+    /// Deliver an authenticated `rc:ssh.session_control_resp` from `agent_id`.
+    pub fn deliver_ssh_session_control_response(
+        &self,
+        agent_id: ObjectId,
+        request_id: &str,
+        reply: SshSessionControlReply,
+    ) -> bool {
+        let removed = self
+            .inner
+            .ssh_session_control_waiters
             .remove_if(request_id, |_, (expected_agent, _)| {
                 *expected_agent == agent_id
             });

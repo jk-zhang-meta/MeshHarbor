@@ -58,6 +58,8 @@ tauri-plugin-dialog = "2"
 
 # Async + error handling — shared workspace versions.
 tokio = { workspace = true }
+futures = { workspace = true }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

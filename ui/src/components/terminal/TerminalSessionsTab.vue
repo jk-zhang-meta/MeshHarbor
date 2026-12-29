@@ -117,6 +117,7 @@
               @toggle-split="toggleSplitPane"
               @open-inspector="inspectorSession = activeSession"
               @request-kill="killSession = activeSession"
+              @reconnect="manager.reconnectPane(tenantId, activeSession)"
             />
           </v-col>
           <v-col v-if="splitSession && splitPane" cols="12" xl="6">
@@ -128,6 +129,7 @@
               @close-split="manager.setSplitTab(null)"
               @open-inspector="inspectorSession = splitSession"
               @request-kill="killSession = splitSession"
+              @reconnect="manager.reconnectPane(tenantId, splitSession)"
             />
           </v-col>
         </v-row>
@@ -143,13 +145,33 @@
             {{ t('mh.terminal.writerConflictDesc', { name: conflictSession.name || conflictSession.short_id }) }}
           </p>
           <div class="d-flex flex-column ga-2">
-            <v-btn color="primary" variant="tonal" block @click="resolveConflict('handoff')">
+            <v-btn
+              color="primary"
+              variant="tonal"
+              block
+              :loading="controlBusy"
+              data-testid="web-btn-control-handoff"
+              @click="resolveConflict('handoff')"
+            >
               {{ t('mh.terminal.actionHandoff') }}
             </v-btn>
-            <v-btn color="warning" variant="tonal" block @click="resolveConflict('steal')">
+            <v-btn
+              color="warning"
+              variant="tonal"
+              block
+              :loading="controlBusy"
+              data-testid="web-btn-control-steal"
+              @click="resolveConflict('steal')"
+            >
               {{ t('mh.terminal.actionSteal') }}
             </v-btn>
-            <v-btn variant="outlined" block @click="resolveConflict('watch')">
+            <v-btn
+              variant="outlined"
+              block
+              :loading="controlBusy"
+              data-testid="web-btn-control-watch"
+              @click="resolveConflict('watch')"
+            >
               {{ t('mh.terminal.actionWatch') }}
             </v-btn>
           </div>
@@ -238,6 +260,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-session', sess: WebTerminalSession, inSplit?: boolean): void
+  (e: 'control-session', sess: WebTerminalSession, action: 'handoff' | 'steal' | 'watch'): void
   (e: 'kill-session', sess: WebTerminalSession): void
   (e: 'clear-banner'): void
 }>()
@@ -249,6 +272,7 @@ const wsState = manager.reactiveState
 const search = ref('')
 const stateFilter = ref<'all' | 'running' | 'detached' | 'exited'>('all')
 const conflictSession = ref<WebTerminalSession | null>(null)
+const controlBusy = ref(false)
 const killSession = ref<WebTerminalSession | null>(null)
 const inspectorSession = ref<WebTerminalSession | null>(null)
 
@@ -329,9 +353,11 @@ function toggleSplitPane() {
 
 function resolveConflict(action: 'handoff' | 'steal' | 'watch') {
   if (!conflictSession.value) return
-  const p = wsState.panes[conflictSession.value.session_id]
-  if (p) p.role = action === 'watch' ? 'observer' : 'writer'
+  // Board C P1 #24: delegate to server-side control endpoint — UI role updates
+  // ONLY after the server acknowledges the transition!
+  const target = conflictSession.value
   conflictSession.value = null
+  emit('control-session', target, action)
 }
 
 function confirmKill() {

@@ -324,6 +324,278 @@ pub fn export_asciicast(
     })
 }
 
+/// One decoded timeline event emitted by [`export_replay_events`] for Desktop/Web
+/// timestamp-driven playback, frame reconstruction, and chapter/search seeking.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReplayEventItem {
+    pub offset_ms: u64,
+    pub raw_offset: u64,
+    pub kind: String,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+}
+
+/// Bounded zero-disk timeline replay report decoded directly from an `MHRec` directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReplayEventsReport {
+    pub cols: u16,
+    pub rows: u16,
+    pub duration_ms: u64,
+    pub events: Vec<ReplayEventItem>,
+    pub replaced_non_utf8_bytes: u64,
+    pub compaction_gaps: u64,
+    pub truncated: bool,
+}
+
+/// Decode real `MHRec` frames into timestamp-ordered replay events (`output`,
+/// `keyframe`, `resize`, `compaction_gap`, `keyframe_omitted`, `command_marker`)
+/// strictly bounded by `max_events` and `max_bytes` with incremental UTF-8 carry.
+pub fn export_replay_events(
+    dir: &Path,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<ReplayEventsReport, MhRecError> {
+    let manifest_raw = fs::read(dir.join(MANIFEST_FILE_NAME))?;
+    let manifest: MhRecManifest = serde_json::from_slice(&manifest_raw)?;
+
+    let cols = manifest.cols.max(1);
+    let rows = manifest.rows.max(1);
+    let base_ts_ms = manifest.started_at_unix_ms;
+    let event_cap = max_events.clamp(1, 20_000);
+    let byte_cap = max_bytes.clamp(1024, 2 * 1024 * 1024);
+
+    let mut events = Vec::new();
+    let mut emitted_bytes = 0usize;
+    let mut replaced_non_utf8_bytes = 0u64;
+    let mut compaction_gaps = 0u64;
+    let mut duration_ms = 0u64;
+    let mut truncated = false;
+    let mut utf8_carry: Vec<u8> = Vec::new();
+    let mut last_output_end_offset: Option<u64> = None;
+    let mut last_output_offset_ms = 0u64;
+    let mut last_output_raw_offset = 0u64;
+
+    let flush_carry = |carry: &mut Vec<u8>,
+                       offset_ms: u64,
+                       raw_offset: u64,
+                       events: &mut Vec<ReplayEventItem>,
+                       emitted_bytes: &mut usize,
+                       replaced_total: &mut u64| {
+        if carry.is_empty() {
+            return;
+        }
+        let leftover = std::mem::take(carry);
+        let (flushed, replaced) = decode_utf8_counting_replaced_bytes(&leftover);
+        *replaced_total = replaced_total.saturating_add(replaced);
+        if !flushed.is_empty() {
+            *emitted_bytes = emitted_bytes.saturating_add(flushed.len());
+            events.push(ReplayEventItem {
+                offset_ms,
+                raw_offset,
+                kind: "output".to_string(),
+                data: flushed,
+                cols: None,
+                rows: None,
+            });
+        }
+    };
+
+    'outer: for seg in &manifest.segments {
+        let raw = fs::read(dir.join(&seg.file_name))?;
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let (frame, consumed) = SealedFrame::decode_from_slice(&raw[offset..])?;
+            offset += consumed;
+
+            if events.len() >= event_cap || emitted_bytes >= byte_cap {
+                truncated = true;
+                break 'outer;
+            }
+
+            let offset_ms = frame.header.ts_start_ms.saturating_sub(base_ts_ms);
+            duration_ms = duration_ms.max(frame.header.ts_end_ms.saturating_sub(base_ts_ms));
+            let raw_offset = frame.header.raw_offset_start;
+
+            match frame.header.frame_kind {
+                FrameKind::Output => {
+                    if let Some(prev_end) = last_output_end_offset
+                        && raw_offset != prev_end
+                    {
+                        flush_carry(
+                            &mut utf8_carry,
+                            last_output_offset_ms,
+                            last_output_raw_offset,
+                            &mut events,
+                            &mut emitted_bytes,
+                            &mut replaced_non_utf8_bytes,
+                        );
+                    }
+                    let plain = frame.decompress()?;
+                    let combined: Vec<u8> = if utf8_carry.is_empty() {
+                        plain
+                    } else {
+                        let mut buf = std::mem::take(&mut utf8_carry);
+                        buf.extend_from_slice(&plain);
+                        buf
+                    };
+                    let (utf8_text, replaced, next_carry) = decode_utf8_streaming(&combined);
+                    replaced_non_utf8_bytes = replaced_non_utf8_bytes.saturating_add(replaced);
+                    utf8_carry = next_carry;
+                    last_output_end_offset = Some(frame.header.raw_offset_end);
+                    last_output_offset_ms = offset_ms;
+                    last_output_raw_offset = raw_offset;
+                    if !utf8_text.is_empty() {
+                        if emitted_bytes.saturating_add(utf8_text.len()) > byte_cap {
+                            truncated = true;
+                            break 'outer;
+                        }
+                        emitted_bytes = emitted_bytes.saturating_add(utf8_text.len());
+                        events.push(ReplayEventItem {
+                            offset_ms,
+                            raw_offset,
+                            kind: "output".to_string(),
+                            data: utf8_text,
+                            cols: None,
+                            rows: None,
+                        });
+                    }
+                }
+                FrameKind::Keyframe => {
+                    flush_carry(
+                        &mut utf8_carry,
+                        last_output_offset_ms,
+                        last_output_raw_offset,
+                        &mut events,
+                        &mut emitted_bytes,
+                        &mut replaced_non_utf8_bytes,
+                    );
+                    last_output_end_offset = None;
+                    let plain = frame.decompress()?;
+                    let (utf8_text, replaced) = decode_utf8_counting_replaced_bytes(&plain);
+                    replaced_non_utf8_bytes = replaced_non_utf8_bytes.saturating_add(replaced);
+                    if !utf8_text.is_empty() {
+                        if emitted_bytes.saturating_add(utf8_text.len()) > byte_cap {
+                            truncated = true;
+                            break 'outer;
+                        }
+                        emitted_bytes = emitted_bytes.saturating_add(utf8_text.len());
+                        events.push(ReplayEventItem {
+                            offset_ms,
+                            raw_offset,
+                            kind: "keyframe".to_string(),
+                            data: utf8_text,
+                            cols: None,
+                            rows: None,
+                        });
+                    }
+                }
+                FrameKind::Resize => {
+                    flush_carry(
+                        &mut utf8_carry,
+                        last_output_offset_ms,
+                        last_output_raw_offset,
+                        &mut events,
+                        &mut emitted_bytes,
+                        &mut replaced_non_utf8_bytes,
+                    );
+                    last_output_end_offset = None;
+                    let plain = frame.decompress()?;
+                    if let Some((c, r)) = parse_resize_payload(&plain) {
+                        events.push(ReplayEventItem {
+                            offset_ms,
+                            raw_offset,
+                            kind: "resize".to_string(),
+                            data: String::new(),
+                            cols: Some(c),
+                            rows: Some(r),
+                        });
+                    }
+                }
+                FrameKind::CompactionGap => {
+                    flush_carry(
+                        &mut utf8_carry,
+                        last_output_offset_ms,
+                        last_output_raw_offset,
+                        &mut events,
+                        &mut emitted_bytes,
+                        &mut replaced_non_utf8_bytes,
+                    );
+                    last_output_end_offset = None;
+                    compaction_gaps += 1;
+                    let msg = format!(
+                        "\r\n[compaction_gap: {}..{}]\r\n",
+                        frame.header.raw_offset_start, frame.header.raw_offset_end
+                    );
+                    emitted_bytes = emitted_bytes.saturating_add(msg.len());
+                    events.push(ReplayEventItem {
+                        offset_ms,
+                        raw_offset,
+                        kind: "compaction_gap".to_string(),
+                        data: msg,
+                        cols: None,
+                        rows: None,
+                    });
+                }
+                FrameKind::KeyframeOmitted => {
+                    flush_carry(
+                        &mut utf8_carry,
+                        last_output_offset_ms,
+                        last_output_raw_offset,
+                        &mut events,
+                        &mut emitted_bytes,
+                        &mut replaced_non_utf8_bytes,
+                    );
+                    last_output_end_offset = None;
+                    events.push(ReplayEventItem {
+                        offset_ms,
+                        raw_offset,
+                        kind: "keyframe_omitted".to_string(),
+                        data: String::new(),
+                        cols: None,
+                        rows: None,
+                    });
+                }
+                FrameKind::CommandMarker => {
+                    let plain = frame.decompress().unwrap_or_default();
+                    let text = String::from_utf8_lossy(&plain).into_owned();
+                    events.push(ReplayEventItem {
+                        offset_ms,
+                        raw_offset,
+                        kind: "command_marker".to_string(),
+                        data: text,
+                        cols: None,
+                        rows: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if !truncated {
+        flush_carry(
+            &mut utf8_carry,
+            last_output_offset_ms,
+            last_output_raw_offset,
+            &mut events,
+            &mut emitted_bytes,
+            &mut replaced_non_utf8_bytes,
+        );
+    }
+
+    Ok(ReplayEventsReport {
+        cols,
+        rows,
+        duration_ms,
+        events,
+        replaced_non_utf8_bytes,
+        compaction_gaps,
+        truncated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

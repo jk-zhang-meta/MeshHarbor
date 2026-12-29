@@ -163,20 +163,40 @@ pub async fn run_durable_open(
     args: &[String],
     open_opts: crate::ssh_session::SessionOpenOptions,
 ) -> Result<i32> {
+    // Board C P1 #21: explicitly validate and reject contradictory lifecycle options
+    // BEFORE creating any remote session!
+    if open_opts.detach && open_opts.ephemeral {
+        bail!("--detach cannot be combined with --ephemeral (detached sessions require persistence)");
+    }
+
     let parsed = parse_ssh_target(device)?;
-    if should_use_builtin_durable_route(
+    let builtin_plan = should_use_builtin_durable_route(
         &parsed,
         args,
         open_opts.no_resume,
         crate::ssh_resume::stdin_is_tty(),
-    )
-    .is_some()
-    {
-        // Execute read-only capability probe strictly BEFORE any mutating `Open`!
+    );
+    if open_opts.detach && builtin_plan.is_none() {
+        bail!(
+            "--detach requires a durable interactive TTY session and cannot be combined with non-interactive OpenSSH pipe flags"
+        );
+    }
+
+    let mut force_legacy_compat = false;
+    if builtin_plan.is_some() {
+        // Board C P1 #22: execute read-only TARGET peer capability probe strictly
+        // BEFORE any mutating `Open` and select the corresponding adapter!
         let cap = crate::legacy_compat::probe_peer_capabilities(parsed.device).await;
         if let crate::legacy_compat::OpenRouteSelection::LegacyCompat { disclosure } =
             crate::legacy_compat::select_route_before_open(&cap)
         {
+            if open_opts.no_record {
+                bail!(
+                    "--no-record cannot be guaranteed on pre-upgrade legacy target `{}` — upgrade the target daemon or omit --no-record",
+                    parsed.device
+                );
+            }
+            force_legacy_compat = true;
             eprintln!("{disclosure}");
         }
     }
@@ -188,13 +208,18 @@ pub async fn run_durable_open(
             std::env::set_var("MESHHARBOR_SSH_TITLE_STATUS", "1");
         }
     }
-    let create_opts = ssh_sessions::SshCreateOptions::from_raw_flags(
+    let mut create_opts = ssh_sessions::SshCreateOptions::from_raw_flags(
         open_opts.name,
         open_opts.tags,
         open_opts.ttl.as_deref(),
         open_opts.ephemeral,
         open_opts.carrier.as_deref(),
     )?;
+    create_opts.detach = open_opts.detach;
+    create_opts.notify = open_opts.notify;
+    create_opts.no_record = open_opts.no_record;
+    create_opts.cjk_width = open_opts.cjk_width;
+    create_opts.force_legacy_compat = force_legacy_compat;
     run_open_impl(device, session_secs, args, open_opts.no_resume, create_opts).await
 }
 
@@ -306,6 +331,11 @@ async fn run_open_impl(
             tags: create_opts.tags,
             ttl: create_opts.ttl,
             carrier: create_opts.carrier,
+            detach: create_opts.detach,
+            notify: create_opts.notify,
+            no_record: create_opts.no_record,
+            cjk_width: create_opts.cjk_width,
+            force_legacy_compat: create_opts.force_legacy_compat,
         })
         .await;
     }

@@ -1060,8 +1060,16 @@ async fn dispatch_ssh_subcommand(sub: SshSubcommand) -> Result<i32> {
             reference,
             watch,
             takeover,
-            handoff: _,
+            handoff,
         } => {
+            if handoff {
+                if watch || takeover {
+                    bail!(
+                        "mutually exclusive flags: `--handoff` cannot be combined with `--watch` or `--takeover`"
+                    );
+                }
+                return crate::ssh_session::cmd_attach_handoff(&reference).await;
+            }
             crate::sshcmd::ssh_sessions::run_command(M::Attach {
                 reference,
                 watch,

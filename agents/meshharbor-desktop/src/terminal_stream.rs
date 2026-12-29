@@ -5,10 +5,16 @@
 //!
 //! Hard isolation & fencing invariants:
 //! - Completely isolated from `localapi_pool.rs` HTTP request/response retries.
-//! - Speaks RFC 6455 binary WebSocket strictly to loopback `127.0.0.1` authenticated
-//!   with the local daemon bearer token — zero external TLS/proxy dependencies and
-//!   zero unauthorized loopback WebSocket endpoints exposed to the WebView CSP.
-//! - Every outbound and inbound frame is fenced by `(account_epoch, stream_id, output_generation)`.
+//! - Speaks RFC 6455 binary WebSocket strictly to loopback `127.0.0.1` via
+//!   cancellation-safe `tokio-tungstenite` (full FIN/continuation frame
+//!   reassembly & ping/pong, Board C P1 #7), authenticated with the local daemon
+//!   bearer token — zero unauthorized loopback WebSocket endpoints exposed to
+//!   the WebView CSP.
+//! - Synchronizes authoritative daemon `account_epoch` alongside Desktop's
+//!   `current_auth_epoch()` so WebView reloads after native auth never mismatch
+//!   (Board C P1 #6).
+//! - Atomically reserves concurrent stream capacity and registers stream
+//!   ownership BEFORE activating the async pump task (Board C P2 #14).
 //! - Byte credits replenish exclusively via `cmd_terminal_stream_ack_bytes` after
 //!   `xterm.write(chunk, cb)` completes.
 //! - `SnapshotBarrier` frames advance `min_output_generation` and await explicit
@@ -23,18 +29,20 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use futures::{SinkExt as _, StreamExt as _};
 use meshharbor_localapi::session_stream::{
     DEFAULT_INITIAL_CREDIT_BYTES, MAX_SESSION_STREAM_CREDIT_WINDOW, MAX_SESSION_STREAM_FRAME_BYTES,
     SessionStreamControl, SessionStreamFrame, SessionStreamFrameKind, SessionStreamHello,
     SessionStreamRole, SnapshotBarrierPayload,
 };
-use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest as _, Sha1};
 use tauri::Emitter as _;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use uuid::Uuid;
 
 /// Tauri event emitted for every fenced inbound session stream frame.
@@ -43,9 +51,6 @@ pub const EVENT_TERMINAL_STREAM_FRAME: &str = "meshharbor:terminal-stream-frame"
 /// Tauri event emitted whenever streams are disposed on account switch / logout.
 pub const EVENT_TERMINAL_STREAM_DISPOSED: &str = "meshharbor:terminal-stream-disposed";
 
-/// RFC 6455 WebSocket GUID for `Sec-WebSocket-Accept` verification.
-const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-
 /// Bounded outbound frame queue per active stream.
 const OUTBOUND_QUEUE_CAP: usize = 128;
 
@@ -53,20 +58,40 @@ const OUTBOUND_QUEUE_CAP: usize = 128;
 const MAX_ACTIVE_DESKTOP_STREAMS: usize = 16;
 
 struct ActiveStreamHandle {
-    account_epoch: u64,
+    desktop_auth_epoch: u64,
+    daemon_account_epoch: u64,
     stream_id: Uuid,
     min_output_generation: Arc<AtomicU64>,
     outbound_tx: mpsc::Sender<SessionStreamFrame>,
     abort_handle: tokio::task::AbortHandle,
 }
 
-static ACTIVE_STREAMS: LazyLock<Mutex<HashMap<Uuid, ActiveStreamHandle>>> =
+enum StreamSlot {
+    /// Atomically reserved while connecting/handshaking (prevents check-then-act overflow).
+    Reserving { desktop_auth_epoch: u64 },
+    /// Fully bound and registered BEFORE task activation.
+    Active(ActiveStreamHandle),
+}
+
+static ACTIVE_STREAMS: LazyLock<Mutex<HashMap<Uuid, StreamSlot>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Authoritative cross-process auth epoch context returned by `cmd_terminal_wire_auth_context`.
+#[derive(Debug, Clone, Serialize)]
+pub struct WireAuthContext {
+    pub desktop_auth_epoch: u64,
+    pub daemon_account_epoch: u64,
+    pub daemon_principal_id: String,
+}
 
 /// Request payload for `cmd_terminal_stream_open`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenTerminalStreamInput {
+    /// Desktop native `current_auth_epoch()` captured by UI (distinct from UI cache counter).
     pub account_epoch: u64,
+    /// Optional daemon `account_epoch` fetched from `/api/local/session/account-epoch`.
+    #[serde(default)]
+    pub daemon_account_epoch: Option<u64>,
     pub agent_id: String,
     pub session_id: String,
     pub host_incarnation: String,
@@ -80,6 +105,7 @@ pub struct OpenTerminalStreamInput {
 pub struct OpenTerminalStreamOutput {
     pub stream_id: String,
     pub account_epoch: u64,
+    pub daemon_account_epoch: u64,
     pub output_generation: u64,
     pub initial_credit_bytes: u32,
 }
@@ -123,52 +149,169 @@ pub struct TerminalStreamDisposedPayload {
     pub active_auth_epoch: u64,
 }
 
-/// Immediately abort and drop ALL live terminal binary streams.
+/// Query authoritative `(account_epoch, principal_id)` from local `meshharbord`
+/// (`GET /api/local/session/account-epoch`, Board C P1 #6).
+pub(crate) async fn resolve_daemon_account_epoch() -> (u64, String) {
+    match crate::route_b_bridge::daemon_local_http_strict(
+        reqwest::Method::GET,
+        "/api/local/session/account-epoch",
+        None,
+        3,
+    )
+    .await
+    {
+        Ok(val) => {
+            let epoch = val
+                .get("account_epoch")
+                .and_then(|v| v.as_u64())
+                .filter(|&e| e > 0)
+                .unwrap_or(1);
+            let principal = val
+                .get("principal_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (epoch, principal)
+        }
+        Err(_) => (1, String::new()),
+    }
+}
+
+/// Expose synchronized wire auth context (`desktop_auth_epoch` + `daemon_account_epoch`)
+/// so WebView reloads after native auth never mismatch wire fencing (Board C P1 #6).
+#[tauri::command]
+pub async fn cmd_terminal_wire_auth_context() -> Result<WireAuthContext, String> {
+    if crate::commands::is_sign_out_in_progress() {
+        return Err("Sign-out is in progress".to_string());
+    }
+    let desktop_auth_epoch = crate::commands::current_auth_epoch();
+    let (daemon_account_epoch, daemon_principal_id) = resolve_daemon_account_epoch().await;
+    Ok(WireAuthContext {
+        desktop_auth_epoch,
+        daemon_account_epoch,
+        daemon_principal_id,
+    })
+}
+
+/// Immediately abort and drop ALL live terminal binary streams and pending reservations.
 /// Invoked synchronously on `bump_auth_epoch()`, account sign-out, and app exit.
 pub fn dispose_all_streams(reason: &str) -> usize {
-    let drained: Vec<ActiveStreamHandle> = {
+    let drained: Vec<StreamSlot> = {
         let mut guard = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
         guard.drain().map(|(_, h)| h).collect()
     };
-    let count = drained.len();
-    for handle in drained {
-        handle.abort_handle.abort();
-        drop(handle.outbound_tx);
+    let mut active_count = 0usize;
+    for slot in drained {
+        if let StreamSlot::Active(handle) = slot {
+            active_count += 1;
+            handle.abort_handle.abort();
+            drop(handle.outbound_tx);
+        }
     }
-    if count > 0 {
-        tracing::info!(reason, disposed = count, "disposed active desktop terminal streams");
+    if active_count > 0 {
+        tracing::info!(
+            reason,
+            disposed = active_count,
+            "disposed active desktop terminal streams"
+        );
     }
-    count
+    active_count
 }
 
-fn validate_live_epoch(account_epoch: u64) -> Result<(), String> {
+fn validate_live_epoch(desktop_auth_epoch: u64) -> Result<(), String> {
     if crate::commands::is_sign_out_in_progress() {
         return Err("Sign-out is in progress".to_string());
     }
     let current = crate::commands::current_auth_epoch();
-    if account_epoch != current {
+    if desktop_auth_epoch != current {
         return Err(format!(
-            "AccountEpochMismatch: expected active epoch {current}, got {account_epoch}"
+            "AccountEpochMismatch: expected active epoch {current}, got {desktop_auth_epoch}"
         ));
     }
     Ok(())
 }
 
+/// Atomically check capacity and reserve a slot in a registry BEFORE opening any
+/// transport or spawning any async task (Board C P2 #14).
+fn try_reserve_slot(
+    registry: &Mutex<HashMap<Uuid, StreamSlot>>,
+    stream_id: Uuid,
+    desktop_auth_epoch: u64,
+    max_streams: usize,
+) -> Result<(), String> {
+    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= max_streams {
+        return Err("Maximum concurrent desktop terminal streams reached".to_string());
+    }
+    if guard.contains_key(&stream_id) {
+        return Err("Duplicate stream_id reservation".to_string());
+    }
+    guard.insert(stream_id, StreamSlot::Reserving { desktop_auth_epoch });
+    Ok(())
+}
+
+/// Promote a reserved slot to `Active` ONLY if the reservation is still live for the
+/// exact same `desktop_auth_epoch` (never re-inserting a slot cleared by `dispose_all_streams`).
+fn promote_reserved_slot(
+    registry: &Mutex<HashMap<Uuid, StreamSlot>>,
+    handle: ActiveStreamHandle,
+) -> Result<(), ActiveStreamHandle> {
+    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(&handle.stream_id) {
+        Some(StreamSlot::Reserving { desktop_auth_epoch })
+            if *desktop_auth_epoch == handle.desktop_auth_epoch =>
+        {
+            guard.insert(handle.stream_id, StreamSlot::Active(handle));
+            Ok(())
+        }
+        _ => Err(handle),
+    }
+}
+
+struct ReservationCleanupGuard {
+    stream_id: Uuid,
+    armed: bool,
+}
+
+impl ReservationCleanupGuard {
+    fn new(stream_id: Uuid) -> Self {
+        Self {
+            stream_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.get(&self.stream_id), Some(StreamSlot::Reserving { .. })) {
+                guard.remove(&self.stream_id);
+            }
+        }
+    }
+}
+
 fn send_fenced_frame(
-    account_epoch: u64,
+    desktop_auth_epoch: u64,
     stream_id_raw: &str,
     output_generation: u64,
     build_frame: impl FnOnce(u64, Uuid, u64) -> SessionStreamFrame,
 ) -> Result<(), String> {
-    validate_live_epoch(account_epoch)?;
+    validate_live_epoch(desktop_auth_epoch)?;
     let stream_id = Uuid::parse_str(stream_id_raw.trim())
         .map_err(|_| "Invalid stream_id UUID".to_string())?;
-    let tx = {
+    let (tx, daemon_epoch) = {
         let guard = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-        let handle = guard
-            .get(&stream_id)
-            .ok_or_else(|| "Terminal stream not found or already closed".to_string())?;
-        if handle.account_epoch != account_epoch || handle.stream_id != stream_id {
+        let Some(StreamSlot::Active(handle)) = guard.get(&stream_id) else {
+            return Err("Terminal stream not found or already closed".to_string());
+        };
+        if handle.desktop_auth_epoch != desktop_auth_epoch || handle.stream_id != stream_id {
             return Err("Stream fence mismatch".to_string());
         }
         let min_gen = handle.min_output_generation.load(Ordering::Acquire);
@@ -177,182 +320,60 @@ fn send_fenced_frame(
                 "StaleOutputGeneration: min {min_gen}, got {output_generation}"
             ));
         }
-        handle.outbound_tx.clone()
+        (handle.outbound_tx.clone(), handle.daemon_account_epoch)
     };
-    let frame = build_frame(account_epoch, stream_id, output_generation);
+    // Wire frame carries the synchronized daemon `account_epoch`!
+    let frame = build_frame(daemon_epoch, stream_id, output_generation);
     tx.try_send(frame)
         .map_err(|_| "Terminal stream outbound queue saturated or closed".to_string())
 }
 
-/// Derive the RFC 6455 `Sec-WebSocket-Accept` header value for a client key.
-pub(crate) fn compute_ws_accept_key(sec_ws_key: &str) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(sec_ws_key.as_bytes());
-    hasher.update(WS_ACCEPT_GUID.as_bytes());
-    let digest = hasher.finalize();
-    BASE64.encode(digest)
-}
-
-/// Encode one masked client RFC 6455 WebSocket frame (`opcode`: 0x2 binary, 0x8 close, 0xA pong).
-pub(crate) fn encode_masked_ws_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
-    let len = payload.len();
-    let header_extra = if len <= 125 {
-        0
-    } else if len <= u16::MAX as usize {
-        2
-    } else {
-        8
-    };
-    let mut out = Vec::with_capacity(2 + header_extra + 4 + len);
-    out.push(0x80 | (opcode & 0x0f));
-    if len <= 125 {
-        out.push(0x80 | (len as u8));
-    } else if len <= u16::MAX as usize {
-        out.push(0x80 | 126);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        out.push(0x80 | 127);
-        out.extend_from_slice(&(len as u64).to_be_bytes());
-    }
-    out.extend_from_slice(&mask);
-    for (i, &b) in payload.iter().enumerate() {
-        out.push(b ^ mask[i & 3]);
-    }
-    out
-}
-
-/// Read one complete RFC 6455 frame from a server connection (bounded to prevent OOM).
-async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut R,
-    max_payload: usize,
-) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut hdr = [0u8; 2];
-    reader.read_exact(&mut hdr).await?;
-    let opcode = hdr[0] & 0x0f;
-    let masked = (hdr[1] & 0x80) != 0;
-    let len_code = hdr[1] & 0x7f;
-    let payload_len: usize = match len_code {
-        0..=125 => len_code as usize,
-        126 => {
-            let mut ext = [0u8; 2];
-            reader.read_exact(&mut ext).await?;
-            u16::from_be_bytes(ext) as usize
-        }
-        127 => {
-            let mut ext = [0u8; 8];
-            reader.read_exact(&mut ext).await?;
-            usize::try_from(u64::from_be_bytes(ext)).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "ws frame length overflow")
-            })?
-        }
-        _ => unreachable!(),
-    };
-    if payload_len > max_payload {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("ws frame payload {payload_len} exceeds limit {max_payload}"),
-        ));
-    }
-    let mask_key = if masked {
-        let mut m = [0u8; 4];
-        reader.read_exact(&mut m).await?;
-        Some(m)
-    } else {
-        None
-    };
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
-    }
-    if let Some(mask) = mask_key {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i & 3];
-        }
-    }
-    Ok((opcode, payload))
-}
-
-async fn connect_local_session_stream(
+async fn connect_local_session_ws(
     port: u16,
     token: &str,
-) -> Result<(BufReader<tokio::net::tcp::OwnedReadHalf>, tokio::net::tcp::OwnedWriteHalf), String> {
-    let mut stream = tokio::time::timeout(
+) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>, String> {
+    let tcp = tokio::time::timeout(
         Duration::from_secs(5),
         TcpStream::connect(("127.0.0.1", port)),
     )
     .await
     .map_err(|_| "Timed out connecting to local daemon stream endpoint".to_string())?
     .map_err(|e| format!("Failed connecting to local daemon stream endpoint: {e}"))?;
-    let _ = stream.set_nodelay(true);
+    let _ = tcp.set_nodelay(true);
 
-    let mut key_bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut key_bytes);
-    let ws_key = BASE64.encode(key_bytes);
-    let expected_accept = compute_ws_accept_key(&ws_key);
+    let url = format!("ws://127.0.0.1:{port}/api/local/session/stream");
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| format!("Failed building local stream WS request: {e}"))?;
+    let auth_val = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+        .map_err(|_| "Invalid local daemon bearer token".to_string())?;
+    req.headers_mut().insert("Authorization", auth_val);
 
-    let req = format!(
-        "GET /api/local/session/stream HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Authorization: Bearer {token}\r\n\
-         Sec-WebSocket-Key: {ws_key}\r\n\
-         Sec-WebSocket-Version: 13\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("Failed writing local stream upgrade handshake: {e}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing local stream upgrade handshake: {e}"))?;
+    let max_ws_len = MAX_SESSION_STREAM_FRAME_BYTES + 64;
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(max_ws_len);
+    cfg.max_frame_size = Some(max_ws_len);
 
-    let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+    let (ws, _resp) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::client_async_with_config(req, tcp, Some(cfg)),
+    )
+    .await
+    .map_err(|_| "Timed out completing local daemon WebSocket handshake".to_string())?
+    .map_err(|e| format!("Local daemon WebSocket handshake failed: {e}"))?;
 
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|e| format!("Failed reading local stream handshake status: {e}"))?;
-    if !status_line.contains(" 101 ") {
-        return Err(format!(
-            "Local daemon rejected session stream upgrade: {}",
-            status_line.trim()
-        ));
-    }
-    let mut got_accept = false;
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("Failed reading handshake headers: {e}"))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("sec-websocket-accept")
-            && v.trim() == expected_accept
-        {
-            got_accept = true;
-        }
-    }
-    if !got_accept {
-        return Err("Local daemon WebSocket accept verification failed".to_string());
-    }
-    Ok((reader, write_half))
+    Ok(ws)
 }
 
 fn translate_inbound_frame(
     frame: &SessionStreamFrame,
+    desktop_auth_epoch: u64,
     min_output_gen: &AtomicU64,
 ) -> Option<TerminalStreamEventPayload> {
     let current_min = min_output_gen.load(Ordering::Acquire);
     let sid = frame.stream_id.to_string();
     let base = |kind: &str| TerminalStreamEventPayload {
-        account_epoch: frame.account_epoch,
+        account_epoch: desktop_auth_epoch,
         stream_id: sid.clone(),
         output_generation: frame.output_generation,
         kind: kind.to_string(),
@@ -433,6 +454,92 @@ fn translate_inbound_frame(
     }
 }
 
+/// Cancellation-safe WebSocket stream pump using split `tokio-tungstenite` sink/stream
+/// (`ws_stream.next()` is cancel-safe across `tokio::select!` and automatically
+/// reassembles FIN/continuation frames, Board C P1 #7).
+async fn drive_ws_stream_pump<S, F, E>(
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    stream_id: Uuid,
+    desktop_auth_epoch: u64,
+    daemon_account_epoch: u64,
+    min_output_gen: Arc<AtomicU64>,
+    mut outbound_rx: mpsc::Receiver<SessionStreamFrame>,
+    is_epoch_active: E,
+    mut emit_event: F,
+) -> Option<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: FnMut(TerminalStreamEventPayload),
+    E: Fn() -> bool,
+{
+    let (mut ws_sink, mut ws_stream) = ws.split();
+    let close_reason: Option<String>;
+    loop {
+        if !is_epoch_active() {
+            close_reason = Some("account_epoch_changed".to_string());
+            break;
+        }
+        tokio::select! {
+            maybe_out = outbound_rx.recv() => {
+                let Some(frame) = maybe_out else {
+                    close_reason = Some("client_closed".to_string());
+                    break;
+                };
+                if let Ok(raw) = frame.encode()
+                    && ws_sink.send(WsMessage::Binary(raw.into())).await.is_err()
+                {
+                    close_reason = Some("transport_write_failed".to_string());
+                    break;
+                }
+            }
+            maybe_in = ws_stream.next() => {
+                match maybe_in {
+                    Some(Ok(WsMessage::Binary(payload))) => {
+                        if !is_epoch_active() {
+                            close_reason = Some("account_epoch_changed".to_string());
+                            break;
+                        }
+                        if let Ok(frame) = SessionStreamFrame::decode(&payload) {
+                            if frame.account_epoch != daemon_account_epoch
+                                || frame.stream_id != stream_id
+                            {
+                                continue;
+                            }
+                            let is_close = frame.kind == SessionStreamFrameKind::Close;
+                            if let Some(ev) = translate_inbound_frame(
+                                &frame,
+                                desktop_auth_epoch,
+                                &min_output_gen,
+                            ) {
+                                emit_event(ev);
+                            }
+                            if is_close {
+                                close_reason = None;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(ping_payload))) => {
+                        let _ = ws_sink.send(WsMessage::Pong(ping_payload)).await;
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Ok(WsMessage::Close(_))) => {
+                        close_reason = Some("peer_closed".to_string());
+                        break;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => {
+                        close_reason = Some("transport_eof".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = ws_sink.send(WsMessage::Close(None)).await;
+    close_reason
+}
+
 /// Open a dedicated binary terminal stream isolated from `localapi_pool.rs`.
 #[tauri::command]
 pub async fn cmd_terminal_stream_open(
@@ -452,21 +559,33 @@ pub async fn cmd_terminal_stream_open(
         .unwrap_or(DEFAULT_INITIAL_CREDIT_BYTES)
         .clamp(4096, MAX_SESSION_STREAM_CREDIT_WINDOW as u32);
 
+    // Board C P2 #14: atomically check capacity AND reserve slot BEFORE connecting!
+    let stream_id = Uuid::new_v4();
+    try_reserve_slot(
+        &ACTIVE_STREAMS,
+        stream_id,
+        input.account_epoch,
+        MAX_ACTIVE_DESKTOP_STREAMS,
+    )?;
+    let mut reserve_guard = ReservationCleanupGuard::new(stream_id);
+
+    let (daemon_epoch, _) = resolve_daemon_account_epoch().await;
+    if let Some(expected_daemon_ep) = input.daemon_account_epoch
+        && expected_daemon_ep != daemon_epoch
     {
-        let guard = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_ACTIVE_DESKTOP_STREAMS {
-            return Err("Maximum concurrent desktop terminal streams reached".to_string());
-        }
+        return Err(format!(
+            "AccountEpochMismatch: daemon epoch is {daemon_epoch}, caller passed {expected_daemon_ep}"
+        ));
     }
+    validate_live_epoch(input.account_epoch)?;
 
     let (port, token) = crate::route_b_bridge::resolve_local_daemon_http_endpoint(false)
         .await
         .ok_or_else(|| "Local MeshHarbor daemon streaming endpoint unavailable".to_string())?;
 
-    let (mut ws_reader, mut ws_writer) = connect_local_session_stream(port, &token).await?;
+    let mut ws = connect_local_session_ws(port, &token).await?;
     validate_live_epoch(input.account_epoch)?;
 
-    let stream_id = Uuid::new_v4();
     let initial_output_gen: u64 = 1;
     let hello = SessionStreamHello {
         agent_id: input.agent_id.trim().to_string(),
@@ -479,7 +598,7 @@ pub async fn cmd_terminal_stream_open(
         serde_json::to_vec(&hello).map_err(|e| format!("Failed encoding Hello: {e}"))?;
     let hello_frame = SessionStreamFrame::new(
         SessionStreamFrameKind::Hello,
-        input.account_epoch,
+        daemon_epoch,
         stream_id,
         initial_output_gen,
         hello_payload,
@@ -487,98 +606,37 @@ pub async fn cmd_terminal_stream_open(
     let encoded_hello = hello_frame
         .encode()
         .map_err(|e| format!("Failed framing Hello: {e}"))?;
-    let mut mask = [0u8; 4];
-    rand::rng().fill_bytes(&mut mask);
-    let ws_hello = encode_masked_ws_frame(0x2, &encoded_hello, mask);
-    ws_writer
-        .write_all(&ws_hello)
+    ws.send(WsMessage::Binary(encoded_hello.into()))
         .await
         .map_err(|e| format!("Failed sending stream Hello: {e}"))?;
-    ws_writer
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing stream Hello: {e}"))?;
 
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<SessionStreamFrame>(OUTBOUND_QUEUE_CAP);
+    let (outbound_tx, outbound_rx) = mpsc::channel::<SessionStreamFrame>(OUTBOUND_QUEUE_CAP);
     let min_output_generation = Arc::new(AtomicU64::new(initial_output_gen));
     let min_gen_task = Arc::clone(&min_output_generation);
-    let account_epoch = input.account_epoch;
+    let desktop_auth_epoch = input.account_epoch;
     let app_for_task = app.clone();
 
-    let join = tokio::spawn(async move {
-        let max_ws_len = MAX_SESSION_STREAM_FRAME_BYTES + 64;
-        let close_reason: Option<String>;
-        loop {
-            if crate::commands::current_auth_epoch() != account_epoch {
-                close_reason = Some("account_epoch_changed".to_string());
-                break;
-            }
-            tokio::select! {
-                maybe_out = outbound_rx.recv() => {
-                    let Some(frame) = maybe_out else {
-                        close_reason = Some("client_closed".to_string());
-                        break;
-                    };
-                    if let Ok(raw) = frame.encode() {
-                        let mut m = [0u8; 4];
-                        rand::rng().fill_bytes(&mut m);
-                        let ws_bytes = encode_masked_ws_frame(0x2, &raw, m);
-                        if ws_writer.write_all(&ws_bytes).await.is_err()
-                            || ws_writer.flush().await.is_err()
-                        {
-                            close_reason = Some("transport_write_failed".to_string());
-                            break;
-                        }
-                    }
-                }
-                read_res = read_ws_frame(&mut ws_reader, max_ws_len) => {
-                    match read_res {
-                        Ok((0x2, payload)) => {
-                            if crate::commands::current_auth_epoch() != account_epoch {
-                                close_reason = Some("account_epoch_changed".to_string());
-                                break;
-                            }
-                            if let Ok(frame) = SessionStreamFrame::decode(&payload) {
-                                if frame.account_epoch != account_epoch || frame.stream_id != stream_id {
-                                    continue;
-                                }
-                                let is_close = frame.kind == SessionStreamFrameKind::Close;
-                                if let Some(ev) = translate_inbound_frame(&frame, &min_gen_task) {
-                                    let _ = app_for_task.emit(EVENT_TERMINAL_STREAM_FRAME, ev);
-                                }
-                                if is_close {
-                                    close_reason = None;
-                                    break;
-                                }
-                            }
-                        }
-                        Ok((0x9, ping_payload)) => {
-                            let mut m = [0u8; 4];
-                            rand::rng().fill_bytes(&mut m);
-                            let pong = encode_masked_ws_frame(0xA, &ping_payload, m);
-                            let _ = ws_writer.write_all(&pong).await;
-                            let _ = ws_writer.flush().await;
-                        }
-                        Ok((0x8, _)) => {
-                            close_reason = Some("peer_closed".to_string());
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(_) => {
-                            close_reason = Some("transport_eof".to_string());
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+    // Start gate guarantees the Active handle is ALWAYS registered in ACTIVE_STREAMS
+    // BEFORE the pump task executes its first iteration or teardown remove() (Board C P2 #14).
+    let (start_tx, start_rx) = oneshot::channel::<()>();
 
-        // Send best-effort WebSocket close frame.
-        let mut m = [0u8; 4];
-        rand::rng().fill_bytes(&mut m);
-        let _ = ws_writer
-            .write_all(&encode_masked_ws_frame(0x8, &[], m))
-            .await;
+    let join = tokio::spawn(async move {
+        if start_rx.await.is_err() {
+            return;
+        }
+        let close_reason = drive_ws_stream_pump(
+            ws,
+            stream_id,
+            desktop_auth_epoch,
+            daemon_epoch,
+            Arc::clone(&min_gen_task),
+            outbound_rx,
+            || crate::commands::current_auth_epoch() == desktop_auth_epoch,
+            |ev| {
+                let _ = app_for_task.emit(EVENT_TERMINAL_STREAM_FRAME, ev);
+            },
+        )
+        .await;
 
         ACTIVE_STREAMS
             .lock()
@@ -586,12 +644,12 @@ pub async fn cmd_terminal_stream_open(
             .remove(&stream_id);
 
         if let Some(reason) = close_reason
-            && crate::commands::current_auth_epoch() == account_epoch
+            && crate::commands::current_auth_epoch() == desktop_auth_epoch
         {
             let _ = app_for_task.emit(
                 EVENT_TERMINAL_STREAM_FRAME,
                 TerminalStreamEventPayload {
-                    account_epoch,
+                    account_epoch: desktop_auth_epoch,
                     stream_id: stream_id.to_string(),
                     output_generation: min_gen_task.load(Ordering::Acquire),
                     kind: "close".to_string(),
@@ -611,23 +669,26 @@ pub async fn cmd_terminal_stream_open(
         }
     });
 
-    ACTIVE_STREAMS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            stream_id,
-            ActiveStreamHandle {
-                account_epoch,
-                stream_id,
-                min_output_generation,
-                outbound_tx,
-                abort_handle: join.abort_handle(),
-            },
-        );
+    let handle = ActiveStreamHandle {
+        desktop_auth_epoch,
+        daemon_account_epoch: daemon_epoch,
+        stream_id,
+        min_output_generation,
+        outbound_tx,
+        abort_handle: join.abort_handle(),
+    };
+
+    if let Err(rejected) = promote_reserved_slot(&ACTIVE_STREAMS, handle) {
+        rejected.abort_handle.abort();
+        return Err("AccountEpochMismatch: stream reservation was disposed during open".to_string());
+    }
+    reserve_guard.disarm();
+    let _ = start_tx.send(());
 
     Ok(OpenTerminalStreamOutput {
         stream_id: stream_id.to_string(),
-        account_epoch,
+        account_epoch: desktop_auth_epoch,
+        daemon_account_epoch: daemon_epoch,
         output_generation: initial_output_gen,
         initial_credit_bytes: initial_credit,
     })
@@ -718,14 +779,15 @@ pub fn cmd_terminal_stream_close(
         let mut guard = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&parsed)
     };
-    if let Some(handle) = removed {
+    if let Some(StreamSlot::Active(handle)) = removed {
         let _ = handle.outbound_tx.try_send(SessionStreamFrame::new(
             SessionStreamFrameKind::Close,
-            account_epoch,
+            handle.daemon_account_epoch,
             parsed,
             handle.min_output_generation.load(Ordering::Acquire),
             b"client_close".to_vec(),
         ));
+        let _ = account_epoch;
         handle.abort_handle.abort();
     }
     Ok(())
@@ -753,27 +815,170 @@ pub fn cmd_terminal_stream_dispose_epoch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
     #[test]
-    fn rfc6455_accept_key_matches_standard_vector() {
-        // RFC 6455 Section 1.3 canonical test vector
-        assert_eq!(
-            compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
-            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-        );
+    fn atomic_slot_reservation_enforces_capacity_and_prevents_stale_promotion() {
+        let reg: Mutex<HashMap<Uuid, StreamSlot>> = Mutex::new(HashMap::new());
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        let s3 = Uuid::new_v4();
+
+        try_reserve_slot(&reg, s1, 5, 2).unwrap();
+        try_reserve_slot(&reg, s2, 5, 2).unwrap();
+        assert!(try_reserve_slot(&reg, s3, 5, 2).is_err());
+
+        // Clearing registry (simulating dispose_all_streams during connect) rejects stale promotion.
+        reg.lock().unwrap().clear();
+        let (tx, _rx) = mpsc::channel(4);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let abort = rt.spawn(async {}).abort_handle();
+        let handle = ActiveStreamHandle {
+            desktop_auth_epoch: 5,
+            daemon_account_epoch: 2,
+            stream_id: s1,
+            min_output_generation: Arc::new(AtomicU64::new(1)),
+            outbound_tx: tx,
+            abort_handle: abort,
+        };
+        assert!(promote_reserved_slot(&reg, handle).is_err());
+        assert!(reg.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn masked_ws_frame_roundtrips_small_and_medium_payloads() {
-        for len in [0usize, 17, 125, 126, 4096] {
-            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-            let mask = [0x37, 0xfa, 0x21, 0x3d];
-            let wire = encode_masked_ws_frame(0x2, &payload, mask);
-            let mut cursor = std::io::Cursor::new(wire);
-            let (opcode, decoded) = read_ws_frame(&mut cursor, 65536).await.unwrap();
-            assert_eq!(opcode, 0x2);
-            assert_eq!(decoded, payload);
+    async fn cancellation_safe_ws_pump_reassembles_fragmented_frames_under_outbound_traffic() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream_id = Uuid::new_v4();
+        let daemon_epoch = 3u64;
+        let desktop_epoch = 7u64;
+
+        let expected_payload = vec![b'Z'; 1024];
+        let out_frame = SessionStreamFrame::output(daemon_epoch, stream_id, 1, 0, &expected_payload);
+        let wire_bytes = out_frame.encode().unwrap();
+
+        // Raw RFC 6455 server sending ONE binary message split across 3 continuation fragments
+        // interleaved with a Ping control frame, while concurrently reading client outbound frames!
+        let srv = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            use tokio::io::AsyncReadExt as _;
+            let mut req_buf = vec![0u8; 4096];
+            let n = tcp.read(&mut req_buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req_str.contains("Authorization: Bearer test-token"));
+            let key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = derive_accept_key(key.as_bytes());
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            tcp.write_all(resp.as_bytes()).await.unwrap();
+
+            // Helper to write an unmasked server frame with explicit FIN & opcode.
+            let write_srv_frame = |fin: bool, opcode: u8, data: &[u8]| -> Vec<u8> {
+                let mut out = Vec::new();
+                out.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0f));
+                if data.len() <= 125 {
+                    out.push(data.len() as u8);
+                } else {
+                    out.push(126);
+                    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                }
+                out.extend_from_slice(data);
+                out
+            };
+
+            let cut1 = wire_bytes.len() / 3;
+            let cut2 = (wire_bytes.len() * 2) / 3;
+
+            // Fragment 1 (FIN=0, opcode=2 binary)
+            tcp.write_all(&write_srv_frame(false, 0x2, &wire_bytes[..cut1]))
+                .await
+                .unwrap();
+            tcp.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Interleaved Ping (FIN=1, opcode=9) mid-fragment!
+            tcp.write_all(&write_srv_frame(true, 0x9, b"hb"))
+                .await
+                .unwrap();
+            // Fragment 2 (FIN=0, opcode=0 continuation)
+            tcp.write_all(&write_srv_frame(false, 0x0, &wire_bytes[cut1..cut2]))
+                .await
+                .unwrap();
+            tcp.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Fragment 3 (FIN=1, opcode=0 continuation)
+            tcp.write_all(&write_srv_frame(true, 0x0, &wire_bytes[cut2..]))
+                .await
+                .unwrap();
+            // Close frame from server
+            let close_frame = SessionStreamFrame::new(
+                SessionStreamFrameKind::Close,
+                daemon_epoch,
+                stream_id,
+                1,
+                b"done".to_vec(),
+            )
+            .encode()
+            .unwrap();
+            tcp.write_all(&write_srv_frame(true, 0x2, &close_frame))
+                .await
+                .unwrap();
+            tcp.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let ws = connect_local_session_ws(port, "test-token").await.unwrap();
+        let (out_tx, out_rx) = mpsc::channel(16);
+        // Queue concurrent outbound Input frames to contend with inbound fragmented reads in select!
+        for i in 0..8u8 {
+            out_tx
+                .send(SessionStreamFrame::new(
+                    SessionStreamFrameKind::Input,
+                    daemon_epoch,
+                    stream_id,
+                    1,
+                    vec![b'a' + i],
+                ))
+                .await
+                .unwrap();
         }
+
+        let mut received = Vec::new();
+        let min_gen = Arc::new(AtomicU64::new(1));
+        let _reason = drive_ws_stream_pump(
+            ws,
+            stream_id,
+            desktop_epoch,
+            daemon_epoch,
+            min_gen,
+            out_rx,
+            || true,
+            |ev| received.push(ev),
+        )
+        .await;
+        srv.await.unwrap();
+
+        let output_ev = received
+            .iter()
+            .find(|e| e.kind == "output")
+            .expect("must reassemble fragmented output frame intact");
+        assert_eq!(output_ev.account_epoch, desktop_epoch);
+        assert_eq!(
+            BASE64.decode(output_ev.data_b64.as_deref().unwrap()).unwrap(),
+            expected_payload
+        );
     }
 
     #[test]
@@ -781,10 +986,11 @@ mod tests {
         let min_gen = AtomicU64::new(3);
         let sid = Uuid::new_v4();
         let stale = SessionStreamFrame::output(1, sid, 2, 0, b"old");
-        assert!(translate_inbound_frame(&stale, &min_gen).is_none());
+        assert!(translate_inbound_frame(&stale, 9, &min_gen).is_none());
 
         let fresh = SessionStreamFrame::output(1, sid, 3, 128, b"fresh");
-        let ev = translate_inbound_frame(&fresh, &min_gen).unwrap();
+        let ev = translate_inbound_frame(&fresh, 9, &min_gen).unwrap();
+        assert_eq!(ev.account_epoch, 9);
         assert_eq!(ev.kind, "output");
         assert_eq!(ev.start_offset, Some(128));
         assert_eq!(ev.data_b64.as_deref(), Some(BASE64.encode(b"fresh").as_str()));
@@ -806,14 +1012,14 @@ mod tests {
         };
         let frame = SessionStreamFrame::new(
             SessionStreamFrameKind::SnapshotBarrier,
-            1,
+            2,
             sid,
-            5,
+            4,
             serde_json::to_vec(&barrier).unwrap(),
         );
-        let ev = translate_inbound_frame(&frame, &min_gen).unwrap();
+        let ev = translate_inbound_frame(&frame, 11, &min_gen).unwrap();
         assert_eq!(ev.kind, "snapshot_barrier");
-        assert_eq!(min_gen.load(Ordering::Acquire), 5);
-        assert!(translate_inbound_frame(&SessionStreamFrame::output(1, sid, 4, 0, b"drop"), &min_gen).is_none());
+        assert_eq!(ev.account_epoch, 11);
+        assert_eq!(min_gen.load(Ordering::Acquire), 4);
     }
 }

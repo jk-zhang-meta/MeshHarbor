@@ -43,7 +43,7 @@ import {
 import { formatBytes } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/cn'
-import { sanitizeReplayOutput, stripAnsiToPlainText } from './engine/replaySanitizer'
+import { IncrementalReplaySanitizer, stripAnsiToPlainText } from './engine/replaySanitizer'
 import { SEQUOIA_DARK_XTERM_THEME } from './engine/terminalStreamManager'
 
 export interface RecordingsSearchTabProps {
@@ -82,6 +82,7 @@ export function RecordingsSearchTab({
   const xtermHostRef = useRef<HTMLDivElement>(null)
   const xtermRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
+  const pendingSeekMsRef = useRef<number | null>(null)
 
   const filteredRecordings = useMemo(
     () => sessions.filter((s) => !pinnedOnly || s.pinned),
@@ -94,19 +95,46 @@ export function RecordingsSearchTab({
     return Math.max(selectedReplay.manifest.duration_ms || 0, maxEv, 1000)
   }, [selectedReplay])
 
-  // Sanitize every replay event strictly via restricted replay sanitizer!
+  // Sanitize replay events sequentially through a single stateful incremental
+  // sanitizer (Board C P1 #15 & P2 #4) honoring keyframes, resizes, and compaction gaps!
   const sanitizedBundle = useMemo(() => {
     if (!selectedReplay) {
       return { events: [], totalStripped: 0, strippedKinds: [] as string[] }
     }
     let totalStripped = 0
     const kinds = new Set<string>()
+    const sanitizer = new IncrementalReplaySanitizer()
     const events = selectedReplay.events.map((ev) => {
-      const res = sanitizeReplayOutput(ev.data)
+      if (ev.kind === 'resize') {
+        return { ...ev, sanitizedData: '' }
+      }
+      if (ev.kind === 'compaction_gap') {
+        const dropped = ev.gap_dropped_bytes ?? 0
+        const msg = ev.data || `compaction gap (${dropped} bytes omitted)`
+        return { ...ev, sanitizedData: `\r\n\x1b[2m[meshharbor: ${msg}]\x1b[0m\r\n` }
+      }
+      if (ev.kind === 'keyframe') {
+        sanitizer.reset()
+        const res = sanitizer.push(ev.data)
+        const fin = sanitizer.flush()
+        totalStripped += res.strippedCount + fin.strippedCount
+        for (const k of [...res.strippedKinds, ...fin.strippedKinds]) kinds.add(k)
+        return { ...ev, sanitizedData: `\x1bc${res.sanitized}${fin.sanitized}` }
+      }
+      const res = sanitizer.push(ev.data)
       totalStripped += res.strippedCount
       for (const k of res.strippedKinds) kinds.add(k)
       return { ...ev, sanitizedData: res.sanitized }
     })
+    const tail = sanitizer.flush()
+    totalStripped += tail.strippedCount
+    for (const k of tail.strippedKinds) kinds.add(k)
+    if (tail.sanitized && events.length > 0) {
+      events[events.length - 1] = {
+        ...events[events.length - 1]!,
+        sanitizedData: events[events.length - 1]!.sanitizedData + tail.sanitized,
+      }
+    }
     return {
       events,
       totalStripped,
@@ -152,29 +180,59 @@ export function RecordingsSearchTab({
     }
   }, [plainTextMode, selectedReplay?.session.session_id])
 
-  // Reset timeline to full preview when selecting a new recording.
+  // Reset timeline to pending search-hit seek target (if any) or full preview when selecting a recording (Board C P1 #15).
   useEffect(() => {
     if (!selectedReplay) return
     setPlaying(false)
-    setCursorMs(totalDurationMs)
+    if (pendingSeekMsRef.current !== null) {
+      const target = Math.max(0, Math.min(totalDurationMs, pendingSeekMsRef.current))
+      pendingSeekMsRef.current = null
+      setCursorMs(target)
+    } else {
+      setCursorMs(totalDurationMs)
+    }
   }, [selectedReplay?.session.session_id, totalDurationMs])
 
-  // Render sanitized output up to `cursorMs`.
-  const renderedSanitizedOutput = useMemo(() => {
-    return sanitizedBundle.events
-      .filter((e) => e.offset_ms <= cursorMs)
+  // Reconstruct sanitized output & latest geometry up to `cursorMs`, jumping from the latest keyframe <= cursorMs!
+  const reconstructedFrame = useMemo(() => {
+    const upTo = sanitizedBundle.events.filter((e) => e.offset_ms <= cursorMs)
+    let startIdx = 0
+    let cols = selectedReplay?.manifest.cols || 110
+    let rows = selectedReplay?.manifest.rows || 22
+    for (let i = 0; i < upTo.length; i += 1) {
+      const ev = upTo[i]!
+      if (ev.kind === 'resize' && ev.cols && ev.rows) {
+        cols = Math.max(20, Math.min(512, ev.cols))
+        rows = Math.max(6, Math.min(256, ev.rows))
+      }
+      if (ev.kind === 'keyframe') {
+        startIdx = i
+      }
+    }
+    const text = upTo
+      .slice(startIdx)
       .map((e) => e.sanitizedData)
       .join('')
-  }, [sanitizedBundle.events, cursorMs])
+    return { text, cols, rows }
+  }, [sanitizedBundle.events, cursorMs, selectedReplay?.manifest.cols, selectedReplay?.manifest.rows])
+
+  const renderedSanitizedOutput = reconstructedFrame.text
 
   useEffect(() => {
     const term = xtermRef.current
     if (!term || plainTextMode) return
+    if (reconstructedFrame.cols > 0 && reconstructedFrame.rows > 0) {
+      try {
+        term.resize(reconstructedFrame.cols, reconstructedFrame.rows)
+      } catch {
+        /* ignore resize errors in headless DOM */
+      }
+    }
     term.reset()
     if (renderedSanitizedOutput) {
       term.write(renderedSanitizedOutput)
     }
-  }, [renderedSanitizedOutput, plainTextMode])
+  }, [renderedSanitizedOutput, reconstructedFrame.cols, reconstructedFrame.rows, plainTextMode])
 
   // Playback timer respecting `0.5x–8x` speed.
   useEffect(() => {
@@ -255,8 +313,15 @@ export function RecordingsSearchTab({
                     type="button"
                     data-testid={`search-hit-${hit.hit_id}`}
                     onClick={async () => {
+                      const seekMs = Math.max(0, hit.replay_offset_ms)
+                      pendingSeekMsRef.current = seekMs
+                      if (selectedReplay?.session.session_id === hit.session_id) {
+                        pendingSeekMsRef.current = null
+                        setPlaying(false)
+                        setCursorMs(Math.min(totalDurationMs, seekMs))
+                        return
+                      }
                       await onSelectRecording(hit.session_id)
-                      setCursorMs(Math.max(hit.replay_offset_ms, 500))
                     }}
                     className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] transition-colors hover:bg-[var(--mh-surface-hover)]"
                   >

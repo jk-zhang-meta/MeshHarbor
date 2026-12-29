@@ -35,6 +35,19 @@
       </v-btn-toggle>
     </div>
 
+    <v-alert
+      v-if="bannerMessage && activeTab !== 'sessions'"
+      :type="bannerTone"
+      variant="tonal"
+      closable
+      density="compact"
+      class="mb-3"
+      data-testid="web-terminal-global-banner"
+      @click:close="bannerMessage = null"
+    >
+      {{ bannerMessage }}
+    </v-alert>
+
     <TerminalSessionsTab
       v-if="activeTab === 'sessions'"
       :tenant-id="tenantId"
@@ -42,6 +55,7 @@
       :banner-message="bannerMessage"
       :banner-tone="bannerTone"
       @open-session="openSession"
+      @control-session="handleControlSession"
       @kill-session="handleKillSession"
       @clear-banner="bannerMessage = null"
     />
@@ -57,6 +71,7 @@
 
     <TerminalReplayStudio
       v-else
+      :tenant-id="tenantId"
       :sessions="sessions"
       :search-result="searchResult"
       @search="handleSearch"
@@ -67,11 +82,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
+  controlDirectorySession,
   createFleetExecJob,
+  decodeBase64ToBytes,
+  decodeBase64Utf8,
   deleteDirectorySession,
   exportDirectoryRecording,
   listDirectorySessions,
@@ -80,12 +98,15 @@ import {
   pinDirectorySession,
   rerunFleetExecJob,
   searchDirectorySessions,
+  streamFleetExecJobOutput,
   type WebExecJob,
+  type WebExecRunStatus,
   type WebExecSnippet,
   type WebSnippetMode,
   type WebTerminalSession,
   type WebTwoTierSearchResponse,
 } from '@/api/terminal'
+import { usePlatformStore } from '@/stores/platform'
 import { webTerminalStreamManager } from '@/components/terminal/terminalStreamManager'
 import TerminalSessionsTab from '@/components/terminal/TerminalSessionsTab.vue'
 import TerminalExecStudio from '@/components/terminal/TerminalExecStudio.vue'
@@ -93,6 +114,7 @@ import TerminalReplayStudio from '@/components/terminal/TerminalReplayStudio.vue
 
 const route = useRoute()
 const { t } = useI18n()
+const platformStore = usePlatformStore()
 
 const tenantId = computed(() => String(route.params.tenantId || 'default'))
 const activeTab = ref<'sessions' | 'exec' | 'recordings'>('sessions')
@@ -103,233 +125,119 @@ const searchResult = ref<WebTwoTierSearchResponse | null>(null)
 const bannerMessage = ref<string | null>(null)
 const bannerTone = ref<'info' | 'warning' | 'error'>('info')
 
+let loadSeq = 0
+let activeSseAbort: AbortController | null = null
+
 const liveCount = computed(() => sessions.value.filter((s) => s.process_state === 'running').length)
 
-function seedFallbackDemoData() {
-  const now = Date.now()
-  sessions.value = [
-    {
-      session_id: '7d1f2a10-4b88-4c11-9e12-100000000001',
-      short_id: '7d1f2a10',
-      agent_id: '676000000000000000000004',
-      host_incarnation: '8a112233-4455-4666-8777-8899aabbcc01',
-      device_name: 'siat63',
-      device_os: 'Ubuntu 24.04 x86_64',
-      name: 'llama-finetune',
-      tags: ['gpu', 'prod'],
-      remote_user: 'mlops',
-      principal_id: 'alex@meshharbor.dev',
-      cwd: '/srv/models/llama-finetune',
-      fg_process: 'python train.py',
-      process_state: 'running',
-      connectivity_state: 'online',
-      attachment_state: 'attached',
-      recording_state: 'active',
-      pinned: true,
-      writer_gen: 4,
-      writer_device: 'web-browser',
-      watcher_count: 1,
-      carrier_kind: 'direct',
-      carrier_rtt_ms: 14,
-      created_at_ms: now - 3600_000,
-      duration_secs: 3600,
-      exit_code: null,
-      cols: 120,
-      rows: 32,
-      persistence_caps: {
-        survives_daemon_restart: 'yes',
-        survives_package_upgrade: 'yes',
-        survives_user_logout: 'yes',
-        survives_host_crash: 'no',
-        survives_reboot: 'no',
-      },
-      latency: { local_sched_ms: 1.9, transport_rtt_ms: 14.2, pty_commit_ms: 3.0 },
-      command_blocks: [
-        {
-          block_id: 'blk-1',
-          provenance: 'ShellReported',
-          confidence: 'high',
-          command_text: 'nvidia-smi --query-gpu=name,memory.used --format=csv',
-          exit_code: 0,
-          started_at_ms: now - 3500_000,
-          replay_offset_ms: 400,
-        },
-        {
-          block_id: 'blk-2',
-          provenance: 'TerminalMarkerDerived',
-          confidence: 'medium',
-          command_text: 'python train.py --bf16 --epochs 8',
-          exit_code: null,
-          started_at_ms: now - 3400_000,
-          replay_offset_ms: 4200,
-        },
-      ],
-      recording_manifest: {
-        session_id: '7d1f2a10-4b88-4c11-9e12-100000000001',
-        recording_state: 'active',
-        completeness: 'complete',
-        pinned: true,
-        total_bytes: 2_845_120,
-        duration_ms: 14_800,
-        cols: 120,
-        rows: 32,
-        compaction_gaps: [],
-        non_utf8_replacements: 0,
-      },
-      tail_lines: [
-        'mlops@siat63:/srv/models/llama-finetune$ python train.py --bf16 --epochs 8',
-        '[rank0] 8x H100 80GB HBM3 initialized · Direct 14ms',
-        '[epoch 4/8] step 1840/2400 · loss 0.4128 · 41.8k tok/s',
-      ],
-    },
-    {
-      session_id: '7d1f2a10-4b88-4c11-9e12-100000000003',
-      short_id: '9c04e118',
-      agent_id: '676000000000000000000006',
-      host_incarnation: '8a112233-4455-4666-8777-8899aabbcc03',
-      device_name: 'isvoro-hk',
-      device_os: 'Debian 12 x86_64',
-      name: 'control-plane-ops',
-      tags: ['hk', 'prod'],
-      remote_user: 'root',
-      principal_id: 'alex@meshharbor.dev',
-      cwd: '/etc/spdesk-api',
-      fg_process: 'journalctl -f',
-      process_state: 'running',
-      connectivity_state: 'online',
-      attachment_state: 'detached',
-      recording_state: 'unavailable',
-      recording_unavailable_reason: 'zero_local_blob_budget',
-      pinned: false,
-      writer_gen: 2,
-      writer_device: null,
-      watcher_count: 0,
-      carrier_kind: 'direct',
-      carrier_rtt_ms: 21,
-      created_at_ms: now - 920_000,
-      duration_secs: 920,
-      exit_code: null,
-      cols: 120,
-      rows: 32,
-      persistence_caps: {
-        survives_daemon_restart: 'yes',
-        survives_package_upgrade: 'yes',
-        survives_user_logout: 'yes',
-        survives_host_crash: 'no',
-        survives_reboot: 'no',
-      },
-      latency: { local_sched_ms: 1.5, transport_rtt_ms: 21.0, pty_commit_ms: 2.7 },
-      command_blocks: [],
-      recording_manifest: {
-        session_id: '7d1f2a10-4b88-4c11-9e12-100000000003',
-        recording_state: 'unavailable',
-        completeness: 'unavailable',
-        unavailable_reason: 'zero_local_blob_budget',
-        pinned: false,
-        total_bytes: 0,
-        duration_ms: 0,
-        cols: 120,
-        rows: 32,
-        compaction_gaps: [],
-        non_utf8_replacements: 0,
-      },
-      tail_lines: [
-        'root@isvoro-hk:/etc/spdesk-api# systemctl status spdesk-api --no-pager',
-        '● spdesk-api.service - active (running) · zero_local_blob_budget enforced',
-      ],
-    },
-  ]
-
-  snippets.value = [
-    {
-      id: 'snip-deploy',
-      name: 'Deploy Artifact with Registry Token',
-      description: 'Short-lived AES-256-GCM secret (15m TTL, never logged).',
-      execution_mode: 'ShellTyped',
-      command_template: 'mh-deploy --release "{{release}}" --token "{{deploy_token}}"',
-      tags: ['deploy', 'prod'],
-      params: [
-        { name: 'release', label: 'Release', param_type: 'string', required: true, default_value: '9.1.0' },
-        { name: 'deploy_token', label: 'API Secret', param_type: 'secret', required: true },
-      ],
-      timeout_secs: 120,
-    },
-  ]
-
-  jobs.value = [
-    {
-      job_id: 'job-001',
-      title: 'Fleet Rollout Check',
-      command_preview: 'mh-deploy --release "9.1.0" --token [REDACTED]',
-      execution_mode: 'ShellTyped',
-      has_secret_params: true,
-      redacted_param_names: ['deploy_token'],
-      created_at_ms: now - 120_000,
-      runs: [
-        {
-          attempt_id: 'att-1',
-          agent_id: '676000000000000000000004',
-          device_name: 'siat63',
-          status: 'succeeded',
-          exit_code: 0,
-          containment_status: 'confirmed_clean',
-          output_drain_status: 'complete',
-          duration_ms: 2100,
-          chunks: [{ stream: 'stdout', stream_offset: 0, ts_ms: now - 118_000, text: '[siat63] rollout ok · 8x H100 online\n' }],
-        },
-        {
-          attempt_id: 'att-2',
-          agent_id: '676000000000000000000006',
-          device_name: 'isvoro-hk',
-          status: 'secret_expired',
-          exit_code: null,
-          containment_status: 'confirmed_clean',
-          output_drain_status: 'complete',
-          duration_ms: 0,
-          chunks: [{ stream: 'stderr', stream_offset: 0, ts_ms: now - 60_000, text: 'secret_expired: 15m TTL elapsed before claim\n' }],
-        },
-      ],
-    },
-  ]
-
-  searchResult.value = {
-    query: 'nvidia-smi',
-    hits: [
-      {
-        hit_id: 'hit-1',
-        session_id: sessions.value[0]!.session_id,
-        device_name: 'siat63',
-        session_name: 'llama-finetune',
-        tier: 'metadata',
-        matched_at_ms: now - 3500_000,
-        replay_offset_ms: 400,
-        line_excerpt: 'nvidia-smi --query-gpu=name,memory.used --format=csv',
-      },
-    ],
-    coverage: {
-      searched_nodes: 4,
-      offline_nodes: 1,
-      timed_out_nodes: 0,
-      truncated: false,
-      elapsed_ms: 94,
-    },
+function currentFence() {
+  return {
+    epoch: platformStore.accountEpoch,
+    streamEpoch: webTerminalStreamManager.reactiveState.accountEpoch,
+    tenant: tenantId.value,
   }
 }
 
-async function loadAll() {
-  try {
-    const [sessList, jobList, snipList] = await Promise.all([
-      listDirectorySessions(tenantId.value),
-      listFleetExecJobs(tenantId.value),
-      listFleetSnippets(tenantId.value),
-    ])
-    sessions.value = sessList
-    jobs.value = jobList
-    snippets.value = snipList
-  } catch {
-    // Graceful fallback for offline/preview/Playwright static runs
-    seedFallbackDemoData()
+function isFenceCurrent(fence: { epoch: number; streamEpoch: number; tenant: string }): boolean {
+  return (
+    platformStore.accountEpoch === fence.epoch &&
+    webTerminalStreamManager.reactiveState.accountEpoch === fence.streamEpoch &&
+    tenantId.value === fence.tenant
+  )
+}
+
+function stopExecSseStream() {
+  if (activeSseAbort) {
+    activeSseAbort.abort()
+    activeSseAbort = null
   }
+}
+
+function subscribeExecJobStream(jobId: string, fence: { epoch: number; streamEpoch: number; tenant: string }) {
+  stopExecSseStream()
+  const ac = new AbortController()
+  activeSseAbort = ac
+  void streamFleetExecJobOutput(
+    fence.tenant,
+    jobId,
+    (ev) => {
+      if (!isFenceCurrent(fence)) {
+        ac.abort()
+        return
+      }
+      const targetJob = jobs.value.find((j) => j.job_id === jobId)
+      if (!targetJob) return
+      if (ev.event === 'output_chunk' && ev.attempt_id) {
+        const run = targetJob.runs.find((r) => r.attempt_id === ev.attempt_id)
+        if (!run) return
+        const stream: 'stdout' | 'stderr' = ev.stream === 'stderr' ? 'stderr' : 'stdout'
+        const offset = typeof ev.stream_offset === 'number' ? ev.stream_offset : run.chunks.length
+        if (run.chunks.some((c) => c.stream === stream && c.stream_offset === offset)) return
+        const text = ev.data_b64 ? decodeBase64Utf8(ev.data_b64) : (ev.text ?? '')
+        if (!text) return
+        run.chunks.push({
+          stream,
+          stream_offset: offset,
+          ts_ms: ev.ts_ms ?? Date.now(),
+          text,
+        })
+      } else if (ev.event === 'run_status' && ev.attempt_id) {
+        const run = targetJob.runs.find((r) => r.attempt_id === ev.attempt_id)
+        if (run) {
+          if (ev.status) run.status = ev.status as WebExecRunStatus
+          if (ev.exit_code !== undefined) run.exit_code = ev.exit_code
+        }
+      }
+    },
+    ac.signal,
+  ).catch(() => {
+    /* SSE stream ended or unavailable */
+  })
+}
+
+/**
+ * Load authoritative directory sessions, Fleet Exec jobs, and snippets.
+ * Strictly fenced by `(accountEpoch, tenantId, loadSeq)` (Board C P1 #2) and
+ * NEVER fabricates synthetic demo sessions/runs on error (Board C P1 #14).
+ */
+async function loadAll() {
+  const seq = ++loadSeq
+  const fence = currentFence()
+  bannerMessage.value = null
+  const [sessRes, jobRes, snipRes] = await Promise.allSettled([
+    listDirectorySessions(fence.tenant),
+    listFleetExecJobs(fence.tenant),
+    listFleetSnippets(fence.tenant),
+  ])
+  if (seq !== loadSeq || !isFenceCurrent(fence)) return
+
+  const errors: string[] = []
+  if (sessRes.status === 'fulfilled') {
+    sessions.value = sessRes.value
+  } else {
+    sessions.value = []
+    errors.push(
+      sessRes.reason instanceof Error ? sessRes.reason.message : 'Failed to load sessions',
+    )
+  }
+  if (jobRes.status === 'fulfilled') {
+    jobs.value = jobRes.value
+  } else {
+    jobs.value = []
+    errors.push(jobRes.reason instanceof Error ? jobRes.reason.message : 'Failed to load exec jobs')
+  }
+  if (snipRes.status === 'fulfilled') {
+    snippets.value = snipRes.value
+  } else {
+    snippets.value = []
+    errors.push(snipRes.reason instanceof Error ? snipRes.reason.message : 'Failed to load snippets')
+  }
+
+  if (errors.length > 0) {
+    bannerTone.value = 'error'
+    bannerMessage.value = errors[0]!
+  }
+
   if (sessions.value[0]) {
     openSession(sessions.value[0])
   }
@@ -338,116 +246,186 @@ async function loadAll() {
 function openSession(sess: WebTerminalSession, inSplit = false) {
   if (sess.recording_unavailable_reason === 'zero_local_blob_budget') {
     bannerTone.value = 'warning'
-    bannerMessage.value = 'zero_local_blob_budget: local recording spooling is disabled on isvoro-hk.'
+    bannerMessage.value = 'zero_local_blob_budget: local recording spooling is disabled on this node.'
   }
-  webTerminalStreamManager.openOrFocusSession(tenantId.value, sess, { inSplit })
+  // Board C P1 #12: connect live bounded WSS transport in production Web Hub!
+  webTerminalStreamManager.openOrFocusSession(tenantId.value, sess, {
+    inSplit,
+    connectLiveWs: true,
+  })
+}
+
+async function handleControlSession(
+  sess: WebTerminalSession,
+  action: 'handoff' | 'steal' | 'watch',
+) {
+  // Board C P1 #24: perform real server-side control transition and update UI
+  // role ONLY from the server's acknowledged response!
+  const fence = currentFence()
+  try {
+    const res = await controlDirectorySession(fence.tenant, sess.session_id, {
+      action,
+      expected_writer_gen: sess.writer_gen,
+      device_label: 'web-browser',
+    })
+    if (!isFenceCurrent(fence)) return
+    if (!res.ok) {
+      bannerTone.value = res.status === 'quiescence_pending' || res.status === 'writer_occupied' ? 'warning' : 'error'
+      bannerMessage.value = res.message || `Control action '${action}' refused (${res.status}).`
+      return
+    }
+    if (typeof res.writer_gen === 'number') {
+      sess.writer_gen = res.writer_gen
+    }
+    webTerminalStreamManager.applyServerControlTransition(fence.tenant, sess, res)
+    bannerTone.value = 'info'
+    bannerMessage.value =
+      res.message ||
+      (action === 'watch'
+        ? `Switched ${sess.name || sess.short_id} to read-only watch mode.`
+        : `Acquired writer control on ${sess.name || sess.short_id} (gen ${res.writer_gen ?? sess.writer_gen}).`)
+  } catch (err) {
+    if (!isFenceCurrent(fence)) return
+    bannerTone.value = 'error'
+    bannerMessage.value = err instanceof Error ? err.message : `Failed to ${action} session`
+  }
 }
 
 async function handleKillSession(sess: WebTerminalSession) {
+  // Board C P1 #14: never silently swallow delete/kill failures!
+  const fence = currentFence()
   try {
-    await deleteDirectorySession(tenantId.value, sess.session_id)
-  } catch {
-    /* fallback update */
+    await deleteDirectorySession(fence.tenant, sess.session_id)
+    if (!isFenceCurrent(fence)) return
+    webTerminalStreamManager.closeTab(sess.session_id)
+    sessions.value = sessions.value.filter((s) => s.session_id !== sess.session_id)
+  } catch (err) {
+    if (!isFenceCurrent(fence)) return
+    bannerTone.value = 'error'
+    bannerMessage.value = err instanceof Error ? err.message : 'Failed to terminate session'
   }
-  webTerminalStreamManager.closeTab(sess.session_id)
-  sessions.value = sessions.value.filter((s) => s.session_id !== sess.session_id)
 }
 
 async function handleRunJob(payload: {
+  title?: string
   target_agent_ids: string[]
   command: string
   execution_mode: WebSnippetMode
+  snippet_id?: string | null
+  public_params?: Record<string, string>
+  secret_params?: Record<string, string>
+  timeout_secs?: number
 }) {
+  // Board C P1 #10 & #14: dispatch real Phase 4 payload, stream live SSE output,
+  // and NEVER fabricate fake `succeeded` runs on failure!
+  const fence = currentFence()
   try {
-    const created = await createFleetExecJob(tenantId.value, payload)
+    const created = await createFleetExecJob(fence.tenant, payload)
+    if (!isFenceCurrent(fence)) return
     jobs.value = [created, ...jobs.value]
-  } catch {
-    const now = Date.now()
-    jobs.value = [
-      {
-        job_id: `job-${now}`,
-        title: payload.command.slice(0, 40),
-        command_preview: payload.command,
-        execution_mode: payload.execution_mode,
-        has_secret_params: false,
-        redacted_param_names: [],
-        created_at_ms: now,
-        runs: payload.target_agent_ids.map((id, i) => ({
-          attempt_id: `att-${now}-${i}`,
-          agent_id: id,
-          device_name: sessions.value.find((s) => s.agent_id === id)?.device_name ?? id.slice(-6),
-          status: 'succeeded',
-          exit_code: 0,
-          containment_status: 'confirmed_clean',
-          output_drain_status: 'complete',
-          duration_ms: 680,
-          chunks: [{ stream: 'stdout', stream_offset: 0, ts_ms: now, text: `$ ${payload.command}\nok\n` }],
-        })),
-      },
-      ...jobs.value,
-    ]
+    bannerMessage.value = null
+    subscribeExecJobStream(created.job_id, fence)
+  } catch (err) {
+    if (!isFenceCurrent(fence)) return
+    bannerTone.value = 'error'
+    bannerMessage.value =
+      err instanceof Error ? err.message : 'Failed to dispatch Fleet Exec job (outcome unknown)'
   }
 }
 
 async function handleRerunJob(jobId: string, includeUnknown: boolean) {
+  const fence = currentFence()
   try {
-    const updated = await rerunFleetExecJob(tenantId.value, jobId, includeUnknown)
+    const updated = await rerunFleetExecJob(fence.tenant, jobId, includeUnknown)
+    if (!isFenceCurrent(fence)) return
     jobs.value = jobs.value.map((j) => (j.job_id === jobId ? updated : j))
-  } catch {
-    /* ignore */
+    subscribeExecJobStream(updated.job_id, fence)
+  } catch (err) {
+    if (!isFenceCurrent(fence)) return
+    bannerTone.value = 'error'
+    bannerMessage.value = err instanceof Error ? err.message : 'Failed to rerun job'
   }
 }
 
 async function handleSearch(query: string) {
+  const fence = currentFence()
   try {
-    searchResult.value = await searchDirectorySessions(tenantId.value, query)
-  } catch {
-    const q = query.trim().toLowerCase()
-    searchResult.value = {
-      query,
-      hits: sessions.value
-        .filter((s) => `${s.name ?? ''} ${s.device_name} ${s.tail_lines.join(' ')}`.toLowerCase().includes(q))
-        .map((s) => ({
-          hit_id: `hit-${s.short_id}`,
-          session_id: s.session_id,
-          device_name: s.device_name,
-          session_name: s.name,
-          tier: 'metadata',
-          matched_at_ms: Date.now(),
-          replay_offset_ms: 400,
-          line_excerpt: s.tail_lines[0] ?? s.fg_process ?? '',
-        })),
-      coverage: {
-        searched_nodes: sessions.value.length,
-        offline_nodes: 0,
-        timed_out_nodes: 0,
-        truncated: false,
-        elapsed_ms: 68,
-      },
-    }
+    const res = await searchDirectorySessions(fence.tenant, query)
+    if (!isFenceCurrent(fence)) return
+    searchResult.value = res
+    bannerMessage.value = null
+  } catch (err) {
+    if (!isFenceCurrent(fence)) return
+    searchResult.value = null
+    bannerTone.value = 'error'
+    bannerMessage.value = err instanceof Error ? err.message : 'Search request failed'
   }
 }
 
 async function handlePinSession(sess: WebTerminalSession) {
+  const fence = currentFence()
   try {
-    await pinDirectorySession(tenantId.value, sess.session_id, !sess.pinned)
-  } catch {
-    /* local toggle */
+    const updated = await pinDirectorySession(fence.tenant, sess.session_id, !sess.pinned)
+    if (!isFenceCurrent(fence)) return
+    sess.pinned = updated.pinned
+  } catch (err) {
+    if (!isFenceCurrent(fence)) return
+    bannerTone.value = 'error'
+    bannerMessage.value = err instanceof Error ? err.message : 'Failed to update session pin state'
   }
-  sess.pinned = !sess.pinned
 }
 
 async function handleExport(sess: WebTerminalSession, format: 'cast' | 'mhrec') {
+  // Board C P2 #8: resolve returned export content and trigger a real browser file download!
+  const fence = currentFence()
   try {
-    await exportDirectoryRecording(tenantId.value, sess.session_id, format)
-  } catch {
-    /* ignore */
+    const exported = await exportDirectoryRecording(fence.tenant, sess.session_id, format)
+    if (!isFenceCurrent(fence)) return
+    let blob: Blob
+    if (exported.content_b64) {
+      const bytes = decodeBase64ToBytes(exported.content_b64)
+      blob = new Blob([bytes.slice().buffer], {
+        type: exported.mime_type || 'application/octet-stream',
+      })
+    } else if (exported.content_text) {
+      blob = new Blob([exported.content_text], {
+        type: exported.mime_type || 'application/x-asciicast+json',
+      })
+    } else {
+      throw new Error('Recording export returned no downloadable content (host may be offline or recording unavailable).')
+    }
+    const url = URL.createObjectURL(blob)
+    try {
+      const a = document.createElement('a')
+      a.href = url
+      a.download = exported.filename || `meshharbor-${sess.short_id}.${format}`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+    bannerTone.value = 'info'
+    bannerMessage.value = `Exported ${exported.filename} (${exported.byte_length} bytes).`
+  } catch (err) {
+    if (!isFenceCurrent(fence)) return
+    bannerTone.value = 'error'
+    bannerMessage.value = err instanceof Error ? err.message : 'Failed to export recording'
   }
 }
 
-watch(tenantId, () => {
+watch([tenantId, () => platformStore.accountEpoch], () => {
+  stopExecSseStream()
+  loadSeq += 1
+  sessions.value = []
+  jobs.value = []
+  snippets.value = []
+  searchResult.value = null
   webTerminalStreamManager.disposeForAccountEpoch(
-    webTerminalStreamManager.reactiveState.accountEpoch + 1,
+    Math.max(
+      webTerminalStreamManager.reactiveState.accountEpoch + 1,
+      platformStore.accountEpoch,
+    ),
   )
   void loadAll()
 })
@@ -456,5 +434,10 @@ onMounted(() => {
   const tabParam = String(route.query.tab || '')
   if (tabParam === 'exec' || tabParam === 'recordings') activeTab.value = tabParam
   void loadAll()
+})
+
+onBeforeUnmount(() => {
+  stopExecSseStream()
+  loadSeq += 1
 })
 </script>

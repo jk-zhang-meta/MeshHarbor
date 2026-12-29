@@ -15,10 +15,24 @@ import { useSyncExternalStore } from 'react'
 import { computeGpuFleetSummary, normalizeDesktopInvitations } from '@/lib/format'
 import { mockDesktopApi, readMockOsOverride } from './mockAdapter'
 import { queryClient } from './queryClient'
+import {
+  adaptDirectorySessionList,
+  adaptDirectorySessionRow,
+  adaptExecJobDetail,
+  adaptExecJobList,
+  adaptExportRecordingResult,
+  adaptReplayBundle,
+  adaptSnippetList,
+  adaptSnippetRow,
+  adaptTwoTierSearchResponse,
+  toServerCreateExecJobPayload,
+  toServerUpsertSnippetPayload,
+} from './terminalAdapters'
 import type {
   AlertEvent,
   AlertRule,
   CreateExecJobInput,
+  ExecJobSseOutputEvent,
   ExecJobView,
   ExecSnippet,
   HandoffTransactionView,
@@ -39,6 +53,7 @@ import type {
   TerminalStreamFrameEvent,
   TerminalStreamOpenInput,
   TerminalStreamOpenResult,
+  TerminalWireAuthContext,
   TwoTierSearchResponse,
   ClipboardApplyOptions,
   ClipboardApplyResponse,
@@ -219,6 +234,11 @@ async function invokeTauri<T = unknown>(
 let accountEpoch = 1
 let lastObservedAuthEpoch: number | null = null
 let lastObservedSignedIn: boolean | null = null
+let wireAuthContext: TerminalWireAuthContext = {
+  desktop_auth_epoch: 1,
+  daemon_account_epoch: 1,
+  daemon_principal_id: null,
+}
 let activeDocGen = 1
 const epochListeners = new Set<() => void>()
 let epochListenersBound = false
@@ -246,6 +266,63 @@ export function getAccountEpoch(): number {
 }
 
 /**
+ * Authoritative native wire auth epoch (Board C P1 #6):
+ * kept distinct from the local WebView cache invalidation counter (`accountEpoch`)
+ * so WebView reloads after prior native auth transitions stay synchronized with
+ * `meshharbor-desktop::current_auth_epoch()`.
+ */
+export function getWireAuthEpoch(): number {
+  return isTauriRuntime() ? wireAuthContext.desktop_auth_epoch : accountEpoch
+}
+
+export function getWireAuthContextSnapshot(): TerminalWireAuthContext {
+  if (!isTauriRuntime()) {
+    return {
+      desktop_auth_epoch: accountEpoch,
+      daemon_account_epoch: accountEpoch,
+      daemon_principal_id: null,
+    }
+  }
+  return { ...wireAuthContext }
+}
+
+export async function syncWireAuthContext(): Promise<TerminalWireAuthContext> {
+  if (!isTauriRuntime()) {
+    return getWireAuthContextSnapshot()
+  }
+  try {
+    const raw = await invokeTauri<Partial<TerminalWireAuthContext>>(
+      'cmd_terminal_wire_auth_context',
+    )
+    const desktopEpoch =
+      typeof raw?.desktop_auth_epoch === 'number' &&
+      Number.isFinite(raw.desktop_auth_epoch) &&
+      raw.desktop_auth_epoch > 0
+        ? Math.trunc(raw.desktop_auth_epoch)
+        : wireAuthContext.desktop_auth_epoch
+    const daemonEpoch =
+      typeof raw?.daemon_account_epoch === 'number' &&
+      Number.isFinite(raw.daemon_account_epoch) &&
+      raw.daemon_account_epoch > 0
+        ? Math.trunc(raw.daemon_account_epoch)
+        : desktopEpoch
+    const principal =
+      typeof raw?.daemon_principal_id === 'string' && raw.daemon_principal_id.trim().length > 0
+        ? raw.daemon_principal_id.trim()
+        : null
+    wireAuthContext = {
+      desktop_auth_epoch: desktopEpoch,
+      daemon_account_epoch: daemonEpoch,
+      daemon_principal_id: principal,
+    }
+    recordObservedAuthEpoch(desktopEpoch)
+  } catch {
+    /* keep last known synchronized wire auth context */
+  }
+  return { ...wireAuthContext }
+}
+
+/**
  * Atomically advance the account epoch fence, purge TanStack Query caches, and
  * drop per-account in-memory fallback caches.
  */
@@ -255,6 +332,16 @@ export function bumpAccountEpoch(nextAuthEpoch?: number | null): number {
     const clean = Math.trunc(nextAuthEpoch)
     lastObservedAuthEpoch =
       lastObservedAuthEpoch === null ? clean : Math.max(lastObservedAuthEpoch, clean)
+    wireAuthContext = {
+      ...wireAuthContext,
+      desktop_auth_epoch: Math.max(wireAuthContext.desktop_auth_epoch, clean),
+    }
+  } else if (!isTauriRuntime()) {
+    wireAuthContext = {
+      ...wireAuthContext,
+      desktop_auth_epoch: accountEpoch,
+      daemon_account_epoch: accountEpoch,
+    }
   }
   cachedDevicesForFallback = []
   cachedSafeBrowserCapabilities = null
@@ -266,6 +353,10 @@ export function bumpAccountEpoch(nextAuthEpoch?: number | null): number {
 function recordObservedAuthEpoch(epochRaw: unknown): boolean {
   if (typeof epochRaw !== 'number' || !Number.isFinite(epochRaw) || epochRaw <= 0) return false
   const next = Math.trunc(epochRaw)
+  wireAuthContext = {
+    ...wireAuthContext,
+    desktop_auth_epoch: Math.max(wireAuthContext.desktop_auth_epoch, next),
+  }
   if (lastObservedAuthEpoch !== null && next > lastObservedAuthEpoch) {
     bumpAccountEpoch(next)
     return true
@@ -584,6 +675,7 @@ export interface DesktopApi {
     createExecJob(input: CreateExecJobInput, tenantId?: string): Promise<ExecJobView>
     cancelExecJob(jobId: string, tenantId?: string): Promise<ExecJobView>
     rerunExecJob(input: RerunExecJobInput, tenantId?: string): Promise<ExecJobView>
+    getExecJobOutput?(jobId: string, tenantId?: string): Promise<ExecJobSseOutputEvent[]>
     listSnippets(tenantId?: string): Promise<ExecSnippet[]>
     saveSnippet(
       snippet: Omit<ExecSnippet, 'id' | 'updated_at_ms'> & { id?: string },
@@ -591,6 +683,7 @@ export interface DesktopApi {
     ): Promise<ExecSnippet>
     deleteSnippet(snippetId: string, tenantId?: string): Promise<{ ok: boolean }>
     notifyCompletion(input: TerminalNotifyCompletionInput): Promise<TerminalNotifyCompletionResult>
+    getWireAuthContext?(): Promise<TerminalWireAuthContext>
     openStream?(input: TerminalStreamOpenInput): Promise<TerminalStreamOpenResult>
     sendStreamInput?(
       accountEpoch: number,
@@ -2131,20 +2224,25 @@ function createTauriDesktopApi(): DesktopApi {
 
     terminal: {
       async listSessions(tenantId = '') {
-        const res = await invokeTauri<{ sessions?: SshSessionSummary[]; items?: SshSessionSummary[] }>(
-          'cmd_ssh_sessions_list',
-          { tenantId, agentId: null, state: null, tag: null, includeExited: true },
-        )
-        return res?.sessions ?? res?.items ?? []
+        const res = await invokeTauri<unknown>('cmd_ssh_sessions_list', {
+          tenantId,
+          agentId: null,
+          state: null,
+          tag: null,
+          includeExited: true,
+        })
+        return adaptDirectorySessionList(res)
       },
       async inspectSession(sessionId, tenantId = '') {
-        return invokeTauri<SshSessionSummary>('cmd_ssh_session_inspect', { tenantId, sessionId })
+        const res = await invokeTauri<unknown>('cmd_ssh_session_inspect', { tenantId, sessionId })
+        return adaptDirectorySessionRow(res)
       },
       async peekSession(sessionId, tenantId = '') {
-        const detail = await invokeTauri<SshSessionSummary>('cmd_ssh_session_inspect', {
+        const raw = await invokeTauri<unknown>('cmd_ssh_session_inspect', {
           tenantId,
           sessionId,
         })
+        const detail = adaptDirectorySessionRow(raw)
         return {
           session_id: detail.session_id,
           cwd: detail.cwd,
@@ -2156,31 +2254,35 @@ function createTauriDesktopApi(): DesktopApi {
         }
       },
       async openSession(input) {
-        return invokeTauri<SshSessionSummary>('cmd_ssh_session_open', { payload: input })
+        const res = await invokeTauri<unknown>('cmd_ssh_session_open', { payload: input })
+        return adaptDirectorySessionRow(res)
       },
       async controlSession(input) {
         return invokeTauri<SessionControlOutcome>('cmd_ssh_session_control', { payload: input })
       },
       async renameSession(sessionId, name, tenantId = '') {
-        return invokeTauri<SshSessionSummary>('cmd_ssh_session_rename', {
+        const res = await invokeTauri<unknown>('cmd_ssh_session_rename', {
           tenantId,
           sessionId,
           payload: { name },
         })
+        return adaptDirectorySessionRow(res)
       },
       async tagSession(sessionId, tags, tenantId = '') {
-        return invokeTauri<SshSessionSummary>('cmd_ssh_session_tag', {
+        const res = await invokeTauri<unknown>('cmd_ssh_session_tag', {
           tenantId,
           sessionId,
           payload: { tags },
         })
+        return adaptDirectorySessionRow(res)
       },
       async pinSession(sessionId, pinned, tenantId = '') {
-        return invokeTauri<SshSessionSummary>('cmd_ssh_session_pin', {
+        const res = await invokeTauri<unknown>('cmd_ssh_session_pin', {
           tenantId,
           sessionId,
           payload: { pinned },
         })
+        return adaptDirectorySessionRow(res)
       },
       async deleteSession(sessionId, tenantId = '') {
         await invokeTauri('cmd_ssh_session_delete', { tenantId, sessionId })
@@ -2190,36 +2292,50 @@ function createTauriDesktopApi(): DesktopApi {
         return invokeTauri<SessionDirectoryUsage>('cmd_ssh_directory_usage', { tenantId })
       },
       async getReplay(sessionId, tenantId = '') {
-        const [session, manifest] = await Promise.all([
-          invokeTauri<SshSessionSummary>('cmd_ssh_session_inspect', { tenantId, sessionId }),
-          invokeTauri<SshSessionSummary['recording_manifest']>('cmd_ssh_recording_manifest', {
+        // Board C P1 #15: retrieve real timed recording events via zero-disk
+        // bounded endpoint (`GET .../recording/events`) with inspect/manifest enrichment.
+        try {
+          const eventsResp = await invokeTauri<unknown>('cmd_ssh_recording_events', {
             tenantId,
             sessionId,
-          }),
-        ])
-        return { session, manifest, events: [] }
+            maxEvents: 4000,
+            maxBytes: 2 * 1024 * 1024,
+          })
+          return adaptReplayBundle(eventsResp)
+        } catch {
+          const [inspectRaw, manifestRaw] = await Promise.all([
+            invokeTauri<unknown>('cmd_ssh_session_inspect', { tenantId, sessionId }),
+            invokeTauri<unknown>('cmd_ssh_recording_manifest', { tenantId, sessionId }).catch(
+              () => null,
+            ),
+          ])
+          return adaptReplayBundle({}, inspectRaw, manifestRaw)
+        }
       },
       async exportRecording(sessionId, format, tenantId = '') {
-        return invokeTauri<RecordingExportResult>('cmd_ssh_recording_export', {
+        const res = await invokeTauri<unknown>('cmd_ssh_recording_export', {
           tenantId,
           sessionId,
           format,
         })
+        return adaptExportRecordingResult(res, sessionId, format)
       },
       async searchSessions(query, tenantId = '') {
-        return invokeTauri<TwoTierSearchResponse>('cmd_ssh_sessions_search', {
+        const res = await invokeTauri<unknown>('cmd_ssh_sessions_search', {
           tenantId,
           payload: { query },
         })
+        return adaptTwoTierSearchResponse(res, query)
       },
       async listNativeApps() {
         return invokeTauri<NativeTerminalAppOption[]>('cmd_terminal_native_apps')
       },
       async createNativeHandoff(sessionId, expectedWriterGen, meta) {
+        const ctx = await syncWireAuthContext()
         const res = await invokeTauri<{ transaction?: HandoffTransactionView }>('cmd_terminal_handoff_create', {
           input: {
-            account_epoch: getAccountEpoch(),
-            principal_id: meta?.principalId ?? null,
+            account_epoch: ctx.desktop_auth_epoch,
+            principal_id: meta?.principalId ?? ctx.daemon_principal_id ?? null,
             agent_id: meta?.agentId ?? '',
             session_id: sessionId,
             host_incarnation: meta?.hostIncarnation ?? '',
@@ -2230,42 +2346,44 @@ function createTauriDesktopApi(): DesktopApi {
         return res as unknown as HandoffTransactionView
       },
       async launchNativeHandoff(handoffId, preferredApp = 'auto') {
+        const ctx = await syncWireAuthContext()
         return invokeTauri<LaunchNativeHandoffResult>('cmd_terminal_handoff_launch', {
           input: {
-            account_epoch: getAccountEpoch(),
+            account_epoch: ctx.desktop_auth_epoch,
             handoff_id: handoffId,
             preferred_app: preferredApp,
           },
         })
       },
       async queryNativeHandoffStatus(handoffId, principalId) {
+        const ctx = await syncWireAuthContext()
         const res = await invokeTauri<{ transaction?: HandoffTransactionView }>('cmd_terminal_handoff_status', {
-          accountEpoch: getAccountEpoch(),
+          accountEpoch: ctx.desktop_auth_epoch,
           handoffId,
-          principalId: principalId ?? null,
+          principalId: principalId ?? ctx.daemon_principal_id ?? null,
         })
         if (res?.transaction) return res.transaction
         return res as unknown as HandoffTransactionView
       },
       async listExecJobs(tenantId = '') {
-        const res = await invokeTauri<{ jobs?: ExecJobView[]; items?: ExecJobView[] }>(
-          'cmd_exec_jobs_list',
-          { tenantId, limit: 50 },
-        )
-        return res?.jobs ?? res?.items ?? []
+        const res = await invokeTauri<unknown>('cmd_exec_jobs_list', { tenantId, limit: 50 })
+        return adaptExecJobList(res)
       },
       async createExecJob(input, tenantId = '') {
-        return invokeTauri<ExecJobView>('cmd_exec_job_create', { tenantId, payload: input })
+        const payload = toServerCreateExecJobPayload(input)
+        const res = await invokeTauri<unknown>('cmd_exec_job_create', { tenantId, payload })
+        return adaptExecJobDetail(res)
       },
       async cancelExecJob(jobId, tenantId = '') {
-        return invokeTauri<ExecJobView>('cmd_exec_job_cancel', {
+        const res = await invokeTauri<unknown>('cmd_exec_job_cancel', {
           tenantId,
           jobId,
           payload: {},
         })
+        return adaptExecJobDetail(res)
       },
       async rerunExecJob(input, tenantId = '') {
-        return invokeTauri<ExecJobView>('cmd_exec_job_rerun', {
+        const res = await invokeTauri<unknown>('cmd_exec_job_rerun', {
           tenantId,
           jobId: input.job_id,
           payload: {
@@ -2273,26 +2391,35 @@ function createTauriDesktopApi(): DesktopApi {
             secret_params: input.secret_params,
           },
         })
+        return adaptExecJobDetail(res)
+      },
+      async getExecJobOutput(jobId, tenantId = '') {
+        const res = await invokeTauri<{ events?: ExecJobSseOutputEvent[] }>('cmd_exec_job_output', {
+          tenantId,
+          jobId,
+          maxEvents: 500,
+        })
+        return Array.isArray(res?.events) ? res.events : []
       },
       async listSnippets(tenantId = '') {
-        const res = await invokeTauri<{ snippets?: ExecSnippet[]; items?: ExecSnippet[] }>(
-          'cmd_exec_snippets_list',
-          { tenantId },
-        )
-        return res?.snippets ?? res?.items ?? []
+        const res = await invokeTauri<unknown>('cmd_exec_snippets_list', { tenantId })
+        return adaptSnippetList(res)
       },
       async saveSnippet(snippet, tenantId = '') {
+        const payload = toServerUpsertSnippetPayload(snippet)
         if (snippet.id) {
-          return invokeTauri<ExecSnippet>('cmd_exec_snippet_update', {
+          const res = await invokeTauri<unknown>('cmd_exec_snippet_update', {
             tenantId,
             snippetId: snippet.id,
-            payload: snippet,
+            payload,
           })
+          return adaptSnippetRow(res)
         }
-        return invokeTauri<ExecSnippet>('cmd_exec_snippet_create', {
+        const res = await invokeTauri<unknown>('cmd_exec_snippet_create', {
           tenantId,
-          payload: snippet,
+          payload,
         })
+        return adaptSnippetRow(res)
       },
       async deleteSnippet(snippetId, tenantId = '') {
         await invokeTauri('cmd_exec_snippet_delete', { tenantId, snippetId })
@@ -2302,6 +2429,9 @@ function createTauriDesktopApi(): DesktopApi {
         return invokeTauri<TerminalNotifyCompletionResult>('cmd_terminal_notify_completion', {
           input,
         })
+      },
+      async getWireAuthContext() {
+        return syncWireAuthContext()
       },
       async openStream(input) {
         return invokeTauri<TerminalStreamOpenResult>('cmd_terminal_stream_open', { input })

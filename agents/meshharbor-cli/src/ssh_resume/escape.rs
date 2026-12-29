@@ -16,8 +16,10 @@ pub enum FilterAction {
     Detach,
     /// `~.` — terminate remote session (if connected) or exit locally with `--kill` hint.
     Terminate,
-    /// `~?` — invoke escape command palette / reference without sending to remote.
-    Help,
+    /// `~?` — invoke the interactive command palette overlay (Board C P1 #23).
+    Palette,
+    /// `~n` — toggle completion notifications for the active session (Board C P1 #23).
+    ToggleNotify,
     /// 1st `Ctrl-C` while disconnected: byte was forwarded to queue, arm warning banner.
     CtrlCFirstQueued,
     /// 2nd `Ctrl-C` within 1.5 s while disconnected: discard queued `^C` and detach locally!
@@ -45,19 +47,37 @@ impl InputFilter {
         self.inner.clear_ctrl_c_arm();
     }
 
+    /// Deadline when any buffered lone `ESC` / partial paste prefix should flush (Board C P1 #18).
+    pub fn next_marker_deadline(&self) -> Option<Instant> {
+        self.inner.next_marker_deadline()
+    }
+
+    /// Flush buffered partial escape prefix once its bounded timeout has expired (Board C P1 #18).
+    pub fn flush_pending_marker_if_expired(
+        &mut self,
+        attached: bool,
+        now: Instant,
+    ) -> Vec<FilterAction> {
+        Self::map_actions(self.inner.flush_pending_marker_if_expired(attached, now))
+    }
+
     /// Process raw bytes read from local stdin while tracking bracketed paste
     /// (`\x1b[200~` ... `\x1b[201~`) so pasted `~d`/`~.` never triggers escapes.
     pub fn feed(&mut self, bytes: &[u8], attached: bool, now: Instant) -> Vec<FilterAction> {
-        self.inner
-            .feed(bytes, attached, now)
+        Self::map_actions(self.inner.feed(bytes, attached, now))
+    }
+
+    fn map_actions(actions: Vec<EscapeAction>) -> Vec<FilterAction> {
+        actions
             .into_iter()
-            .filter_map(|act| match act {
-                EscapeAction::Forward(b) => Some(FilterAction::Forward(b)),
-                EscapeAction::Detach => Some(FilterAction::Detach),
-                EscapeAction::Terminate => Some(FilterAction::Terminate),
-                EscapeAction::Palette | EscapeAction::ToggleNotify => Some(FilterAction::Help),
-                EscapeAction::CtrlCFirstQueued => Some(FilterAction::CtrlCFirstQueued),
-                EscapeAction::CtrlCDoubleDetach => Some(FilterAction::CtrlCDoubleDetach),
+            .map(|act| match act {
+                EscapeAction::Forward(b) => FilterAction::Forward(b),
+                EscapeAction::Detach => FilterAction::Detach,
+                EscapeAction::Terminate => FilterAction::Terminate,
+                EscapeAction::Palette => FilterAction::Palette,
+                EscapeAction::ToggleNotify => FilterAction::ToggleNotify,
+                EscapeAction::CtrlCFirstQueued => FilterAction::CtrlCFirstQueued,
+                EscapeAction::CtrlCDoubleDetach => FilterAction::CtrlCDoubleDetach,
             })
             .collect()
     }
@@ -106,5 +126,16 @@ mod tests {
         assert!(f4.is_ctrl_c_armed(t0 + Duration::from_millis(500)));
         let second = f4.feed(&[0x03], false, t0 + Duration::from_millis(600));
         assert_eq!(second, vec![FilterAction::CtrlCDoubleDetach]);
+
+        // Board C P1 #23: `~?` dispatches to Palette and `~n` dispatches to ToggleNotify.
+        let mut f5 = InputFilter::new();
+        assert_eq!(f5.feed(b"~?", true, t0), vec![FilterAction::Palette]);
+        assert_eq!(
+            f5.feed(b"\r~n", true, t0),
+            vec![
+                FilterAction::Forward(b"\r".to_vec()),
+                FilterAction::ToggleNotify,
+            ]
+        );
     }
 }

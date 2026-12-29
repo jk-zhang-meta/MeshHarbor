@@ -404,8 +404,16 @@ pub fn routes() -> Router<NetworkState> {
             get(get_recording_manifest),
         )
         .route(
+            "/sessions/{session_id}/recording/events",
+            get(get_recording_events),
+        )
+        .route(
             "/sessions/{session_id}/recording/export",
             get(export_recording),
+        )
+        .route(
+            "/sessions/{session_id}/control",
+            post(control_session),
         )
         .route(
             "/sessions/{session_id}/stream",
@@ -898,10 +906,172 @@ pub async fn get_recording_manifest(
     Ok(Json(serde_json::to_value(manifest).unwrap_or_default()))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ControlDirectorySessionBody {
+    pub action: String,
+    #[serde(default)]
+    pub expected_writer_gen: Option<u64>,
+    #[serde(default)]
+    pub device_label: Option<String>,
+}
+
+/// Authoritative server-side control transition (`handoff` / `steal` / `watch` / `attach` / `detach` / `kill`)
+/// forwarded directly to the target agent's live `ssh-pty-host` `SessionArbiter` (Board C P1 #24).
+pub async fn control_session(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, session_id)): Path<(String, String)>,
+    Json(body): Json<ControlDirectorySessionBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let tid = parse_tid(&tenant_id)?;
+    let sid = parse_sid(&session_id)?;
+    let action = body.action.trim().to_ascii_lowercase();
+    let require_write = match action.as_str() {
+        "watch" | "query_status" => false,
+        "handoff" | "steal" | "attach" | "detach" | "kill" => true,
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "Unsupported session control action: {other}"
+            )));
+        }
+    };
+    let sess = state
+        .ssh_directory
+        .get_session(tid, sid)
+        .await
+        .map_err(map_dir_err)?;
+    authorize_session_access(&state.core, tid, auth.user_id, &sess, require_write).await?;
+
+    if !state.fleet.rc_hub.is_agent_online(sess.agent_id) {
+        return Err(ApiError::ServiceUnavailable(
+            "Target node is offline; cannot perform session control transition".into(),
+        ));
+    }
+
+    let reply = state
+        .fleet
+        .rc_hub
+        .ssh_session_control_on_agent(
+            sess.agent_id,
+            tid,
+            sid.to_string(),
+            sess.host_incarnation.to_string(),
+            auth.user_id.to_hex(),
+            action,
+            body.expected_writer_gen,
+            body.device_label.or_else(|| Some("web-browser".to_string())),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("Session control failed: {e}")))?;
+
+    Ok(Json(serde_json::json!({
+        "ok": reply.ok,
+        "status": reply.status,
+        "role": reply.role,
+        "writer_gen": reply.writer_gen,
+        "binding_gen": reply.binding_gen,
+        "binding_id": reply.binding_id,
+        "message": reply.message,
+        "conflict": reply.conflict,
+    })))
+}
+
+/// Zero-disk bounded replay event retrieval endpoint (Board C P1 #15).
+/// Enforces live revocation and streams decoded timed `MHRec` events directly from the
+/// target node in memory without ever writing recording blobs to Control Plane disk or PG.
+pub async fn get_recording_events(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, session_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tid = parse_tid(&tenant_id)?;
+    let sid = parse_sid(&session_id)?;
+    let detail = state
+        .ssh_directory
+        .get_session_detail(tid, sid)
+        .await
+        .map_err(map_dir_err)?;
+    authorize_session_access(&state.core, tid, auth.user_id, &detail.session, false).await?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache"),
+    );
+
+    let unavailable_reason = detail
+        .recording_manifest
+        .as_ref()
+        .and_then(|m| m.manifest.unavailable_reason.clone());
+
+    if state.fleet.rc_hub.is_agent_online(detail.session.agent_id)
+        && unavailable_reason.is_none()
+    {
+        if let Ok(reply) = state
+            .fleet
+            .rc_hub
+            .ssh_recording_events_on_agent(
+                detail.session.agent_id,
+                tid,
+                sid.to_string(),
+                "events".to_string(),
+                2 * 1024 * 1024,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            && reply.ok
+        {
+            return Ok((
+                StatusCode::OK,
+                headers,
+                Json(serde_json::json!({
+                    "session": detail.session,
+                    "commands": detail.commands,
+                    "recording_manifest": detail.recording_manifest,
+                    "cols": reply.cols.max(80),
+                    "rows": reply.rows.max(24),
+                    "duration_ms": reply.duration_ms,
+                    "events": reply.events,
+                    "replaced_non_utf8_bytes": reply.replaced_non_utf8_bytes,
+                    "compaction_gaps": reply.compaction_gaps,
+                    "truncated": reply.truncated,
+                    "source": "agent_mhrec",
+                    "control_plane_blob_buffering": false,
+                })),
+            ));
+        }
+    }
+
+    Ok((
+        StatusCode::OK,
+        headers,
+        Json(serde_json::json!({
+            "session": detail.session,
+            "commands": detail.commands,
+            "recording_manifest": detail.recording_manifest,
+            "cols": 120,
+            "rows": 32,
+            "duration_ms": 0,
+            "events": [],
+            "replaced_non_utf8_bytes": 0,
+            "compaction_gaps": 0,
+            "truncated": false,
+            "source": if unavailable_reason.is_some() { "recording_unavailable" } else { "agent_offline_or_missing" },
+            "unavailable_reason": unavailable_reason,
+            "control_plane_blob_buffering": false,
+        })),
+    ))
+}
+
 /// Recording export descriptor endpoint (`.mhrec` or `.cast`).
 /// Strictly enforces live access revocation AND zero disk buffering (`X-Accel-Buffering: no`)
-/// on the Control Plane: returns authoritative manifest & storage/node stream reference
-/// without ever buffering recording blobs onto Control Plane disk or PostgreSQL.
+/// on the Control Plane: streams bounded export content in memory when the target node is
+/// online without ever buffering recording blobs onto Control Plane disk or PostgreSQL.
 pub async fn export_recording(
     State(state): State<NetworkState>,
     auth: AuthUser,
@@ -942,6 +1112,41 @@ pub async fn export_recording(
         HeaderValue::from_static("no-store, no-cache"),
     );
 
+    let short_id: String = sid.to_string().chars().take(8).collect();
+    let filename = format!("meshharbor-{short_id}.{format}");
+    let mut content_text: Option<String> = None;
+    let mut content_b64: Option<String> = None;
+    let mut byte_length: u64 = manifest.total_compressed_bytes.max(0) as u64;
+    let mut non_utf8_replacements: u64 = 0;
+    let mut compaction_gaps: u64 = manifest.manifest.gap_markers.len() as u64;
+
+    if state.fleet.rc_hub.is_agent_online(sess.agent_id)
+        && manifest.manifest.unavailable_reason.is_none()
+        && let Ok(reply) = state
+            .fleet
+            .rc_hub
+            .ssh_recording_events_on_agent(
+                sess.agent_id,
+                tid,
+                sid.to_string(),
+                format.to_string(),
+                2 * 1024 * 1024,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+        && reply.ok
+    {
+        if let Some(txt) = reply.content_text {
+            byte_length = txt.len() as u64;
+            content_text = Some(txt);
+        }
+        if let Some(b64) = reply.content_b64 {
+            content_b64 = Some(b64);
+        }
+        non_utf8_replacements = reply.replaced_non_utf8_bytes;
+        compaction_gaps = reply.compaction_gaps;
+    }
+
     Ok((
         StatusCode::OK,
         headers,
@@ -950,9 +1155,15 @@ pub async fn export_recording(
             "agent_id": sess.agent_id,
             "host_incarnation": sess.host_incarnation,
             "format": format,
+            "filename": filename,
             "completeness": manifest.completeness,
             "sha256": manifest.sha256,
             "total_compressed_bytes": manifest.total_compressed_bytes,
+            "byte_length": byte_length,
+            "content_text": content_text,
+            "content_b64": content_b64,
+            "non_utf8_replacements": non_utf8_replacements,
+            "compaction_gaps": compaction_gaps,
             "storage_locations": manifest.manifest.storage_locations,
             "retained_ranges": manifest.manifest.retained_ranges,
             "gap_markers": manifest.manifest.gap_markers,

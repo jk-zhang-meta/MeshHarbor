@@ -26,6 +26,7 @@
             v-for="hit in searchResult.hits"
             :key="hit.hit_id"
             rounded="lg"
+            :data-testid="`web-search-hit-${hit.hit_id}`"
             @click="jumpToHit(hit.session_id, hit.replay_offset_ms)"
           >
             <v-list-item-title class="text-body-2">
@@ -54,7 +55,7 @@
       </div>
     </v-card>
 
-    <!-- Recordings List + Teleport-Style Replay Player -->
+    <!-- Recordings List + Real Timed Replay Player (Board C P1 #15) -->
     <v-row dense>
       <v-col cols="12" md="4" lg="3">
         <v-card variant="outlined" class="rounded-lg overflow-hidden">
@@ -67,7 +68,7 @@
               :key="sess.session_id"
               :active="selectedSessionId === sess.session_id"
               rounded="lg"
-              @click="selectedSessionId = sess.session_id"
+              @click="selectSession(sess.session_id)"
             >
               <v-list-item-title class="text-body-2 font-weight-medium">
                 {{ sess.name || sess.short_id }}
@@ -93,11 +94,14 @@
                 {{ activeSession.name || activeSession.short_id }} · {{ activeSession.device_name }}
               </span>
               <v-chip size="x-small" color="success" variant="tonal" prepend-icon="mdi-shield-check" data-testid="web-replay-sanitizer">
-                {{ t('mh.terminal.restrictedSanitizer', { count: sanitizedStats.stripped }) }}
+                {{ t('mh.terminal.restrictedSanitizer', { count: sanitizedTimeline.stripped }) }}
+              </v-chip>
+              <v-chip v-if="replayBundle?.truncated" size="x-small" color="warning" variant="tonal">
+                truncated
               </v-chip>
             </div>
             <div class="d-flex align-center flex-wrap ga-1">
-              <v-btn size="x-small" variant="tonal" @click="plainText = !plainText">
+              <v-btn size="x-small" variant="tonal" data-testid="web-replay-toggle-plain" @click="plainText = !plainText">
                 {{ plainText ? t('mh.terminal.terminalView') : t('mh.terminal.plainText') }}
               </v-btn>
               <v-btn size="x-small" variant="tonal" @click="$emit('pin-session', activeSession)">
@@ -116,21 +120,35 @@
             </div>
           </div>
 
+          <v-progress-linear v-if="loadingEvents" indeterminate color="primary" />
+
           <v-alert
-            v-if="activeSession.recording_state === 'unavailable'"
+            v-if="loadError"
+            type="error"
+            variant="tonal"
+            class="ma-3"
+            data-testid="web-replay-error"
+          >
+            {{ loadError }}
+          </v-alert>
+
+          <v-alert
+            v-else-if="activeSession.recording_state === 'unavailable' || replayBundle?.unavailable_reason"
             type="warning"
             variant="tonal"
             class="ma-3"
           >
-            zero_local_blob_budget: {{ t('mh.terminal.zeroBlobNotice') }}
+            {{ replayBundle?.unavailable_reason || activeSession.recording_unavailable_reason || 'zero_local_blob_budget' }}:
+            {{ t('mh.terminal.zeroBlobNotice') }}
           </v-alert>
 
           <template v-else>
             <pre
               v-if="plainText"
+              data-testid="web-replay-plaintext"
               class="pa-3 font-mono text-caption"
               style="min-height: 240px; background: #111216; color: #e5e7eb; overflow: auto"
-            >{{ plainLog }}</pre>
+            >{{ plainLog || '(no recording events loaded)' }}</pre>
             <div
               v-else
               ref="xtermRef"
@@ -139,15 +157,15 @@
             />
 
             <!-- OSC 133 Command Chapters -->
-            <div v-if="activeSession.command_blocks.length > 0" class="d-flex flex-wrap align-center ga-1 pa-2 border-t">
+            <div v-if="chapterBlocks.length > 0" class="d-flex flex-wrap align-center ga-1 pa-2 border-t">
               <span class="text-caption text-medium-emphasis mr-1">{{ t('mh.terminal.chapters') }}:</span>
               <v-chip
-                v-for="(blk, idx) in activeSession.command_blocks"
+                v-for="(blk, idx) in chapterBlocks"
                 :key="blk.block_id"
                 size="x-small"
                 variant="tonal"
                 color="primary"
-                @click="cursorMs = Math.max(blk.replay_offset_ms ?? 400, 400)"
+                @click="seekTo(blk.replay_offset_ms ?? 0)"
               >
                 #{{ idx + 1 }} {{ blk.command_text || '(process)' }}
               </v-chip>
@@ -188,7 +206,11 @@
             <v-btn value="mhrec" size="small">MHRec (.mhrec · Byte-Exact)</v-btn>
           </v-btn-toggle>
           <v-alert v-if="exportFormat === 'cast'" type="info" variant="tonal" density="compact">
-            {{ t('mh.terminal.utf8LossNotice', { count: activeSession.recording_manifest.non_utf8_replacements ?? 0 }) }}
+            {{
+              t('mh.terminal.utf8LossNotice', {
+                count: replayBundle?.replaced_non_utf8_bytes ?? activeSession.recording_manifest.non_utf8_replacements ?? 0,
+              })
+            }}
           </v-alert>
         </v-card-text>
         <v-card-actions>
@@ -206,10 +228,16 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import type { WebTerminalSession, WebTwoTierSearchResponse } from '@/api/terminal'
-import { sanitizeReplayOutput, stripAnsiToPlainText } from './replaySanitizer'
+import {
+  getDirectoryRecordingEvents,
+  type WebReplayEventsBundle,
+  type WebTerminalSession,
+  type WebTwoTierSearchResponse,
+} from '@/api/terminal'
+import { IncrementalReplaySanitizer, stripAnsiToPlainText } from './replaySanitizer'
 
 const props = defineProps<{
+  tenantId: string
   sessions: WebTerminalSession[]
   searchResult: WebTwoTierSearchResponse | null
 }>()
@@ -221,23 +249,30 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
-const searchQuery = ref('nvidia-smi')
+const searchQuery = ref('')
 const selectedSessionId = ref<string | null>(props.sessions[0]?.session_id ?? null)
+const replayBundle = ref<WebReplayEventsBundle | null>(null)
+const loadingEvents = ref(false)
+const loadError = ref<string | null>(null)
 const plainText = ref(false)
 const playing = ref(false)
 const speed = ref(1)
-const cursorMs = ref(12000)
+const cursorMs = ref(0)
 const exportDialog = ref(false)
 const exportFormat = ref<'cast' | 'mhrec'>('cast')
 
 const xtermRef = ref<HTMLElement | null>(null)
 let term: Terminal | null = null
 let timer: number | null = null
+let pendingSeekMs: number | null = null
+let fetchSeq = 0
 
 watch(
   () => props.sessions,
   (list) => {
-    if (!selectedSessionId.value && list[0]) selectedSessionId.value = list[0].session_id
+    if (!selectedSessionId.value && list[0]) {
+      selectedSessionId.value = list[0].session_id
+    }
   },
   { immediate: true },
 )
@@ -246,25 +281,145 @@ const activeSession = computed(
   () => props.sessions.find((s) => s.session_id === selectedSessionId.value) ?? props.sessions[0] ?? null,
 )
 
-const totalDurationMs = computed(() => Math.max(activeSession.value?.recording_manifest.duration_ms || 12000, 1000))
+const chapterBlocks = computed(
+  () => replayBundle.value?.session.command_blocks ?? activeSession.value?.command_blocks ?? [],
+)
 
-const rawReplayStream = computed(() => {
-  const s = activeSession.value
-  if (!s) return ''
-  return [
-    `\x1b]133;A\x07\x1b[1;36m${s.remote_user}@${s.device_name}\x1b[0m:\x1b[1;34m${s.cwd ?? '~'}\x1b[0m$ `,
-    `\x1b]52;c;ZXZpbA==\x07\x1b[6n`,
-    `${s.command_blocks[0]?.command_text ?? 'status'}\r\n`,
-    ...s.tail_lines.map((l) => `${l}\r\n`),
-  ].join('')
+const totalDurationMs = computed(() => {
+  const maxEv = (replayBundle.value?.events ?? []).reduce((m, e) => Math.max(m, e.offset_ms), 0)
+  return Math.max(
+    replayBundle.value?.duration_ms ?? 0,
+    activeSession.value?.recording_manifest.duration_ms ?? 0,
+    maxEv,
+    1000,
+  )
 })
 
-const sanitizedStats = computed(() => {
-  const res = sanitizeReplayOutput(rawReplayStream.value)
-  return { text: res.sanitized, stripped: res.strippedCount }
+async function fetchRecordingEvents(sessionId: string) {
+  const seq = ++fetchSeq
+  const tid = props.tenantId
+  loadingEvents.value = true
+  loadError.value = null
+  playing.value = false
+  if (timer !== null) {
+    window.clearInterval(timer)
+    timer = null
+  }
+  try {
+    const bundle = await getDirectoryRecordingEvents(tid, sessionId)
+    if (seq !== fetchSeq || tid !== props.tenantId) return
+    replayBundle.value = bundle
+    const maxDur = Math.max(
+      bundle.duration_ms,
+      bundle.events.reduce((m, e) => Math.max(m, e.offset_ms), 0),
+      1000,
+    )
+    if (pendingSeekMs !== null) {
+      cursorMs.value = Math.max(0, Math.min(maxDur, pendingSeekMs))
+      pendingSeekMs = null
+    } else {
+      cursorMs.value = maxDur
+    }
+  } catch (err) {
+    if (seq !== fetchSeq || tid !== props.tenantId) return
+    replayBundle.value = null
+    loadError.value = err instanceof Error ? err.message : 'Failed to load recording events'
+  } finally {
+    if (seq === fetchSeq) loadingEvents.value = false
+  }
+}
+
+watch(
+  [() => props.tenantId, () => activeSession.value?.session_id],
+  ([, sid]) => {
+    if (!sid) {
+      replayBundle.value = null
+      return
+    }
+    const sess = props.sessions.find((s) => s.session_id === sid)
+    if (sess?.recording_state === 'unavailable') {
+      replayBundle.value = null
+      loadError.value = null
+      return
+    }
+    void fetchRecordingEvents(sid)
+  },
+  { immediate: true },
+)
+
+// Sanitize real recording events sequentially through IncrementalReplaySanitizer!
+const sanitizedTimeline = computed(() => {
+  const rawEvents = replayBundle.value?.events ?? []
+  const san = new IncrementalReplaySanitizer()
+  let stripped = 0
+  const events = rawEvents.map((ev) => {
+    if (ev.kind === 'resize') {
+      return { ...ev, sanitizedData: '' }
+    }
+    if (ev.kind === 'compaction_gap') {
+      const msg = ev.data || `compaction gap (${ev.gap_dropped_bytes ?? 0} bytes omitted)`
+      return { ...ev, sanitizedData: `\r\n\x1b[2m[meshharbor: ${msg}]\x1b[0m\r\n` }
+    }
+    if (ev.kind === 'keyframe') {
+      san.reset()
+      const a = san.push(ev.data)
+      const b = san.flush()
+      stripped += a.strippedCount + b.strippedCount
+      return { ...ev, sanitizedData: `\x1bc${a.sanitized}${b.sanitized}` }
+    }
+    const res = san.push(ev.data)
+    stripped += res.strippedCount
+    return { ...ev, sanitizedData: res.sanitized }
+  })
+  const tail = san.flush()
+  stripped += tail.strippedCount
+  if (tail.sanitized && events.length > 0) {
+    const last = events[events.length - 1]!
+    events[events.length - 1] = { ...last, sanitizedData: last.sanitizedData + tail.sanitized }
+  }
+  return { events, stripped }
 })
 
-const plainLog = computed(() => stripAnsiToPlainText(sanitizedStats.value.text))
+// Reconstruct screen strictly up to `cursorMs`, jumping from the latest keyframe <= cursorMs!
+const reconstructedFrame = computed(() => {
+  const upTo = sanitizedTimeline.value.events.filter((e) => e.offset_ms <= cursorMs.value)
+  let startIdx = 0
+  let cols = replayBundle.value?.cols || activeSession.value?.cols || 100
+  let rows = replayBundle.value?.rows || activeSession.value?.rows || 20
+  for (let i = 0; i < upTo.length; i += 1) {
+    const ev = upTo[i]!
+    if (ev.kind === 'resize' && ev.cols && ev.rows) {
+      cols = Math.max(20, Math.min(512, ev.cols))
+      rows = Math.max(6, Math.min(256, ev.rows))
+    }
+    if (ev.kind === 'keyframe') {
+      startIdx = i
+    }
+  }
+  return {
+    text: upTo
+      .slice(startIdx)
+      .map((e) => e.sanitizedData)
+      .join(''),
+    cols,
+    rows,
+  }
+})
+
+const plainLog = computed(() => stripAnsiToPlainText(reconstructedFrame.value.text))
+
+function renderIntoXterm() {
+  if (!term || plainText.value) return
+  try {
+    term.resize(reconstructedFrame.value.cols, reconstructedFrame.value.rows)
+  } catch {
+    /* ignore */
+  }
+  term.reset()
+  if (reconstructedFrame.value.text) {
+    term.write(reconstructedFrame.value.text)
+  }
+}
 
 function mountReplayXterm() {
   if (term) {
@@ -277,8 +432,8 @@ function mountReplayXterm() {
   }
   if (plainText.value || !xtermRef.value) return
   term = new Terminal({
-    cols: 100,
-    rows: 16,
+    cols: reconstructedFrame.value.cols,
+    rows: reconstructedFrame.value.rows,
     disableStdin: true,
     fontFamily: "'IBM Plex Mono', 'SF Mono', Menlo, Consolas, monospace",
     fontSize: 12.5,
@@ -289,7 +444,7 @@ function mountReplayXterm() {
   try {
     term.open(xtermRef.value)
     if (xtermRef.value.clientWidth > 0 && xtermRef.value.clientHeight > 0) fit.fit()
-    term.write(sanitizedStats.value.text)
+    renderIntoXterm()
   } catch {
     /* jsdom fallback */
   }
@@ -298,6 +453,25 @@ function mountReplayXterm() {
 watch([() => activeSession.value?.session_id, plainText], () => {
   setTimeout(mountReplayXterm, 0)
 })
+
+watch(
+  () => [reconstructedFrame.value.text, reconstructedFrame.value.cols, reconstructedFrame.value.rows],
+  () => renderIntoXterm(),
+)
+
+function selectSession(sessionId: string) {
+  pendingSeekMs = null
+  selectedSessionId.value = sessionId
+}
+
+function seekTo(offsetMs: number) {
+  playing.value = false
+  if (timer !== null) {
+    window.clearInterval(timer)
+    timer = null
+  }
+  cursorMs.value = Math.max(0, Math.min(totalDurationMs.value, offsetMs))
+}
 
 function togglePlay() {
   playing.value = !playing.value
@@ -322,8 +496,13 @@ function togglePlay() {
 }
 
 function jumpToHit(sessionId: string, offsetMs: number) {
+  const target = Math.max(0, offsetMs)
+  if (selectedSessionId.value === sessionId && replayBundle.value?.session.session_id === sessionId) {
+    seekTo(target)
+    return
+  }
+  pendingSeekMs = target
   selectedSessionId.value = sessionId
-  cursorMs.value = Math.max(offsetMs, 400)
 }
 
 function triggerExport() {
@@ -334,6 +513,7 @@ function triggerExport() {
 
 onMounted(() => mountReplayXterm())
 onBeforeUnmount(() => {
+  fetchSeq += 1
   if (timer !== null) window.clearInterval(timer)
   try {
     term?.dispose()

@@ -31,14 +31,16 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import {
   desktopApi,
   getAccountEpoch,
+  getWireAuthEpoch,
   isTauriRuntime,
+  syncWireAuthContext,
   type SnapshotBarrierData,
   type SshSessionSummary,
   type TerminalStreamFrameEvent,
   type TerminalStreamRole,
 } from '@/platform'
 import { readMockTerminalScenario } from '@/platform/mockTerminalData'
-import { sanitizeReplayOutput } from './replaySanitizer'
+import { IncrementalReplaySanitizer, sanitizeReplayOutput } from './replaySanitizer'
 
 export type TerminalRendererMode = 'webgl' | 'dom'
 
@@ -134,6 +136,7 @@ interface PendingLiveChunk {
 
 interface ManagedPaneInternal {
   snapshot: ManagedPaneSnapshot
+  wireAuthEpoch: number
   term: Terminal
   fitAddon: FitAddon
   searchAddon: SearchAddon
@@ -143,12 +146,15 @@ interface ManagedPaneInternal {
   hostElement: HTMLDivElement
   mountedParent: HTMLElement | null
   postBarrierQueue: PendingLiveChunk[]
+  decoder: TextDecoder
+  sanitizer: IncrementalReplaySanitizer
   disposed: boolean
   inputBuffer: string
 }
 
 const MAX_VISIBLE_WEBGL_CONTEXTS = 2
 const DEFAULT_CREDIT_WINDOW = 256 * 1024
+const MAX_EARLY_BUFFERED_FRAMES_PER_STREAM = 256
 
 export const SEQUOIA_DARK_XTERM_THEME: ITheme = {
   background: '#111216',
@@ -290,6 +296,8 @@ function createDefaultTransport(): StreamTransportBridge {
 export class TerminalStreamManager {
   private accountEpoch: number
   private panes = new Map<string, ManagedPaneInternal>()
+  private pendingOpens = new Map<string, Promise<ManagedPaneSnapshot>>()
+  private earlyFrames = new Map<string, TerminalStreamFrameEvent[]>()
   private openTabIds: string[] = []
   private activeTabId: string | null = null
   private splitTabId: string | null = null
@@ -297,9 +305,9 @@ export class TerminalStreamManager {
   private transport: StreamTransportBridge
   private tauriUnsub: (() => void) | null = null
   private tauriSubscribed = false
+  private tauriSubscribePromise: Promise<void> | null = null
   private cachedSnapshot: TerminalWorkspaceState | null = null
   private encoder = new TextEncoder()
-  private decoder = new TextDecoder('utf-8', { fatal: false })
   private themeMode: 'light' | 'dark' = 'dark'
 
   constructor(transport?: StreamTransportBridge, initialEpoch?: number) {
@@ -359,21 +367,28 @@ export class TerminalStreamManager {
     }
   }
 
-  private ensureTauriFrameListener(): void {
+  private async ensureTauriFrameListener(): Promise<void> {
     if (this.tauriSubscribed || !isTauriRuntime() || !desktopApi.terminal.subscribeStreamFrames) {
       return
     }
-    this.tauriSubscribed = true
-    void desktopApi.terminal
+    if (this.tauriSubscribePromise) {
+      return this.tauriSubscribePromise
+    }
+    // Board C P2 #2: await listener subscription BEFORE opening any stream so
+    // early Ready / SnapshotBarrier / Close events are NEVER missed!
+    this.tauriSubscribePromise = desktopApi.terminal
       .subscribeStreamFrames((ev) => {
         this.handleInboundFrameEvent(ev)
       })
       .then((unsub) => {
         this.tauriUnsub = unsub
+        this.tauriSubscribed = true
       })
       .catch(() => {
         this.tauriSubscribed = false
+        this.tauriSubscribePromise = null
       })
+    return this.tauriSubscribePromise
   }
 
   /**
@@ -381,11 +396,13 @@ export class TerminalStreamManager {
    * tabs, and split panes when `accountEpoch` changes or user signs out.
    */
   public disposeForAccountEpoch(nextEpoch: number, reason = 'account_epoch_changed'): number {
-    if (nextEpoch === this.accountEpoch && this.panes.size === 0) {
+    if (nextEpoch === this.accountEpoch && this.panes.size === 0 && this.pendingOpens.size === 0) {
       return 0
     }
     const disposedCount = this.panes.size
     this.accountEpoch = nextEpoch
+    this.pendingOpens.clear()
+    this.earlyFrames.clear()
     for (const pane of this.panes.values()) {
       this.teardownPane(pane, true)
     }
@@ -405,7 +422,12 @@ export class TerminalStreamManager {
     outputGeneration: number,
   ): boolean {
     if (pane.disposed) return false
-    if (accountEpoch !== this.accountEpoch || accountEpoch !== pane.snapshot.accountEpoch) {
+    const matchesLocal = accountEpoch === this.accountEpoch && accountEpoch === pane.snapshot.accountEpoch
+    const matchesWire = accountEpoch === pane.wireAuthEpoch
+    if (!matchesLocal && !matchesWire) {
+      return false
+    }
+    if (pane.snapshot.accountEpoch !== this.accountEpoch) {
       return false
     }
     if (streamId !== pane.snapshot.streamId) return false
@@ -415,16 +437,24 @@ export class TerminalStreamManager {
 
   /**
    * Open or focus a session tab without reconnecting if already live in the
-   * current `accountEpoch`.
+   * current `accountEpoch`. Deduplicates concurrent pending opens by
+   * `(accountEpoch, sessionId)` (Board C P2 #1) and auto-reconnects if an
+   * existing pane was closed (Board C P2 #3).
    */
   public async openOrFocusSession(
     session: SshSessionSummary,
-    opts?: { role?: TerminalStreamRole; inSplit?: boolean },
+    opts?: { role?: TerminalStreamRole; inSplit?: boolean; forceReconnect?: boolean },
   ): Promise<ManagedPaneSnapshot> {
-    this.ensureTauriFrameListener()
+    await this.ensureTauriFrameListener()
     const role: TerminalStreamRole = opts?.role ?? (session.connectivity_state === 'offline' ? 'observer' : 'writer')
     const existing = this.panes.get(session.session_id)
-    if (existing && !existing.disposed && existing.snapshot.accountEpoch === this.accountEpoch) {
+    if (
+      existing &&
+      !existing.disposed &&
+      existing.snapshot.accountEpoch === this.accountEpoch &&
+      !opts?.forceReconnect &&
+      (existing.snapshot.connected || existing.snapshot.reconnecting)
+    ) {
       existing.snapshot.role = role
       if (opts?.inSplit && this.activeTabId && this.activeTabId !== session.session_id) {
         this.splitTabId = session.session_id
@@ -438,9 +468,81 @@ export class TerminalStreamManager {
       return { ...existing.snapshot }
     }
 
+    if (opts?.forceReconnect && existing) {
+      this.teardownPane(existing, true)
+      this.panes.delete(session.session_id)
+    }
+
     const epochAtOpen = this.accountEpoch
+    const pendingKey = `${epochAtOpen}:${session.session_id}`
+    const inflight = this.pendingOpens.get(pendingKey)
+    if (inflight && !opts?.forceReconnect) {
+      const snap = await inflight
+      if (opts?.inSplit && this.activeTabId && this.activeTabId !== session.session_id) {
+        this.splitTabId = session.session_id
+      } else if (this.panes.has(session.session_id)) {
+        this.activeTabId = session.session_id
+      }
+      this.emitChange()
+      return snap
+    }
+
+    const openTask = this.openSessionInternal(session, epochAtOpen, role, opts?.inSplit)
+    this.pendingOpens.set(pendingKey, openTask)
+    try {
+      return await openTask
+    } finally {
+      if (this.pendingOpens.get(pendingKey) === openTask) {
+        this.pendingOpens.delete(pendingKey)
+      }
+    }
+  }
+
+  /**
+   * Perform a genuine epoch-fenced reconnect on a disconnected or reconnecting
+   * pane (Board C P2 #3): closes any dead stream, opens a fresh stream under
+   * the synchronized wire auth epoch, and preserves tab placement.
+   */
+  public async reconnectSession(
+    session: SshSessionSummary,
+    opts?: { role?: TerminalStreamRole; inSplit?: boolean },
+  ): Promise<ManagedPaneSnapshot> {
+    const existing = this.panes.get(session.session_id)
+    const mountedParent = existing?.mountedParent ?? null
+    const wasSplit = this.splitTabId === session.session_id
+    const role = opts?.role ?? existing?.snapshot.role ?? 'writer'
+    if (existing) {
+      this.teardownPane(existing, true)
+      this.panes.delete(session.session_id)
+    }
+    const snap = await this.openOrFocusSession(session, {
+      role,
+      inSplit: opts?.inSplit ?? wasSplit,
+      forceReconnect: true,
+    })
+    if (mountedParent) {
+      this.attachViewport(session.session_id, mountedParent)
+    }
+    return snap
+  }
+
+  private async openSessionInternal(
+    session: SshSessionSummary,
+    epochAtOpen: number,
+    role: TerminalStreamRole,
+    inSplit?: boolean,
+  ): Promise<ManagedPaneSnapshot> {
+    // Board C P1 #6: synchronize authoritative wire auth epoch from meshharbor-desktop
+    // before opening stream so WebView reloads after native auth never mismatch!
+    const wireCtx = isTauriRuntime() ? await syncWireAuthContext() : null
+    const wireEpoch = wireCtx ? wireCtx.desktop_auth_epoch : isTauriRuntime() ? getWireAuthEpoch() : epochAtOpen
+
+    if (epochAtOpen !== this.accountEpoch) {
+      throw new Error('AccountEpochMismatch before terminal stream open')
+    }
+
     const opened = await this.transport.openStream({
-      accountEpoch: epochAtOpen,
+      accountEpoch: wireEpoch,
       agentId: session.agent_id,
       sessionId: session.session_id,
       hostIncarnation: session.host_incarnation,
@@ -450,8 +552,27 @@ export class TerminalStreamManager {
 
     // Strict fencing check: if accountEpoch advanced while opening, drop immediately!
     if (epochAtOpen !== this.accountEpoch) {
-      void this.transport.closeStream(epochAtOpen, opened.streamId).catch(() => {})
+      this.earlyFrames.delete(opened.streamId)
+      void this.transport.closeStream(wireEpoch, opened.streamId).catch(() => {})
       throw new Error('AccountEpochMismatch during terminal stream open')
+    }
+
+    // Deduplication safety: if another pane already registered cleanly for this session in the
+    // same epoch, dispose the redundant stream immediately (Board C P2 #1).
+    const racingExisting = this.panes.get(session.session_id)
+    if (
+      racingExisting &&
+      !racingExisting.disposed &&
+      racingExisting.snapshot.accountEpoch === this.accountEpoch &&
+      racingExisting.snapshot.connected
+    ) {
+      this.earlyFrames.delete(opened.streamId)
+      void this.transport.closeStream(wireEpoch, opened.streamId).catch(() => {})
+      return { ...racingExisting.snapshot }
+    }
+    if (racingExisting) {
+      this.teardownPane(racingExisting, true)
+      this.panes.delete(session.session_id)
     }
 
     const hostElement = document.createElement('div')
@@ -513,13 +634,14 @@ export class TerminalStreamManager {
       inflightBytes: 0,
       droppedStaleFrames: 0,
       droppedStaleCallbacks: 0,
-      lastLatencyMs: session.latency.transport_rtt_ms,
+      lastLatencyMs: session.latency?.transport_rtt_ms ?? null,
       lastError: null,
       imeComposing: false,
     }
 
     const internal: ManagedPaneInternal = {
       snapshot,
+      wireAuthEpoch: wireEpoch,
       term,
       fitAddon,
       searchAddon,
@@ -529,6 +651,9 @@ export class TerminalStreamManager {
       hostElement,
       mountedParent: null,
       postBarrierQueue: [],
+      // Board C P2 #5: independent UTF-8 TextDecoder + IncrementalReplaySanitizer per pane!
+      decoder: new TextDecoder('utf-8', { fatal: false }),
+      sanitizer: new IncrementalReplaySanitizer(),
       disposed: false,
       inputBuffer: '',
     }
@@ -553,10 +678,19 @@ export class TerminalStreamManager {
     if (!this.openTabIds.includes(session.session_id)) {
       this.openTabIds.push(session.session_id)
     }
-    if (opts?.inSplit && this.activeTabId && this.activeTabId !== session.session_id) {
+    if (inSplit && this.activeTabId && this.activeTabId !== session.session_id) {
       this.splitTabId = session.session_id
     } else {
       this.activeTabId = session.session_id
+    }
+
+    // Board C P2 #2: drain any early inbound frames buffered while `openStream` resolved!
+    const early = this.earlyFrames.get(opened.streamId)
+    if (early && early.length > 0) {
+      this.earlyFrames.delete(opened.streamId)
+      for (const ev of early) {
+        this.handleInboundFrameEvent(ev)
+      }
     }
 
     // Seed initial live banner in mock/preview mode so xterm renders rich ANSI + CJK immediately.
@@ -567,7 +701,7 @@ export class TerminalStreamManager {
             ? `Direct ${session.carrier_rtt_ms ?? 14}ms`
             : session.carrier_kind
         }\x1b[0m`,
-        ...session.tail_lines.map((line) => line),
+        ...(session.tail_lines ?? []).map((line) => line),
         `\r\n\x1b[1;32m${session.remote_user}@${session.device_name}\x1b[0m:\x1b[1;34m${session.cwd ?? '~'}\x1b[0m$ `,
       ].join('\r\n')
       this.ingestOutputFrame(
@@ -595,7 +729,7 @@ export class TerminalStreamManager {
   ): void {
     const { accountEpoch, streamId, outputGeneration } = pane.snapshot
     if (!this.isFenceValid(pane, accountEpoch, streamId, outputGeneration)) return
-    void this.transport.sendInput(accountEpoch, streamId, outputGeneration, bytes).catch(() => {})
+    void this.transport.sendInput(pane.wireAuthEpoch, streamId, outputGeneration, bytes).catch(() => {})
 
     // In mock browser mode, provide crisp local interactive echo so Playwright / humans can type commands!
     if (!isTauriRuntime() && utf8Text !== undefined) {
@@ -668,11 +802,12 @@ export class TerminalStreamManager {
     const byteLen = bytes.byteLength
     if (byteLen === 0) return
 
-    // Observers/Replays pass through the restricted escape sanitizer so they never emit replies.
+    // Observers/Replays pass through the per-pane stateful restricted sanitizer
+    // (Board C P2 #4 & #5) so split escapes/UTF-8 never leak across panes or chunks!
     let payload: Uint8Array | string = bytes
     if (pane.snapshot.role !== 'writer') {
-      const text = this.decoder.decode(bytes, { stream: true })
-      payload = sanitizeReplayOutput(text).sanitized
+      const text = pane.decoder.decode(bytes, { stream: true })
+      payload = pane.sanitizer.push(text).sanitized
     }
 
     pane.snapshot.inflightBytes += byteLen
@@ -684,7 +819,7 @@ export class TerminalStreamManager {
       pane.snapshot.inflightBytes = Math.max(0, pane.snapshot.inflightBytes - byteLen)
       pane.snapshot.ackedBytes += byteLen
       void this.transport
-        .ackBytes(accountEpoch, streamId, outputGeneration, byteLen)
+        .ackBytes(pane.wireAuthEpoch, streamId, outputGeneration, byteLen)
         .catch(() => {})
       this.emitChange()
     })
@@ -706,14 +841,14 @@ export class TerminalStreamManager {
   ): boolean {
     const pane = this.panes.get(sessionId)
     if (!pane || pane.disposed) return false
-    if (accountEpoch !== this.accountEpoch || accountEpoch !== pane.snapshot.accountEpoch) {
+    if (!this.isFenceValid(pane, accountEpoch, streamId, outputGeneration)) {
       pane.snapshot.droppedStaleFrames += 1
       return false
     }
-    if (streamId !== pane.snapshot.streamId || outputGeneration < pane.snapshot.outputGeneration) {
-      pane.snapshot.droppedStaleFrames += 1
-      return false
-    }
+
+    // Reset per-pane UTF-8 decoder & incremental sanitizer on generation / snapshot barrier (Board C P2 #5).
+    pane.decoder = new TextDecoder('utf-8', { fatal: false })
+    pane.sanitizer.reset()
 
     pane.snapshot.outputGeneration = outputGeneration
     pane.snapshot.barrierPending = true
@@ -729,8 +864,9 @@ export class TerminalStreamManager {
 
     const stateBytes = base64ToBytes(barrier.state_b64)
     const carryBytes = base64ToBytes(barrier.parser_carry_b64)
-    const stateText = this.decoder.decode(stateBytes)
-    const carryText = this.decoder.decode(carryBytes)
+    const snapshotDecoder = new TextDecoder('utf-8', { fatal: false })
+    const stateText = snapshotDecoder.decode(stateBytes, { stream: true })
+    const carryText = snapshotDecoder.decode(carryBytes, { stream: false })
     const restoredRaw = `\x1bc${stateText}${carryText}`
     const restoredPayload =
       pane.snapshot.role === 'writer' ? restoredRaw : sanitizeReplayOutput(restoredRaw).sanitized
@@ -744,7 +880,7 @@ export class TerminalStreamManager {
       }
       pane.snapshot.barrierPending = false
       void this.transport
-        .ackSnapshotBarrier(accountEpoch, streamId, outputGeneration, barrier.barrier_seq)
+        .ackSnapshotBarrier(pane.wireAuthEpoch, streamId, outputGeneration, barrier.barrier_seq)
         .catch(() => {})
 
       const queued = pane.postBarrierQueue.splice(0)
@@ -769,10 +905,24 @@ export class TerminalStreamManager {
     const target = Array.from(this.panes.values()).find(
       (p) => p.snapshot.streamId === ev.stream_id,
     )
-    if (!target) return
+    if (!target) {
+      // Board C P2 #2: buffer early frames arriving while openStream() resolves
+      // if there is an active pending open in the current epoch!
+      if (this.pendingOpens.size > 0 && ev.stream_id) {
+        const list = this.earlyFrames.get(ev.stream_id) ?? []
+        if (list.length < MAX_EARLY_BUFFERED_FRAMES_PER_STREAM) {
+          list.push(ev)
+          this.earlyFrames.set(ev.stream_id, list)
+        }
+      }
+      return
+    }
     const sid = target.snapshot.sessionId
 
-    if (ev.account_epoch !== this.accountEpoch) {
+    if (
+      ev.account_epoch !== target.wireAuthEpoch &&
+      ev.account_epoch !== this.accountEpoch
+    ) {
       target.snapshot.droppedStaleFrames += 1
       return
     }
@@ -997,7 +1147,7 @@ export class TerminalStreamManager {
         pane.snapshot.resizeSeq += 1
         void this.transport
           .sendResize(
-            pane.snapshot.accountEpoch,
+            pane.wireAuthEpoch,
             pane.snapshot.streamId,
             pane.snapshot.outputGeneration,
             {
@@ -1099,6 +1249,8 @@ export class TerminalStreamManager {
     if (pane.disposed) return
     pane.disposed = true
     pane.postBarrierQueue = []
+    pane.sanitizer.reset()
+    this.earlyFrames.delete(pane.snapshot.streamId)
     this.disposePaneWebgl(pane)
     if (pane.hostElement.parentElement) {
       pane.hostElement.parentElement.removeChild(pane.hostElement)
@@ -1110,7 +1262,7 @@ export class TerminalStreamManager {
     }
     if (notifyTransport) {
       void this.transport
-        .closeStream(pane.snapshot.accountEpoch, pane.snapshot.streamId)
+        .closeStream(pane.wireAuthEpoch, pane.snapshot.streamId)
         .catch(() => {})
     }
   }
@@ -1124,6 +1276,7 @@ export class TerminalStreamManager {
       }
       this.tauriUnsub = null
       this.tauriSubscribed = false
+      this.tauriSubscribePromise = null
     }
     this.disposeForAccountEpoch(this.accountEpoch + 1, 'manager_destroyed')
   }

@@ -109,6 +109,10 @@ enum SanitizeState {
 #[derive(Debug, Default)]
 pub struct ReplaySanitizer {
     state: SanitizeState,
+    /// Remaining expected UTF-8 continuation bytes (`0x80..=0xBF`) in `Ground` state
+    /// so valid CJK / Emoji continuation bytes (`0x80..=0x9F`) are NEVER misclassified
+    /// as standalone 8-bit C1 controls even when split across chunks (Board C P1 #19).
+    utf8_remaining: u8,
     buf: Vec<u8>,
     stripped_sequences: u64,
 }
@@ -123,6 +127,7 @@ impl ReplaySanitizer {
     pub fn new() -> Self {
         Self {
             state: SanitizeState::Ground,
+            utf8_remaining: 0,
             buf: Vec::with_capacity(64),
             stripped_sequences: 0,
         }
@@ -137,29 +142,56 @@ impl ReplaySanitizer {
         let mut out = Vec::with_capacity(input.len());
         for &b in input {
             match self.state {
-                SanitizeState::Ground => match b {
-                    0x1b => {
-                        self.buf.clear();
-                        self.buf.push(0x1b);
-                        self.state = SanitizeState::Esc;
-                    }
-                    // Strip standalone BEL so replays never chime or trigger alert bells.
-                    0x07 => {
-                        self.stripped_sequences += 1;
-                    }
-                    // Strip 8-bit C1 CSI / OSC / DCS / APC controls that could bypass 7-bit filters.
-                    0x90 | 0x98 | 0x9b | 0x9d | 0x9e | 0x9f => {
-                        self.stripped_sequences += 1;
-                        if matches!(b, 0x90 | 0x98 | 0x9d | 0x9e | 0x9f) {
-                            self.state = SanitizeState::BlockedString;
-                        } else {
-                            self.buf.clear();
-                            self.buf.extend_from_slice(b"\x1b[");
-                            self.state = SanitizeState::Csi;
+                SanitizeState::Ground => {
+                    if self.utf8_remaining > 0 {
+                        if (0x80..=0xbf).contains(&b) {
+                            // Valid UTF-8 multi-byte continuation byte (including 0x80..=0x9F
+                            // used in Emoji like 🚀 = F0 9F 9A 80 and CJK characters!).
+                            out.push(b);
+                            self.utf8_remaining -= 1;
+                            continue;
                         }
+                        // Truncated/invalid UTF-8 sequence: reset carry and classify `b` fresh.
+                        self.utf8_remaining = 0;
                     }
-                    _ => out.push(b),
-                },
+                    match b {
+                        0x1b => {
+                            self.buf.clear();
+                            self.buf.push(0x1b);
+                            self.state = SanitizeState::Esc;
+                        }
+                        // Strip standalone BEL so replays never chime or trigger alert bells.
+                        0x07 => {
+                            self.stripped_sequences += 1;
+                        }
+                        // Valid UTF-8 multi-byte lead bytes: preserve sequence across chunks!
+                        0xc2..=0xdf => {
+                            out.push(b);
+                            self.utf8_remaining = 1;
+                        }
+                        0xe0..=0xef => {
+                            out.push(b);
+                            self.utf8_remaining = 2;
+                        }
+                        0xf0..=0xf4 => {
+                            out.push(b);
+                            self.utf8_remaining = 3;
+                        }
+                        // Strip standalone 8-bit C1 CSI / OSC / DCS / APC controls that could
+                        // bypass 7-bit filters (reached ONLY outside a valid UTF-8 sequence!).
+                        0x90 | 0x98 | 0x9b | 0x9d | 0x9e | 0x9f => {
+                            self.stripped_sequences += 1;
+                            if matches!(b, 0x90 | 0x98 | 0x9d | 0x9e | 0x9f) {
+                                self.state = SanitizeState::BlockedString;
+                            } else {
+                                self.buf.clear();
+                                self.buf.extend_from_slice(b"\x1b[");
+                                self.state = SanitizeState::Csi;
+                            }
+                        }
+                        _ => out.push(b),
+                    }
+                }
                 SanitizeState::Esc => {
                     self.buf.push(b);
                     match b {
@@ -1360,5 +1392,36 @@ mod tests {
         assert!(frame.contains("exit 137"));
         assert!(!frame.contains("OOM"));
         assert_eq!(parse_timestamp_ms("01:30").unwrap(), 90_000);
+    }
+
+    #[test]
+    fn utf8_cjk_and_emoji_continuation_bytes_survive_chunk_boundaries_while_c1_stripped() {
+        // Contains 0x80..=0x9F UTF-8 continuation bytes:
+        // '🚀' = F0 9F 9A 80 (contains 0x9F, 0x9A, 0x80!)
+        // '中' = E4 B8 AD, '终' = E7 BB 88, '端' = E7 AB AF, 'é' = C3 A9
+        let payload = "中文终端 🚀 测试 é\n";
+        let mut sanitizer = ReplaySanitizer::new();
+        let mut reconstructed = Vec::new();
+        // Feed 1 byte at a time to stress chunk-boundary UTF-8 continuation tracking!
+        for &b in payload.as_bytes() {
+            reconstructed.extend_from_slice(&sanitizer.push(&[b]));
+        }
+        assert_eq!(String::from_utf8(reconstructed).unwrap(), payload);
+        assert_eq!(sanitizer.stripped_count(), 0);
+
+        // Now ensure real 8-bit C1 controls (0x9B CSI DSR + 0x9D OSC 52 + 0x9C ST) ARE stripped
+        // while immediately following UTF-8 emoji still survives intact!
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(b"before ");
+        mixed.extend_from_slice(&[0x9b, b'6', b'n']); // 8-bit CSI 6n DSR
+        mixed.extend_from_slice(&[0x9d]); // 8-bit OSC 52
+        mixed.extend_from_slice(b"52;c;c2VjcmV0");
+        mixed.extend_from_slice(&[0x9c]); // 8-bit ST
+        mixed.extend_from_slice(" 🚀 after".as_bytes());
+
+        let mut s2 = ReplaySanitizer::new();
+        let cleaned = s2.push(&mixed);
+        assert_eq!(String::from_utf8(cleaned).unwrap(), "before  🚀 after");
+        assert!(s2.stripped_count() >= 2);
     }
 }

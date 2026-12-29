@@ -348,6 +348,91 @@ pub async fn cmd_mission_control(
     }
 }
 
+/// `mh ssh attach <ref> --handoff` — initiate & execute a transactional handoff
+/// to this terminal without silently discarding `--handoff` (Board C P1 #23).
+pub async fn cmd_attach_handoff(reference: &str) -> Result<i32> {
+    let sessions = load_sessions_merged(None, None, None, false, false).await;
+    let needle = reference.trim();
+    let matched = sessions.into_iter().find(|s| {
+        s.session_id.eq_ignore_ascii_case(needle)
+            || s.session_id.starts_with(needle)
+            || s.short_id.eq_ignore_ascii_case(needle)
+            || s.name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(needle))
+    });
+    let Some(summary) = matched else {
+        bail!("no live SSH session matches `{needle}` for transactional handoff");
+    };
+    let sid = Uuid::parse_str(summary.session_id.trim())
+        .with_context(|| format!("session `{}` does not have a valid UUID", summary.session_id))?;
+
+    // Resolve host_incarnation and expected_writer_gen from Control Plane inspect when available.
+    let mut host_incarnation: Option<Uuid> = None;
+    let mut expected_writer_gen: u64 = 0;
+    if let Ok(cp) = ControlPlaneClient::discover().await {
+        let path = cp.tenant_path(&format!("ssh-directory/sessions/{sid}"));
+        if let Ok(detail) = cp.get_json::<serde_json::Value>(&path).await
+            && let Some(s) = detail.get("session")
+        {
+            host_incarnation = s
+                .get("host_incarnation")
+                .and_then(|v| v.as_str())
+                .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
+            if let Some(wg) = s.get("writer_gen").and_then(|v| v.as_u64()) {
+                expected_writer_gen = wg;
+            }
+        }
+    }
+
+    // Create a local-daemon-tracked HandoffTransaction and immediately run the
+    // authenticated claim -> stream bind -> commit -> live terminal I/O pump!
+    let local = crate::local_http::LocalHttpClient::discover()
+        .await
+        .context("local MeshHarbor daemon LocalAPI is required for transactional `--handoff`")?;
+    let epoch_resp: serde_json::Value = local
+        .get_json("/api/local/session/account-epoch")
+        .await
+        .unwrap_or_else(|_| serde_json::json!({ "account_epoch": 1, "principal_id": "" }));
+    let account_epoch = epoch_resp
+        .get("account_epoch")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let principal_id = epoch_resp
+        .get("principal_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let inc = host_incarnation.ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot initiate transactional handoff for `{needle}`: authoritative host_incarnation unavailable"
+        )
+    })?;
+    let create_body = serde_json::json!({
+        "session_key": {
+            "agent_id": summary.agent_id,
+            "session_id": sid.to_string(),
+            "host_incarnation": inc.to_string(),
+        },
+        "expected_writer_gen": expected_writer_gen,
+        "account_epoch": account_epoch,
+        "principal_id": principal_id,
+    });
+    let created: serde_json::Value = local
+        .post_json("/api/local/session/handoff", &create_body)
+        .await
+        .context("creating transactional handoff on local daemon")?;
+    let handoff_id = created
+        .get("handoff_id")
+        .or_else(|| created.get("transaction").and_then(|t| t.get("handoff_id")))
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        .ok_or_else(|| anyhow::anyhow!("local daemon response missing handoff_id"))?;
+
+    self::handoff::run_handoff_command(handoff_id, false).await
+}
+
 /// `mh ssh [user@]<dev> -c | --continue` — deterministic latest session on `<dev>`.
 pub async fn cmd_continue(device: &str) -> Result<i32> {
     let sessions = load_sessions_merged(Some(device), None, None, false, false).await;
@@ -403,8 +488,139 @@ pub async fn cmd_ls_responsive(
     Ok(0)
 }
 
-/// Apple-crafted `mh ssh inspect <ref>` showing 5-axis persistence, provenance,
-/// transport latency, and recording manifest.
+/// Parse `persistence_caps_json` from authoritative Control Plane / host metadata,
+/// defaulting unavailable axes honestly to [`SurvivalAxis::Unknown`] (NEVER
+/// fabricating [`SurvivalAxis::Verified`] without evidence, Board C P1 #20).
+pub fn parse_persistence_caps_honest(raw_json: Option<&str>) -> PersistenceCapabilities {
+    if let Some(s) = raw_json.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(parsed) = serde_json::from_str::<PersistenceCapabilities>(s)
+    {
+        return parsed;
+    }
+    let unknown = |axis: &str| SurvivalAxis::Unknown {
+        reason: format!("{axis} capability not reported by host/directory"),
+    };
+    PersistenceCapabilities::new(
+        unknown("network_drop"),
+        unknown("daemon_restart"),
+        unknown("host_logout"),
+    )
+}
+
+/// Build an honest [`SessionInspectView`] from a merged summary and optional
+/// authoritative Control Plane `SshSessionDetail` JSON payload (Board C P1 #20).
+pub fn build_inspect_view_from_detail(
+    summary: SessionSummaryView,
+    detail: Option<&serde_json::Value>,
+) -> SessionInspectView {
+    let sess_obj = detail.and_then(|d| d.get("session"));
+    let host_incarnation = sess_obj
+        .and_then(|s| s.get("host_incarnation"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let persistence = parse_persistence_caps_honest(
+        sess_obj
+            .and_then(|s| s.get("persistence_caps_json"))
+            .and_then(|v| v.as_str()),
+    );
+
+    let active_writer = sess_obj
+        .and_then(|s| s.get("writer_device"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            (summary.attachment_state == AttachmentState::Attached)
+                .then(|| summary.device.clone())
+        });
+
+    let command_blocks = detail
+        .and_then(|d| d.get("commands"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    let prov_str = c.get("provenance").and_then(|v| v.as_str()).unwrap_or("");
+                    let provenance = serde_json::from_value(serde_json::json!(prov_str))
+                        .unwrap_or(meshharbor_node_core::session::CommandProvenance::ProcessTransitionEstimate);
+                    let conf_str = c.get("confidence").and_then(|v| v.as_str()).unwrap_or("");
+                    let confidence = serde_json::from_value(serde_json::json!(conf_str))
+                        .unwrap_or(meshharbor_node_core::session::ProvenanceConfidence::Low);
+                    Some(self::views::CommandBlockView {
+                        command_text: c
+                            .get("command_text")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        cwd: c
+                            .get("cwd")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        exit_code: c.get("exit_code").and_then(|v| v.as_i64()).map(|n| n as i32),
+                        oom_killed: c.get("oom_killed").and_then(|v| v.as_bool()),
+                        duration_ms: c.get("duration_ms").and_then(|v| v.as_u64()),
+                        provenance,
+                        confidence,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let rec_obj = detail.and_then(|d| d.get("recording_manifest"));
+    let rec_doc = rec_obj.and_then(|m| m.get("manifest"));
+    let recording = RecordingManifestView {
+        state: format!("{:?}", summary.recording_state).to_ascii_lowercase(),
+        completeness: rec_obj
+            .and_then(|m| m.get("completeness"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        total_compressed_bytes: rec_obj
+            .and_then(|m| m.get("total_compressed_bytes"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        retained_ranges: rec_doc
+            .and_then(|d| d.get("retained_ranges"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+        gap_markers: rec_doc
+            .and_then(|d| d.get("gap_markers"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+        unavailable_reason: rec_doc
+            .and_then(|d| d.get("unavailable_reason"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    };
+
+    SessionInspectView {
+        host_incarnation,
+        persistence,
+        process_tree: Vec::new(),
+        command_blocks,
+        transport: TransportTelemetryView {
+            carrier: summary.carrier_rtt_badge(),
+            local_sched_ms: None,
+            transport_rtt_ms: summary.rtt_ms.map(f64::from),
+            pty_commit_ms: None,
+        },
+        active_writer,
+        watcher_devices: Vec::new(),
+        recording,
+        summary,
+    }
+}
+
+/// Apple-crafted `mh ssh inspect <ref>` showing real host incarnation,
+/// authoritative 5-axis persistence (defaulting unavailable axes to `Unknown`),
+/// provenance, transport latency, and recording manifest (Board C P1 #20).
 pub async fn cmd_inspect_card(
     reference: &str,
     cjk_width: CjkWidthMode,
@@ -423,7 +639,6 @@ pub async fn cmd_inspect_card(
         });
 
     let Some(summary) = matched else {
-        // Fallback to legacy catalog inspector if reference uses `<host>/<name>` syntax.
         return crate::sshcmd::ssh_sessions::run_command(
             crate::sshcmd::ssh_sessions::SshManageCommand::Inspect {
                 reference: reference.to_string(),
@@ -433,34 +648,18 @@ pub async fn cmd_inspect_card(
         .await;
     };
 
-    let inspect = SessionInspectView {
-        host_incarnation: summary.session_id.clone(),
-        persistence: PersistenceCapabilities::new(
-            SurvivalAxis::Verified,
-            SurvivalAxis::Verified,
-            SurvivalAxis::Verified,
-        ),
-        process_tree: Vec::new(),
-        command_blocks: Vec::new(),
-        transport: TransportTelemetryView {
-            carrier: summary.carrier_rtt_badge(),
-            local_sched_ms: None,
-            transport_rtt_ms: summary.rtt_ms.map(f64::from),
-            pty_commit_ms: None,
-        },
-        active_writer: (summary.attachment_state == AttachmentState::Attached)
-            .then(|| summary.device.clone()),
-        watcher_devices: Vec::new(),
-        recording: RecordingManifestView {
-            state: format!("{:?}", summary.recording_state).to_ascii_lowercase(),
-            completeness: "unknown".into(),
-            total_compressed_bytes: 0,
-            retained_ranges: 0,
-            gap_markers: 0,
-            unavailable_reason: None,
-        },
-        summary,
+    // Fetch authoritative Control Plane `SshSessionDetail` when available to obtain
+    // real `host_incarnation`, `persistence_caps_json`, `commands`, and `recording_manifest`.
+    let cp_detail = if Uuid::parse_str(summary.session_id.trim()).is_ok()
+        && let Ok(cp) = ControlPlaneClient::discover().await
+    {
+        let path = cp.tenant_path(&format!("ssh-directory/sessions/{}", summary.session_id));
+        cp.get_json::<serde_json::Value>(&path).await.ok()
+    } else {
+        None
     };
+
+    let inspect = build_inspect_view_from_detail(summary, cp_detail.as_ref());
 
     if json {
         println!("{}", serde_json::to_string_pretty(&inspect)?);
@@ -517,6 +716,52 @@ async fn resolve_uuid_reference(reference: &str) -> Result<Uuid> {
     }
 }
 
+/// Resolve a device selector (24-hex ObjectId or device name) to its ObjectId
+/// for `POST /ssh-directory/search` (Board C P2 #11).
+async fn resolve_search_agent_id(
+    cp: &ControlPlaneClient,
+    device: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(raw) = device.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() == 24 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(Some(raw.to_ascii_lowercase()));
+    }
+    // 1. Try local daemon's authoritative target resolution.
+    if let Ok(target) = crate::localclient::ssh_target(raw).await {
+        let id = target.node.trim();
+        if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Some(id.to_ascii_lowercase()));
+        }
+    }
+    // 2. Try Control Plane tenant agent directory (`/api/tenant/{tid}/agents`).
+    if let Some(found) = cp.resolve_agent_id(raw).await? {
+        return Ok(Some(found));
+    }
+    // 3. Try local merged sessions cache.
+    let local = load_sessions_merged(Some(raw), None, None, true, true).await;
+    if let Some(s) = local
+        .into_iter()
+        .find(|s| s.agent_id.len() == 24 && s.agent_id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Ok(Some(s.agent_id.to_ascii_lowercase()));
+    }
+    bail!("unable to resolve device `{raw}` to an agent_id ObjectId for search")
+}
+
+/// Apply `--since` cutoff uniformly to Control Plane search results (Board C P2 #11).
+pub fn filter_search_result_since(
+    mut res: SearchResultView,
+    min_ts_ms: Option<u64>,
+) -> SearchResultView {
+    if let Some(min_ts) = min_ts_ms {
+        res.hits
+            .retain(|h| h.ts_ms.is_none_or(|ts| ts >= min_ts));
+    }
+    res
+}
+
 /// Two-Tier Search (`mh ssh search <query> [--deep] [--device D] [--since 7d] [--json]`).
 pub async fn cmd_search(
     query: &str,
@@ -533,23 +778,52 @@ pub async fn cmd_search(
         .transpose()?
         .map(|dur| now_unix_ms().saturating_sub(dur));
 
-    // Try Control Plane Two-Tier Search endpoint first; fall back to local catalog scan when offline.
+    // Try Control Plane Two-Tier Search endpoint first; propagate auth failures
+    // explicitly, resolve device names -> ObjectId, normalize `--since`, and
+    // disclose degraded coverage honestly if falling back offline (Board C P2 #11).
     let result = match ControlPlaneClient::discover().await {
         Ok(cp) => {
+            let resolved_agent_id = resolve_search_agent_id(&cp, device).await?;
             let path = cp.tenant_path("ssh-directory/search");
             let req = serde_json::json!({
                 "query": query,
                 "case_sensitive": case_sensitive,
                 "include_recordings": deep,
-                "agent_id": device,
+                "agent_id": resolved_agent_id,
+                "since_unix_ms": min_ts_ms,
             });
             match cp.post_json::<_, serde_json::Value>(&path, &req).await {
-                Ok(val) => parse_two_tier_search_response(query, deep, &val),
-                Err(_) => local_fallback_search(query, deep, device, min_ts_ms, case_sensitive, started.elapsed().as_millis() as u64).await,
+                Ok(val) => filter_search_result_since(
+                    parse_two_tier_search_response(query, deep, &val),
+                    min_ts_ms,
+                ),
+                Err(err) => {
+                    if self::api::is_auth_failure(&err) {
+                        return Err(err);
+                    }
+                    let mut fb = local_fallback_search(
+                        query,
+                        deep,
+                        device,
+                        min_ts_ms,
+                        case_sensitive,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .await;
+                    if deep {
+                        fb.coverage.offline.push(format!(
+                            "control_plane_unreachable ({err}); tier-2 recording scan skipped"
+                        ));
+                    }
+                    fb
+                }
             }
         }
-        Err(_) => {
-            local_fallback_search(
+        Err(err) => {
+            if self::api::is_auth_failure(&err) {
+                return Err(err);
+            }
+            let mut fb = local_fallback_search(
                 query,
                 deep,
                 device,
@@ -557,7 +831,14 @@ pub async fn cmd_search(
                 case_sensitive,
                 started.elapsed().as_millis() as u64,
             )
-            .await
+            .await;
+            if deep {
+                fb.coverage.offline.push(
+                    "control_plane_unavailable; tier-2 recording scan skipped (local metadata only)"
+                        .to_string(),
+                );
+            }
+            fb
         }
     };
 
@@ -581,6 +862,13 @@ fn parse_two_tier_search_response(
     let mut hits = Vec::new();
     if let Some(arr) = val.get("tier_one_hits").and_then(|v| v.as_array()) {
         for h in arr {
+            let ts_ms = h.get("ts_ms").and_then(|v| v.as_u64()).or_else(|| {
+                h.get("matched_at")
+                    .or_else(|| h.get("last_activity_at"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis().max(0) as u64)
+            });
             hits.push(SearchHitView {
                 tier: 1,
                 device: h
@@ -603,7 +891,7 @@ fn parse_two_tier_search_response(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-                ts_ms: None,
+                ts_ms,
             });
         }
     }
@@ -937,4 +1225,116 @@ pub async fn cmd_doctor_checklist(
         render_doctor_checklist(target_label, &checks, current_cols(), &theme, cjk_width)
     );
     Ok(0)
+}
+
+#[cfg(test)]
+mod board_c_tests {
+    use super::*;
+    use meshharbor_node_core::session::SurvivalAxis;
+
+    #[test]
+    fn inspect_view_reports_unknown_persistence_and_real_host_incarnation_honestly() {
+        let summary = SessionSummaryView {
+            session_id: "11111111-2222-3333-4444-555555555555".into(),
+            short_id: "11111111".into(),
+            device: "gpu-box".into(),
+            agent_id: "507f1f77bcf86cd799439011".into(),
+            name: Some("train".into()),
+            tags: vec![],
+            cwd: Some("/workspace".into()),
+            fg_process: Some("python".into()),
+            last_command: None,
+            exit_code: None,
+            oom_killed: None,
+            process_state: ProcessState::Running,
+            connectivity_state: ConnectivityState::Online,
+            attachment_state: AttachmentState::Attached,
+            recording_state: RecordingState::Unavailable,
+            carrier: Some("Direct".into()),
+            rtt_ms: Some(12),
+            watchers: 0,
+            pinned: false,
+            created_at_unix_ms: 1000,
+            last_activity_at_unix_ms: 2000,
+        };
+
+        // Without authoritative detail: host_incarnation is "unknown" (NEVER session_id!)
+        // and all 3 configurable survival axes default to Unknown (NEVER fabricated Verified!).
+        let no_detail = build_inspect_view_from_detail(summary.clone(), None);
+        assert_eq!(no_detail.host_incarnation, "unknown");
+        assert!(matches!(
+            no_detail.persistence.survives_daemon_restart,
+            SurvivalAxis::Unknown { .. }
+        ));
+        assert!(matches!(
+            no_detail.persistence.survives_package_upgrade,
+            SurvivalAxis::Unknown { .. }
+        ));
+        assert!(matches!(
+            no_detail.persistence.survives_user_logout,
+            SurvivalAxis::Unknown { .. }
+        ));
+
+        // With authoritative detail containing real host_incarnation and caps JSON:
+        let caps = PersistenceCapabilities::new(
+            SurvivalAxis::Verified,
+            SurvivalAxis::No,
+            SurvivalAxis::Unknown {
+                reason: "unprobed".into(),
+            },
+        );
+        let detail = serde_json::json!({
+            "session": {
+                "host_incarnation": "99999999-aaaa-bbbb-cccc-dddddddddddd",
+                "persistence_caps_json": serde_json::to_string(&caps).unwrap(),
+                "writer_device": "macbook-pro"
+            },
+            "commands": [],
+            "recording_manifest": null
+        });
+        let with_detail = build_inspect_view_from_detail(summary, Some(&detail));
+        assert_eq!(
+            with_detail.host_incarnation,
+            "99999999-aaaa-bbbb-cccc-dddddddddddd"
+        );
+        assert_eq!(with_detail.active_writer.as_deref(), Some("macbook-pro"));
+        assert!(matches!(
+            with_detail.persistence.survives_daemon_restart,
+            SurvivalAxis::Verified
+        ));
+        assert!(matches!(
+            with_detail.persistence.survives_package_upgrade,
+            SurvivalAxis::No
+        ));
+    }
+
+    #[test]
+    fn search_since_filter_applies_consistently_across_tiers() {
+        let res = SearchResultView {
+            query: "pytest".into(),
+            deep: true,
+            hits: vec![
+                SearchHitView {
+                    tier: 1,
+                    session_id: "s1".into(),
+                    device: "d1".into(),
+                    source: "command_history".into(),
+                    ts_ms: Some(1_000),
+                    snippet: "old hit".into(),
+                },
+                SearchHitView {
+                    tier: 2,
+                    session_id: "s2".into(),
+                    device: "d2".into(),
+                    source: "recording".into(),
+                    ts_ms: Some(5_000),
+                    snippet: "new hit".into(),
+                },
+            ],
+            coverage: SearchCoverageView::default(),
+        };
+        let res = filter_search_result_since(res, Some(3_000));
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].session_id, "s2");
+    }
 }

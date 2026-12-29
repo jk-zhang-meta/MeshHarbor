@@ -5,14 +5,18 @@
  * (`/api/tenant/{tid}/ssh-directory/sessions/{sid}/stream`).
  *
  * Implements the exact `"MHSS"` 44-byte binary frame wire protocol:
- * - `(accountEpoch, streamId, outputGeneration)` fencing with immediate
- *   disposal on tenant/account switch or logout.
- * - Byte-fenced `xterm.write(chunk, cb)` credit replenishment.
- * - Explicit async `SnapshotBarrier` write barrier.
- * - Separate UTF-8 `onData` (IME + bracketed paste) vs raw byte `onBinary`.
- * - Visible-pane WebGL context pooling (`<= 2` active contexts) + `webglcontextlost`
- *   automatic DOM renderer fallback.
- * - Writer-only safe Resize (`cols > 0 && rows > 0`).
+ * - Global `mh:account-cleared` / `mh:session-ended` singleton disposal even
+ *   when `TerminalHub.vue` is unmounted (Board C P1 #2).
+ * - Separate local account fence (`accountEpoch`) vs server-negotiated wire
+ *   identity (`wireAccountEpoch`, `wireStreamId`, `wireReady`) learned from
+ *   the server's `Ready` frame, queuing input until `Ready` (Board C P1 #13).
+ * - Crisp `connecting` / `ready` / `failed` / `disconnected` connection state
+ *   (Board C P1 #12).
+ * - Per-pane `TextDecoder` + stateful `IncrementalReplaySanitizer` (Board C P2 #4, #5).
+ * - Proper base64 -> `Uint8Array` snapshot decoding (Board C P2 #6).
+ * - Authorized remote PTY `Resize` control frames with monotonic `resize_seq`
+ *   from Web writer panes (Board C P2 #9).
+ * - Byte-fenced `xterm.write(chunk, cb)` credit replenishment & async `SnapshotBarrier`.
  */
 import { reactive } from 'vue'
 import { Terminal } from '@xterm/xterm'
@@ -20,8 +24,13 @@ import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
-import { buildSessionStreamWsUrl, type WebTerminalSession } from '@/api/terminal'
-import { sanitizeReplayOutput } from './replaySanitizer'
+import {
+  buildSessionStreamWsUrl,
+  decodeBase64ToBytes,
+  type WebSessionControlResult,
+  type WebTerminalSession,
+} from '@/api/terminal'
+import { IncrementalReplaySanitizer, sanitizeReplayOutput } from './replaySanitizer'
 
 export const MHSS_MAGIC = new Uint8Array([0x4d, 0x48, 0x53, 0x53]) // "MHSS"
 export const MHSS_HEADER_LEN = 44
@@ -107,18 +116,27 @@ export function decodeMhssFrame(raw: Uint8Array): DecodedMhssFrame | null {
   }
 }
 
+export type WebStreamConnectionState = 'connecting' | 'ready' | 'failed' | 'disconnected'
+
 export interface WebPaneState {
   sessionId: string
   deviceName: string
   title: string
   role: 'writer' | 'observer'
   accountEpoch: number
+  wireAccountEpoch: number | null
   streamId: string
+  wireReady: boolean
   outputGeneration: number
+  writerGen: number
+  bindingGen: number
+  bindingId: string
   cols: number
   rows: number
   resizeSeq: number
   connected: boolean
+  connectionState: WebStreamConnectionState
+  lastError: string | null
   reconnecting: boolean
   visible: boolean
   rendererMode: 'webgl' | 'dom'
@@ -130,6 +148,8 @@ export interface WebPaneState {
 
 interface InternalWebPane {
   state: WebPaneState
+  tenantId: string
+  session: WebTerminalSession
   term: Terminal
   fitAddon: FitAddon
   searchAddon: SearchAddon
@@ -140,10 +160,14 @@ interface InternalWebPane {
   hostEl: HTMLDivElement
   mountedParent: HTMLElement | null
   postBarrierQueue: Array<{ outputGeneration: number; startOffset: number; bytes: Uint8Array }>
+  pendingInputQueue: Uint8Array[]
+  decoder: TextDecoder
+  sanitizer: IncrementalReplaySanitizer
   disposed: boolean
 }
 
 const MAX_WEBGL_CONTEXTS = 2
+const MAX_PENDING_INPUT_CHUNKS = 256
 
 export class WebTerminalStreamManager {
   public readonly reactiveState = reactive({
@@ -157,7 +181,44 @@ export class WebTerminalStreamManager {
 
   private internal = new Map<string, InternalWebPane>()
   private encoder = new TextEncoder()
-  private decoder = new TextDecoder('utf-8', { fatal: false })
+  private globalCleanup: (() => void) | null = null
+
+  constructor(opts?: { bindGlobalEvents?: boolean }) {
+    if (opts?.bindGlobalEvents !== false) {
+      this.bindGlobalAccountListeners()
+    }
+  }
+
+  /**
+   * Bind singleton disposal globally to `mh:account-cleared` and
+   * `mh:session-ended` so panes & live WSS sockets are immediately wiped
+   * on sign-out / account switch even when `TerminalHub.vue` is unmounted
+   * (Board C P1 #2).
+   */
+  public bindGlobalAccountListeners(): void {
+    if (typeof window === 'undefined' || this.globalCleanup) return
+    const onAccountCleared = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ epoch?: unknown }> | null)?.detail
+      const next =
+        typeof detail?.epoch === 'number' &&
+        Number.isFinite(detail.epoch) &&
+        detail.epoch > this.reactiveState.accountEpoch
+          ? Math.trunc(detail.epoch)
+          : this.reactiveState.accountEpoch + 1
+      this.disposeForAccountEpoch(next)
+    }
+    window.addEventListener('mh:account-cleared', onAccountCleared)
+    window.addEventListener('mh:session-ended', onAccountCleared)
+    this.globalCleanup = () => {
+      window.removeEventListener('mh:account-cleared', onAccountCleared)
+      window.removeEventListener('mh:session-ended', onAccountCleared)
+    }
+  }
+
+  public disposeGlobalListeners(): void {
+    this.globalCleanup?.()
+    this.globalCleanup = null
+  }
 
   public disposeForAccountEpoch(nextEpoch: number): number {
     const count = this.internal.size
@@ -180,9 +241,22 @@ export class WebTerminalStreamManager {
     opts?: { role?: 'writer' | 'observer'; inSplit?: boolean; connectLiveWs?: boolean },
   ): WebPaneState {
     const existing = this.internal.get(session.session_id)
-    if (existing && !existing.disposed && existing.state.accountEpoch === this.reactiveState.accountEpoch) {
-      if (opts?.role) existing.state.role = opts.role
-      if (opts?.inSplit && this.reactiveState.activeTabId && this.reactiveState.activeTabId !== session.session_id) {
+    if (
+      existing &&
+      !existing.disposed &&
+      existing.state.accountEpoch === this.reactiveState.accountEpoch &&
+      existing.tenantId === tenantId
+    ) {
+      existing.session = session
+      if (opts?.role && opts.role !== existing.state.role) {
+        existing.state.role = opts.role
+        existing.term.options.cursorBlink = opts.role === 'writer'
+      }
+      if (
+        opts?.inSplit &&
+        this.reactiveState.activeTabId &&
+        this.reactiveState.activeTabId !== session.session_id
+      ) {
         this.reactiveState.splitTabId = session.session_id
       } else {
         this.reactiveState.activeTabId = session.session_id
@@ -194,12 +268,18 @@ export class WebTerminalStreamManager {
     }
 
     const epoch = this.reactiveState.accountEpoch
-    const streamId =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    const connectLive = Boolean(opts?.connectLiveWs)
+    // Board C P1 #13: in live WSS mode, NEVER invent a client stream_id UUID —
+    // wait for the server's authoritative `Ready` frame to supply `(wireAccountEpoch, streamId)`!
+    const initialStreamId = connectLive
+      ? ''
+      : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : `00000000-0000-4000-8000-${String(Date.now()).slice(-12).padStart(12, '0')}`
     const role: 'writer' | 'observer' =
       opts?.role ?? (session.connectivity_state === 'offline' ? 'observer' : 'writer')
+    const cols = Math.max(40, Math.min(512, session.cols || 120))
+    const rows = Math.max(12, Math.min(256, session.rows || 32))
 
     const hostEl = document.createElement('div')
     hostEl.className = 'mh-web-xterm-host'
@@ -207,8 +287,8 @@ export class WebTerminalStreamManager {
     hostEl.style.height = '100%'
 
     const term = new Terminal({
-      cols: Math.max(40, Math.min(512, session.cols || 120)),
-      rows: Math.max(12, Math.min(256, session.rows || 32)),
+      cols,
+      rows,
       fontFamily: "'IBM Plex Mono', 'SF Mono', Menlo, Consolas, monospace",
       fontSize: 13,
       lineHeight: 1.32,
@@ -231,16 +311,29 @@ export class WebTerminalStreamManager {
 
     const paneState = reactive<WebPaneState>({
       sessionId: session.session_id,
-      deviceName: session.device_name,
-      title: session.name || `${session.device_name} · ${session.short_id}`,
+      deviceName: session.device_name || session.short_id,
+      title: session.name || `${session.device_name || 'host'} · ${session.short_id}`,
       role,
       accountEpoch: epoch,
-      streamId,
+      wireAccountEpoch: connectLive ? null : epoch,
+      streamId: initialStreamId,
+      wireReady: !connectLive,
       outputGeneration: 1,
-      cols: session.cols || 120,
-      rows: session.rows || 32,
+      writerGen: session.writer_gen ?? 0,
+      bindingGen: Math.max(1, (session.writer_gen ?? 0) * 2),
+      bindingId: `web-${session.short_id || session.session_id.slice(0, 8)}-${session.writer_gen ?? 0}`,
+      cols,
+      rows,
       resizeSeq: 0,
-      connected: session.connectivity_state === 'online',
+      connected: !connectLive && session.connectivity_state === 'online',
+      connectionState: connectLive
+        ? session.connectivity_state === 'offline'
+          ? 'disconnected'
+          : 'connecting'
+        : session.connectivity_state === 'online'
+          ? 'ready'
+          : 'disconnected',
+      lastError: null,
       reconnecting: false,
       visible: false,
       rendererMode: 'dom',
@@ -252,6 +345,8 @@ export class WebTerminalStreamManager {
 
     const entry: InternalWebPane = {
       state: paneState,
+      tenantId,
+      session,
       term,
       fitAddon,
       searchAddon,
@@ -262,6 +357,10 @@ export class WebTerminalStreamManager {
       hostEl,
       mountedParent: null,
       postBarrierQueue: [],
+      pendingInputQueue: [],
+      // Board C P2 #5: independent per-pane TextDecoder + IncrementalReplaySanitizer!
+      decoder: new TextDecoder('utf-8', { fatal: false }),
+      sanitizer: new IncrementalReplaySanitizer(),
       disposed: false,
     }
 
@@ -282,35 +381,118 @@ export class WebTerminalStreamManager {
     if (!this.reactiveState.openTabIds.includes(session.session_id)) {
       this.reactiveState.openTabIds.push(session.session_id)
     }
-    if (opts?.inSplit && this.reactiveState.activeTabId && this.reactiveState.activeTabId !== session.session_id) {
+    if (
+      opts?.inSplit &&
+      this.reactiveState.activeTabId &&
+      this.reactiveState.activeTabId !== session.session_id
+    ) {
       this.reactiveState.splitTabId = session.session_id
     } else {
       this.reactiveState.activeTabId = session.session_id
     }
 
-    // Seed initial tail preview immediately so user sees live context without blank flash.
-    const banner = [
-      `\x1b[1;36m● MeshHarbor Web Session\x1b[0m \x1b[90m${session.device_name} (${session.short_id}) · WSS Bounded Bridge\x1b[0m`,
-      ...session.tail_lines,
-      `\r\n\x1b[1;32m${session.remote_user}@${session.device_name}\x1b[0m:\x1b[1;34m${session.cwd ?? '~'}\x1b[0m$ `,
-    ].join('\r\n')
-    this.ingestOutputChunk(
-      session.session_id,
-      epoch,
-      streamId,
-      1,
-      0,
-      this.encoder.encode(banner),
-    )
+    // Board C P1 #11: guard optional `tail_lines` safely on real `SshSessionRow` payloads!
+    const tailLines = Array.isArray(session.tail_lines) ? session.tail_lines : []
+    if (!connectLive && tailLines.length > 0) {
+      const banner = [
+        `\x1b[1;36m● MeshHarbor Web Session\x1b[0m \x1b[90m${paneState.deviceName} (${session.short_id})\x1b[0m`,
+        ...tailLines,
+        `\r\n\x1b[1;32m${session.remote_user || 'root'}@${paneState.deviceName}\x1b[0m:\x1b[1;34m${session.cwd ?? '~'}\x1b[0m$ `,
+      ].join('\r\n')
+      this.ingestOutputChunk(
+        session.session_id,
+        epoch,
+        initialStreamId,
+        1,
+        0,
+        this.encoder.encode(banner),
+      )
+    }
 
-    if (opts?.connectLiveWs && typeof WebSocket !== 'undefined' && tenantId) {
-      this.connectWebSocket(entry, tenantId, session)
+    if (connectLive && tenantId) {
+      if (session.connectivity_state === 'offline') {
+        entry.state.connectionState = 'disconnected'
+        entry.state.lastError = 'Target host is offline'
+      } else {
+        this.connectWebSocket(entry, tenantId, session)
+      }
     }
 
     return paneState
   }
 
-  private connectWebSocket(entry: InternalWebPane, tenantId: string, session: WebTerminalSession): void {
+  /**
+   * Apply a server-acknowledged control transition (`handoff`, `steal`, `watch`, `attach`)
+   * to a live pane and rebind WSS in the matching stream mode (Board C P1 #24).
+   */
+  public applyServerControlTransition(
+    tenantId: string,
+    session: WebTerminalSession,
+    result: WebSessionControlResult,
+  ): void {
+    const entry = this.internal.get(session.session_id)
+    if (!entry || entry.disposed) return
+    const nextRole: 'writer' | 'observer' =
+      result.role === 'observer' || result.status === 'watching' ? 'observer' : 'writer'
+    const roleChanged = entry.state.role !== nextRole
+    entry.state.role = nextRole
+    entry.term.options.cursorBlink = nextRole === 'writer'
+    if (typeof result.writer_gen === 'number') {
+      entry.state.writerGen = result.writer_gen
+    }
+    if (typeof result.binding_gen === 'number') {
+      entry.state.bindingGen = result.binding_gen
+    }
+    if (typeof result.binding_id === 'string' && result.binding_id.trim()) {
+      entry.state.bindingId = result.binding_id.trim()
+    }
+    if (roleChanged && entry.ws) {
+      this.reconnectWebSocket(entry, tenantId, session)
+    }
+  }
+
+  public reconnectPane(tenantId: string, session: WebTerminalSession): void {
+    const entry = this.internal.get(session.session_id)
+    if (!entry || entry.disposed) return
+    this.reconnectWebSocket(entry, tenantId, session)
+  }
+
+  private reconnectWebSocket(
+    entry: InternalWebPane,
+    tenantId: string,
+    session: WebTerminalSession,
+  ): void {
+    try {
+      entry.ws?.close()
+    } catch {
+      /* ignore */
+    }
+    entry.ws = null
+    entry.state.wireReady = false
+    entry.state.wireAccountEpoch = null
+    entry.state.streamId = ''
+    entry.state.connected = false
+    entry.state.connectionState = 'connecting'
+    entry.state.lastError = null
+    entry.decoder = new TextDecoder('utf-8', { fatal: false })
+    entry.sanitizer.reset()
+    this.connectWebSocket(entry, tenantId, session)
+  }
+
+  private connectWebSocket(
+    entry: InternalWebPane,
+    tenantId: string,
+    session: WebTerminalSession,
+  ): void {
+    if (typeof WebSocket === 'undefined') {
+      entry.state.connectionState = 'failed'
+      entry.state.lastError = 'WebSocket is not available in this browser environment'
+      return
+    }
+    const localEpochAtConnect = this.reactiveState.accountEpoch
+    entry.state.connectionState = 'connecting'
+    entry.state.lastError = null
+    entry.state.wireReady = false
     try {
       const wsUrl = buildSessionStreamWsUrl(
         tenantId,
@@ -322,12 +504,58 @@ export class WebTerminalStreamManager {
       entry.ws = ws
 
       ws.onmessage = (ev) => {
-        if (entry.disposed || !(ev.data instanceof ArrayBuffer)) return
+        if (
+          entry.disposed ||
+          entry.ws !== ws ||
+          localEpochAtConnect !== this.reactiveState.accountEpoch ||
+          !(ev.data instanceof ArrayBuffer)
+        ) {
+          return
+        }
         const decoded = decodeMhssFrame(new Uint8Array(ev.data))
         if (!decoded) return
         const frameEpoch = Number(decoded.accountEpoch)
         const frameStreamId = bytesToUuid(decoded.streamIdBytes)
         const frameGen = Number(decoded.outputGeneration)
+
+        // Board C P1 #13: negotiate authoritative wire `(wireAccountEpoch, streamId, outputGeneration)`
+        // strictly from server's `Ready` frame and flush queued input/resize immediately!
+        if (decoded.kind === StreamFrameKind.Ready) {
+          entry.state.wireAccountEpoch = frameEpoch
+          entry.state.streamId = frameStreamId
+          entry.state.outputGeneration = Math.max(1, frameGen)
+          entry.state.wireReady = true
+          entry.state.connected = true
+          entry.state.reconnecting = false
+          entry.state.connectionState = 'ready'
+          entry.state.lastError = null
+          this.flushPendingInput(entry)
+          this.sendWriterResizeFrame(entry)
+          return
+        }
+
+        if (decoded.kind === StreamFrameKind.Error) {
+          const msg = new TextDecoder('utf-8', { fatal: false }).decode(decoded.payload).trim()
+          entry.state.connectionState = 'failed'
+          entry.state.connected = false
+          entry.state.lastError = msg || 'Session stream error'
+          return
+        }
+
+        if (decoded.kind === StreamFrameKind.Close) {
+          const msg = new TextDecoder('utf-8', { fatal: false }).decode(decoded.payload).trim()
+          entry.state.connected = false
+          entry.state.wireReady = false
+          entry.state.connectionState = 'disconnected'
+          if (msg) entry.state.lastError = msg
+          return
+        }
+
+        if (!entry.state.wireReady) {
+          entry.state.droppedStaleFrames += 1
+          return
+        }
+
         if (decoded.kind === StreamFrameKind.Output && decoded.payload.byteLength >= 8) {
           const dv = new DataView(
             decoded.payload.buffer,
@@ -345,7 +573,8 @@ export class WebTerminalStreamManager {
           )
         } else if (decoded.kind === StreamFrameKind.SnapshotBarrier) {
           try {
-            const parsed = JSON.parse(this.decoder.decode(decoded.payload)) as {
+            const jsonDecoder = new TextDecoder('utf-8', { fatal: false })
+            const parsed = JSON.parse(jsonDecoder.decode(decoded.payload)) as {
               barrier_seq: number
               at_offset: number
               cols: number
@@ -365,38 +594,95 @@ export class WebTerminalStreamManager {
           }
         }
       }
-    } catch {
-      /* gracefully remain in preview/disconnected state when WSS unavailable */
+
+      ws.onerror = () => {
+        if (entry.disposed || entry.ws !== ws) return
+        entry.state.connected = false
+        entry.state.connectionState = 'failed'
+        entry.state.lastError = entry.state.lastError || 'WebSocket transport error'
+      }
+
+      ws.onclose = (ev) => {
+        if (entry.disposed || entry.ws !== ws) return
+        entry.state.connected = false
+        entry.state.wireReady = false
+        if (entry.state.connectionState !== 'failed') {
+          entry.state.connectionState = ev.wasClean ? 'disconnected' : 'failed'
+          if (!ev.wasClean && !entry.state.lastError) {
+            entry.state.lastError = ev.reason || `Stream closed (code ${ev.code})`
+          }
+        }
+      }
+    } catch (err) {
+      entry.state.connected = false
+      entry.state.connectionState = 'failed'
+      entry.state.lastError = err instanceof Error ? err.message : 'Failed to open WebSocket stream'
     }
   }
 
-  private sendBinaryInput(entry: InternalWebPane, bytes: Uint8Array): void {
-    if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+  private flushPendingInput(entry: InternalWebPane): void {
+    if (
+      entry.disposed ||
+      !entry.state.wireReady ||
+      entry.state.wireAccountEpoch === null ||
+      !entry.state.streamId ||
+      !entry.ws ||
+      entry.ws.readyState !== WebSocket.OPEN
+    ) {
+      return
+    }
+    const queued = entry.pendingInputQueue.splice(0)
+    for (const chunk of queued) {
       const frame = encodeMhssFrame(
         StreamFrameKind.Input,
-        entry.state.accountEpoch,
+        entry.state.wireAccountEpoch,
         entry.state.streamId,
         entry.state.outputGeneration,
-        bytes,
+        chunk,
       )
       entry.ws.send(frame)
     }
   }
 
+  private sendBinaryInput(entry: InternalWebPane, bytes: Uint8Array): void {
+    if (bytes.byteLength === 0) return
+    if (
+      entry.ws &&
+      entry.ws.readyState === WebSocket.OPEN &&
+      entry.state.wireReady &&
+      entry.state.wireAccountEpoch !== null &&
+      entry.state.streamId
+    ) {
+      const frame = encodeMhssFrame(
+        StreamFrameKind.Input,
+        entry.state.wireAccountEpoch,
+        entry.state.streamId,
+        entry.state.outputGeneration,
+        bytes,
+      )
+      entry.ws.send(frame)
+      return
+    }
+    // Board C P1 #13: queue input safely until server `Ready` negotiates wire streamId!
+    if (entry.ws && !entry.state.wireReady && entry.pendingInputQueue.length < MAX_PENDING_INPUT_CHUNKS) {
+      entry.pendingInputQueue.push(bytes)
+    }
+  }
+
   public sendCreditAck(
     entry: InternalWebPane,
-    accountEpoch: number,
+    wireAccountEpoch: number,
     streamId: string,
     outputGeneration: number,
     creditBytes: number,
   ): void {
-    if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+    if (entry.ws && entry.ws.readyState === WebSocket.OPEN && entry.state.wireReady && streamId) {
       const payload = new Uint8Array(4)
       new DataView(payload.buffer).setUint32(0, creditBytes, false)
       entry.ws.send(
         encodeMhssFrame(
           StreamFrameKind.CreditReplenish,
-          accountEpoch,
+          wireAccountEpoch,
           streamId,
           outputGeneration,
           payload,
@@ -405,9 +691,59 @@ export class WebTerminalStreamManager {
     }
   }
 
+  private sendWriterResizeFrame(entry: InternalWebPane): void {
+    // Board C P2 #9: send authorized remote PTY Resize control frame with monotonic resize_seq!
+    if (
+      entry.disposed ||
+      entry.state.role !== 'writer' ||
+      !entry.ws ||
+      entry.ws.readyState !== WebSocket.OPEN ||
+      !entry.state.wireReady ||
+      entry.state.wireAccountEpoch === null ||
+      !entry.state.streamId
+    ) {
+      return
+    }
+    const payload = this.encoder.encode(
+      JSON.stringify({
+        op: 'resize',
+        writer_gen: entry.state.writerGen,
+        binding_gen: entry.state.bindingGen,
+        binding_id: entry.state.bindingId,
+        resize_seq: entry.state.resizeSeq,
+        cols: entry.state.cols,
+        rows: entry.state.rows,
+      }),
+    )
+    entry.ws.send(
+      encodeMhssFrame(
+        StreamFrameKind.Control,
+        entry.state.wireAccountEpoch,
+        entry.state.streamId,
+        entry.state.outputGeneration,
+        payload,
+      ),
+    )
+  }
+
+  private isWireFrameValid(
+    entry: InternalWebPane,
+    wireEpoch: number,
+    streamId: string,
+    outputGeneration: number,
+  ): boolean {
+    if (entry.disposed) return false
+    if (entry.state.accountEpoch !== this.reactiveState.accountEpoch) return false
+    const expectedEpoch = entry.state.wireAccountEpoch ?? entry.state.accountEpoch
+    if (wireEpoch !== expectedEpoch) return false
+    if (!entry.state.streamId || streamId !== entry.state.streamId) return false
+    if (outputGeneration < entry.state.outputGeneration) return false
+    return true
+  }
+
   public ingestOutputChunk(
     sessionId: string,
-    accountEpoch: number,
+    wireAccountEpoch: number,
     streamId: string,
     outputGeneration: number,
     startOffset: number,
@@ -415,12 +751,7 @@ export class WebTerminalStreamManager {
   ): boolean {
     const entry = this.internal.get(sessionId)
     if (!entry || entry.disposed) return false
-    if (
-      accountEpoch !== this.reactiveState.accountEpoch ||
-      accountEpoch !== entry.state.accountEpoch ||
-      streamId !== entry.state.streamId ||
-      outputGeneration < entry.state.outputGeneration
-    ) {
+    if (!this.isWireFrameValid(entry, wireAccountEpoch, streamId, outputGeneration)) {
       entry.state.droppedStaleFrames += 1
       return false
     }
@@ -430,13 +761,13 @@ export class WebTerminalStreamManager {
       return true
     }
 
-    this.writeChunkWithCreditAck(entry, accountEpoch, streamId, outputGeneration, bytes)
+    this.writeChunkWithCreditAck(entry, wireAccountEpoch, streamId, outputGeneration, bytes)
     return true
   }
 
   private writeChunkWithCreditAck(
     entry: InternalWebPane,
-    accountEpoch: number,
+    wireAccountEpoch: number,
     streamId: string,
     outputGeneration: number,
     bytes: Uint8Array,
@@ -445,25 +776,22 @@ export class WebTerminalStreamManager {
     if (byteLen === 0) return
     let payload: Uint8Array | string = bytes
     if (entry.state.role !== 'writer') {
-      payload = sanitizeReplayOutput(this.decoder.decode(bytes, { stream: true })).sanitized
+      // Board C P2 #4 & #5: per-pane UTF-8 decoder + stateful incremental sanitizer!
+      const text = entry.decoder.decode(bytes, { stream: true })
+      payload = entry.sanitizer.push(text).sanitized
     }
     entry.term.write(payload, () => {
-      if (
-        entry.disposed ||
-        accountEpoch !== this.reactiveState.accountEpoch ||
-        streamId !== entry.state.streamId ||
-        outputGeneration < entry.state.outputGeneration
-      ) {
+      if (!this.isWireFrameValid(entry, wireAccountEpoch, streamId, outputGeneration)) {
         return
       }
       entry.state.ackedBytes += byteLen
-      this.sendCreditAck(entry, accountEpoch, streamId, outputGeneration, byteLen)
+      this.sendCreditAck(entry, wireAccountEpoch, streamId, outputGeneration, byteLen)
     })
   }
 
   public installSnapshotBarrier(
     sessionId: string,
-    accountEpoch: number,
+    wireAccountEpoch: number,
     streamId: string,
     outputGeneration: number,
     barrier: {
@@ -477,14 +805,14 @@ export class WebTerminalStreamManager {
   ): boolean {
     const entry = this.internal.get(sessionId)
     if (!entry || entry.disposed) return false
-    if (
-      accountEpoch !== this.reactiveState.accountEpoch ||
-      streamId !== entry.state.streamId ||
-      outputGeneration < entry.state.outputGeneration
-    ) {
+    if (!this.isWireFrameValid(entry, wireAccountEpoch, streamId, outputGeneration)) {
       entry.state.droppedStaleFrames += 1
       return false
     }
+    // Reset per-pane decoder & sanitizer on generation/barrier reset (Board C P2 #5).
+    entry.decoder = new TextDecoder('utf-8', { fatal: false })
+    entry.sanitizer.reset()
+
     entry.state.outputGeneration = outputGeneration
     entry.state.barrierPending = true
     entry.postBarrierQueue = entry.postBarrierQueue.filter(
@@ -495,24 +823,38 @@ export class WebTerminalStreamManager {
       entry.state.cols = barrier.cols
       entry.state.rows = barrier.rows
     }
-    const decoded = atob(barrier.state_b64 || '') + atob(barrier.parser_carry_b64 || '')
-    const payload = entry.state.role === 'writer' ? `\x1bc${decoded}` : sanitizeReplayOutput(`\x1bc${decoded}`).sanitized
+
+    // Board C P2 #6: decode base64 snapshots into Uint8Array bytes (NEVER UTF-16 `atob()` binary string!).
+    const stateBytes = decodeBase64ToBytes(barrier.state_b64 || '')
+    const carryBytes = decodeBase64ToBytes(barrier.parser_carry_b64 || '')
+    let payload: Uint8Array | string
+    if (entry.state.role === 'writer') {
+      const resetPrefix = new Uint8Array([0x1b, 0x63]) // ESC c
+      const combined = new Uint8Array(resetPrefix.length + stateBytes.length + carryBytes.length)
+      combined.set(resetPrefix, 0)
+      combined.set(stateBytes, resetPrefix.length)
+      combined.set(carryBytes, resetPrefix.length + stateBytes.length)
+      payload = combined
+    } else {
+      const snapDecoder = new TextDecoder('utf-8', { fatal: false })
+      const decodedText =
+        snapDecoder.decode(stateBytes, { stream: true }) +
+        snapDecoder.decode(carryBytes, { stream: false })
+      payload = sanitizeReplayOutput(`\x1bc${decodedText}`).sanitized
+    }
+
     entry.term.write(payload, () => {
-      if (
-        entry.disposed ||
-        accountEpoch !== this.reactiveState.accountEpoch ||
-        streamId !== entry.state.streamId
-      ) {
+      if (!this.isWireFrameValid(entry, wireAccountEpoch, streamId, outputGeneration)) {
         return
       }
       entry.state.barrierPending = false
-      if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+      if (entry.ws && entry.ws.readyState === WebSocket.OPEN && entry.state.wireReady) {
         const ackPayload = new Uint8Array(8)
         new DataView(ackPayload.buffer).setBigUint64(0, BigInt(barrier.barrier_seq), false)
         entry.ws.send(
           encodeMhssFrame(
             StreamFrameKind.SnapshotBarrierAck,
-            accountEpoch,
+            wireAccountEpoch,
             streamId,
             outputGeneration,
             ackPayload,
@@ -522,7 +864,13 @@ export class WebTerminalStreamManager {
       const queued = entry.postBarrierQueue.splice(0)
       for (const item of queued) {
         if (item.outputGeneration >= outputGeneration && item.startOffset >= barrier.at_offset) {
-          this.writeChunkWithCreditAck(entry, accountEpoch, streamId, item.outputGeneration, item.bytes)
+          this.writeChunkWithCreditAck(
+            entry,
+            wireAccountEpoch,
+            streamId,
+            item.outputGeneration,
+            item.bytes,
+          )
         }
       }
     })
@@ -631,6 +979,7 @@ export class WebTerminalStreamManager {
       entry.state.cols = cols
       entry.state.rows = rows
       entry.state.resizeSeq += 1
+      this.sendWriterResizeFrame(entry)
       return true
     } catch {
       return false
@@ -674,6 +1023,9 @@ export class WebTerminalStreamManager {
   private teardownPane(entry: InternalWebPane): void {
     if (entry.disposed) return
     entry.disposed = true
+    entry.pendingInputQueue = []
+    entry.postBarrierQueue = []
+    entry.sanitizer.reset()
     this.disposeWebgl(entry)
     try {
       entry.ws?.close()

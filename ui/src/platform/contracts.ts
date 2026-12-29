@@ -478,6 +478,9 @@ export interface ClipboardPushRequest {
   file_paths?: string[]
   files?: ClipboardFileDescriptor[]
   inline_files_b64?: string[]
+  expected_account_epoch?: number
+  expected_auth_epoch?: number
+  expected_principal_id?: string | null
 }
 
 // ── 1.6 Private Mesh Port Forward & Service Bookmarks (M11) ────────────────

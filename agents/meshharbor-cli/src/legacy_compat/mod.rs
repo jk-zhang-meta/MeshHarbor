@@ -3,9 +3,11 @@
 //! Isolated `legacy_compat` adapter for pre-upgrade (`9.0.0`) target daemons.
 //!
 //! Strict architectural invariants:
-//! 1. **Pre-`Open` Capability Probe**: capability negotiation ALWAYS executes
-//!    BEFORE any mutating `Open` request — NEVER optimistic fallback after an
-//!    uncertain `Open` (preventing double-spawned remote shells!).
+//! 1. **Pre-`Open` Target Capability Probe (Board C P1 #22)**: probes **TARGET**
+//!    peer capabilities from target agent metadata (Control Plane agent directory
+//!    or self-target check — NEVER classifying a remote target by local
+//!    `NodeStatus.version`!), and selects the corresponding adapter BEFORE any
+//!    mutating `Open` request!
 //! 2. **Credential Preservation**: preserves existing `ssh-sessions/*.json`
 //!    credentials cleanly; refusal responses mark sessions `unavailable` rather
 //!    than erasing the user's last legacy credential.
@@ -15,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ssh_resume::store::{self, StoredSession};
+use crate::ssh_session::api::ControlPlaneClient;
 
 /// Capability token advertised by modern daemons supporting the full Session
 /// Control Plane protocol.
@@ -39,7 +42,7 @@ pub enum OpenRouteSelection {
     LegacyCompat { disclosure: String },
 }
 
-/// Inspect advertised capability strings from a peer probe response BEFORE
+/// Inspect advertised capability strings from a target peer probe response BEFORE
 /// issuing any mutating `Open` request.
 pub fn classify_peer_capabilities(capabilities: &[String]) -> PeerSessionCapability {
     if capabilities
@@ -49,8 +52,60 @@ pub fn classify_peer_capabilities(capabilities: &[String]) -> PeerSessionCapabil
         PeerSessionCapability::SessionControl
     } else {
         PeerSessionCapability::LegacyPty {
-            reason: "peer did not advertise `session_control` capability".to_string(),
+            reason: "target peer did not advertise `session_control` capability".to_string(),
         }
+    }
+}
+
+/// Classify one target agent metadata JSON object returned by Control Plane
+/// `GET /api/tenant/{tid}/agents` strictly from the TARGET agent's own
+/// advertised capabilities / version (NEVER the local daemon's version!).
+pub fn classify_target_agent_metadata(agent: &serde_json::Value) -> PeerSessionCapability {
+    let mut caps: Vec<String> = Vec::new();
+    for key in ["capabilities", "caps"] {
+        if let Some(arr) = agent.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    caps.push(s.to_string());
+                }
+            }
+        } else if let Some(obj) = agent.get(key).and_then(|v| v.as_object()) {
+            for sub_key in ["rpc", "ssh", "session", "features"] {
+                if let Some(arr) = obj.get(sub_key).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            caps.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !caps.is_empty()
+        && caps
+            .iter()
+            .any(|c| c.trim().eq_ignore_ascii_case(CAPABILITY_SESSION_CONTROL))
+    {
+        return PeerSessionCapability::SessionControl;
+    }
+
+    if let Some(ver) = agent
+        .get("version")
+        .or_else(|| agent.get("agent_version"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if is_modern_daemon_version(ver) {
+            return PeerSessionCapability::SessionControl;
+        }
+        return PeerSessionCapability::LegacyPty {
+            reason: format!("target peer running pre-upgrade version {ver}"),
+        };
+    }
+
+    PeerSessionCapability::LegacyPty {
+        reason: "target peer did not advertise `session_control` capability or version".to_string(),
     }
 }
 
@@ -68,31 +123,75 @@ pub fn select_route_before_open(cap: &PeerSessionCapability) -> OpenRouteSelecti
     }
 }
 
-/// Non-mutating read-only capability probe against a target peer BEFORE `Open`.
+/// Non-mutating read-only capability probe against the TARGET peer BEFORE `Open`
+/// (Board C P1 #22).
 ///
-/// Queries the local daemon's known peer metadata without ever spawning a shell
-/// or sending a mutating `Open` frame.
+/// Resolves target identity first, then queries target metadata from the Control
+/// Plane `/api/tenant/{tid}/agents` (or self-status ONLY if the target IS this
+/// local node). Never uses local `NodeStatus.version` to classify a remote peer!
 pub async fn probe_peer_capabilities(device: &str) -> PeerSessionCapability {
-    let Ok(target) = crate::localclient::ssh_target(device).await else {
-        return PeerSessionCapability::LegacyPty {
-            reason: format!("unable to verify capabilities for `{device}` prior to open"),
-        };
-    };
-    let Ok(status) = crate::localclient::node_status_raw().await else {
-        return PeerSessionCapability::LegacyPty {
-            reason: "local daemon status unavailable for capability check".to_string(),
-        };
-    };
+    let target_node = crate::localclient::ssh_target(device)
+        .await
+        .ok()
+        .map(|t| t.node)
+        .unwrap_or_else(|| device.trim().to_string());
 
-    // Inspect local daemon's own advertised version/features for self-target,
-    // or default conservatively to SessionControl when daemon version >= 9.1.0.
-    let daemon_ver = status.version.trim();
-    if is_modern_daemon_version(daemon_ver) && !target.node.is_empty() {
-        PeerSessionCapability::SessionControl
-    } else {
-        PeerSessionCapability::LegacyPty {
-            reason: format!("target peer running pre-upgrade baseline ({daemon_ver})"),
+    // 1. Query authoritative Control Plane agent inventory for the TARGET node.
+    if let Ok(cp) = ControlPlaneClient::discover().await {
+        let path = cp.tenant_path("agents");
+        if let Ok(val) = cp.get_json::<serde_json::Value>(&path).await {
+            let arr = val
+                .as_array()
+                .or_else(|| val.get("agents").and_then(|v| v.as_array()))
+                .or_else(|| val.get("items").and_then(|v| v.as_array()));
+            if let Some(items) = arr {
+                for item in items {
+                    let id = item
+                        .get("id")
+                        .or_else(|| item.get("_id"))
+                        .or_else(|| item.get("agent_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let display = item
+                        .get("display_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if id.eq_ignore_ascii_case(&target_node)
+                        || name.eq_ignore_ascii_case(device.trim())
+                        || display.eq_ignore_ascii_case(device.trim())
+                    {
+                        return classify_target_agent_metadata(item);
+                    }
+                }
+            }
         }
+    }
+
+    // 2. If targeting THIS local machine itself, local NodeStatus IS the target!
+    if let Ok(status) = crate::localclient::node_status_raw().await {
+        let is_self = (!status.node_id.is_empty()
+            && status.node_id.eq_ignore_ascii_case(&target_node))
+            || (!status.name.is_empty()
+                && status.name.eq_ignore_ascii_case(device.trim()));
+        if is_self {
+            let ver = status.version.trim();
+            return if is_modern_daemon_version(ver) {
+                PeerSessionCapability::SessionControl
+            } else {
+                PeerSessionCapability::LegacyPty {
+                    reason: format!("local target daemon running pre-upgrade version {ver}"),
+                }
+            };
+        }
+    }
+
+    // 3. Target capabilities could not be verified remotely prior to Open:
+    //    do NOT guess from local daemon version — route conservatively via legacy_compat!
+    PeerSessionCapability::LegacyPty {
+        reason: format!(
+            "target `{device}` capabilities could not be verified before open (falling back safely to legacy compatibility)"
+        ),
     }
 }
 
@@ -153,6 +252,41 @@ mod tests {
             }
             other => panic!("expected LegacyCompat, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn target_metadata_classifies_remote_peer_independently_of_local_daemon() {
+        let old_target = serde_json::json!({
+            "id": "676000000000000000000001",
+            "name": "legacy-box",
+            "version": "9.0.0",
+            "caps": { "rpc": ["ssh", "exec"] }
+        });
+        assert!(matches!(
+            classify_target_agent_metadata(&old_target),
+            PeerSessionCapability::LegacyPty { .. }
+        ));
+
+        let modern_by_cap = serde_json::json!({
+            "id": "676000000000000000000002",
+            "name": "modern-box",
+            "version": "9.0.0",
+            "caps": { "rpc": ["ssh", "session_control"] }
+        });
+        assert_eq!(
+            classify_target_agent_metadata(&modern_by_cap),
+            PeerSessionCapability::SessionControl
+        );
+
+        let modern_by_ver = serde_json::json!({
+            "id": "676000000000000000000003",
+            "name": "modern-box-2",
+            "version": "9.1.0"
+        });
+        assert_eq!(
+            classify_target_agent_metadata(&modern_by_ver),
+            PeerSessionCapability::SessionControl
+        );
     }
 
     #[test]

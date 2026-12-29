@@ -364,6 +364,8 @@ fn no_color_and_piped_non_tty_emit_zero_ansi_and_zero_osc11_probes() {
         summary_line: String::new(),
         stdout: "raw-stdout\n".into(),
         stderr: "raw-stderr\n".into(),
+        stdout_bytes: b"raw-stdout\n".to_vec(),
+        stderr_bytes: b"raw-stderr\n".to_vec(),
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -555,6 +557,8 @@ fn restricted_replay_renderer_and_literal_exit_137_and_continue_order() {
             summary_line: "killed".into(),
             stdout: String::new(),
             stderr: "signal 9\n".into(),
+            stdout_bytes: Vec::new(),
+            stderr_bytes: b"signal 9\n".to_vec(),
         }],
     };
     let rail = render_progress_rail(&exec_job, 100, &Theme::plain(), CjkWidthMode::Narrow);

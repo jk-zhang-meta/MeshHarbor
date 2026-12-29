@@ -1031,6 +1031,20 @@ pub async fn dispatch_local_api(
         }
     }
     if method == Method::POST && path == "/api/local/clipboard/push" {
+        if let Ok(raw_val) = serde_json::from_slice::<serde_json::Value>(body) {
+            let exp_epoch = raw_val
+                .get("expected_account_epoch")
+                .and_then(|v| v.as_u64());
+            let exp_principal = raw_val
+                .get("expected_principal_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if exp_epoch.is_some() || exp_principal.is_some() {
+                if let Err(resp) = verify_local_session_caller(hub, exp_principal, exp_epoch) {
+                    return resp;
+                }
+            }
+        }
         let req: ClipboardPushRequest = match serde_json::from_slice(body) {
             Ok(v) => v,
             Err(e) => {
@@ -1110,6 +1124,89 @@ pub async fn dispatch_local_api(
                 };
             }
         }
+    }
+
+    // Authoritative daemon account_epoch query & desktop-coordinated transition (Board C P1 #6)
+    if method == Method::GET && path == "/api/local/session/account-epoch" {
+        let auth = hub.handoff.current_auth();
+        let epoch = auth.account_epoch.max(hub.session_stream.account_epoch());
+        return (
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "account_epoch": epoch,
+                "principal_id": auth.principal_id,
+            }),
+        );
+    }
+    if method == Method::POST && path == "/api/local/session/account-epoch/transition" {
+        let raw_val = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        let principal = raw_val
+            .get("principal_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let reason = raw_val
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("desktop_account_transition");
+        let next_epoch = hub.on_account_transition(principal, reason);
+        return (
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "account_epoch": next_epoch,
+                "principal_id": principal,
+            }),
+        );
+    }
+
+    // Local recording events retrieval for Desktop Replay Studio (Board C P1 #15)
+    if method == Method::GET
+        && let Some(rest) = path.strip_prefix("/api/local/session/recording/")
+        && let Some(sid_raw) = rest.strip_suffix("/events")
+    {
+        let Ok(sid) = Uuid::parse_str(sid_raw.trim()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "invalid session_id UUID" }),
+            );
+        };
+        #[cfg(feature = "ssh-server")]
+        let rec_dir = crate::ssh_persist::recordings_dir_for(&crate::ssh_persist::state_dir())
+            .join(sid.to_string());
+        #[cfg(not(feature = "ssh-server"))]
+        let rec_dir = crate::rc_continuity::platform_runtime_state_dir()
+            .join("recordings")
+            .join(sid.to_string());
+        return match tokio::task::spawn_blocking(move || {
+            crate::mhrec::export::export_replay_events(&rec_dir, 10_000, 2 * 1024 * 1024)
+        })
+        .await
+        {
+            Ok(Ok(report)) => (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "session_id": sid,
+                    "cols": report.cols,
+                    "rows": report.rows,
+                    "duration_ms": report.duration_ms,
+                    "events": report.events,
+                    "replaced_non_utf8_bytes": report.replaced_non_utf8_bytes,
+                    "compaction_gaps": report.compaction_gaps,
+                    "truncated": report.truncated,
+                    "source": "local_mhrec",
+                }),
+            ),
+            Ok(Err(e)) => (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": format!("local recording events unavailable: {e}") }),
+            ),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": format!("recording read task failed: {e}") }),
+            ),
+        };
     }
 
     // Local session open & control endpoints (`/api/local/session/open`, `/api/local/session/control`)

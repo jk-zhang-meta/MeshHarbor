@@ -13,6 +13,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Film, Plus, Terminal, TerminalSquare } from 'lucide-react'
 import {
   desktopApi,
+  isTauriRuntime,
+  mergeExecSseEventsIntoJob,
   queryKeys,
   useAccountEpoch,
   useDocumentVisible,
@@ -123,7 +125,22 @@ export function TerminalPage() {
 
   const execJobsQuery = useQuery({
     queryKey: queryKeys.terminal.execJobs(epoch),
-    queryFn: () => desktopApi.terminal.listExecJobs(tenantId),
+    queryFn: async () => {
+      const list = await desktopApi.terminal.listExecJobs(tenantId)
+      // Board C P1 #10: hydrate real SSE OutputChunk logs for the latest job in Tauri mode.
+      if (isTauriRuntime() && list.length > 0 && desktopApi.terminal.getExecJobOutput) {
+        const latest = list[0]!
+        try {
+          const sseEvents = await desktopApi.terminal.getExecJobOutput(latest.job_id, tenantId)
+          if (sseEvents.length > 0) {
+            return [mergeExecSseEventsIntoJob(latest, sseEvents), ...list.slice(1)]
+          }
+        } catch {
+          /* preserve job metadata when stream is unavailable */
+        }
+      }
+      return list
+    },
     refetchInterval: visible && activeTab === 'exec' ? 6_000 : false,
   })
 
@@ -348,7 +365,17 @@ export function TerminalPage() {
   }
 
   const handleRunExecJob = async (input: CreateExecJobInput) => {
-    const created = await desktopApi.terminal.createExecJob(input, tenantId)
+    let created = await desktopApi.terminal.createExecJob(input, tenantId)
+    if (isTauriRuntime() && desktopApi.terminal.getExecJobOutput) {
+      try {
+        const sseEvents = await desktopApi.terminal.getExecJobOutput(created.job_id, tenantId)
+        if (sseEvents.length > 0) {
+          created = mergeExecSseEventsIntoJob(created, sseEvents)
+        }
+      } catch {
+        /* ignore transient output fetch failure */
+      }
+    }
     await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.execJobs(epoch) })
     const failedRun = created.runs.find((r) => r.exit_code !== null && r.exit_code !== 0)
     if (failedRun) {

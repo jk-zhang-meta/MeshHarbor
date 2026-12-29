@@ -49,6 +49,11 @@ pub struct SshCreateOptions {
     pub ttl: Option<SessionTtl>,
     pub ephemeral: bool,
     pub carrier: Option<CarrierKind>,
+    pub detach: bool,
+    pub notify: Option<bool>,
+    pub no_record: bool,
+    pub cjk_width: crate::ui_kit::width::CjkWidthMode,
+    pub force_legacy_compat: bool,
 }
 
 impl SshCreateOptions {
@@ -80,6 +85,11 @@ impl SshCreateOptions {
             ttl: parsed_ttl,
             ephemeral,
             carrier: parsed_carrier,
+            detach: false,
+            notify: None,
+            no_record: false,
+            cjk_width: crate::ui_kit::width::CjkWidthMode::Auto,
+            force_legacy_compat: false,
         })
     }
 }

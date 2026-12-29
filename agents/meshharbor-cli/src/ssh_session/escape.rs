@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_millis(1500);
+/// Bounded flush deadline for an ambiguous lone `ESC` (`0x1b`) prefix so Vim / TUI
+/// apps receive standalone `ESC` promptly while terminal bracketed paste markers
+/// (`\x1b[200~` / `\x1b[201~`, arriving in < 5ms bursts) are still matched cleanly
+/// (Board C P1 #18).
+pub const ESC_PREFIX_FLUSH_TIMEOUT: Duration = Duration::from_millis(25);
 
 /// Default attached-session output policy enforcing zero unsolicited in-band bytes.
 ///
@@ -62,6 +67,7 @@ pub struct PasteAwareEscapeParser {
     pending_tilde: bool,
     in_bracketed_paste: bool,
     marker_buf: Vec<u8>,
+    marker_started_at: Option<Instant>,
     first_ctrl_c_at: Option<Instant>,
 }
 
@@ -78,6 +84,7 @@ impl PasteAwareEscapeParser {
             pending_tilde: false,
             in_bracketed_paste: false,
             marker_buf: Vec::with_capacity(8),
+            marker_started_at: None,
             first_ctrl_c_at: None,
         }
     }
@@ -93,6 +100,67 @@ impl PasteAwareEscapeParser {
 
     pub fn clear_ctrl_c_arm(&mut self) {
         self.first_ctrl_c_at = None;
+    }
+
+    /// Return the instant when any buffered partial bracketed-paste prefix
+    /// (such as a lone `ESC` keypress in Vim) should be flushed to the remote PTY.
+    pub fn next_marker_deadline(&self) -> Option<Instant> {
+        if self.marker_buf.is_empty() {
+            return None;
+        }
+        self.marker_started_at
+            .map(|t| t + ESC_PREFIX_FLUSH_TIMEOUT)
+    }
+
+    /// Flush any buffered partial escape prefix if its bounded deadline has elapsed
+    /// (Board C P1 #18: lone `ESC` never stalls indefinitely!).
+    pub fn flush_pending_marker_if_expired(
+        &mut self,
+        attached: bool,
+        now: Instant,
+    ) -> Vec<EscapeAction> {
+        let Some(started) = self.marker_started_at else {
+            return Vec::new();
+        };
+        if self.marker_buf.is_empty()
+            || now.saturating_duration_since(started) < ESC_PREFIX_FLUSH_TIMEOUT
+        {
+            return Vec::new();
+        }
+        self.flush_pending_marker(attached, now)
+    }
+
+    /// Unconditionally flush any partial escape prefix buffered while probing for
+    /// a bracketed-paste marker.
+    pub fn flush_pending_marker(&mut self, attached: bool, now: Instant) -> Vec<EscapeAction> {
+        self.marker_started_at = None;
+        if self.marker_buf.is_empty() {
+            return Vec::new();
+        }
+        let buffered = std::mem::take(&mut self.marker_buf);
+        let mut actions = Vec::new();
+        let mut out = Vec::new();
+        for pb in buffered {
+            if self.in_bracketed_paste {
+                out.push(pb);
+            } else {
+                self.process_normal_byte(pb, attached, now, &mut out, &mut actions);
+                if matches!(
+                    actions.last(),
+                    Some(
+                        EscapeAction::Detach
+                            | EscapeAction::Terminate
+                            | EscapeAction::CtrlCDoubleDetach
+                    )
+                ) {
+                    return actions;
+                }
+            }
+        }
+        if !out.is_empty() {
+            actions.push(EscapeAction::Forward(out));
+        }
+        actions
     }
 
     /// Process a raw stdin byte slice and return ordered escape / forward actions.
@@ -122,6 +190,9 @@ impl PasteAwareEscapeParser {
                     out.push(b'~');
                     self.at_line_start = false;
                 }
+                if self.marker_buf.is_empty() {
+                    self.marker_started_at = Some(now);
+                }
                 self.marker_buf.push(b);
                 if target_marker.starts_with(&self.marker_buf) {
                     if self.marker_buf.len() == target_marker.len() {
@@ -129,6 +200,7 @@ impl PasteAwareEscapeParser {
                         // marker itself transparently to the remote app and toggle state.
                         out.extend_from_slice(&self.marker_buf);
                         self.marker_buf.clear();
+                        self.marker_started_at = None;
                         self.in_bracketed_paste = !self.in_bracketed_paste;
                         self.pending_tilde = false;
                         self.at_line_start = false;
@@ -136,6 +208,7 @@ impl PasteAwareEscapeParser {
                     continue;
                 }
                 // Partial marker diverged: replay buffered bytes normally.
+                self.marker_started_at = None;
                 let buffered = std::mem::take(&mut self.marker_buf);
                 for pb in buffered {
                     if self.in_bracketed_paste {
@@ -311,5 +384,29 @@ mod tests {
             opt_in.advisory_title_bytes("gpu-box"),
             b"\x1b]2;gpu-box\x07".to_vec()
         );
+    }
+
+    #[test]
+    fn lone_esc_flushes_promptly_after_timeout_without_stalling_vim() {
+        let mut p = PasteAwareEscapeParser::new();
+        let t0 = Instant::now();
+        // Lone ESC starts marker prefix buffering with a bounded deadline.
+        assert!(p.feed(&[0x1b], true, t0).is_empty());
+        let deadline = p
+            .next_marker_deadline()
+            .expect("lone ESC must expose bounded flush deadline");
+        assert!(deadline >= t0 + ESC_PREFIX_FLUSH_TIMEOUT);
+        // Before deadline: still waiting in case bracketed paste sequence follows.
+        assert!(
+            p.flush_pending_marker_if_expired(true, t0 + Duration::from_millis(5))
+                .is_empty()
+        );
+        // Once deadline expires: lone ESC flushes verbatim to the remote PTY!
+        let flushed = p.flush_pending_marker_if_expired(
+            true,
+            t0 + ESC_PREFIX_FLUSH_TIMEOUT + Duration::from_millis(1),
+        );
+        assert_eq!(flushed, vec![EscapeAction::Forward(vec![0x1b])]);
+        assert!(p.next_marker_deadline().is_none());
     }
 }

@@ -14,6 +14,9 @@ export {
   isDesktopSafeBrowserSupported,
   detectRuntimeOs,
   getAccountEpoch,
+  getWireAuthEpoch,
+  getWireAuthContextSnapshot,
+  syncWireAuthContext,
   bumpAccountEpoch,
   reconcileAuthChangedPayload,
   useAccountEpoch,
@@ -21,6 +24,7 @@ export {
   type DesktopApi,
   type RuntimeOsKind,
 } from './ipc'
+export * from './terminalAdapters'
 export {
   queryClient,
   createDesktopQueryClient,

@@ -70,7 +70,20 @@
             hide-details
             class="mb-2 font-mono"
             :placeholder="t('mh.terminal.commandPlaceholder')"
+            @update:model-value="onCommandEdited"
           />
+
+          <div
+            v-if="stagedSnippetDraft && Object.keys(stagedSnippetDraft.secret_params).length > 0"
+            class="d-flex align-center justify-space-between ga-2 mb-2 px-2 py-1 rounded bg-surface-variant text-caption"
+            data-testid="web-staged-secret-draft"
+          >
+            <span>
+              Snippet <strong>{{ stagedSnippetDraft.snippet_name }}</strong> staged with
+              {{ Object.keys(stagedSnippetDraft.secret_params).length }} encrypted secret param(s) (preview redacted).
+            </span>
+            <v-btn size="x-small" variant="text" @click="stagedSnippetDraft = null">Clear</v-btn>
+          </div>
 
           <div class="d-flex flex-wrap align-center justify-space-between ga-2">
             <v-btn-toggle v-model="execMode" density="compact" mandatory color="primary">
@@ -249,7 +262,19 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'run-job', payload: { target_agent_ids: string[]; command: string; execution_mode: WebSnippetMode }): void
+  (
+    e: 'run-job',
+    payload: {
+      title?: string
+      target_agent_ids: string[]
+      command: string
+      execution_mode: WebSnippetMode
+      snippet_id?: string | null
+      public_params?: Record<string, string>
+      secret_params?: Record<string, string>
+      timeout_secs?: number
+    },
+  ): void
   (e: 'rerun-job', jobId: string, includeUnknown: boolean): void
 }>()
 
@@ -263,6 +288,18 @@ const streamFilter = ref<'all' | 'stdout' | 'stderr'>('all')
 const snippetsOpen = ref(false)
 const paramSnippet = ref<WebExecSnippet | null>(null)
 const paramValues = ref<Record<string, string>>({})
+// Board C P2 #7: keep display preview (`[REDACTED]`) strictly separate from execution payload
+// so entered secrets pass cleanly in `secret_params` without ever submitting literal `[REDACTED]`!
+const stagedSnippetDraft = ref<{
+  snippet_id: string
+  snippet_name: string
+  command_template: string
+  display_preview: string
+  execution_mode: WebSnippetMode
+  public_params: Record<string, string>
+  secret_params: Record<string, string>
+  timeout_secs: number
+} | null>(null)
 
 const paramDialogOpen = computed({
   get: () => Boolean(paramSnippet.value),
@@ -333,7 +370,29 @@ function selectTag(tag: string) {
   selectedHostIds.value = Array.from(new Set([...selectedHostIds.value, ...ids]))
 }
 
+function onCommandEdited(next: string) {
+  if (stagedSnippetDraft.value && next !== stagedSnippetDraft.value.display_preview) {
+    stagedSnippetDraft.value = null
+  }
+}
+
 function submitRun() {
+  const draft = stagedSnippetDraft.value
+  if (draft && commandText.value === draft.display_preview) {
+    emit('run-job', {
+      title: draft.snippet_name,
+      target_agent_ids: selectedHostIds.value,
+      command: draft.command_template,
+      execution_mode: execMode.value,
+      snippet_id: draft.snippet_id,
+      public_params: { ...draft.public_params },
+      secret_params: { ...draft.secret_params },
+      timeout_secs: draft.timeout_secs,
+    })
+    // Clear secret values from memory immediately after dispatch.
+    stagedSnippetDraft.value = null
+    return
+  }
   emit('run-job', {
     target_agent_ids: selectedHostIds.value,
     command: commandText.value.trim(),
@@ -353,12 +412,33 @@ function openParamDialog(snip: WebExecSnippet) {
 
 function applyParams() {
   if (!paramSnippet.value) return
-  let rendered = paramSnippet.value.command_template
-  for (const p of paramSnippet.value.params) {
-    rendered = rendered.replaceAll(`{{${p.name}}}`, p.param_type === 'secret' ? '[REDACTED]' : paramValues.value[p.name] ?? '')
+  const snip = paramSnippet.value
+  let preview = snip.command_template
+  const publicParams: Record<string, string> = {}
+  const secretParams: Record<string, string> = {}
+  for (const p of snip.params) {
+    const val = paramValues.value[p.name] ?? ''
+    if (p.param_type === 'secret') {
+      if (val) secretParams[p.name] = val
+      preview = preview.replaceAll(`{{${p.name}}}`, '[REDACTED]')
+    } else {
+      publicParams[p.name] = val
+      preview = preview.replaceAll(`{{${p.name}}}`, val)
+    }
   }
-  commandText.value = rendered
-  execMode.value = paramSnippet.value.execution_mode
+  stagedSnippetDraft.value = {
+    snippet_id: snip.id,
+    snippet_name: snip.name,
+    command_template: snip.command_template,
+    display_preview: preview,
+    execution_mode: snip.execution_mode,
+    public_params: publicParams,
+    secret_params: secretParams,
+    timeout_secs: snip.timeout_secs,
+  }
+  commandText.value = preview
+  execMode.value = snip.execution_mode
+  paramValues.value = {}
   paramSnippet.value = null
 }
 

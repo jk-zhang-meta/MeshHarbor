@@ -2794,6 +2794,53 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+
+    /// Agent -> Control Plane correlated reply to [`ServerMsg::SshRecordingEventsRequest`].
+    #[serde(rename = "rc:ssh.recording_events_resp")]
+    SshRecordingEventsResponse {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        events: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_b64: Option<String>,
+        #[serde(default)]
+        cols: u16,
+        #[serde(default)]
+        rows: u16,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        replaced_non_utf8_bytes: u64,
+        #[serde(default)]
+        compaction_gaps: u64,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+
+    /// Agent -> Control Plane correlated reply to [`ServerMsg::SshSessionControlRequest`].
+    #[serde(rename = "rc:ssh.session_control_resp")]
+    SshSessionControlResponse {
+        request_id: String,
+        ok: bool,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writer_gen: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding_gen: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflict: Option<serde_json::Value>,
+    },
 }
 
 /// FR-52 P4 — carried in `rc:request` when the session is an EXTERNAL one:
@@ -2956,6 +3003,8 @@ impl ClientMsg {
             ClientMsg::SshSessionStreamFrame { .. } => "rc:ssh.session_stream_frame",
             ClientMsg::SshSessionStreamClosed { .. } => "rc:ssh.session_stream_closed",
             ClientMsg::SshRecordingSearchResponse { .. } => "rc:ssh.recording_search_resp",
+            ClientMsg::SshRecordingEventsResponse { .. } => "rc:ssh.recording_events_resp",
+            ClientMsg::SshSessionControlResponse { .. } => "rc:ssh.session_control_resp",
         }
     }
 
@@ -3070,7 +3119,9 @@ impl ClientMsg {
             | ClientMsg::SshDirectoryEnvelope { .. }
             | ClientMsg::SshSessionStreamFrame { .. }
             | ClientMsg::SshSessionStreamClosed { .. }
-            | ClientMsg::SshRecordingSearchResponse { .. } => Owner::Network,
+            | ClientMsg::SshRecordingSearchResponse { .. }
+            | ClientMsg::SshRecordingEventsResponse { .. }
+            | ClientMsg::SshSessionControlResponse { .. } => Owner::Network,
         }
     }
 }
@@ -3181,6 +3232,8 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:ssh.session_stream_frame", Owner::Network),
     ("rc:ssh.session_stream_closed", Owner::Network),
     ("rc:ssh.recording_search_resp", Owner::Network),
+    ("rc:ssh.recording_events_resp", Owner::Network),
+    ("rc:ssh.session_control_resp", Owner::Network),
 ];
 
 #[cfg(test)]
@@ -5396,6 +5449,29 @@ pub enum ServerMsg {
         max_decompressed_bytes: u64,
         max_cpu_wall_ms: u64,
         max_hits: u32,
+    },
+
+    /// Control Plane -> Agent bounded zero-disk recording replay events / export RPC.
+    #[serde(rename = "rc:ssh.recording_events_req")]
+    SshRecordingEventsRequest {
+        request_id: String,
+        session_id: String,
+        format: String,
+        max_bytes: u64,
+    },
+
+    /// Control Plane -> Agent authoritative session control transition (`handoff` / `steal` / `watch` / `attach` / `detach` / `kill`).
+    #[serde(rename = "rc:ssh.session_control_req")]
+    SshSessionControlRequest {
+        request_id: String,
+        session_id: String,
+        host_incarnation: String,
+        principal_id: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_writer_gen: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_label: Option<String>,
     },
 }
 

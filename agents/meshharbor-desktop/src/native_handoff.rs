@@ -381,6 +381,17 @@ pub async fn cmd_terminal_handoff_create(input: CreateHandoffInput) -> Result<Va
         .map_err(|_| "Invalid session_id UUID".to_string())?;
     let inc_uuid = Uuid::parse_str(input.host_incarnation.trim())
         .map_err(|_| "Invalid host_incarnation UUID".to_string())?;
+    let (daemon_epoch, daemon_principal) =
+        crate::terminal_stream::resolve_daemon_account_epoch().await;
+    verify_local_epoch(input.account_epoch)?;
+
+    let principal = input
+        .principal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!daemon_principal.is_empty()).then_some(daemon_principal));
 
     let payload = json!({
         "session_key": {
@@ -389,8 +400,8 @@ pub async fn cmd_terminal_handoff_create(input: CreateHandoffInput) -> Result<Va
             "host_incarnation": inc_uuid.to_string(),
         },
         "expected_writer_gen": input.expected_writer_gen,
-        "account_epoch": input.account_epoch,
-        "principal_id": input.principal_id,
+        "account_epoch": daemon_epoch,
+        "principal_id": principal,
     });
     crate::route_b_bridge::daemon_local_http_strict(
         reqwest::Method::POST,
@@ -455,7 +466,9 @@ pub async fn cmd_terminal_handoff_status(
 ) -> Result<Value, String> {
     verify_local_epoch(account_epoch)?;
     let handoff_uuid = validate_handoff_uuid(&handoff_id)?;
-    let mut query = format!("/api/local/session/handoff/{handoff_uuid}?account_epoch={account_epoch}");
+    let (daemon_epoch, _) = crate::terminal_stream::resolve_daemon_account_epoch().await;
+    verify_local_epoch(account_epoch)?;
+    let mut query = format!("/api/local/session/handoff/{handoff_uuid}?account_epoch={daemon_epoch}");
     if let Some(p) = principal_id
         .as_deref()
         .map(str::trim)
@@ -476,8 +489,10 @@ pub async fn cmd_terminal_handoff_abort(
 ) -> Result<Value, String> {
     verify_local_epoch(account_epoch)?;
     let handoff_uuid = validate_handoff_uuid(&handoff_id)?;
+    let (daemon_epoch, _) = crate::terminal_stream::resolve_daemon_account_epoch().await;
+    verify_local_epoch(account_epoch)?;
     let body = json!({
-        "account_epoch": account_epoch,
+        "account_epoch": daemon_epoch,
         "reason": reason.unwrap_or_else(|| "desktop_aborted".to_string()),
     });
     crate::route_b_bridge::daemon_local_http_strict(

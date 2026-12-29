@@ -1023,6 +1023,13 @@ async fn handle_open_v2(
         epoch: 1,
     };
 
+    let notify_policy = open.notify_enabled.map(|enabled| {
+        if enabled {
+            meshharbor_node_core::session::NotifyPolicy::Default
+        } else {
+            meshharbor_node_core::session::NotifyPolicy::Never
+        }
+    });
     let v2_opts = SpawnV2Options {
         name: open.name.clone(),
         tags: open.tags.clone(),
@@ -1030,6 +1037,8 @@ async fn handle_open_v2(
         desired_carrier: open.desired_carrier,
         shell_or_cmd: open.command.clone(),
         host_name: None,
+        record_opt_out: open.record_opt_out,
+        notify_policy,
         cancel: Some(ctx.cancel.clone()),
         ..Default::default()
     };

@@ -318,6 +318,9 @@ pub async fn run_returning_code(args: ExecArgs) -> Result<i32> {
                 if snippet_id.is_none() && snippet_name.is_none() && command.is_none() {
                     bail!("missing command or `--snippet` — pass a command after `--` or specify `--snippet`");
                 }
+                if args.detach && args.stream {
+                    bail!("--detach cannot be combined with --stream");
+                }
                 return crate::fleet_exec::execute_fleet_job(crate::fleet_exec::FleetRunRequest {
                     target_selector,
                     snippet_id,
@@ -329,6 +332,7 @@ pub async fn run_returning_code(args: ExecArgs) -> Result<i32> {
                     parallelism: args.parallel,
                     timeout_secs: args.timeout.unwrap_or(60).min(3600) as i32,
                     fail_fast: args.fail_fast,
+                    detach: args.detach,
                     stream: args.stream,
                     failed_only: args.failed_only,
                     cjk_width: args.cjk_width,

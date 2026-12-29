@@ -429,6 +429,11 @@ pub struct OpenParams {
     pub tags: Vec<String>,
     pub ttl: Option<SessionTtl>,
     pub carrier: Option<CarrierKind>,
+    pub detach: bool,
+    pub notify: Option<bool>,
+    pub no_record: bool,
+    pub cjk_width: crate::ui_kit::width::CjkWidthMode,
+    pub force_legacy_compat: bool,
 }
 
 enum ConnectError {
@@ -1149,27 +1154,34 @@ pub async fn run_open_with_forwards(
         let _ = channel.agent_forward(false).await;
     }
 
-    // Negotiate `meshharbor-pty@v2` first, falling back cleanly to legacy
-    // `meshharbor-pty@v1` on older targets (never silently downgrading to
-    // ephemeral classic SSH unless BOTH v2 and v1 are unavailable!).
-    let mut negotiated_v2 = match channel.request_subsystem(true, SUBSYSTEM_NAME_V2).await {
-        Ok(()) => wait_subsystem_accepted(&mut channel).await,
-        Err(_) => false,
+    // Negotiate `meshharbor-pty@v2` first unless target capability probe already
+    // selected legacy-compatible transport (`force_legacy_compat`), falling back
+    // cleanly to legacy `meshharbor-pty@v1` on older targets BEFORE any mutating
+    // `Open` (Board C P1 #22).
+    let mut negotiated_v2 = if params.force_legacy_compat {
+        false
+    } else {
+        match channel.request_subsystem(true, SUBSYSTEM_NAME_V2).await {
+            Ok(()) => wait_subsystem_accepted(&mut channel).await,
+            Err(_) => false,
+        }
     };
 
     let subsystem_ok = if negotiated_v2 {
         true
     } else {
-        let _ = channel.close().await;
-        channel = handle
-            .channel_open_session()
-            .await
-            .context("opening SSH session channel for legacy durable fallback")?;
-        if forwards
-            .iter()
-            .any(|f| matches!(f, ResumeForwardSpec::AgentForward))
-        {
-            let _ = channel.agent_forward(false).await;
+        if !params.force_legacy_compat {
+            let _ = channel.close().await;
+            channel = handle
+                .channel_open_session()
+                .await
+                .context("opening SSH session channel for legacy durable fallback")?;
+            if forwards
+                .iter()
+                .any(|f| matches!(f, ResumeForwardSpec::AgentForward))
+            {
+                let _ = channel.agent_forward(false).await;
+            }
         }
         match channel.request_subsystem(true, SUBSYSTEM_NAME).await {
             Ok(()) => wait_subsystem_accepted(&mut channel).await,
@@ -1178,6 +1190,26 @@ pub async fn run_open_with_forwards(
     };
 
     if !subsystem_ok {
+        if params.detach || params.no_record {
+            forward_control.pause().await;
+            for t in forward_tasks {
+                t.abort();
+            }
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await;
+            bail!(
+                "requested durable session options ({}) require durable PTY support on target `{}` (target only supports classic ephemeral SSH)",
+                if params.detach && params.no_record {
+                    "--detach, --no-record"
+                } else if params.detach {
+                    "--detach"
+                } else {
+                    "--no-record"
+                },
+                params.device
+            );
+        }
         // Explicit visible warning banner when target lacks BOTH v2 and v1!
         let zh = prefers_zh();
         let notice = if zh {
@@ -1217,6 +1249,23 @@ pub async fn run_open_with_forwards(
         negotiated_v2 = false;
     }
 
+    // Board C P1 #21: fail closed before mutating `Open` when `--no-record`
+    // is requested against a legacy target that cannot honor recording opt-out.
+    if params.no_record && !negotiated_v2 {
+        forward_control.pause().await;
+        for t in forward_tasks {
+            t.abort();
+        }
+        let _ = channel.close().await;
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await;
+        bail!(
+            "--no-record requires target support for recording opt-out; refusing to start an unconfigured session on `{}`",
+            params.device
+        );
+    }
+
     // Send idempotent `Open` (`WIRE_V2_OPEN` on v2, `WireFrame::Open` on v1).
     let open_request_id = SessionId::generate();
     let (
@@ -1246,6 +1295,8 @@ pub async fn run_open_with_forwards(
             ttl: params.ttl,
             desired_carrier: params.carrier,
             client_nonce,
+            record_opt_out: params.no_record,
+            notify_enabled: params.notify,
         };
         if let Err(e) = send_raw_json_to_channel(&channel, WIRE_V2_OPEN, &open_v2).await {
             forward_control.pause().await;
@@ -1570,6 +1621,28 @@ pub async fn run_open_with_forwards(
         store::upsert_catalog_meta(catalog_meta);
     }
 
+    // Board C P1 #21: honor `--detach` by detaching immediately after the
+    // durable remote session is created and saved locally.
+    if params.detach {
+        let _ = send_wire_to_channel(&channel, &WireFrame::Detach).await;
+        let _ = store::save(&stored);
+        forward_control.pause().await;
+        for t in forward_tasks {
+            t.abort();
+        }
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await;
+        println!(
+            "Started detached session {}#{} ({})",
+            stored.device,
+            stored.sid.short_hex(),
+            stored.sid
+        );
+        eprintln!("{}", format_detach_hint(&stored, prefers_zh()));
+        return Ok(0);
+    }
+
     let rc = run_interactive_loop(
         stored,
         AttachRole::Controller,
@@ -1583,6 +1656,8 @@ pub async fn run_open_with_forwards(
         forwards,
         Some(forward_control.clone()),
         opened_candidate_id,
+        params.notify.unwrap_or(true),
+        params.cjk_width,
         Some((handle, channel, decoder)),
     )
     .await;
@@ -1641,6 +1716,8 @@ pub async fn run_resume_session_with_role(
         Vec::new(),
         None,
         None,
+        true,
+        crate::ui_kit::width::CjkWidthMode::Auto,
         None,
     )
     .await
@@ -2716,6 +2793,82 @@ async fn apply_attached(
     })
 }
 
+/// Decode a single key byte pressed while the user-invoked `~?` command palette is open.
+pub(crate) fn decode_palette_key(bytes: &[u8]) -> crate::ssh_session::palette::PaletteChoice {
+    use crate::ssh_session::palette::PaletteChoice;
+    match bytes.first().copied() {
+        Some(b'd' | b'D') => PaletteChoice::Detach,
+        Some(b'n' | b'N') => PaletteChoice::ToggleNotify,
+        Some(b'i' | b'I') => PaletteChoice::Inspect,
+        Some(b'.') => PaletteChoice::Terminate,
+        _ => PaletteChoice::Dismiss,
+    }
+}
+
+/// Temporarily present the user-invoked `~?` command palette on the alternate
+/// screen, read one user choice, and deterministically restore the terminal from
+/// `SnapshotFrame` via [`crate::ssh_session::palette::build_palette_restore_plan`].
+#[allow(clippy::too_many_arguments)]
+async fn present_interactive_palette(
+    stored: &StoredSession,
+    role: AttachRole,
+    notify_enabled: bool,
+    srtt_ms: Option<f64>,
+    cols: u16,
+    cjk_width: crate::ui_kit::width::CjkWidthMode,
+    profile_engine: &meshharbor_node_core::session::TerminalProfileEngine,
+    stdin_rx: &mut mpsc::Receiver<Vec<u8>>,
+) -> (
+    crate::ssh_session::palette::PaletteChoice,
+    crate::ssh_session::palette::PaletteRestorePlan,
+) {
+    use crate::ssh_session::palette::{
+        PaletteChoice, build_palette_restore_plan, render_palette_frame,
+    };
+
+    let theme = crate::ui_kit::theme::Theme::detect_fast();
+    let label = stored.sid.short_hex();
+    let frame = render_palette_frame(&label, &stored.device, notify_enabled, cols, &theme, cjk_width);
+
+    let mut enter = Vec::with_capacity(frame.len() + 64);
+    enter.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J\x1b[?25l");
+    for line in frame.lines() {
+        enter.extend_from_slice(line.as_bytes());
+        enter.extend_from_slice(b"\r\n");
+    }
+    let _ = write_stdout_all(&enter);
+
+    let choice = match tokio::time::timeout(Duration::from_secs(60), stdin_rx.recv()).await {
+        Ok(Some(raw)) => decode_palette_key(&raw),
+        _ => PaletteChoice::Dismiss,
+    };
+
+    if choice == PaletteChoice::Inspect {
+        let rtt_str = srtt_ms
+            .map(|ms| format!("{:.0} ms", ms))
+            .unwrap_or_else(|| "measuring".to_string());
+        let info = format!(
+            "\r\nSession {} · Host {} · Role {:?} · SRTT {} · Alerts {}\r\nPress any key to return...",
+            stored.sid,
+            stored.device,
+            role,
+            rtt_str,
+            if notify_enabled { "on" } else { "off" }
+        );
+        let _ = write_stdout_all(info.as_bytes());
+        let _ = tokio::time::timeout(Duration::from_secs(15), stdin_rx.recv()).await;
+    }
+
+    let snapshot = profile_engine.capture_snapshot();
+    let plan = build_palette_restore_plan(&snapshot);
+    let mut leave = Vec::with_capacity(plan.restore_bytes.len() + 32);
+    leave.extend_from_slice(b"\x1b[?1049l\x1b[?25h");
+    leave.extend_from_slice(&plan.restore_bytes);
+    let _ = write_stdout_all(&leave);
+
+    (choice, plan)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_interactive_loop(
     mut stored: StoredSession,
@@ -2730,6 +2883,8 @@ async fn run_interactive_loop(
     forwards: Vec<ResumeForwardSpec>,
     forward_control: Option<Arc<ActiveForwardControl>>,
     initial_candidate_id: Option<[u8; 16]>,
+    initial_notify_enabled: bool,
+    cjk_width: crate::ui_kit::width::CjkWidthMode,
     initial: Option<(
         Arc<russh::client::Handle<PinnedHostKey>>,
         russh::Channel<russh::client::Msg>,
@@ -2738,8 +2893,11 @@ async fn run_interactive_loop(
 ) -> Result<i32> {
     let zh = prefers_zh();
     let is_watch = role == AttachRole::Watch;
+    let mut notify_enabled = initial_notify_enabled;
     let (mut cols, mut rows, mut xpixel, mut ypixel) = current_tty_size_with_pixels();
     let mut shadow_vt = VtScreenTracker::new(cols, rows, 0);
+    let mut profile_engine = meshharbor_node_core::session::TerminalProfileEngine::new(cols, rows);
+    let mut profile_resize_seq: u64 = 0;
     let mut title_tracker = OscTitleTracker::new();
     let tracked_title: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -2859,6 +3017,7 @@ async fn run_interactive_loop(
                                     forwarding_paused_until = None;
                                     let fresh = &bytes[skip..];
                                     shadow_vt.process(fresh);
+                                    profile_engine.process(fresh);
                                     title_tracker.process(fresh);
                                     if let Some(t) = title_tracker.latest_title()
                                         && let Ok(mut g) = tracked_title.lock()
@@ -2902,6 +3061,7 @@ async fn run_interactive_loop(
                             // reconnecting never clobbers the user's local clipboard.
                             let safe_bytes = suppress_osc52_in_replay(&bytes);
                             shadow_vt.process(&safe_bytes);
+                            profile_engine.process(&safe_bytes);
                             title_tracker.process(&safe_bytes);
                             if let Some(t) = title_tracker.latest_title()
                                 && let Ok(mut g) = tracked_title.lock()
@@ -3122,8 +3282,40 @@ async fn run_interactive_loop(
 
                 let has_suspect_dial = suspect_dial.is_some();
                 let stdin_accepts_input = !c2s_queue.is_full() && pending_stdin_tail.is_empty();
+                let marker_deadline = filter
+                    .next_marker_deadline()
+                    .map(tokio::time::Instant::from_std);
 
                 tokio::select! {
+                    _ = async {
+                        if let Some(dl) = marker_deadline {
+                            tokio::time::sleep_until(dl).await;
+                        }
+                    }, if marker_deadline.is_some() => {
+                        let flushed = filter.flush_pending_marker_if_expired(true, Instant::now());
+                        for act in flushed {
+                            if let FilterAction::Forward(bytes) = act
+                                && !is_watch
+                            {
+                                let (chunk_opt, tail) = c2s_queue.push_preserving_tail(&bytes);
+                                if !tail.is_empty() {
+                                    pending_stdin_tail.extend_from_slice(tail);
+                                }
+                                stored.c2s_next = c2s_queue.next_seq();
+                                if let Some((seq, chunk)) = chunk_opt {
+                                    let _ = send_wire_to_channel(
+                                        channel,
+                                        &WireFrame::Data {
+                                            stream: STREAM_STDIN,
+                                            seq,
+                                            bytes: chunk,
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
                     res = poll_opt_join(suspect_dial), if has_suspect_dial => {
                         match res {
                             Ok(attach_ok) => {
@@ -3373,15 +3565,111 @@ async fn run_interactive_loop(
                                     should_break = true;
                                     break;
                                 }
-                                FilterAction::Help => {
-                                    let help = if zh {
-                                        "\r\n\x1b[2mMeshHarbor SSH 转义快捷键（回车后输入）: ~d 后台挂起 · ~. 结束远端会话 · ~~ 输入 ~ · ~? 帮助\x1b[0m\r\n"
-                                    } else {
-                                        "\r\n\x1b[2mMeshHarbor SSH escapes (after newline): ~d detach · ~. terminate remote · ~~ literal ~ · ~? help\x1b[0m\r\n"
-                                    };
-                                    let _ = write_stdout_all(help.as_bytes());
+                                FilterAction::Palette => {
+                                    use crate::ssh_session::palette::PaletteChoice;
+                                    let (choice, restore_plan) = present_interactive_palette(
+                                        &stored,
+                                        role,
+                                        notify_enabled,
+                                        srtt_keepalive.srtt_ms,
+                                        cols,
+                                        cjk_width,
+                                        &profile_engine,
+                                        &mut stdin_rx,
+                                    )
+                                    .await;
+                                    if restore_plan.emit_sigwinch_redraw && !is_watch {
+                                        send_resize_wire(
+                                            channel,
+                                            server_supports_resize_px,
+                                            cols,
+                                            rows,
+                                            xpixel,
+                                            ypixel,
+                                        )
+                                        .await;
+                                    }
+                                    if let Some(note) = restore_plan.degraded_notice {
+                                        let _ = std::io::stderr()
+                                            .write_all(format!("\r\n\x1b[2m[meshharbor: {note}]\x1b[0m\r\n").as_bytes());
+                                    }
+                                    match choice {
+                                        PaletteChoice::Detach => {
+                                            if is_watch {
+                                                post_exit_msg = Some(format!(
+                                                    "meshharbor: stopped watching {}#{} (session untouched).",
+                                                    stored.device,
+                                                    stored.sid.short_hex()
+                                                ));
+                                            } else if ephemeral {
+                                                let _ = send_wire_to_channel(channel, &WireFrame::Terminate).await;
+                                                post_exit_msg = Some(if zh {
+                                                    "meshharbor: 已结束临时（--ephemeral）SSH 会话。".into()
+                                                } else {
+                                                    "meshharbor: terminated ephemeral SSH session.".into()
+                                                });
+                                            } else {
+                                                let _ = send_wire_to_channel(channel, &WireFrame::Detach).await;
+                                                let _ = store::save(&stored);
+                                                post_exit_msg = Some(format_detach_hint(&stored, zh));
+                                            }
+                                            exit_code = 0;
+                                            should_break = true;
+                                            break;
+                                        }
+                                        PaletteChoice::ToggleNotify => {
+                                            notify_enabled = !notify_enabled;
+                                            let notice = if zh {
+                                                format!(
+                                                    "\r\n\x1b[2m[meshharbor: 命令完成提醒已{}]\x1b[0m\r\n",
+                                                    if notify_enabled { "开启" } else { "关闭" }
+                                                )
+                                            } else {
+                                                format!(
+                                                    "\r\n\x1b[2m[meshharbor: completion alerts {}]\x1b[0m\r\n",
+                                                    if notify_enabled { "enabled" } else { "disabled" }
+                                                )
+                                            };
+                                            let _ = std::io::stderr().write_all(notice.as_bytes());
+                                        }
+                                        PaletteChoice::Terminate => {
+                                            if is_watch {
+                                                post_exit_msg = Some(format!(
+                                                    "meshharbor: stopped watching {}#{} (read-only watcher cannot terminate session).",
+                                                    stored.device,
+                                                    stored.sid.short_hex()
+                                                ));
+                                            } else {
+                                                let _ = send_wire_to_channel(channel, &WireFrame::Terminate).await;
+                                                post_exit_msg = Some(if zh {
+                                                    "meshharbor: 已发送结束远端 SSH 会话指令。".into()
+                                                } else {
+                                                    "meshharbor: terminate signal sent to remote SSH session.".into()
+                                                });
+                                            }
+                                            exit_code = 0;
+                                            should_break = true;
+                                            break;
+                                        }
+                                        PaletteChoice::Inspect | PaletteChoice::Dismiss => {}
+                                    }
                                 }
-                                _ => {}
+                                FilterAction::ToggleNotify => {
+                                    notify_enabled = !notify_enabled;
+                                    let notice = if zh {
+                                        format!(
+                                            "\r\n\x1b[2m[meshharbor: 命令完成提醒已{}]\x1b[0m\r\n",
+                                            if notify_enabled { "开启" } else { "关闭" }
+                                        )
+                                    } else {
+                                        format!(
+                                            "\r\n\x1b[2m[meshharbor: completion alerts {}]\x1b[0m\r\n",
+                                            if notify_enabled { "enabled" } else { "disabled" }
+                                        )
+                                    };
+                                    let _ = std::io::stderr().write_all(notice.as_bytes());
+                                }
+                                FilterAction::CtrlCFirstQueued | FilterAction::CtrlCDoubleDetach => {}
                             }
                         }
                         if should_break {
@@ -3400,6 +3688,8 @@ async fn run_interactive_loop(
                         xpixel = new_xp;
                         ypixel = new_yp;
                         shadow_vt.resize(cols, rows);
+                        profile_resize_seq = profile_resize_seq.saturating_add(1);
+                        profile_engine.resize(cols, rows, profile_resize_seq);
                         if !is_watch {
                             send_resize_wire(
                                 channel,
@@ -3588,8 +3878,27 @@ async fn run_interactive_loop(
                 let wait_until = tokio::time::Instant::from_std(*next_try_at);
                 let dialing = in_flight.is_some();
                 let stdin_accepts_input = !c2s_queue.is_full() && pending_stdin_tail.is_empty();
+                let marker_deadline = filter
+                    .next_marker_deadline()
+                    .map(tokio::time::Instant::from_std);
 
                 tokio::select! {
+                    _ = async {
+                        if let Some(dl) = marker_deadline {
+                            tokio::time::sleep_until(dl).await;
+                        }
+                    }, if marker_deadline.is_some() => {
+                        let flushed = filter.flush_pending_marker_if_expired(false, Instant::now());
+                        for act in flushed {
+                            if let FilterAction::Forward(bytes) = act {
+                                let (_, tail) = c2s_queue.push_preserving_tail(&bytes);
+                                if !tail.is_empty() {
+                                    pending_stdin_tail.extend_from_slice(tail);
+                                }
+                                stored.c2s_next = c2s_queue.next_seq();
+                            }
+                        }
+                    }
                     _ = tokio::time::sleep_until(wait_until), if !dialing => {
                         let rx_override = if cold_resume { Some(0) } else { None };
                         attach_epoch = attach_epoch.saturating_add(1);
@@ -3818,7 +4127,69 @@ async fn run_interactive_loop(
                                     should_break = true;
                                     break;
                                 }
-                                FilterAction::Help => {}
+                                FilterAction::Palette => {
+                                    use crate::ssh_session::palette::PaletteChoice;
+                                    let (choice, _) = present_interactive_palette(
+                                        &stored,
+                                        role,
+                                        notify_enabled,
+                                        srtt_keepalive.srtt_ms,
+                                        cols,
+                                        cjk_width,
+                                        &profile_engine,
+                                        &mut stdin_rx,
+                                    )
+                                    .await;
+                                    match choice {
+                                        PaletteChoice::Detach => {
+                                            if !ephemeral {
+                                                let _ = store::save(&stored);
+                                                post_exit_msg = Some(format_detach_hint(&stored, zh));
+                                            } else {
+                                                post_exit_msg = Some(if zh {
+                                                    "meshharbor: 已退出本地临时（--ephemeral）会话。".into()
+                                                } else {
+                                                    "meshharbor: exited local ephemeral session.".into()
+                                                });
+                                            }
+                                            exit_code = 0;
+                                            should_break = true;
+                                            break;
+                                        }
+                                        PaletteChoice::ToggleNotify => {
+                                            notify_enabled = !notify_enabled;
+                                            let notice = format!(
+                                                "\r\n\x1b[2m[meshharbor: completion alerts {}]\x1b[0m\r\n",
+                                                if notify_enabled { "enabled" } else { "disabled" }
+                                            );
+                                            let _ = std::io::stderr().write_all(notice.as_bytes());
+                                        }
+                                        PaletteChoice::Terminate => {
+                                            if !ephemeral {
+                                                let _ = store::save(&stored);
+                                            }
+                                            post_exit_msg = Some(format!(
+                                                "meshharbor: remote unreachable — process may still be running.\n  Resume: mh ssh {} --resume {}\n  Kill:   mh ssh {} --kill {}",
+                                                stored.device,
+                                                stored.sid.short_hex(),
+                                                stored.device,
+                                                stored.sid.short_hex()
+                                            ));
+                                            exit_code = 0;
+                                            should_break = true;
+                                            break;
+                                        }
+                                        PaletteChoice::Inspect | PaletteChoice::Dismiss => {}
+                                    }
+                                }
+                                FilterAction::ToggleNotify => {
+                                    notify_enabled = !notify_enabled;
+                                    let notice = format!(
+                                        "\r\n\x1b[2m[meshharbor: completion alerts {}]\x1b[0m\r\n",
+                                        if notify_enabled { "enabled" } else { "disabled" }
+                                    );
+                                    let _ = std::io::stderr().write_all(notice.as_bytes());
+                                }
                             }
                         }
                         if should_break {
@@ -3834,6 +4205,8 @@ async fn run_interactive_loop(
                         xpixel = new_xp;
                         ypixel = new_yp;
                         shadow_vt.resize(cols, rows);
+                        profile_resize_seq = profile_resize_seq.saturating_add(1);
+                        profile_engine.resize(cols, rows, profile_resize_seq);
                     }
                     _ = tick.tick() => {}
                 }
@@ -5385,6 +5758,8 @@ mod tests {
             ttl: None,
             desired_carrier: None,
             client_nonce: [0x12u8; 32],
+            record_opt_out: false,
+            notify_enabled: None,
         };
         send_raw_json_to_channel(&ch1, WIRE_V2_OPEN, &open_req)
             .await

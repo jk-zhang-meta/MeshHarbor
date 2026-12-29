@@ -374,6 +374,7 @@ fn main() {
             route_b_bridge::cmd_safe_browser_status,
             route_b_bridge::cmd_safe_browser_probe_exit,
             // Next-Gen SSH Session Stream, Zero-Credential Native Handoff & Fleet Exec Studio.
+            terminal_stream::cmd_terminal_wire_auth_context,
             terminal_stream::cmd_terminal_stream_open,
             terminal_stream::cmd_terminal_stream_send_input,
             terminal_stream::cmd_terminal_stream_ack_bytes,
@@ -396,6 +397,7 @@ fn main() {
             terminal_bridge::cmd_ssh_session_delete,
             terminal_bridge::cmd_ssh_session_prune,
             terminal_bridge::cmd_ssh_recording_manifest,
+            terminal_bridge::cmd_ssh_recording_events,
             terminal_bridge::cmd_ssh_recording_export,
             terminal_bridge::cmd_ssh_sessions_search,
             terminal_bridge::cmd_ssh_directory_usage,
@@ -403,6 +405,7 @@ fn main() {
             terminal_bridge::cmd_exec_jobs_list,
             terminal_bridge::cmd_exec_job_create,
             terminal_bridge::cmd_exec_job_get,
+            terminal_bridge::cmd_exec_job_output,
             terminal_bridge::cmd_exec_job_cancel,
             terminal_bridge::cmd_exec_job_rerun,
             terminal_bridge::cmd_exec_snippets_list,

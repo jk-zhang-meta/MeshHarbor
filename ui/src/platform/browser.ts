@@ -61,6 +61,31 @@ const MAX_CONSECUTIVE_POLL_ERRORS = 5
 const TERMINAL_QUICKDROP_STATUSES = new Set(['completed', 'failed', 'rejected', 'cancelled'])
 const CONTROL_SUCCESS_STATUSES = new Set(['accepted', 'sending', 'completed', 'rejected', 'cancelled'])
 
+// Board C P1 #1: track browser-side account-clear epochs globally so in-flight
+// multi-step clipboard blob uploads abort immediately if the account switches mid-upload!
+let browserAccountEpoch = 0
+if (typeof window !== 'undefined') {
+  const bumpBrowserEpoch = (ev: Event) => {
+    const detailEpoch = (ev as CustomEvent<{ epoch?: unknown }> | null)?.detail?.epoch
+    if (typeof detailEpoch === 'number' && Number.isFinite(detailEpoch) && detailEpoch > browserAccountEpoch) {
+      browserAccountEpoch = Math.trunc(detailEpoch)
+    } else {
+      browserAccountEpoch += 1
+    }
+  }
+  window.addEventListener('mh:account-cleared', bumpBrowserEpoch)
+  window.addEventListener('mh:session-ended', bumpBrowserEpoch)
+}
+
+function currentBrowserPrincipalId(): string | null {
+  try {
+    const auth = useAuthStore()
+    return auth.user?.id ? String(auth.user.id) : null
+  } catch {
+    return null
+  }
+}
+
 function isQuickDropControlSuccess(raw: Record<string, unknown> | null | undefined): boolean {
   if (!raw || typeof raw !== 'object') return false
   if (raw.ok === false) return false
@@ -1447,6 +1472,30 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
         return { items: (res?.items ?? []).slice(0, 20) }
       },
       async push(req: ClipboardPushRequest): Promise<{ ok: boolean; sha256?: string; error?: string }> {
+        // Board C P1 #1: enforce account epoch & principal identity fence across
+        // multi-step relay blob uploads and final clipboard push submission!
+        const startBrowserEpoch = browserAccountEpoch
+        const startPrincipalId = req.expected_principal_id ?? currentBrowserPrincipalId()
+        const isAccountStillValid = (): boolean => {
+          if (browserAccountEpoch !== startBrowserEpoch) return false
+          if (
+            typeof req.expected_account_epoch === 'number' &&
+            browserAccountEpoch > 0 &&
+            req.expected_account_epoch < browserAccountEpoch
+          ) {
+            return false
+          }
+          if (startPrincipalId) {
+            const nowPrincipal = currentBrowserPrincipalId()
+            if (nowPrincipal && nowPrincipal !== startPrincipalId) return false
+          }
+          return true
+        }
+
+        if (!isAccountStillValid()) {
+          return { ok: false, error: 'Account changed before clipboard push; upload aborted.' }
+        }
+
         // When pushing inline files from Web UI, upload relay fallback blobs first so desktop &
         // browser peers can download them cleanly even without a P2P listener in the browser.
         if (req.kind === 'files' && Array.isArray(req.files) && Array.isArray(req.inline_files_b64)) {
@@ -1455,6 +1504,9 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
               ? crypto.randomUUID()
               : `web-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
           for (let i = 0; i < req.files.length; i += 1) {
+            if (!isAccountStillValid()) {
+              return { ok: false, error: 'Account changed during clipboard file upload; aborted.' }
+            }
             const b64 = req.inline_files_b64[i]
             if (!b64) continue
             const bytes = decodeBase64Bytes(b64)
@@ -1467,9 +1519,15 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
                 body: bytes.slice().buffer,
               },
             )
+            if (!isAccountStillValid()) {
+              return { ok: false, error: 'Account changed during clipboard file upload; aborted.' }
+            }
             if (!putResp.ok) {
               return { ok: false, error: `Failed to upload clipboard file blob (HTTP ${putResp.status})` }
             }
+          }
+          if (!isAccountStillValid()) {
+            return { ok: false, error: 'Account changed before committing clipboard push; aborted.' }
           }
           const res = await api.post<{
             ok?: boolean
@@ -1485,6 +1543,9 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
           })
           const ok = res?.ok === false ? false : res?.ok === true || Boolean(res?.item)
           return { ok, sha256: res?.sha256 ?? res?.item?.sha256, error: res?.error }
+        }
+        if (!isAccountStillValid()) {
+          return { ok: false, error: 'Account changed before clipboard push; aborted.' }
         }
         const res = await api.post<{
           ok?: boolean

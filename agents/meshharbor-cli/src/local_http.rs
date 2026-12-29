@@ -98,6 +98,12 @@ impl LocalHttpClient {
         &self.base_url
     }
 
+    /// Return the discovered OS-ACL LocalAPI bearer token for authenticated
+    /// WebSocket upgrades (`/api/local/session/stream`).
+    pub fn auth_token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     fn url_for(&self, path_and_query: &str) -> String {
         let suffix = if path_and_query.starts_with('/') {
             path_and_query.to_string()

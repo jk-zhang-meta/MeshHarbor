@@ -79,6 +79,27 @@ pub fn clear_sensitive_session_caches() {
     crate::terminal_bridge::clear_notification_dedup();
 }
 
+/// Split a relative route (`path` + optional `?query`) and apply both onto a
+/// validated server base `Url` without percent-encoding `?` into path segments
+/// (Board C P1 #8). Preserves any base path prefix on the validated server origin.
+pub(crate) fn apply_route_to_trusted_url(url: &mut reqwest::Url, route: &str) -> Result<(), String> {
+    let trimmed = route.trim();
+    if !trimmed.starts_with('/') {
+        return Err(format!("Route must start with '/': {trimmed}"));
+    }
+    if trimmed.contains('#') {
+        return Err("Route must not contain URL fragment '#'".to_string());
+    }
+    let (route_path, route_query) = match trimmed.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (trimmed, None),
+    };
+    let base_path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&format!("{base_path}{route_path}"));
+    url.set_query(route_query);
+    Ok(())
+}
+
 /// Build an authenticated request against the device's validated primary server origin,
 /// fenced by an optional caller-captured `expected_epoch` (falling back to the current
 /// `auth_epoch`). Explicitly forbids `X-MeshHarbor-Platform-Proxy-Secret` and enforces
@@ -102,8 +123,7 @@ pub(crate) async fn central_authed_json_for_epoch(
     }
     let mut url =
         meshharbor_node_core::user_session::trusted_base(&server).map_err(|e| e.to_string())?;
-    let base_path = url.path().trim_end_matches('/').to_owned();
-    url.set_path(&format!("{base_path}{route}"));
+    apply_route_to_trusted_url(&mut url, route)?;
 
     let client = desktop_http_client(15)?;
 
@@ -150,6 +170,110 @@ pub(crate) async fn central_authed_json_for_epoch(
             return Ok(json!({ "ok": true }));
         }
         return serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string());
+    }
+    Err("Authentication failed".to_string())
+}
+
+/// Bounded authenticated SSE event reader for Fleet Exec job output channels
+/// (`/api/tenant/{tid}/exec/jobs/{job_id}/stream`, Board C P1 #10).
+/// Reads initial snapshot + persisted/live `OutputChunk` SSE `data:` payloads up to
+/// `JobFinished`, `max_bytes`, or a short post-backlog idle window so UI polling never hangs.
+pub(crate) async fn central_authed_sse_events_for_epoch(
+    route: &str,
+    expected_epoch: Option<u64>,
+    max_wait: Duration,
+    idle_cutoff: Duration,
+) -> Result<Vec<Value>, String> {
+    if crate::commands::is_sign_out_in_progress() {
+        return Err("Sign-out is in progress".to_string());
+    }
+    let epoch_before = expected_epoch.unwrap_or_else(crate::commands::current_auth_epoch);
+    if !auth_epoch_still_active(epoch_before) {
+        return Err("Account session changed".to_string());
+    }
+    let server = crate::commands::server_origin().await?;
+    if !auth_epoch_still_active(epoch_before) {
+        return Err("Account session changed".to_string());
+    }
+    let mut url =
+        meshharbor_node_core::user_session::trusted_base(&server).map_err(|e| e.to_string())?;
+    apply_route_to_trusted_url(&mut url, route)?;
+
+    let client = desktop_http_client(30)?;
+    for attempt in 0..2 {
+        if !auth_epoch_still_active(epoch_before) {
+            return Err("Account session changed".to_string());
+        }
+        let token = crate::commands::vpn_user_access_token(&server, attempt > 0).await?;
+        if !auth_epoch_still_active(epoch_before) {
+            return Err("Account session changed".to_string());
+        }
+        let mut resp = client
+            .get(url.clone())
+            .bearer_auth(&token)
+            .header("accept", "text/event-stream")
+            .header("x-meshharbor-client", "desktop-8.0")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if status.as_u16() == 401 && attempt == 0 {
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("SSE stream request failed (HTTP {})", status.as_u16()));
+        }
+
+        let mut events: Vec<Value> = Vec::new();
+        let mut buf = String::new();
+        let mut total_bytes = 0usize;
+        let deadline = tokio::time::Instant::now() + max_wait;
+
+        loop {
+            if !auth_epoch_still_active(epoch_before) {
+                return Err("Account session changed".to_string());
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait_for = if events.is_empty() {
+                deadline.saturating_duration_since(now)
+            } else {
+                idle_cutoff.min(deadline.saturating_duration_since(now))
+            };
+            let next_chunk = match tokio::time::timeout(wait_for, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) | Err(_) => break,
+                Ok(Err(e)) => return Err(format!("SSE read error: {e}")),
+            };
+            total_bytes = total_bytes.saturating_add(next_chunk.len());
+            if total_bytes > MAX_PROXY_RESPONSE_BYTES {
+                break;
+            }
+            buf.push_str(&String::from_utf8_lossy(&next_chunk));
+            let mut finished = false;
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim_end_matches('\r').to_string();
+                buf.drain(..=nl);
+                if let Some(data) = line.strip_prefix("data:") {
+                    let payload = data.trim();
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                        if val.get("event").and_then(|v| v.as_str()) == Some("job_finished") {
+                            finished = true;
+                        }
+                        events.push(val);
+                    }
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        return Ok(events);
     }
     Err("Authentication failed".to_string())
 }
@@ -2529,14 +2653,70 @@ pub async fn cmd_clipboard_pick_files(app: tauri::AppHandle) -> Result<Vec<Value
     .map_err(|e| format!("task join: {e}"))?
 }
 
+/// Notify the local daemon (best-effort) when Desktop advances its auth epoch so
+/// daemon `account_epoch` stays synchronized on sign-out / account switch (Board C P1 #6).
+pub(crate) fn notify_local_daemon_account_transition_async(reason: &'static str) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let body = json!({ "principal_id": "", "reason": reason });
+        let _ = try_local_daemon_http(
+            reqwest::Method::POST,
+            "/api/local/session/account-epoch/transition",
+            Some(&body),
+        )
+        .await;
+    });
+}
+
+/// Pure decision helper verifying whether a macOS remote clipboard history item
+/// should be marked handled (Board C P2 #13):
+/// - Own local items are marked handled immediately without re-applying;
+/// - Remote items are marked handled ONLY when `fetch_state == "ready"` AND
+///   OS pasteboard application actually succeeded!
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn should_mark_macos_remote_item_handled(
+    transport: &str,
+    fetch_state: &str,
+    apply_succeeded: bool,
+) -> bool {
+    if transport == "local" {
+        return true;
+    }
+    fetch_state == "ready" && apply_succeeded
+}
+
 #[tauri::command]
 pub async fn cmd_clipboard_push(req: Value) -> Result<Value, String> {
+    // Board C P1 #1: enforce caller-captured auth_epoch BEFORE any local daemon or
+    // central push so account switches mid-preparation can NEVER cross boundaries!
+    let expected_auth_epoch = req
+        .get("expected_auth_epoch")
+        .and_then(|v| v.as_u64());
+    let epoch_before = expected_auth_epoch.unwrap_or_else(crate::commands::current_auth_epoch);
+    if !auth_epoch_still_active(epoch_before) {
+        return Err("Account session changed before clipboard push".to_string());
+    }
+
     let kind = req
         .get("kind")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing clipboard kind".to_string())?;
     if !matches!(kind, "text" | "image_png" | "files") {
         return Err("Unsupported clipboard payload kind".to_string());
+    }
+
+    // Build clean daemon vs central payloads (daemon verifies expected_account_epoch;
+    // central receives clean payload fenced by `central_authed_json_for_epoch(epoch_before)`).
+    let mut daemon_req = req.clone();
+    if let Some(obj) = daemon_req.as_object_mut() {
+        obj.remove("expected_auth_epoch");
+    }
+    let mut central_req = daemon_req.clone();
+    if let Some(obj) = central_req.as_object_mut() {
+        obj.remove("expected_account_epoch");
+        obj.remove("expected_principal_id");
     }
 
     if kind == "files" {
@@ -2551,22 +2731,29 @@ pub async fn cmd_clipboard_push(req: Value) -> Result<Value, String> {
         if !has_paths && !has_inline {
             return Err("Missing file_paths or files for files clipboard push".to_string());
         }
+        if !auth_epoch_still_active(epoch_before) {
+            return Err("Account session changed before clipboard push".to_string());
+        }
         if let Some(res) = try_local_daemon_http(
             reqwest::Method::POST,
             "/api/local/clipboard/push",
-            Some(&req),
+            Some(&daemon_req),
         )
         .await
         {
+            if !auth_epoch_still_active(epoch_before) {
+                return Err("Account session changed during clipboard push".to_string());
+            }
             return res;
         }
         if has_paths {
             return Err("Local MeshHarbor daemon is unavailable; cannot broadcast local files".to_string());
         }
-        return central_authed_json(
+        return central_authed_json_for_epoch(
             reqwest::Method::POST,
             "/api/account/clipboard/push",
-            Some(&req),
+            Some(&central_req),
+            Some(epoch_before),
         )
         .await;
     }
@@ -2582,19 +2769,33 @@ pub async fn cmd_clipboard_push(req: Value) -> Result<Value, String> {
     if let Some(mime) = req.get("image_mime").and_then(|v| v.as_str()) {
         broadcast_body["image_mime"] = json!(mime);
     }
+    let mut local_broadcast = broadcast_body.clone();
+    if let Some(exp_ep) = req.get("expected_account_epoch").and_then(|v| v.as_u64()) {
+        local_broadcast["expected_account_epoch"] = json!(exp_ep);
+    }
+    if let Some(exp_pid) = req.get("expected_principal_id").and_then(|v| v.as_str()) {
+        local_broadcast["expected_principal_id"] = json!(exp_pid);
+    }
+    if !auth_epoch_still_active(epoch_before) {
+        return Err("Account session changed before clipboard push".to_string());
+    }
     if let Some(res) = try_local_daemon_http(
         reqwest::Method::POST,
         "/api/local/clipboard/push",
-        Some(&broadcast_body),
+        Some(&local_broadcast),
     )
     .await
     {
+        if !auth_epoch_still_active(epoch_before) {
+            return Err("Account session changed during clipboard push".to_string());
+        }
         return res;
     }
-    central_authed_json(
+    central_authed_json_for_epoch(
         reqwest::Method::POST,
         "/api/account/clipboard/push",
         Some(&broadcast_body),
+        Some(epoch_before),
     )
     .await
 }
@@ -2704,12 +2905,22 @@ pub fn spawn_macos_aqua_clipboard_bridge() {
                     .get("transport")
                     .and_then(|v| v.as_str())
                     .unwrap_or("local");
-                last_applied_remote_id = Some(id.to_string());
-                if fetch_state == "ready" && transport != "local" {
+                // Board C P2 #13: mark handled ONLY AFTER verified readiness and
+                // successful OS pasteboard application so pending/transient failures retry!
+                if transport == "local" {
+                    if should_mark_macos_remote_item_handled(transport, fetch_state, true) {
+                        last_applied_remote_id = Some(id.to_string());
+                    }
+                } else if fetch_state == "ready" {
                     let ep = discover_local_daemon_http_endpoint_inner(false)
                         .await
                         .map(|(e, _)| e);
-                    let _ = apply_daemon_item_to_macos_aqua(ep.as_ref(), id, first).await;
+                    let applied_ok = apply_daemon_item_to_macos_aqua(ep.as_ref(), id, first)
+                        .await
+                        .is_ok();
+                    if should_mark_macos_remote_item_handled(transport, fetch_state, applied_ok) {
+                        last_applied_remote_id = Some(id.to_string());
+                    }
                 }
             }
         }
@@ -2739,37 +2950,40 @@ async fn apply_daemon_item_to_macos_aqua(
                     .collect()
             })
             .unwrap_or_default();
-        if !paths.is_empty() {
-            tokio::task::spawn_blocking(move || macos_aqua_write_files(&paths))
-                .await
-                .map_err(|e| format!("join: {e}"))??;
+        if paths.is_empty() {
+            return Err("clipboard files item has no ready local_paths yet".to_string());
         }
+        tokio::task::spawn_blocking(move || macos_aqua_write_files(&paths))
+            .await
+            .map_err(|e| format!("join: {e}"))??;
         return Ok(());
     }
     let route = format!("/api/local/clipboard/item/{}", item_id.trim());
-    if let Some(Ok(full)) =
-        try_local_daemon_http_on_endpoint(endpoint, reqwest::Method::GET, &route, None).await
-        && let Some(b64) = full.get("content_b64").and_then(|v| v.as_str())
-        && !b64.is_empty()
-    {
-        use base64::Engine as _;
-        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-            let kind_owned = kind.to_string();
-            tokio::task::spawn_blocking(move || match kind_owned.as_str() {
-                "text" => {
-                    if let Ok(s) = String::from_utf8(raw) {
-                        macos_aqua_write_text(&s)
-                    } else {
-                        Ok(())
-                    }
-                }
-                "image_png" => macos_aqua_write_png(&raw),
-                _ => Ok(()),
-            })
-            .await
-            .map_err(|e| format!("join: {e}"))??;
+    let full = try_local_daemon_http_on_endpoint(endpoint, reqwest::Method::GET, &route, None)
+        .await
+        .ok_or_else(|| "local daemon unavailable for clipboard payload fetch".to_string())??;
+    let b64 = full
+        .get("content_b64")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "clipboard item payload not yet available".to_string())?;
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("invalid base64 clipboard payload: {e}"))?;
+    let kind_owned = kind.to_string();
+    tokio::task::spawn_blocking(move || match kind_owned.as_str() {
+        "text" => {
+            let s = String::from_utf8(raw)
+                .map_err(|e| format!("clipboard text payload is not valid UTF-8: {e}"))?;
+            macos_aqua_write_text(&s)
         }
-    }
+        "image_png" => macos_aqua_write_png(&raw),
+        other => Err(format!("unsupported macOS Aqua clipboard kind: {other}")),
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))??;
     Ok(())
 }
 

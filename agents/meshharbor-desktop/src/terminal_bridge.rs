@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use tauri::Emitter as _;
 use uuid::Uuid;
 
-use crate::route_b_bridge::{central_authed_json_for_epoch, validate_oid};
+use crate::route_b_bridge::{
+    central_authed_json_for_epoch, central_authed_sse_events_for_epoch, validate_oid,
+};
 
 /// Tauri event emitted when a long-running task (`>= 60s`) or non-zero exit completes.
 pub const EVENT_TERMINAL_COMPLETION_NOTICE: &str = "meshharbor:terminal-completion-notice";
@@ -225,7 +227,25 @@ pub async fn cmd_ssh_session_inspect(
 }
 
 #[tauri::command]
-pub async fn cmd_ssh_session_open(payload: Value) -> Result<Value, String> {
+pub async fn cmd_ssh_session_open(mut payload: Value) -> Result<Value, String> {
+    if let Some(desktop_ep) = payload.get("desktop_auth_epoch").and_then(|v| v.as_u64()) {
+        if desktop_ep != crate::commands::current_auth_epoch()
+            || crate::commands::is_sign_out_in_progress()
+        {
+            return Err("AccountEpochMismatch during session open".to_string());
+        }
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("desktop_auth_epoch");
+        }
+    }
+    // Synchronize authoritative daemon account_epoch unless caller explicitly passed it.
+    let (daemon_ep, daemon_pid) = crate::terminal_stream::resolve_daemon_account_epoch().await;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.entry("account_epoch").or_insert_with(|| json!(daemon_ep));
+        if !daemon_pid.is_empty() {
+            obj.entry("principal_id").or_insert_with(|| json!(daemon_pid));
+        }
+    }
     crate::route_b_bridge::daemon_local_http_strict(
         reqwest::Method::POST,
         "/api/local/session/open",
@@ -236,7 +256,24 @@ pub async fn cmd_ssh_session_open(payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn cmd_ssh_session_control(payload: Value) -> Result<Value, String> {
+pub async fn cmd_ssh_session_control(mut payload: Value) -> Result<Value, String> {
+    if let Some(desktop_ep) = payload.get("desktop_auth_epoch").and_then(|v| v.as_u64()) {
+        if desktop_ep != crate::commands::current_auth_epoch()
+            || crate::commands::is_sign_out_in_progress()
+        {
+            return Err("AccountEpochMismatch during session control".to_string());
+        }
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("desktop_auth_epoch");
+        }
+    }
+    let (daemon_ep, daemon_pid) = crate::terminal_stream::resolve_daemon_account_epoch().await;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.entry("account_epoch").or_insert_with(|| json!(daemon_ep));
+        if !daemon_pid.is_empty() {
+            obj.entry("principal_id").or_insert_with(|| json!(daemon_pid));
+        }
+    }
     crate::route_b_bridge::daemon_local_http_strict(
         reqwest::Method::POST,
         "/api/local/session/control",
@@ -344,6 +381,36 @@ pub async fn cmd_ssh_recording_manifest(
     .await
 }
 
+/// Fetch real decoded recording replay events (`offset_ms`, `raw_offset`, `kind`,
+/// `data`, `cols`, `rows`) via Control Plane zero-disk proxy or local daemon (Board C P1 #15).
+#[tauri::command]
+pub async fn cmd_ssh_recording_events(
+    tenant_id: String,
+    session_id: String,
+) -> Result<Value, String> {
+    let sid = validate_uuid_str(&session_id, "session_id")?;
+    if !tenant_id.trim().is_empty() {
+        let tid = validate_oid(&tenant_id, "tenant_id")?;
+        if let Ok(val) = central_authed_json_for_epoch(
+            reqwest::Method::GET,
+            &format!("/api/tenant/{tid}/ssh-directory/sessions/{sid}/recording/events"),
+            None,
+            None,
+        )
+        .await
+        {
+            return Ok(val);
+        }
+    }
+    crate::route_b_bridge::daemon_local_http_strict(
+        reqwest::Method::GET,
+        &format!("/api/local/session/recording/{sid}/events"),
+        None,
+        10,
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn cmd_ssh_recording_export(
     tenant_id: String,
@@ -445,6 +512,22 @@ pub async fn cmd_exec_job_get(tenant_id: String, job_id: String) -> Result<Value
     .await
 }
 
+/// Fetch real Phase 4 Fleet Exec output chunks (`OutputChunk.data_b64` / `text` / `stream` / `stream_offset`)
+/// from the job's SSE output channel `/api/tenant/{tid}/exec/jobs/{jid}/stream` (Board C P1 #10).
+#[tauri::command]
+pub async fn cmd_exec_job_output(tenant_id: String, job_id: String) -> Result<Value, String> {
+    let tid = validate_oid(&tenant_id, "tenant_id")?;
+    let jid = validate_uuid_str(&job_id, "job_id")?;
+    let events = central_authed_sse_events_for_epoch(
+        &format!("/api/tenant/{tid}/exec/jobs/{jid}/stream"),
+        None,
+        std::time::Duration::from_secs(6),
+        std::time::Duration::from_millis(350),
+    )
+    .await?;
+    Ok(json!({ "job_id": jid, "events": events }))
+}
+
 #[tauri::command]
 pub async fn cmd_exec_job_cancel(
     tenant_id: String,
@@ -504,6 +587,8 @@ pub async fn cmd_exec_snippet_create(tenant_id: String, payload: Value) -> Resul
     .await
 }
 
+pub(crate) const SNIPPET_UPDATE_HTTP_METHOD: reqwest::Method = reqwest::Method::PUT;
+
 #[tauri::command]
 pub async fn cmd_exec_snippet_update(
     tenant_id: String,
@@ -513,7 +598,7 @@ pub async fn cmd_exec_snippet_update(
     let tid = validate_oid(&tenant_id, "tenant_id")?;
     let sid = validate_uuid_str(&snippet_id, "snippet_id")?;
     central_authed_json_for_epoch(
-        reqwest::Method::PATCH,
+        SNIPPET_UPDATE_HTTP_METHOD,
         &format!("/api/tenant/{tid}/exec/snippets/{sid}"),
         Some(&payload),
         None,
@@ -621,5 +706,51 @@ mod tests {
             sanitize_notification_text("Build\x1b[31mDone\r\nOK", 64),
             "Build[31mDoneOK"
         );
+    }
+
+    #[test]
+    fn snippet_update_uses_put_matching_server_contract() {
+        assert_eq!(SNIPPET_UPDATE_HTTP_METHOD, reqwest::Method::PUT);
+    }
+
+    #[test]
+    fn query_strings_are_preserved_separately_from_url_path() {
+        let mut u1 = reqwest::Url::parse("https://api.example.com/mesh").unwrap();
+        crate::route_b_bridge::apply_route_to_trusted_url(
+            &mut u1,
+            "/api/tenant/0123456789abcdef01234567/ssh-directory/sessions?include_exited=true&tag=gpu%20prod",
+        )
+        .unwrap();
+        assert_eq!(
+            u1.path(),
+            "/mesh/api/tenant/0123456789abcdef01234567/ssh-directory/sessions"
+        );
+        assert_eq!(u1.query(), Some("include_exited=true&tag=gpu%20prod"));
+        assert!(!u1.as_str().contains("%3F"));
+
+        let mut u2 = reqwest::Url::parse("https://api.example.com").unwrap();
+        crate::route_b_bridge::apply_route_to_trusted_url(
+            &mut u2,
+            "/api/tenant/0123456789abcdef01234567/exec/jobs?limit=50",
+        )
+        .unwrap();
+        assert_eq!(u2.path(), "/api/tenant/0123456789abcdef01234567/exec/jobs");
+        assert_eq!(u2.query(), Some("limit=50"));
+    }
+
+    #[test]
+    fn macos_remote_clipboard_marks_handled_only_after_ready_and_successful_write() {
+        assert!(crate::route_b_bridge::should_mark_macos_remote_item_handled(
+            "local", "pending", false
+        ));
+        assert!(!crate::route_b_bridge::should_mark_macos_remote_item_handled(
+            "p2p", "pending", true
+        ));
+        assert!(!crate::route_b_bridge::should_mark_macos_remote_item_handled(
+            "p2p", "ready", false
+        ));
+        assert!(crate::route_b_bridge::should_mark_macos_remote_item_handled(
+            "p2p", "ready", true
+        ));
     }
 }

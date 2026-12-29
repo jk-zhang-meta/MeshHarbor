@@ -41,6 +41,14 @@ pub struct FleetHostRunView {
     pub stdout: String,
     #[serde(default)]
     pub stderr: String,
+    /// Exact raw stdout bytes reconstructed from Phase 4 `OutputChunk.data_b64`
+    /// with monotonic offsets (Board C P1 #17).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stdout_bytes: Vec<u8>,
+    /// Exact raw stderr bytes reconstructed from Phase 4 `OutputChunk.data_b64`
+    /// with monotonic offsets (Board C P1 #17).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stderr_bytes: Vec<u8>,
 }
 
 impl FleetHostRunView {
@@ -260,16 +268,21 @@ pub fn render_summary_footer(
 }
 
 /// Pure single-host piped output helper: writes raw stdout and stderr cleanly
-/// without Buildx chrome, banners, or ANSI codes.
+/// without Buildx chrome, banners, or ANSI codes, preserving exact binary bytes
+/// from Phase 4 `OutputChunk.data_b64` (Board C P1 #17).
 pub fn write_clean_single_host_output(
     run: &FleetHostRunView,
     stdout_out: &mut dyn std::io::Write,
     stderr_out: &mut dyn std::io::Write,
 ) -> std::io::Result<()> {
-    if !run.stdout.is_empty() {
+    if !run.stdout_bytes.is_empty() {
+        stdout_out.write_all(&run.stdout_bytes)?;
+    } else if !run.stdout.is_empty() {
         stdout_out.write_all(run.stdout.as_bytes())?;
     }
-    if !run.stderr.is_empty() {
+    if !run.stderr_bytes.is_empty() {
+        stderr_out.write_all(&run.stderr_bytes)?;
+    } else if !run.stderr.is_empty() {
         stderr_out.write_all(run.stderr.as_bytes())?;
     }
     Ok(())
@@ -304,6 +317,8 @@ mod tests {
                     summary_line: "restarted".into(),
                     stdout: "ok\n".into(),
                     stderr: String::new(),
+                    stdout_bytes: Vec::new(),
+                    stderr_bytes: Vec::new(),
                 },
                 FleetHostRunView {
                     agent_id: "a2".into(),
@@ -318,6 +333,8 @@ mod tests {
                     summary_line: "killed".into(),
                     stdout: String::new(),
                     stderr: "process killed\n".into(),
+                    stdout_bytes: Vec::new(),
+                    stderr_bytes: Vec::new(),
                 },
                 FleetHostRunView {
                     agent_id: "a3".into(),
@@ -332,6 +349,8 @@ mod tests {
                     summary_line: "offline".into(),
                     stdout: String::new(),
                     stderr: String::new(),
+                    stdout_bytes: Vec::new(),
+                    stderr_bytes: Vec::new(),
                 },
             ],
         };
@@ -364,11 +383,13 @@ mod tests {
             summary_line: String::new(),
             stdout: "{\"ok\":true}\n".into(),
             stderr: "warn\n".into(),
+            stdout_bytes: b"raw\x00\xffbin\n".to_vec(),
+            stderr_bytes: b"err\xfe\n".to_vec(),
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
         write_clean_single_host_output(&run, &mut out, &mut err).unwrap();
-        assert_eq!(out, b"{\"ok\":true}\n");
-        assert_eq!(err, b"warn\n");
+        assert_eq!(out, b"raw\x00\xffbin\n");
+        assert_eq!(err, b"err\xfe\n");
     }
 }

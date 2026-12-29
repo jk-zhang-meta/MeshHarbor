@@ -1248,6 +1248,9 @@ export interface ClipboardPushRequest {
   file_paths?: string[]
   files?: ClipboardFileDescriptor[]
   inline_files_b64?: string[]
+  expected_auth_epoch?: number
+  expected_account_epoch?: number
+  expected_principal_id?: string | null
 }
 
 export interface ClipboardApplyOptions {
@@ -1796,7 +1799,10 @@ export interface LaunchNativeHandoffResult {
 export interface ReplayChunkEvent {
   offset_ms: number
   raw_offset: number
+  kind?: 'output' | 'keyframe' | 'resize' | 'compaction_gap' | 'keyframe_omitted' | 'command_marker'
   data: string
+  cols?: number
+  rows?: number
   block_id?: string
   gap_dropped_bytes?: number
 }
@@ -1805,6 +1811,29 @@ export interface ReplaySessionBundle {
   session: SshSessionSummary
   manifest: RecordingManifest
   events: ReplayChunkEvent[]
+  replaced_non_utf8_bytes?: number
+  truncated?: boolean
+  source?: string
+  unavailable_reason?: string | null
+}
+
+export interface TerminalWireAuthContext {
+  desktop_auth_epoch: number
+  daemon_account_epoch: number
+  daemon_principal_id: string | null
+}
+
+export interface ExecJobSseOutputEvent {
+  event: string
+  attempt_id?: string
+  agent_id?: string
+  stream?: 'stdout' | 'stderr'
+  stream_offset?: number
+  data_b64?: string
+  text?: string
+  ts_ms?: number
+  status?: string
+  exit_code?: number | null
 }
 
 export interface RecordingExportResult {

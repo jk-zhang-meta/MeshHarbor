@@ -307,6 +307,7 @@ import {
   type ClipboardHistoryResponse,
 } from '@/platform'
 import { usePlatformStore } from '@/stores/platform'
+import { useAuthStore } from '@/stores/auth'
 import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 
 const MAX_HISTORY_ITEMS = 20
@@ -333,6 +334,7 @@ interface StagedFileItem {
 
 const { t } = useI18n()
 const platformStore = usePlatformStore()
+const authStore = useAuthStore()
 
 const cachedConfig = isTauriRuntime()
   ? getCachedResource<ClipboardConfig>(KEY_CLIPBOARD_CONFIG)
@@ -618,32 +620,59 @@ function onChangeAutoFetch(e: Event) {
 
 async function pushBroadcast() {
   if (!canPush.value) return
+  // Board C P1 #1: capture initiating account epoch & principal BEFORE any async file
+  // read/hashing, and fence EVERY continuation before submitting!
   const reqEpoch = platformStore.accountEpoch
+  const reqUserId = authStore.user?.id ? String(authStore.user.id) : null
+  const isAccountSame = () =>
+    platformStore.accountEpoch === reqEpoch &&
+    (!reqUserId || String(authStore.user?.id ?? '') === reqUserId)
+
   pushing.value = true
   error.value = ''
   notice.value = ''
   try {
     let res: { ok: boolean; error?: string } | undefined
     if (stagedImage.value) {
+      if (!isAccountSame()) return
       res = await getPlatformAdapter().clipboard.push({
         kind: 'image_png',
         content_b64: stagedImage.value.b64,
         image_mime: stagedImage.value.mime,
+        expected_account_epoch: reqEpoch,
+        expected_principal_id: reqUserId,
       })
     } else if (stagedFiles.value.length > 0) {
-      const nativePaths = stagedFiles.value.filter((f) => f.path).map((f) => f.path!)
-      if (nativePaths.length === stagedFiles.value.length) {
+      const filesSnapshot = [...stagedFiles.value]
+      const nativePaths = filesSnapshot.filter((f) => Boolean(f.path)).map((f) => f.path!)
+      const browserFiles = filesSnapshot.filter((f) => Boolean(f.file) && !f.path)
+      // Board C P2 #12: NEVER silently skip native-path items when mixed with browser files!
+      if (nativePaths.length > 0 && browserFiles.length > 0) {
+        error.value =
+          'Cannot mix native file paths and browser-selected files in a single clipboard push; please clear and push each group separately.'
+        return
+      }
+      if (nativePaths.length === filesSnapshot.length) {
+        if (!isAccountSame()) return
         res = await getPlatformAdapter().clipboard.push({
           kind: 'files',
           file_paths: nativePaths,
+          expected_account_epoch: reqEpoch,
+          expected_principal_id: reqUserId,
         })
       } else {
+        if (browserFiles.length !== filesSnapshot.length) {
+          error.value = 'One or more staged files are missing readable data; please re-select them.'
+          return
+        }
         const descriptors: ClipboardFileDescriptor[] = []
         const inlineB64: string[] = []
-        for (const item of stagedFiles.value) {
+        for (const item of browserFiles) {
           if (!item.file) continue
           const buf = await item.file.arrayBuffer()
+          if (!isAccountSame()) return
           const sha = await sha256Hex(buf)
+          if (!isAccountSame()) return
           descriptors.push({
             name: item.name,
             size_bytes: buf.byteLength,
@@ -652,10 +681,13 @@ async function pushBroadcast() {
           })
           inlineB64.push(bytesToBase64(new Uint8Array(buf)))
         }
+        if (!isAccountSame()) return
         res = await getPlatformAdapter().clipboard.push({
           kind: 'files',
           files: descriptors,
           inline_files_b64: inlineB64,
+          expected_account_epoch: reqEpoch,
+          expected_principal_id: reqUserId,
         })
       }
     } else {
@@ -665,12 +697,15 @@ async function pushBroadcast() {
         error.value = t('mh.clipboard.tooLarge')
         return
       }
+      if (!isAccountSame()) return
       res = await getPlatformAdapter().clipboard.push({
         kind: 'text',
         content_b64: encodeUtf8Base64(raw),
+        expected_account_epoch: reqEpoch,
+        expected_principal_id: reqUserId,
       })
     }
-    if (platformStore.accountEpoch !== reqEpoch) return
+    if (!isAccountSame()) return
     if (!res || res.ok !== true) {
       error.value = res?.error || t('mh.clipboard.pushFailed')
       return
@@ -681,10 +716,10 @@ async function pushBroadcast() {
     notice.value = t('mh.clipboard.pushedAll')
     await loadHistory()
   } catch (e) {
-    if (platformStore.accountEpoch !== reqEpoch) return
+    if (!isAccountSame()) return
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
-    if (platformStore.accountEpoch === reqEpoch) {
+    if (isAccountSame()) {
       pushing.value = false
     }
   }

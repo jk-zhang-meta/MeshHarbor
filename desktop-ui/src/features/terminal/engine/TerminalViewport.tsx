@@ -424,25 +424,36 @@ export function TerminalViewport({
         </div>
       )}
 
-      {/* Reconnecting skeleton shimmer bar */}
-      {pane.reconnecting && (
+      {/* Reconnecting or disconnected bar with genuine epoch-fenced reconnect (Board C P2 #3) */}
+      {(pane.reconnecting || !pane.connected) && (
         <div
           data-testid="pane-reconnecting-skeleton"
           className="flex items-center justify-between border-b border-sky-400/20 bg-sky-950/60 px-3 py-1.5 text-[11.5px] text-sky-200"
         >
           <span className="flex items-center gap-2">
-            <RefreshCw className="h-3.5 w-3.5 mh-spin" aria-hidden="true" />
-            {tr(
-              '传输链路已断开，正在通过 PrepareReconnect/CommitReconnect 恢复写入租约…',
-              'Carrier interrupted — restoring writer lease via PrepareReconnect/CommitReconnect…',
-            )}
+            <RefreshCw className={cn('h-3.5 w-3.5', pane.reconnecting && 'mh-spin')} aria-hidden="true" />
+            {pane.reconnecting
+              ? tr(
+                  '传输链路已断开，正在通过 PrepareReconnect/CommitReconnect 恢复写入租约…',
+                  'Carrier interrupted — restoring writer lease via PrepareReconnect/CommitReconnect…',
+                )
+              : pane.lastError ||
+                tr(
+                  '终端流已断开，点击重新连接以在当前会话纪元下建立新流。',
+                  'Terminal stream disconnected — click Reconnect to open a fresh stream in the current account epoch.',
+                )}
           </span>
           <button
             type="button"
-            onClick={() => terminalStreamManager.setReconnecting(session.session_id, false)}
+            data-testid="btn-pane-reconnect"
+            onClick={() =>
+              void terminalStreamManager
+                .reconnectSession(session, { role: pane.role })
+                .catch(() => {})
+            }
             className="rounded bg-sky-500/25 px-2 py-0.5 text-[11px] font-medium hover:bg-sky-500/40"
           >
-            {tr('恢复视图', 'Resume')}
+            {tr('重新连接', 'Reconnect')}
           </button>
         </div>
       )}

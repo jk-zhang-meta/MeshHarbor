@@ -677,6 +677,80 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 }
                 None
             }
+            ClientMsg::SshRecordingEventsResponse {
+                request_id,
+                ok,
+                events,
+                content_text,
+                content_b64,
+                cols,
+                rows,
+                duration_ms,
+                replaced_non_utf8_bytes,
+                compaction_gaps,
+                truncated,
+                error,
+            } => {
+                let delivered = state.fleet.rc_hub.deliver_ssh_recording_events_response(
+                    ctx.agent_id,
+                    &request_id,
+                    meshharbor_mod_fleet::hub::SshRecordingEventsReply {
+                        ok,
+                        events,
+                        content_text,
+                        content_b64,
+                        cols,
+                        rows,
+                        duration_ms,
+                        replaced_non_utf8_bytes,
+                        compaction_gaps,
+                        truncated,
+                        error,
+                    },
+                );
+                if !delivered {
+                    debug!(
+                        agent_id = %ctx.agent_id,
+                        %request_id,
+                        "ssh: recording events response arrived with no awaiting caller or agent mismatch"
+                    );
+                }
+                None
+            }
+            ClientMsg::SshSessionControlResponse {
+                request_id,
+                ok,
+                status,
+                role,
+                writer_gen,
+                binding_gen,
+                binding_id,
+                message,
+                conflict,
+            } => {
+                let delivered = state.fleet.rc_hub.deliver_ssh_session_control_response(
+                    ctx.agent_id,
+                    &request_id,
+                    meshharbor_mod_fleet::hub::SshSessionControlReply {
+                        ok,
+                        status,
+                        role,
+                        writer_gen,
+                        binding_gen,
+                        binding_id,
+                        message,
+                        conflict,
+                    },
+                );
+                if !delivered {
+                    debug!(
+                        agent_id = %ctx.agent_id,
+                        %request_id,
+                        "ssh: session control response arrived with no awaiting caller or agent mismatch"
+                    );
+                }
+                None
+            }
             ClientMsg::VpnUsageReport {
                 node_id,
                 period_ms,

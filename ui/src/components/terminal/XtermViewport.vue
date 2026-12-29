@@ -13,7 +13,15 @@
             :color="pane.role === 'writer' ? 'primary' : 'default'"
             variant="flat"
           >
-            {{ pane.role === 'writer' ? `${t('mh.terminal.writer')} · gen ${session.writer_gen}` : t('mh.terminal.watcher') }}
+            {{ pane.role === 'writer' ? `${t('mh.terminal.writer')} · gen ${pane.writerGen}` : t('mh.terminal.watcher') }}
+          </v-chip>
+          <v-chip
+            size="x-small"
+            :color="connectionChipColor"
+            variant="tonal"
+            data-testid="web-pane-connection-state"
+          >
+            {{ connectionChipLabel }}
           </v-chip>
           <v-chip
             v-if="session.recording_state === 'active' || session.recording_state === 'compacted'"
@@ -104,13 +112,24 @@
         <v-btn size="x-small" variant="text" color="white" icon="mdi-chevron-down" @click="runSearch('next')" />
       </div>
 
+      <div
+        v-if="pane.connectionState === 'failed' || (pane.connectionState === 'disconnected' && pane.lastError)"
+        class="mh-xterm-error font-mono"
+        data-testid="web-pane-error-bar"
+      >
+        <span>{{ pane.lastError || 'Terminal stream disconnected' }}</span>
+        <v-btn size="x-small" variant="tonal" color="info" @click="$emit('reconnect')">
+          Reconnect
+        </v-btn>
+      </div>
+
       <div ref="hostRef" class="mh-xterm-canvas" data-testid="web-xterm-host" />
 
       <div class="mh-xterm-footer font-mono">
         <span>
-          sched={{ session.latency.local_sched_ms ?? '—' }}ms ·
-          rtt={{ session.latency.transport_rtt_ms ?? '—' }}ms ·
-          pty={{ session.latency.pty_commit_ms ?? '—' }}ms
+          sched={{ session.latency?.local_sched_ms ?? '—' }}ms ·
+          rtt={{ session.latency?.transport_rtt_ms ?? '—' }}ms ·
+          pty={{ session.latency?.pty_commit_ms ?? '—' }}ms
         </span>
         <span>acked={{ pane.ackedBytes }} B · gen={{ pane.outputGeneration }}</span>
       </div>
@@ -119,7 +138,7 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { WebTerminalSession } from '@/api/terminal'
 import { webTerminalStreamManager, type WebPaneState } from './terminalStreamManager'
@@ -136,12 +155,27 @@ defineEmits<{
   (e: 'close-split'): void
   (e: 'open-inspector'): void
   (e: 'request-kill'): void
+  (e: 'reconnect'): void
 }>()
 
 const { t } = useI18n()
 const hostRef = ref<HTMLElement | null>(null)
 const searchOpen = ref(false)
 const searchQuery = ref('')
+
+const connectionChipColor = computed(() => {
+  if (props.pane.connectionState === 'ready') return 'success'
+  if (props.pane.connectionState === 'connecting') return 'info'
+  if (props.pane.connectionState === 'failed') return 'error'
+  return 'warning'
+})
+
+const connectionChipLabel = computed(() => {
+  if (props.pane.connectionState === 'ready') return 'ready'
+  if (props.pane.connectionState === 'connecting') return 'connecting'
+  if (props.pane.connectionState === 'failed') return 'failed'
+  return 'disconnected'
+})
 
 let detachFn: (() => void) | null = null
 let resizeObserver: ResizeObserver | null = null
@@ -205,6 +239,17 @@ onBeforeUnmount(() => {
   padding: 6px 12px;
   background: #1c1e26;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.mh-xterm-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 11.5px;
+  color: #fecaca;
+  background: rgba(127, 29, 29, 0.45);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.25);
 }
 .mh-xterm-canvas {
   flex: 1;

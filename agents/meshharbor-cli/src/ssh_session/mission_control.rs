@@ -386,33 +386,29 @@ fn render_list_pane(
     }
 
     let bp = Breakpoint::from_cols(pane_cols);
-    let mut rows_out = Vec::new();
+    let mut all_rows: Vec<String> = Vec::new();
+    let mut selected_row_range: Option<(usize, usize)> = None;
     let mut last_group: Option<String> = None;
 
     for (idx, s) in vis.iter().enumerate() {
-        if rows_out.len() >= max_rows {
-            break;
-        }
         let grp_key = match group_mode {
             GroupMode::Device => s.device.clone(),
             GroupMode::State => s.state_pill(),
             GroupMode::Recent => "Recent Activity".to_string(),
         };
+        let mut group_header_row: Option<usize> = None;
         if last_group.as_deref() != Some(grp_key.as_str()) {
-            if !rows_out.is_empty() && rows_out.len() + 2 <= max_rows {
-                rows_out.push(String::new());
+            if !all_rows.is_empty() {
+                all_rows.push(String::new());
             }
-            if rows_out.len() < max_rows {
-                rows_out.push(theme.secondary(&truncate_end(&grp_key, w, cjk_mode)));
-            }
+            group_header_row = Some(all_rows.len());
+            all_rows.push(theme.secondary(&truncate_end(&grp_key, w, cjk_mode)));
             last_group = Some(grp_key);
         }
 
         let is_selected = idx == selected_idx;
+        let row_start = all_rows.len();
         if bp == Breakpoint::Card {
-            if rows_out.len() + 2 > max_rows {
-                break;
-            }
             let card = CardItem {
                 status: s.status_glyph(),
                 title: s.display_label(),
@@ -426,12 +422,9 @@ fn render_list_pane(
                 selected: is_selected,
             };
             let [l1, l2] = render_inset_card(&card, pane_cols, theme, cjk_mode);
-            rows_out.push(l1);
-            rows_out.push(l2);
+            all_rows.push(l1);
+            all_rows.push(l2);
         } else {
-            if rows_out.len() >= max_rows {
-                break;
-            }
             let marker = if is_selected { "▎" } else { " " };
             let name_col = pad_right(&s.display_label(), 16, cjk_mode);
             let state_col = pad_right(&s.state_pill(), 14, cjk_mode);
@@ -444,14 +437,35 @@ fn render_list_pane(
             );
             let fitted = truncate_end(&plain, w, cjk_mode);
             if is_selected {
-                rows_out.push(theme.selected_line(&pad_right(&fitted, w, cjk_mode)));
+                all_rows.push(theme.selected_line(&pad_right(&fitted, w, cjk_mode)));
             } else {
-                rows_out.push(fitted);
+                all_rows.push(fitted);
             }
+        }
+        if is_selected {
+            let start = group_header_row.unwrap_or(row_start);
+            selected_row_range = Some((start, all_rows.len()));
         }
     }
 
-    rows_out
+    // Board C P2 #10: maintain a sliding viewport window guaranteed to contain
+    // `selected_row` so advancing past the first screen never hides the active selection!
+    if all_rows.len() <= max_rows {
+        return all_rows;
+    }
+    let window_start = match selected_row_range {
+        Some((sel_start, sel_end)) => {
+            if sel_end <= max_rows {
+                0
+            } else {
+                let desired_end = sel_end.min(all_rows.len());
+                desired_end.saturating_sub(max_rows).min(sel_start)
+            }
+        }
+        None => 0,
+    };
+    let window_end = (window_start + max_rows).min(all_rows.len());
+    all_rows[window_start..window_end].to_vec()
 }
 
 fn render_preview_pane(
@@ -733,5 +747,29 @@ mod tests {
         let json_out = render_non_tty_hint(&sessions, true).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
         assert_eq!(parsed["sessions"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sliding_viewport_keeps_selected_row_visible_beyond_first_screen() {
+        let mut many = Vec::new();
+        for idx in 0..20usize {
+            let mut s = sample_sessions()[0].clone();
+            s.session_id = format!("00000000-0000-0000-0000-{idx:012}");
+            s.short_id = format!("sess{idx:04}");
+            s.name = Some(format!("worker-item-{idx:02}"));
+            many.push(s);
+        }
+        let mut st = MissionControlState::new(many, None, 260_000);
+        // Advance selection to the very last row (index 19), well past 10-row viewport.
+        for _ in 0..19 {
+            st.move_down();
+        }
+        assert_eq!(st.selected_index, 19);
+        let frame =
+            render_mission_control_frame(&st, 100, 14, &Theme::plain(), CjkWidthMode::Narrow);
+        assert!(
+            frame.contains("worker-item-19"),
+            "sliding viewport must keep selected row 19 visible:\n{frame}"
+        );
     }
 }

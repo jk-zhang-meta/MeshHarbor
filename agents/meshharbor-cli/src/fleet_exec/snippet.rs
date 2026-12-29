@@ -216,6 +216,7 @@ pub async fn run(args: SnippetArgs) -> Result<i32> {
                 timeout_secs: timeout,
                 fail_fast,
                 stream,
+                detach: false,
                 failed_only,
                 cjk_width,
                 json,
