@@ -72,6 +72,17 @@ describe('locationResolver — all 5 S7 precision tiers, P1 gazetteer adapter, z
     const sh = resolveV2Location(makeNode('cn-1', { countryCode: 'CN', city: '上海市' }))
     expect(sh.precision).toBe('city')
     expect(sh.placeZh).toBe('上海')
+
+    // Nuremberg / NUE built-in city aliases resolve cleanly to DE [11.08, 49.45]
+    for (const city of ['Nuremberg', 'Nuernberg', 'Nürnberg', 'NUE', '纽伦堡']) {
+      const nue = resolveV2Location(makeNode(`de-${city}`, { countryCode: 'DE', city }))
+      expect(nue.precision).toBe('city')
+      expect(nue.countryCode).toBe('DE')
+      expect(nue.lon).toBeCloseTo(11.08, 2)
+      expect(nue.lat).toBeCloseTo(49.45, 2)
+      expect(nue.placeEn).toBe('Nuremberg')
+      expect(nue.placeZh).toBe('纽伦堡')
+    }
   })
 
   it('Tier 3 (region): resolves province/state centroid from gazetteer or built-in table', () => {

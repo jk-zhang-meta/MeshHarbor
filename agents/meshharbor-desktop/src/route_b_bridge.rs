@@ -29,7 +29,9 @@ use serde_json::{Value, json};
 const MAX_PROXY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_QUICKDROP_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_INLINE_QUICKDROP_STAGING_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CLIPBOARD_BYTES: usize = 5 * 1024 * 1024;
+const MAX_CLIPBOARD_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CLIPBOARD_AUTO_FETCH_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_CLIPBOARD_AUTO_FETCH_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_CLIPBOARD_HISTORY: usize = 20;
 const QUICKDROP_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const QUICKDROP_POLL_MAX_DURATION: Duration = Duration::from_secs(10 * 60);
@@ -2327,14 +2329,29 @@ pub async fn cmd_quick_drop_pick_file(app: tauri::AppHandle) -> Result<Option<Va
     .map_err(|e| format!("task join: {e}"))?
 }
 
-// ─── 1.5 Universal Encrypted Clipboard Sync (M15 — Single Master Toggle) ───
+// ─── 1.5 Universal Encrypted Clipboard Sync (MeshHarbor 9.1.0 Apple-Style) ──
+
+const fn default_clipboard_auto_fetch_bytes() -> u64 {
+    DEFAULT_CLIPBOARD_AUTO_FETCH_BYTES
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClipboardConfig {
     pub enabled: bool,
+    #[serde(default = "default_clipboard_max_bytes")]
     pub max_bytes: usize,
+    #[serde(default = "default_clipboard_auto_fetch_bytes")]
+    pub auto_fetch_max_bytes: u64,
+    /// Kept for backward-compatible config parsing; defaults to `false`.
+    #[serde(default)]
     pub ignore_concealed: bool,
+    /// Kept for backward-compatible config parsing; defaults to `[]`.
+    #[serde(default)]
     pub excluded_apps: Vec<String>,
+}
+
+const fn default_clipboard_max_bytes() -> usize {
+    MAX_CLIPBOARD_BYTES
 }
 
 impl Default for ClipboardConfig {
@@ -2342,13 +2359,9 @@ impl Default for ClipboardConfig {
         Self {
             enabled: true,
             max_bytes: MAX_CLIPBOARD_BYTES,
-            ignore_concealed: true,
-            excluded_apps: vec![
-                "1Password".into(),
-                "Bitwarden".into(),
-                "KeePassXC".into(),
-                "Keychain Access".into(),
-            ],
+            auto_fetch_max_bytes: DEFAULT_CLIPBOARD_AUTO_FETCH_BYTES,
+            ignore_concealed: false,
+            excluded_apps: Vec::new(),
         }
     }
 }
@@ -2363,6 +2376,20 @@ pub struct ClipboardHistoryItem {
     pub size_bytes: usize,
     pub sha256: String,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_source: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_paths: Vec<String>,
 }
 
 pub fn push_clipboard_ring_item(item: ClipboardHistoryItem) {
@@ -2398,6 +2425,7 @@ pub async fn cmd_clipboard_config_set(
     mut config: ClipboardConfig,
 ) -> Result<ClipboardConfig, String> {
     config.max_bytes = config.max_bytes.clamp(1024, MAX_CLIPBOARD_BYTES);
+    config.auto_fetch_max_bytes = config.auto_fetch_max_bytes.min(MAX_CLIPBOARD_AUTO_FETCH_BYTES);
     config.excluded_apps.retain(|s| !s.trim().is_empty());
     let val = serde_json::to_value(&config).map_err(|e| e.to_string())?;
     if let Some(res) = try_local_daemon_http(
@@ -2442,23 +2470,108 @@ pub async fn cmd_clipboard_history() -> Result<Value, String> {
     Ok(json!({ "items": items }))
 }
 
+/// Native multi-file picker for Universal Clipboard (zero symlink/path annoyance!).
+#[tauri::command]
+pub async fn cmd_clipboard_pick_files(app: tauri::AppHandle) -> Result<Vec<Value>, String> {
+    use tauri_plugin_dialog::DialogExt as _;
+    tokio::task::spawn_blocking(move || {
+        let dialog_lease =
+            crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::NativeDialog);
+        let mut dialog = app.dialog().file();
+        if let Some(window) =
+            crate::window_mgr::live_main_window_for_dialog(&app, &dialog_lease)
+        {
+            dialog = dialog.set_parent(&window);
+        }
+        let Some(picked) = dialog.blocking_pick_files() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(picked.len());
+        let mut total: u64 = 0;
+        for file_path in picked.into_iter().take(256) {
+            let Ok(path_buf) = file_path.into_path() else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&path_buf) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            total = total.saturating_add(meta.len());
+            if total > MAX_QUICKDROP_BYTES {
+                return Err("Selected files exceed 512 MiB Universal Clipboard limit".to_string());
+            }
+            let name = path_buf
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string();
+            out.push(json!({
+                "path": path_buf.display().to_string(),
+                "name": name,
+                "size": meta.len(),
+            }));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("task join: {e}"))?
+}
+
 #[tauri::command]
 pub async fn cmd_clipboard_push(req: Value) -> Result<Value, String> {
     let kind = req
         .get("kind")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing clipboard kind".to_string())?;
-    if !matches!(kind, "text" | "image_png") {
+    if !matches!(kind, "text" | "image_png" | "files") {
         return Err("Unsupported clipboard payload kind".to_string());
     }
+
+    if kind == "files" {
+        let has_paths = req
+            .get("file_paths")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        let has_inline = req
+            .get("files")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if !has_paths && !has_inline {
+            return Err("Missing file_paths or files for files clipboard push".to_string());
+        }
+        if let Some(res) = try_local_daemon_http(
+            reqwest::Method::POST,
+            "/api/local/clipboard/push",
+            Some(&req),
+        )
+        .await
+        {
+            return res;
+        }
+        if has_paths {
+            return Err("Local MeshHarbor daemon is unavailable; cannot broadcast local files".to_string());
+        }
+        return central_authed_json(
+            reqwest::Method::POST,
+            "/api/account/clipboard/push",
+            Some(&req),
+        )
+        .await;
+    }
+
     let content_b64 = req
         .get("content_b64")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing clipboard content_b64".to_string())?;
-    if content_b64.len() > (MAX_CLIPBOARD_BYTES * 4) / 3 + 16 {
-        return Err("Clipboard payload exceeds 5 MiB limit".to_string());
+    if content_b64.len() > (MAX_CLIPBOARD_BYTES * 4) / 3 + 32 {
+        return Err("Clipboard payload exceeds 20 MiB limit".to_string());
     }
-    let broadcast_body = json!({ "kind": kind, "content_b64": content_b64 });
+    let mut broadcast_body = json!({ "kind": kind, "content_b64": content_b64 });
+    if let Some(mime) = req.get("image_mime").and_then(|v| v.as_str()) {
+        broadcast_body["image_mime"] = json!(mime);
+    }
     if let Some(res) = try_local_daemon_http(
         reqwest::Method::POST,
         "/api/local/clipboard/push",
@@ -2479,12 +2592,16 @@ pub async fn cmd_clipboard_push(req: Value) -> Result<Value, String> {
 async fn clipboard_apply_with_endpoint(
     endpoint: Option<&LocalDaemonHttpEndpoint>,
     item_id: String,
+    save_to_downloads: bool,
 ) -> Result<Value, String> {
     let cid = item_id.trim();
     if cid.is_empty() {
         return Err("Missing clipboard item_id".to_string());
     }
-    let body = json!({ "item_id": cid });
+    let body = json!({
+        "item_id": cid,
+        "save_to_downloads": save_to_downloads,
+    });
     if let Some(res) = try_local_daemon_http_on_endpoint(
         endpoint,
         reqwest::Method::POST,
@@ -2493,18 +2610,476 @@ async fn clipboard_apply_with_endpoint(
     )
     .await
     {
-        return res;
+        let val = res?;
+        #[cfg(target_os = "macos")]
+        if val
+            .get("deferred_to_desktop_bridge")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            let _ = apply_daemon_item_to_macos_aqua(endpoint, cid, &val).await;
+        }
+        return Ok(val);
     }
     Err("Local MeshHarbor daemon is unavailable; cannot apply clipboard item".to_string())
 }
 
 #[tauri::command]
-pub async fn cmd_clipboard_apply(item_id: String) -> Result<Value, String> {
+pub async fn cmd_clipboard_apply(
+    item_id: String,
+    save_to_downloads: Option<bool>,
+) -> Result<Value, String> {
+    let save = save_to_downloads.unwrap_or(false);
     run_with_cached_local_endpoint_retry(move |ep| {
         let item_id = item_id.clone();
-        async move { clipboard_apply_with_endpoint(ep.as_ref(), item_id).await }
+        async move { clipboard_apply_with_endpoint(ep.as_ref(), item_id, save).await }
     })
     .await
+}
+
+/// macOS User-Session Aqua Pasteboard Bridge:
+/// When `meshharbord` runs as a root LaunchDaemon outside the Aqua GUI session,
+/// `meshharbor-desktop` runs inside Aqua and bridges Finder `Cmd+C`/`Cmd+V`
+/// (`public.file-url` + images + UTF-8 text) directly with `/api/local/clipboard/*`.
+#[cfg(target_os = "macos")]
+pub fn spawn_macos_aqua_clipboard_bridge() {
+    tauri::async_runtime::spawn(async move {
+        let mut last_change_count = macos_aqua_pasteboard_change_count().unwrap_or(-1);
+        let mut last_applied_remote_id: Option<String> = None;
+        let mut interval = tokio::time::interval(Duration::from_millis(800));
+        loop {
+            interval.tick().await;
+            if crate::commands::is_sign_out_in_progress() {
+                continue;
+            }
+            // 1. Outbound: check Aqua NSPasteboard changeCount (single cheap integer read).
+            if let Some(cc) = macos_aqua_pasteboard_change_count()
+                && cc != last_change_count
+            {
+                last_change_count = cc;
+                let written_by_us = MACOS_AQUA_LAST_WRITTEN_CC
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if cc != written_by_us
+                    && let Ok(cfg) = cmd_clipboard_config_get().await
+                    && cfg.enabled
+                    && let Ok(Some(req)) =
+                        tokio::task::spawn_blocking(macos_aqua_read_snapshot).await
+                {
+                    let _ = try_local_daemon_http(
+                        reqwest::Method::POST,
+                        "/api/local/clipboard/push",
+                        Some(&req),
+                    )
+                    .await;
+                }
+            }
+
+            // 2. Inbound: if daemon received a new ready remote item, mirror it onto Aqua
+            // NSPasteboard so `Cmd+V` works immediately in Finder/apps!
+            if let Some(Ok(hist)) =
+                try_local_daemon_http(reqwest::Method::GET, "/api/local/clipboard/history", None)
+                    .await
+                && let Some(first) = hist
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                && let Some(id) = first.get("id").and_then(|v| v.as_str())
+                && last_applied_remote_id.as_deref() != Some(id)
+            {
+                let fetch_state = first
+                    .get("fetch_state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ready");
+                let transport = first
+                    .get("transport")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local");
+                last_applied_remote_id = Some(id.to_string());
+                if fetch_state == "ready" && transport != "local" {
+                    let ep = discover_local_daemon_http_endpoint_inner(false)
+                        .await
+                        .map(|(e, _)| e);
+                    let _ = apply_daemon_item_to_macos_aqua(ep.as_ref(), id, first).await;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_AQUA_LAST_WRITTEN_CC: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(-1);
+
+#[cfg(target_os = "macos")]
+async fn apply_daemon_item_to_macos_aqua(
+    endpoint: Option<&LocalDaemonHttpEndpoint>,
+    item_id: &str,
+    payload: &Value,
+) -> Result<(), String> {
+    let item = payload.get("item").unwrap_or(payload);
+    let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    if kind == "files" {
+        let paths: Vec<String> = payload
+            .get("local_paths")
+            .or_else(|| item.get("local_paths"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !paths.is_empty() {
+            tokio::task::spawn_blocking(move || macos_aqua_write_files(&paths))
+                .await
+                .map_err(|e| format!("join: {e}"))??;
+        }
+        return Ok(());
+    }
+    let route = format!("/api/local/clipboard/item/{}", item_id.trim());
+    if let Some(Ok(full)) =
+        try_local_daemon_http_on_endpoint(endpoint, reqwest::Method::GET, &route, None).await
+        && let Some(b64) = full.get("content_b64").and_then(|v| v.as_str())
+        && !b64.is_empty()
+    {
+        use base64::Engine as _;
+        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+            let kind_owned = kind.to_string();
+            tokio::task::spawn_blocking(move || match kind_owned.as_str() {
+                "text" => {
+                    if let Ok(s) = String::from_utf8(raw) {
+                        macos_aqua_write_text(&s)
+                    } else {
+                        Ok(())
+                    }
+                }
+                "image_png" => macos_aqua_write_png(&raw),
+                _ => Ok(()),
+            })
+            .await
+            .map_err(|e| format!("join: {e}"))??;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_aqua_pasteboard_change_count() -> Option<isize> {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendInt = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let out = if !pb_cls.is_null() {
+            let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            let msg_int: MsgSendInt = std::mem::transmute(objc_msgSend as *const ());
+            let pb = msg0(pb_cls, sel_registerName(c"generalPasteboard".as_ptr()));
+            if !pb.is_null() {
+                Some(msg_int(pb, sel_registerName(c"changeCount".as_ptr())))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        objc_autoreleasePoolPop(pool);
+        out
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_aqua_read_snapshot() -> Option<Value> {
+    use base64::Engine as _;
+    use std::ffi::{CStr, c_char, c_void};
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSend1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+    type MsgSendCount = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
+    type MsgSendIndex = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void;
+    type MsgSendUtf8 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char;
+    type MsgSendBytes = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const u8;
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let nsstr_cls = objc_getClass(c"NSString".as_ptr());
+        let nsurl_cls = objc_getClass(c"NSURL".as_ptr());
+        if pb_cls.is_null() || nsstr_cls.is_null() || nsurl_cls.is_null() {
+            objc_autoreleasePoolPop(pool);
+            return None;
+        }
+        let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+        let msg1: MsgSend1 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_str: MsgSendStr = std::mem::transmute(objc_msgSend as *const ());
+        let msg_count: MsgSendCount = std::mem::transmute(objc_msgSend as *const ());
+        let msg_idx: MsgSendIndex = std::mem::transmute(objc_msgSend as *const ());
+        let msg_utf8: MsgSendUtf8 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_bytes: MsgSendBytes = std::mem::transmute(objc_msgSend as *const ());
+
+        let pb = msg0(pb_cls, sel_registerName(c"generalPasteboard".as_ptr()));
+        if pb.is_null() {
+            objc_autoreleasePoolPop(pool);
+            return None;
+        }
+        let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+        let sel_str_for_type = sel_registerName(c"stringForType:".as_ptr());
+        let sel_data_for_type = sel_registerName(c"dataForType:".as_ptr());
+        let sel_items = sel_registerName(c"pasteboardItems".as_ptr());
+        let sel_count = sel_registerName(c"count".as_ptr());
+        let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+        let sel_url_with_str = sel_registerName(c"URLWithString:".as_ptr());
+        let sel_file_path_url = sel_registerName(c"filePathURL".as_ptr());
+        let sel_path = sel_registerName(c"path".as_ptr());
+        let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
+        let sel_len = sel_registerName(c"length".as_ptr());
+        let sel_bytes = sel_registerName(c"bytes".as_ptr());
+
+        // Priority 1: Finder file URLs (`public.file-url`).
+        let uti_file = msg_str(nsstr_cls, sel_str_utf8, c"public.file-url".as_ptr());
+        let items = msg0(pb, sel_items);
+        let mut file_paths = Vec::new();
+        if !items.is_null() {
+            let n = msg_count(items, sel_count).min(256);
+            for i in 0..n {
+                let it = msg_idx(items, sel_obj_at, i);
+                if it.is_null() {
+                    continue;
+                }
+                let s = msg1(it, sel_str_for_type, uti_file);
+                if s.is_null() {
+                    continue;
+                }
+                let url = msg1(nsurl_cls, sel_url_with_str, s);
+                if url.is_null() {
+                    continue;
+                }
+                let fp = msg0(url, sel_file_path_url);
+                let target = if !fp.is_null() { fp } else { url };
+                let p = msg0(target, sel_path);
+                if !p.is_null() {
+                    let c_ptr = msg_utf8(p, sel_utf8);
+                    if !c_ptr.is_null()
+                        && let Ok(ps) = CStr::from_ptr(c_ptr).to_str()
+                        && std::path::Path::new(ps).is_file()
+                    {
+                        file_paths.push(ps.to_string());
+                    }
+                }
+            }
+        }
+        if !file_paths.is_empty() {
+            objc_autoreleasePoolPop(pool);
+            return Some(json!({ "kind": "files", "file_paths": file_paths }));
+        }
+
+        // Priority 2: PNG image (`public.png`).
+        let uti_png = msg_str(nsstr_cls, sel_str_utf8, c"public.png".as_ptr());
+        let data = msg1(pb, sel_data_for_type, uti_png);
+        if !data.is_null() {
+            let len = msg_count(data, sel_len);
+            let ptr = msg_bytes(data, sel_bytes);
+            if len > 0 && len <= MAX_CLIPBOARD_BYTES && !ptr.is_null() {
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
+                objc_autoreleasePoolPop(pool);
+                return Some(json!({
+                    "kind": "image_png",
+                    "image_mime": "image/png",
+                    "content_b64": b64,
+                }));
+            }
+        }
+
+        // Priority 3: UTF-8 text (`public.utf8-plain-text`).
+        let uti_text = msg_str(nsstr_cls, sel_str_utf8, c"public.utf8-plain-text".as_ptr());
+        let ns_text = msg1(pb, sel_str_for_type, uti_text);
+        if !ns_text.is_null() {
+            let c_ptr = msg_utf8(ns_text, sel_utf8);
+            if !c_ptr.is_null()
+                && let Ok(text) = CStr::from_ptr(c_ptr).to_str()
+                && !text.is_empty()
+                && text.len() <= MAX_CLIPBOARD_BYTES
+            {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+                objc_autoreleasePoolPop(pool);
+                return Some(json!({ "kind": "text", "content_b64": b64 }));
+            }
+        }
+
+        objc_autoreleasePoolPop(pool);
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_aqua_write_files(paths: &[String]) -> Result<(), String> {
+    use std::ffi::{CString, c_char, c_void};
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSend1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+    type MsgSendBool1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool;
+    type MsgSendVoid1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+    type MsgSendInt0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let nsstr_cls = objc_getClass(c"NSString".as_ptr());
+        let nsurl_cls = objc_getClass(c"NSURL".as_ptr());
+        let arr_cls = objc_getClass(c"NSMutableArray".as_ptr());
+        let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+        let msg1: MsgSend1 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_str: MsgSendStr = std::mem::transmute(objc_msgSend as *const ());
+        let msg_bool1: MsgSendBool1 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_void1: MsgSendVoid1 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_int0: MsgSendInt0 = std::mem::transmute(objc_msgSend as *const ());
+        let pb = msg0(pb_cls, sel_registerName(c"generalPasteboard".as_ptr()));
+        let arr = msg0(arr_cls, sel_registerName(c"array".as_ptr()));
+        let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+        let sel_file_url = sel_registerName(c"fileURLWithPath:".as_ptr());
+        let sel_add_obj = sel_registerName(c"addObject:".as_ptr());
+        for p in paths {
+            if let Ok(cs) = CString::new(p.as_bytes()) {
+                let ns = msg_str(nsstr_cls, sel_str_utf8, cs.as_ptr());
+                if !ns.is_null() {
+                    let u = msg1(nsurl_cls, sel_file_url, ns);
+                    if !u.is_null() {
+                        msg_void1(arr, sel_add_obj, u);
+                    }
+                }
+            }
+        }
+        let _ = msg_int0(pb, sel_registerName(c"clearContents".as_ptr()));
+        let ok = msg_bool1(pb, sel_registerName(c"writeObjects:".as_ptr()), arr);
+        let cc = msg_int0(pb, sel_registerName(c"changeCount".as_ptr()));
+        MACOS_AQUA_LAST_WRITTEN_CC.store(cc, std::sync::atomic::Ordering::Release);
+        objc_autoreleasePoolPop(pool);
+        if ok { Ok(()) } else { Err("NSPasteboard writeObjects failed".into()) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_aqua_write_text(text: &str) -> Result<(), String> {
+    use std::ffi::{CString, c_char, c_void};
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+    type MsgSendBool2 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> bool;
+    type MsgSendInt0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+    let cs = CString::new(text.as_bytes()).map_err(|_| "text contains NUL".to_string())?;
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let nsstr_cls = objc_getClass(c"NSString".as_ptr());
+        let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_str: MsgSendStr = std::mem::transmute(objc_msgSend as *const ());
+        let msg_bool2: MsgSendBool2 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_int0: MsgSendInt0 = std::mem::transmute(objc_msgSend as *const ());
+        let pb = msg0(pb_cls, sel_registerName(c"generalPasteboard".as_ptr()));
+        let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+        let ns_val = msg_str(nsstr_cls, sel_str_utf8, cs.as_ptr());
+        let ns_type = msg_str(nsstr_cls, sel_str_utf8, c"public.utf8-plain-text".as_ptr());
+        let _ = msg_int0(pb, sel_registerName(c"clearContents".as_ptr()));
+        let ok = msg_bool2(pb, sel_registerName(c"setString:forType:".as_ptr()), ns_val, ns_type);
+        let cc = msg_int0(pb, sel_registerName(c"changeCount".as_ptr()));
+        MACOS_AQUA_LAST_WRITTEN_CC.store(cc, std::sync::atomic::Ordering::Release);
+        objc_autoreleasePoolPop(pool);
+        if ok { Ok(()) } else { Err("NSPasteboard setString failed".into()) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_aqua_write_png(raw: &[u8]) -> Result<(), String> {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+    type MsgSendData = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8, usize) -> *mut c_void;
+    type MsgSendBool2 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> bool;
+    type MsgSendInt0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let nsstr_cls = objc_getClass(c"NSString".as_ptr());
+        let nsdata_cls = objc_getClass(c"NSData".as_ptr());
+        let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_str: MsgSendStr = std::mem::transmute(objc_msgSend as *const ());
+        let msg_data: MsgSendData = std::mem::transmute(objc_msgSend as *const ());
+        let msg_bool2: MsgSendBool2 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_int0: MsgSendInt0 = std::mem::transmute(objc_msgSend as *const ());
+        let pb = msg0(pb_cls, sel_registerName(c"generalPasteboard".as_ptr()));
+        let data = msg_data(
+            nsdata_cls,
+            sel_registerName(c"dataWithBytes:length:".as_ptr()),
+            raw.as_ptr(),
+            raw.len(),
+        );
+        let ns_type = msg_str(
+            nsstr_cls,
+            sel_registerName(c"stringWithUTF8String:".as_ptr()),
+            c"public.png".as_ptr(),
+        );
+        let _ = msg_int0(pb, sel_registerName(c"clearContents".as_ptr()));
+        let ok = msg_bool2(pb, sel_registerName(c"setData:forType:".as_ptr()), data, ns_type);
+        let cc = msg_int0(pb, sel_registerName(c"changeCount".as_ptr()));
+        MACOS_AQUA_LAST_WRITTEN_CC.store(cc, std::sync::atomic::Ordering::Release);
+        objc_autoreleasePoolPop(pool);
+        if ok { Ok(()) } else { Err("NSPasteboard setData failed".into()) }
+    }
 }
 
 // ─── 1.6 Private Mesh Port Forwards (M11 — Loopback 127.0.0.1 Only) ────────
@@ -3026,11 +3601,22 @@ mod tests {
                 size_bytes: 8,
                 sha256: format!("sha-{i}"),
                 created_at_ms: i as u64,
+                image_mime: None,
+                content_b64: None,
+                files: Vec::new(),
+                transfer_source: None,
+                fetch_state: Some("ready".into()),
+                transport: Some("local".into()),
+                local_paths: Vec::new(),
             });
         }
         assert_eq!(CLIPBOARD_RING.lock().unwrap().len(), MAX_CLIPBOARD_HISTORY);
         clear_sensitive_session_caches();
         assert_eq!(CLIPBOARD_RING.lock().unwrap().len(), 0);
+        let def = ClipboardConfig::default();
+        assert!(!def.ignore_concealed);
+        assert!(def.excluded_apps.is_empty());
+        assert_eq!(def.auto_fetch_max_bytes, DEFAULT_CLIPBOARD_AUTO_FETCH_BYTES);
     }
 
     #[test]
@@ -3066,7 +3652,7 @@ mod tests {
         );
         assert!(cancel.unwrap_err().to_lowercase().contains("unavailable"));
 
-        let apply = clipboard_apply_with_endpoint(None, "clip-123".to_string()).await;
+        let apply = clipboard_apply_with_endpoint(None, "clip-123".to_string(), false).await;
         assert!(
             apply.is_err(),
             "clipboard apply must error when daemon is unavailable"

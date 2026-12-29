@@ -3692,6 +3692,7 @@ fn match_city_segment(segment: &str) -> Option<&'static str> {
         ("Frankfurt", &["法兰克福"]),
         ("Berlin", &["柏林"]),
         ("Munich", &["慕尼黑"]),
+        ("Nuremberg", &["纽伦堡"]),
         ("Paris", &["巴黎"]),
         ("Amsterdam", &["阿姆斯特丹"]),
         ("Sydney", &["悉尼"]),
@@ -3751,6 +3752,7 @@ fn match_city_segment(segment: &str) -> Option<&'static str> {
             "fra" | "frankfurt" => Some("Frankfurt"),
             "ber" | "berlin" => Some("Berlin"),
             "muc" | "munich" => Some("Munich"),
+            "nue" | "nuremberg" | "nuernberg" => Some("Nuremberg"),
             "par" | "cdg" | "paris" => Some("Paris"),
             "ams" | "amsterdam" => Some("Amsterdam"),
             "syd" | "sydney" => Some("Sydney"),
@@ -12140,5 +12142,15 @@ mod tests {
             Some(500),
             "concurrent heartbeats must never erase or regress device_vpn_revision"
         );
+    }
+
+    #[test]
+    fn nuremberg_city_tokens_and_cjk_needles_resolve_to_nuremberg() {
+        assert_eq!(match_city_segment("NUE"), Some("Nuremberg"));
+        assert_eq!(match_city_segment("Netcup(NUE)"), Some("Nuremberg"));
+        assert_eq!(match_city_segment("Nuremberg(po0-gz)"), Some("Nuremberg"));
+        assert_eq!(match_city_segment("nuernberg"), Some("Nuremberg"));
+        assert_eq!(match_city_segment("纽伦堡"), Some("Nuremberg"));
+        assert_eq!(match_city_segment("纽伦堡(直连)"), Some("Nuremberg"));
     }
 }

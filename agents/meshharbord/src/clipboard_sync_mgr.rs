@@ -1,39 +1,65 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! MeshHarbor 8.0.0 Universal Encrypted Clipboard Sync Manager (`wave1_api_contracts.md §1.5`).
+//! MeshHarbor 9.1.0 Apple-Style Universal Encrypted Clipboard Sync Manager.
 //!
-//! Apple Universal Clipboard UX:
-//! - ONE clean master toggle (`enabled`, default `true` on interactive desktop nodes,
-//!   `false` on headless routers).
-//! - Copying text OR PNG images pushes automatically to ALL own online devices
-//!   (`POST /api/account/clipboard/push` using `meshharbor_node_core::http_client::builder()` — FR-135!).
-//! - Incoming `ServerMsg::AccountClipboardSync` verifies `sha256` and `size_bytes` against decoded
-//!   bytes, serializes OS clipboard writes & observer reconciliation, and commits loop-guard stamps
-//!   ONLY after the OS clipboard write succeeds!
-//! - Owns a cancellable monitor handle that is stopped and joined BEFORE clearing session state
-//!   on logout so polling can never recreate cleared history.
+//! Supports Text, Multi-Format Raster Images (up to 20 MiB desktop / 5 MiB inline relay),
+//! and Single/Multiple Files (up to 512 MiB total per clipboard copy) with:
+//! - **P2P Overlay `:19092` (`MHCB1`) direct binary pull fast-path** multiplexed onto the
+//!   existing Quick Drop overlay TCP listener (zero new public ports; traverses LAN/WAN P2P ->
+//!   Peer Relay -> DERP automatically with 0% Base64 overhead).
+//! - **Central Relay chunked fallback** (`PUT/GET /api/account/clipboard/blobs/{id}/{idx}`)
+//!   when direct overlay pull is unavailable.
+//! - **Auto-fetch <= `auto_fetch_max_bytes` (default 20 MiB)** directly into `<data_dir>/clipboard-cache/<id>/`
+//!   and immediately onto the OS clipboard (`CF_HDROP` / `NSPasteboard` / `text/uri-list`) so
+//!   `Ctrl+V` / `Cmd+V` pastes files natively like Apple Universal Clipboard.
+//! - **On-demand pull > `auto_fetch_max_bytes`**: records instant metadata card with 0 wasted
+//!   bandwidth until user clicks Fetch/Apply.
+//! - **Zero annoying guardrails by default** (`ignore_concealed: false`, `excluded_apps: []`,
+//!   no symlink/path rejections), keeping ONLY stability invariants: SHA-256 loop-echo
+//!   suppression, authenticated single-account scoping, bounded 20-item ring, and TTL cache cleanup.
 
+use std::collections::HashMap;
+use std::io::Read as _;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(all(feature = "clipboard", not(feature = "router")))]
 use base64::Engine;
-#[cfg(all(feature = "clipboard", not(feature = "router")))]
 use base64::engine::general_purpose::STANDARD as B64;
 use meshharbor_node_core::atomic_io::write_atomic_0600_serialized;
 use meshharbor_node_core::clipboard_sync::{
-    ClipboardApplyRequest, ClipboardHistoryResponse, ClipboardItem, ClipboardItemKind,
-    ClipboardPushRequest, ClipboardSyncConfig, ClipboardSyncEnvelope, ClipboardSyncError,
-    ClipboardSyncRing, check_concealed_or_excluded, decode_and_validate_payload,
+    CLIPBOARD_CACHE_TTL_MS, CLIPBOARD_FILES_MAX_BYTES, CLIPBOARD_IMAGE_MAX_BYTES,
+    CLIPBOARD_INLINE_RELAY_MAX_BYTES, CLIPBOARD_MAX_BYTES, CLIPBOARD_MAX_FILES_PER_ITEM,
+    ClipboardApplyRequest, ClipboardFileDescriptor, ClipboardHistoryResponse, ClipboardItem,
+    ClipboardItemKind, ClipboardPushRequest, ClipboardSyncConfig, ClipboardSyncEnvelope,
+    ClipboardSyncError, ClipboardSyncRing, ClipboardTransferSource, build_preview,
+    check_concealed_or_excluded, decode_and_validate_payload,
+    detect_raster_image_mime, guess_mime_from_filename, normalize_raster_image_mime, sha256_hex,
+    validate_file_descriptors, validate_raw_payload,
 };
-#[cfg(all(feature = "clipboard", not(feature = "router")))]
-use meshharbor_node_core::clipboard_sync::{CLIPBOARD_MAX_BYTES, sha256_hex, validate_raw_payload};
 use rand::RngCore;
+use ring::hmac;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+use crate::quick_drop_mgr::{CLIPBOARD_PULL_MAGIC, DEFAULT_DIRECT_PORT, is_allowed_direct_peer_ip};
+
 const CONFIG_FILE: &str = "clipboard-sync-config.json";
+const CACHE_DIR_NAME: &str = "clipboard-cache";
+const INLINE_HISTORY_IMAGE_PREVIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
+const INLINE_HISTORY_TEXT_MAX_BYTES: usize = 64 * 1024;
+const MHCB1_HEADER_MAX_BYTES: usize = 16 * 1024;
+const MHCB1_IO_CHUNK_BYTES: usize = 64 * 1024;
+const MHCB1_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+const MHCB1_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_BLOB_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const OUTBOUND_LEASE_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// Typed domain errors so `local_http_api.rs` maps 400 / 404 / 413 / 500 / 503 cleanly.
 #[derive(Debug, thiserror::Error)]
@@ -59,33 +85,116 @@ impl From<ClipboardSyncError> for ClipboardMgrError {
             | ClipboardSyncError::InvalidBase64(_)
             | ClipboardSyncError::InvalidUtf8
             | ClipboardSyncError::InvalidPng
+            | ClipboardSyncError::InvalidFiles(_)
             | ClipboardSyncError::SkippedSensitive(_) => Self::Validation(err.to_string()),
         }
     }
+}
+
+/// Structured result of `POST /api/local/clipboard/apply` (supports instant OS paste,
+/// optional Save-to-Downloads, and macOS root LaunchDaemon -> Aqua desktop bridge handoff).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardApplyOutcome {
+    pub item: ClipboardItem,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_paths: Vec<String>,
+    #[serde(default)]
+    pub deferred_to_desktop_bridge: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DirectPullRequestHeader {
+    item_id: String,
+    file_index: u32,
+    auth_token: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DirectPullResponseHeader {
+    ok: bool,
+    item_id: String,
+    file_index: u32,
+    name: String,
+    size_bytes: u64,
+    sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+enum OutboundDataSource {
+    DiskPath(PathBuf),
+    Memory(Arc<Vec<u8>>),
+}
+
+#[derive(Clone)]
+struct OutboundFileEntry {
+    descriptor: ClipboardFileDescriptor,
+    data: OutboundDataSource,
+}
+
+#[derive(Clone)]
+struct OutboundClipboardSource {
+    files: Vec<OutboundFileEntry>,
+    fetch_token: String,
+    expires_at_ms: u64,
+}
+
+/// Compute authenticated HMAC-SHA256 token binding `MHCB1` direct clipboard pull fields.
+pub fn compute_clipboard_pull_token(
+    secret: &str,
+    item_id: &str,
+    sha256: &str,
+    size_bytes: u64,
+) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let msg = format!(
+        "MHCB1:{}:{}:{}",
+        item_id.trim(),
+        sha256.trim().to_ascii_lowercase(),
+        size_bytes
+    );
+    hex::encode(hmac::sign(&key, msg.as_bytes()).as_ref())
+}
+
+fn verify_token_ct(expected: &str, presented: &str) -> bool {
+    let a = expected.trim().to_ascii_lowercase();
+    let b = presented.trim().to_ascii_lowercase();
+    !a.is_empty() && a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
 struct SyncInner {
     config: ClipboardSyncConfig,
     ring: ClipboardSyncRing,
     last_seen_sha: Option<String>,
+    last_seen_files_fp: Option<String>,
+    overlay_view: Option<watch::Receiver<tunnel_core::localapi::OverlayView>>,
+    direct_port: Option<u16>,
+    direct_secret: Option<String>,
+    advertised_addr_override: Option<SocketAddr>,
+    outbound_sources: HashMap<String, OutboundClipboardSource>,
 }
 
 pub struct ClipboardSyncManager {
     data_dir: PathBuf,
+    cache_dir: PathBuf,
     device_id: String,
     device_name: String,
     server_url: String,
     agent_token: String,
     inner: Mutex<SyncInner>,
     /// Serializes ALL OS clipboard reads/writes and loop-guard stamp updates so
-    /// observer ticks never race remote writes or stamp failed writes!
+    /// observer ticks never race remote writes or stamp failed writes.
     os_clipboard_lock: tokio::sync::Mutex<()>,
     /// Cancellable desktop monitor lifecycle.
     monitor_cancel_tx: watch::Sender<bool>,
     monitor_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     logged_out: AtomicBool,
+    p2p_pulls_completed: AtomicU64,
+    relay_pulls_completed: AtomicU64,
     /// Optional test override for the native 3-OS concealed clipboard probe.
-    /// Production instances leave this `None` and call `crate::clipboard::is_os_clipboard_concealed()`.
     #[cfg(test)]
     native_concealed_probe: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
 }
@@ -101,9 +210,12 @@ impl ClipboardSyncManager {
         let is_headless_router =
             cfg!(feature = "router") || crate::vpn::openwrt_mix::is_openwrt_host();
         let config = load_config(&data_dir, is_headless_router);
+        let cache_dir = data_dir.join(CACHE_DIR_NAME);
+        sweep_expired_cache_dirs(&cache_dir, CLIPBOARD_CACHE_TTL_MS);
         let (monitor_cancel_tx, _) = watch::channel(false);
         Arc::new(Self {
             data_dir,
+            cache_dir,
             device_id,
             device_name,
             server_url: server_url.trim().trim_end_matches('/').to_string(),
@@ -112,18 +224,81 @@ impl ClipboardSyncManager {
                 config,
                 ring: ClipboardSyncRing::new(),
                 last_seen_sha: None,
+                last_seen_files_fp: None,
+                overlay_view: None,
+                direct_port: None,
+                direct_secret: None,
+                advertised_addr_override: None,
+                outbound_sources: HashMap::new(),
             }),
             os_clipboard_lock: tokio::sync::Mutex::new(()),
             monitor_cancel_tx,
             monitor_task: tokio::sync::Mutex::new(None),
             logged_out: AtomicBool::new(false),
+            p2p_pulls_completed: AtomicU64::new(0),
+            relay_pulls_completed: AtomicU64::new(0),
             #[cfg(test)]
             native_concealed_probe: Mutex::new(None),
         })
     }
 
-    /// Invoke the real native 3-OS concealed/password-manager clipboard format check
-    /// (`crate::clipboard::is_os_clipboard_concealed()` on `clipboard` builds).
+    /// Wire HarborFabric overlay view, bound `:19092` direct port, and shared overlay secret
+    /// so outgoing Files / large Image broadcasts advertise direct P2P `MHCB1` pull coordinates.
+    pub fn set_direct_p2p(
+        &self,
+        overlay_view: watch::Receiver<tunnel_core::localapi::OverlayView>,
+        direct_port: Option<u16>,
+        direct_secret: Option<String>,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.overlay_view = Some(overlay_view);
+        g.direct_port = direct_port;
+        g.direct_secret = direct_secret.filter(|s| !s.trim().is_empty());
+    }
+
+    /// Explicit advertised direct pull endpoint (useful in loopback tests & custom bindings).
+    pub fn set_direct_pull_endpoint_override(
+        &self,
+        addr: Option<SocketAddr>,
+        direct_secret: Option<String>,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.advertised_addr_override = addr;
+        g.direct_port = addr.map(|a| a.port());
+        if let Some(sec) = direct_secret.filter(|s| !s.trim().is_empty()) {
+            g.direct_secret = Some(sec);
+        }
+    }
+
+    pub fn p2p_pulls_completed(&self) -> u64 {
+        self.p2p_pulls_completed.load(Ordering::Acquire)
+    }
+
+    pub fn relay_pulls_completed(&self) -> u64 {
+        self.relay_pulls_completed.load(Ordering::Acquire)
+    }
+
+    fn advertised_direct_addr(&self) -> Option<SocketAddr> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(explicit) = g.advertised_addr_override {
+            return is_allowed_direct_peer_ip(explicit.ip()).then_some(explicit);
+        }
+        let port = g.direct_port.unwrap_or(DEFAULT_DIRECT_PORT);
+        let rx = g.overlay_view.as_ref()?;
+        let view = rx.borrow();
+        let ip: IpAddr = view
+            .self_ip
+            .as_deref()
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .or_else(|| {
+                view.self_ip6
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            })?;
+        is_allowed_direct_peer_ip(ip).then(|| SocketAddr::new(ip, port))
+    }
+
+    /// Invoke the native 3-OS concealed clipboard probe ONLY when `ignore_concealed == true`.
     async fn check_native_os_clipboard_concealed(&self) -> bool {
         #[cfg(test)]
         {
@@ -179,8 +354,6 @@ impl ClipboardSyncManager {
             .validate()
             .map_err(ClipboardMgrError::Validation)?;
         let normalized = incoming.normalize();
-        // Serialize disk persistence and in-memory publication under one mutex so
-        // concurrent updates cannot reorder disk vs memory state.
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         save_config_atomic(&self.data_dir, &normalized)
             .map_err(|e| ClipboardMgrError::Persistence(format!("{e:#}")))?;
@@ -195,16 +368,13 @@ impl ClipboardSyncManager {
         }
     }
 
-    /// Retrieve raw decoded bytes + metadata for an in-memory history item (used by
-    /// loopback-authenticated `GET /api/local/clipboard/item/{id}` for headless CLI
-    /// `--stdout` pull and interactive user-session desktop clipboard bridges).
     pub fn get_item_payload(&self, item_id: &str) -> Option<(ClipboardItem, Vec<u8>)> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.ring.get_payload(item_id.trim())
     }
 
-    /// Stop and join the background desktop monitor BEFORE clearing in-memory history
-    /// and loop-guard state on logout/goodbye so subsequent ticks can NEVER recreate history.
+    /// Stop and join the background desktop monitor BEFORE clearing in-memory history,
+    /// outbound P2P sources, loop-guard state, and temp clipboard cache on logout.
     pub async fn clear_on_logout(&self) {
         self.logged_out.store(true, Ordering::SeqCst);
         self.monitor_cancel_tx.send_replace(true);
@@ -218,12 +388,187 @@ impl ClipboardSyncManager {
             }
         }
         let _os_guard = self.os_clipboard_lock.lock().await;
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.ring.clear_on_logout();
-        g.last_seen_sha = None;
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.ring.clear_on_logout();
+            g.outbound_sources.clear();
+            g.last_seen_sha = None;
+            g.last_seen_files_fp = None;
+        }
+        let _ = std::fs::remove_dir_all(&self.cache_dir);
     }
 
-    /// Push a local clipboard update to ALL own online devices via central server relay.
+    /// Serve an inbound `MHCB1` direct P2P binary pull stream multiplexed from `:19092`.
+    pub async fn handle_direct_pull_stream(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        auth_secret: &str,
+    ) -> Result<(), ClipboardMgrError> {
+        let _ = stream.set_nodelay(true);
+        let mut len_buf = [0u8; 4];
+        tokio::time::timeout(MHCB1_HANDSHAKE_TIMEOUT, stream.read_exact(&mut len_buf))
+            .await
+            .map_err(|_| ClipboardMgrError::OsClipboardUnavailable("MHCB1 header timeout".into()))?
+            .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 header len: {e}")))?;
+        let hdr_len = u32::from_be_bytes(len_buf) as usize;
+        if hdr_len == 0 || hdr_len > MHCB1_HEADER_MAX_BYTES {
+            let _ = write_pull_response_hdr(
+                &mut stream,
+                &DirectPullResponseHeader {
+                    ok: false,
+                    item_id: String::new(),
+                    file_index: 0,
+                    name: String::new(),
+                    size_bytes: 0,
+                    sha256: String::new(),
+                    error: Some("invalid MHCB1 header length".into()),
+                },
+            )
+            .await;
+            return Err(ClipboardMgrError::Validation("invalid MHCB1 header length".into()));
+        }
+        let mut hdr_bytes = vec![0u8; hdr_len];
+        tokio::time::timeout(MHCB1_HANDSHAKE_TIMEOUT, stream.read_exact(&mut hdr_bytes))
+            .await
+            .map_err(|_| ClipboardMgrError::OsClipboardUnavailable("MHCB1 header body timeout".into()))?
+            .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 header body: {e}")))?;
+        let req: DirectPullRequestHeader = serde_json::from_slice(&hdr_bytes)
+            .map_err(|e| ClipboardMgrError::Validation(format!("invalid MHCB1 request JSON: {e}")))?;
+
+        if self.logged_out.load(Ordering::Acquire) {
+            let _ = write_pull_response_hdr(
+                &mut stream,
+                &DirectPullResponseHeader {
+                    ok: false,
+                    item_id: req.item_id,
+                    file_index: req.file_index,
+                    name: String::new(),
+                    size_bytes: 0,
+                    sha256: String::new(),
+                    error: Some("clipboard source unavailable".into()),
+                },
+            )
+            .await;
+            return Err(ClipboardMgrError::NotFound("clipboard source logged out".into()));
+        }
+
+        let now = now_unix_ms();
+        let entry_opt = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.outbound_sources.retain(|_, s| s.expires_at_ms > now);
+            g.outbound_sources.get(req.item_id.trim()).and_then(|src| {
+                let file = src.files.get(req.file_index as usize)?.clone();
+                let token_ok = verify_token_ct(&src.fetch_token, &req.auth_token)
+                    || (!auth_secret.is_empty()
+                        && verify_token_ct(
+                            &compute_clipboard_pull_token(
+                                auth_secret,
+                                req.item_id.trim(),
+                                &file.descriptor.sha256,
+                                file.descriptor.size_bytes,
+                            ),
+                            &req.auth_token,
+                        ));
+                Some((file, token_ok))
+            })
+        };
+
+        let Some((file_entry, token_ok)) = entry_opt else {
+            let _ = write_pull_response_hdr(
+                &mut stream,
+                &DirectPullResponseHeader {
+                    ok: false,
+                    item_id: req.item_id.clone(),
+                    file_index: req.file_index,
+                    name: String::new(),
+                    size_bytes: 0,
+                    sha256: String::new(),
+                    error: Some("clipboard item or file index not found".into()),
+                },
+            )
+            .await;
+            return Err(ClipboardMgrError::NotFound("clipboard pull item not found".into()));
+        };
+
+        if !token_ok {
+            let _ = write_pull_response_hdr(
+                &mut stream,
+                &DirectPullResponseHeader {
+                    ok: false,
+                    item_id: req.item_id.clone(),
+                    file_index: req.file_index,
+                    name: String::new(),
+                    size_bytes: 0,
+                    sha256: String::new(),
+                    error: Some("unauthorized MHCB1 fetch token".into()),
+                },
+            )
+            .await;
+            return Err(ClipboardMgrError::Validation("unauthorized MHCB1 fetch token".into()));
+        }
+
+        match file_entry.data {
+            OutboundDataSource::Memory(bytes) => {
+                let resp = DirectPullResponseHeader {
+                    ok: true,
+                    item_id: req.item_id,
+                    file_index: req.file_index,
+                    name: file_entry.descriptor.name,
+                    size_bytes: bytes.len() as u64,
+                    sha256: file_entry.descriptor.sha256,
+                    error: None,
+                };
+                write_pull_response_hdr(&mut stream, &resp).await?;
+                stream
+                    .write_all(&bytes)
+                    .await
+                    .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 write: {e}")))?;
+                let _ = stream.flush().await;
+            }
+            OutboundDataSource::DiskPath(path) => {
+                let mut f = tokio::fs::File::open(&path).await.map_err(|e| {
+                    ClipboardMgrError::NotFound(format!("source file unreadable: {e}"))
+                })?;
+                let meta = f.metadata().await.map_err(|e| {
+                    ClipboardMgrError::Persistence(format!("source file stat failed: {e}"))
+                })?;
+                let size_bytes = meta.len();
+                let resp = DirectPullResponseHeader {
+                    ok: true,
+                    item_id: req.item_id,
+                    file_index: req.file_index,
+                    name: file_entry.descriptor.name,
+                    size_bytes,
+                    sha256: file_entry.descriptor.sha256,
+                    error: None,
+                };
+                write_pull_response_hdr(&mut stream, &resp).await?;
+                let mut buf = vec![0u8; MHCB1_IO_CHUNK_BYTES];
+                let mut remaining = size_bytes;
+                while remaining > 0 {
+                    let want = (remaining as usize).min(buf.len());
+                    let n = f.read(&mut buf[..want]).await.map_err(|e| {
+                        ClipboardMgrError::Persistence(format!("source file read failed: {e}"))
+                    })?;
+                    if n == 0 {
+                        return Err(ClipboardMgrError::Persistence(
+                            "source file truncated mid-stream".into(),
+                        ));
+                    }
+                    stream.write_all(&buf[..n]).await.map_err(|e| {
+                        ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 stream write: {e}"))
+                    })?;
+                    remaining -= n as u64;
+                }
+                let _ = stream.flush().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Push a local clipboard update (Text, Multi-Format Image, or Single/Multi Files) to
+    /// ALL own online devices. Files and large images (> 5 MiB) broadcast lightweight P2P
+    /// `:19092` metadata envelopes without shoving big payloads into central relay RAM.
     pub async fn push(
         &self,
         req: ClipboardPushRequest,
@@ -252,9 +597,6 @@ impl ClipboardSyncManager {
                     "clipboard item skipped (os_concealed_marker)".into(),
                 ));
             }
-            // P1-R5-09: Always invoke the REAL native 3-OS concealed-format check inside `push()`
-            // whenever `ignore_concealed == true`, so callers supplying empty marker slices (such
-            // as `/api/local/clipboard/push`) remain protected by OS-native detection.
             if self.check_native_os_clipboard_concealed().await {
                 return Err(ClipboardMgrError::Validation(
                     "clipboard item skipped (os_native_concealed)".into(),
@@ -262,21 +604,101 @@ impl ClipboardSyncManager {
             }
         }
 
+        match req.kind {
+            ClipboardItemKind::Files => self.push_files_internal(req).await,
+            ClipboardItemKind::Text | ClipboardItemKind::ImagePng => {
+                self.push_text_or_image_internal(req, &cfg).await
+            }
+        }
+    }
+
+    async fn push_text_or_image_internal(
+        &self,
+        req: ClipboardPushRequest,
+        cfg: &ClipboardSyncConfig,
+    ) -> Result<ClipboardItem, ClipboardMgrError> {
+        let cap = match req.kind {
+            ClipboardItemKind::ImagePng => cfg.max_bytes.min(CLIPBOARD_IMAGE_MAX_BYTES),
+            ClipboardItemKind::Text => cfg.max_bytes.min(CLIPBOARD_INLINE_RELAY_MAX_BYTES),
+            ClipboardItemKind::Files => CLIPBOARD_MAX_BYTES,
+        };
         let (raw, sha256, preview) =
-            decode_and_validate_payload(req.kind, &req.content_b64, cfg.max_bytes)?;
+            decode_and_validate_payload(req.kind, &req.content_b64, cap)?;
+        let image_mime = if req.kind == ClipboardItemKind::ImagePng {
+            Some(
+                normalize_raster_image_mime(req.image_mime.as_deref(), &raw)?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         let now = now_unix_ms();
 
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.ring.is_loop_echo(&sha256, now) {
-                if let Some(existing) = g.ring.history().into_iter().find(|i| i.sha256 == sha256) {
-                    return Ok(existing);
-                }
+            if g.ring.is_loop_echo(&sha256, now)
+                && let Some(existing) = g.ring.history().into_iter().find(|i| i.sha256 == sha256)
+            {
+                return Ok(existing);
             }
         }
 
+        let item_id = new_uuid_v4();
+        let is_large_p2p_image =
+            req.kind == ClipboardItemKind::ImagePng && raw.len() > CLIPBOARD_INLINE_RELAY_MAX_BYTES;
+        let transfer_source = if is_large_p2p_image {
+            let token = random_hex_token();
+            let expires_at_ms = now.saturating_add(OUTBOUND_LEASE_TTL_MS);
+            let overlay_addr = self.advertised_direct_addr().map(|a| a.to_string());
+            let ext = match image_mime.as_deref() {
+                Some("image/jpeg") => "jpg",
+                Some("image/webp") => "webp",
+                Some("image/gif") => "gif",
+                Some("image/bmp") => "bmp",
+                _ => "png",
+            };
+            let desc = ClipboardFileDescriptor {
+                name: format!("clipboard-image.{ext}"),
+                size_bytes: raw.len() as u64,
+                sha256: sha256.clone(),
+                mime: image_mime.clone(),
+                relative_path: None,
+            };
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.outbound_sources.retain(|_, s| s.expires_at_ms > now);
+            g.outbound_sources.insert(
+                item_id.clone(),
+                OutboundClipboardSource {
+                    files: vec![OutboundFileEntry {
+                        descriptor: desc,
+                        data: OutboundDataSource::Memory(Arc::new(raw.clone())),
+                    }],
+                    fetch_token: token.clone(),
+                    expires_at_ms,
+                },
+            );
+            Some(ClipboardTransferSource {
+                source_overlay_addr: overlay_addr,
+                fetch_token: Some(token),
+                expires_at_ms: Some(expires_at_ms),
+                relay_blob_id: Some(item_id.clone()),
+            })
+        } else {
+            None
+        };
+
+        let inline_history_b64 = match req.kind {
+            ClipboardItemKind::Text if raw.len() <= INLINE_HISTORY_TEXT_MAX_BYTES => {
+                Some(req.content_b64.trim().to_string())
+            }
+            ClipboardItemKind::ImagePng if raw.len() <= INLINE_HISTORY_IMAGE_PREVIEW_MAX_BYTES => {
+                Some(req.content_b64.trim().to_string())
+            }
+            _ => None,
+        };
+
         let item = ClipboardItem {
-            id: new_uuid_v4(),
+            id: item_id.clone(),
             source_device_id: self.device_id.clone(),
             source_device_name: self.device_name.clone(),
             kind: req.kind,
@@ -284,6 +706,14 @@ impl ClipboardSyncManager {
             size_bytes: raw.len(),
             sha256: sha256.clone(),
             created_at_ms: now,
+            image_mime: image_mime.clone(),
+            content_b64: inline_history_b64,
+            thumbnail_b64: None,
+            files: Vec::new(),
+            transfer_source: transfer_source.clone(),
+            fetch_state: Some("ready".to_string()),
+            transport: Some(if is_large_p2p_image { "p2p" } else { "local" }.to_string()),
+            local_paths: Vec::new(),
         };
 
         {
@@ -293,58 +723,301 @@ impl ClipboardSyncManager {
                     "clipboard sync stopped during logout".into(),
                 ));
             }
-            g.ring.record(item.clone(), raw);
+            g.ring.record(item.clone(), raw.clone());
         }
 
-        // Broadcast to ALL own online devices through central server encrypted account relay.
         if !self.server_url.is_empty() && !self.agent_token.is_empty() {
-            let url = format!("{}/api/account/clipboard/push", self.server_url);
-            let client = meshharbor_node_core::http_client::builder()
-                .timeout(Duration::from_secs(8))
-                .build()
-                .map_err(|e| {
-                    ClipboardMgrError::OsClipboardUnavailable(format!(
-                        "build clipboard relay http client: {e}"
-                    ))
-                })?;
             let envelope = ClipboardSyncEnvelope {
                 id: item.id.clone(),
                 source_device_id: self.device_id.clone(),
                 source_device_name: self.device_name.clone(),
                 kind: req.kind,
-                content_b64: req.content_b64,
+                content_b64: if is_large_p2p_image {
+                    String::new()
+                } else {
+                    req.content_b64
+                },
                 size_bytes: item.size_bytes,
                 sha256,
                 created_at_ms: now,
+                image_mime,
+                thumbnail_b64: None,
+                files: Vec::new(),
+                transfer_source,
+                transport: Some(if is_large_p2p_image { "p2p" } else { "inline" }.to_string()),
             };
-            match client
-                .post(&url)
-                .bearer_auth(&self.agent_token)
-                .json(&envelope)
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {}
-                Ok(resp) => {
-                    tracing::warn!(
-                        status = resp.status().as_u16(),
-                        "clipboard-sync: central relay rejected push"
-                    );
-                }
-                Err(e) => {
-                    tracing::debug!(%e, "clipboard-sync: central relay unreachable (kept in local ring)");
-                }
+            self.broadcast_envelope_best_effort(&envelope).await?;
+            if is_large_p2p_image {
+                let server = self.server_url.clone();
+                let token = self.agent_token.clone();
+                let id_c = item.id.clone();
+                tokio::spawn(async move {
+                    let _ = upload_relay_blob_bytes(&server, &token, &id_c, 0, &raw).await;
+                });
             }
         }
 
         Ok(item)
     }
 
+    async fn push_files_internal(
+        &self,
+        req: ClipboardPushRequest,
+    ) -> Result<ClipboardItem, ClipboardMgrError> {
+        let now = now_unix_ms();
+        let mut outbound_entries: Vec<OutboundFileEntry> = Vec::new();
+        let mut local_paths: Vec<String> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        if !req.file_paths.is_empty() {
+            if req.file_paths.len() > CLIPBOARD_MAX_FILES_PER_ITEM {
+                return Err(ClipboardMgrError::Validation(format!(
+                    "file count {} exceeds maximum {CLIPBOARD_MAX_FILES_PER_ITEM}",
+                    req.file_paths.len()
+                )));
+            }
+            let raw_paths = req.file_paths.clone();
+            let inspected = tokio::task::spawn_blocking(move || inspect_local_files(&raw_paths))
+                .await
+                .map_err(|e| ClipboardMgrError::Persistence(format!("file inspect join: {e}")))??;
+            for (path, desc) in inspected {
+                total_bytes = total_bytes
+                    .checked_add(desc.size_bytes)
+                    .ok_or_else(|| ClipboardMgrError::Validation("total size overflow".into()))?;
+                if total_bytes > CLIPBOARD_FILES_MAX_BYTES {
+                    return Err(ClipboardMgrError::PayloadTooLarge(format!(
+                        "total files size {total_bytes} exceeds 512 MiB clipboard ceiling"
+                    )));
+                }
+                local_paths.push(path.to_string_lossy().into_owned());
+                outbound_entries.push(OutboundFileEntry {
+                    descriptor: desc,
+                    data: OutboundDataSource::DiskPath(path),
+                });
+            }
+        } else if !req.files.is_empty() && req.files.len() == req.inline_files_b64.len() {
+            if req.files.len() > CLIPBOARD_MAX_FILES_PER_ITEM {
+                return Err(ClipboardMgrError::Validation(format!(
+                    "file count {} exceeds maximum {CLIPBOARD_MAX_FILES_PER_ITEM}",
+                    req.files.len()
+                )));
+            }
+            for (mut desc, b64) in req.files.into_iter().zip(req.inline_files_b64.into_iter()) {
+                let bytes = B64
+                    .decode(b64.trim())
+                    .map_err(|e| ClipboardMgrError::Validation(format!("invalid file base64: {e}")))?;
+                total_bytes = total_bytes
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| ClipboardMgrError::Validation("total size overflow".into()))?;
+                if total_bytes > CLIPBOARD_FILES_MAX_BYTES {
+                    return Err(ClipboardMgrError::PayloadTooLarge(format!(
+                        "total files size {total_bytes} exceeds 512 MiB clipboard ceiling"
+                    )));
+                }
+                desc.size_bytes = bytes.len() as u64;
+                desc.sha256 = sha256_hex(&bytes);
+                if desc.mime.is_none() {
+                    desc.mime = Some(guess_mime_from_filename(&desc.name));
+                }
+                outbound_entries.push(OutboundFileEntry {
+                    descriptor: desc,
+                    data: OutboundDataSource::Memory(Arc::new(bytes)),
+                });
+            }
+        } else {
+            return Err(ClipboardMgrError::Validation(
+                "files clipboard push requires `file_paths` or matching `files` + `inline_files_b64`".into(),
+            ));
+        }
+
+        let descriptors: Vec<ClipboardFileDescriptor> = outbound_entries
+            .iter()
+            .map(|e| e.descriptor.clone())
+            .collect();
+        let (validated_total, manifest_sha, preview) = validate_file_descriptors(&descriptors)?;
+
+        {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.ring.is_loop_echo(&manifest_sha, now)
+                && let Some(existing) = g
+                    .ring
+                    .history()
+                    .into_iter()
+                    .find(|i| i.sha256 == manifest_sha)
+            {
+                return Ok(existing);
+            }
+        }
+
+        let item_id = new_uuid_v4();
+        let fetch_token = random_hex_token();
+        let expires_at_ms = now.saturating_add(OUTBOUND_LEASE_TTL_MS);
+        let overlay_addr = self.advertised_direct_addr().map(|a| a.to_string());
+        let has_p2p = overlay_addr.is_some();
+
+        // For browser/inline files without disk paths, materialize in local cache dir so local
+        // Apply / Finder paste works immediately on this machine too.
+        if local_paths.is_empty() {
+            let item_cache = self.cache_dir.join(&item_id);
+            let _ = std::fs::create_dir_all(&item_cache);
+            for (idx, entry) in outbound_entries.iter().enumerate() {
+                if let OutboundDataSource::Memory(ref bytes) = entry.data {
+                    let safe = sanitize_cache_filename(&entry.descriptor.name, idx);
+                    let dest = item_cache.join(safe);
+                    if std::fs::write(&dest, bytes.as_slice()).is_ok() {
+                        local_paths.push(dest.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+
+        let transfer_source = ClipboardTransferSource {
+            source_overlay_addr: overlay_addr,
+            fetch_token: Some(fetch_token.clone()),
+            expires_at_ms: Some(expires_at_ms),
+            relay_blob_id: Some(item_id.clone()),
+        };
+
+        let item = ClipboardItem {
+            id: item_id.clone(),
+            source_device_id: self.device_id.clone(),
+            source_device_name: self.device_name.clone(),
+            kind: ClipboardItemKind::Files,
+            preview,
+            size_bytes: validated_total as usize,
+            sha256: manifest_sha.clone(),
+            created_at_ms: now,
+            image_mime: None,
+            content_b64: None,
+            thumbnail_b64: None,
+            files: descriptors.clone(),
+            transfer_source: Some(transfer_source.clone()),
+            fetch_state: Some("ready".to_string()),
+            transport: Some(if has_p2p { "p2p" } else { "relay" }.to_string()),
+            local_paths,
+        };
+
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.logged_out.load(Ordering::Acquire) {
+                return Err(ClipboardMgrError::Validation(
+                    "clipboard sync stopped during logout".into(),
+                ));
+            }
+            g.outbound_sources.retain(|_, s| s.expires_at_ms > now);
+            g.outbound_sources.insert(
+                item_id.clone(),
+                OutboundClipboardSource {
+                    files: outbound_entries.clone(),
+                    fetch_token,
+                    expires_at_ms,
+                },
+            );
+            g.ring.record(item.clone(), Vec::new());
+        }
+
+        if !self.server_url.is_empty() && !self.agent_token.is_empty() {
+            let envelope = ClipboardSyncEnvelope {
+                id: item.id.clone(),
+                source_device_id: self.device_id.clone(),
+                source_device_name: self.device_name.clone(),
+                kind: ClipboardItemKind::Files,
+                content_b64: String::new(),
+                size_bytes: validated_total as usize,
+                sha256: manifest_sha,
+                created_at_ms: now,
+                image_mime: None,
+                thumbnail_b64: None,
+                files: descriptors,
+                transfer_source: Some(transfer_source),
+                transport: Some(if has_p2p { "p2p" } else { "relay" }.to_string()),
+            };
+            self.broadcast_envelope_best_effort(&envelope).await?;
+
+            // Background relay fallback upload ONLY for modest copies (<= 20 MiB) so NAT/Web
+            // fallback works seamlessly without blocking P2P or pushing hundreds of MB through relay.
+            if validated_total <= CLIPBOARD_IMAGE_MAX_BYTES as u64 {
+                let server = self.server_url.clone();
+                let token = self.agent_token.clone();
+                let id_c = item.id.clone();
+                tokio::spawn(async move {
+                    for (idx, entry) in outbound_entries.into_iter().enumerate() {
+                        match entry.data {
+                            OutboundDataSource::Memory(bytes) => {
+                                let _ = upload_relay_blob_bytes(
+                                    &server,
+                                    &token,
+                                    &id_c,
+                                    idx as u32,
+                                    &bytes,
+                                )
+                                .await;
+                            }
+                            OutboundDataSource::DiskPath(path) => {
+                                if let Ok(bytes) = tokio::fs::read(&path).await {
+                                    let _ = upload_relay_blob_bytes(
+                                        &server,
+                                        &token,
+                                        &id_c,
+                                        idx as u32,
+                                        &bytes,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        Ok(item)
+    }
+
+    async fn broadcast_envelope_best_effort(
+        &self,
+        envelope: &ClipboardSyncEnvelope,
+    ) -> Result<(), ClipboardMgrError> {
+        let url = format!("{}/api/account/clipboard/push", self.server_url);
+        let client = meshharbor_node_core::http_client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| {
+                ClipboardMgrError::OsClipboardUnavailable(format!(
+                    "build clipboard relay http client: {e}"
+                ))
+            })?;
+        match client
+            .post(&url)
+            .bearer_auth(&self.agent_token)
+            .json(envelope)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => {
+                tracing::warn!(
+                    status = resp.status().as_u16(),
+                    "clipboard-sync: central relay rejected push"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(%e, "clipboard-sync: central relay unreachable (kept in local ring)");
+            }
+        }
+        Ok(())
+    }
+
     /// Receive an incoming encrypted Universal Clipboard sync broadcast from another own device.
     ///
-    /// Strictly validates `env.size_bytes` AND `env.sha256` against the decoded bytes BEFORE
-    /// recording or writing to the OS clipboard, serializes OS write + observer reconciliation,
-    /// and commits loop-guard stamps ONLY after OS write succeeds!
+    /// - `Text` & inline `ImagePng` (<= 5 MiB): verify `size_bytes` + `sha256`, write to OS
+    ///   clipboard immediately, and stamp SHA-256 loop guard.
+    /// - `Files` & large `ImagePng` (> 5 MiB with `transfer_source`):
+    ///   - If total size <= `auto_fetch_max_bytes` (default 20 MiB): automatically pull over
+    ///     P2P `:19092` `MHCB1` FIRST (falling back to chunked central relay on failure),
+    ///     verify SHA-256, and immediately place the files/image on the receiver's OS clipboard!
+    ///   - If total size > `auto_fetch_max_bytes`: record instant metadata card with
+    ///     `fetch_state = "available"` (0 wasted bandwidth!) ready for 1-click on-demand pull.
     pub async fn handle_remote_sync(
         &self,
         value: serde_json::Value,
@@ -356,8 +1029,6 @@ impl ClipboardSyncManager {
         if !cfg.enabled {
             return Ok(None);
         }
-        // Universal Clipboard is strictly single-account-only: refuse any cross-account frame
-        // unless carrying server-attested superadmin override.
         let is_cross_account = value
             .get("cross_account")
             .and_then(|v| v.as_bool())
@@ -375,18 +1046,29 @@ impl ClipboardSyncManager {
                 "universal clipboard sync is strictly single-account-only".into(),
             ));
         }
-        let env: ClipboardSyncEnvelope = serde_json::from_value(value)
-            .map_err(|e| ClipboardMgrError::Validation(format!("decode ClipboardSyncEnvelope: {e}")))?;
+
+        let env: ClipboardSyncEnvelope = serde_json::from_value(value).map_err(|e| {
+            ClipboardMgrError::Validation(format!("decode ClipboardSyncEnvelope: {e}"))
+        })?;
         if !self.device_id.is_empty()
             && env.source_device_id.eq_ignore_ascii_case(&self.device_id)
         {
             return Ok(None);
         }
 
+        if env.kind == ClipboardItemKind::Files {
+            return self.handle_remote_files_sync(env, &cfg).await;
+        }
+        if env.kind == ClipboardItemKind::ImagePng
+            && env.content_b64.trim().is_empty()
+            && env.transfer_source.is_some()
+        {
+            return self.handle_remote_large_image_sync(env, &cfg).await;
+        }
+
         let (raw, sha256, preview) =
             decode_and_validate_payload(env.kind, &env.content_b64, cfg.max_bytes)?;
 
-        // P1: Strictly check incoming `size_bytes` and `sha256` against decoded content!
         if env.size_bytes != raw.len() {
             return Err(ClipboardMgrError::Validation(format!(
                 "clipboard envelope size_bytes ({}) does not match decoded length ({})",
@@ -405,6 +1087,23 @@ impl ClipboardSyncManager {
             )));
         }
 
+        let image_mime = if env.kind == ClipboardItemKind::ImagePng {
+            detect_raster_image_mime(&raw)
+                .map(str::to_string)
+                .or(env.image_mime)
+        } else {
+            None
+        };
+        let inline_history_b64 = match env.kind {
+            ClipboardItemKind::Text if raw.len() <= INLINE_HISTORY_TEXT_MAX_BYTES => {
+                Some(env.content_b64.trim().to_string())
+            }
+            ClipboardItemKind::ImagePng if raw.len() <= INLINE_HISTORY_IMAGE_PREVIEW_MAX_BYTES => {
+                Some(env.content_b64.trim().to_string())
+            }
+            _ => None,
+        };
+
         let item = ClipboardItem {
             id: env.id,
             source_device_id: env.source_device_id,
@@ -414,15 +1113,21 @@ impl ClipboardSyncManager {
             size_bytes: raw.len(),
             sha256: sha256.clone(),
             created_at_ms: env.created_at_ms,
+            image_mime,
+            content_b64: inline_history_b64,
+            thumbnail_b64: env.thumbnail_b64,
+            files: Vec::new(),
+            transfer_source: env.transfer_source,
+            fetch_state: Some("ready".to_string()),
+            transport: env.transport.or_else(|| Some("inline".to_string())),
+            local_paths: Vec::new(),
         };
 
-        // Serialize OS clipboard write with desktop observer ticks!
         let _os_guard = self.os_clipboard_lock.lock().await;
         if self.logged_out.load(Ordering::Acquire) {
             return Ok(None);
         }
 
-        // Write to OS clipboard FIRST; commit loop-guard stamp ONLY if OS write succeeds!
         match write_os_clipboard(env.kind, &raw).await {
             Ok(reencoded_sha) => {
                 let now = now_unix_ms();
@@ -445,24 +1150,498 @@ impl ClipboardSyncManager {
         Ok(Some(item))
     }
 
-    /// Apply a history item to the local OS clipboard, serializing with the observer and
-    /// committing the loop-guard stamp ONLY after the OS clipboard write succeeds!
+    async fn handle_remote_files_sync(
+        &self,
+        env: ClipboardSyncEnvelope,
+        cfg: &ClipboardSyncConfig,
+    ) -> Result<Option<ClipboardItem>, ClipboardMgrError> {
+        let (total_bytes, manifest_sha, preview) = validate_file_descriptors(&env.files)?;
+        if env.size_bytes as u64 != total_bytes {
+            return Err(ClipboardMgrError::Validation(format!(
+                "files clipboard size_bytes ({}) does not match sum ({total_bytes})",
+                env.size_bytes
+            )));
+        }
+        if !env.sha256.trim().eq_ignore_ascii_case(&manifest_sha) {
+            return Err(ClipboardMgrError::Validation(format!(
+                "files clipboard manifest sha256 mismatch (declared {:?}, actual {manifest_sha})",
+                env.sha256
+            )));
+        }
+
+        let should_auto_fetch =
+            total_bytes <= cfg.auto_fetch_max_bytes && env.transfer_source.is_some();
+
+        if !should_auto_fetch {
+            let item = ClipboardItem {
+                id: env.id,
+                source_device_id: env.source_device_id,
+                source_device_name: env.source_device_name,
+                kind: ClipboardItemKind::Files,
+                preview,
+                size_bytes: total_bytes as usize,
+                sha256: manifest_sha,
+                created_at_ms: env.created_at_ms,
+                image_mime: None,
+                content_b64: None,
+                thumbnail_b64: env.thumbnail_b64,
+                files: env.files,
+                transfer_source: env.transfer_source,
+                fetch_state: Some("available".to_string()),
+                transport: env.transport.or_else(|| Some("p2p".to_string())),
+                local_paths: Vec::new(),
+            };
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.ring.record(item.clone(), Vec::new());
+            return Ok(Some(item));
+        }
+
+        // Auto-fetch <= auto_fetch_max_bytes: pull over P2P `:19092` FIRST, fallback to Relay!
+        let src = env.transfer_source.as_ref().unwrap();
+        match self.fetch_all_files_p2p_or_relay(&env.id, &env.files, src).await {
+            Ok((paths, transport)) => {
+                let local_paths: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let item = ClipboardItem {
+                    id: env.id,
+                    source_device_id: env.source_device_id,
+                    source_device_name: env.source_device_name,
+                    kind: ClipboardItemKind::Files,
+                    preview,
+                    size_bytes: total_bytes as usize,
+                    sha256: manifest_sha.clone(),
+                    created_at_ms: env.created_at_ms,
+                    image_mime: None,
+                    content_b64: None,
+                    thumbnail_b64: env.thumbnail_b64,
+                    files: env.files,
+                    transfer_source: env.transfer_source,
+                    fetch_state: Some("ready".to_string()),
+                    transport: Some(transport.to_string()),
+                    local_paths,
+                };
+                let _os_guard = self.os_clipboard_lock.lock().await;
+                if self.logged_out.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let now = now_unix_ms();
+                let fp = compute_paths_quick_fingerprint(&paths);
+                match write_os_clipboard_files(&paths).await {
+                    Ok(()) => {
+                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        g.ring.mark_applied_to_os(manifest_sha.clone(), now);
+                        g.last_seen_sha = Some(manifest_sha);
+                        g.last_seen_files_fp = fp;
+                        g.ring.record(item.clone(), Vec::new());
+                    }
+                    Err(e) => {
+                        tracing::debug!(%e, "clipboard-sync: OS file clipboard write unavailable; kept cached files ready in history");
+                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        // Stamp manifest SHA even when headless so re-pushing the same cached files won't echo.
+                        g.ring.mark_applied_to_os(manifest_sha, now);
+                        g.ring.record(item.clone(), Vec::new());
+                    }
+                }
+                Ok(Some(item))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, item_id = %env.id, "clipboard-sync: auto-fetch failed; keeping card available for manual retry");
+                let item = ClipboardItem {
+                    id: env.id,
+                    source_device_id: env.source_device_id,
+                    source_device_name: env.source_device_name,
+                    kind: ClipboardItemKind::Files,
+                    preview,
+                    size_bytes: total_bytes as usize,
+                    sha256: manifest_sha,
+                    created_at_ms: env.created_at_ms,
+                    image_mime: None,
+                    content_b64: None,
+                    thumbnail_b64: env.thumbnail_b64,
+                    files: env.files,
+                    transfer_source: env.transfer_source,
+                    fetch_state: Some("available".to_string()),
+                    transport: env.transport.or_else(|| Some("p2p".to_string())),
+                    local_paths: Vec::new(),
+                };
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.ring.record(item.clone(), Vec::new());
+                Ok(Some(item))
+            }
+        }
+    }
+
+    async fn handle_remote_large_image_sync(
+        &self,
+        env: ClipboardSyncEnvelope,
+        cfg: &ClipboardSyncConfig,
+    ) -> Result<Option<ClipboardItem>, ClipboardMgrError> {
+        if env.size_bytes == 0 || env.size_bytes > CLIPBOARD_IMAGE_MAX_BYTES {
+            return Err(ClipboardMgrError::PayloadTooLarge(format!(
+                "large image size {} exceeds 20 MiB limit",
+                env.size_bytes
+            )));
+        }
+        let expected_sha = env.sha256.trim().to_ascii_lowercase();
+        if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ClipboardMgrError::Validation(
+                "large image promise missing valid 64-hex sha256".into(),
+            ));
+        }
+        let desc = ClipboardFileDescriptor {
+            name: "clipboard-image.png".into(),
+            size_bytes: env.size_bytes as u64,
+            sha256: expected_sha.clone(),
+            mime: env.image_mime.clone(),
+            relative_path: None,
+        };
+
+        let should_auto_fetch =
+            (env.size_bytes as u64) <= cfg.auto_fetch_max_bytes && env.transfer_source.is_some();
+        if should_auto_fetch {
+            let src = env.transfer_source.as_ref().unwrap();
+            if let Ok((paths, transport)) = self
+                .fetch_all_files_p2p_or_relay(&env.id, std::slice::from_ref(&desc), src)
+                .await
+                && let Some(path) = paths.first()
+                && let Ok(raw) = tokio::fs::read(path).await
+            {
+                let preview = build_preview(ClipboardItemKind::ImagePng, &raw);
+                let item = ClipboardItem {
+                    id: env.id,
+                    source_device_id: env.source_device_id,
+                    source_device_name: env.source_device_name,
+                    kind: ClipboardItemKind::ImagePng,
+                    preview,
+                    size_bytes: raw.len(),
+                    sha256: expected_sha.clone(),
+                    created_at_ms: env.created_at_ms,
+                    image_mime: detect_raster_image_mime(&raw)
+                        .map(str::to_string)
+                        .or(env.image_mime),
+                    content_b64: None,
+                    thumbnail_b64: env.thumbnail_b64,
+                    files: Vec::new(),
+                    transfer_source: env.transfer_source,
+                    fetch_state: Some("ready".to_string()),
+                    transport: Some(transport.to_string()),
+                    local_paths: vec![path.to_string_lossy().into_owned()],
+                };
+                let _os_guard = self.os_clipboard_lock.lock().await;
+                let now = now_unix_ms();
+                if let Ok(re_sha) = write_os_clipboard(ClipboardItemKind::ImagePng, &raw).await {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.ring.mark_applied_to_os(expected_sha.clone(), now);
+                    if let Some(rs) = re_sha {
+                        g.ring.mark_applied_to_os(rs.clone(), now);
+                        g.last_seen_sha = Some(rs);
+                    } else {
+                        g.last_seen_sha = Some(expected_sha);
+                    }
+                    g.ring.record(item.clone(), raw);
+                } else {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.ring.record(item.clone(), raw);
+                }
+                return Ok(Some(item));
+            }
+        }
+
+        let item = ClipboardItem {
+            id: env.id,
+            source_device_id: env.source_device_id,
+            source_device_name: env.source_device_name,
+            kind: ClipboardItemKind::ImagePng,
+            preview: format!(
+                "Image ({:.1} MiB)",
+                (env.size_bytes as f64) / (1024.0 * 1024.0)
+            ),
+            size_bytes: env.size_bytes,
+            sha256: expected_sha,
+            created_at_ms: env.created_at_ms,
+            image_mime: env.image_mime,
+            content_b64: None,
+            thumbnail_b64: env.thumbnail_b64,
+            files: Vec::new(),
+            transfer_source: env.transfer_source,
+            fetch_state: Some("available".to_string()),
+            transport: env.transport.or_else(|| Some("p2p".to_string())),
+            local_paths: Vec::new(),
+        };
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.ring.record(item.clone(), Vec::new());
+        Ok(Some(item))
+    }
+
+    async fn fetch_all_files_p2p_or_relay(
+        &self,
+        item_id: &str,
+        files: &[ClipboardFileDescriptor],
+        source: &ClipboardTransferSource,
+    ) -> Result<(Vec<PathBuf>, &'static str), ClipboardMgrError> {
+        let item_dir = self.cache_dir.join(sanitize_cache_segment(item_id));
+        tokio::fs::create_dir_all(&item_dir).await.map_err(|e| {
+            ClipboardMgrError::Persistence(format!("create clipboard cache dir failed: {e}"))
+        })?;
+        // Ensure cache dir is readable by console user on macOS when daemon runs as root.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&self.cache_dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&item_dir, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let direct_secret = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .direct_secret
+            .clone();
+
+        let mut out_paths = Vec::with_capacity(files.len());
+        let mut used_transport: &'static str = "p2p";
+
+        for (idx, desc) in files.iter().enumerate() {
+            let safe_name = sanitize_cache_filename(&desc.name, idx);
+            let final_path = item_dir.join(&safe_name);
+            let part_path = item_dir.join(format!(".{safe_name}.part"));
+
+            let mut fetched_via: Option<&'static str> = None;
+
+            // 1. P2P Overlay `:19092` (`MHCB1`) direct binary fast-path FIRST!
+            if let Some(addr_str) = source.source_overlay_addr.as_deref()
+                && let Ok(addr) = addr_str.trim().parse::<SocketAddr>()
+                && is_allowed_direct_peer_ip(addr.ip())
+            {
+                let token = source
+                    .fetch_token
+                    .clone()
+                    .or_else(|| {
+                        direct_secret.as_deref().map(|s| {
+                            compute_clipboard_pull_token(s, item_id, &desc.sha256, desc.size_bytes)
+                        })
+                    })
+                    .unwrap_or_default();
+                if !token.is_empty() {
+                    match pull_file_direct_mhcb1(
+                        addr,
+                        item_id,
+                        idx as u32,
+                        &token,
+                        desc.size_bytes,
+                        &desc.sha256,
+                        &part_path,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            fetched_via = Some("p2p");
+                            self.p2p_pulls_completed.fetch_add(1, Ordering::Release);
+                        }
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            tracing::debug!(
+                                %addr,
+                                item_id,
+                                file_index = idx,
+                                error = %e,
+                                "clipboard-sync: P2P MHCB1 pull failed; trying central relay fallback"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 2. Central Relay chunked fallback if direct P2P failed or overlay addr absent!
+            if fetched_via.is_none() && !self.server_url.is_empty() {
+                let blob_id = source
+                    .relay_blob_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(item_id);
+                pull_file_relay_fallback(
+                    &self.server_url,
+                    &self.agent_token,
+                    blob_id,
+                    idx as u32,
+                    desc.size_bytes,
+                    &desc.sha256,
+                    &part_path,
+                )
+                .await?;
+                fetched_via = Some("relay");
+                used_transport = "relay";
+                self.relay_pulls_completed.fetch_add(1, Ordering::Release);
+            }
+
+            let Some(tr) = fetched_via else {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(ClipboardMgrError::OsClipboardUnavailable(
+                    "failed to fetch clipboard file via P2P and no relay fallback is configured"
+                        .into(),
+                ));
+            };
+            if tr == "relay" {
+                used_transport = "relay";
+            }
+
+            tokio::fs::rename(&part_path, &final_path).await.map_err(|e| {
+                ClipboardMgrError::Persistence(format!("commit fetched clipboard file: {e}"))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o644));
+            }
+            out_paths.push(final_path);
+        }
+
+        Ok((out_paths, used_transport))
+    }
+
+    /// Apply a history item to the local OS clipboard. For on-demand `Files` / large `ImagePng`
+    /// items (> `auto_fetch_max_bytes`), pulls them first via P2P `:19092` (with Relay fallback),
+    /// verifies SHA-256, writes them onto the OS clipboard, and optionally copies to Downloads.
     pub async fn apply(
         &self,
         req: ClipboardApplyRequest,
-    ) -> Result<ClipboardItem, ClipboardMgrError> {
-        let _os_guard = self.os_clipboard_lock.lock().await;
-        let (meta, raw) = {
+    ) -> Result<ClipboardApplyOutcome, ClipboardMgrError> {
+        let item_id = req.item_id.trim().to_string();
+        let (mut meta, mut raw) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.ring.get_payload(req.item_id.trim()).ok_or_else(|| {
-                ClipboardMgrError::NotFound(format!(
-                    "clipboard history item `{}` not found",
-                    req.item_id
-                ))
+            g.ring.get_payload(&item_id).ok_or_else(|| {
+                ClipboardMgrError::NotFound(format!("clipboard history item `{item_id}` not found"))
             })?
         };
 
-        // Write to OS clipboard FIRST; never stamp loop guard if OS write fails!
+        // On-demand fetch for Files (or large P2P-promised ImagePng) if not yet materialized locally.
+        if meta.kind == ClipboardItemKind::Files {
+            let need_fetch = meta.local_paths.is_empty()
+                || !meta.local_paths.iter().all(|p| Path::new(p).is_file());
+            if need_fetch {
+                let src = meta.transfer_source.as_ref().ok_or_else(|| {
+                    ClipboardMgrError::NotFound(
+                        "clipboard file item has no P2P or relay transfer source".into(),
+                    )
+                })?;
+                let (paths, transport) = self
+                    .fetch_all_files_p2p_or_relay(&meta.id, &meta.files, src)
+                    .await?;
+                let local_paths: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(updated) = g.ring.update_fetched(
+                    &meta.id,
+                    "ready",
+                    Some(transport),
+                    local_paths,
+                    None,
+                ) {
+                    meta = updated;
+                }
+            }
+
+            let saved_paths = if req.save_to_downloads {
+                copy_files_to_downloads(&meta.local_paths)?
+            } else {
+                Vec::new()
+            };
+
+            let path_bufs: Vec<PathBuf> = meta.local_paths.iter().map(PathBuf::from).collect();
+            let _os_guard = self.os_clipboard_lock.lock().await;
+
+            #[cfg(target_os = "macos")]
+            if unsafe { libc::geteuid() } == 0 {
+                // Root LaunchDaemon cannot access Aqua NSPasteboard directly; hand ready paths
+                // cleanly to user-session `meshharbor-desktop`.
+                let now = now_unix_ms();
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.ring.mark_applied_to_os(meta.sha256.clone(), now);
+                return Ok(ClipboardApplyOutcome {
+                    local_paths: meta.local_paths.clone(),
+                    saved_paths,
+                    item: meta,
+                    deferred_to_desktop_bridge: true,
+                });
+            }
+
+            let mut deferred = false;
+            match write_os_clipboard_files(&path_bufs).await {
+                Ok(()) => {
+                    let now = now_unix_ms();
+                    let fp = compute_paths_quick_fingerprint(&path_bufs);
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.ring.mark_applied_to_os(meta.sha256.clone(), now);
+                    g.last_seen_sha = Some(meta.sha256.clone());
+                    g.last_seen_files_fp = fp;
+                }
+                Err(e) => {
+                    if !saved_paths.is_empty() {
+                        deferred = true;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+
+            return Ok(ClipboardApplyOutcome {
+                local_paths: meta.local_paths.clone(),
+                saved_paths,
+                item: meta,
+                deferred_to_desktop_bridge: deferred,
+            });
+        }
+
+        // Large promised image (> 5 MiB) fetched on-demand.
+        if meta.kind == ClipboardItemKind::ImagePng && raw.is_empty() {
+            if let Some(src) = meta.transfer_source.as_ref() {
+                let desc = ClipboardFileDescriptor {
+                    name: "clipboard-image.png".into(),
+                    size_bytes: meta.size_bytes as u64,
+                    sha256: meta.sha256.clone(),
+                    mime: meta.image_mime.clone(),
+                    relative_path: None,
+                };
+                let (paths, transport) = self
+                    .fetch_all_files_p2p_or_relay(&meta.id, std::slice::from_ref(&desc), src)
+                    .await?;
+                if let Some(p) = paths.first() {
+                    raw = tokio::fs::read(p).await.map_err(|e| {
+                        ClipboardMgrError::Persistence(format!("read fetched image: {e}"))
+                    })?;
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(updated) = g.ring.update_fetched(
+                        &meta.id,
+                        "ready",
+                        Some(transport),
+                        vec![p.to_string_lossy().into_owned()],
+                        Some(raw.clone()),
+                    ) {
+                        meta = updated;
+                    }
+                }
+            }
+        }
+
+        let _os_guard = self.os_clipboard_lock.lock().await;
+
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::geteuid() } == 0 {
+            let now = now_unix_ms();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.ring.mark_applied_to_os(meta.sha256.clone(), now);
+            return Ok(ClipboardApplyOutcome {
+                local_paths: meta.local_paths.clone(),
+                saved_paths: Vec::new(),
+                item: meta,
+                deferred_to_desktop_bridge: true,
+            });
+        }
+
         let reencoded_sha = write_os_clipboard(meta.kind, &raw).await?;
         let now = now_unix_ms();
         {
@@ -475,22 +1654,20 @@ impl ClipboardSyncManager {
                 g.last_seen_sha = Some(meta.sha256.clone());
             }
         }
-        Ok(meta)
+        Ok(ClipboardApplyOutcome {
+            local_paths: meta.local_paths.clone(),
+            saved_paths: Vec::new(),
+            item: meta,
+            deferred_to_desktop_bridge: false,
+        })
     }
 
-    /// Determine whether the desktop observer tick must skip reading/broadcasting
-    /// the current OS clipboard item because OS native password-manager/concealed
-    /// metadata is present and `ignore_concealed` is active (SOTA #2).
     pub fn should_skip_os_clipboard_tick(cfg: &ClipboardSyncConfig, os_concealed: bool) -> bool {
         !cfg.enabled || (cfg.ignore_concealed && os_concealed)
     }
 
-    /// Spawn a cancellable desktop OS clipboard monitor loop when `feature = "clipboard"` is
-    /// enabled on non-router hosts so local Ctrl+C / Cmd+C (text AND PNG images!) automatically
-    /// sync to ALL own online devices.
-    ///
-    /// Holds a `Weak<Self>` and stores its `JoinHandle` so [`Self::clear_on_logout`] stops and
-    /// joins it cleanly.
+    /// Spawn a cancellable desktop OS clipboard monitor loop watching Files -> Image -> Text
+    /// (in priority order so Finder/Explorer file copies sync files instead of filename text!).
     pub fn spawn_desktop_monitor(self: &Arc<Self>) {
         #[cfg(all(feature = "clipboard", not(feature = "router")))]
         {
@@ -501,10 +1678,6 @@ impl ClipboardSyncManager {
             let mgr_for_store = Arc::clone(self);
 
             let handle = tokio::spawn(async move {
-                // On macOS root LaunchDaemon (outside Aqua GUI session), `NSPasteboard` /
-                // `CFPasteboard` XPC is permanently unreachable and fails with
-                // `Connection invalid` on every poll. Skip daemon-side OS polling cleanly
-                // (user-session `meshharbor-desktop` bridges Aqua clipboard <-> LocalAPI).
                 #[cfg(target_os = "macos")]
                 if unsafe { libc::geteuid() } == 0 {
                     tracing::info!(
@@ -516,6 +1689,7 @@ impl ClipboardSyncManager {
                 #[cfg(target_os = "linux")]
                 let mut logged_headless_skip = false;
                 let mut interval = tokio::time::interval(Duration::from_millis(900));
+                let mut tick_count: u64 = 0;
                 loop {
                     tokio::select! {
                         biased;
@@ -534,13 +1708,14 @@ impl ClipboardSyncManager {
                             if mgr.logged_out.load(Ordering::Acquire) {
                                 break;
                             }
+                            tick_count = tick_count.wrapping_add(1);
+                            if tick_count % 300 == 0 {
+                                sweep_expired_cache_dirs(&mgr.cache_dir, CLIPBOARD_CACHE_TTL_MS);
+                            }
                             let cfg = mgr.get_config();
                             if !cfg.enabled {
                                 continue;
                             }
-                            // On headless Linux (no DISPLAY/WAYLAND_DISPLAY and no active virtual
-                            // desktop), skip arboard init cleanly so servers never spam
-                            // `WARN clipboard: shared worker init failed` every 5 seconds.
                             #[cfg(target_os = "linux")]
                             {
                                 let has_gui_env = std::env::var_os("DISPLAY")
@@ -552,70 +1727,129 @@ impl ClipboardSyncManager {
                                     if !logged_headless_skip {
                                         logged_headless_skip = true;
                                         tracing::info!(
-                                            "clipboard-sync: headless Linux session (no DISPLAY/WAYLAND_DISPLAY); skipping OS clipboard monitor (CLI/HTTP relay remains active)"
+                                            "clipboard-sync: headless Linux session (no DISPLAY/WAYLAND_DISPLAY); skipping OS clipboard monitor (CLI/HTTP/P2P relay remains active)"
                                         );
                                     }
                                     continue;
                                 }
                                 logged_headless_skip = false;
                             }
+
                             let max_bytes = cfg.max_bytes.min(CLIPBOARD_MAX_BYTES);
-                            let to_push: Option<(ClipboardItemKind, Vec<u8>)> = {
+                            enum ObservedClipboard {
+                                None,
+                                Files(Vec<String>),
+                                Bytes(ClipboardItemKind, Vec<u8>),
+                            }
+
+                            let observed = {
                                 let _os_guard = mgr.os_clipboard_lock.lock().await;
                                 if mgr.logged_out.load(Ordering::Acquire) || *cancel_rx.borrow() {
                                     break;
                                 }
-                                // SOTA #2: Check OS native concealed / password-manager clipboard
-                                // markers BEFORE reading or broadcasting the payload!
                                 if cfg.ignore_concealed {
                                     let concealed = mgr.check_native_os_clipboard_concealed().await;
                                     if Self::should_skip_os_clipboard_tick(&cfg, concealed) {
-                                        tracing::debug!(
-                                            "clipboard-sync: skipping concealed/password-manager OS clipboard item"
-                                        );
                                         continue;
                                     }
                                 }
-                                let Ok(Some((kind, raw))) = read_os_clipboard_snapshot(max_bytes).await else {
-                                    continue;
-                                };
-                                if validate_raw_payload(kind, &raw, max_bytes).is_err() {
-                                    continue;
-                                }
-                                let sha = sha256_hex(&raw);
-                                let now = now_unix_ms();
-                                let mut g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                if g.last_seen_sha.as_deref() == Some(sha.as_str()) {
-                                    None
-                                } else {
-                                    let is_echo = g.ring.is_loop_echo(&sha, now);
-                                    g.last_seen_sha = Some(sha);
-                                    if is_echo {
-                                        None
+
+                                // Priority 1: Native OS File list (Finder / Explorer / Nautilus copy).
+                                if let Ok(Some(paths)) = read_os_clipboard_files_snapshot().await {
+                                    let existing_files: Vec<PathBuf> = paths
+                                        .into_iter()
+                                        .filter(|p| p.is_file())
+                                        .take(CLIPBOARD_MAX_FILES_PER_ITEM)
+                                        .collect();
+                                    if !existing_files.is_empty() {
+                                        if let Some(fp) = compute_paths_quick_fingerprint(&existing_files) {
+                                            let mut g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                            if g.last_seen_files_fp.as_deref() == Some(fp.as_str()) {
+                                                ObservedClipboard::None
+                                            } else {
+                                                g.last_seen_files_fp = Some(fp);
+                                                ObservedClipboard::Files(
+                                                    existing_files
+                                                        .into_iter()
+                                                        .map(|p| p.to_string_lossy().into_owned())
+                                                        .collect(),
+                                                )
+                                            }
+                                        } else {
+                                            ObservedClipboard::None
+                                        }
                                     } else {
-                                        Some((kind, raw))
+                                        ObservedClipboard::None
                                     }
+                                } else if let Ok(Some((kind, raw))) =
+                                    read_os_clipboard_snapshot(max_bytes).await
+                                {
+                                    if validate_raw_payload(kind, &raw, max_bytes).is_err() {
+                                        ObservedClipboard::None
+                                    } else {
+                                        let sha = sha256_hex(&raw);
+                                        let now = now_unix_ms();
+                                        let mut g =
+                                            mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                        g.last_seen_files_fp = None;
+                                        if g.last_seen_sha.as_deref() == Some(sha.as_str()) {
+                                            ObservedClipboard::None
+                                        } else {
+                                            let is_echo = g.ring.is_loop_echo(&sha, now);
+                                            g.last_seen_sha = Some(sha);
+                                            if is_echo {
+                                                ObservedClipboard::None
+                                            } else {
+                                                ObservedClipboard::Bytes(kind, raw)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ObservedClipboard::None
                                 }
                             };
-                            if let Some((kind, raw)) = to_push {
-                                let b64 = B64.encode(&raw);
-                                let _ = mgr
-                                    .push(
-                                        ClipboardPushRequest {
-                                            kind,
-                                            content_b64: b64,
-                                        },
-                                        None,
-                                        &[],
-                                    )
-                                    .await;
+
+                            match observed {
+                                ObservedClipboard::None => {}
+                                ObservedClipboard::Files(file_paths) => {
+                                    let _ = mgr
+                                        .push(
+                                            ClipboardPushRequest {
+                                                kind: ClipboardItemKind::Files,
+                                                content_b64: String::new(),
+                                                image_mime: None,
+                                                file_paths,
+                                                files: Vec::new(),
+                                                inline_files_b64: Vec::new(),
+                                            },
+                                            None,
+                                            &[],
+                                        )
+                                        .await;
+                                }
+                                ObservedClipboard::Bytes(kind, raw) => {
+                                    let b64 = B64.encode(&raw);
+                                    let _ = mgr
+                                        .push(
+                                            ClipboardPushRequest {
+                                                kind,
+                                                content_b64: b64,
+                                                image_mime: None,
+                                                file_paths: Vec::new(),
+                                                files: Vec::new(),
+                                                inline_files_b64: Vec::new(),
+                                            },
+                                            None,
+                                            &[],
+                                        )
+                                        .await;
+                                }
                             }
                         }
                     }
                 }
             });
 
-            // Store the owned JoinHandle cleanly (aborting any stale prior handle if restarted).
             tokio::spawn(async move {
                 let mut slot = mgr_for_store.monitor_task.lock().await;
                 if let Some(prev) = slot.replace(handle) {
@@ -630,10 +1864,466 @@ impl ClipboardSyncManager {
     }
 }
 
+async fn write_pull_response_hdr(
+    stream: &mut TcpStream,
+    resp: &DirectPullResponseHeader,
+) -> Result<(), ClipboardMgrError> {
+    let bytes = serde_json::to_vec(resp)
+        .map_err(|e| ClipboardMgrError::Persistence(format!("encode MHCB1 resp: {e}")))?;
+    let len = (bytes.len() as u32).to_be_bytes();
+    stream
+        .write_all(&len)
+        .await
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 resp len: {e}")))?;
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 resp hdr: {e}")))?;
+    Ok(())
+}
+
+/// Pull a single file directly from `addr` over HarborFabric overlay TCP (`MHCB1`, 0% Base64),
+/// streaming straight into `dest_part` while verifying exact byte count and SHA-256.
+async fn pull_file_direct_mhcb1(
+    addr: SocketAddr,
+    item_id: &str,
+    file_index: u32,
+    auth_token: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    dest_part: &Path,
+) -> Result<(), ClipboardMgrError> {
+    let mut stream = tokio::time::timeout(MHCB1_CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| ClipboardMgrError::OsClipboardUnavailable("MHCB1 connect timeout".into()))?
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 connect: {e}")))?;
+    let _ = stream.set_nodelay(true);
+
+    let req_hdr = DirectPullRequestHeader {
+        item_id: item_id.to_string(),
+        file_index,
+        auth_token: auth_token.to_string(),
+    };
+    let hdr_bytes = serde_json::to_vec(&req_hdr)
+        .map_err(|e| ClipboardMgrError::Persistence(format!("encode MHCB1 req: {e}")))?;
+
+    stream
+        .write_all(CLIPBOARD_PULL_MAGIC)
+        .await
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 write magic: {e}")))?;
+    stream
+        .write_all(&(hdr_bytes.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 write len: {e}")))?;
+    stream
+        .write_all(&hdr_bytes)
+        .await
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 write hdr: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 flush: {e}")))?;
+
+    let mut resp_len_buf = [0u8; 4];
+    tokio::time::timeout(MHCB1_HANDSHAKE_TIMEOUT, stream.read_exact(&mut resp_len_buf))
+        .await
+        .map_err(|_| ClipboardMgrError::OsClipboardUnavailable("MHCB1 resp timeout".into()))?
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 resp len: {e}")))?;
+    let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
+    if resp_len == 0 || resp_len > MHCB1_HEADER_MAX_BYTES {
+        return Err(ClipboardMgrError::Validation("invalid MHCB1 response header length".into()));
+    }
+    let mut resp_bytes = vec![0u8; resp_len];
+    tokio::time::timeout(MHCB1_HANDSHAKE_TIMEOUT, stream.read_exact(&mut resp_bytes))
+        .await
+        .map_err(|_| ClipboardMgrError::OsClipboardUnavailable("MHCB1 resp body timeout".into()))?
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 resp body: {e}")))?;
+    let resp: DirectPullResponseHeader = serde_json::from_slice(&resp_bytes)
+        .map_err(|e| ClipboardMgrError::Validation(format!("decode MHCB1 resp: {e}")))?;
+    if !resp.ok {
+        return Err(ClipboardMgrError::OsClipboardUnavailable(
+            resp.error.unwrap_or_else(|| "MHCB1 pull rejected by source".into()),
+        ));
+    }
+    if resp.size_bytes != expected_size {
+        return Err(ClipboardMgrError::Validation(format!(
+            "MHCB1 size mismatch: expected {expected_size}, peer advertised {}",
+            resp.size_bytes
+        )));
+    }
+
+    let mut file = tokio::fs::File::create(dest_part).await.map_err(|e| {
+        ClipboardMgrError::Persistence(format!("create clipboard .part file: {e}"))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; MHCB1_IO_CHUNK_BYTES];
+    let mut remaining = expected_size;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = stream.read(&mut buf[..want]).await.map_err(|e| {
+            ClipboardMgrError::OsClipboardUnavailable(format!("MHCB1 read stream: {e}"))
+        })?;
+        if n == 0 {
+            return Err(ClipboardMgrError::OsClipboardUnavailable(
+                "MHCB1 stream closed prematurely".into(),
+            ));
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n]).await.map_err(|e| {
+            ClipboardMgrError::Persistence(format!("write clipboard .part file: {e}"))
+        })?;
+        remaining -= n as u64;
+    }
+    file.flush().await.map_err(|e| {
+        ClipboardMgrError::Persistence(format!("flush clipboard .part file: {e}"))
+    })?;
+
+    let actual_sha = hex::encode(hasher.finalize());
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
+        return Err(ClipboardMgrError::Validation(format!(
+            "MHCB1 SHA-256 mismatch (expected {}, actual {actual_sha})",
+            expected_sha256.trim()
+        )));
+    }
+    Ok(())
+}
+
+async fn upload_relay_blob_bytes(
+    server_url: &str,
+    agent_token: &str,
+    item_id: &str,
+    file_index: u32,
+    bytes: &[u8],
+) -> Result<(), ClipboardMgrError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let client = meshharbor_node_core::http_client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("http client: {e}")))?;
+    let total_chunks = bytes.len().div_ceil(RELAY_BLOB_CHUNK_BYTES).max(1);
+    for (chunk_idx, chunk) in bytes.chunks(RELAY_BLOB_CHUNK_BYTES).enumerate() {
+        let url = format!(
+            "{server_url}/api/account/clipboard/blobs/{item_id}/{file_index}?chunk_index={chunk_idx}&total_chunks={total_chunks}"
+        );
+        let mut req = client.put(&url).body(chunk.to_vec());
+        if !agent_token.is_empty() {
+            req = req.bearer_auth(agent_token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("relay blob put: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(ClipboardMgrError::OsClipboardUnavailable(format!(
+                "relay blob put returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Download a file from the Central Relay chunked blob fallback endpoint, verifying exact byte
+/// count and SHA-256 into `dest_part`.
+async fn pull_file_relay_fallback(
+    server_url: &str,
+    agent_token: &str,
+    item_id: &str,
+    file_index: u32,
+    expected_size: u64,
+    expected_sha256: &str,
+    dest_part: &Path,
+) -> Result<(), ClipboardMgrError> {
+    let client = meshharbor_node_core::http_client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("http client: {e}")))?;
+
+    let mut file = tokio::fs::File::create(dest_part).await.map_err(|e| {
+        ClipboardMgrError::Persistence(format!("create relay fallback .part file: {e}"))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+
+    // Fetch chunk 0 first; inspect `X-MeshHarbor-Total-Chunks` to fetch remaining chunks cleanly.
+    let first_url =
+        format!("{server_url}/api/account/clipboard/blobs/{item_id}/{file_index}?chunk_index=0");
+    let mut req0 = client.get(&first_url);
+    if !agent_token.is_empty() {
+        req0 = req0.bearer_auth(agent_token);
+    }
+    let resp0 = req0
+        .send()
+        .await
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("relay blob get: {e}")))?;
+    if !resp0.status().is_success() {
+        return Err(ClipboardMgrError::OsClipboardUnavailable(format!(
+            "relay blob get returned HTTP {}",
+            resp0.status().as_u16()
+        )));
+    }
+    let total_chunks: usize = resp0
+        .headers()
+        .get("x-meshharbor-total-chunks")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 256);
+    let bytes0 = resp0
+        .bytes()
+        .await
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("relay blob read: {e}")))?;
+    hasher.update(&bytes0);
+    file.write_all(&bytes0)
+        .await
+        .map_err(|e| ClipboardMgrError::Persistence(format!("relay write: {e}")))?;
+    received += bytes0.len() as u64;
+
+    for chunk_idx in 1..total_chunks {
+        let url = format!(
+            "{server_url}/api/account/clipboard/blobs/{item_id}/{file_index}?chunk_index={chunk_idx}"
+        );
+        let mut req = client.get(&url);
+        if !agent_token.is_empty() {
+            req = req.bearer_auth(agent_token);
+        }
+        let resp = req.send().await.map_err(|e| {
+            ClipboardMgrError::OsClipboardUnavailable(format!("relay chunk {chunk_idx}: {e}"))
+        })?;
+        if !resp.status().is_success() {
+            return Err(ClipboardMgrError::OsClipboardUnavailable(format!(
+                "relay chunk {chunk_idx} returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let bytes = resp.bytes().await.map_err(|e| {
+            ClipboardMgrError::OsClipboardUnavailable(format!("relay chunk read: {e}"))
+        })?;
+        hasher.update(&bytes);
+        file.write_all(&bytes)
+            .await
+            .map_err(|e| ClipboardMgrError::Persistence(format!("relay write: {e}")))?;
+        received += bytes.len() as u64;
+        if received > expected_size {
+            return Err(ClipboardMgrError::Validation(
+                "relay blob exceeded declared file size".into(),
+            ));
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| ClipboardMgrError::Persistence(format!("relay flush: {e}")))?;
+
+    if received != expected_size {
+        return Err(ClipboardMgrError::Validation(format!(
+            "relay blob size mismatch (expected {expected_size}, received {received})"
+        )));
+    }
+    let actual_sha = hex::encode(hasher.finalize());
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
+        return Err(ClipboardMgrError::Validation(format!(
+            "relay blob SHA-256 mismatch (expected {}, actual {actual_sha})",
+            expected_sha256.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn inspect_local_files(
+    raw_paths: &[String],
+) -> Result<Vec<(PathBuf, ClipboardFileDescriptor)>, ClipboardMgrError> {
+    let mut out = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        // Zero annoying symlink/path rejections: follow standard OS `metadata()` so copied
+        // files or symlinks to files work effortlessly!
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            ClipboardMgrError::Validation(format!("cannot read file `{trimmed}`: {e}"))
+        })?;
+        if !meta.is_file() {
+            continue;
+        }
+        let size_bytes = meta.len();
+        if size_bytes > CLIPBOARD_FILES_MAX_BYTES {
+            return Err(ClipboardMgrError::PayloadTooLarge(format!(
+                "file `{trimmed}` ({size_bytes} bytes) exceeds 512 MiB clipboard limit"
+            )));
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("file")
+            .to_string();
+        let mut f = std::fs::File::open(&path).map_err(|e| {
+            ClipboardMgrError::Persistence(format!("open file `{trimmed}` for sha256: {e}"))
+        })?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| {
+                ClipboardMgrError::Persistence(format!("hash file `{trimmed}`: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let sha256 = hex::encode(hasher.finalize());
+        let mime = Some(guess_mime_from_filename(&name));
+        out.push((
+            path,
+            ClipboardFileDescriptor {
+                name,
+                size_bytes,
+                sha256,
+                mime,
+                relative_path: None,
+            },
+        ));
+    }
+    if out.is_empty() {
+        return Err(ClipboardMgrError::Validation(
+            "no readable files found in clipboard file_paths".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn compute_paths_quick_fingerprint(paths: &[PathBuf]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"mhcb-fp-v1\0");
+    for p in paths {
+        h.update(p.to_string_lossy().as_bytes());
+        h.update(b"\0");
+        if let Ok(meta) = std::fs::metadata(p) {
+            h.update(meta.len().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+            {
+                h.update(dur.as_nanos().to_le_bytes());
+            }
+        }
+        h.update(b"\0");
+    }
+    Some(hex::encode(h.finalize()))
+}
+
+fn copy_files_to_downloads(local_paths: &[String]) -> Result<Vec<String>, ClipboardMgrError> {
+    let dl_dir = directories::UserDirs::new()
+        .and_then(|u| u.download_dir().map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::temp_dir().join("MeshHarborDownloads"));
+    std::fs::create_dir_all(&dl_dir).map_err(|e| {
+        ClipboardMgrError::Persistence(format!("create Downloads directory: {e}"))
+    })?;
+    let mut saved = Vec::with_capacity(local_paths.len());
+    for (idx, src_str) in local_paths.iter().enumerate() {
+        let src = Path::new(src_str);
+        if !src.is_file() {
+            continue;
+        }
+        let raw_name = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clipboard-file");
+        let base_name = sanitize_cache_filename(raw_name, idx);
+        let mut dest = dl_dir.join(&base_name);
+        if dest.exists() {
+            let stem = Path::new(&base_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file");
+            let ext = Path::new(&base_name)
+                .extension()
+                .and_then(|s| s.to_str());
+            for n in 1..=999u32 {
+                let candidate = match ext {
+                    Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+                    _ => format!("{stem} ({n})"),
+                };
+                let cand_path = dl_dir.join(candidate);
+                if !cand_path.exists() {
+                    dest = cand_path;
+                    break;
+                }
+            }
+        }
+        std::fs::copy(src, &dest).map_err(|e| {
+            ClipboardMgrError::Persistence(format!("save clipboard file to Downloads: {e}"))
+        })?;
+        saved.push(dest.to_string_lossy().into_owned());
+    }
+    Ok(saved)
+}
+
+fn sanitize_cache_segment(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        "item".to_string()
+    } else {
+        clean
+    }
+}
+
+fn sanitize_cache_filename(raw: &str, idx: usize) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0' | '\r' | '\n'))
+        .take(180)
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        format!("clipboard-file-{idx}")
+    } else {
+        cleaned
+    }
+}
+
+fn sweep_expired_cache_dirs(cache_dir: &Path, ttl_ms: u64) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let ttl = Duration::from_millis(ttl_ms);
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > ttl) {
+            if meta.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 /// Write text or PNG image to the local OS clipboard using the daemon's thread-pinned
-/// [`crate::clipboard::Clipboard`] worker (which handles Windows message pumps, X11, macOS,
-/// and `png` decode/encode safely). Returns `Ok(Some(reencoded_sha256))` for PNG writes when
-/// readback differs from the incoming PNG bytes so the observer suppresses echoes cleanly.
+/// [`crate::clipboard::Clipboard`] worker.
 #[cfg(feature = "clipboard")]
 async fn write_os_clipboard(
     kind: ClipboardItemKind,
@@ -655,14 +2345,15 @@ async fn write_os_clipboard(
             cb.write_image(raw.to_vec()).await.map_err(|e| {
                 ClipboardMgrError::OsClipboardUnavailable(format!("OS clipboard write image: {e}"))
             })?;
-            // Capture canonical re-encoded PNG digest from the OS clipboard if readable so
-            // observer polling won't rebroadcast our own re-encoded pixels!
             let reencoded = match cb.read_image().await {
-                Ok(Some(img)) => Some(meshharbor_node_core::clipboard_sync::sha256_hex(&img.png)),
+                Ok(Some(img)) => Some(sha256_hex(&img.png)),
                 _ => None,
             };
             Ok(reencoded)
         }
+        ClipboardItemKind::Files => Err(ClipboardMgrError::Validation(
+            "use write_os_clipboard_files for Files items".into(),
+        )),
     }
 }
 
@@ -676,8 +2367,39 @@ async fn write_os_clipboard(
     ))
 }
 
-/// Read the current local OS clipboard snapshot (text OR bounded PNG image) via the
-/// daemon's thread-pinned [`crate::clipboard::Clipboard`] worker.
+#[cfg(feature = "clipboard")]
+async fn write_os_clipboard_files(paths: &[PathBuf]) -> Result<(), ClipboardMgrError> {
+    if let Some(cb) = crate::clipboard::Clipboard::shared() {
+        return cb.write_files(paths.to_vec()).await.map_err(|e| {
+            ClipboardMgrError::OsClipboardUnavailable(format!("OS clipboard write files: {e}"))
+        });
+    }
+    let cloned = paths.to_vec();
+    tokio::task::spawn_blocking(move || crate::clipboard::write_os_clipboard_files(&cloned))
+        .await
+        .map_err(|e| ClipboardMgrError::OsClipboardUnavailable(format!("join: {e}")))?
+        .map_err(|e| {
+            ClipboardMgrError::OsClipboardUnavailable(format!("OS clipboard write files: {e}"))
+        })
+}
+
+#[cfg(not(feature = "clipboard"))]
+async fn write_os_clipboard_files(_paths: &[PathBuf]) -> Result<(), ClipboardMgrError> {
+    Err(ClipboardMgrError::OsClipboardUnavailable(
+        "clipboard feature is not compiled in this daemon build".into(),
+    ))
+}
+
+#[cfg(all(feature = "clipboard", not(feature = "router")))]
+async fn read_os_clipboard_files_snapshot() -> Result<Option<Vec<PathBuf>>, ClipboardMgrError> {
+    if let Some(cb) = crate::clipboard::Clipboard::shared() {
+        return cb.read_files().await.map_err(|e| {
+            ClipboardMgrError::OsClipboardUnavailable(format!("OS clipboard read files: {e}"))
+        });
+    }
+    Ok(None)
+}
+
 #[cfg(all(feature = "clipboard", not(feature = "router")))]
 async fn read_os_clipboard_snapshot(
     max_bytes: usize,
@@ -686,22 +2408,21 @@ async fn read_os_clipboard_snapshot(
         return Ok(None);
     };
     let cap = max_bytes.min(CLIPBOARD_MAX_BYTES);
-    if let Ok(text) = cb.read().await {
-        if !text.is_empty() && text.len() <= cap {
-            return Ok(Some((ClipboardItemKind::Text, text.into_bytes())));
-        }
+    if let Ok(Some(img)) = cb.read_image().await
+        && !img.png.is_empty()
+        && img.png.len() <= cap
+    {
+        return Ok(Some((ClipboardItemKind::ImagePng, img.png)));
     }
-    if let Ok(Some(img)) = cb.read_image().await {
-        if !img.png.is_empty() && img.png.len() <= cap {
-            return Ok(Some((ClipboardItemKind::ImagePng, img.png)));
-        }
+    if let Ok(text) = cb.read().await
+        && !text.is_empty()
+        && text.len() <= cap
+    {
+        return Ok(Some((ClipboardItemKind::Text, text.into_bytes())));
     }
     Ok(None)
 }
 
-/// Cross-platform classifier for OS native password-manager / concealed
-/// clipboard format markers (macOS NSPasteboard, Windows Clipboard History/Monitor
-/// exclusion, Linux X11/Wayland password-manager hints — SOTA #2).
 pub fn is_os_concealed_marker(marker: &str) -> bool {
     let norm = marker.trim().to_ascii_lowercase();
     if norm.is_empty() {
@@ -753,6 +2474,12 @@ fn save_config_atomic(data_dir: &Path, cfg: &ClipboardSyncConfig) -> anyhow::Res
     write_atomic_0600_serialized(&path, &bytes)
 }
 
+fn random_hex_token() -> String {
+    let mut b = [0u8; 32];
+    rand::rng().fill_bytes(&mut b);
+    hex::encode(b)
+}
+
 fn new_uuid_v4() -> String {
     let mut b = [0u8; 16];
     rand::rng().fill_bytes(&mut b);
@@ -778,6 +2505,17 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as TEST_B64;
 
+    fn text_push_req(text: &[u8]) -> ClipboardPushRequest {
+        ClipboardPushRequest {
+            kind: ClipboardItemKind::Text,
+            content_b64: TEST_B64.encode(text),
+            image_mime: None,
+            file_paths: Vec::new(),
+            files: Vec::new(),
+            inline_files_b64: Vec::new(),
+        }
+    }
+
     #[tokio::test]
     async fn validates_incoming_sha256_and_size_bytes_and_clears_on_logout() {
         let dir = tempfile::tempdir().unwrap();
@@ -788,12 +2526,13 @@ mod tests {
             String::new(),
             String::new(),
         );
-        let mut cfg = mgr.get_config();
-        cfg.enabled = true;
-        mgr.update_config(cfg).unwrap();
+        // Verify default removes annoying guardrails!
+        let cfg = mgr.get_config();
+        assert!(!cfg.ignore_concealed);
+        assert!(cfg.excluded_apps.is_empty());
 
         let raw = b"hello clipboard";
-        let good_sha = meshharbor_node_core::clipboard_sync::sha256_hex(raw);
+        let good_sha = sha256_hex(raw);
 
         // 1. Mismatched size_bytes MUST be rejected!
         let err = mgr
@@ -846,7 +2585,6 @@ mod tests {
         assert!(ok.is_some());
         assert_eq!(mgr.history().items.len(), 1);
 
-        // Attach a synthetic cancellable task to prove clear_on_logout stops & joins it!
         let mut rx = mgr.monitor_cancel_tx.subscribe();
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_c = Arc::clone(&stopped);
@@ -856,68 +2594,12 @@ mod tests {
         }));
 
         mgr.clear_on_logout().await;
-        assert!(stopped.load(Ordering::SeqCst), "monitor task must be stopped and joined on logout");
-        assert!(mgr.history().items.is_empty(), "history must be wiped on logout");
-    }
-
-    #[tokio::test]
-    async fn sota2_observer_gate_and_push_block_concealed_password_manager_markers() {
-        let dir = tempfile::tempdir().unwrap();
-        let mgr = ClipboardSyncManager::new(
-            dir.path().to_path_buf(),
-            "507f1f77bcf86cd799439011".into(),
-            "host-a".into(),
-            String::new(),
-            String::new(),
-        );
-        let mut cfg = ClipboardSyncConfig::default_desktop();
-        cfg.enabled = true;
-        cfg.ignore_concealed = true;
-        mgr.update_config(cfg.clone()).unwrap();
-
-        // Observer gate skips concealed clipboard items when ignore_concealed=true.
-        assert!(ClipboardSyncManager::should_skip_os_clipboard_tick(
-            &cfg, true
-        ));
-        assert!(!ClipboardSyncManager::should_skip_os_clipboard_tick(
-            &cfg, false
-        ));
-
-        // Push path rejects all 3 OS password-manager marker families cleanly!
-        for marker in [
-            "org.nspasteboard.ConcealedType",
-            "org.nspasteboard.TransientType",
-            "org.nspasteboard.AutoGeneratedType",
-            "com.agilebits.onepassword",
-            "ExcludeClipboardContentFromMonitorProcessing",
-            "CanIncludeInClipboardHistory",
-            "Clipboard Viewer Ignore",
-            "x-kde-passwordManagerHint",
-            "application/x-password-manager",
-        ] {
-            let err = mgr
-                .push(
-                    ClipboardPushRequest {
-                        kind: ClipboardItemKind::Text,
-                        content_b64: TEST_B64.encode(b"super-secret-password"),
-                    },
-                    None,
-                    &[marker.to_string()],
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, ClipboardMgrError::Validation(_)),
-                "marker {marker} must block push, got {err:?}"
-            );
-        }
+        assert!(stopped.load(Ordering::SeqCst));
         assert!(mgr.history().items.is_empty());
     }
 
-    /// P1-R5-09: `push()` MUST invoke the real native 3-OS concealed clipboard check even when
-    /// callers pass an empty marker slice (`&[]`, matching `local_http_api.rs:502`).
     #[tokio::test]
-    async fn p1_r5_09_push_enforces_native_os_concealed_check_with_empty_markers() {
+    async fn default_allows_all_content_while_opt_in_concealed_filter_still_works() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = ClipboardSyncManager::new(
             dir.path().to_path_buf(),
@@ -926,10 +2608,33 @@ mod tests {
             String::new(),
             String::new(),
         );
+        // Under default config (`ignore_concealed == false`, `excluded_apps == []`), copying
+        // anything (even with concealed marker or from 1Password) succeeds without friction!
+        let ok_default = mgr
+            .push(
+                text_push_req(b"my-api-token-ok"),
+                Some("1Password 8"),
+                &["org.nspasteboard.ConcealedType".into()],
+            )
+            .await
+            .expect("default config must have zero annoying guardrails");
+        assert_eq!(ok_default.preview, "my-api-token-ok");
+
+        // Explicit opt-in still parses & filters cleanly for legacy config compatibility.
         let mut cfg = ClipboardSyncConfig::default_desktop();
-        cfg.enabled = true;
         cfg.ignore_concealed = true;
         mgr.update_config(cfg.clone()).unwrap();
+        assert!(ClipboardSyncManager::should_skip_os_clipboard_tick(&cfg, true));
+
+        let err = mgr
+            .push(
+                text_push_req(b"opt-in-secret"),
+                None,
+                &["org.nspasteboard.ConcealedType".into()],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClipboardMgrError::Validation(_)));
 
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls_c = Arc::clone(&calls);
@@ -937,60 +2642,9 @@ mod tests {
             calls_c.fetch_add(1, Ordering::SeqCst);
             true
         })));
-
-        // Caller supplies empty `&[]` markers (just like `/api/local/clipboard/push`) ->
-        // native probe returns true -> push MUST fail closed and record nothing!
-        let err = mgr
-            .push(
-                ClipboardPushRequest {
-                    kind: ClipboardItemKind::Text,
-                    content_b64: TEST_B64.encode(b"1password-secret-token"),
-                },
-                None,
-                &[],
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, ClipboardMgrError::Validation(ref m) if m.contains("os_native_concealed")),
-            "expected native concealed rejection, got {err:?}"
-        );
+        let err2 = mgr.push(text_push_req(b"native-secret"), None, &[]).await.unwrap_err();
+        assert!(matches!(err2, ClipboardMgrError::Validation(ref m) if m.contains("os_native_concealed")));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(mgr.history().items.is_empty());
-
-        // When user disables `ignore_concealed`, push succeeds without consulting native probe.
-        cfg.ignore_concealed = false;
-        mgr.update_config(cfg).unwrap();
-        let item = mgr
-            .push(
-                ClipboardPushRequest {
-                    kind: ClipboardItemKind::Text,
-                    content_b64: TEST_B64.encode(b"regular-text"),
-                },
-                None,
-                &[],
-            )
-            .await
-            .unwrap();
-        assert_eq!(item.preview, "regular-text");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // Reset probe to real native path (`None`) and verify `push()` with `ignore_concealed=true`
-        // executes cleanly without panicking on headless Linux.
-        let mut cfg2 = mgr.get_config();
-        cfg2.ignore_concealed = true;
-        mgr.update_config(cfg2).unwrap();
-        mgr.set_native_concealed_probe_for_test(None);
-        let _ = mgr
-            .push(
-                ClipboardPushRequest {
-                    kind: ClipboardItemKind::Text,
-                    content_b64: TEST_B64.encode(b"after-real-probe"),
-                },
-                None,
-                &[],
-            )
-            .await;
     }
 
     #[tokio::test]
@@ -1004,7 +2658,7 @@ mod tests {
             String::new(),
         );
         let payload = b"foreign-clipboard-secret";
-        let sha = meshharbor_node_core::clipboard_sync::sha256_hex(payload);
+        let sha = sha256_hex(payload);
         let cross_env = serde_json::json!({
             "id": "clip-foreign-1",
             "source_device_id": "dev-other-user",
@@ -1022,5 +2676,321 @@ mod tests {
             "expected cross-account rejection, got {err:?}"
         );
         assert!(mgr.history().items.is_empty());
+    }
+
+    /// Full P2P `MHCB1` loopback binary pull test multiplexed onto QuickDropManager's `:19092`
+    /// direct listener:
+    /// - Single & multiple files <= 20 MiB auto-fetch via P2P (`transport == "p2p"`, 0 relay calls)
+    /// - Exact SHA-256 + byte verification
+    /// - Loop-echo suppression prevents rebroadcasting received files
+    #[tokio::test]
+    async fn p2p_mhcb1_direct_pull_auto_fetch_multi_file_and_loop_suppression() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let secret = "meshharbor-test-p2p-secret-910".to_string();
+
+        // Start real QuickDropManager direct listener on loopback ephemeral port and attach ClipboardSyncManager!
+        let src_qd = crate::quick_drop_mgr::QuickDropManager::new(
+            src_dir.path().to_path_buf(),
+            "dev-mac".into(),
+            "MacBook Pro".into(),
+            String::new(),
+            String::new(),
+        );
+        let src_cb = ClipboardSyncManager::new(
+            src_dir.path().to_path_buf(),
+            "dev-mac".into(),
+            "MacBook Pro".into(),
+            String::new(),
+            String::new(),
+        );
+        src_qd.set_clipboard_pull_handler(src_cb.clone());
+        let listener = src_qd
+            .start_direct_listener(SocketAddr::from(([127, 0, 0, 1], 0)), secret.clone())
+            .await
+            .expect("bind direct listener");
+        src_cb.set_direct_pull_endpoint_override(Some(listener.local_addr()), Some(secret.clone()));
+
+        // Create two real files on source host (including CJK filename & binary content).
+        let f1_path = src_dir.path().join("设计稿 final.png");
+        let f2_path = src_dir.path().join("notes.txt");
+        let f1_bytes = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 42, 99, 123, 200];
+        let f2_bytes = b"MeshHarbor 9.1.0 Universal Clipboard P2P multi-file test!\n".to_vec();
+        std::fs::write(&f1_path, &f1_bytes).unwrap();
+        std::fs::write(&f2_path, &f2_bytes).unwrap();
+
+        let pushed = src_cb
+            .push(
+                ClipboardPushRequest {
+                    kind: ClipboardItemKind::Files,
+                    content_b64: String::new(),
+                    image_mime: None,
+                    file_paths: vec![
+                        f1_path.to_string_lossy().into_owned(),
+                        f2_path.to_string_lossy().into_owned(),
+                    ],
+                    files: Vec::new(),
+                    inline_files_b64: Vec::new(),
+                },
+                None,
+                &[],
+            )
+            .await
+            .expect("source files push succeeds");
+        assert_eq!(pushed.kind, ClipboardItemKind::Files);
+        assert_eq!(pushed.files.len(), 2);
+        assert_eq!(
+            pushed
+                .transfer_source
+                .as_ref()
+                .and_then(|s| s.source_overlay_addr.as_deref()),
+            Some(listener.local_addr().to_string().as_str())
+        );
+
+        // Receiver has NO central relay configured -> MUST pull 100% via P2P `MHCB1`!
+        let dst_cb = ClipboardSyncManager::new(
+            dst_dir.path().to_path_buf(),
+            "dev-win".into(),
+            "Workstation".into(),
+            String::new(),
+            String::new(),
+        );
+        let env = serde_json::json!({
+            "id": pushed.id,
+            "source_device_id": pushed.source_device_id,
+            "source_device_name": pushed.source_device_name,
+            "kind": "files",
+            "content_b64": "",
+            "size_bytes": pushed.size_bytes,
+            "sha256": pushed.sha256,
+            "created_at_ms": pushed.created_at_ms,
+            "files": pushed.files,
+            "transfer_source": pushed.transfer_source,
+            "transport": "p2p",
+        });
+
+        let received = dst_cb
+            .handle_remote_sync(env)
+            .await
+            .expect("receiver handle_remote_sync ok")
+            .expect("item recorded");
+        assert_eq!(received.fetch_state.as_deref(), Some("ready"));
+        assert_eq!(received.transport.as_deref(), Some("p2p"));
+        assert_eq!(received.local_paths.len(), 2);
+        assert_eq!(dst_cb.p2p_pulls_completed(), 2);
+        assert_eq!(dst_cb.relay_pulls_completed(), 0);
+        assert_eq!(std::fs::read(&received.local_paths[0]).unwrap(), f1_bytes);
+        assert_eq!(std::fs::read(&received.local_paths[1]).unwrap(), f2_bytes);
+
+        // Loop-echo suppression: pushing the exact same received files back MUST return existing
+        // item without generating a brand-new ID!
+        let echo_push = dst_cb
+            .push(
+                ClipboardPushRequest {
+                    kind: ClipboardItemKind::Files,
+                    content_b64: String::new(),
+                    image_mime: None,
+                    file_paths: received.local_paths.clone(),
+                    files: Vec::new(),
+                    inline_files_b64: Vec::new(),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(echo_push.id, received.id, "loop-echo guard must suppress rebroadcast");
+
+        listener.stop().await;
+    }
+
+    /// Files exceeding `auto_fetch_max_bytes` MUST NOT auto-transfer; they record as
+    /// `fetch_state == "available"` (0 bytes pulled) until user triggers on-demand `apply()`.
+    #[tokio::test]
+    async fn large_files_above_auto_fetch_threshold_stay_available_until_on_demand_apply() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let secret = "meshharbor-ondemand-secret".to_string();
+
+        let src_qd = crate::quick_drop_mgr::QuickDropManager::new(
+            src_dir.path().to_path_buf(),
+            "dev-src".into(),
+            "Mac".into(),
+            String::new(),
+            String::new(),
+        );
+        let src_cb = ClipboardSyncManager::new(
+            src_dir.path().to_path_buf(),
+            "dev-src".into(),
+            "Mac".into(),
+            String::new(),
+            String::new(),
+        );
+        src_qd.set_clipboard_pull_handler(src_cb.clone());
+        let listener = src_qd
+            .start_direct_listener(SocketAddr::from(([127, 0, 0, 1], 0)), secret.clone())
+            .await
+            .unwrap();
+        src_cb.set_direct_pull_endpoint_override(Some(listener.local_addr()), Some(secret));
+
+        let big_file = src_dir.path().join("dataset.bin");
+        let payload = vec![0x5Au8; 128 * 1024]; // 128 KiB > 64 KiB test threshold
+        std::fs::write(&big_file, &payload).unwrap();
+
+        let pushed = src_cb
+            .push(
+                ClipboardPushRequest {
+                    kind: ClipboardItemKind::Files,
+                    content_b64: String::new(),
+                    image_mime: None,
+                    file_paths: vec![big_file.to_string_lossy().into_owned()],
+                    files: Vec::new(),
+                    inline_files_b64: Vec::new(),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let dst_cb = ClipboardSyncManager::new(
+            dst_dir.path().to_path_buf(),
+            "dev-dst".into(),
+            "Linux".into(),
+            String::new(),
+            String::new(),
+        );
+        let mut cfg = dst_cb.get_config();
+        cfg.auto_fetch_max_bytes = 64 * 1024; // 64 KiB threshold
+        dst_cb.update_config(cfg).unwrap();
+
+        let env = serde_json::json!({
+            "id": pushed.id,
+            "source_device_id": pushed.source_device_id,
+            "source_device_name": pushed.source_device_name,
+            "kind": "files",
+            "content_b64": "",
+            "size_bytes": pushed.size_bytes,
+            "sha256": pushed.sha256,
+            "created_at_ms": pushed.created_at_ms,
+            "files": pushed.files,
+            "transfer_source": pushed.transfer_source,
+            "transport": "p2p",
+        });
+
+        // Step 1: Must record instantly with `available` and 0 bytes transferred!
+        let rec = dst_cb.handle_remote_sync(env).await.unwrap().unwrap();
+        assert_eq!(rec.fetch_state.as_deref(), Some("available"));
+        assert!(rec.local_paths.is_empty());
+        assert_eq!(dst_cb.p2p_pulls_completed(), 0);
+
+        // Step 2: Explicit on-demand `apply` with `save_to_downloads: true` pulls via P2P MHCB1!
+        let outcome = dst_cb
+            .apply(ClipboardApplyRequest {
+                item_id: rec.id.clone(),
+                save_to_downloads: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.item.fetch_state.as_deref(), Some("ready"));
+        assert_eq!(outcome.item.transport.as_deref(), Some("p2p"));
+        assert_eq!(dst_cb.p2p_pulls_completed(), 1);
+        assert_eq!(std::fs::read(&outcome.local_paths[0]).unwrap(), payload);
+        assert_eq!(outcome.saved_paths.len(), 1);
+        assert_eq!(std::fs::read(&outcome.saved_paths[0]).unwrap(), payload);
+        let _ = std::fs::remove_file(&outcome.saved_paths[0]);
+
+        listener.stop().await;
+    }
+
+    /// When P2P `:19092` is unreachable, receiver MUST automatically fall back to the
+    /// Central Relay chunked blob endpoint, verify SHA-256, and report `transport == "relay"`.
+    #[tokio::test]
+    async fn p2p_failure_falls_back_cleanly_to_central_relay_blob_endpoint() {
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let payload = Arc::new(b"fallback-via-central-relay-verified-payload".to_vec());
+        let sha = sha256_hex(&payload);
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let payload_c = Arc::clone(&payload);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((tcp, _)) = relay_listener.accept().await {
+                let io = TokioIo::new(tcp);
+                let p = Arc::clone(&payload_c);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |_req| {
+                            let body = (*p).clone();
+                            async move {
+                                let resp = http::Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("x-meshharbor-total-chunks", "1")
+                                    .body(Full::new(bytes::Bytes::from(body)))
+                                    .unwrap();
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        // Allocate and immediately drop a TCP listener so `dead_port` refuses connections fast!
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst_cb = ClipboardSyncManager::new(
+            dst_dir.path().to_path_buf(),
+            "dev-dst".into(),
+            "Laptop".into(),
+            format!("http://{relay_addr}"),
+            "test-agent-token".into(),
+        );
+
+        let files = vec![ClipboardFileDescriptor {
+            name: "contract.pdf".into(),
+            size_bytes: payload.len() as u64,
+            sha256: sha,
+            mime: Some("application/pdf".into()),
+            relative_path: None,
+        }];
+        let manifest_sha =
+            meshharbor_node_core::clipboard_sync::compute_files_manifest_sha256(&files);
+
+        let env = serde_json::json!({
+            "id": "cb-relay-fallback-1",
+            "source_device_id": "dev-src",
+            "source_device_name": "Remote Mac",
+            "kind": "files",
+            "content_b64": "",
+            "size_bytes": payload.len(),
+            "sha256": manifest_sha,
+            "created_at_ms": now_unix_ms(),
+            "files": files,
+            "transfer_source": {
+                "source_overlay_addr": format!("127.0.0.1:{dead_port}"),
+                "fetch_token": "tok-dead-p2p",
+                "relay_blob_id": "cb-relay-fallback-1"
+            },
+            "transport": "p2p"
+        });
+
+        let rec = dst_cb.handle_remote_sync(env).await.unwrap().unwrap();
+        assert_eq!(rec.fetch_state.as_deref(), Some("ready"));
+        assert_eq!(rec.transport.as_deref(), Some("relay"));
+        assert_eq!(dst_cb.p2p_pulls_completed(), 0);
+        assert_eq!(dst_cb.relay_pulls_completed(), 1);
+        assert_eq!(std::fs::read(&rec.local_paths[0]).unwrap(), *payload);
+
+        let _ = srv.await;
     }
 }

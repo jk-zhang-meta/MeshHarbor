@@ -1330,7 +1330,59 @@ function createInitialMockState(): MockInternalState {
     ],
   }
 
+  const MOCK_PNG_THUMB_B64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAYAAABOzvzpAAAAa0lEQVR42u3asQ2AIBBAUZZxCsZxE9d0A+gtlYYBKIDE3CP5ydWvuGtIx1m/yCUAfcjXEyoAAAAAAAAAAAAAowB/ewAAAADgCgAAAADALIC7vNsDAACAJQgAAAAAAAAAAAAAAIC1AH6JBa0Bfm4ofRzHgYMAAAAASUVORK5CYII='
+
   const clipboardHistory: ClipboardHistoryItem[] = [
+    {
+      id: 'cb-files-ready',
+      source_device_id: '676000000000000000000001',
+      source_device_name: 'MacBook Pro M4 Max',
+      kind: 'files',
+      preview: 'Q4-Architecture-Notes.pdf +1 files (3.4 MiB)',
+      size_bytes: 3_565_158,
+      sha256: 'f1a2b3c4d5e60718293a4b5c6d7e8f90f1a2b3c4d5e60718293a4b5c6d7e8f90',
+      created_at_ms: now - 18_000,
+      files: [
+        {
+          name: 'Q4-Architecture-Notes.pdf',
+          size_bytes: 2_621_440,
+          sha256: '11'.repeat(32),
+          mime: 'application/pdf',
+        },
+        {
+          name: 'network-topology.png',
+          size_bytes: 943_718,
+          sha256: '22'.repeat(32),
+          mime: 'image/png',
+        },
+      ],
+      transfer_source: {
+        source_overlay_addr: '100.64.0.12:19092',
+        fetch_token: 'mock-p2p-token-1',
+        expires_at_ms: now + 600_000,
+      },
+      fetch_state: 'ready',
+      transport: 'p2p',
+      local_paths: [
+        '/tmp/clipboard-cache/cb-files-ready/Q4-Architecture-Notes.pdf',
+        '/tmp/clipboard-cache/cb-files-ready/network-topology.png',
+      ],
+    },
+    {
+      id: 'cb-img-1',
+      source_device_id: '676000000000000000000003',
+      source_device_name: 'Surface Laptop Studio',
+      kind: 'image_png',
+      preview: 'PNG image (148.2 KiB)',
+      image_mime: 'image/png',
+      content_b64: MOCK_PNG_THUMB_B64,
+      size_bytes: 151_756,
+      sha256: 'e1b2c3d4e5f60718293a4b5c6d7e8f90e1b2c3d4e5f60718293a4b5c6d7e8f90',
+      created_at_ms: now - 35_000,
+      fetch_state: 'ready',
+      transport: 'p2p',
+    },
     {
       id: 'cb-1',
       source_device_id: '676000000000000000000001',
@@ -1338,18 +1390,35 @@ function createInitialMockState(): MockInternalState {
       kind: 'text',
       preview: 'export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=4,5,6,7',
       size_bytes: 64,
-      sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
-      created_at_ms: now - 42_000,
+      sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      created_at_ms: now - 92_000,
+      fetch_state: 'ready',
+      transport: 'inline',
     },
     {
-      id: 'cb-2',
+      id: 'cb-files-ondemand',
       source_device_id: '676000000000000000000004',
       source_device_name: 'siat63 · 8×H100',
-      kind: 'text',
-      preview: 'https://www.itachi.fans/meshharbor/tenant/6760000000000000000000aa/gpu',
-      size_bytes: 70,
-      sha256: 'b2c3d4e5f60718293a4b5c6d7e8f90a1',
+      kind: 'files',
+      preview: 'checkpoint-epoch-12.safetensors (148.0 MiB)',
+      size_bytes: 155_189_248,
+      sha256: 'd4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3',
       created_at_ms: now - 6 * 60_000,
+      files: [
+        {
+          name: 'checkpoint-epoch-12.safetensors',
+          size_bytes: 155_189_248,
+          sha256: '33'.repeat(32),
+          mime: 'application/octet-stream',
+        },
+      ],
+      transfer_source: {
+        source_overlay_addr: '100.64.0.63:19092',
+        fetch_token: 'mock-p2p-token-large',
+        expires_at_ms: now + 600_000,
+      },
+      fetch_state: 'available',
+      transport: 'p2p',
     },
     {
       id: 'cb-3',
@@ -1358,8 +1427,10 @@ function createInitialMockState(): MockInternalState {
       kind: 'text',
       preview: 'ssh -J isvoro-hk ubuntu@100.64.0.63',
       size_bytes: 36,
-      sha256: 'c3d4e5f60718293a4b5c6d7e8f90a1b2',
+      sha256: 'c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2',
       created_at_ms: now - 24 * 60_000,
+      fetch_state: 'ready',
+      transport: 'relay',
     },
   ]
 
@@ -1600,7 +1671,8 @@ function createInitialMockState(): MockInternalState {
     clipboardConfig: {
       enabled: true,
       max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
-      ignore_concealed: true,
+      auto_fetch_max_bytes: 20 * 1024 * 1024,
+      ignore_concealed: false,
       excluded_apps: [...DEFAULT_CLIPBOARD_EXCLUDED_APPS],
     },
     clipboardHistory,
@@ -2678,42 +2750,105 @@ export function createMockDesktopApi(): DesktopApi {
         return this.getConfig()
       },
       async getHistory() {
-        return { items: getState().clipboardHistory.map((i) => ({ ...i })) }
+        return {
+          items: getState().clipboardHistory.map((i) => ({
+            ...i,
+            files: i.files ? i.files.map((f) => ({ ...f })) : undefined,
+            local_paths: i.local_paths ? [...i.local_paths] : undefined,
+          })),
+        }
+      },
+      async pickFiles() {
+        return [
+          { path: '/Users/demo/Desktop/release-notes.md', name: 'release-notes.md', size: 18_432 },
+          { path: '/Users/demo/Desktop/benchmark.csv', name: 'benchmark.csv', size: 245_760 },
+        ]
       },
       async push(req) {
         const st = getState()
         const selfDevice = st.devices.find((d) => d.is_self) ?? st.devices[0]
-        let preview = '[PNG Image]'
-        let size = req.content_b64.length
+        const sha = `mock${++st.nextId}sha256`.padEnd(64, '0')
+        if (req.kind === 'files') {
+          const descriptors =
+            req.files && req.files.length > 0
+              ? req.files
+              : (req.file_paths ?? []).map((p, idx) => ({
+                  name: p.split(/[\\/]/).pop() || `file-${idx + 1}`,
+                  size_bytes: 64 * 1024,
+                  sha256: `${idx + 1}`.repeat(64).slice(0, 64),
+                  mime: 'application/octet-stream',
+                }))
+          const totalSize = descriptors.reduce((acc, f) => acc + (f.size_bytes || 0), 0)
+          const preview =
+            descriptors.length === 1
+              ? `${descriptors[0]!.name} (${(totalSize / 1024).toFixed(1)} KiB)`
+              : `${descriptors[0]?.name ?? 'Files'} +${descriptors.length - 1} files`
+          const item: ClipboardHistoryItem = {
+            id: `cb-${st.nextId}`,
+            source_device_id: selfDevice.id,
+            source_device_name: selfDevice.display_name || selfDevice.name,
+            kind: 'files',
+            preview,
+            size_bytes: totalSize,
+            sha256: sha,
+            created_at_ms: Date.now(),
+            files: descriptors,
+            fetch_state: 'ready',
+            transport: 'p2p',
+            local_paths: req.file_paths ?? [],
+          }
+          st.clipboardHistory = [item, ...st.clipboardHistory].slice(0, 20)
+          emitMockTopic(st, 'clipboard-sync', item)
+          return { ok: true, sha256: sha }
+        }
+        const b64 = req.content_b64 ?? ''
+        let preview = 'PNG image'
+        let size = Math.floor((b64.length * 3) / 4)
         if (req.kind === 'text') {
           try {
-            const decoded = atob(req.content_b64)
+            const decoded = atob(b64)
             preview = decoded.slice(0, 160)
             size = decoded.length
           } catch {
-            preview = req.content_b64.slice(0, 160)
+            preview = b64.slice(0, 160)
           }
         }
-        const sha = `mock${++st.nextId}sha256`
         const item: ClipboardHistoryItem = {
           id: `cb-${st.nextId}`,
           source_device_id: selfDevice.id,
           source_device_name: selfDevice.display_name || selfDevice.name,
           kind: req.kind,
           preview,
-          content_b64: req.content_b64,
+          content_b64: b64,
+          image_mime: req.image_mime ?? (req.kind === 'image_png' ? 'image/png' : undefined),
           size_bytes: size,
           sha256: sha,
           created_at_ms: Date.now(),
+          fetch_state: 'ready',
+          transport: 'local',
         }
         st.clipboardHistory = [item, ...st.clipboardHistory].slice(0, 20)
         emitMockTopic(st, 'clipboard-sync', item)
         return { ok: true, sha256: sha }
       },
-      async apply(itemId) {
-        const found = getState().clipboardHistory.find((i) => i.id === itemId)
+      async apply(itemId, opts) {
+        const st = getState()
+        const found = st.clipboardHistory.find((i) => i.id === itemId)
         if (!found) return { ok: false, error: 'Clipboard item not found' }
-        return { ok: true }
+        if (found.kind === 'files' && found.fetch_state !== 'ready') {
+          found.fetch_state = 'ready'
+          found.transport = found.transport ?? 'p2p'
+          found.local_paths = (found.files ?? []).map((f) => `/tmp/clipboard-cache/${found.id}/${f.name}`)
+        }
+        const saved_paths = opts?.saveToDownloads
+          ? (found.files ?? []).map((f) => `/Users/demo/Downloads/${f.name}`)
+          : []
+        return {
+          ok: true,
+          item: { ...found },
+          local_paths: found.local_paths,
+          saved_paths,
+        }
       },
     },
 

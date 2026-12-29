@@ -115,6 +115,18 @@ pub(crate) enum ClipboardCmd {
         payload: Box<NativePayload>,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// MeshHarbor 9.1.0 — read file list from the host OS clipboard
+    /// (`CF_HDROP` on Windows, `public.file-url` / `NSFilenamesPboardType`
+    /// on macOS, `text/uri-list` / `x-special/gnome-copied-files` on Linux).
+    ReadFiles {
+        reply: oneshot::Sender<Result<Option<Vec<std::path::PathBuf>>>>,
+    },
+    /// MeshHarbor 9.1.0 — write file list onto the host OS clipboard so
+    /// `Ctrl+V` / `Cmd+V` pastes actual files natively.
+    WriteFiles {
+        paths: Vec<std::path::PathBuf>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     /// v2 — install a change watcher subscription. The worker switches
     /// from blocking `recv()` to a tick loop while ANY subscription is
     /// live and pushes [`ClipboardChange`]s into each subscription's `tx`
@@ -263,6 +275,24 @@ impl ClipboardBackend {
             Self::X11Vd(cb) => cb.set_html(html, alt),
         }
     }
+
+    fn get_files(&mut self) -> Result<Option<Vec<std::path::PathBuf>>> {
+        match self {
+            Self::Arboard(_) => read_os_clipboard_files(),
+            #[cfg(target_os = "linux")]
+            Self::X11Vd(cb) => Ok(cb.get_files()),
+        }
+    }
+
+    fn set_files(&mut self, paths: &[std::path::PathBuf]) -> Result<()> {
+        match self {
+            Self::Arboard(_) => write_os_clipboard_files(paths),
+            #[cfg(target_os = "linux")]
+            Self::X11Vd(cb) => cb
+                .set_files(paths)
+                .map_err(|e| anyhow::anyhow!("vd clipboard set_files: {e}")),
+        }
+    }
 }
 
 /// Handle to a thread-pinned clipboard backend. Cheap to clone
@@ -362,6 +392,17 @@ impl Clipboard {
                         }
                         Some(ClipboardCmd::WriteNative { payload, reply }) => {
                             let _ = reply.send(worker_write_native(&mut cb, &payload, &mut marks));
+                        }
+                        Some(ClipboardCmd::ReadFiles { reply }) => {
+                            let _ = reply.send(cb.get_files());
+                        }
+                        Some(ClipboardCmd::WriteFiles { paths, reply }) => {
+                            let res = cb.set_files(&paths);
+                            #[cfg(windows)]
+                            if res.is_ok() {
+                                marks.seq = win_clipboard_seq().unwrap_or(0);
+                            }
+                            let _ = reply.send(res);
                         }
                         Some(ClipboardCmd::Watch { id, events, tx }) => {
                             #[cfg(target_os = "linux")]
@@ -522,6 +563,31 @@ impl Clipboard {
         self.tx
             .send(ClipboardCmd::WriteNative {
                 payload: Box::new(payload),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("clipboard worker gone"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("clipboard worker dropped reply"))?
+    }
+
+    /// MeshHarbor 9.1.0 — read native OS file clipboard (`CF_HDROP`, `public.file-url`, `text/uri-list`).
+    pub async fn read_files(&self) -> Result<Option<Vec<std::path::PathBuf>>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ClipboardCmd::ReadFiles { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("clipboard worker gone"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("clipboard worker dropped reply"))?
+    }
+
+    /// MeshHarbor 9.1.0 — write native OS file clipboard (`CF_HDROP`, `public.file-url`, `text/uri-list`).
+    pub async fn write_files(&self, paths: Vec<std::path::PathBuf>) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ClipboardCmd::WriteFiles {
+                paths,
                 reply: reply_tx,
             })
             .map_err(|_| anyhow::anyhow!("clipboard worker gone"))?;
@@ -936,6 +1002,8 @@ mod x11_vd_clipboard {
         text: Atom,
         html: Atom,
         png: Atom,
+        uri_list: Atom,
+        gnome_copied_files: Atom,
         prop: Atom,
     }
 
@@ -955,6 +1023,8 @@ mod x11_vd_clipboard {
                 text: get(b"TEXT")?,
                 html: get(b"text/html")?,
                 png: get(b"image/png")?,
+                uri_list: get(b"text/uri-list")?,
+                gnome_copied_files: get(b"x-special/gnome-copied-files")?,
                 prop: get(b"MESHHARBOR_CLIPBOARD")?,
             })
         }
@@ -1234,6 +1304,52 @@ mod x11_vd_clipboard {
                 bytes: html.as_bytes().to_vec(),
             });
             self.write_entries(entries)
+        }
+
+        pub fn get_files(&mut self) -> Option<Vec<std::path::PathBuf>> {
+            let a = self.owner.atoms;
+            if let Ok((_fmt, bytes)) = self.read_formats(&[a.uri_list]) {
+                let paths = super::decode_linux_uri_list(&bytes);
+                if !paths.is_empty() {
+                    return Some(paths);
+                }
+            }
+            if let Ok((_fmt, bytes)) = self.read_formats(&[a.gnome_copied_files]) {
+                let paths = super::decode_gnome_copied_files(&bytes);
+                if !paths.is_empty() {
+                    return Some(paths);
+                }
+            }
+            None
+        }
+
+        pub fn set_files(
+            &mut self,
+            paths: &[std::path::PathBuf],
+        ) -> std::result::Result<(), arboard::Error> {
+            let a = self.owner.atoms;
+            let uri_bytes = super::encode_linux_uri_list(paths);
+            let gnome_bytes = super::encode_gnome_copied_files(paths);
+            let plain_text = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes();
+            self.write_entries(vec![
+                Entry {
+                    format: a.uri_list,
+                    bytes: uri_bytes,
+                },
+                Entry {
+                    format: a.gnome_copied_files,
+                    bytes: gnome_bytes,
+                },
+                Entry {
+                    format: a.utf8_string,
+                    bytes: plain_text,
+                },
+            ])
         }
     }
 
@@ -2168,7 +2284,7 @@ impl WriteReassembler {
 /// watcher skips auto-pushing (explicit reads get an error). 8 MiB
 /// comfortably covers 4K screenshots (typically 1–4 MiB as PNG) while
 /// bounding memory and DC head-of-line blocking.
-pub const CLIPBOARD_IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const CLIPBOARD_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
 
 /// Decompression-bomb guard: reject images whose HEADER declares more
 /// pixels than a 4096×4096 canvas before allocating the RGBA buffer
@@ -2503,6 +2619,841 @@ pub(crate) fn split_into_chunks(text: &str) -> Vec<&str> {
         start = end;
     }
     out
+}
+
+// ── MeshHarbor 9.1.0: Native 3-OS File Clipboard (`CF_HDROP` / `NSPasteboard` / `text/uri-list`) ──
+
+/// Encode local filesystem paths into the Win32 `CF_HDROP` (`DROPFILES` + double-NUL UTF-16LE)
+/// binary layout (`pFiles=20`, `pt=(0,0)`, `fNC=0`, `fWide=1`).
+pub fn encode_windows_dropfiles(paths: &[std::path::PathBuf]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(20 + paths.len() * 64 + 4);
+    buf.extend_from_slice(&20u32.to_le_bytes()); // pFiles = sizeof(DROPFILES)
+    buf.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    buf.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    buf.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    buf.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE (UTF-16LE)
+    for path in paths {
+        let s = path.to_string_lossy();
+        if s.is_empty() {
+            continue;
+        }
+        for unit in s.encode_utf16() {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes()); // final double-NUL terminator
+    buf
+}
+
+/// Decode a Win32 `CF_HDROP` (`DROPFILES`) byte slice into `Vec<PathBuf>`.
+pub fn decode_windows_dropfiles(bytes: &[u8]) -> Vec<std::path::PathBuf> {
+    if bytes.len() < 20 {
+        return Vec::new();
+    }
+    let p_files = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let f_wide = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) != 0;
+    if p_files < 20 || p_files >= bytes.len() {
+        return Vec::new();
+    }
+    let payload = &bytes[p_files..];
+    let mut out = Vec::new();
+    if f_wide {
+        let mut units = Vec::with_capacity(payload.len() / 2);
+        for chunk in payload.chunks_exact(2) {
+            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        let mut start = 0;
+        while start < units.len() {
+            let rel_end = units[start..]
+                .iter()
+                .position(|&u| u == 0)
+                .unwrap_or(units.len() - start);
+            if rel_end == 0 {
+                break;
+            }
+            let s = String::from_utf16_lossy(&units[start..start + rel_end]);
+            if !s.is_empty() {
+                out.push(std::path::PathBuf::from(s));
+            }
+            start += rel_end + 1;
+        }
+    } else {
+        for part in payload.split(|&b| b == 0) {
+            if part.is_empty() {
+                break;
+            }
+            let s = String::from_utf8_lossy(part).into_owned();
+            if !s.is_empty() {
+                out.push(std::path::PathBuf::from(s));
+            }
+        }
+    }
+    out
+}
+
+fn percent_encode_file_path(path_str: &str) -> String {
+    let mut out = String::with_capacity(path_str.len() + 16);
+    out.push_str("file://");
+    for &b in path_str.as_bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn percent_decode_file_uri(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri
+        .trim()
+        .strip_prefix("file://")?
+        .strip_prefix("localhost")
+        .unwrap_or_else(|| uri.trim().strip_prefix("file://").unwrap_or(""));
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                decoded.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let path_str = String::from_utf8(decoded).ok()?;
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path_str))
+    }
+}
+
+/// Encode local paths into RFC 2483 `text/uri-list` (`file://...\r\n`).
+pub fn encode_linux_uri_list(paths: &[std::path::PathBuf]) -> Vec<u8> {
+    let mut out = String::new();
+    for p in paths {
+        let s = p.to_string_lossy();
+        if s.is_empty() {
+            continue;
+        }
+        out.push_str(&percent_encode_file_path(&s));
+        out.push_str("\r\n");
+    }
+    out.into_bytes()
+}
+
+/// Decode `text/uri-list` payload into local file paths.
+pub fn decode_linux_uri_list(bytes: &[u8]) -> Vec<std::path::PathBuf> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(p) = percent_decode_file_uri(trimmed) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Encode local paths into `x-special/gnome-copied-files` (`copy\nfile://...`).
+pub fn encode_gnome_copied_files(paths: &[std::path::PathBuf]) -> Vec<u8> {
+    let mut lines = Vec::with_capacity(paths.len() + 1);
+    lines.push("copy".to_string());
+    for p in paths {
+        let s = p.to_string_lossy();
+        if !s.is_empty() {
+            lines.push(percent_encode_file_path(&s));
+        }
+    }
+    lines.join("\n").into_bytes()
+}
+
+/// Decode `x-special/gnome-copied-files` payload into local file paths.
+pub fn decode_gnome_copied_files(bytes: &[u8]) -> Vec<std::path::PathBuf> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if idx == 0 && matches!(trimmed, "copy" | "cut") {
+            continue;
+        }
+        if let Some(p) = percent_decode_file_uri(trimmed) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Read file paths from the host OS clipboard (`CF_HDROP` / `NSPasteboard` / `text/uri-list`).
+pub fn read_os_clipboard_files() -> Result<Option<Vec<std::path::PathBuf>>> {
+    #[cfg(windows)]
+    {
+        read_os_clipboard_files_windows()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        read_os_clipboard_files_macos()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        read_os_clipboard_files_linux()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        Ok(None)
+    }
+}
+
+/// Write file paths to the host OS clipboard so native `Ctrl+V` / `Cmd+V` pastes the files.
+pub fn write_os_clipboard_files(paths: &[std::path::PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        anyhow::bail!("cannot write empty file list to OS clipboard");
+    }
+    #[cfg(windows)]
+    {
+        write_os_clipboard_files_windows(paths)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        write_os_clipboard_files_macos(paths)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        write_os_clipboard_files_linux(paths)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = paths;
+        anyhow::bail!("native file clipboard write unsupported on this OS")
+    }
+}
+
+#[cfg(windows)]
+fn read_os_clipboard_files_windows() -> Result<Option<Vec<std::path::PathBuf>>> {
+    use std::ffi::c_void;
+    const CF_HDROP: u32 = 15;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalSize(hmem: *mut c_void) -> usize;
+    }
+
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+            return Ok(None);
+        }
+        let _guard = clipboard_win::Clipboard::new_attempts(5)
+            .map_err(|e| anyhow::anyhow!("open Windows clipboard for CF_HDROP read: {e}"))?;
+        let handle = GetClipboardData(CF_HDROP);
+        if handle.is_null() {
+            return Ok(None);
+        }
+        let size = GlobalSize(handle);
+        if size < 20 || size > 4 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+        let _ = GlobalUnlock(handle);
+        let paths = decode_windows_dropfiles(&bytes);
+        if paths.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(paths))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_os_clipboard_files_windows(paths: &[std::path::PathBuf]) -> Result<()> {
+    use std::ffi::c_void;
+    const CF_HDROP: u32 = 15;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const GMEM_ZEROINIT: u32 = 0x0040;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, hmem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    let encoded = encode_windows_dropfiles(paths);
+    let _guard = clipboard_win::Clipboard::new_attempts(10)
+        .map_err(|e| anyhow::anyhow!("open Windows clipboard for CF_HDROP write: {e}"))?;
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, encoded.len());
+        if hmem.is_null() {
+            anyhow::bail!("GlobalAlloc failed for CF_HDROP");
+        }
+        let dst = GlobalLock(hmem);
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            anyhow::bail!("GlobalLock failed for CF_HDROP");
+        }
+        std::ptr::copy_nonoverlapping(encoded.as_ptr(), dst as *mut u8, encoded.len());
+        let _ = GlobalUnlock(hmem);
+        let _ = EmptyClipboard();
+        let res = SetClipboardData(CF_HDROP, hmem);
+        if res.is_null() {
+            let _ = GlobalFree(hmem);
+            anyhow::bail!("SetClipboardData(CF_HDROP) failed");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn read_os_clipboard_files_macos() -> Result<Option<Vec<std::path::PathBuf>>> {
+    use std::ffi::{CStr, CString, c_char, c_void};
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSend1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+    type MsgSendCount = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
+    type MsgSendIndex = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void;
+    type MsgSendUtf8 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char;
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let mut paths = Vec::new();
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let nsstr_cls = objc_getClass(c"NSString".as_ptr());
+        let nsurl_cls = objc_getClass(c"NSURL".as_ptr());
+        if !pb_cls.is_null() && !nsstr_cls.is_null() && !nsurl_cls.is_null() {
+            let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            let msg1: MsgSend1 = std::mem::transmute(objc_msgSend as *const ());
+            let msg_str: MsgSendStr = std::mem::transmute(objc_msgSend as *const ());
+            let msg_count: MsgSendCount = std::mem::transmute(objc_msgSend as *const ());
+            let msg_idx: MsgSendIndex = std::mem::transmute(objc_msgSend as *const ());
+            let msg_utf8: MsgSendUtf8 = std::mem::transmute(objc_msgSend as *const ());
+
+            let sel_general = sel_registerName(c"generalPasteboard".as_ptr());
+            let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+            let sel_items = sel_registerName(c"pasteboardItems".as_ptr());
+            let sel_str_for_type = sel_registerName(c"stringForType:".as_ptr());
+            let sel_plist_for_type = sel_registerName(c"propertyListForType:".as_ptr());
+            let sel_url_with_str = sel_registerName(c"URLWithString:".as_ptr());
+            let sel_file_path_url = sel_registerName(c"filePathURL".as_ptr());
+            let sel_path = sel_registerName(c"path".as_ptr());
+            let sel_count = sel_registerName(c"count".as_ptr());
+            let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+            let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
+
+            let pb = msg0(pb_cls, sel_general);
+            if !pb.is_null() {
+                let uti_file_url = msg_str(nsstr_cls, sel_str_utf8, c"public.file-url".as_ptr());
+                let items = msg0(pb, sel_items);
+                if !items.is_null() {
+                    let count = msg_count(items, sel_count).min(256);
+                    for i in 0..count {
+                        let item = msg_idx(items, sel_obj_at, i);
+                        if item.is_null() {
+                            continue;
+                        }
+                        let url_str = msg1(item, sel_str_for_type, uti_file_url);
+                        if url_str.is_null() {
+                            continue;
+                        }
+                        let url = msg1(nsurl_cls, sel_url_with_str, url_str);
+                        if url.is_null() {
+                            continue;
+                        }
+                        // Resolve Finder `file:///.file/id=...` reference URLs to real POSIX paths!
+                        let fp_url = msg0(url, sel_file_path_url);
+                        let target_url = if !fp_url.is_null() { fp_url } else { url };
+                        let ns_path = msg0(target_url, sel_path);
+                        if !ns_path.is_null() {
+                            let c_ptr = msg_utf8(ns_path, sel_utf8);
+                            if !c_ptr.is_null()
+                                && let Ok(s) = CStr::from_ptr(c_ptr).to_str()
+                                && !s.is_empty()
+                            {
+                                paths.push(std::path::PathBuf::from(s));
+                            }
+                        }
+                    }
+                }
+                if paths.is_empty() {
+                    let legacy_type =
+                        msg_str(nsstr_cls, sel_str_utf8, c"NSFilenamesPboardType".as_ptr());
+                    let arr = msg1(pb, sel_plist_for_type, legacy_type);
+                    if !arr.is_null() {
+                        let count = msg_count(arr, sel_count).min(256);
+                        for i in 0..count {
+                            let ns_path = msg_idx(arr, sel_obj_at, i);
+                            if !ns_path.is_null() {
+                                let c_ptr = msg_utf8(ns_path, sel_utf8);
+                                if !c_ptr.is_null()
+                                    && let Ok(s) = CStr::from_ptr(c_ptr).to_str()
+                                    && !s.is_empty()
+                                {
+                                    paths.push(std::path::PathBuf::from(s));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        let _ = CString::new("");
+        if paths.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(paths))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_os_clipboard_files_macos(paths: &[std::path::PathBuf]) -> Result<()> {
+    use std::ffi::{CString, c_char, c_void};
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSend1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+    type MsgSendBool1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool;
+    type MsgSendVoid1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+    type MsgSendInt0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let nsstr_cls = objc_getClass(c"NSString".as_ptr());
+        let nsurl_cls = objc_getClass(c"NSURL".as_ptr());
+        let arr_cls = objc_getClass(c"NSMutableArray".as_ptr());
+        if pb_cls.is_null() || nsstr_cls.is_null() || nsurl_cls.is_null() || arr_cls.is_null() {
+            objc_autoreleasePoolPop(pool);
+            anyhow::bail!("AppKit/Foundation classes unavailable");
+        }
+        let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+        let msg1: MsgSend1 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_str: MsgSendStr = std::mem::transmute(objc_msgSend as *const ());
+        let msg_bool1: MsgSendBool1 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_void1: MsgSendVoid1 = std::mem::transmute(objc_msgSend as *const ());
+        let msg_int0: MsgSendInt0 = std::mem::transmute(objc_msgSend as *const ());
+
+        let sel_general = sel_registerName(c"generalPasteboard".as_ptr());
+        let sel_clear = sel_registerName(c"clearContents".as_ptr());
+        let sel_array = sel_registerName(c"array".as_ptr());
+        let sel_add_obj = sel_registerName(c"addObject:".as_ptr());
+        let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+        let sel_file_url = sel_registerName(c"fileURLWithPath:".as_ptr());
+        let sel_write_objs = sel_registerName(c"writeObjects:".as_ptr());
+
+        let pb = msg0(pb_cls, sel_general);
+        if pb.is_null() {
+            objc_autoreleasePoolPop(pool);
+            anyhow::bail!("NSPasteboard.generalPasteboard returned nil");
+        }
+        let arr = msg0(arr_cls, sel_array);
+        let mut added = 0usize;
+        for p in paths {
+            let Ok(c_path) = CString::new(p.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            let ns_str = msg_str(nsstr_cls, sel_str_utf8, c_path.as_ptr());
+            if ns_str.is_null() {
+                continue;
+            }
+            let url = msg1(nsurl_cls, sel_file_url, ns_str);
+            if !url.is_null() {
+                msg_void1(arr, sel_add_obj, url);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            objc_autoreleasePoolPop(pool);
+            anyhow::bail!("no valid macOS file URLs constructed");
+        }
+        let _ = msg_int0(pb, sel_clear);
+        let ok = msg_bool1(pb, sel_write_objs, arr);
+        objc_autoreleasePoolPop(pool);
+        if !ok {
+            anyhow::bail!("NSPasteboard writeObjects failed");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_os_clipboard_files_linux() -> Result<Option<Vec<std::path::PathBuf>>> {
+    if let Some(paths) = read_linux_x11_files() {
+        return Ok(Some(paths));
+    }
+    if let Some(paths) = read_linux_wayland_files() {
+        return Ok(Some(paths));
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_x11_files() -> Option<Vec<std::path::PathBuf>> {
+    use std::time::{Duration, Instant};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, WindowClass,
+    };
+
+    if std::env::var_os("DISPLAY")
+        .map(|v| v.is_empty())
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return None;
+    };
+    let root = conn.setup().roots.get(screen)?.root;
+    let clipboard = conn.intern_atom(false, b"CLIPBOARD").ok()?.reply().ok()?.atom;
+    let owner = conn.get_selection_owner(clipboard).ok()?.reply().ok()?.owner;
+    if owner == x11rb::NONE {
+        return None;
+    }
+    let prop_atom = conn
+        .intern_atom(false, b"MESHHARBOR_CB_FILES")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    let win = conn.generate_id().ok()?;
+    conn.create_window(
+        0,
+        win,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .ok()?;
+
+    let mut result = None;
+    for &(target_name, is_gnome) in &[
+        (&b"text/uri-list"[..], false),
+        (&b"x-special/gnome-copied-files"[..], true),
+    ] {
+        let Some(target_atom) = conn
+            .intern_atom(false, target_name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+        else {
+            continue;
+        };
+        let _ = conn.delete_property(win, prop_atom);
+        let _ = conn.convert_selection(win, clipboard, target_atom, prop_atom, x11rb::CURRENT_TIME);
+        let _ = conn.flush();
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let mut got = false;
+        while Instant::now() < deadline {
+            match conn.poll_for_event() {
+                Ok(Some(Event::SelectionNotify(ev)))
+                    if ev.requestor == win && ev.selection == clipboard =>
+                {
+                    got = ev.property != x11rb::NONE;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+        if got
+            && let Ok(cookie) = conn.get_property(true, win, prop_atom, AtomEnum::ANY, 0, 262_144)
+            && let Ok(reply) = cookie.reply()
+            && !reply.value.is_empty()
+        {
+            let paths = if is_gnome {
+                decode_gnome_copied_files(&reply.value)
+            } else {
+                decode_linux_uri_list(&reply.value)
+            };
+            if !paths.is_empty() {
+                result = Some(paths);
+                break;
+            }
+        }
+    }
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_wayland_files() -> Option<Vec<std::path::PathBuf>> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os("WAYLAND_DISPLAY")
+        .map(|v| v.is_empty())
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let mut child = Command::new("wl-paste")
+        .args(["--no-newline", "--type", "text/uri-list"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut buf = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(256 * 1024).read_to_end(&mut buf);
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    let paths = decode_linux_uri_list(&buf);
+    if paths.is_empty() { None } else { Some(paths) }
+}
+
+#[cfg(target_os = "linux")]
+fn write_os_clipboard_files_linux(paths: &[std::path::PathBuf]) -> Result<()> {
+    let uri_bytes = encode_linux_uri_list(paths);
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        if let Ok(mut child) = Command::new("wl-copy")
+            .args(["--type", "text/uri-list"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&uri_bytes);
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return Ok(());
+            }
+        }
+    }
+    if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        return write_linux_x11_files_owner(paths);
+    }
+    anyhow::bail!("no DISPLAY or WAYLAND_DISPLAY available for Linux file clipboard write")
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_x11_files_owner(paths: &[std::path::PathBuf]) -> Result<()> {
+    use std::sync::{Arc, RwLock};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{
+        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
+        SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, Window, WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    struct X11FileOwner {
+        conn: RustConnection,
+        win: Window,
+        clipboard: Atom,
+        targets: Atom,
+        atom_type: Atom,
+        uri_list: Atom,
+        gnome: Atom,
+        utf8: Atom,
+        payloads: RwLock<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    }
+
+    static OWNER: std::sync::OnceLock<Option<Arc<X11FileOwner>>> = std::sync::OnceLock::new();
+    let owner_opt = OWNER.get_or_init(|| {
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen)?.root;
+        let intern = |name: &[u8]| -> Option<Atom> {
+            Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom)
+        };
+        let clipboard = intern(b"CLIPBOARD")?;
+        let targets = intern(b"TARGETS")?;
+        let atom_type = intern(b"ATOM")?;
+        let uri_list = intern(b"text/uri-list")?;
+        let gnome = intern(b"x-special/gnome-copied-files")?;
+        let utf8 = intern(b"UTF8_STRING")?;
+        let win = conn.generate_id().ok()?;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .ok()?;
+        let _ = conn.flush();
+        let state = Arc::new(X11FileOwner {
+            conn,
+            win,
+            clipboard,
+            targets,
+            atom_type,
+            uri_list,
+            gnome,
+            utf8,
+            payloads: RwLock::new((Vec::new(), Vec::new(), Vec::new())),
+        });
+        let bg = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("meshharbord-x11-file-clip".into())
+            .spawn(move || {
+                while let Ok(ev) = bg.conn.wait_for_event() {
+                    if let Event::SelectionRequest(req) = ev {
+                        let prop = if req.property == x11rb::NONE {
+                            req.target
+                        } else {
+                            req.property
+                        };
+                        let ok = if req.target == bg.targets {
+                            let supported = [bg.targets, bg.uri_list, bg.gnome, bg.utf8];
+                            bg.conn
+                                .change_property32(
+                                    PropMode::REPLACE,
+                                    req.requestor,
+                                    prop,
+                                    bg.atom_type,
+                                    &supported,
+                                )
+                                .is_ok()
+                        } else {
+                            let guard = bg.payloads.read().unwrap_or_else(|e| e.into_inner());
+                            let data: Option<(&[u8], Atom)> = if req.target == bg.uri_list {
+                                Some((&guard.0, bg.uri_list))
+                            } else if req.target == bg.gnome {
+                                Some((&guard.1, bg.gnome))
+                            } else if req.target == bg.utf8 {
+                                Some((&guard.2, bg.utf8))
+                            } else {
+                                None
+                            };
+                            if let Some((bytes, ty)) = data {
+                                bg.conn
+                                    .change_property8(
+                                        PropMode::REPLACE,
+                                        req.requestor,
+                                        prop,
+                                        ty,
+                                        bytes,
+                                    )
+                                    .is_ok()
+                            } else {
+                                false
+                            }
+                        };
+                        let _ = AtomEnum::ATOM;
+                        let notify = SelectionNotifyEvent {
+                            response_type: SELECTION_NOTIFY_EVENT,
+                            sequence: 0,
+                            time: req.time,
+                            requestor: req.requestor,
+                            selection: req.selection,
+                            target: req.target,
+                            property: if ok { prop } else { x11rb::NONE },
+                        };
+                        let _ = bg.conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
+                        let _ = bg.conn.flush();
+                    }
+                }
+            });
+        Some(state)
+    });
+
+    let Some(owner) = owner_opt.as_ref() else {
+        anyhow::bail!("X11 display connection failed for file clipboard write");
+    };
+    let uri = encode_linux_uri_list(paths);
+    let gnome = encode_gnome_copied_files(paths);
+    let plain = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes();
+    {
+        let mut g = owner.payloads.write().unwrap_or_else(|e| e.into_inner());
+        *g = (uri, gnome, plain);
+    }
+    owner
+        .conn
+        .set_selection_owner(owner.win, owner.clipboard, x11rb::CURRENT_TIME)
+        .map_err(|e| anyhow::anyhow!("X11 SetSelectionOwner failed: {e}"))?;
+    owner
+        .conn
+        .flush()
+        .map_err(|e| anyhow::anyhow!("X11 flush failed: {e}"))?;
+    Ok(())
 }
 
 // ── SOTA #2: OS Native Concealed Password-Manager Clipboard Detection ─────────
@@ -3813,5 +4764,30 @@ mod tests {
             "CF_UNICODETEXT",
             "HTML Format",
         ]));
+    }
+
+    #[test]
+    fn native_file_clipboard_codecs_roundtrip_windows_dropfiles_and_linux_uri_list() {
+        let win_paths = vec![
+            std::path::PathBuf::from(r"C:\Users\Alice\Documents\季度报告 2026.pdf"),
+            std::path::PathBuf::from(r"D:\Photos\screenshot #1 (final).png"),
+        ];
+        let drop_bytes = encode_windows_dropfiles(&win_paths);
+        assert!(drop_bytes.len() > 20);
+        // Header: pFiles=20, fWide=1
+        assert_eq!(u32::from_le_bytes(drop_bytes[0..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(drop_bytes[16..20].try_into().unwrap()), 1);
+        assert_eq!(decode_windows_dropfiles(&drop_bytes), win_paths);
+
+        let linux_paths = vec![
+            std::path::PathBuf::from("/home/alice/My Documents/设计稿 100% #final.pdf"),
+            std::path::PathBuf::from("/tmp/clip/photo.webp"),
+        ];
+        let uri_bytes = encode_linux_uri_list(&linux_paths);
+        assert_eq!(decode_linux_uri_list(&uri_bytes), linux_paths);
+
+        let gnome_bytes = encode_gnome_copied_files(&linux_paths);
+        assert!(String::from_utf8_lossy(&gnome_bytes).starts_with("copy\nfile://"));
+        assert_eq!(decode_gnome_copied_files(&gnome_bytes), linux_paths);
     }
 }

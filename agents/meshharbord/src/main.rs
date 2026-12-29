@@ -6604,23 +6604,25 @@ async fn run_cmd(
             overlay_view_tx.subscribe(),
             Some(qd_direct_secret.clone()),
         );
-        match quick_drop_mgr
-            .start_production_direct_listener(qd_direct_secret)
+        let direct_bound_port = match quick_drop_mgr
+            .start_production_direct_listener(qd_direct_secret.clone())
             .await
         {
             Ok(bound) => {
                 tracing::info!(
                     addr = %bound,
-                    "meshharbord: Quick Drop MHQD1 direct binary listener started"
+                    "meshharbord: Quick Drop MHQD1 + Clipboard MHCB1 direct binary listener started"
                 );
+                Some(bound.port())
             }
             Err(e) => {
                 tracing::warn!(
                     %e,
                     "meshharbord: failed to start Quick Drop MHQD1 direct binary listener (relay fallback active)"
                 );
+                None
             }
-        }
+        };
         let clipboard_mgr = meshharbord::clipboard_sync_mgr::ClipboardSyncManager::new(
             kwg_data_dir.clone(),
             cfg.agent_id.clone(),
@@ -6628,6 +6630,12 @@ async fn run_cmd(
             cfg.server_url.clone(),
             cfg.agent_token.clone(),
         );
+        clipboard_mgr.set_direct_p2p(
+            overlay_view_tx.subscribe(),
+            direct_bound_port,
+            Some(qd_direct_secret),
+        );
+        quick_drop_mgr.set_clipboard_pull_handler(clipboard_mgr.clone());
         let forwards_mgr = meshharbord::local_forwards::LocalForwardsManager::new(
             tunnel_hub.clone(),
             overlay_view_tx.subscribe(),

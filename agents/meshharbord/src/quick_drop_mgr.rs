@@ -66,6 +66,9 @@ const STARTUP_RECLAIM_MIN_AGE: Duration = Duration::from_secs(300);
 
 /// Wire magic prefix for SOTA #1 HarborFabric Direct Binary Quick Drop streams (`0%` Base64).
 pub const DIRECT_STREAM_MAGIC: &[u8; 5] = b"MHQD1";
+/// Wire magic prefix for MeshHarbor 9.1.0 Universal Clipboard P2P Overlay direct binary pull streams
+/// multiplexed onto the exact same `:19092` direct overlay listener (zero extra ports!).
+pub const CLIPBOARD_PULL_MAGIC: &[u8; 5] = b"MHCB1";
 /// Default TCP port for HarborFabric overlay Direct Binary Quick Drop streams.
 pub const DEFAULT_DIRECT_PORT: u16 = 19092;
 const DIRECT_HEADER_MAX_BYTES: usize = 16 * 1024;
@@ -333,6 +336,8 @@ struct QuickDropState {
     direct_listener: Option<QuickDropDirectListenerHandle>,
     /// Secret bound to the live production `MHQD1` direct listener.
     direct_listener_secret: Option<String>,
+    /// Optional Universal Clipboard P2P pull handler multiplexed onto `:19092` (`MHCB1`).
+    clipboard_pull_handler: Option<Arc<crate::clipboard_sync_mgr::ClipboardSyncManager>>,
 }
 
 pub struct QuickDropManager {
@@ -388,6 +393,7 @@ impl QuickDropManager {
                 default_direct_secret: None,
                 direct_listener: None,
                 direct_listener_secret: None,
+                clipboard_pull_handler: None,
             }),
             next_incoming_gen: AtomicU64::new(0),
             direct_binary_completed: AtomicU64::new(0),
@@ -465,6 +471,17 @@ impl QuickDropManager {
     pub fn direct_listener_addr(&self) -> Option<SocketAddr> {
         let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.direct_listener.as_ref().map(|h| h.local_addr())
+    }
+
+    /// Attach the Universal Clipboard sync manager so `MHCB1` pull streams arriving on the
+    /// shared `:19092` direct overlay TCP listener dispatch directly to it without opening a
+    /// second port.
+    pub fn set_clipboard_pull_handler(
+        &self,
+        clipboard: Arc<crate::clipboard_sync_mgr::ClipboardSyncManager>,
+    ) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.clipboard_pull_handler = Some(clipboard);
     }
 
     /// Resolve this node's advertised direct `MHQD1` address (`overlay_ip:port` or explicit
@@ -635,6 +652,21 @@ impl QuickDropManager {
             .await
             .map_err(|_| QuickDropMgrError::Relay("direct stream header timeout".into()))?
             .map_err(|e| QuickDropMgrError::Relay(format!("direct stream magic read: {e}")))?;
+        if &magic == CLIPBOARD_PULL_MAGIC {
+            let cb_handler = {
+                let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.clipboard_pull_handler.clone()
+            };
+            if let Some(cb) = cb_handler {
+                return cb
+                    .handle_direct_pull_stream(stream, auth_secret)
+                    .await
+                    .map_err(|e| QuickDropMgrError::Relay(e.to_string()));
+            }
+            return Err(QuickDropMgrError::Relay(
+                "MHCB1 clipboard pull handler not registered".into(),
+            ));
+        }
         if &magic != DIRECT_STREAM_MAGIC {
             let _ = write_direct_ack(
                 &mut stream,

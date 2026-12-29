@@ -336,6 +336,7 @@ fn main() {
             route_b_bridge::cmd_clipboard_config_get,
             route_b_bridge::cmd_clipboard_config_set,
             route_b_bridge::cmd_clipboard_history,
+            route_b_bridge::cmd_clipboard_pick_files,
             route_b_bridge::cmd_clipboard_push,
             route_b_bridge::cmd_clipboard_apply,
             route_b_bridge::cmd_forwards_list,
@@ -458,6 +459,10 @@ fn main() {
             #[cfg(target_os = "windows")]
             {
                 spawn_windows_exit_sentinel_watch(app.handle().clone());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                route_b_bridge::spawn_macos_aqua_clipboard_bridge();
             }
             Ok(())
         })

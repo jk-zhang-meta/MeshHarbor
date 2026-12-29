@@ -1178,19 +1178,36 @@ export interface QuickDropControlResponse {
   error?: string
 }
 
-// ── Universal Encrypted Clipboard Sync ─────────────────────────────────────
+// ── Universal Encrypted Clipboard Sync (MeshHarbor 9.1.0 Apple-Style) ──────
 
-export const DEFAULT_CLIPBOARD_MAX_BYTES = 5 * 1024 * 1024
-export const DEFAULT_CLIPBOARD_EXCLUDED_APPS = [
-  '1Password',
-  'Bitwarden',
-  'KeePassXC',
-  'Keychain Access',
-] as const
+export const DEFAULT_CLIPBOARD_MAX_BYTES = 20 * 1024 * 1024
+export const DEFAULT_CLIPBOARD_AUTO_FETCH_MAX_BYTES = 20 * 1024 * 1024
+export const DEFAULT_CLIPBOARD_FILES_MAX_BYTES = 512 * 1024 * 1024
+export const DEFAULT_CLIPBOARD_EXCLUDED_APPS = [] as const
+
+export type ClipboardItemKind = 'text' | 'image_png' | 'files'
+export type ClipboardFetchState = 'ready' | 'available' | 'fetching' | 'failed'
+export type ClipboardTransport = 'p2p' | 'relay' | 'inline' | 'local'
+
+export interface ClipboardFileDescriptor {
+  name: string
+  size_bytes: number
+  sha256: string
+  mime?: string | null
+  relative_path?: string | null
+}
+
+export interface ClipboardTransferSource {
+  source_overlay_addr?: string | null
+  fetch_token?: string | null
+  expires_at_ms?: number | null
+  relay_blob_id?: string | null
+}
 
 export interface ClipboardConfig {
   enabled: boolean
   max_bytes: number
+  auto_fetch_max_bytes?: number
   ignore_concealed: boolean
   excluded_apps: string[]
 }
@@ -1199,21 +1216,50 @@ export interface ClipboardHistoryItem {
   id: string
   source_device_id: string
   source_device_name: string
-  kind: 'text' | 'image_png'
+  kind: ClipboardItemKind
   preview: string
   content_b64?: string | null
+  thumbnail_b64?: string | null
+  image_mime?: string | null
   size_bytes: number
   sha256: string
   created_at_ms: number
+  files?: ClipboardFileDescriptor[]
+  transfer_source?: ClipboardTransferSource | null
+  fetch_state?: ClipboardFetchState | null
+  transport?: ClipboardTransport | null
+  local_paths?: string[]
 }
 
 export interface ClipboardHistoryResponse {
   items: ClipboardHistoryItem[]
 }
 
+export interface ClipboardPickedFile {
+  path: string
+  name: string
+  size: number
+}
+
 export interface ClipboardPushRequest {
-  kind: 'text' | 'image_png'
-  content_b64: string
+  kind: ClipboardItemKind
+  content_b64?: string
+  image_mime?: string
+  file_paths?: string[]
+  files?: ClipboardFileDescriptor[]
+  inline_files_b64?: string[]
+}
+
+export interface ClipboardApplyOptions {
+  saveToDownloads?: boolean
+}
+
+export interface ClipboardApplyResponse {
+  ok: boolean
+  item?: ClipboardHistoryItem
+  local_paths?: string[]
+  saved_paths?: string[]
+  error?: string
 }
 
 // ── GPU Servers Fleet & Users ──────────────────────────────────────────────

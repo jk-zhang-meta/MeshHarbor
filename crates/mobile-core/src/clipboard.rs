@@ -41,21 +41,24 @@ pub const CLIPBOARD_LOOP_STAMP_TTL_MS: u64 = 15_000;
 const CLIPBOARD_CONFIG_FILENAME: &str = "clipboard_config.json";
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Canonical clipboard content type normalized across mobile (`text/plain` | `image/png`)
-/// and central server (`text` | `image_png`).
+/// Canonical clipboard content type normalized across mobile (`text/plain` | `image/*` | `files`)
+/// and central server (`text` | `image_png` | `files`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardContentKind {
     TextPlain,
     ImagePng,
+    Files,
 }
 
 impl ClipboardContentKind {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text/plain" | "text" => Ok(Self::TextPlain),
-            "image/png" | "image_png" => Ok(Self::ImagePng),
+            "image/png" | "image_png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+            | "image/bmp" => Ok(Self::ImagePng),
+            "files" | "application/x-meshharbor-files" => Ok(Self::Files),
             other => Err(MobileError::InvalidArgument(format!(
-                "unsupported clipboard content_type '{other}' (expected 'text/plain' or 'image/png')"
+                "unsupported clipboard content_type '{other}' (expected 'text/plain', raster image, or 'files')"
             ))),
         }
     }
@@ -64,6 +67,7 @@ impl ClipboardContentKind {
         match self {
             Self::TextPlain => "text/plain",
             Self::ImagePng => "image/png",
+            Self::Files => "application/x-meshharbor-files",
         }
     }
 
@@ -71,8 +75,28 @@ impl ClipboardContentKind {
         match self {
             Self::TextPlain => "text",
             Self::ImagePng => "image_png",
+            Self::Files => "files",
         }
     }
+}
+
+fn detect_mobile_raster_mime(raw: &[u8]) -> Option<&'static str> {
+    if raw.len() >= PNG_MAGIC.len() && raw[..PNG_MAGIC.len()] == PNG_MAGIC {
+        return Some("image/png");
+    }
+    if raw.len() >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if raw.len() >= 6 && (&raw[..6] == b"GIF87a" || &raw[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if raw.len() >= 2 && &raw[..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    None
 }
 
 /// Persisted mobile Universal Clipboard configuration (single master toggle).
@@ -80,7 +104,8 @@ impl ClipboardContentKind {
 pub struct MobileClipboardConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_true")]
+    /// Kept for backward-compatible config parsing; defaults to `false`.
+    #[serde(default)]
     pub skip_concealed: bool,
     #[serde(default = "default_max_item_bytes")]
     pub max_item_bytes: u64,
@@ -98,7 +123,7 @@ impl Default for MobileClipboardConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            skip_concealed: true,
+            skip_concealed: false,
             max_item_bytes: CLIPBOARD_MAX_BYTES as u64,
         }
     }
@@ -111,7 +136,7 @@ impl MobileClipboardConfig {
     }
 }
 
-/// Public clipboard history item conforming verbatim to the frozen mobile RPC contract.
+/// Public clipboard history item conforming to the mobile RPC contract (extended additively for Files & multi-format Images).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileClipboardItem {
     pub id: String,
@@ -128,6 +153,16 @@ pub struct MobileClipboardItem {
     pub created_at_ms: u64,
     #[serde(default)]
     pub concealed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_source: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
 }
 
 /// Validated outbound clipboard payload ready for ring storage and central relay POST.
@@ -149,7 +184,12 @@ struct StoredClipboardEntry {
     size_bytes: usize,
     created_at_ms: u64,
     concealed: bool,
-    /// Single raw-byte copy (strictly <= 5 MiB; aggregate ring <= 6 MiB).
+    image_mime: Option<String>,
+    files: Vec<Value>,
+    transfer_source: Option<Value>,
+    fetch_state: Option<String>,
+    transport: Option<String>,
+    /// Single raw-byte copy (strictly <= 5 MiB; aggregate ring <= 6 MiB; 0 bytes for `Files` metadata).
     /// Zeroized on Drop; `text` / `inline_b64` are materialized on read to avoid
     /// holding triple copies (`raw + text + b64`) in iOS NetworkExtension RAM.
     payload: Vec<u8>,
@@ -159,6 +199,11 @@ impl StoredClipboardEntry {
     fn from_item_and_raw(item: MobileClipboardItem, payload: Vec<u8>) -> Self {
         let kind = ClipboardContentKind::parse(&item.content_type)
             .unwrap_or(ClipboardContentKind::TextPlain);
+        let size_bytes = if kind == ClipboardContentKind::Files {
+            item.size_bytes
+        } else {
+            payload.len()
+        };
         Self {
             id: item.id,
             kind,
@@ -166,9 +211,14 @@ impl StoredClipboardEntry {
             sha256: item.sha256,
             source_device_id: item.source_device_id,
             source_device_name: item.source_device_name,
-            size_bytes: payload.len(),
+            size_bytes,
             created_at_ms: item.created_at_ms,
             concealed: item.concealed,
+            image_mime: item.image_mime,
+            files: item.files,
+            transfer_source: item.transfer_source,
+            fetch_state: item.fetch_state,
+            transport: item.transport,
             payload,
         }
     }
@@ -178,11 +228,25 @@ impl StoredClipboardEntry {
             ClipboardContentKind::TextPlain => {
                 (String::from_utf8(self.payload.clone()).ok(), None)
             }
-            ClipboardContentKind::ImagePng => (None, Some(B64.encode(&self.payload))),
+            ClipboardContentKind::ImagePng => {
+                if self.payload.is_empty() {
+                    (None, None)
+                } else {
+                    (None, Some(B64.encode(&self.payload)))
+                }
+            }
+            ClipboardContentKind::Files => (None, None),
+        };
+        let content_type = match self.kind {
+            ClipboardContentKind::ImagePng => self
+                .image_mime
+                .clone()
+                .unwrap_or_else(|| self.kind.content_type().to_string()),
+            other => other.content_type().to_string(),
         };
         MobileClipboardItem {
             id: self.id.clone(),
-            content_type: self.kind.content_type().to_string(),
+            content_type,
             text_preview: self.text_preview.clone(),
             text,
             inline_b64,
@@ -192,6 +256,11 @@ impl StoredClipboardEntry {
             size_bytes: self.size_bytes,
             created_at_ms: self.created_at_ms,
             concealed: self.concealed,
+            image_mime: self.image_mime.clone(),
+            files: self.files.clone(),
+            transfer_source: self.transfer_source.clone(),
+            fetch_state: self.fetch_state.clone(),
+            transport: self.transport.clone(),
         }
     }
 }
@@ -318,7 +387,7 @@ impl MobileClipboardStore {
         let kind = ClipboardContentKind::parse(content_type)?;
         let cap = (cfg.max_item_bytes as usize).min(CLIPBOARD_MAX_BYTES);
 
-        let (raw_bytes, content_b64) = match kind {
+        let (raw_bytes, content_b64, detected_img_mime) = match kind {
             ClipboardContentKind::TextPlain => {
                 if let Some(t) = text {
                     if t.is_empty() {
@@ -335,7 +404,7 @@ impl MobileClipboardStore {
                     }
                     let raw = t.as_bytes().to_vec();
                     let b64 = B64.encode(&raw);
-                    (raw, b64)
+                    (raw, b64, None)
                 } else if let Some(b64) = inline_b64 {
                     let raw = decode_bounded_b64(b64, cap)?;
                     if std::str::from_utf8(&raw).is_err() {
@@ -343,7 +412,7 @@ impl MobileClipboardStore {
                             "text/plain clipboard payload must be valid UTF-8".into(),
                         ));
                     }
-                    (raw, b64.trim().to_string())
+                    (raw, b64.trim().to_string(), None)
                 } else {
                     return Err(MobileError::InvalidArgument(
                         "clipboard.push requires 'text' or 'inline_b64' for text/plain".into(),
@@ -353,16 +422,21 @@ impl MobileClipboardStore {
             ClipboardContentKind::ImagePng => {
                 let b64 = inline_b64.ok_or_else(|| {
                     MobileError::InvalidArgument(
-                        "clipboard.push requires 'inline_b64' for image/png".into(),
+                        "clipboard.push requires 'inline_b64' for image clipboard items".into(),
                     )
                 })?;
                 let raw = decode_bounded_b64(b64, cap)?;
-                if raw.len() < PNG_MAGIC.len() || raw[..PNG_MAGIC.len()] != PNG_MAGIC {
-                    return Err(MobileError::InvalidArgument(
-                        "image/png clipboard payload must have a valid PNG header".into(),
-                    ));
-                }
-                (raw, b64.trim().to_string())
+                let mime = detect_mobile_raster_mime(&raw).ok_or_else(|| {
+                    MobileError::InvalidArgument(
+                        "image clipboard payload must have a valid raster image header (PNG/JPEG/WebP/GIF/BMP)".into(),
+                    )
+                })?;
+                (raw, b64.trim().to_string(), Some(mime.to_string()))
+            }
+            ClipboardContentKind::Files => {
+                return Err(MobileError::InvalidArgument(
+                    "files clipboard items are pushed via structured file descriptors".into(),
+                ));
             }
         };
 
@@ -378,17 +452,19 @@ impl MobileClipboardStore {
         let preview = build_preview(kind, &raw_bytes);
         let text_field = match kind {
             ClipboardContentKind::TextPlain => String::from_utf8(raw_bytes.clone()).ok(),
-            ClipboardContentKind::ImagePng => None,
+            ClipboardContentKind::ImagePng | ClipboardContentKind::Files => None,
         };
         // P1-14: Never populate redundant `inline_b64` alongside `text` for UTF-8 text items.
         let item_inline_b64 = match kind {
-            ClipboardContentKind::TextPlain => None,
+            ClipboardContentKind::TextPlain | ClipboardContentKind::Files => None,
             ClipboardContentKind::ImagePng => Some(content_b64.clone()),
         };
         let now_ms = now_unix_ms();
         let item = MobileClipboardItem {
             id: Uuid::new_v4().to_string(),
-            content_type: kind.content_type().to_string(),
+            content_type: detected_img_mime
+                .clone()
+                .unwrap_or_else(|| kind.content_type().to_string()),
             text_preview: preview,
             text: text_field,
             inline_b64: item_inline_b64,
@@ -398,6 +474,11 @@ impl MobileClipboardStore {
             size_bytes: raw_bytes.len(),
             created_at_ms: now_ms,
             concealed,
+            image_mime: detected_img_mime,
+            files: Vec::new(),
+            transfer_source: None,
+            fetch_state: Some("ready".to_string()),
+            transport: Some("inline".to_string()),
         };
 
         Ok(Some(PreparedClipboardPush {
@@ -540,54 +621,6 @@ impl MobileClipboardStore {
         let kind = ClipboardContentKind::parse(raw_kind)?;
         let cap = (cfg.max_item_bytes as usize).min(CLIPBOARD_MAX_BYTES);
 
-        let content_b64 = wire
-            .get("content_b64")
-            .or_else(|| wire.get("inline_b64"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| MobileError::Protocol("clipboard sync item missing content_b64".into()))?;
-
-        let raw_bytes = decode_bounded_b64(content_b64, cap)?;
-        match kind {
-            ClipboardContentKind::TextPlain => {
-                if std::str::from_utf8(&raw_bytes).is_err() {
-                    return Err(MobileError::Protocol(
-                        "remote text clipboard item is not valid UTF-8".into(),
-                    ));
-                }
-            }
-            ClipboardContentKind::ImagePng => {
-                if raw_bytes.len() < PNG_MAGIC.len() || raw_bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
-                    return Err(MobileError::Protocol(
-                        "remote image_png clipboard item lacks PNG header".into(),
-                    ));
-                }
-            }
-        }
-
-        if let Some(declared_size) = wire.get("size_bytes").and_then(Value::as_u64)
-            && declared_size as usize != raw_bytes.len()
-        {
-            return Err(MobileError::Protocol(format!(
-                "remote clipboard size_bytes mismatch (declared {declared_size}, actual {})",
-                raw_bytes.len()
-            )));
-        }
-
-        let actual_sha = sha256_hex(&raw_bytes);
-        if let Some(declared_sha) = wire
-            .get("sha256")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !declared_sha.eq_ignore_ascii_case(&actual_sha)
-        {
-            return Err(MobileError::Protocol(format!(
-                "remote clipboard sha256 mismatch (declared {declared_sha}, actual {actual_sha})"
-            )));
-        }
-
         let id = wire
             .get("id")
             .and_then(Value::as_str)
@@ -607,25 +640,159 @@ impl MobileClipboardStore {
             .get("created_at_ms")
             .and_then(Value::as_u64)
             .unwrap_or_else(now_unix_ms);
+        let transfer_source = wire.get("transfer_source").cloned().filter(|v| !v.is_null());
+        let transport = wire
+            .get("transport")
+            .and_then(Value::as_str)
+            .map(str::to_string);
 
-        // P1-14: Never emit redundant `inline_b64` alongside `text` for UTF-8 text items.
-        let (text, inline_b64) = match kind {
-            ClipboardContentKind::TextPlain => (String::from_utf8(raw_bytes.clone()).ok(), None),
-            ClipboardContentKind::ImagePng => (None, Some(content_b64.to_string())),
-        };
-        let preview = build_preview(kind, &raw_bytes);
-        let item = MobileClipboardItem {
-            id,
-            content_type: kind.content_type().to_string(),
-            text_preview: preview,
-            text,
-            inline_b64,
-            sha256: actual_sha.clone(),
-            source_device_id,
-            source_device_name,
-            size_bytes: raw_bytes.len(),
-            created_at_ms,
-            concealed,
+        // Files (or P2P-promised large images without inline bytes): keep lightweight metadata
+        // only in mobile RAM so iOS NetworkExtension stays well below the 50 MiB Jetsam ceiling.
+        let content_b64_opt = wire
+            .get("content_b64")
+            .or_else(|| wire.get("inline_b64"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (item, raw_bytes, actual_sha) = if kind == ClipboardContentKind::Files
+            || (kind == ClipboardContentKind::ImagePng
+                && content_b64_opt.is_none()
+                && transfer_source.is_some())
+        {
+            let files = wire
+                .get("files")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if kind == ClipboardContentKind::Files && files.is_empty() {
+                return Err(MobileError::Protocol(
+                    "remote files clipboard item missing files list".into(),
+                ));
+            }
+            let declared_sha = wire
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    MobileError::Protocol("remote clipboard promise missing valid 64-hex sha256".into())
+                })?
+                .to_ascii_lowercase();
+            let size_bytes = wire
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let preview = wire
+                .get("preview")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| build_files_wire_preview(&files, size_bytes));
+            let image_mime = wire
+                .get("image_mime")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let item = MobileClipboardItem {
+                id,
+                content_type: image_mime
+                    .clone()
+                    .unwrap_or_else(|| kind.content_type().to_string()),
+                text_preview: preview,
+                text: None,
+                inline_b64: None,
+                sha256: declared_sha.clone(),
+                source_device_id,
+                source_device_name,
+                size_bytes,
+                created_at_ms,
+                concealed,
+                image_mime,
+                files,
+                transfer_source,
+                fetch_state: Some("available".to_string()),
+                transport: transport.or_else(|| Some("p2p".to_string())),
+            };
+            (item, Vec::new(), declared_sha)
+        } else {
+            let content_b64 = content_b64_opt.ok_or_else(|| {
+                MobileError::Protocol("clipboard sync item missing content_b64".into())
+            })?;
+
+            let raw_bytes = decode_bounded_b64(content_b64, cap)?;
+            let detected_img_mime = match kind {
+                ClipboardContentKind::TextPlain => {
+                    if std::str::from_utf8(&raw_bytes).is_err() {
+                        return Err(MobileError::Protocol(
+                            "remote text clipboard item is not valid UTF-8".into(),
+                        ));
+                    }
+                    None
+                }
+                ClipboardContentKind::ImagePng => {
+                    let mime = detect_mobile_raster_mime(&raw_bytes).ok_or_else(|| {
+                        MobileError::Protocol(
+                            "remote image clipboard item lacks valid raster header".into(),
+                        )
+                    })?;
+                    Some(mime.to_string())
+                }
+                ClipboardContentKind::Files => None,
+            };
+
+            if let Some(declared_size) = wire.get("size_bytes").and_then(Value::as_u64)
+                && declared_size as usize != raw_bytes.len()
+            {
+                return Err(MobileError::Protocol(format!(
+                    "remote clipboard size_bytes mismatch (declared {declared_size}, actual {})",
+                    raw_bytes.len()
+                )));
+            }
+
+            let actual_sha = sha256_hex(&raw_bytes);
+            if let Some(declared_sha) = wire
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !declared_sha.eq_ignore_ascii_case(&actual_sha)
+            {
+                return Err(MobileError::Protocol(format!(
+                    "remote clipboard sha256 mismatch (declared {declared_sha}, actual {actual_sha})"
+                )));
+            }
+
+            // P1-14: Never emit redundant `inline_b64` alongside `text` for UTF-8 text items.
+            let (text, inline_b64) = match kind {
+                ClipboardContentKind::TextPlain => {
+                    (String::from_utf8(raw_bytes.clone()).ok(), None)
+                }
+                ClipboardContentKind::ImagePng => (None, Some(content_b64.to_string())),
+                ClipboardContentKind::Files => (None, None),
+            };
+            let preview = build_preview(kind, &raw_bytes);
+            let item = MobileClipboardItem {
+                id,
+                content_type: detected_img_mime
+                    .clone()
+                    .unwrap_or_else(|| kind.content_type().to_string()),
+                text_preview: preview,
+                text,
+                inline_b64,
+                sha256: actual_sha.clone(),
+                source_device_id,
+                source_device_name,
+                size_bytes: raw_bytes.len(),
+                created_at_ms,
+                concealed,
+                image_mime: detected_img_mime,
+                files: Vec::new(),
+                transfer_source,
+                fetch_state: Some("ready".to_string()),
+                transport: transport.or_else(|| Some("inline".to_string())),
+            };
+            (item, raw_bytes, actual_sha)
         };
 
         let entry = StoredClipboardEntry::from_item_and_raw(item.clone(), raw_bytes);
@@ -724,13 +891,100 @@ impl MobileClipboardStore {
             let Ok(kind) = ClipboardContentKind::parse(raw_kind) else {
                 continue;
             };
-            let Some(b64) = wire
+            let b64_opt = wire
                 .get("content_b64")
                 .or_else(|| wire.get("inline_b64"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+                .filter(|s| !s.is_empty());
+            let transfer_source = wire.get("transfer_source").cloned().filter(|v| !v.is_null());
+            let transport = wire
+                .get("transport")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+
+            if kind == ClipboardContentKind::Files
+                || (kind == ClipboardContentKind::ImagePng
+                    && b64_opt.is_none()
+                    && transfer_source.is_some())
+            {
+                let files = wire
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if kind == ClipboardContentKind::Files && files.is_empty() {
+                    continue;
+                }
+                let Some(sha) = wire
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(|s| s.to_ascii_lowercase())
+                else {
+                    continue;
+                };
+                if !seen_shas.insert(sha.clone()) {
+                    continue;
+                }
+                let size_bytes = wire
+                    .get("size_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let id = wire
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let source_device_id = wire
+                    .get("source_device_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let source_device_name = wire
+                    .get("source_device_name")
+                    .or_else(|| wire.get("device_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("MeshHarbor Device")
+                    .to_string();
+                let text_preview = wire
+                    .get("preview")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| build_files_wire_preview(&files, size_bytes));
+                let image_mime = wire
+                    .get("image_mime")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                staged.push(StoredClipboardEntry {
+                    id,
+                    kind,
+                    text_preview,
+                    sha256: sha,
+                    source_device_id,
+                    source_device_name,
+                    size_bytes,
+                    created_at_ms,
+                    concealed,
+                    image_mime,
+                    files,
+                    transfer_source,
+                    fetch_state: Some("available".to_string()),
+                    transport: transport.or_else(|| Some("p2p".to_string())),
+                    payload: Vec::new(),
+                });
+                continue;
+            }
+
+            let Some(b64) = b64_opt else {
                 continue;
             };
             // Pre-check estimated/declared byte length BEFORE decoding Base64 so we never
@@ -762,18 +1016,21 @@ impl MobileClipboardStore {
             {
                 break;
             }
-            match kind {
-                ClipboardContentKind::TextPlain if std::str::from_utf8(&raw_bytes).is_err() => {
-                    continue;
+            let detected_img_mime = match kind {
+                ClipboardContentKind::TextPlain => {
+                    if std::str::from_utf8(&raw_bytes).is_err() {
+                        continue;
+                    }
+                    None
                 }
-                ClipboardContentKind::ImagePng
-                    if raw_bytes.len() < PNG_MAGIC.len()
-                        || raw_bytes[..PNG_MAGIC.len()] != PNG_MAGIC =>
-                {
-                    continue;
+                ClipboardContentKind::ImagePng => {
+                    let Some(m) = detect_mobile_raster_mime(&raw_bytes) else {
+                        continue;
+                    };
+                    Some(m.to_string())
                 }
-                _ => {}
-            }
+                ClipboardContentKind::Files => None,
+            };
             let sha = sha256_hex(&raw_bytes);
             if let Some(declared_sha) = wire
                 .get("sha256")
@@ -819,6 +1076,11 @@ impl MobileClipboardStore {
                 size_bytes,
                 created_at_ms,
                 concealed,
+                image_mime: detected_img_mime,
+                files: Vec::new(),
+                transfer_source,
+                fetch_state: Some("ready".to_string()),
+                transport: transport.or_else(|| Some("inline".to_string())),
                 payload: raw_bytes,
             };
             staged_bytes = staged_bytes.saturating_add(size_bytes);
@@ -1065,8 +1327,36 @@ fn build_preview(kind: ClipboardContentKind, raw: &[u8]) -> String {
             }
         }
         ClipboardContentKind::ImagePng => {
-            format!("PNG image ({:.1} KiB)", (raw.len() as f64) / 1024.0)
+            let label = match detect_mobile_raster_mime(raw) {
+                Some("image/jpeg") => "JPEG image",
+                Some("image/webp") => "WebP image",
+                Some("image/gif") => "GIF image",
+                Some("image/bmp") => "BMP image",
+                _ => "PNG image",
+            };
+            format!("{label} ({:.1} KiB)", (raw.len() as f64) / 1024.0)
         }
+        ClipboardContentKind::Files => {
+            format!("Files ({:.1} KiB)", (raw.len() as f64) / 1024.0)
+        }
+    }
+}
+
+fn build_files_wire_preview(files: &[Value], size_bytes: usize) -> String {
+    let first = files
+        .first()
+        .and_then(|v| v.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("File");
+    let size_str = if size_bytes < 1024 * 1024 {
+        format!("{:.1} KiB", (size_bytes as f64) / 1024.0)
+    } else {
+        format!("{:.1} MiB", (size_bytes as f64) / (1024.0 * 1024.0))
+    };
+    if files.len() <= 1 {
+        format!("{first} ({size_str})")
+    } else {
+        format!("{first} +{} files ({size_str})", files.len() - 1)
     }
 }
 
@@ -1087,10 +1377,17 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = MobileClipboardStore::open(tmp.path());
         assert!(store.config().enabled);
-        assert!(store.config().skip_concealed);
+        assert!(!store.config().skip_concealed, "default removes annoying concealed guardrail");
         assert_eq!(store.config().max_item_bytes, CLIPBOARD_MAX_BYTES as u64);
 
-        // 1. Concealed item is skipped cleanly without recording.
+        // 0. Under default config, concealed item is allowed cleanly.
+        let allowed = store
+            .prepare_push("text/plain", Some("otp-123456"), None, None, true, "dev1", "Phone")
+            .unwrap();
+        assert!(allowed.is_some());
+
+        // 1. When skip_concealed is explicitly opted in, concealed item is skipped cleanly.
+        store.update_config(true, Some(true)).unwrap();
         let skipped = store
             .prepare_push("text/plain", Some("s3cr3t"), None, None, true, "dev1", "Phone")
             .unwrap();
@@ -1208,7 +1505,8 @@ mod tests {
     fn clipboard_incoming_concealed_metadata_skipped_or_preserved_end_to_end() {
         let tmp = TempDir::new().unwrap();
         let store = MobileClipboardStore::open(tmp.path());
-        assert!(store.config().skip_concealed);
+        assert!(!store.config().skip_concealed);
+        store.update_config(true, Some(true)).unwrap();
 
         let secret = "totp-987654";
         let secret_sha = sha256_hex(secret.as_bytes());
@@ -1410,5 +1708,62 @@ mod tests {
         store.update_config(true, Some(true)).unwrap();
         store.merge_server_history(&[wire]);
         assert!(store.history(None).is_empty());
+    }
+
+    #[test]
+    fn mobile_clipboard_ingests_files_metadata_and_jpeg_without_jetsam_bloat() {
+        let tmp = TempDir::new().unwrap();
+        let store = MobileClipboardStore::open(tmp.path());
+        assert!(!store.config().skip_concealed);
+
+        // 1. 250 MiB Files promise consumes 0 payload bytes in iOS NetworkExtension ring!
+        let files_wire = json!({
+            "id": "cb-files-mobile-1",
+            "source_device_id": "mac-1",
+            "source_device_name": "MacBook Pro",
+            "kind": "files",
+            "preview": "archive.zip +1 files (250.0 MiB)",
+            "size_bytes": 250 * 1024 * 1024,
+            "sha256": sha256_hex(b"manifest"),
+            "created_at_ms": 1_735_700_000_000u64,
+            "files": [
+                { "name": "archive.zip", "size_bytes": 240 * 1024 * 1024, "sha256": sha256_hex(b"a") },
+                { "name": "readme.md", "size_bytes": 10 * 1024 * 1024, "sha256": sha256_hex(b"b") }
+            ],
+            "transfer_source": {
+                "source_overlay_addr": "100.64.0.12:19092",
+                "fetch_token": "tok-abc"
+            },
+            "transport": "p2p"
+        });
+        let ingested = store
+            .ingest_remote_wire_item(&files_wire, Some("iphone-1"), true)
+            .unwrap()
+            .expect("files promise accepted");
+        assert_eq!(ingested.content_type, "application/x-meshharbor-files");
+        assert_eq!(ingested.files.len(), 2);
+        assert_eq!(ingested.fetch_state.as_deref(), Some("available"));
+        assert_eq!(
+            store.total_payload_bytes(),
+            0,
+            "files metadata must consume 0 payload bytes in iOS Jetsam ring budget"
+        );
+
+        // 2. Multi-format JPEG raster image is accepted cleanly.
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1];
+        let prep = store
+            .prepare_push(
+                "image/jpeg",
+                None,
+                Some(&B64.encode(jpeg)),
+                None,
+                false,
+                "iphone-1",
+                "iPhone",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep.item.image_mime.as_deref(), Some("image/jpeg"));
+        assert!(store.record(prep.item, prep.raw_bytes));
     }
 }

@@ -6,6 +6,7 @@ import type {
   AlertRule,
   ClipboardConfig,
   ClipboardHistoryResponse,
+  ClipboardPickedFile,
   ClipboardPushRequest,
   ControlPlaneAxis,
   DetectedLocalGame,
@@ -1184,21 +1185,28 @@ export function createTauriAdapter(): PlatformAdapter {
       async getHistory(): Promise<ClipboardHistoryResponse> {
         return invoke<ClipboardHistoryResponse>('cmd_clipboard_history')
       },
+      async pickFiles(): Promise<ClipboardPickedFile[]> {
+        const res = await invoke<ClipboardPickedFile[]>('cmd_clipboard_pick_files')
+        return Array.isArray(res) ? res : []
+      },
       async push(req: ClipboardPushRequest) {
         const res = await invoke<{ ok?: boolean; sha256?: string; item?: { sha256?: string }; error?: string }>(
           'cmd_clipboard_push',
           { req },
         )
         // P2-11c: explicit `ok === false` always takes precedence over truthy `item`.
-        const ok = res?.ok === false ? false : res?.ok === true || Boolean(res?.item)
+        const ok = res?.ok === false ? false : res?.ok === true || Boolean(res?.item) || Boolean(res?.sha256)
         return {
           ok,
           sha256: res?.sha256 ?? res?.item?.sha256,
           error: res?.error,
         }
       },
-      async apply(itemId: string) {
-        const res = await invoke<{ ok?: boolean; error?: string }>('cmd_clipboard_apply', { itemId })
+      async apply(itemId: string, opts?: { saveToDownloads?: boolean }) {
+        const res = await invoke<{ ok?: boolean; error?: string }>('cmd_clipboard_apply', {
+          itemId,
+          saveToDownloads: opts?.saveToDownloads ?? false,
+        })
         return {
           ok: res?.ok === true,
           error: res?.error,

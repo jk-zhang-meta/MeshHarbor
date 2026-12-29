@@ -576,7 +576,7 @@ fn match_region_segment(segment: &str, allow_ambiguous_iso2: bool) -> Option<&'s
         ),
         ("🇨🇦 加拿大", &["🇨🇦", "加拿大", "多伦多", "蒙特利尔", "温哥华"]),
         ("🇬🇧 英国", &["🇬🇧", "英国", "伦敦", "不列颠", "英伦"]),
-        ("🇩🇪 德国", &["🇩🇪", "德国", "法兰克福", "柏林", "慕尼黑"]),
+        ("🇩🇪 德国", &["🇩🇪", "德国", "法兰克福", "柏林", "慕尼黑", "纽伦堡"]),
         ("🇫🇷 法国", &["🇫🇷", "法国", "巴黎", "马赛"]),
         ("🇳🇱 荷兰", &["🇳🇱", "荷兰", "阿姆斯特丹"]),
         ("🇪🇸 西班牙", &["🇪🇸", "西班牙", "马德里", "巴塞罗那"]),
@@ -648,8 +648,10 @@ fn match_region_segment(segment: &str, allow_ambiguous_iso2: bool) -> Option<&'s
                 Some("🇬🇧 英国")
             }
             // FRA is Frankfurt Airport (Germany), NEVER France!
+            // NUE / Nuremberg / Nuernberg / Netcup are Germany (DE).
             "de" | "deu" | "germany" | "german" | "deutschland" | "fra" | "frankfurt"
-            | "berlin" | "ber" | "munich" | "muc" => Some("🇩🇪 德国"),
+            | "berlin" | "ber" | "munich" | "muc" | "nue" | "nuremberg" | "nuernberg"
+            | "netcup" => Some("🇩🇪 德国"),
             "fr" | "france" | "french" | "paris" | "par" | "cdg" | "marseille" | "mrs" => {
                 Some("🇫🇷 法国")
             }
@@ -766,6 +768,7 @@ fn match_city_segment(segment: &str) -> Option<&'static str> {
         ("Frankfurt", &["法兰克福"]),
         ("Berlin", &["柏林"]),
         ("Munich", &["慕尼黑"]),
+        ("Nuremberg", &["纽伦堡"]),
         ("Paris", &["巴黎"]),
         ("Amsterdam", &["阿姆斯特丹"]),
         ("Sydney", &["悉尼"]),
@@ -825,6 +828,7 @@ fn match_city_segment(segment: &str) -> Option<&'static str> {
             "fra" | "frankfurt" => Some("Frankfurt"),
             "ber" | "berlin" => Some("Berlin"),
             "muc" | "munich" => Some("Munich"),
+            "nue" | "nuremberg" | "nuernberg" => Some("Nuremberg"),
             "par" | "cdg" | "paris" => Some("Paris"),
             "ams" | "amsterdam" => Some("Amsterdam"),
             "syd" | "sydney" => Some("Sydney"),
@@ -2323,6 +2327,43 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&TemplatePreset::None).unwrap(),
             "\"none\""
+        );
+    }
+
+    #[test]
+    fn nuremberg_and_netcup_nue_classify_as_germany_and_nuremberg_city() {
+        for name in [
+            "Netcup(NUE)",
+            "Nuremberg(po0-gz)",
+            "Nuernberg(Direct)",
+            "纽伦堡(沪日IPLC)",
+            "Netcup",
+        ] {
+            let region = infer_region_group_from_name(name);
+            assert_eq!(
+                region,
+                Some("🇩🇪 德国"),
+                "expected {name:?} to match 🇩🇪 德国, got {region:?}"
+            );
+            assert_ne!(region, Some("🇫🇷 法国"));
+            assert_ne!(region, Some("🇷🇺 俄罗斯"));
+        }
+
+        assert_eq!(
+            infer_exit_city_name("Netcup(NUE)"),
+            Some("Nuremberg".to_string())
+        );
+        assert_eq!(
+            infer_exit_city_name("Nuremberg(po0-gz)"),
+            Some("Nuremberg".to_string())
+        );
+        assert_eq!(
+            infer_exit_city_name("纽伦堡(直连)"),
+            Some("Nuremberg".to_string())
+        );
+        assert_eq!(
+            resolve_exit_region_group("Netcup(NUE)", "", None),
+            "🇩🇪 德国"
         );
     }
 }

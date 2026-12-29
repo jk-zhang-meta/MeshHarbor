@@ -18,8 +18,11 @@ import { queryClient } from './queryClient'
 import type {
   AlertEvent,
   AlertRule,
+  ClipboardApplyOptions,
+  ClipboardApplyResponse,
   ClipboardConfig,
   ClipboardHistoryResponse,
+  ClipboardPickedFile,
   ClipboardPushRequest,
   ControlPlaneAxis,
   DesktopAccountState,
@@ -492,8 +495,9 @@ export interface DesktopApi {
     getConfig(): Promise<ClipboardConfig>
     saveConfig(config: ClipboardConfig): Promise<ClipboardConfig>
     getHistory(): Promise<ClipboardHistoryResponse>
+    pickFiles(): Promise<ClipboardPickedFile[]>
     push(req: ClipboardPushRequest): Promise<{ ok: boolean; sha256?: string; error?: string }>
-    apply(itemId: string): Promise<{ ok: boolean; error?: string }>
+    apply(itemId: string, opts?: ClipboardApplyOptions): Promise<ClipboardApplyResponse>
   }
 
   readonly gpu: {
@@ -1905,6 +1909,10 @@ function createTauriDesktopApi(): DesktopApi {
       async getHistory() {
         return invokeTauri<ClipboardHistoryResponse>('cmd_clipboard_history')
       },
+      async pickFiles() {
+        const res = await invokeTauri<ClipboardPickedFile[]>('cmd_clipboard_pick_files')
+        return Array.isArray(res) ? res : []
+      },
       async push(req) {
         const res = await invokeTauri<{
           ok?: boolean
@@ -1912,18 +1920,25 @@ function createTauriDesktopApi(): DesktopApi {
           item?: { sha256?: string }
           error?: string
         }>('cmd_clipboard_push', { req })
-        const ok = res?.ok === false ? false : res?.ok === true || Boolean(res?.item)
+        const ok = res?.ok === false ? false : res?.ok === true || Boolean(res?.item) || Boolean(res?.sha256)
         return {
           ok,
           sha256: res?.sha256 ?? res?.item?.sha256,
           error: res?.error,
         }
       },
-      async apply(itemId) {
-        const res = await invokeTauri<{ ok?: boolean; error?: string }>('cmd_clipboard_apply', {
+      async apply(itemId, opts) {
+        const res = await invokeTauri<ClipboardApplyResponse>('cmd_clipboard_apply', {
           itemId,
+          saveToDownloads: opts?.saveToDownloads ?? false,
         })
-        return { ok: res?.ok === true, error: res?.error }
+        return {
+          ok: res?.ok === true,
+          item: res?.item,
+          local_paths: res?.local_paths,
+          saved_paths: res?.saved_paths,
+          error: res?.error,
+        }
       },
     },
 

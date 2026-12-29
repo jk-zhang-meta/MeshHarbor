@@ -2826,6 +2826,12 @@ pub fn spawn_clipboard_expiry_reaper(pool: PgPool) {
                     tracing::warn!(error = %e, "clipboard expiry reaper sweep failed");
                 }
                 let _ = sqlx::query(
+                    "DELETE FROM account_clipboard_blobs WHERE expires_at <= $1",
+                )
+                .bind(now)
+                .execute(&pool)
+                .await;
+                let _ = sqlx::query(
                     "DELETE FROM quick_drop_transfers WHERE expires_at <= $1",
                 )
                 .bind(now)
@@ -2921,8 +2927,39 @@ pub async fn ensure_clipboard_table(pool: &PgPool) -> Result<(), ApiError> {
             size_bytes INTEGER NOT NULL,
             sha256 TEXT NOT NULL,
             created_at TIMESTAMPTZ NOT NULL,
-            expires_at TIMESTAMPTZ NOT NULL
+            expires_at TIMESTAMPTZ NOT NULL,
+            meta_json TEXT
         )",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_pg_err)?;
+
+    sqlx::query("ALTER TABLE account_clipboard_items ADD COLUMN IF NOT EXISTS meta_json TEXT")
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS account_clipboard_blobs (
+            owner_user_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            file_index INTEGER NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            total_chunks INTEGER NOT NULL,
+            data BYTEA NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (owner_user_id, item_id, file_index, chunk_index)
+        )",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_pg_err)?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_account_clipboard_blobs_exp
+         ON account_clipboard_blobs (expires_at)",
     )
     .execute(&mut *tx)
     .await
@@ -2947,12 +2984,38 @@ pub async fn ensure_clipboard_table(pool: &PgPool) -> Result<(), ApiError> {
 /// Propagates database failures instead of silently reporting success.
 pub async fn purge_user_clipboard_items(core: &Core, user_id: ObjectId) -> Result<u64, ApiError> {
     ensure_clipboard_table(core.db.pool()).await?;
+    let owner_hex = user_id.to_hex();
+    let _ = sqlx::query("DELETE FROM account_clipboard_blobs WHERE owner_user_id = $1")
+        .bind(&owner_hex)
+        .execute(core.db.pool())
+        .await;
     let res = sqlx::query("DELETE FROM account_clipboard_items WHERE owner_user_id = $1")
-        .bind(user_id.to_hex())
+        .bind(&owner_hex)
         .execute(core.db.pool())
         .await
         .map_err(map_pg_err)?;
     Ok(res.rows_affected())
+}
+
+pub const CLIPBOARD_FILES_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+pub const CLIPBOARD_IMAGE_PROMISE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+pub const CLIPBOARD_BLOB_CHUNK_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const CLIPBOARD_BLOB_MAX_CHUNKS: i32 = 256;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct ClipboardStoredMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_source: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_state: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2964,9 +3027,22 @@ pub struct AccountClipboardPushRequest {
     #[serde(default)]
     pub source_device_name: Option<String>,
     pub kind: String,
+    #[serde(default)]
     pub content_b64: String,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub image_mime: Option<String>,
+    #[serde(default)]
+    pub thumbnail_b64: Option<String>,
+    #[serde(default)]
+    pub files: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub transfer_source: Option<serde_json::Value>,
+    #[serde(default)]
+    pub transport: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2988,6 +3064,38 @@ pub struct AccountClipboardItemView {
     pub sha256: String,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_source: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_state: Option<String>,
+}
+
+fn detect_clipboard_raster_mime(raw: &[u8]) -> Option<&'static str> {
+    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if raw.len() >= 8 && raw[..8] == PNG_MAGIC {
+        return Some("image/png");
+    }
+    if raw.len() >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if raw.len() >= 6 && (&raw[..6] == b"GIF87a" || &raw[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if raw.len() >= 2 && &raw[..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    None
 }
 
 fn validate_clipboard_payload(
@@ -2997,7 +3105,7 @@ fn validate_clipboard_payload(
     let norm_kind = kind.trim().to_ascii_lowercase();
     if norm_kind != "text" && norm_kind != "image_png" {
         return Err(ApiError::BadRequest(
-            "kind must be `text` or `image_png`".into(),
+            "kind must be `text`, `image_png`, or `files`".into(),
         ));
     }
     let max_b64 = (CLIPBOARD_MAX_RAW_BYTES / 3 + 2) * 4 + 16;
@@ -3016,17 +3124,24 @@ fn validate_clipboard_payload(
             CLIPBOARD_MAX_RAW_BYTES
         )));
     }
+    let mut detected_img_label = "PNG image";
     if norm_kind == "text" {
         if std::str::from_utf8(&raw).is_err() {
             return Err(ApiError::BadRequest("text payload must be valid UTF-8".into()));
         }
     } else {
-        const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        if raw.len() < 8 || raw[..8] != PNG_MAGIC {
+        let Some(mime) = detect_clipboard_raster_mime(&raw) else {
             return Err(ApiError::BadRequest(
-                "image_png payload must be a valid PNG image".into(),
+                "image_png payload must be a valid raster image (PNG/JPEG/WebP/GIF/BMP)".into(),
             ));
-        }
+        };
+        detected_img_label = match mime {
+            "image/jpeg" => "JPEG image",
+            "image/webp" => "WebP image",
+            "image/gif" => "GIF image",
+            "image/bmp" => "BMP image",
+            _ => "PNG image",
+        };
     }
     let sha = hex::encode(Sha256::digest(&raw));
     let preview = if norm_kind == "text" {
@@ -3042,9 +3157,209 @@ fn validate_clipboard_payload(
             collapsed
         }
     } else {
-        format!("PNG image ({:.1} KiB)", (raw.len() as f64) / 1024.0)
+        format!("{detected_img_label} ({:.1} KiB)", (raw.len() as f64) / 1024.0)
     };
     Ok((norm_kind, raw, sha, preview))
+}
+
+struct ValidatedClipboardEnvelope {
+    norm_kind: String,
+    stored_b64: String,
+    size_bytes: usize,
+    sha256: String,
+    preview: String,
+    meta: ClipboardStoredMeta,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_clipboard_push_envelope(
+    kind: &str,
+    content_b64: &str,
+    declared_sha: Option<&str>,
+    declared_size: Option<u64>,
+    image_mime: Option<String>,
+    thumbnail_b64: Option<String>,
+    files: Vec<serde_json::Value>,
+    transfer_source: Option<serde_json::Value>,
+    transport: Option<String>,
+) -> Result<ValidatedClipboardEnvelope, ApiError> {
+    let norm_kind = kind.trim().to_ascii_lowercase();
+    if let Some(ref thumb) = thumbnail_b64
+        && thumb.len() > 256 * 1024
+    {
+        return Err(ApiError::BadRequest(
+            "thumbnail_b64 exceeds 256 KiB limit".into(),
+        ));
+    }
+
+    if norm_kind == "files" {
+        if files.is_empty() || files.len() > 256 {
+            return Err(ApiError::BadRequest(
+                "files clipboard item must contain 1..=256 files".into(),
+            ));
+        }
+        let mut total: u64 = 0;
+        let mut h = Sha256::new();
+        h.update(b"mhcb-files-v1\0");
+        let mut first_name = String::new();
+        for f in &files {
+            let name = f
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .ok_or_else(|| ApiError::BadRequest("file descriptor missing valid name".into()))?;
+            let fsize = f
+                .get("size_bytes")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| ApiError::BadRequest("file descriptor missing size_bytes".into()))?;
+            let fsha = f
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    ApiError::BadRequest("file descriptor missing valid 64-hex sha256".into())
+                })?;
+            if first_name.is_empty() {
+                first_name = name.to_string();
+            }
+            total = total
+                .checked_add(fsize)
+                .ok_or_else(|| ApiError::BadRequest("files total size overflow".into()))?;
+            if total > CLIPBOARD_FILES_MAX_TOTAL_BYTES {
+                return Err(ApiError::BadRequest(format!(
+                    "files clipboard total size {total} exceeds 512 MiB limit"
+                )));
+            }
+            h.update(name.as_bytes());
+            h.update(b"\0");
+            h.update(fsize.to_le_bytes());
+            h.update(b"\0");
+            h.update(fsha.to_ascii_lowercase().as_bytes());
+            h.update(b"\0");
+        }
+        let computed_manifest_sha = hex::encode(h.finalize());
+        if let Some(ds) = declared_sha.map(str::trim).filter(|s| !s.is_empty())
+            && !ds.eq_ignore_ascii_case(&computed_manifest_sha)
+        {
+            return Err(ApiError::BadRequest(
+                "files clipboard manifest sha256 mismatch".into(),
+            ));
+        }
+        // Optional tiny inline payload (<= 5 MiB) is still allowed, otherwise empty metadata promise.
+        let stored_b64 = if !content_b64.trim().is_empty() {
+            let max_b64 = (CLIPBOARD_MAX_RAW_BYTES / 3 + 2) * 4 + 16;
+            if content_b64.len() > max_b64 {
+                return Err(ApiError::BadRequest(
+                    "inline files content_b64 exceeds 5 MiB".into(),
+                ));
+            }
+            content_b64.trim().to_string()
+        } else {
+            String::new()
+        };
+        let size_str = if total < 1024 {
+            format!("{total} B")
+        } else if total < 1024 * 1024 {
+            format!("{:.1} KiB", (total as f64) / 1024.0)
+        } else {
+            format!("{:.1} MiB", (total as f64) / (1024.0 * 1024.0))
+        };
+        let preview = if files.len() == 1 {
+            format!("{first_name} ({size_str})")
+        } else {
+            format!("{first_name} +{} files ({size_str})", files.len() - 1)
+        };
+        let has_p2p = transfer_source
+            .as_ref()
+            .and_then(|v| v.get("source_overlay_addr"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        return Ok(ValidatedClipboardEnvelope {
+            norm_kind,
+            stored_b64,
+            size_bytes: total as usize,
+            sha256: computed_manifest_sha,
+            preview,
+            meta: ClipboardStoredMeta {
+                image_mime: None,
+                thumbnail_b64,
+                files,
+                transfer_source,
+                transport: transport.or_else(|| Some(if has_p2p { "p2p" } else { "relay" }.into())),
+                fetch_state: Some("available".into()),
+            },
+        });
+    }
+
+    // Large desktop image (> 5 MiB, <= 20 MiB) sent as P2P metadata promise without bloating central relay RAM!
+    if norm_kind == "image_png" && content_b64.trim().is_empty() && transfer_source.is_some() {
+        let size = declared_size.unwrap_or(0);
+        if size == 0 || size > CLIPBOARD_IMAGE_PROMISE_MAX_BYTES {
+            return Err(ApiError::BadRequest(format!(
+                "promised image size must be 1..={CLIPBOARD_IMAGE_PROMISE_MAX_BYTES} bytes (20 MiB)"
+            )));
+        }
+        let sha = declared_sha
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                ApiError::BadRequest("promised image requires valid 64-hex sha256".into())
+            })?
+            .to_ascii_lowercase();
+        let mime = image_mime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
+                )
+            })
+            .unwrap_or("image/png")
+            .to_ascii_lowercase();
+        let preview = format!("Image ({:.1} MiB)", (size as f64) / (1024.0 * 1024.0));
+        return Ok(ValidatedClipboardEnvelope {
+            norm_kind,
+            stored_b64: String::new(),
+            size_bytes: size as usize,
+            sha256: sha,
+            preview,
+            meta: ClipboardStoredMeta {
+                image_mime: Some(mime),
+                thumbnail_b64,
+                files: Vec::new(),
+                transfer_source,
+                transport: transport.or_else(|| Some("p2p".into())),
+                fetch_state: Some("available".into()),
+            },
+        });
+    }
+
+    let (norm_kind, raw, sha, preview) = validate_clipboard_payload(kind, content_b64)?;
+    let resolved_mime = if norm_kind == "image_png" {
+        detect_clipboard_raster_mime(&raw)
+            .map(str::to_string)
+            .or(image_mime)
+    } else {
+        None
+    };
+    Ok(ValidatedClipboardEnvelope {
+        norm_kind,
+        stored_b64: content_b64.trim().to_string(),
+        size_bytes: raw.len(),
+        sha256: sha,
+        preview,
+        meta: ClipboardStoredMeta {
+            image_mime: resolved_mime,
+            thumbnail_b64,
+            files: Vec::new(),
+            transfer_source,
+            transport: transport.or_else(|| Some("inline".into())),
+            fetch_state: Some("ready".into()),
+        },
+    })
 }
 
 fn no_store_headers() -> HeaderMap {
@@ -3171,14 +3486,20 @@ async fn store_and_broadcast_clipboard(
     owner_user_id: ObjectId,
     source_device_id: String,
     source_device_name: String,
-    kind: &str,
-    content_b64: &str,
+    validated: ValidatedClipboardEnvelope,
     explicit_id: Option<&str>,
     only_device_id: Option<ObjectId>,
     include_guest_and_invited: bool,
     superadmin_override: bool,
 ) -> Result<(AccountClipboardItemView, ClipboardDeliveryOutcome), ApiError> {
-    let (norm_kind, raw, sha, preview) = validate_clipboard_payload(kind, content_b64)?;
+    let ValidatedClipboardEnvelope {
+        norm_kind,
+        stored_b64,
+        size_bytes,
+        sha256: sha,
+        preview,
+        meta,
+    } = validated;
     ensure_clipboard_table(state.core.db.pool()).await?;
 
     let now = now_ms_truncated();
@@ -3189,6 +3510,7 @@ async fn store_and_broadcast_clipboard(
         .map(str::to_string)
         .unwrap_or_else(|| ObjectId::new().to_hex());
     let owner_hex = owner_user_id.to_hex();
+    let meta_json = serde_json::to_string(&meta).ok();
 
     // Atomic transactional retention: serialize per owner, purge expired items,
     // upsert the new entry, and enforce the bounded 20-item ring.
@@ -3211,14 +3533,15 @@ async fn store_and_broadcast_clipboard(
     sqlx::query(
         "INSERT INTO account_clipboard_items
          (id, owner_user_id, source_device_id, source_device_name, kind, preview,
-          content_b64, size_bytes, sha256, created_at, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+          content_b64, size_bytes, sha256, created_at, expires_at, meta_json)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
          ON CONFLICT (id) DO UPDATE SET
            content_b64 = EXCLUDED.content_b64,
            preview = EXCLUDED.preview,
            size_bytes = EXCLUDED.size_bytes,
            sha256 = EXCLUDED.sha256,
-           expires_at = EXCLUDED.expires_at",
+           expires_at = EXCLUDED.expires_at,
+           meta_json = EXCLUDED.meta_json",
     )
     .bind(&item_id)
     .bind(&owner_hex)
@@ -3226,11 +3549,12 @@ async fn store_and_broadcast_clipboard(
     .bind(&source_device_name)
     .bind(&norm_kind)
     .bind(&preview)
-    .bind(content_b64.trim())
-    .bind(raw.len() as i32)
+    .bind(&stored_b64)
+    .bind(size_bytes as i32)
     .bind(&sha)
     .bind(now)
     .bind(expires_at)
+    .bind(&meta_json)
     .execute(&mut *tx)
     .await
     .map_err(map_pg_err)?;
@@ -3299,11 +3623,27 @@ async fn store_and_broadcast_clipboard(
         "source_device_id": source_device_id,
         "source_device_name": source_device_name,
         "kind": norm_kind,
-        "content_b64": content_b64.trim(),
-        "size_bytes": raw.len(),
+        "preview": preview,
+        "content_b64": stored_b64,
+        "size_bytes": size_bytes,
         "sha256": sha,
         "created_at_ms": now.timestamp_millis(),
     });
+    if let Some(ref mime) = meta.image_mime {
+        wire_envelope["image_mime"] = serde_json::json!(mime);
+    }
+    if let Some(ref thumb) = meta.thumbnail_b64 {
+        wire_envelope["thumbnail_b64"] = serde_json::json!(thumb);
+    }
+    if !meta.files.is_empty() {
+        wire_envelope["files"] = serde_json::json!(meta.files);
+    }
+    if let Some(ref src) = meta.transfer_source {
+        wire_envelope["transfer_source"] = src.clone();
+    }
+    if let Some(ref tr) = meta.transport {
+        wire_envelope["transport"] = serde_json::json!(tr);
+    }
     if superadmin_override {
         wire_envelope["auth_basis"] = serde_json::json!("superadmin");
         wire_envelope["superadmin_override"] = serde_json::json!(true);
@@ -3350,10 +3690,16 @@ async fn store_and_broadcast_clipboard(
         kind: norm_kind,
         preview,
         content_b64: None,
-        size_bytes: raw.len(),
+        size_bytes,
         sha256: sha,
         created_at_ms: now.timestamp_millis(),
         expires_at_ms: expires_at.timestamp_millis(),
+        image_mime: meta.image_mime,
+        thumbnail_b64: meta.thumbnail_b64,
+        files: meta.files,
+        transfer_source: meta.transfer_source,
+        transport: meta.transport,
+        fetch_state: meta.fetch_state,
     };
     Ok((view, delivery))
 }
@@ -3401,13 +3747,24 @@ pub async fn account_clipboard_push(
         })
         .unwrap_or_else(|| "Web Browser".to_string());
 
+    let validated = validate_clipboard_push_envelope(
+        &body.kind,
+        &body.content_b64,
+        body.sha256.as_deref(),
+        body.size_bytes,
+        body.image_mime,
+        body.thumbnail_b64,
+        body.files,
+        body.transfer_source,
+        body.transport,
+    )?;
+
     let (item, delivery) = store_and_broadcast_clipboard(
         &state,
         caller.user_id,
         source_device_id,
         source_device_name,
-        &body.kind,
-        &body.content_b64,
+        validated,
         body.id.as_deref(),
         None,
         false,
@@ -3427,7 +3784,7 @@ pub async fn account_clipboard_history(
     let now = now_ms_truncated();
     let rows = sqlx::query(
         "SELECT id, owner_user_id, source_device_id, source_device_name, kind, preview,
-                content_b64, size_bytes, sha256, created_at, expires_at
+                content_b64, size_bytes, sha256, created_at, expires_at, meta_json
          FROM account_clipboard_items
          WHERE owner_user_id = $1 AND expires_at > $2
          ORDER BY created_at DESC
@@ -3449,6 +3806,172 @@ pub async fn account_clipboard_history(
         no_store_headers(),
         Json(serde_json::json!({ "items": items })),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClipboardBlobChunkQuery {
+    #[serde(default)]
+    pub chunk_index: Option<i32>,
+    #[serde(default)]
+    pub total_chunks: Option<i32>,
+}
+
+/// `PUT /api/account/clipboard/blobs/{item_id}/{file_index}` — upload one chunk (<= 4 MiB,
+/// 10-min TTL) for Central Relay fallback when direct P2P overlay `:19092` is unreachable.
+pub async fn account_clipboard_blob_put(
+    State(state): State<AppState>,
+    caller: AccountOrAgentCaller,
+    Path((item_id, file_index)): Path<(String, u32)>,
+    Query(q): Query<ClipboardBlobChunkQuery>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let clean_id = item_id.trim();
+    if clean_id.is_empty() || clean_id.len() > 64 {
+        return Err(ApiError::BadRequest("Invalid clipboard item_id".into()));
+    }
+    if file_index >= 256 {
+        return Err(ApiError::BadRequest("file_index out of range (0..256)".into()));
+    }
+    if body.is_empty() || body.len() > CLIPBOARD_BLOB_CHUNK_MAX_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "clipboard blob chunk must be 1..={CLIPBOARD_BLOB_CHUNK_MAX_BYTES} bytes"
+        )));
+    }
+    let chunk_index = q.chunk_index.unwrap_or(0);
+    let total_chunks = q.total_chunks.unwrap_or(1);
+    if chunk_index < 0 || total_chunks <= 0 || total_chunks > CLIPBOARD_BLOB_MAX_CHUNKS || chunk_index >= total_chunks {
+        return Err(ApiError::BadRequest(
+            "invalid chunk_index/total_chunks bounds".into(),
+        ));
+    }
+
+    ensure_clipboard_table(state.core.db.pool()).await?;
+    let now = now_ms_truncated();
+    let expires_at = from_millis(now.timestamp_millis() + CLIPBOARD_TTL_MS);
+    let owner_hex = caller.user_id.to_hex();
+
+    sqlx::query(
+        "INSERT INTO account_clipboard_blobs
+         (owner_user_id, item_id, file_index, chunk_index, total_chunks, data, created_at, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (owner_user_id, item_id, file_index, chunk_index) DO UPDATE SET
+           total_chunks = EXCLUDED.total_chunks,
+           data = EXCLUDED.data,
+           expires_at = EXCLUDED.expires_at",
+    )
+    .bind(&owner_hex)
+    .bind(clean_id)
+    .bind(file_index as i32)
+    .bind(chunk_index)
+    .bind(total_chunks)
+    .bind(body.as_ref())
+    .bind(now)
+    .bind(expires_at)
+    .execute(state.core.db.pool())
+    .await
+    .map_err(map_pg_err)?;
+
+    Ok((
+        StatusCode::OK,
+        no_store_headers(),
+        Json(serde_json::json!({
+            "ok": true,
+            "item_id": clean_id,
+            "file_index": file_index,
+            "chunk_index": chunk_index,
+            "total_chunks": total_chunks,
+            "bytes": body.len(),
+        })),
+    ))
+}
+
+/// `GET /api/account/clipboard/blobs/{item_id}/{file_index}` — download one chunk (`?chunk_index=N`)
+/// or the reassembled relay fallback payload (`Cache-Control: no-store`, own-account scoped).
+pub async fn account_clipboard_blob_get(
+    State(state): State<AppState>,
+    caller: AccountOrAgentCaller,
+    Path((item_id, file_index)): Path<(String, u32)>,
+    Query(q): Query<ClipboardBlobChunkQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let clean_id = item_id.trim();
+    if clean_id.is_empty() || clean_id.len() > 64 {
+        return Err(ApiError::BadRequest("Invalid clipboard item_id".into()));
+    }
+    ensure_clipboard_table(state.core.db.pool()).await?;
+    let now = now_ms_truncated();
+    let owner_hex = caller.user_id.to_hex();
+
+    if let Some(chunk_idx) = q.chunk_index {
+        let row = sqlx::query(
+            "SELECT total_chunks, data FROM account_clipboard_blobs
+             WHERE owner_user_id = $1 AND item_id = $2 AND file_index = $3
+               AND chunk_index = $4 AND expires_at > $5",
+        )
+        .bind(&owner_hex)
+        .bind(clean_id)
+        .bind(file_index as i32)
+        .bind(chunk_idx)
+        .bind(now)
+        .fetch_optional(state.core.db.pool())
+        .await
+        .map_err(map_pg_err)?
+        .ok_or_else(|| ApiError::NotFound("Clipboard relay blob chunk not found".into()))?;
+        let total_chunks: i32 = row.try_get("total_chunks").map_err(map_pg_err)?;
+        let data: Vec<u8> = row.try_get("data").map_err(map_pg_err)?;
+        let mut headers = no_store_headers();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&total_chunks.to_string()) {
+            headers.insert("x-meshharbor-total-chunks", v);
+        }
+        return Ok((StatusCode::OK, headers, data));
+    }
+
+    let rows = sqlx::query(
+        "SELECT chunk_index, total_chunks, data FROM account_clipboard_blobs
+         WHERE owner_user_id = $1 AND item_id = $2 AND file_index = $3 AND expires_at > $4
+         ORDER BY chunk_index ASC",
+    )
+    .bind(&owner_hex)
+    .bind(clean_id)
+    .bind(file_index as i32)
+    .bind(now)
+    .fetch_all(state.core.db.pool())
+    .await
+    .map_err(map_pg_err)?;
+    if rows.is_empty() {
+        return Err(ApiError::NotFound("Clipboard relay blob not found".into()));
+    }
+    let expected_total: i32 = rows[0].try_get("total_chunks").map_err(map_pg_err)?;
+    if rows.len() as i32 != expected_total {
+        return Err(ApiError::NotFound("Clipboard relay blob upload incomplete".into()));
+    }
+    const MAX_SINGLE_SHOT_BLOB: usize = 64 * 1024 * 1024;
+    let mut combined = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let ci: i32 = row.try_get("chunk_index").map_err(map_pg_err)?;
+        if ci != idx as i32 {
+            return Err(ApiError::NotFound("Clipboard relay blob missing chunk".into()));
+        }
+        let data: Vec<u8> = row.try_get("data").map_err(map_pg_err)?;
+        if combined.len().saturating_add(data.len()) > MAX_SINGLE_SHOT_BLOB {
+            return Err(ApiError::BadRequest(
+                "Use ?chunk_index=N for blobs larger than 64 MiB".into(),
+            ));
+        }
+        combined.extend_from_slice(&data);
+    }
+    let mut headers = no_store_headers();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&expected_total.to_string()) {
+        headers.insert("x-meshharbor-total-chunks", v);
+    }
+    Ok((StatusCode::OK, headers, combined))
 }
 
 // ─── Cross-Account Quick Drop Settings & Safe Recipient Discovery ────────────
@@ -5060,13 +5583,24 @@ pub async fn platform_clipboard_push(
         }
     };
 
+    let validated = validate_clipboard_push_envelope(
+        &body.kind,
+        &body.content_b64,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+    )?;
+
     let (item, delivery) = store_and_broadcast_clipboard(
         &state,
         target_user,
         format!("superadmin-{}", operator.to_hex()),
         "Platform Admin Console".to_string(),
-        &body.kind,
-        &body.content_b64,
+        validated,
         None,
         target_device,
         include_guest_and_invited,
@@ -5535,6 +6069,19 @@ fn decode_clipboard_row(
         .ok()
         .flatten()
         .or_else(|| Some(source_device_name.clone()));
+    let meta: ClipboardStoredMeta = row
+        .try_get::<Option<String>, _>("meta_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<ClipboardStoredMeta>(&s).ok())
+        .unwrap_or_default();
+    let content_b64 = if include_content {
+        row.try_get::<String, _>("content_b64")
+            .ok()
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     Ok(AccountClipboardItemView {
         id: row.try_get("id").map_err(map_pg_err)?,
         owner_user_id: row.try_get("owner_user_id").map_err(map_pg_err)?,
@@ -5545,15 +6092,17 @@ fn decode_clipboard_row(
         device_name,
         kind: row.try_get("kind").map_err(map_pg_err)?,
         preview: row.try_get("preview").map_err(map_pg_err)?,
-        content_b64: if include_content {
-            row.try_get("content_b64").ok()
-        } else {
-            None
-        },
+        content_b64,
         size_bytes: size_bytes.max(0) as usize,
         sha256: row.try_get("sha256").map_err(map_pg_err)?,
         created_at_ms: created_at.timestamp_millis(),
         expires_at_ms: expires_at.timestamp_millis(),
+        image_mime: meta.image_mime,
+        thumbnail_b64: meta.thumbnail_b64,
+        files: meta.files,
+        transfer_source: meta.transfer_source,
+        transport: meta.transport,
+        fetch_state: meta.fetch_state,
     })
 }
 
@@ -5589,6 +6138,61 @@ mod tests {
         // Oversized (> 5 MiB) rejected
         let oversized = vec![b'a'; CLIPBOARD_MAX_RAW_BYTES + 1];
         assert!(validate_clipboard_payload("text", &B64.encode(&oversized)).is_err());
+
+        // Multi-format JPEG & WebP raster images accepted
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F'];
+        let (kind_j, _, _, prev_j) =
+            validate_clipboard_payload("image_png", &B64.encode(jpeg)).expect("jpeg ok");
+        assert_eq!(kind_j, "image_png");
+        assert!(prev_j.starts_with("JPEG image"));
+
+        // Files metadata promise accepted cleanly (up to 512 MiB, zero inline bytes needed!)
+        let f_sha = hex::encode(Sha256::digest(b"file-content"));
+        let files = vec![serde_json::json!({
+            "name": "slides.pdf",
+            "size_bytes": 12_500_000u64,
+            "sha256": f_sha,
+            "mime": "application/pdf",
+        })];
+        let env = validate_clipboard_push_envelope(
+            "files",
+            "",
+            None,
+            None,
+            None,
+            None,
+            files,
+            Some(serde_json::json!({
+                "source_overlay_addr": "100.64.0.10:19092",
+                "fetch_token": "tok-1"
+            })),
+            None,
+        )
+        .expect("files promise ok");
+        assert_eq!(env.norm_kind, "files");
+        assert_eq!(env.size_bytes, 12_500_000);
+        assert_eq!(env.meta.transport.as_deref(), Some("p2p"));
+        assert_eq!(env.meta.fetch_state.as_deref(), Some("available"));
+        assert!(env.preview.contains("slides.pdf"));
+
+        // Large image (> 5 MiB, <= 20 MiB) metadata promise accepted cleanly
+        let img_env = validate_clipboard_push_envelope(
+            "image_png",
+            "",
+            Some(&"ab".repeat(32)),
+            Some(12 * 1024 * 1024),
+            Some("image/webp".into()),
+            None,
+            Vec::new(),
+            Some(serde_json::json!({
+                "source_overlay_addr": "100.64.0.10:19092",
+                "fetch_token": "tok-img"
+            })),
+            None,
+        )
+        .expect("large image promise ok");
+        assert_eq!(img_env.size_bytes, 12 * 1024 * 1024);
+        assert_eq!(img_env.meta.image_mime.as_deref(), Some("image/webp"));
     }
 
     #[test]
@@ -6467,6 +7071,12 @@ mod tests {
             sha256: "00".repeat(32),
             created_at_ms: 1_760_000_000_000,
             expires_at_ms: 1_760_000_600_000,
+            image_mime: None,
+            thumbnail_b64: None,
+            files: Vec::new(),
+            transfer_source: None,
+            transport: None,
+            fetch_state: None,
         };
 
         // Local miss (0) + Redis publish error -> HTTP 503 with ok:false, delivered:false, cluster_routed:false!

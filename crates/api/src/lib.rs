@@ -350,6 +350,12 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::account_relay::account_clipboard_history),
         )
         .route(
+            "/account/clipboard/blobs/{item_id}/{file_index}",
+            put(routes::account_relay::account_clipboard_blob_put)
+                .get(routes::account_relay::account_clipboard_blob_get)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024 + 4096)),
+        )
+        .route(
             "/account/quick-drop/relay",
             post(routes::account_relay::account_quick_drop_relay)
                 .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),

@@ -158,6 +158,7 @@ const BUILTIN_PLACES: readonly BuiltinPlace[] = [
   { aliases: ['frankfurt', '法兰克福'], ll: [8.68, 50.11], cc: 'DE', en: 'Frankfurt', zh: '法兰克福', level: 'city' },
   { aliases: ['berlin', '柏林'], ll: [13.4, 52.52], cc: 'DE', en: 'Berlin', zh: '柏林', level: 'city' },
   { aliases: ['munich', '慕尼黑'], ll: [11.58, 48.14], cc: 'DE', en: 'Munich', zh: '慕尼黑', level: 'city' },
+  { aliases: ['nuremberg', 'nuernberg', 'nürnberg', 'nue', '纽伦堡'], ll: [11.08, 49.45], cc: 'DE', en: 'Nuremberg', zh: '纽伦堡', level: 'city' },
   { aliases: ['london', '伦敦'], ll: [-0.13, 51.51], cc: 'GB', en: 'London', zh: '伦敦', level: 'city' },
   { aliases: ['manchester', '曼彻斯特'], ll: [-2.24, 53.48], cc: 'GB', en: 'Manchester', zh: '曼彻斯特', level: 'city' },
   { aliases: ['amsterdam', '阿姆斯特丹'], ll: [4.9, 52.37], cc: 'NL', en: 'Amsterdam', zh: '阿姆斯特丹', level: 'city' },

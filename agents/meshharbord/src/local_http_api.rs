@@ -61,7 +61,7 @@ use crate::safe_browser::{
 };
 use crate::vpn::device_service::{DeviceVpnService, DeviceVpnServiceError};
 
-const MAX_LOCAL_API_BODY_BYTES: usize = 8 * 1024 * 1024; // Accommodates 5 MiB base64 clipboard push
+const MAX_LOCAL_API_BODY_BYTES: usize = 32 * 1024 * 1024; // Accommodates 20 MiB base64 image clipboard push
 #[cfg(feature = "vpn-client")]
 const MAX_SHELLCRASH_READONLY_BYTES: usize = 512 * 1024;
 const LOCAL_HTTP_ENDPOINT_FILE: &str = "local-http-api.json";
@@ -744,7 +744,11 @@ pub async fn dispatch_local_api(
                 return match hub.clipboard.get_item_payload(id) {
                     Some((meta, raw)) => {
                         use base64::Engine as _;
-                        let content_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+                        let content_b64 = if raw.is_empty() {
+                            meta.content_b64.clone().unwrap_or_default()
+                        } else {
+                            base64::engine::general_purpose::STANDARD.encode(&raw)
+                        };
                         (
                             StatusCode::OK,
                             serde_json::json!({
@@ -757,6 +761,12 @@ pub async fn dispatch_local_api(
                                 "sha256": meta.sha256,
                                 "created_at_ms": meta.created_at_ms,
                                 "content_b64": content_b64,
+                                "image_mime": meta.image_mime,
+                                "files": meta.files,
+                                "transfer_source": meta.transfer_source,
+                                "fetch_state": meta.fetch_state,
+                                "transport": meta.transport,
+                                "local_paths": meta.local_paths,
                             }),
                         )
                     }
@@ -797,9 +807,15 @@ pub async fn dispatch_local_api(
             }
         };
         return match hub.clipboard.apply(req).await {
-            Ok(item) => (
+            Ok(outcome) => (
                 StatusCode::OK,
-                serde_json::to_value(item).unwrap_or_default(),
+                serde_json::json!({
+                    "ok": true,
+                    "item": outcome.item,
+                    "local_paths": outcome.local_paths,
+                    "saved_paths": outcome.saved_paths,
+                    "deferred_to_desktop_bridge": outcome.deferred_to_desktop_bridge,
+                }),
             ),
             Err(e) => map_clipboard_err(e),
         };

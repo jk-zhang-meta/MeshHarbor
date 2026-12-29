@@ -1420,7 +1420,8 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
         return safeJsonRead<ClipboardConfig>(BROWSER_CLIPBOARD_CFG_KEY, {
           enabled: true,
           max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
-          ignore_concealed: true,
+          auto_fetch_max_bytes: 20 * 1024 * 1024,
+          ignore_concealed: false,
           excluded_apps: [...DEFAULT_CLIPBOARD_EXCLUDED_APPS],
         })
       },
@@ -1428,10 +1429,14 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
         const sanitized: ClipboardConfig = {
           enabled: Boolean(config.enabled),
           max_bytes: Math.min(Math.max(1024, config.max_bytes || DEFAULT_CLIPBOARD_MAX_BYTES), DEFAULT_CLIPBOARD_MAX_BYTES),
-          ignore_concealed: config.ignore_concealed !== false,
+          auto_fetch_max_bytes: Math.min(
+            Math.max(0, config.auto_fetch_max_bytes ?? 20 * 1024 * 1024),
+            512 * 1024 * 1024,
+          ),
+          ignore_concealed: Boolean(config.ignore_concealed),
           excluded_apps: Array.isArray(config.excluded_apps)
             ? config.excluded_apps.map((s) => s.trim()).filter(Boolean)
-            : [...DEFAULT_CLIPBOARD_EXCLUDED_APPS],
+            : [],
         }
         // P2-11b: propagate localStorage write failures so ClipboardSyncPanel rolls back.
         strictJsonWrite(BROWSER_CLIPBOARD_CFG_KEY, sanitized)
@@ -1442,6 +1447,45 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
         return { items: (res?.items ?? []).slice(0, 20) }
       },
       async push(req: ClipboardPushRequest): Promise<{ ok: boolean; sha256?: string; error?: string }> {
+        // When pushing inline files from Web UI, upload relay fallback blobs first so desktop &
+        // browser peers can download them cleanly even without a P2P listener in the browser.
+        if (req.kind === 'files' && Array.isArray(req.files) && Array.isArray(req.inline_files_b64)) {
+          const itemId =
+            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+              ? crypto.randomUUID()
+              : `web-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+          for (let i = 0; i < req.files.length; i += 1) {
+            const b64 = req.inline_files_b64[i]
+            if (!b64) continue
+            const bytes = decodeBase64Bytes(b64)
+            const putResp = await fetch(
+              `/api/account/clipboard/blobs/${encodeURIComponent(itemId)}/${i}?chunk_index=0&total_chunks=1`,
+              {
+                method: 'PUT',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: bytes.slice().buffer,
+              },
+            )
+            if (!putResp.ok) {
+              return { ok: false, error: `Failed to upload clipboard file blob (HTTP ${putResp.status})` }
+            }
+          }
+          const res = await api.post<{
+            ok?: boolean
+            sha256?: string
+            item?: { sha256?: string }
+            error?: string
+          }>('/account/clipboard/push', {
+            id: itemId,
+            kind: 'files',
+            files: req.files,
+            transfer_source: { relay_blob_id: itemId },
+            transport: 'relay',
+          })
+          const ok = res?.ok === false ? false : res?.ok === true || Boolean(res?.item)
+          return { ok, sha256: res?.sha256 ?? res?.item?.sha256, error: res?.error }
+        }
         const res = await api.post<{
           ok?: boolean
           sha256?: string
@@ -1462,6 +1506,32 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
         if (!hit) {
           return { ok: false, error: 'Clipboard item not found' }
         }
+        if (hit.kind === 'files') {
+          const files = hit.files ?? []
+          const blobId = hit.transfer_source?.relay_blob_id || hit.id
+          if (files.length === 0) {
+            return { ok: false, error: 'No files attached to clipboard item' }
+          }
+          for (let i = 0; i < files.length; i += 1) {
+            const f = files[i]!
+            const resp = await fetch(`/api/account/clipboard/blobs/${encodeURIComponent(blobId)}/${i}`, {
+              credentials: 'include',
+            })
+            if (!resp.ok) {
+              return { ok: false, error: `File download unavailable in browser (HTTP ${resp.status})` }
+            }
+            const blob = await resp.blob()
+            const url = URL.createObjectURL(blob)
+            const a = document.createElement('a')
+            a.href = url
+            a.download = f.name || `clipboard-file-${i}`
+            document.body.appendChild(a)
+            a.click()
+            a.remove()
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+          }
+          return { ok: true }
+        }
         if (typeof navigator === 'undefined' || !navigator.clipboard) {
           return { ok: false, error: 'Browser clipboard API is unavailable' }
         }
@@ -1478,9 +1548,10 @@ export function createBrowserAdapter(buildTarget: BuildTarget = 'personal-web'):
           if (!hit.content_b64) {
             return { ok: false, error: 'Complete image clipboard payload is unavailable' }
           }
+          const mime = hit.image_mime || 'image/png'
           const bytes = decodeBase64Bytes(hit.content_b64)
-          const blob = new Blob([bytes.slice().buffer], { type: 'image/png' })
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+          const blob = new Blob([bytes.slice().buffer], { type: mime })
+          await navigator.clipboard.write([new ClipboardItem({ [mime]: blob })])
           return { ok: true }
         }
         if (hit.kind !== 'text') {
