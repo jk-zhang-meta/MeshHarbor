@@ -549,6 +549,17 @@ pub fn clamp_utf8_bytes(raw: &str, max_bytes: usize) -> String {
     raw[..end].to_string()
 }
 
+/// Strip NUL characters (`U+0000`, rejected by PostgreSQL `TEXT`) and clamp cleanly
+/// to at most `max_bytes` UTF-8 bytes before accounting or SQL binding.
+pub fn sanitize_pg_text(raw: &str, max_bytes: usize) -> String {
+    if raw.contains('\0') {
+        let stripped = raw.replace('\0', "");
+        clamp_utf8_bytes(&stripped, max_bytes)
+    } else {
+        clamp_utf8_bytes(raw, max_bytes)
+    }
+}
+
 /// Serialize tags deterministically (for incoming agent envelopes, clamping cleanly).
 pub fn serialize_tags_clamped(tags: &[String]) -> String {
     let mut cleaned: Vec<String> = Vec::new();
@@ -1567,6 +1578,18 @@ impl SshDirectoryDao {
                         .await?;
                     if !projected {
                         omitted_count = omitted_count.saturating_add(1);
+                    } else if let Some(ref rec_man) = rec.recording_manifest {
+                        self.apply_directory_recording_manifest_best_effort_in_tx(
+                            &mut tx,
+                            &mut usage,
+                            tenant_id,
+                            envelope.agent_id,
+                            rec.session.session_id,
+                            rec.session.host_incarnation,
+                            rec_man,
+                            now_ms,
+                        )
+                        .await?;
                     }
                 }
 
@@ -1644,6 +1667,19 @@ impl SshDirectoryDao {
                             .upsert_live_session_in_tx(&mut tx, &mut usage, tenant_id, rec, now_ms)
                             .await?;
                         if projected {
+                            if let Some(ref rec_man) = rec.recording_manifest {
+                                self.apply_directory_recording_manifest_best_effort_in_tx(
+                                    &mut tx,
+                                    &mut usage,
+                                    tenant_id,
+                                    envelope.agent_id,
+                                    rec.session.session_id,
+                                    rec.session.host_incarnation,
+                                    rec_man,
+                                    now_ms,
+                                )
+                                .await?;
+                            }
                             let _ = self
                                 .record_event_best_effort_in_tx(
                                     &mut tx,
@@ -1667,15 +1703,31 @@ impl SshDirectoryDao {
                         }
                     }
                     DirectoryPayload::StateDelta(delta) => {
-                        self.apply_state_delta_in_tx(
-                            &mut tx,
-                            &mut usage,
-                            tenant_id,
-                            envelope.agent_id,
-                            delta,
-                            now_ms,
-                        )
-                        .await?;
+                        let applied = self
+                            .apply_state_delta_in_tx(
+                                &mut tx,
+                                &mut usage,
+                                tenant_id,
+                                envelope.agent_id,
+                                delta,
+                                now_ms,
+                            )
+                            .await?;
+                        if applied
+                            && let Some(ref rec_man) = delta.recording_manifest
+                        {
+                            self.apply_directory_recording_manifest_best_effort_in_tx(
+                                &mut tx,
+                                &mut usage,
+                                tenant_id,
+                                envelope.agent_id,
+                                delta.session_id,
+                                delta.host_incarnation,
+                                rec_man,
+                                now_ms,
+                            )
+                            .await?;
+                        }
                     }
                     DirectoryPayload::ViewerDelta {
                         session_id,
@@ -1716,10 +1768,11 @@ impl SshDirectoryDao {
                         host_incarnation,
                         exit_code,
                         exited_at_unix_ms,
+                        recording_manifest,
                     } => {
                         let exited_at = unix_ms_to_dt(*exited_at_unix_ms);
                         let existing = sqlx::query(
-                            "SELECT process_state, owner_principal_id, created_at \
+                            "SELECT process_state, owner_principal_id, created_at, host_incarnation \
                              FROM ssh_sessions \
                              WHERE tenant_id = $1 AND agent_id = $2 AND session_id = $3 \
                              FOR UPDATE",
@@ -1732,70 +1785,88 @@ impl SshDirectoryDao {
                         .map_err(map_pg_err)?;
 
                         if let Some(row) = existing {
+                            let existing_inc: Uuid =
+                                row.try_get("host_incarnation").map_err(map_pg_err)?;
                             let prev_state_str: String =
                                 row.try_get("process_state").map_err(map_pg_err)?;
                             let owner_principal_id: String =
                                 row.try_get("owner_principal_id").map_err(map_pg_err)?;
                             let created_at: DateTime<Utc> =
                                 row.try_get("created_at").map_err(map_pg_err)?;
-                            sqlx::query(
-                                "UPDATE ssh_sessions \
-                                 SET process_state = 'exited', \
-                                     attachment_state = 'detached', \
-                                     exit_code = COALESCE($4, exit_code), \
-                                     exited_at = COALESCE(exited_at, $5), \
-                                     last_activity_at = GREATEST(last_activity_at, $5), \
-                                     updated_at = now() \
-                                 WHERE tenant_id = $1 AND session_id = $2 AND host_incarnation = $3",
-                            )
-                            .bind(tenant_id)
-                            .bind(*session_id)
-                            .bind(*host_incarnation)
-                            .bind(*exit_code)
-                            .bind(exited_at)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(map_pg_err)?;
-
-                            if is_live_process_state(parse_process_state(&prev_state_str)) {
-                                usage.live_sessions = usage.live_sessions.saturating_sub(1).max(0);
-                            }
-
-                            let payload_json = clamp_utf8_bytes(
-                                &serde_json::json!({ "exit_code": exit_code }).to_string(),
-                                MAX_EVENT_PAYLOAD_JSON_BYTES,
-                            );
-                            let _ = self
-                                .record_event_best_effort_in_tx(
-                                    &mut tx,
-                                    &mut usage,
-                                    tenant_id,
-                                    envelope.agent_id,
-                                    *session_id,
-                                    *host_incarnation,
-                                    envelope.event_id,
-                                    "session_exited",
-                                    &payload_json,
-                                    now_ms,
+                            if existing_inc == *host_incarnation {
+                                sqlx::query(
+                                    "UPDATE ssh_sessions \
+                                     SET process_state = 'exited', \
+                                         attachment_state = 'detached', \
+                                         exit_code = COALESCE($4, exit_code), \
+                                         exited_at = COALESCE(exited_at, $5), \
+                                         last_activity_at = GREATEST(last_activity_at, $5), \
+                                         updated_at = now() \
+                                     WHERE tenant_id = $1 AND session_id = $2 AND host_incarnation = $3",
                                 )
-                                .await?;
+                                .bind(tenant_id)
+                                .bind(*session_id)
+                                .bind(*host_incarnation)
+                                .bind(*exit_code)
+                                .bind(exited_at)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(map_pg_err)?;
 
-                            let duration_ms = exited_at
-                                .signed_duration_since(created_at)
-                                .num_milliseconds()
-                                .max(0) as u64;
-                            alert_candidates.push(SshAlertCandidate {
-                                tenant_id,
-                                agent_id: envelope.agent_id,
-                                session_id: *session_id,
-                                host_incarnation: *host_incarnation,
-                                source_event_id: envelope.event_id,
-                                owner_principal_id,
-                                command_text: None,
-                                exit_code: *exit_code,
-                                duration_ms,
-                                is_session_exit: true,
-                            });
+                                if is_live_process_state(parse_process_state(&prev_state_str)) {
+                                    usage.live_sessions = usage.live_sessions.saturating_sub(1).max(0);
+                                }
+
+                                if let Some(rec_man) = recording_manifest {
+                                    self.apply_directory_recording_manifest_best_effort_in_tx(
+                                        &mut tx,
+                                        &mut usage,
+                                        tenant_id,
+                                        envelope.agent_id,
+                                        *session_id,
+                                        *host_incarnation,
+                                        rec_man,
+                                        now_ms,
+                                    )
+                                    .await?;
+                                }
+
+                                let payload_json = clamp_utf8_bytes(
+                                    &serde_json::json!({ "exit_code": exit_code }).to_string(),
+                                    MAX_EVENT_PAYLOAD_JSON_BYTES,
+                                );
+                                let _ = self
+                                    .record_event_best_effort_in_tx(
+                                        &mut tx,
+                                        &mut usage,
+                                        tenant_id,
+                                        envelope.agent_id,
+                                        *session_id,
+                                        *host_incarnation,
+                                        envelope.event_id,
+                                        "session_exited",
+                                        &payload_json,
+                                        now_ms,
+                                    )
+                                    .await?;
+
+                                let duration_ms = exited_at
+                                    .signed_duration_since(created_at)
+                                    .num_milliseconds()
+                                    .max(0) as u64;
+                                alert_candidates.push(SshAlertCandidate {
+                                    tenant_id,
+                                    agent_id: envelope.agent_id,
+                                    session_id: *session_id,
+                                    host_incarnation: *host_incarnation,
+                                    source_event_id: envelope.event_id,
+                                    owner_principal_id,
+                                    command_text: None,
+                                    exit_code: *exit_code,
+                                    duration_ms,
+                                    is_session_exit: true,
+                                });
+                            }
                         } else if unprojected_live > 0 || needs_backfill {
                             // Unprojected session exited: schedule coalesced resync so InventorySnapshot
                             // authoritatively settles unprojected_live_sessions and needs_projection_backfill.
@@ -2090,7 +2161,7 @@ impl SshDirectoryDao {
         agent_id: ObjectId,
         delta: &meshharbor_node_core::session::DirectoryStateDelta,
         now_ms: u64,
-    ) -> Result<(), SshDirectoryError> {
+    ) -> Result<bool, SshDirectoryError> {
         let existing = sqlx::query(
             "SELECT cwd, fg_process, writer_device, attachment_state, recording_state \
              FROM ssh_sessions \
@@ -2106,7 +2177,7 @@ impl SshDirectoryDao {
         .map_err(map_pg_err)?;
 
         let Some(row) = existing else {
-            return Ok(());
+            return Ok(false);
         };
         let old_cwd: String = row.try_get("cwd").map_err(map_pg_err)?;
         let old_fg: String = row.try_get("fg_process").map_err(map_pg_err)?;
@@ -2188,7 +2259,7 @@ impl SshDirectoryDao {
             .accounted_bytes
             .saturating_add(new_var - old_var)
             .max(0);
-        Ok(())
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2615,57 +2686,103 @@ impl SshDirectoryDao {
         input: &UpsertRecordingManifestInput,
         now_ms: u64,
     ) -> Result<RecordingManifestRow, SshDirectoryError> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let mut usage = Self::lock_tenant_usage(&mut tx, tenant_id).await?;
+        let row = self
+            .upsert_recording_manifest_in_tx(&mut tx, &mut usage, tenant_id, input, now_ms, false)
+            .await?;
+        Self::flush_tenant_usage(&mut tx, &usage).await?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(row)
+    }
+
+    async fn upsert_recording_manifest_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        usage: &mut LockedUsage,
+        tenant_id: ObjectId,
+        input: &UpsertRecordingManifestInput,
+        now_ms: u64,
+        preserve_pinned: bool,
+    ) -> Result<RecordingManifestRow, SshDirectoryError> {
         if input.total_compressed_bytes < 0 {
             return Err(SshDirectoryError::InvalidInput(
                 "total_compressed_bytes must be non-negative".into(),
             ));
         }
-        let manifest_json = input.manifest.validate_and_serialize()?;
-        let tail_excerpt = clamp_utf8_bytes(&input.tail_excerpt, MAX_TAIL_EXCERPT_BYTES);
+        // Strip NUL bytes (PostgreSQL TEXT rejects U+0000!) across all text columns
+        // BEFORE calculating manifest_json / accounted_bytes or binding SQL parameters.
+        let mut sanitized_manifest = input.manifest.clone();
+        for g in &mut sanitized_manifest.gap_markers {
+            g.reason = sanitize_pg_text(&g.reason, 64);
+        }
+        for loc in &mut sanitized_manifest.storage_locations {
+            loc.kind = sanitize_pg_text(&loc.kind, 64);
+            loc.uri = sanitize_pg_text(&loc.uri, 512);
+            loc.sha256 = sanitize_pg_text(&loc.sha256, 64);
+        }
+        sanitized_manifest.unavailable_reason = sanitized_manifest
+            .unavailable_reason
+            .as_deref()
+            .map(|s| sanitize_pg_text(s, 128));
+        let manifest_json = sanitized_manifest.validate_and_serialize()?;
+        let tail_excerpt = sanitize_pg_text(&input.tail_excerpt, MAX_TAIL_EXCERPT_BYTES);
+        let sha256 = sanitize_pg_text(&input.sha256, 64);
         let new_bytes = manifest_row_accounted_bytes(&tail_excerpt, &manifest_json);
 
-        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
-        let mut usage = Self::lock_tenant_usage(&mut tx, tenant_id).await?;
-
-        let sess_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM ssh_sessions WHERE tenant_id = $1 AND session_id = $2)",
+        // Strict 4-tuple (tenant_id, agent_id, session_id, host_incarnation) fencing:
+        // stale-incarnation or wrong-agent manifest updates MUST fail closed before any
+        // quota reclamation or manifest mutation, while inheriting parent session `pinned`.
+        let parent_pinned: Option<bool> = sqlx::query_scalar(
+            "SELECT pinned FROM ssh_sessions \
+             WHERE tenant_id = $1 AND agent_id = $2 AND session_id = $3 AND host_incarnation = $4 \
+             FOR SHARE",
         )
         .bind(tenant_id)
+        .bind(input.agent_id)
         .bind(input.session_id)
-        .fetch_one(&mut *tx)
+        .bind(input.host_incarnation)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(map_pg_err)?;
-        if !sess_exists {
+        let Some(parent_pinned) = parent_pinned else {
             return Err(SshDirectoryError::NotFound);
-        }
+        };
 
         let existing = sqlx::query(
             "SELECT octet_length(tail_excerpt)::BIGINT AS tail_len, \
-                    octet_length(manifest_json)::BIGINT AS man_len \
+                    octet_length(manifest_json)::BIGINT AS man_len, \
+                    pinned \
              FROM ssh_recording_manifests \
              WHERE tenant_id = $1 AND session_id = $2 \
              FOR UPDATE",
         )
         .bind(tenant_id)
         .bind(input.session_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(map_pg_err)?;
 
-        let old_bytes = if let Some(row) = existing {
+        let (old_bytes, existing_pinned) = if let Some(row) = existing {
             let t: i64 = row.try_get("tail_len").map_err(map_pg_err)?;
             let m: i64 = row.try_get("man_len").map_err(map_pg_err)?;
-            FIXED_ROW_ALLOWANCE_BYTES + t + m
+            let p: bool = row.try_get("pinned").map_err(map_pg_err)?;
+            (FIXED_ROW_ALLOWANCE_BYTES + t + m, p)
         } else {
-            0
+            (0, false)
+        };
+        let effective_pinned = if preserve_pinned {
+            parent_pinned || existing_pinned || input.pinned
+        } else {
+            input.pinned
         };
 
         let mut delta = new_bytes - old_bytes;
         if delta > 0 {
             let ok = self
                 .ensure_headroom_in_tx(
-                    &mut tx,
-                    &mut usage,
+                    tx,
+                    usage,
                     0,
                     delta,
                     now_ms,
@@ -2691,7 +2808,7 @@ impl SshDirectoryDao {
             )
             .bind(tenant_id)
             .bind(input.session_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(map_pg_err)?;
             let post_old_bytes = if let Some(row) = post_existing {
@@ -2740,18 +2857,94 @@ impl SshDirectoryDao {
             .bind(&manifest_json)
             .bind(input.completeness.as_str())
             .bind(input.total_compressed_bytes)
-            .bind(&input.sha256)
-            .bind(input.pinned)
+            .bind(&sha256)
+            .bind(effective_pinned)
             .bind(input.expires_at)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(map_pg_err)?;
 
         usage.accounted_bytes = usage.accounted_bytes.saturating_add(delta).max(0);
-        Self::flush_tenant_usage(&mut tx, &usage).await?;
-        tx.commit().await.map_err(map_pg_err)?;
-
         row_to_manifest(&row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_directory_recording_manifest_best_effort_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        usage: &mut LockedUsage,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        session_id: Uuid,
+        host_incarnation: Uuid,
+        rec_man: &meshharbor_node_core::session::DirectoryRecordingManifest,
+        now_ms: u64,
+    ) -> Result<(), SshDirectoryError> {
+        let completeness = RecordingCompleteness::parse(rec_man.completeness.trim())
+            .unwrap_or(RecordingCompleteness::Unavailable);
+        let retained_ranges: Vec<RetainedByteRange> = rec_man
+            .retained_ranges
+            .iter()
+            .take(MAX_RETAINED_RANGES)
+            .map(|r| RetainedByteRange {
+                start_offset: r.start_offset,
+                end_offset: r.end_offset,
+                ts_start_ms: r.ts_start_ms,
+                ts_end_ms: r.ts_end_ms,
+            })
+            .collect();
+        let gap_markers: Vec<RecordingGapMarker> = rec_man
+            .gap_markers
+            .iter()
+            .take(MAX_GAP_MARKERS)
+            .map(|g| RecordingGapMarker {
+                gap_start_offset: g.gap_start_offset,
+                gap_end_offset: g.gap_end_offset,
+                dropped_frames: g.dropped_frames,
+                reason: sanitize_pg_text(&g.reason, 64),
+            })
+            .collect();
+        let mut doc = RecordingManifestDoc {
+            retained_ranges,
+            gap_markers,
+            storage_locations: Vec::new(),
+            frame_count: rec_man.frame_count,
+            keyframe_count: rec_man.keyframe_count,
+            unavailable_reason: rec_man
+                .unavailable_reason
+                .as_deref()
+                .map(|s| sanitize_pg_text(s, 128)),
+        };
+        if doc.validate_and_serialize().is_err() {
+            doc.retained_ranges.truncate(4);
+            doc.gap_markers.truncate(4);
+            if doc.validate_and_serialize().is_err() {
+                doc.retained_ranges.clear();
+                doc.gap_markers.clear();
+            }
+        }
+        let input = UpsertRecordingManifestInput {
+            session_id,
+            agent_id,
+            host_incarnation,
+            tail_excerpt: sanitize_pg_text(&rec_man.tail_excerpt, MAX_TAIL_EXCERPT_BYTES),
+            manifest: doc,
+            completeness,
+            total_compressed_bytes: rec_man.total_compressed_bytes.min(i64::MAX as u64) as i64,
+            sha256: sanitize_pg_text(&rec_man.sha256, 64),
+            pinned: false,
+            expires_at: None,
+        };
+        match self
+            .upsert_recording_manifest_in_tx(tx, usage, tenant_id, &input, now_ms, true)
+            .await
+        {
+            Ok(_)
+            | Err(SshDirectoryError::SessionDirectoryQuotaExceeded { .. })
+            | Err(SshDirectoryError::NotFound)
+            | Err(SshDirectoryError::InvalidInput(_)) => Ok(()),
+            Err(other) => Err(other),
+        }
     }
 
     /// Validate metadata mutation idempotency against `ssh_metadata_dedup` and

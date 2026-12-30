@@ -359,10 +359,148 @@ pub fn compute_open_session_request_digest(
     h.finalize().into()
 }
 
-/// Convert a live [`SessionEntry`] into a Control Plane [`DirectorySessionRecord`] (`P1 #4`).
+/// Maximum manifest JSON file size read from disk (`64 KiB`, preventing unbounded
+/// allocations on corrupted/oversized manifest files).
 #[cfg(feature = "ssh-server")]
-pub fn session_entry_to_directory_record(
+const MAX_LOCAL_RECORDING_MANIFEST_BYTES: usize = 64 * 1024;
+
+/// Read bounded recording manifest metadata from `<base_state_dir>/recordings/<sid>/manifest.json`
+/// (ZERO blob bytes!) without acquiring `reg()` (safe to call outside registry locks and inside
+/// `spawn_blocking`). When `local_recording_blob_budget_bytes == 0` (e.g. `isvoro-hk`), returns
+/// an explicit `zero_local_blob_budget` summary immediately without touching disk.
+#[cfg(feature = "ssh-server")]
+fn read_directory_recording_manifest_in(
+    base_state_dir: &Path,
+    session_uuid: uuid::Uuid,
+    recording_state: meshharbor_node_core::session::RecordingState,
+) -> Option<meshharbor_node_core::session::DirectoryRecordingManifest> {
+    if resource_broker().envelope().local_recording_blob_budget_bytes == 0 {
+        return Some(meshharbor_node_core::session::DirectoryRecordingManifest {
+            completeness: "unavailable".to_string(),
+            total_compressed_bytes: 0,
+            sha256: String::new(),
+            tail_excerpt: String::new(),
+            frame_count: 0,
+            keyframe_count: 0,
+            retained_ranges: Vec::new(),
+            gap_markers: Vec::new(),
+            unavailable_reason: Some("zero_local_blob_budget".to_string()),
+        });
+    }
+    let path = recordings_dir_for(base_state_dir)
+        .join(session_uuid.to_string())
+        .join(crate::mhrec::MANIFEST_FILE_NAME);
+    let raw = match std::fs::File::open(&path) {
+        Ok(file) => {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let mut limited = file.take((MAX_LOCAL_RECORDING_MANIFEST_BYTES + 1) as u64);
+            if limited.read_to_end(&mut buf).is_err()
+                || buf.len() > MAX_LOCAL_RECORDING_MANIFEST_BYTES
+            {
+                return None;
+            }
+            buf
+        }
+        Err(_) => {
+            if matches!(
+                recording_state,
+                meshharbor_node_core::session::RecordingState::Unavailable
+                    | meshharbor_node_core::session::RecordingState::Disabled
+            ) {
+                return Some(meshharbor_node_core::session::DirectoryRecordingManifest {
+                    completeness: "unavailable".to_string(),
+                    total_compressed_bytes: 0,
+                    sha256: String::new(),
+                    tail_excerpt: String::new(),
+                    frame_count: 0,
+                    keyframe_count: 0,
+                    retained_ranges: Vec::new(),
+                    gap_markers: Vec::new(),
+                    unavailable_reason: Some(
+                        if recording_state == meshharbor_node_core::session::RecordingState::Disabled
+                        {
+                            "recording_disabled".to_string()
+                        } else {
+                            "recording_unavailable".to_string()
+                        },
+                    ),
+                });
+            }
+            return None;
+        }
+    };
+    let man: crate::mhrec::MhRecManifest = serde_json::from_slice(&raw).ok()?;
+    let completeness = match man.completeness {
+        crate::mhrec::RecordingCompleteness::Complete => "complete",
+        crate::mhrec::RecordingCompleteness::Compacted => "compacted",
+        crate::mhrec::RecordingCompleteness::Interrupted => "interrupted",
+        crate::mhrec::RecordingCompleteness::Unavailable => "unavailable",
+    }
+    .to_string();
+    Some(meshharbor_node_core::session::DirectoryRecordingManifest {
+        completeness,
+        total_compressed_bytes: man.total_compressed_bytes,
+        sha256: man.sha256,
+        tail_excerpt: man.tail_excerpt,
+        frame_count: man.frame_count,
+        keyframe_count: man.keyframe_count,
+        retained_ranges: man
+            .retained_ranges
+            .into_iter()
+            .take(16)
+            .map(|r| meshharbor_node_core::session::DirectoryRecordingRange {
+                start_offset: r.start_offset,
+                end_offset: r.end_offset,
+                ts_start_ms: r.ts_start_ms,
+                ts_end_ms: r.ts_end_ms,
+            })
+            .collect(),
+        gap_markers: man
+            .gap_markers
+            .into_iter()
+            .take(32)
+            .map(|g| meshharbor_node_core::session::DirectoryRecordingGap {
+                gap_start_offset: g.gap_start_offset,
+                gap_end_offset: g.gap_end_offset,
+                dropped_frames: g.dropped_frames,
+                reason: g.reason,
+            })
+            .collect(),
+        unavailable_reason: man.unavailable_reason,
+    })
+}
+
+/// Async non-blocking wrapper for [`read_directory_recording_manifest_in`]: short-circuits
+/// immediately when `local_recording_blob_budget_bytes == 0` and offloads bounded disk I/O
+/// to Tokio's blocking pool otherwise.
+#[cfg(feature = "ssh-server")]
+async fn read_directory_recording_manifest_async(
+    base_state_dir: PathBuf,
+    session_uuid: uuid::Uuid,
+    recording_state: meshharbor_node_core::session::RecordingState,
+) -> Option<meshharbor_node_core::session::DirectoryRecordingManifest> {
+    if resource_broker().envelope().local_recording_blob_budget_bytes == 0 {
+        return read_directory_recording_manifest_in(
+            &base_state_dir,
+            session_uuid,
+            recording_state,
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        read_directory_recording_manifest_in(&base_state_dir, session_uuid, recording_state)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Convert a live [`SessionEntry`] into a Control Plane [`DirectorySessionRecord`] (`P1 #4`)
+/// using an explicit `recording_manifest` (never acquiring `reg()`).
+#[cfg(feature = "ssh-server")]
+fn session_entry_to_directory_record_with_manifest(
     entry: &SessionEntry,
+    recording_manifest: Option<meshharbor_node_core::session::DirectoryRecordingManifest>,
 ) -> meshharbor_node_core::session::DirectorySessionRecord {
     let agent_id = entry
         .descriptor
@@ -407,30 +545,66 @@ pub fn session_entry_to_directory_record(
             .max(entry.meta.last_attached_ms)
             .max(entry.descriptor.created_ms),
         exit_code: entry.meta.exit_status.as_ref().and_then(|s| s.code),
+        recording_manifest,
     }
 }
 
+/// Convert a live [`SessionEntry`] into a Control Plane [`DirectorySessionRecord`] (`P1 #4`).
+/// MUST NOT be called while holding `reg()`.
+#[cfg(feature = "ssh-server")]
+pub fn session_entry_to_directory_record(
+    entry: &SessionEntry,
+) -> meshharbor_node_core::session::DirectorySessionRecord {
+    let base_dir = state_dir();
+    let session_id = uuid::Uuid::from_bytes(entry.sid.0);
+    let recording_state = if resource_broker().envelope().local_recording_blob_budget_bytes == 0 {
+        meshharbor_node_core::session::RecordingState::Unavailable
+    } else {
+        meshharbor_node_core::session::RecordingState::Active
+    };
+    let manifest = read_directory_recording_manifest_in(&base_dir, session_id, recording_state);
+    session_entry_to_directory_record_with_manifest(entry, manifest)
+}
+
 /// Snapshot all currently adopted live sessions & tombstones for `DirectoryPublisherHandle::complete_adoption`.
+/// Clones registry entries and drops `reg()` BEFORE reading any manifests from disk (zero lock re-entrancy).
 #[cfg(feature = "ssh-server")]
 pub fn snapshot_adopted_directory_inventory() -> (
     Vec<meshharbor_node_core::session::DirectorySessionRecord>,
     Vec<meshharbor_node_core::session::DirectoryTombstone>,
 ) {
-    let g = reg().lock().unwrap_or_else(|e| e.into_inner());
-    let live: Vec<_> = g
-        .sessions
-        .values()
-        .filter(|e| !e.revoking)
-        .map(session_entry_to_directory_record)
-        .collect();
-    let tombstones: Vec<_> = g
-        .tombstones
-        .values()
-        .map(|t| meshharbor_node_core::session::DirectoryTombstone {
-            session_id: uuid::Uuid::from_bytes(t.sid.0),
-            host_incarnation: uuid::Uuid::from_bytes(t.sid.0),
-            exit_code: None,
-            ended_at_unix_ms: t.recorded_ms,
+    let (entries, tombstones, base_dir) = {
+        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        let base_dir = g.state_dir.clone().unwrap_or_else(default_state_dir);
+        let entries: Vec<SessionEntry> = g
+            .sessions
+            .values()
+            .filter(|e| !e.revoking)
+            .cloned()
+            .collect();
+        let tombstones: Vec<_> = g
+            .tombstones
+            .values()
+            .map(|t| meshharbor_node_core::session::DirectoryTombstone {
+                session_id: uuid::Uuid::from_bytes(t.sid.0),
+                host_incarnation: uuid::Uuid::from_bytes(t.sid.0),
+                exit_code: None,
+                ended_at_unix_ms: t.recorded_ms,
+            })
+            .collect();
+        (entries, tombstones, base_dir)
+    };
+    let rec_state = if resource_broker().envelope().local_recording_blob_budget_bytes == 0 {
+        meshharbor_node_core::session::RecordingState::Unavailable
+    } else {
+        meshharbor_node_core::session::RecordingState::Active
+    };
+    let live: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let sid_uuid = uuid::Uuid::from_bytes(entry.sid.0);
+            let manifest = read_directory_recording_manifest_in(&base_dir, sid_uuid, rec_state);
+            session_entry_to_directory_record_with_manifest(entry, manifest)
         })
         .collect();
     (live, tombstones)
@@ -2664,7 +2838,16 @@ async fn spawn_session_inner(
     start_keepalive_monitor(sid, endpoint);
     catalog_ops::persist_meta(&entry.meta);
     if let Some(publisher) = directory_publisher() {
-        let dir_rec = session_entry_to_directory_record(&entry);
+        let base_dir = state_dir();
+        let sid_uuid = uuid::Uuid::from_bytes(entry.sid.0);
+        let rec_state = if resource_broker().envelope().local_recording_blob_budget_bytes == 0 {
+            meshharbor_node_core::session::RecordingState::Unavailable
+        } else {
+            meshharbor_node_core::session::RecordingState::Active
+        };
+        let manifest =
+            read_directory_recording_manifest_async(base_dir, sid_uuid, rec_state).await;
+        let dir_rec = session_entry_to_directory_record_with_manifest(&entry, manifest);
         publisher.emit_session_opened(dir_rec).await;
     }
 
@@ -3508,9 +3691,16 @@ pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::Exi
         tokio::runtime::Handle::try_current(),
     ) {
         let now = now_unix_ms();
+        let base_dir = state_dir();
         handle.spawn(async move {
+            let rec_man = read_directory_recording_manifest_async(
+                base_dir,
+                session_uuid,
+                meshharbor_node_core::session::RecordingState::Active,
+            )
+            .await;
             pub_h
-                .emit_session_exited(session_uuid, inc, exit_code, now)
+                .emit_session_exited(session_uuid, inc, exit_code, now, rec_man)
                 .await;
         });
     }
@@ -3556,8 +3746,17 @@ fn remove_live_entry_with_reason(entry: &SessionEntry, fallback: RefuseReason) -
         {
             let inc = entry.host_incarnation;
             let now = now_unix_ms();
+            let base_dir = state_dir();
             handle.spawn(async move {
-                pub_h.emit_session_exited(session_uuid, inc, None, now).await;
+                let rec_man = read_directory_recording_manifest_async(
+                    base_dir,
+                    session_uuid,
+                    meshharbor_node_core::session::RecordingState::Active,
+                )
+                .await;
+                pub_h
+                    .emit_session_exited(session_uuid, inc, None, now, rec_man)
+                    .await;
             });
         }
         if let Some(gid) = entry.descriptor.grant_id.as_deref() {
@@ -3603,8 +3802,17 @@ fn remove_entry_with_reason(entry: &SessionEntry, reason: RefuseReason) {
     {
         let inc = entry.host_incarnation;
         let now = now_unix_ms();
+        let base_dir = state_dir();
         handle.spawn(async move {
-            pub_h.emit_session_exited(session_uuid, inc, None, now).await;
+            let rec_man = read_directory_recording_manifest_async(
+                base_dir,
+                session_uuid,
+                meshharbor_node_core::session::RecordingState::Active,
+            )
+            .await;
+            pub_h
+                .emit_session_exited(session_uuid, inc, None, now, rec_man)
+                .await;
         });
     }
     if let Some(gid) = entry.descriptor.grant_id.as_deref() {
@@ -3750,12 +3958,20 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                             .confirm_cancellations_for_exited_session(session_uuid, inc);
                                     }
                                     if let Some(pub_h) = directory_publisher() {
+                                        let base_dir = state_dir();
+                                        let rec_man = read_directory_recording_manifest_async(
+                                            base_dir,
+                                            session_uuid,
+                                            meshharbor_node_core::session::RecordingState::Active,
+                                        )
+                                        .await;
                                         pub_h
                                             .emit_session_exited(
                                                 session_uuid,
                                                 inc,
                                                 None,
                                                 now_unix_ms(),
+                                                rec_man,
                                             )
                                             .await;
                                     }
@@ -3837,8 +4053,20 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                             }
                                         }
                                         crate::ssh_pty_host::SessionHostEventPush::StateDelta(
-                                            delta,
+                                            mut delta,
                                         ) => {
+                                            if delta.recording_manifest.is_none() {
+                                                let base_dir = state_dir();
+                                                delta.recording_manifest =
+                                                    read_directory_recording_manifest_async(
+                                                        base_dir,
+                                                        delta.session_id,
+                                                        delta.recording_state.unwrap_or(
+                                                            meshharbor_node_core::session::RecordingState::Active,
+                                                        ),
+                                                    )
+                                                    .await;
+                                            }
                                             if let Some(pub_h) = directory_publisher() {
                                                 pub_h.emit_state_delta(delta).await;
                                             }
@@ -3983,12 +4211,21 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                                                 );
                                             }
                                             if let Some(pub_h) = directory_publisher() {
+                                                let base_dir = state_dir();
+                                                let rec_man =
+                                                    read_directory_recording_manifest_async(
+                                                        base_dir,
+                                                        session_id,
+                                                        meshharbor_node_core::session::RecordingState::Active,
+                                                    )
+                                                    .await;
                                                 pub_h
                                                     .emit_session_exited(
                                                         session_id,
                                                         host_incarnation,
                                                         exit_code,
                                                         exited_at_unix_ms,
+                                                        rec_man,
                                                     )
                                                     .await;
                                             }

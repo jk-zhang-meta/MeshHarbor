@@ -1400,6 +1400,90 @@ pub async fn list_primary_ssh_devices() -> Result<Vec<DeviceRowLite>> {
         .map_err(explain_directory_error)
 }
 
+/// Active Desktop profile identity reported by the live local daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveProfileIdentity {
+    pub profile_id: String,
+    pub subject_id: Option<String>,
+    pub email: Option<String>,
+    pub server_url: String,
+}
+
+/// Match ONLY the exact serde error returned by a pre-`ProfileList` daemon when
+/// rejecting the `Request::ProfileList` (`"profile_list"`) request tag. Any other
+/// `"unknown variant"` error (such as a corrupt `credential_state` in `profiles.v1.json`)
+/// MUST fail closed as an authentication error.
+fn is_unsupported_profile_list_rpc(message: &str) -> bool {
+    message.contains("bad request:") && message.contains("unknown variant `profile_list`")
+}
+
+/// Authoritatively query the live local daemon for the active Desktop profile identity.
+///
+/// Fails closed on daemon connection / RPC errors, pending profile transitions,
+/// signed-out profile manifests (profiles exist but none active), or missing active
+/// profile entries. Returns `Ok(None)` ONLY when the daemon authoritatively confirms
+/// that no Desktop profiles exist (or an older daemon rejects `Request::ProfileList`
+/// with `bad request: unknown variant \`profile_list\``), permitting legacy server-scoped
+/// vault lookup solely in that single-account case.
+pub async fn active_profile_identity() -> Result<Option<ActiveProfileIdentity>> {
+    let mut client = localapi::connect().await.map_err(|e| {
+        anyhow!(
+            "authentication unavailable: cannot verify active Desktop profile from local daemon ({})",
+            daemon_err(e)
+        )
+    })?;
+    let view = match client.profile_list().await {
+        Ok(v) => v,
+        Err(e) if is_unsupported_profile_list_rpc(&e.to_string()) => return Ok(None),
+        Err(e) => {
+            bail!(
+                "authentication unavailable: failed to query active Desktop profile from local daemon ({})",
+                daemon_err(e)
+            );
+        }
+    };
+    if view.transition_pending {
+        bail!(
+            "authentication blocked: Desktop profile transition is in progress — \
+             retry once the account switch completes"
+        );
+    }
+    let Some(active_id) = view
+        .active_profile_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        if !view.profiles.is_empty() {
+            bail!(
+                "authentication required: no active MeshHarbor Desktop profile is signed in — \
+                 sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
+            );
+        }
+        return Ok(None);
+    };
+    let Some(profile) = view
+        .profiles
+        .into_iter()
+        .find(|p| p.profile_id == active_id)
+    else {
+        bail!(
+            "authentication error: active Desktop profile `{active_id}` is missing from daemon profile list"
+        );
+    };
+    Ok(Some(ActiveProfileIdentity {
+        profile_id: profile.profile_id,
+        subject_id: profile
+            .subject_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        email: profile
+            .email
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        server_url: profile.server_url,
+    }))
+}
+
 /// Fetch all devices visible in the primary enrollment for `mh ssh-config sync`,
 /// enriching missing `overlay_ip` entries from the local `peers` table.
 pub async fn list_sync_devices() -> Result<Vec<DeviceRowLite>> {
@@ -5908,5 +5992,22 @@ mod display_name_tests {
             resolve_ssh_selector_from_rows("Partner Desktop", Some(&rows)).unwrap(),
             "Partner Desktop"
         );
+    }
+
+    #[test]
+    fn unsupported_profile_list_rpc_matches_only_request_tag_and_rejects_manifest_parse_errors() {
+        assert!(is_unsupported_profile_list_rpc(
+            "bad request: unknown variant `profile_list`, expected one of `status`, `peers`"
+        ));
+        // Manifest parse errors from a current daemon MUST NOT be misclassified as an old daemon!
+        assert!(!is_unsupported_profile_list_rpc(
+            "failed to read profiles manifest: unknown variant `suspended`, expected one of `active`, `signedOut`, `reauthRequired`"
+        ));
+        assert!(!is_unsupported_profile_list_rpc(
+            "bad request: unknown variant `suspended`, expected one of `active`"
+        ));
+        assert!(!is_unsupported_profile_list_rpc(
+            "unknown variant `profile_list`"
+        ));
     }
 }

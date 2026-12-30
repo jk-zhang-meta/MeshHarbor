@@ -57,6 +57,22 @@ pub struct SessionSummaryView {
     pub last_activity_at_unix_ms: u64,
 }
 
+/// Normalize internal transport/carrier identifiers for user-facing display,
+/// stripping internal `v1`/`v2`/`streamv2` generation tags per CLI presentation rules.
+pub fn normalize_carrier_label(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "auto";
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "streamv2ssh" | "stream_v2_ssh" | "ssh_v2" | "stream_v2" | "streamv2" => "ssh",
+        "quic_v2" | "quicv2" | "quic_v1" => "quic",
+        "tcp_v2" | "tcpv2" | "tcp_v1" => "tcp",
+        "derp_v2" | "derp-wss" => "derp",
+        _ => trimmed,
+    }
+}
+
 impl SessionSummaryView {
     pub fn display_label(&self) -> String {
         match self.name.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -91,7 +107,11 @@ impl SessionSummaryView {
     }
 
     pub fn carrier_rtt_badge(&self) -> String {
-        let carrier = self.carrier.as_deref().unwrap_or("auto");
+        let carrier = self
+            .carrier
+            .as_deref()
+            .map(normalize_carrier_label)
+            .unwrap_or("auto");
         match self.rtt_ms {
             Some(ms) => format!("{carrier} {ms}ms"),
             None => carrier.to_string(),
@@ -951,5 +971,20 @@ mod tests {
         assert_eq!(format_exit_pill(Some(137), Some(false)), "✕ exit 137");
         assert_eq!(format_exit_pill(Some(137), Some(true)), "✕ exit 137 (OOM)");
         assert_eq!(format_exit_pill(Some(0), None), "✓ exit 0");
+    }
+
+    #[test]
+    fn carrier_badge_strips_internal_v2_generation_labels() {
+        assert_eq!(normalize_carrier_label("streamv2ssh"), "ssh");
+        assert_eq!(normalize_carrier_label("StreamV2SSH"), "ssh");
+        assert_eq!(normalize_carrier_label("quic_v2"), "quic");
+        assert_eq!(normalize_carrier_label("tcp_v2"), "tcp");
+        assert_eq!(normalize_carrier_label(""), "auto");
+        let mut s = mk_session("aaaa1111", "netcup-nue", 5000, 1000);
+        s.carrier = Some("streamv2ssh".into());
+        s.rtt_ms = None;
+        assert_eq!(s.carrier_rtt_badge(), "ssh");
+        s.rtt_ms = Some(18);
+        assert_eq!(s.carrier_rtt_badge(), "ssh 18ms");
     }
 }

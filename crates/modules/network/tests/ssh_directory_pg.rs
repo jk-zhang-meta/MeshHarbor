@@ -185,6 +185,7 @@ fn make_live_session(
         created_at_unix_ms: created_ms,
         last_activity_unix_ms: created_ms,
         exit_code: None,
+        recording_manifest: None,
     }
 }
 
@@ -698,6 +699,7 @@ async fn pg_atomic_five_table_quota_reclaim_pin_limit_dedup_cutoff_and_degraded_
             host_incarnation: sessions[2].session.host_incarnation,
             exit_code: Some(0),
             exited_at_unix_ms: 131_000,
+            recording_manifest: None,
         },
     };
     restarted_dao
@@ -1349,6 +1351,7 @@ async fn pg_unprojected_session_exited_and_byte_cap_history_shedding_stay_exact(
                 host_incarnation: s4.session.host_incarnation,
                 exit_code: Some(0),
                 exited_at_unix_ms: 506_000,
+                recording_manifest: None,
             },
         },
         &NotifyPolicy::Default,
@@ -1750,6 +1753,7 @@ async fn pg_exit_protects_target_session_manifest_delta_exact_and_rejected_growt
                     host_incarnation: inc,
                     exit_code: Some(0),
                     exited_at_unix_ms: 704_000,
+                    recording_manifest: None,
                 },
             },
             704_000,

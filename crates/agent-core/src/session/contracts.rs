@@ -820,6 +820,45 @@ pub struct CommandBlockRecord {
     pub finished_at_unix_ms: Option<u64>,
 }
 
+/// Bounded retained byte range metadata inside [`DirectoryRecordingManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryRecordingRange {
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub ts_start_ms: u64,
+    pub ts_end_ms: u64,
+}
+
+/// Bounded compaction gap marker metadata inside [`DirectoryRecordingManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryRecordingGap {
+    pub gap_start_offset: u64,
+    pub gap_end_offset: u64,
+    pub dropped_frames: u64,
+    pub reason: String,
+}
+
+/// Bounded recording manifest summary carried inside [`DirectoryEnvelope`] (ZERO blob bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryRecordingManifest {
+    pub completeness: String,
+    pub total_compressed_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub tail_excerpt: String,
+    #[serde(default)]
+    pub frame_count: u64,
+    #[serde(default)]
+    pub keyframe_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_ranges: Vec<DirectoryRecordingRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gap_markers: Vec<DirectoryRecordingGap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
 /// Directory summary for one live target session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectorySessionRecord {
@@ -843,6 +882,8 @@ pub struct DirectorySessionRecord {
     pub last_activity_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_manifest: Option<DirectoryRecordingManifest>,
 }
 
 /// Tombstone emitted for a confirmed ended session inside an inventory snapshot.
@@ -871,6 +912,8 @@ pub struct DirectoryStateDelta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_device: Option<String>,
     pub updated_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_manifest: Option<DirectoryRecordingManifest>,
 }
 
 /// Event variants carried inside a single ordered [`DirectoryEnvelope`] stream.
@@ -899,6 +942,8 @@ pub enum DirectoryPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
         exited_at_unix_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recording_manifest: Option<DirectoryRecordingManifest>,
     },
 }
 

@@ -1397,7 +1397,15 @@ pub async fn get_recording_events(
     let unavailable_reason = detail
         .recording_manifest
         .as_ref()
-        .and_then(|m| m.manifest.unavailable_reason.clone());
+        .and_then(|m| m.manifest.unavailable_reason.clone())
+        .or_else(|| {
+            matches!(
+                detail.session.recording_state,
+                meshharbor_node_core::session::RecordingState::Unavailable
+                    | meshharbor_node_core::session::RecordingState::Disabled
+            )
+            .then(|| "recording_unavailable".to_string())
+        });
 
     if unavailable_reason.is_some() {
         return Ok((
@@ -1496,18 +1504,13 @@ pub async fn export_recording(
     };
     let tid = parse_tid(&tenant_id)?;
     let sid = parse_sid(&session_id)?;
-    let sess = state
+    let detail = state
         .ssh_directory
-        .get_session(tid, sid)
+        .get_session_detail(tid, sid)
         .await
         .map_err(map_dir_err)?;
+    let sess = detail.session;
     authorize_session_access(&state.core, tid, auth.user_id, &sess, false).await?;
-
-    let manifest = state
-        .ssh_directory
-        .get_recording_manifest(tid, sid)
-        .await
-        .map_err(map_dir_err)?;
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1519,7 +1522,20 @@ pub async fn export_recording(
         HeaderValue::from_static("no-store, no-cache"),
     );
 
-    if manifest.manifest.unavailable_reason.is_some() {
+    let unavailable_reason = detail
+        .recording_manifest
+        .as_ref()
+        .and_then(|m| m.manifest.unavailable_reason.clone())
+        .or_else(|| {
+            matches!(
+                sess.recording_state,
+                meshharbor_node_core::session::RecordingState::Unavailable
+                    | meshharbor_node_core::session::RecordingState::Disabled
+            )
+            .then(|| "recording_unavailable".to_string())
+        });
+
+    if unavailable_reason.is_some() {
         return Ok((
             StatusCode::OK,
             headers,
@@ -1532,7 +1548,7 @@ pub async fn export_recording(
                 "agent_nonce_b64": null,
                 "peer_auth_sig_b64": null,
                 "ciphertext_b64": null,
-                "error": manifest.manifest.unavailable_reason,
+                "error": unavailable_reason,
                 "control_plane_blob_buffering": false,
             })),
         ));
@@ -1829,6 +1845,7 @@ mod tests {
                     created_at_unix_ms: base_ms,
                     last_activity_unix_ms: base_ms,
                     exit_code: None,
+                    recording_manifest: None,
                 }],
                 tombstones: vec![],
             },
@@ -2138,6 +2155,7 @@ mod tests {
                     created_at_unix_ms: base_ms,
                     last_activity_unix_ms: base_ms,
                     exit_code: None,
+                    recording_manifest: None,
                 }],
                 tombstones: vec![],
             },

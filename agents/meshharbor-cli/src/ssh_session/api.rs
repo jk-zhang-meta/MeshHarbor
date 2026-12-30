@@ -70,6 +70,85 @@ pub fn is_auth_failure(err: &anyhow::Error) -> bool {
         || msg.contains("forbidden")
 }
 
+/// Verify that a vault or refreshed [`UserProfile`] belongs strictly to `active_profile`
+/// (fail-closed cross-account isolation: subject_id and email must both match when present).
+fn verify_user_matches_profile(
+    user: &meshharbor_node_core::user_session::UserProfile,
+    profile: &crate::localclient::ActiveProfileIdentity,
+) -> Result<()> {
+    if let Some(expected_sub) = profile.subject_id.as_deref()
+        && user.id.trim() != expected_sub
+    {
+        bail!(
+            "authentication mismatch: OS vault user session does not match active Desktop profile subject — \
+             sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
+        );
+    }
+    if let Some(expected_email) = profile.email.as_deref()
+        && !user.email.trim().eq_ignore_ascii_case(expected_email)
+    {
+        bail!(
+            "authentication mismatch: OS vault user session email does not match active Desktop profile — \
+             sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
+        );
+    }
+    Ok(())
+}
+
+/// Resolve a saved native user session from the OS credential vault.
+///
+/// When the live local daemon reports an active Desktop profile:
+/// - Propagates OS vault errors (fail-closed, never silently swallows).
+/// - Prefers the profile-scoped vault key (`MeshHarbor:native-user:profile:v1:...`)
+///   and verifies `subject_id`/`email` strictly match the active profile.
+/// - Permits legacy server-scoped fallback (`MeshHarbor:native-user:v1:...`) ONLY
+///   when the active profile exposes a verifiable identity (`subject_id` or `email`)
+///   AND the legacy vault session matches that exact account (preventing cross-account
+///   fallback when profile B is active while legacy account A remains in the vault).
+fn load_vault_session_for_server<FProfile, FLegacy>(
+    base_url: &str,
+    active_profile: Option<&crate::localclient::ActiveProfileIdentity>,
+    load_for_profile: FProfile,
+    load_legacy: FLegacy,
+) -> Result<meshharbor_node_core::user_session::vault::SavedSession>
+where
+    FProfile: FnOnce(&str, &str) -> Result<Option<meshharbor_node_core::user_session::vault::SavedSession>>,
+    FLegacy: FnOnce(&str) -> Result<Option<meshharbor_node_core::user_session::vault::SavedSession>>,
+{
+    if let Some(profile) = active_profile {
+        if let Some(saved) = load_for_profile(base_url, &profile.profile_id)
+            .context("authentication error reading active Desktop profile session from OS credential vault")?
+        {
+            verify_user_matches_profile(&saved.user, profile)?;
+            return Ok(saved);
+        }
+        // Fail closed against cross-account fallback: only accept a legacy server-scoped
+        // credential if the active profile provides an explicit identity AND it matches.
+        if profile.subject_id.is_some() || profile.email.is_some() {
+            if let Some(legacy) = load_legacy(base_url)
+                .context("authentication error reading legacy MeshHarbor session from OS credential vault")?
+            {
+                verify_user_matches_profile(&legacy.user, profile)?;
+                return Ok(legacy);
+            }
+        }
+        bail!(
+            "authentication required: no signed-in MeshHarbor user session found for active profile on {base_url} — \
+             sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
+        );
+    }
+
+    if let Some(saved) = load_legacy(base_url)
+        .context("authentication error reading MeshHarbor session from OS credential vault")?
+    {
+        return Ok(saved);
+    }
+    bail!(
+        "no signed-in MeshHarbor user session found for {base_url} — \
+         sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
+    )
+}
+
 impl ControlPlaneClient {
     /// Construct an explicit client (used by tests and env overrides).
     pub fn new(
@@ -85,7 +164,7 @@ impl ControlPlaneClient {
         }
         if token.is_empty() {
             bail!(
-                "Control Plane user access token is required — run `mh login` or set MESHHARBOR_API_TOKEN"
+                "Control Plane user access token is required — sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
             );
         }
         let http = meshharbor_node_core::http_client::builder()
@@ -165,18 +244,18 @@ impl ControlPlaneClient {
 
         // Obtain genuine user `TokenType::Access` authorization from the established
         // user session vault + refresh flow (NEVER substituting `cfg.tunnel_client_token`!).
+        // Check the live daemon's active Desktop profile vault key FIRST (`save_for_profile`),
+        // then fall back to the legacy server-scoped key (`save`) for older/single-profile stores.
         let token = if let Some(tok) = env_tok {
             tok
         } else {
-            let saved = meshharbor_node_core::user_session::vault::load(&base_url)
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    anyhow!(
-                        "no signed-in MeshHarbor user session found for {base_url} — \
-                         sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
-                    )
-                })?;
+            let active_profile = crate::localclient::active_profile_identity().await?;
+            let saved = load_vault_session_for_server(
+                &base_url,
+                active_profile.as_ref(),
+                meshharbor_node_core::user_session::vault::load_for_profile,
+                meshharbor_node_core::user_session::vault::load,
+            )?;
             let refreshed =
                 meshharbor_node_core::user_session::refresh(&base_url, &saved.refresh_token)
                     .await
@@ -193,6 +272,9 @@ impl ControlPlaneClient {
                              sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
                         )
                     })?;
+            if let Some(ref profile) = active_profile {
+                verify_user_matches_profile(&refreshed.user, profile)?;
+            }
             refreshed.access_token
         };
 
@@ -1308,5 +1390,100 @@ mod tests {
         assert_eq!(hits[1]["snippet"], "needle-on-a2");
         assert_eq!(hits[1]["agent_id"], a2);
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn vault_discovery_prefers_active_desktop_profile_and_blocks_cross_account_fallback() {
+        use crate::localclient::ActiveProfileIdentity;
+        use meshharbor_node_core::user_session::{UserProfile, vault::SavedSession};
+
+        let mk = |uid: &str, email: &str, tok: &str| SavedSession {
+            server: "https://www.itachi.fans/meshharbor".into(),
+            refresh_token: tok.into(),
+            user: UserProfile {
+                id: uid.into(),
+                email: email.into(),
+                email_verified: true,
+            },
+        };
+        let prof_b = ActiveProfileIdentity {
+            profile_id: "prof-b".into(),
+            subject_id: Some("user-b".into()),
+            email: Some("b@example.com".into()),
+            server_url: "https://www.itachi.fans/meshharbor".into(),
+        };
+
+        // 1. Active profile vault entry wins over legacy entry when identity matches.
+        let s = load_vault_session_for_server(
+            "https://www.itachi.fans/meshharbor",
+            Some(&prof_b),
+            |_url, pid| {
+                assert_eq!(pid, "prof-b");
+                Ok(Some(mk("user-b", "b@example.com", "profile-b-refresh")))
+            },
+            |_url| Ok(Some(mk("user-a", "a@example.com", "legacy-a-refresh"))),
+        )
+        .unwrap();
+        assert_eq!(s.refresh_token, "profile-b-refresh");
+
+        // 2. Active profile B missing in vault MUST FAIL CLOSED against legacy account A
+        //    and MUST classify as an authentication failure (never silent offline fallback).
+        let err = load_vault_session_for_server(
+            "https://www.itachi.fans/meshharbor",
+            Some(&prof_b),
+            |_url, _pid| Ok(None),
+            |_url| Ok(Some(mk("user-a", "a@example.com", "legacy-a-refresh"))),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not match active Desktop profile"));
+        assert!(is_auth_failure(&err));
+
+        // 3. Vault read errors propagate as auth failures instead of falling back to legacy credentials.
+        let err = load_vault_session_for_server(
+            "https://www.itachi.fans/meshharbor",
+            Some(&prof_b),
+            |_url, _pid| anyhow::bail!("keychain locked"),
+            |_url| Ok(Some(mk("user-b", "b@example.com", "legacy-b-refresh"))),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("OS credential vault"));
+        assert!(is_auth_failure(&err));
+
+        // 4. Same-account legacy fallback succeeds ONLY when subject_id & email match exactly.
+        let s = load_vault_session_for_server(
+            "https://www.itachi.fans/meshharbor",
+            Some(&prof_b),
+            |_url, _pid| Ok(None),
+            |_url| Ok(Some(mk("user-b", "B@example.com", "legacy-b-refresh"))),
+        )
+        .unwrap();
+        assert_eq!(s.refresh_token, "legacy-b-refresh");
+
+        // 5. Active profile without subject/email metadata fails closed as auth error on missing vault entry.
+        let prof_unverified = ActiveProfileIdentity {
+            profile_id: "prof-anon".into(),
+            subject_id: None,
+            email: None,
+            server_url: "https://www.itachi.fans/meshharbor".into(),
+        };
+        let err = load_vault_session_for_server(
+            "https://www.itachi.fans/meshharbor",
+            Some(&prof_unverified),
+            |_url, _pid| Ok(None),
+            |_url| Ok(Some(mk("user-a", "a@example.com", "legacy-a-refresh"))),
+        )
+        .unwrap_err();
+        assert!(is_auth_failure(&err));
+        assert!(!err.to_string().contains("mh login"));
+
+        // 6. Without an active profile (authoritatively confirmed empty), legacy vault loads normally.
+        let s = load_vault_session_for_server(
+            "https://www.itachi.fans/meshharbor",
+            None,
+            |_url, _pid| unreachable!(),
+            |_url| Ok(Some(mk("user-a", "a@example.com", "legacy-a-refresh"))),
+        )
+        .unwrap();
+        assert_eq!(s.refresh_token, "legacy-a-refresh");
     }
 }

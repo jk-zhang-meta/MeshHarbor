@@ -257,6 +257,9 @@ impl DirectoryPublisherCore {
             if let Some(ref dev) = delta.writer_device {
                 sess.writer_device = Some(dev.clone());
             }
+            if let Some(ref man) = delta.recording_manifest {
+                sess.recording_manifest = Some(man.clone());
+            }
             sess.last_activity_unix_ms = sess.last_activity_unix_ms.max(delta.updated_at_unix_ms);
         }
         if !self.adoption_complete || !self.snapshot_published_for_epoch {
@@ -339,6 +342,7 @@ impl DirectoryPublisherCore {
         host_incarnation: Uuid,
         exit_code: Option<i32>,
         exited_at_unix_ms: u64,
+        recording_manifest: Option<meshharbor_node_core::session::DirectoryRecordingManifest>,
     ) -> Option<DirectoryEnvelope> {
         if let Some(existing) = self.live_sessions.get(&session_id)
             && existing.session.host_incarnation == host_incarnation
@@ -367,6 +371,7 @@ impl DirectoryPublisherCore {
                 host_incarnation,
                 exit_code,
                 exited_at_unix_ms,
+                recording_manifest,
             },
         })
     }
@@ -399,6 +404,7 @@ enum PublisherCommand {
         host_incarnation: Uuid,
         exit_code: Option<i32>,
         exited_at_unix_ms: u64,
+        recording_manifest: Option<meshharbor_node_core::session::DirectoryRecordingManifest>,
     },
 }
 
@@ -926,12 +932,14 @@ impl DirectoryPublisherHandle {
                                 host_incarnation,
                                 exit_code,
                                 exited_at_unix_ms,
+                                recording_manifest,
                             } => {
                                 if let Some(env) = core.record_session_exited(
                                     session_id,
                                     host_incarnation,
                                     exit_code,
                                     exited_at_unix_ms,
+                                    recording_manifest,
                                 ) {
                                     enqueue_delta(&mut pending_outbound, &mut overflow_needs_snapshot, env);
                                 }
@@ -1067,6 +1075,7 @@ impl DirectoryPublisherHandle {
         host_incarnation: Uuid,
         exit_code: Option<i32>,
         exited_at_unix_ms: u64,
+        recording_manifest: Option<meshharbor_node_core::session::DirectoryRecordingManifest>,
     ) {
         let _ = self
             .tx
@@ -1075,6 +1084,7 @@ impl DirectoryPublisherHandle {
                 host_incarnation,
                 exit_code,
                 exited_at_unix_ms,
+                recording_manifest,
             })
             .await;
     }
@@ -1112,6 +1122,7 @@ mod tests {
             created_at_unix_ms: 10_000,
             last_activity_unix_ms: 10_000,
             exit_code: None,
+            recording_manifest: None,
         }
     }
 

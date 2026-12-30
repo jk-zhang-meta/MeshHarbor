@@ -1821,10 +1821,71 @@ impl HostCore {
                         .active_writer()
                         .and_then(|w| w.device_label.clone()),
                     updated_at_unix_ms: now_unix_ms(),
+                    recording_manifest: self.directory_recording_manifest_snapshot(),
                 },
             ));
         }
         changed
+    }
+
+    /// Build a bounded in-memory [`DirectoryRecordingManifest`] snapshot from the live
+    /// recorder without performing any disk I/O (serialized with all host events).
+    fn directory_recording_manifest_snapshot(
+        &self,
+    ) -> Option<meshharbor_node_core::session::DirectoryRecordingManifest> {
+        if self.local_recording_blob_budget_bytes == 0 {
+            return Some(meshharbor_node_core::session::DirectoryRecordingManifest {
+                completeness: "unavailable".to_string(),
+                total_compressed_bytes: 0,
+                sha256: String::new(),
+                tail_excerpt: String::new(),
+                frame_count: 0,
+                keyframe_count: 0,
+                retained_ranges: Vec::new(),
+                gap_markers: Vec::new(),
+                unavailable_reason: Some("zero_local_blob_budget".to_string()),
+            });
+        }
+        let rec = self.recorder.as_ref()?;
+        let man = rec.manifest();
+        let completeness = match man.completeness {
+            crate::mhrec::RecordingCompleteness::Complete => "complete",
+            crate::mhrec::RecordingCompleteness::Compacted => "compacted",
+            crate::mhrec::RecordingCompleteness::Interrupted => "interrupted",
+            crate::mhrec::RecordingCompleteness::Unavailable => "unavailable",
+        }
+        .to_string();
+        Some(meshharbor_node_core::session::DirectoryRecordingManifest {
+            completeness,
+            total_compressed_bytes: man.total_compressed_bytes,
+            sha256: man.sha256.clone(),
+            tail_excerpt: man.tail_excerpt.clone(),
+            frame_count: man.frame_count,
+            keyframe_count: man.keyframe_count,
+            retained_ranges: man
+                .retained_ranges
+                .iter()
+                .take(16)
+                .map(|r| meshharbor_node_core::session::DirectoryRecordingRange {
+                    start_offset: r.start_offset,
+                    end_offset: r.end_offset,
+                    ts_start_ms: r.ts_start_ms,
+                    ts_end_ms: r.ts_end_ms,
+                })
+                .collect(),
+            gap_markers: man
+                .gap_markers
+                .iter()
+                .take(32)
+                .map(|g| meshharbor_node_core::session::DirectoryRecordingGap {
+                    gap_start_offset: g.gap_start_offset,
+                    gap_end_offset: g.gap_end_offset,
+                    dropped_frames: g.dropped_frames,
+                    reason: g.reason.clone(),
+                })
+                .collect(),
+            unavailable_reason: man.unavailable_reason.clone(),
+        })
     }
 
     fn broadcast_meta_push(&self) {
@@ -4151,6 +4212,21 @@ impl HostCore {
                 self.enter_detached_state();
                 self.meta_revision = self.meta_revision.saturating_add(1);
                 self.emit_viewer_delta_event();
+                self.push_session_event(SessionHostEventPush::StateDelta(
+                    meshharbor_node_core::session::DirectoryStateDelta {
+                        session_id: uuid::Uuid::from_bytes(self.descriptor.sid.0),
+                        host_incarnation: self.host_incarnation,
+                        cwd: self.cached_cwd.clone(),
+                        fg_process: self.cached_fg_process.clone(),
+                        attachment_state: Some(
+                            meshharbor_node_core::session::AttachmentState::Detached,
+                        ),
+                        recording_state: Some(self.recording_state),
+                        writer_device: None,
+                        updated_at_unix_ms: now_unix_ms(),
+                        recording_manifest: self.directory_recording_manifest_snapshot(),
+                    },
+                ));
             }
             WireFrame::Terminate if is_active => {
                 if let Some(status) = self.exit_status.clone() {
