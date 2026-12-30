@@ -110,6 +110,20 @@ pub fn upsert_catalog_meta(meta: SessionMetadataV2) {
     }
 }
 
+/// Monotonically reconcile one host-authoritative `SessionMetadataV2` record
+/// into `cat` without ever regressing newer revisions or terminal state.
+pub fn reconcile_catalog_meta_in(cat: &SessionCatalog, meta: SessionMetadataV2) {
+    let _ = cat.reconcile_remote(&[meta], now_unix_ms());
+}
+
+/// Best-effort monotonic reconciliation of one host-authoritative
+/// `SessionMetadataV2` record into Client A's default catalog.
+pub fn reconcile_catalog_meta(meta: SessionMetadataV2) {
+    if let Ok(cat) = open_client_catalog() {
+        reconcile_catalog_meta_in(&cat, meta);
+    }
+}
+
 /// Mark a session as ended inside Client A's catalog without deleting historical
 /// metadata (so `mh ssh ls --all` / `mh ssh inspect` remain truthful).
 pub fn mark_catalog_ended(sid: &SessionId, exit_code: Option<i32>) {
@@ -496,5 +510,85 @@ mod tests {
 
         assert_eq!(purge_all_in(dir.path()), 2);
         assert!(list_in(dir.path(), None).is_empty());
+    }
+
+    #[test]
+    fn reconcile_catalog_meta_adopts_authoritative_detach_and_preserves_newer_takeover_or_exit() {
+        use meshharbor_node_core::pty_resume::v2::types::{
+            PersistenceClass, SessionMetadataV2, SessionTtl,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cat = SessionCatalog::open(dir.path().to_path_buf()).unwrap();
+        let sid = SessionId::generate();
+        let now = now_unix_ms();
+        let active = SessionMetadataV2 {
+            session_id: sid,
+            host_agent_id: "676000000000000000000001".into(),
+            host_name: "netcup-nue".into(),
+            org_id: "t1".into(),
+            principal: "u1".into(),
+            run_as_user: "root".into(),
+            name: Some("qa-detach".into()),
+            tags: vec!["qa".into()],
+            cwd: Some("/root".into()),
+            shell_or_cmd: Some("/bin/bash".into()),
+            title: None,
+            fg_process: Some("bash".into()),
+            fg_cmdline: None,
+            state: SessionStateV2::Active,
+            persistence: PersistenceClass::SurvivesDaemonRestart,
+            carrier: None,
+            created_ms: now,
+            last_attached_ms: now,
+            last_detached_ms: None,
+            last_output_ms: now,
+            ttl: SessionTtl::default(),
+            expires_at_ms: None,
+            attached_clients: 1,
+            watcher_clients: 0,
+            s2c_head: 0,
+            c2s_acked: 0,
+            ring_bytes: 0,
+            exit_status: None,
+            revision: 1,
+            host_key_fp: "SHA256:test".into(),
+            open_request_id: None,
+        };
+        cat.upsert(active.clone(), now).unwrap();
+
+        // 1. Authoritative host `Detached` (rev 2) cleanly updates local catalog.
+        let mut detached = active.clone();
+        detached.state = SessionStateV2::Detached;
+        detached.attached_clients = 0;
+        detached.last_detached_ms = Some(now + 10);
+        detached.revision = 2;
+        reconcile_catalog_meta_in(&cat, detached.clone());
+        let after_detach = cat.get_by_id(&sid).unwrap().unwrap().meta;
+        assert_eq!(after_detach.state, SessionStateV2::Detached);
+        assert_eq!(after_detach.attached_clients, 0);
+        assert_eq!(after_detach.revision, 2);
+
+        // 2. Newer takeover `Active` (rev 3) is NEVER overwritten by stale `Detached` (rev 2).
+        let mut takeover = active.clone();
+        takeover.last_attached_ms = now + 20;
+        takeover.revision = 3;
+        reconcile_catalog_meta_in(&cat, takeover);
+        reconcile_catalog_meta_in(&cat, detached.clone());
+        let after_takeover = cat.get_by_id(&sid).unwrap().unwrap().meta;
+        assert_eq!(after_takeover.state, SessionStateV2::Active);
+        assert_eq!(after_takeover.attached_clients, 1);
+        assert_eq!(after_takeover.revision, 3);
+
+        // 3. Terminal `Exited` (rev 4) is NEVER overwritten by stale `Detached` (rev 2).
+        let mut exited = active;
+        exited.state = SessionStateV2::Exited;
+        exited.attached_clients = 0;
+        exited.revision = 4;
+        reconcile_catalog_meta_in(&cat, exited);
+        reconcile_catalog_meta_in(&cat, detached);
+        let after_exit = cat.get_by_id(&sid).unwrap().unwrap().meta;
+        assert_eq!(after_exit.state, SessionStateV2::Exited);
+        assert_eq!(after_exit.revision, 4);
     }
 }

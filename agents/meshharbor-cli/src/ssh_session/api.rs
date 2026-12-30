@@ -144,7 +144,9 @@ impl ControlPlaneClient {
                     .filter(|s| !s.trim().is_empty())
             })
             .ok_or_else(|| {
-                anyhow!("Control Plane URL unavailable (set MESHHARBOR_API_URL or run `mh login`)")
+                anyhow!(
+                    "Control Plane URL unavailable (set MESHHARBOR_API_URL or connect meshharbord)"
+                )
             })?;
 
         let tenant_id = env_tid
@@ -172,7 +174,7 @@ impl ControlPlaneClient {
                 .ok_or_else(|| {
                     anyhow!(
                         "no signed-in MeshHarbor user session found for {base_url} — \
-                         run `mh login` (or sign in via MeshHarbor Desktop) or set MESHHARBOR_API_TOKEN"
+                         sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
                     )
                 })?;
             let refreshed =
@@ -188,7 +190,7 @@ impl ControlPlaneClient {
                         };
                         anyhow!(
                             "failed to refresh user access session for Control Plane ({reason}): \
-                             run `mh login` or set MESHHARBOR_API_TOKEN"
+                             sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN"
                         )
                     })?;
             refreshed.access_token

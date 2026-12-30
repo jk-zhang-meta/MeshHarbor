@@ -1391,6 +1391,15 @@ pub async fn strip_mesh_suffix(host: &str) -> String {
         .to_string()
 }
 
+/// Fetch all devices visible in the primary SSH enrollment (`org = ""`) via the
+/// local daemon's LocalAPI — the exact same inventory `ssh_target()` resolves.
+pub async fn list_primary_ssh_devices() -> Result<Vec<DeviceRowLite>> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    fetch_all_devices(&mut client, "")
+        .await
+        .map_err(explain_directory_error)
+}
+
 /// Fetch all devices visible in the primary enrollment for `mh ssh-config sync`,
 /// enriching missing `overlay_ip` entries from the local `peers` table.
 pub async fn list_sync_devices() -> Result<Vec<DeviceRowLite>> {

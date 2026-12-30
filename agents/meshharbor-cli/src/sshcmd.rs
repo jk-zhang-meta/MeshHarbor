@@ -40,7 +40,6 @@
 #[path = "ssh_sessions/mod.rs"]
 pub mod ssh_sessions;
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1269,12 +1268,9 @@ impl PrivateDir {
         // name in a shared /tmp is how someone pre-creates the path.
         let nonce: u128 = rand::random();
         let dir = std::env::temp_dir().join(format!("{prefix}-{nonce:032x}"));
-        std::fs::create_dir(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+        // Sets 0700 on Unix and a protected single-ACE owner-only DACL on
+        // Windows (stripping inherited %TEMP% ACEs that OpenSSH rejects).
+        meshharbor_node_core::pty_resume::proof::create_private_dir_exclusive(&dir)?;
         Ok(Self(dir))
     }
 
@@ -1292,20 +1288,12 @@ impl Drop for PrivateDir {
     }
 }
 
-/// Write owner-only. On Unix the mode is set BEFORE any bytes land —
-/// `ssh` refuses a group/world-readable key, and more to the point a
-/// window where the key exists at 0644 is a window.
+/// Write owner-only. On Unix the mode is set BEFORE any bytes land (`0600 | O_NOFOLLOW`);
+/// on Windows the file is created with `CREATE_NEW` and a protected owner-only
+/// `SECURITY_DESCRIPTOR` (stripping inherited `%TEMP%` ACEs that Win32-OpenSSH
+/// rejects as `UNPROTECTED PRIVATE KEY FILE`).
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    meshharbor_node_core::pty_resume::proof::create_private_file_exclusive(path, bytes)?;
     Ok(())
 }
 

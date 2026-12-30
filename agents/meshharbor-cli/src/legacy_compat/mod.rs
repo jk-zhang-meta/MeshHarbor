@@ -144,13 +144,186 @@ pub async fn probe_peer_capabilities_via_client(
     None
 }
 
+/// Classify one target device row from the local daemon's server-synced device
+/// inventory strictly from the TARGET device's own `version` (NEVER local
+/// `NodeStatus.version`!).
+pub fn classify_device_row_lite(
+    row: &tunnel_core::localapi::DeviceRowLite,
+) -> PeerSessionCapability {
+    let ver = row.version.trim();
+    if ver.is_empty() {
+        return PeerSessionCapability::LegacyPty {
+            reason: format!(
+                "target peer `{}` did not report a daemon version",
+                row.name
+            ),
+        };
+    }
+    if is_modern_daemon_version(ver) {
+        PeerSessionCapability::SessionControl
+    } else {
+        PeerSessionCapability::LegacyPty {
+            reason: format!("target peer running pre-upgrade version {ver}"),
+        }
+    }
+}
+
+fn find_unique_device_row<'a>(
+    rows: &[&'a tunnel_core::localapi::DeviceRowLite],
+    selectors: &[&str],
+    include_share_id: bool,
+) -> Option<&'a tunnel_core::localapi::DeviceRowLite> {
+    let unique = |matches: Vec<&'a tunnel_core::localapi::DeviceRowLite>| -> Option<&'a tunnel_core::localapi::DeviceRowLite> {
+        if matches.len() == 1 {
+            Some(matches[0])
+        } else {
+            None
+        }
+    };
+
+    // 1. Exact ID match (`id`, `overlay_node_id`, or `share_id` for shared rows).
+    for sel in selectors {
+        let hits: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|r| {
+                (!r.id.is_empty() && r.id.eq_ignore_ascii_case(sel))
+                    || r.overlay_node_id
+                        .as_deref()
+                        .is_some_and(|oid| !oid.is_empty() && oid.eq_ignore_ascii_case(sel))
+                    || (include_share_id
+                        && r.share_id
+                            .as_deref()
+                            .is_some_and(|sid| !sid.is_empty() && sid.eq_ignore_ascii_case(sel)))
+            })
+            .collect();
+        if !hits.is_empty() {
+            return unique(hits);
+        }
+    }
+
+    // 2. Fleet technical `name` (exact case-sensitive first, then case-insensitive),
+    //    matching server `resolve_exec_target()` verbatim without stripping suffixes.
+    for sel in selectors {
+        let exact_hits: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|r| !r.name.is_empty() && r.name == *sel)
+            .collect();
+        if !exact_hits.is_empty() {
+            return unique(exact_hits);
+        }
+        let ci_hits: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|r| !r.name.is_empty() && r.name.eq_ignore_ascii_case(sel))
+            .collect();
+        if !ci_hits.is_empty() {
+            return unique(ci_hits);
+        }
+    }
+
+    // 3. Unique dashboard `display_name` match (checked BEFORE MagicDNS to match
+    //    server `resolve_exec_target()` precedence).
+    for sel in selectors {
+        let hits: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|d| !d.is_empty() && d.to_lowercase() == sel.to_lowercase())
+            })
+            .collect();
+        if !hits.is_empty() {
+            return unique(hits);
+        }
+    }
+
+    // 4. Unique MagicDNS label / FQDN match (lowest priority, matching server
+    //    `resolve_exec_target()` fallback to `find_live_agent_by_label`).
+    for sel in selectors {
+        let hits: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.magic_dns_name
+                    .as_deref()
+                    .is_some_and(|m| !m.is_empty() && m.eq_ignore_ascii_case(sel))
+                    || r.magic_dns_fqdn
+                        .as_deref()
+                        .is_some_and(|f| !f.is_empty() && f.eq_ignore_ascii_case(sel))
+            })
+            .collect();
+        if !hits.is_empty() {
+            return unique(hits);
+        }
+    }
+
+    None
+}
+
+/// Resolve and classify a target device from the local daemon's server-synced
+/// primary inventory, matching `ssh_target()`'s precedence (own agents before
+/// shared SSH agents, never guessing on ambiguous duplicate names).
+pub fn probe_peer_capabilities_from_device_rows(
+    rows: &[tunnel_core::localapi::DeviceRowLite],
+    device: &str,
+    target_node: &str,
+) -> Option<PeerSessionCapability> {
+    let mut selectors: Vec<&str> = Vec::with_capacity(2);
+    let tn = target_node.trim();
+    let dev = device.trim();
+    if !tn.is_empty() {
+        selectors.push(tn);
+    }
+    if !dev.is_empty() && !dev.eq_ignore_ascii_case(tn) {
+        selectors.push(dev);
+    }
+    if selectors.is_empty() {
+        return None;
+    }
+
+    let is_agent = |r: &&tunnel_core::localapi::DeviceRowLite| {
+        r.kind.is_empty() || r.kind.eq_ignore_ascii_case("agent")
+    };
+    let own_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| is_agent(r) && !r.is_shared)
+        .collect();
+    if let Some(row) = find_unique_device_row(&own_rows, &selectors, false) {
+        return Some(classify_device_row_lite(row));
+    }
+    // If an own device ambiguously matched by name, do NOT fall through to a
+    // shared device of the same name.
+    if own_rows.iter().any(|r| {
+        selectors.iter().any(|sel| {
+            r.name.eq_ignore_ascii_case(sel)
+                || r.display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|d| d.to_lowercase() == sel.to_lowercase())
+        })
+    }) {
+        return None;
+    }
+
+    let shared_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| is_agent(r) && r.is_shared && r.share_ssh)
+        .collect();
+    find_unique_device_row(&shared_rows, &selectors, true).map(classify_device_row_lite)
+}
+
 /// Non-mutating read-only capability probe against the TARGET peer BEFORE `Open`
 /// (Board C P1 #22, P2 #6).
 ///
-/// Resolves target identity first, then queries target metadata from the Control
-/// Plane `/api/tenant/{tid}/agents` across all pages (or self-status ONLY if the
-/// target IS this local node). Never uses local `NodeStatus.version` to classify
-/// a remote peer!
+/// Resolves target identity first, then queries target metadata from:
+/// 1. Control Plane `/api/tenant/{tid}/agents` across all pages (if CLI user token exists),
+/// 2. The enrolled local daemon's server-synced device directory (`list_primary_ssh_devices()`),
+/// 3. Local `NodeStatus` ONLY if the target IS this local node.
+/// Never uses local `NodeStatus.version` to classify a remote peer!
 pub async fn probe_peer_capabilities(device: &str) -> PeerSessionCapability {
     let target_node = crate::localclient::ssh_target(device)
         .await
@@ -166,7 +339,15 @@ pub async fn probe_peer_capabilities(device: &str) -> PeerSessionCapability {
         return cap;
     }
 
-    // 2. If targeting THIS local machine itself, local NodeStatus IS the target!
+    // 2. Query the enrolled local daemon's server-synced device inventory
+    //    (works without a separate user JWT; reads strictly the TARGET row's version).
+    if let Ok(rows) = crate::localclient::list_primary_ssh_devices().await
+        && let Some(cap) = probe_peer_capabilities_from_device_rows(&rows, device, &target_node)
+    {
+        return cap;
+    }
+
+    // 3. If targeting THIS local machine itself, local NodeStatus IS the target!
     if let Ok(status) = crate::localclient::node_status_raw().await {
         let is_self = (!status.node_id.is_empty()
             && status.node_id.eq_ignore_ascii_case(&target_node))
@@ -184,7 +365,7 @@ pub async fn probe_peer_capabilities(device: &str) -> PeerSessionCapability {
         }
     }
 
-    // 3. Target capabilities could not be verified remotely prior to Open:
+    // 4. Target capabilities could not be verified remotely prior to Open:
     //    do NOT guess from local daemon version — route conservatively via legacy_compat!
     PeerSessionCapability::LegacyPty {
         reason: format!(
@@ -293,6 +474,110 @@ mod tests {
         assert!(!is_modern_daemon_version("0.4.219"));
         assert!(is_modern_daemon_version("9.1.0"));
         assert!(is_modern_daemon_version("10.0.0"));
+    }
+
+    #[test]
+    fn local_daemon_device_rows_classify_remote_peer_without_user_jwt() {
+        use tunnel_core::localapi::DeviceRowLite;
+
+        let mk = |id: &str, name: &str, display: Option<&str>, version: &str| DeviceRowLite {
+            kind: "agent".into(),
+            id: id.into(),
+            name: name.into(),
+            display_name: display.map(str::to_string),
+            version: version.into(),
+            ..Default::default()
+        };
+
+        let mut shared_dup = mk("676000000000000000000099", "netcup-nue", None, "9.0.0");
+        shared_dup.is_shared = true;
+        shared_dup.share_ssh = true;
+        shared_dup.share_id = Some("share-99".into());
+
+        let mut tunnel_only = mk("676000000000000000000088", "netcup-nue", None, "9.0.0");
+        tunnel_only.kind = "tunnel_client".into();
+
+        let mut with_magic = mk("676000000000000000000010", "Algorithm", None, "9.1.0");
+        with_magic.magic_dns_name = Some("asus-win".into());
+
+        let rows = vec![
+            mk("676000000000000000000001", "netcup-nue", Some("Nuremberg"), "9.1.0"),
+            mk("676000000000000000000002", "legacy-box", None, "9.0.0"),
+            mk("676000000000000000000003", "blank-ver", None, ""),
+            mk("676000000000000000000004", "dup-a", Some("Shared Label"), "9.1.0"),
+            mk("676000000000000000000005", "dup-b", Some("Shared Label"), "9.0.0"),
+            with_magic,
+            shared_dup,
+            tunnel_only,
+        ];
+
+        // 1. Remote 9.1.0 peer by name (own agent wins over shared & tunnel_client)
+        assert_eq!(
+            probe_peer_capabilities_from_device_rows(&rows, "netcup-nue", "netcup-nue"),
+            Some(PeerSessionCapability::SessionControl)
+        );
+        // 2. Remote 9.1.0 peer by agent id, display_name, or magic_dns_name
+        assert_eq!(
+            probe_peer_capabilities_from_device_rows(
+                &rows,
+                "Nuremberg",
+                "676000000000000000000001"
+            ),
+            Some(PeerSessionCapability::SessionControl)
+        );
+        assert_eq!(
+            probe_peer_capabilities_from_device_rows(&rows, "asus-win", "asus-win"),
+            Some(PeerSessionCapability::SessionControl)
+        );
+        // 3. Remote 9.0.0 peer -> LegacyPty
+        assert!(matches!(
+            probe_peer_capabilities_from_device_rows(&rows, "legacy-box", "legacy-box"),
+            Some(PeerSessionCapability::LegacyPty { .. })
+        ));
+        // 4. Empty version -> LegacyPty (fail closed)
+        assert!(matches!(
+            probe_peer_capabilities_from_device_rows(&rows, "blank-ver", "blank-ver"),
+            Some(PeerSessionCapability::LegacyPty { .. })
+        ));
+        // 5. Ambiguous display_name -> None (never guess between 9.1.0 and 9.0.0)
+        assert_eq!(
+            probe_peer_capabilities_from_device_rows(&rows, "Shared Label", "Shared Label"),
+            None
+        );
+        // 6. Shared peer addressed by explicit share_id
+        assert!(matches!(
+            probe_peer_capabilities_from_device_rows(&rows, "share-99", "share-99"),
+            Some(PeerSessionCapability::LegacyPty { .. })
+        ));
+
+        // 7. Cross-namespace precedence matches server `resolve_exec_target()`:
+        //    modern device A's `display_name` ("workstation") wins over legacy
+        //    device B's `magic_dns_name` ("workstation").
+        let mut legacy_magic = mk("676000000000000000000021", "old-host", None, "9.0.0");
+        legacy_magic.magic_dns_name = Some("workstation".into());
+        let modern_display = mk(
+            "676000000000000000000020",
+            "new-host",
+            Some("workstation"),
+            "9.1.0",
+        );
+        let collision_rows = vec![legacy_magic, modern_display];
+        assert_eq!(
+            probe_peer_capabilities_from_device_rows(&collision_rows, "workstation", "workstation"),
+            Some(PeerSessionCapability::SessionControl)
+        );
+
+        // 8. Verbatim selector semantics (no ad-hoc `.mh` suffix stripping):
+        //    legacy device A (`name = "build"`) MUST NOT hijack modern device B
+        //    (`display_name = "build.mh"`).
+        let suffix_rows = vec![
+            mk("676000000000000000000030", "build", None, "9.0.0"),
+            mk("676000000000000000000031", "builder-02", Some("build.mh"), "9.1.0"),
+        ];
+        assert_eq!(
+            probe_peer_capabilities_from_device_rows(&suffix_rows, "build.mh", "build.mh"),
+            Some(PeerSessionCapability::SessionControl)
+        );
     }
 
     #[tokio::test]

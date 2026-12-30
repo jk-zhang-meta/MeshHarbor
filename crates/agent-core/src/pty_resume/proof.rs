@@ -111,7 +111,7 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        win_acl::ensure_private_dir(dir)
+        win_acl::ensure_private_dir_inner(dir, true)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -119,41 +119,72 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Write `bytes` to a freshly created file at `path` with strict owner-only
-/// permissions from creation (`0600 | O_NOFOLLOW` on Unix; protected owner-only
-/// `SECURITY_DESCRIPTOR` on Windows).
-pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Atomically create a brand-new owner-only directory (`0700` on Unix,
+/// protected owner-only DACL stripping inherited ACEs on Windows). Fails with
+/// `AlreadyExists` if `dir` already exists.
+pub fn create_private_dir_exclusive(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let res = (|| -> std::io::Result<()> {
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            drop(f);
-            let _ = std::fs::remove_file(path);
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(dir)?;
+        if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+            let _ = std::fs::remove_dir(dir);
             return Err(e);
         }
         Ok(())
     }
     #[cfg(windows)]
     {
-        win_acl::write_private_file(path, bytes)
+        win_acl::ensure_private_dir_inner(dir, false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::create_dir(dir)
+    }
+}
+
+#[cfg(unix)]
+fn write_private_file_unix(path: &Path, bytes: &[u8], replace_existing: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if replace_existing {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let res = (|| -> std::io::Result<()> {
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Write `bytes` to a freshly created file at `path` with strict owner-only
+/// permissions from creation (`0600 | O_NOFOLLOW` on Unix; protected owner-only
+/// `SECURITY_DESCRIPTOR` on Windows), replacing any existing file at `path`.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        write_private_file_unix(path, bytes, true)
+    }
+    #[cfg(windows)]
+    {
+        win_acl::write_private_file_inner(path, bytes, true)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -162,6 +193,31 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .create(true)
             .truncate(true)
             .write(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Atomically create a brand-new owner-only file at `path` (`0600 | O_NOFOLLOW`
+/// on Unix; `CREATE_NEW` with protected owner-only `SECURITY_DESCRIPTOR` on
+/// Windows). Fails with `AlreadyExists` if `path` already exists.
+pub fn create_private_file_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        write_private_file_unix(path, bytes, false)
+    }
+    #[cfg(windows)]
+    {
+        win_acl::write_private_file_inner(path, bytes, false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
             .open(path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -436,8 +492,34 @@ mod win_acl {
         Ok(())
     }
 
-    pub(super) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-        if let Some(parent) = dir.parent()
+    /// Convert `path` into a NUL-terminated UTF-16 extended-length Win32 path
+    /// (`\\?\...` or `\\?\UNC\...`) so raw Win32 `CreateDirectoryW`/`CreateFileW`
+    /// calls work even when `%TEMP%` or a nested path exceeds `MAX_PATH`.
+    pub(super) fn to_win32_wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let abs = std::path::absolute(path)?;
+        let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        let has_device_prefix = raw.len() >= 4
+            && raw[0] == b'\\' as u16
+            && raw[1] == b'\\' as u16
+            && (raw[2] == b'?' as u16 || raw[2] == b'.' as u16)
+            && raw[3] == b'\\' as u16;
+        let mut out = Vec::with_capacity(raw.len() + 9);
+        if has_device_prefix {
+            out.extend_from_slice(&raw);
+        } else if raw.len() >= 2 && raw[0] == b'\\' as u16 && raw[1] == b'\\' as u16 {
+            out.extend(r"\\?\UNC\".encode_utf16());
+            out.extend_from_slice(&raw[2..]);
+        } else {
+            out.extend(r"\\?\".encode_utf16());
+            out.extend_from_slice(&raw);
+        }
+        out.push(0);
+        Ok(out)
+    }
+
+    pub(super) fn ensure_private_dir_inner(dir: &Path, allow_existing: bool) -> std::io::Result<()> {
+        if allow_existing
+            && let Some(parent) = dir.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
@@ -448,10 +530,17 @@ mod win_acl {
             lp_security_descriptor: sd,
             b_inherit_handle: 0,
         };
-        let pw: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let pw = match to_win32_wide_path(dir) {
+            Ok(w) => w,
+            Err(e) => {
+                unsafe { LocalFree(sd) };
+                return Err(e);
+            }
+        };
         let ok = unsafe { CreateDirectoryW(pw.as_ptr(), &sa) };
         let err = std::io::Error::last_os_error();
-        if ok == 0 && err.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
+        let created_here = ok != 0;
+        if !created_here && !(allow_existing && err.raw_os_error() == Some(ERROR_ALREADY_EXISTS)) {
             unsafe { LocalFree(sd) };
             return Err(err);
         }
@@ -485,20 +574,32 @@ mod win_acl {
         if h.is_null() || h == invalid {
             let e = std::io::Error::last_os_error();
             unsafe { LocalFree(sd) };
+            if created_here {
+                let _ = std::fs::remove_dir(dir);
+            }
             return Err(e);
         }
         let file = unsafe { std::fs::File::from_raw_handle(h) };
         let res = apply_owner_dacl_to_handle(h, sd);
         drop(file);
         unsafe { LocalFree(sd) };
+        if res.is_err() && created_here {
+            let _ = std::fs::remove_dir(dir);
+        }
         res
     }
 
-    pub(super) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+    pub(super) fn write_private_file_inner(
+        path: &Path,
+        bytes: &[u8],
+        replace_existing: bool,
+    ) -> std::io::Result<()> {
+        if replace_existing {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         let sd = alloc_owner_sd(false)?;
         let sa = SecurityAttributes {
@@ -506,7 +607,13 @@ mod win_acl {
             lp_security_descriptor: sd,
             b_inherit_handle: 0,
         };
-        let pw: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let pw = match to_win32_wide_path(path) {
+            Ok(w) => w,
+            Err(e) => {
+                unsafe { LocalFree(sd) };
+                return Err(e);
+            }
+        };
         let h = unsafe {
             CreateFileW(
                 pw.as_ptr(),
@@ -538,6 +645,71 @@ mod win_acl {
             return Err(e);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_file_sddl(path: &Path) -> std::io::Result<String> {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn GetNamedSecurityInfoW(
+                pObjectName: *const u16,
+                ObjectType: u32,
+                SecurityInfo: u32,
+                ppsidOwner: *mut *mut core::ffi::c_void,
+                ppsidGroup: *mut *mut core::ffi::c_void,
+                ppDacl: *mut *mut core::ffi::c_void,
+                ppSacl: *mut *mut core::ffi::c_void,
+                ppSecurityDescriptor: *mut *mut core::ffi::c_void,
+            ) -> u32;
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                SecurityDescriptor: *mut core::ffi::c_void,
+                RequestedStringSDRevision: u32,
+                SecurityInformation: u32,
+                StringSecurityDescriptor: *mut *mut u16,
+                StringSecurityDescriptorLen: *mut u32,
+            ) -> i32;
+        }
+        let pw = to_win32_wide_path(path)?;
+        let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                pw.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != 0 || sd.is_null() {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        let mut sddl_w: *mut u16 = core::ptr::null_mut();
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut sddl_w,
+                core::ptr::null_mut(),
+            )
+        };
+        unsafe { LocalFree(sd) };
+        if ok == 0 || sddl_w.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let out = unsafe {
+            let mut len = 0usize;
+            while *sddl_w.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(core::slice::from_raw_parts(sddl_w, len));
+            LocalFree(sddl_w.cast());
+            s
+        };
+        Ok(out)
     }
 }
 
@@ -789,6 +961,54 @@ mod tests {
         assert_eq!(
             std::fs::read(&created).expect("new child must be readable"),
             b"ok"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_exclusive_private_dir_and_file_strip_inherited_aces_and_reject_existing() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = current_process_user_sid_string().unwrap();
+
+        let dir = root.path().join("ephemeral-ssh-key");
+        create_private_dir_exclusive(&dir).expect("exclusive private dir must succeed");
+        let existing_dir_err = create_private_dir_exclusive(&dir).unwrap_err();
+        assert_eq!(existing_dir_err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let dir_sddl = win_acl::read_file_sddl(&dir).unwrap();
+        assert!(
+            dir_sddl.contains(&format!("D:P(A;OICI;FA;;;{sid})"))
+                || dir_sddl.contains(&format!("D:PAI(A;OICI;FA;;;{sid})")),
+            "dir must have protected single-ACE owner-only DACL, got: {dir_sddl}"
+        );
+        assert!(
+            !dir_sddl.contains(";ID;"),
+            "dir must strip inherited ACEs, got: {dir_sddl}"
+        );
+
+        let key_file = dir.join("id");
+        create_private_file_exclusive(&key_file, b"private-key-material")
+            .expect("exclusive private file must succeed");
+        let existing_file_err = create_private_file_exclusive(&key_file, b"again").unwrap_err();
+        assert_eq!(existing_file_err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let file_sddl = win_acl::read_file_sddl(&key_file).unwrap();
+        assert!(
+            file_sddl.contains(&format!("D:P(A;;FA;;;{sid})"))
+                || file_sddl.contains(&format!("D:PAI(A;;FA;;;{sid})")),
+            "key file must have protected single-ACE owner-only DACL, got: {file_sddl}"
+        );
+        assert!(
+            !file_sddl.contains(";ID;"),
+            "key file must strip inherited ACEs, got: {file_sddl}"
+        );
+        assert_eq!(std::fs::read(&key_file).unwrap(), b"private-key-material");
+
+        let wide = win_acl::to_win32_wide_path(&key_file).unwrap();
+        let wide_str = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert!(
+            wide_str.starts_with(r"\\?\"),
+            "expected extended-length verbatim path prefix, got: {wide_str}"
         );
     }
 }

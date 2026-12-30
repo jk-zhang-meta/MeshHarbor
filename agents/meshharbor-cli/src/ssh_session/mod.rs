@@ -710,9 +710,9 @@ pub fn parse_persistence_caps_honest(raw_json: Option<&str>) -> PersistenceCapab
         reason: format!("{axis} capability not reported by host/directory"),
     };
     PersistenceCapabilities::new(
-        unknown("network_drop"),
         unknown("daemon_restart"),
-        unknown("host_logout"),
+        unknown("package_upgrade"),
+        unknown("user_logout"),
     )
 }
 
@@ -1440,6 +1440,45 @@ pub async fn cmd_replay(
     run_interactive_replay(rec, start_ms, &theme, cjk_width)
 }
 
+fn build_missing_control_plane_check(
+    local_daemon_ok: bool,
+    local_daemon_enrolled: bool,
+    err: &anyhow::Error,
+) -> DoctorCheckItem {
+    if local_daemon_ok && local_daemon_enrolled {
+        DoctorCheckItem {
+            name: "Session Directory".into(),
+            status: DoctorStatus::Warn,
+            diagnosis: format!(
+                "Local daemon connected & enrolled; local P2P catalog active ({err})"
+            ),
+            remediation: Some(
+                "Sign in via MeshHarbor Desktop or set MESHHARBOR_API_TOKEN for centralized Control Plane directory & usage".into(),
+            ),
+        }
+    } else if local_daemon_ok {
+        DoctorCheckItem {
+            name: "Session Directory".into(),
+            status: DoctorStatus::Warn,
+            diagnosis: format!("Local daemon reachable but not enrolled ({err})"),
+            remediation: Some(
+                "Enroll this node (`mh setup`) or set MESHHARBOR_API_URL, MESHHARBOR_TENANT_ID, and MESHHARBOR_API_TOKEN".into(),
+            ),
+        }
+    } else {
+        DoctorCheckItem {
+            name: "Session Directory".into(),
+            status: DoctorStatus::Warn,
+            diagnosis: format!(
+                "Control Plane credentials unavailable ({err}) and local daemon unreachable"
+            ),
+            remediation: Some(
+                "Start/enroll meshharbord (`mh setup`) or set MESHHARBOR_API_URL, MESHHARBOR_TENANT_ID, and MESHHARBOR_API_TOKEN".into(),
+            ),
+        }
+    }
+}
+
 /// Actionable `mh ssh doctor [ref|dev]` checklist.
 pub async fn cmd_doctor_checklist(
     target: Option<&str>,
@@ -1449,9 +1488,20 @@ pub async fn cmd_doctor_checklist(
     let target_label = target.unwrap_or("local");
     let mut checks = Vec::new();
 
-    // 1. Local daemon reachability
-    match crate::localclient::node_status_raw().await {
+    // 1. Local daemon reachability & enrollment
+    let (local_daemon_ok, local_daemon_enrolled) = match crate::localclient::node_status_raw().await {
         Ok(status) => {
+            let enrolled = status
+                .tenant_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|t| !t.is_empty())
+                || status.orgs.iter().any(|o| {
+                    o.tenant_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|t| !t.is_empty())
+                });
             checks.push(DoctorCheckItem {
                 name: "Local daemon".into(),
                 status: DoctorStatus::Pass,
@@ -1461,6 +1511,7 @@ pub async fn cmd_doctor_checklist(
                 ),
                 remediation: None,
             });
+            (true, enrolled)
         }
         Err(err) => {
             checks.push(DoctorCheckItem {
@@ -1469,8 +1520,9 @@ pub async fn cmd_doctor_checklist(
                 diagnosis: format!("LocalAPI unreachable: {err}"),
                 remediation: Some("Start meshharbord or check `mh status`".into()),
             });
+            (false, false)
         }
-    }
+    };
 
     // 2. Local session catalog & legacy credential preservation
     match store::open_client_catalog() {
@@ -1531,13 +1583,12 @@ pub async fn cmd_doctor_checklist(
                 }
             }
         }
-        Err(_) => {
-            checks.push(DoctorCheckItem {
-                name: "Session Directory".into(),
-                status: DoctorStatus::Warn,
-                diagnosis: "Control Plane credentials not configured; local P2P catalog mode active".into(),
-                remediation: Some("mh enroll --server <url> --token <jwt>".into()),
-            });
+        Err(err) => {
+            checks.push(build_missing_control_plane_check(
+                local_daemon_ok,
+                local_daemon_enrolled,
+                &err,
+            ));
         }
     }
 
@@ -1615,21 +1666,30 @@ mod board_c_tests {
         };
 
         // Without authoritative detail: host_incarnation is "unknown" (NEVER session_id!)
-        // and all 3 configurable survival axes default to Unknown (NEVER fabricated Verified!).
+        // and all 3 configurable survival axes default to Unknown with aligned axis labels!
         let no_detail = build_inspect_view_from_detail(summary.clone(), None);
         assert_eq!(no_detail.host_incarnation, "unknown");
-        assert!(matches!(
-            no_detail.persistence.survives_daemon_restart,
-            SurvivalAxis::Unknown { .. }
-        ));
-        assert!(matches!(
-            no_detail.persistence.survives_package_upgrade,
-            SurvivalAxis::Unknown { .. }
-        ));
-        assert!(matches!(
-            no_detail.persistence.survives_user_logout,
-            SurvivalAxis::Unknown { .. }
-        ));
+        match &no_detail.persistence.survives_daemon_restart {
+            SurvivalAxis::Unknown { reason } => assert!(
+                reason.contains("daemon_restart"),
+                "expected daemon_restart label, got: {reason}"
+            ),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+        match &no_detail.persistence.survives_package_upgrade {
+            SurvivalAxis::Unknown { reason } => assert!(
+                reason.contains("package_upgrade"),
+                "expected package_upgrade label, got: {reason}"
+            ),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+        match &no_detail.persistence.survives_user_logout {
+            SurvivalAxis::Unknown { reason } => assert!(
+                reason.contains("user_logout"),
+                "expected user_logout label, got: {reason}"
+            ),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
 
         // With authoritative detail containing real host_incarnation and caps JSON:
         let caps = PersistenceCapabilities::new(
@@ -1662,6 +1722,33 @@ mod board_c_tests {
             with_detail.persistence.survives_package_upgrade,
             SurvivalAxis::No
         ));
+    }
+
+    #[test]
+    fn doctor_missing_cp_check_distinguishes_enrolled_unenrolled_and_unreachable() {
+        let err = anyhow::anyhow!("no signed-in user session");
+        let enrolled = build_missing_control_plane_check(true, true, &err);
+        assert!(enrolled.diagnosis.contains("Local daemon connected & enrolled"));
+        assert!(enrolled.diagnosis.contains("no signed-in user session"));
+        let fix = enrolled.remediation.as_deref().unwrap_or("");
+        assert!(!fix.contains("mh enroll"), "must not mislead with `mh enroll`: {fix}");
+        assert!(fix.contains("MeshHarbor Desktop"));
+        assert!(fix.contains("MESHHARBOR_API_TOKEN"));
+
+        let unenrolled_err = anyhow::anyhow!("active tenant_id unavailable");
+        let unenrolled = build_missing_control_plane_check(true, false, &unenrolled_err);
+        assert!(unenrolled.diagnosis.contains("not enrolled"));
+        assert!(unenrolled.diagnosis.contains("active tenant_id unavailable"));
+        let fix_unenrolled = unenrolled.remediation.as_deref().unwrap_or("");
+        assert!(fix_unenrolled.contains("mh setup"));
+        assert!(fix_unenrolled.contains("MESHHARBOR_TENANT_ID"));
+
+        let disconnected = build_missing_control_plane_check(false, false, &err);
+        assert!(disconnected.diagnosis.contains("local daemon unreachable"));
+        assert!(disconnected.diagnosis.contains("no signed-in user session"));
+        let fix_off = disconnected.remediation.as_deref().unwrap_or("");
+        assert!(fix_off.contains("mh setup"));
+        assert!(fix_off.contains("MESHHARBOR_API_URL"));
     }
 
     #[test]

@@ -1624,8 +1624,8 @@ pub async fn run_open_with_forwards(
     // Board C P1 #21: honor `--detach` by detaching immediately after the
     // durable remote session is created and saved locally.
     if params.detach {
-        let _ = send_wire_to_channel(&channel, &WireFrame::Detach).await;
         let _ = store::save(&stored);
+        detach_and_reconcile_catalog(&handle, &mut channel, &stored).await;
         forward_control.pause().await;
         for t in forward_tasks {
             t.abort();
@@ -1795,8 +1795,8 @@ pub(crate) async fn send_v2_mgmt_on_host(
 const MGMT_RPC_UNSUPPORTED_MSG: &str =
     "target does not support remote durable SSH session management";
 
-async fn send_v2_mgmt_on_handle(
-    handle: russh::client::Handle<PinnedHostKey>,
+async fn send_v2_mgmt_on_handle_ref(
+    handle: &russh::client::Handle<PinnedHostKey>,
     req: &MgmtRequestV2,
 ) -> Result<MgmtResponseV2> {
     let mut channel = handle
@@ -1808,26 +1808,90 @@ async fn send_v2_mgmt_on_handle(
         .await
         .context("requesting durable SSH session management subsystem")?;
     if !wait_subsystem_accepted(&mut channel).await {
-        let _ = handle
-            .disconnect(russh::Disconnect::ByApplication, "", "")
-            .await;
+        let _ = channel.close().await;
         bail!("{MGMT_RPC_UNSUPPORTED_MSG}");
     }
     let mut dec = FrameDecoder::new();
     match read_wire_from_channel(&mut channel, &mut dec, Duration::from_secs(5)).await? {
         Some(WireFrame::Hello(_)) => {}
-        other => bail!("expected Hello on durable session management channel, got {other:?}"),
+        other => {
+            let _ = channel.close().await;
+            bail!("expected Hello on durable session management channel, got {other:?}");
+        }
     }
     send_raw_json_to_channel(&channel, WIRE_V2_MGMT_REQ, req).await?;
     let resp = match read_raw_from_channel(&mut channel, &mut dec, Duration::from_secs(8)).await? {
         Some((WIRE_V2_MGMT_RESP, body)) => serde_json::from_slice::<MgmtResponseV2>(&body)
             .context("decoding durable session management response")?,
-        other => bail!("unexpected durable session management reply: {other:?}"),
+        other => {
+            let _ = channel.close().await;
+            bail!("unexpected durable session management reply: {other:?}");
+        }
     };
+    let _ = channel.close().await;
+    Ok(resp)
+}
+
+async fn send_v2_mgmt_on_handle(
+    handle: russh::client::Handle<PinnedHostKey>,
+    req: &MgmtRequestV2,
+) -> Result<MgmtResponseV2> {
+    let res = send_v2_mgmt_on_handle_ref(&handle, req).await;
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, "", "")
         .await;
-    Ok(resp)
+    res
+}
+
+/// Send `WireFrame::Detach` on the active controller stream, wait briefly for
+/// the host to complete `mark_detached` and close the channel, then reconcile
+/// the host's authoritative `Inspect` metadata monotonically into Client A's
+/// local catalog (never speculating client-side state).
+async fn detach_and_reconcile_catalog(
+    handle: &russh::client::Handle<PinnedHostKey>,
+    channel: &mut russh::Channel<russh::client::Msg>,
+    stored: &StoredSession,
+) {
+    if send_wire_to_channel(channel, &WireFrame::Detach).await.is_err() {
+        return;
+    }
+    if !stored.protocol_v2 {
+        return;
+    }
+    let close_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let mut closed = false;
+    while tokio::time::Instant::now() < close_deadline {
+        let rem = close_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, channel.wait()).await {
+            Ok(None) | Ok(Some(russh::ChannelMsg::Close)) => {
+                closed = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    if !closed {
+        return;
+    }
+    if let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_millis(1200),
+        send_v2_mgmt_on_handle_ref(
+            handle,
+            &MgmtRequestV2::Inspect {
+                session_id: stored.sid,
+            },
+        ),
+    )
+    .await
+        && resp.ok
+        && let Some(mut meta) = resp.session
+    {
+        if !stored.device.is_empty() {
+            meta.host_name = stored.device.clone();
+        }
+        store::reconcile_catalog_meta(meta);
+    }
 }
 
 /// Terminate a stored remote persistent session (`mh ssh <dev> --kill <id>`).
@@ -3580,8 +3644,9 @@ async fn run_interactive_loop(
                                             "meshharbor: terminated ephemeral SSH session.".into()
                                         });
                                     } else {
-                                        let _ = send_wire_to_channel(channel, &WireFrame::Detach).await;
                                         let _ = store::save(&stored);
+                                        detach_and_reconcile_catalog(handle, channel, &stored)
+                                            .await;
                                         post_exit_msg = Some(format_detach_hint(&stored, zh));
                                     }
                                     exit_code = 0;
@@ -3683,8 +3748,11 @@ async fn run_interactive_loop(
                                                     "meshharbor: terminated ephemeral SSH session.".into()
                                                 });
                                             } else {
-                                                let _ = send_wire_to_channel(channel, &WireFrame::Detach).await;
                                                 let _ = store::save(&stored);
+                                                detach_and_reconcile_catalog(
+                                                    handle, channel, &stored,
+                                                )
+                                                .await;
                                                 post_exit_msg = Some(format_detach_hint(&stored, zh));
                                             }
                                             exit_code = 0;
@@ -4133,7 +4201,13 @@ async fn run_interactive_loop(
                                 FilterAction::CtrlCDoubleDetach => {
                                     c2s_queue.drop_trailing_ctrl_c();
                                     pending_stdin_tail.clear();
-                                    if !ephemeral {
+                                    if is_watch {
+                                        post_exit_msg = Some(format!(
+                                            "meshharbor: stopped watching {}#{} (session untouched).",
+                                            stored.device,
+                                            stored.sid.short_hex()
+                                        ));
+                                    } else if !ephemeral {
                                         let _ = store::save(&stored);
                                         post_exit_msg = Some(format_detach_hint(&stored, zh));
                                     } else {
@@ -4148,7 +4222,13 @@ async fn run_interactive_loop(
                                     break;
                                 }
                                 FilterAction::Detach => {
-                                    if !ephemeral {
+                                    if is_watch {
+                                        post_exit_msg = Some(format!(
+                                            "meshharbor: stopped watching {}#{} (session untouched).",
+                                            stored.device,
+                                            stored.sid.short_hex()
+                                        ));
+                                    } else if !ephemeral {
                                         let _ = store::save(&stored);
                                         post_exit_msg = Some(format_detach_hint(&stored, zh));
                                     } else {
@@ -4202,7 +4282,13 @@ async fn run_interactive_loop(
                                     .await;
                                     match choice {
                                         PaletteChoice::Detach => {
-                                            if !ephemeral {
+                                            if is_watch {
+                                                post_exit_msg = Some(format!(
+                                                    "meshharbor: stopped watching {}#{} (session untouched).",
+                                                    stored.device,
+                                                    stored.sid.short_hex()
+                                                ));
+                                            } else if !ephemeral {
                                                 let _ = store::save(&stored);
                                                 post_exit_msg = Some(format_detach_hint(&stored, zh));
                                             } else {
