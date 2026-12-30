@@ -168,8 +168,14 @@ impl AttemptOutputAccumulator {
 
 fn is_management_grant_refusal(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
+    // `meshharbor_core::grants::denied()` intentionally returns an opaque
+    // `HTTP 403: forbidden` (in addition to descriptive grant refusal messages),
+    // while RBAC denials carry specific reasons like `Missing EXEC_DEVICE`.
     msg.contains("http 403")
-        && (msg.contains("management grant") || msg.contains("approved device"))
+        && (msg.contains("management grant")
+            || msg.contains("approved device")
+            || msg.trim_end().ends_with("): forbidden")
+            || msg.contains(": forbidden\n"))
 }
 
 /// POST a Fleet Exec job or rerun request to the Control Plane, automatically
@@ -1359,9 +1365,12 @@ mod tests {
     }
 
     #[test]
-    fn management_grant_refusal_classifier_only_matches_http_403_grant_denial() {
+    fn management_grant_refusal_classifier_matches_grant_and_opaque_forbidden_403() {
         assert!(is_management_grant_refusal(&anyhow::anyhow!(
             "POST /api/tenant/t/exec/jobs failed (HTTP 403): This action needs a management grant from an approved device or paired browser"
+        )));
+        assert!(is_management_grant_refusal(&anyhow::anyhow!(
+            "POST /api/tenant/t/exec/jobs failed (HTTP 403): forbidden"
         )));
         assert!(!is_management_grant_refusal(&anyhow::anyhow!(
             "POST /api/tenant/t/exec/jobs failed (HTTP 403): Missing EXEC_DEVICE permission"
