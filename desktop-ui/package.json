@@ -1,7 +1,7 @@
 {
   "name": "meshharbor-desktop-ui",
   "private": true,
-  "version": "9.0.0",
+  "version": "9.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite --port 5175 --strictPort",
