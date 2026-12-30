@@ -56,7 +56,7 @@ use tracing_subscriber::registry::LookupSpan;
 // MUST stay in sync with the db-side types; the integration test
 // `crates/tests/src/agent_log.rs` locks both.
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum LogLevel {
     Trace,
@@ -187,9 +187,19 @@ pub const SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 3;
 /// Window for upload-layer deduplication of repetitive `INFO` lines.
 pub const DEDUP_WINDOW_SECS: u64 = 60;
 
-/// Maximum distinct `(target, normalized_msg_prefix)` keys tracked by the
-/// upload-layer `INFO` deduplicator.
+/// Maximum distinct `(target, normalized_msg_prefix)` keys tracked by each
+/// upload-layer deduplicator table (`INFO` and `WARN`/`ERROR` tracked separately).
 pub const DEDUP_MAX_KEYS: usize = 256;
+
+/// Initial per-key burst allowance for `WARN` / `ERROR` lines within each
+/// [`DEDUP_WINDOW_SECS`] window before repeats are deduplicated into a
+/// `suppressed_repeats` summary. Preserves low-volume diagnostics while
+/// stopping high-frequency `WARN`/`ERROR` upload storms.
+pub const WARN_ERROR_DEDUP_BURST: u32 = 5;
+
+/// Per-window global upload ceiling for `WARN` / `ERROR` lines across all keys,
+/// bounding variable-message storms that rotate distinct keys rapidly.
+pub const WARN_ERROR_WINDOW_BUDGET: u32 = 200;
 
 /// Initial retry delay on transient upload failure. Doubles on each
 /// failure up to [`MAX_RETRY_BACKOFF_SECS`] (with jitter), resets on success.
@@ -584,48 +594,52 @@ fn normalized_msg_prefix(msg: &str) -> String {
 #[derive(Debug)]
 struct DedupEntry {
     window_start: Instant,
+    emitted_in_window: u32,
     suppressed: u64,
     last_suppressed: Option<LogLine>,
 }
 
-/// Upload-layer deduplicator/sampler for repetitive `INFO` lines.
-///
-/// - Never suppresses `WARN`, `ERROR`, `DEBUG`, or `TRACE` lines.
-/// - Emits the 1st occurrence of each `(target, normalized_msg_prefix)` key
-///   immediately.
-/// - Suppresses identical `INFO` repeats within `window` (60 s in production)
-///   while counting `suppressed`.
-/// - On the next window (either when a new occurrence arrives or when the
-///   window expires), emits a line carrying `fields.suppressed_repeats`.
-/// - Strictly bounds tracked keys to `max_keys` (256 in production).
-struct InfoDeduper {
+type DedupKey = (LogLevel, String, String);
+
+struct KeyDeduper {
     window: Duration,
     max_keys: usize,
-    entries: HashMap<(String, String), DedupEntry>,
+    burst_limit: u32,
+    entries: HashMap<DedupKey, DedupEntry>,
 }
 
-impl InfoDeduper {
-    fn new(window: Duration, max_keys: usize) -> Self {
+impl KeyDeduper {
+    fn new(window: Duration, max_keys: usize, burst_limit: u32) -> Self {
         Self {
             window,
             max_keys: max_keys.max(1),
+            burst_limit: burst_limit.max(1),
             entries: HashMap::new(),
         }
     }
 
-    fn ingest(&mut self, mut line: LogLine, now: Instant) -> Vec<LogLine> {
-        // Always bound every line BEFORE InfoDeduper retains `last_suppressed`
-        // or emits it downstream, even when lines enter outside LogUploadLayer.
-        sanitize_line(&mut line);
-
-        // Never suppress WARN / ERROR (nor DEBUG / TRACE when explicitly enabled).
-        if line.level != LogLevel::Info {
-            return vec![line];
+    /// Returns `true` if `line` matches an active entry that is already over
+    /// its per-key burst ceiling inside the current window, absorbing it into
+    /// `entry.suppressed` without touching global budgets or evicting keys.
+    fn try_suppress_existing(&mut self, key: &DedupKey, line: LogLine, now: Instant) -> Result<(), LogLine> {
+        if let Some(entry) = self.entries.get_mut(key)
+            && now.saturating_duration_since(entry.window_start) < self.window
+            && entry.emitted_in_window >= self.burst_limit
+        {
+            entry.suppressed = entry.suppressed.saturating_add(1);
+            entry.last_suppressed = Some(line);
+            return Ok(());
         }
+        Err(line)
+    }
 
-        let key = (line.target.clone(), normalized_msg_prefix(&line.msg));
+    fn ingest(&mut self, key: DedupKey, mut line: LogLine, now: Instant) -> Vec<LogLine> {
         if let Some(entry) = self.entries.get_mut(&key) {
             if now.saturating_duration_since(entry.window_start) < self.window {
+                if entry.emitted_in_window < self.burst_limit {
+                    entry.emitted_in_window = entry.emitted_in_window.saturating_add(1);
+                    return vec![line];
+                }
                 entry.suppressed = entry.suppressed.saturating_add(1);
                 entry.last_suppressed = Some(line);
                 return Vec::new();
@@ -634,6 +648,7 @@ impl InfoDeduper {
             // prior window on this fresh occurrence.
             let prev = entry.suppressed;
             entry.window_start = now;
+            entry.emitted_in_window = 1;
             entry.suppressed = 0;
             entry.last_suppressed = None;
             if prev > 0 {
@@ -675,6 +690,7 @@ impl InfoDeduper {
             key,
             DedupEntry {
                 window_start: now,
+                emitted_in_window: 1,
                 suppressed: 0,
                 last_suppressed: None,
             },
@@ -683,10 +699,8 @@ impl InfoDeduper {
         emitted
     }
 
-    /// Remove all entries whose window has elapsed by `now`, emitting a summary
-    /// line carrying `suppressed_repeats` for any key that suppressed repeats.
     fn drain_expired(&mut self, now: Instant) -> Vec<LogLine> {
-        let expired_keys: Vec<(String, String)> = self
+        let expired_keys: Vec<DedupKey> = self
             .entries
             .iter()
             .filter(|(_, e)| now.saturating_duration_since(e.window_start) >= self.window)
@@ -709,7 +723,6 @@ impl InfoDeduper {
         out
     }
 
-    /// Flush all pending suppressed summaries on shutdown so counts are not lost.
     fn drain_all_suppressed(&mut self) -> Vec<LogLine> {
         let mut out = Vec::new();
         for (_, mut e) in self.entries.drain() {
@@ -727,15 +740,195 @@ impl InfoDeduper {
         out
     }
 
-    /// Earliest window expiry among entries that actually suppressed repeats.
-    /// Returns `None` when nothing is suppressed so idle daemons do not wake
-    /// on spurious timers.
     fn next_suppressed_expiry(&self) -> Option<Instant> {
         self.entries
             .values()
             .filter(|e| e.suppressed > 0)
             .map(|e| e.window_start + self.window)
             .min()
+    }
+}
+
+/// Upload-layer deduplicator/sampler for repetitive `INFO`, `WARN`, and `ERROR` lines.
+///
+/// - `INFO`: emits the 1st occurrence per `(target, normalized_msg_prefix)` immediately
+///   and suppresses repeats within `window` (60 s in production).
+/// - `WARN` / `ERROR`: tracked in an isolated table (immune to `INFO` key churn),
+///   allows an initial burst of [`WARN_ERROR_DEDUP_BURST`] (5) per key per window,
+///   and enforces a per-window global ceiling of [`WARN_ERROR_WINDOW_BUDGET`] (200)
+///   lines across all keys so neither single-message nor variable-message storms
+///   can saturate control-plane log ingestion.
+/// - `DEBUG` / `TRACE` (only present when explicitly enabled) pass through untouched.
+/// - Suppressed lines are reported via `fields.suppressed_repeats` on next window,
+///   window expiry, or shutdown drain.
+struct InfoDeduper {
+    window: Duration,
+    info: KeyDeduper,
+    warn_error: KeyDeduper,
+    warn_error_budget_start: Option<Instant>,
+    warn_error_budget_emitted: u32,
+    warn_error_budget_suppressed: u64,
+    warn_error_budget_last: Option<LogLine>,
+}
+
+impl InfoDeduper {
+    fn new(window: Duration, max_keys: usize) -> Self {
+        Self {
+            window,
+            info: KeyDeduper::new(window, max_keys, 1),
+            warn_error: KeyDeduper::new(window, max_keys, WARN_ERROR_DEDUP_BURST),
+            warn_error_budget_start: None,
+            warn_error_budget_emitted: 0,
+            warn_error_budget_suppressed: 0,
+            warn_error_budget_last: None,
+        }
+    }
+
+    fn flush_warn_error_budget(&mut self) -> Option<LogLine> {
+        let count = self.warn_error_budget_suppressed;
+        self.warn_error_budget_suppressed = 0;
+        let mut summary = self.warn_error_budget_last.take()?;
+        if count == 0 {
+            return None;
+        }
+        summary.fields.insert(
+            "suppressed_repeats".to_string(),
+            Value::from(count.min(i64::MAX as u64) as i64),
+        );
+        sanitize_line(&mut summary);
+        Some(summary)
+    }
+
+    fn roll_warn_error_budget_if_expired(&mut self, now: Instant, out: &mut Vec<LogLine>) {
+        if let Some(start) = self.warn_error_budget_start
+            && now.saturating_duration_since(start) >= self.window
+        {
+            if let Some(summary) = self.flush_warn_error_budget() {
+                out.push(summary);
+            }
+            self.warn_error_budget_start = None;
+            self.warn_error_budget_emitted = 0;
+        }
+    }
+
+    fn emit_or_budget_warn_error(
+        &mut self,
+        candidate: LogLine,
+        is_synthetic_summary: bool,
+        now: Instant,
+        out: &mut Vec<LogLine>,
+    ) {
+        if self.warn_error_budget_start.is_none() {
+            self.warn_error_budget_start = Some(now);
+        }
+        if self.warn_error_budget_emitted < WARN_ERROR_WINDOW_BUDGET {
+            self.warn_error_budget_emitted = self.warn_error_budget_emitted.saturating_add(1);
+            out.push(candidate);
+        } else {
+            let carried = candidate
+                .fields
+                .get("suppressed_repeats")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            // Synthetic summaries already include their representative event inside
+            // `suppressed_repeats`; fresh lines carrying prior rollover repeats add +1.
+            let add = if is_synthetic_summary && carried > 0 {
+                carried
+            } else {
+                carried.saturating_add(1)
+            };
+            self.warn_error_budget_suppressed =
+                self.warn_error_budget_suppressed.saturating_add(add);
+            self.warn_error_budget_last = Some(candidate);
+        }
+    }
+
+    fn ingest(&mut self, mut line: LogLine, now: Instant) -> Vec<LogLine> {
+        // Always bound every line BEFORE InfoDeduper retains `last_suppressed`
+        // or emits it downstream, even when lines enter outside LogUploadLayer.
+        sanitize_line(&mut line);
+
+        match line.level {
+            LogLevel::Info => {
+                let key = (line.level, line.target.clone(), normalized_msg_prefix(&line.msg));
+                self.info.ingest(key, line, now)
+            }
+            LogLevel::Warn | LogLevel::Error => {
+                let key = (line.level, line.target.clone(), normalized_msg_prefix(&line.msg));
+                let mut out = Vec::new();
+                self.roll_warn_error_budget_if_expired(now, &mut out);
+                if self.warn_error_budget_start.is_none() {
+                    self.warn_error_budget_start = Some(now);
+                }
+
+                // Always let an already-saturated per-key entry absorb repeats first
+                // so single-key storms stay tracked per-key and never disturb global budget.
+                let line = match self.warn_error.try_suppress_existing(&key, line, now) {
+                    Ok(()) => return out,
+                    Err(l) => l,
+                };
+
+                if self.warn_error_budget_emitted >= WARN_ERROR_WINDOW_BUDGET {
+                    self.warn_error_budget_suppressed =
+                        self.warn_error_budget_suppressed.saturating_add(1);
+                    self.warn_error_budget_last = Some(line);
+                    return out;
+                }
+
+                let produced = self.warn_error.ingest(key, line, now);
+                let produced_len = produced.len();
+                for (idx, candidate) in produced.into_iter().enumerate() {
+                    // Any entries emitted before the final element come from expiry/eviction
+                    // reclamation and are synthetic summaries; the final element is the fresh line.
+                    let is_synthetic_summary = idx + 1 < produced_len;
+                    self.emit_or_budget_warn_error(candidate, is_synthetic_summary, now, &mut out);
+                }
+                out
+            }
+            LogLevel::Debug | LogLevel::Trace => vec![line],
+        }
+    }
+
+    /// Remove all entries whose window has elapsed by `now`, emitting a summary
+    /// line carrying `suppressed_repeats` for any key or budget that suppressed repeats.
+    fn drain_expired(&mut self, now: Instant) -> Vec<LogLine> {
+        let mut out = self.info.drain_expired(now);
+        self.roll_warn_error_budget_if_expired(now, &mut out);
+        for summary in self.warn_error.drain_expired(now) {
+            self.emit_or_budget_warn_error(summary, true, now, &mut out);
+        }
+        out
+    }
+
+    /// Flush all pending suppressed summaries on shutdown so counts are not lost.
+    fn drain_all_suppressed(&mut self) -> Vec<LogLine> {
+        let mut out = self.info.drain_all_suppressed();
+        out.extend(self.warn_error.drain_all_suppressed());
+        self.warn_error_budget_start = None;
+        self.warn_error_budget_emitted = 0;
+        if let Some(summary) = self.flush_warn_error_budget() {
+            out.push(summary);
+        }
+        out
+    }
+
+    /// Earliest window expiry among entries that actually suppressed repeats.
+    /// Returns `None` when nothing is suppressed so idle daemons do not wake
+    /// on spurious timers.
+    fn next_suppressed_expiry(&self) -> Option<Instant> {
+        let budget_exp = if self.warn_error_budget_suppressed > 0 {
+            self.warn_error_budget_start.map(|s| s + self.window)
+        } else {
+            None
+        };
+        [
+            self.info.next_suppressed_expiry(),
+            self.warn_error.next_suppressed_expiry(),
+            budget_exp,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 
@@ -2025,7 +2218,8 @@ mod tests {
                 mk_line(LogLevel::Info, "cap", &format!("unique key {i}")),
                 t0 + Duration::from_secs(62),
             );
-            assert!(deduper.entries.len() <= 4);
+            assert!(deduper.info.entries.len() <= 4);
+            assert!(deduper.warn_error.entries.len() <= 4);
         }
     }
 
@@ -2310,6 +2504,146 @@ mod tests {
         assert!(
             estimated >= actual,
             "estimate_line_json_bytes ({estimated}) underestimated actual JSON ({actual})"
+        );
+    }
+
+    #[test]
+    fn deduper_caps_repeated_warn_error_bursts_and_global_storm_budget() {
+        let mut deduper = InfoDeduper::new(Duration::from_secs(60), 16);
+        let t0 = Instant::now();
+
+        // 1. Single-key 500x WARN storm: only initial burst (5) emitted immediately, 495 suppressed.
+        let mut warn_emitted = 0usize;
+        for i in 0..500u64 {
+            let out = deduper.ingest(
+                mk_line(
+                    LogLevel::Warn,
+                    "fabric_client",
+                    "fabric_client: failed to register L4 route during reconcile; continuing",
+                ),
+                t0 + Duration::from_millis(i * 2),
+            );
+            warn_emitted += out.len();
+        }
+        assert_eq!(
+            warn_emitted, 5,
+            "500x identical WARN storm must emit only burst allowance (5), got {warn_emitted}"
+        );
+
+        // 2. Heavy INFO churn (>max_keys distinct INFO keys) MUST NOT evict the storming WARN key.
+        for i in 0..64 {
+            let _ = deduper.ingest(
+                mk_line(LogLevel::Info, "noisy_info", &format!("info churn key #{i}")),
+                t0 + Duration::from_secs(2),
+            );
+        }
+        for _ in 0..20 {
+            let out = deduper.ingest(
+                mk_line(
+                    LogLevel::Warn,
+                    "fabric_client",
+                    "fabric_client: failed to register L4 route during reconcile; continuing",
+                ),
+                t0 + Duration::from_secs(3),
+            );
+            assert!(
+                out.is_empty(),
+                "INFO key churn must not reset active WARN dedup suppression"
+            );
+        }
+
+        // 3. Same burst cap applies to ERROR storms independently from WARN on the same target/msg.
+        let mut err_emitted = 0usize;
+        for i in 0..100u64 {
+            let out = deduper.ingest(
+                mk_line(
+                    LogLevel::Error,
+                    "fabric_client",
+                    "fabric_client: failed to register L4 route during reconcile; continuing",
+                ),
+                t0 + Duration::from_secs(4) + Duration::from_millis(i),
+            );
+            err_emitted += out.len();
+        }
+        assert_eq!(err_emitted, 5, "100x ERROR storm must emit only burst allowance (5)");
+
+        // 4. Window expiry reports exact suppressed_repeats for both WARN (495+20=515) and ERROR (95).
+        let expired = deduper.drain_expired(t0 + Duration::from_secs(65));
+        let warn_summary = expired
+            .iter()
+            .find(|l| l.level == LogLevel::Warn && l.target == "fabric_client")
+            .expect("expected WARN suppressed_repeats summary on window expiry");
+        assert_eq!(
+            warn_summary
+                .fields
+                .get("suppressed_repeats")
+                .and_then(Value::as_i64),
+            Some(515)
+        );
+        let err_summary = expired
+            .iter()
+            .find(|l| l.level == LogLevel::Error && l.target == "fabric_client")
+            .expect("expected ERROR suppressed_repeats summary on window expiry");
+        assert_eq!(
+            err_summary
+                .fields
+                .get("suppressed_repeats")
+                .and_then(Value::as_i64),
+            Some(95)
+        );
+
+        // 5. Variable-message WARN storm in a fresh window (300 distinct messages) must be
+        //    bounded by the global per-window WARN/ERROR safety budget (200) + 1 summary on expiry.
+        //    (Note: the 2 drained summaries at t0+65s charged that window's budget, so start t1
+        //    after t0+65s+60s = t0+125s for an empty budget window.)
+        let t1 = t0 + Duration::from_secs(130);
+        let mut distinct_emitted = 0usize;
+        for i in 0..300 {
+            let out = deduper.ingest(
+                mk_line(LogLevel::Warn, "storm", &format!("unique warning message #{i}")),
+                t1 + Duration::from_millis(i as u64),
+            );
+            distinct_emitted += out.len();
+        }
+        assert_eq!(
+            distinct_emitted, 200,
+            "variable-message WARN storm must be bounded to 200/window, got {distinct_emitted}"
+        );
+        let budget_summaries = deduper.drain_expired(t1 + Duration::from_secs(61));
+        assert!(
+            budget_summaries.iter().any(|l| {
+                l.level == LogLevel::Warn
+                    && l.fields.get("suppressed_repeats").and_then(Value::as_i64) == Some(100)
+            }),
+            "expected global WARN/ERROR budget summary carrying suppressed_repeats=100; got {budget_summaries:?}"
+        );
+
+        // 6. Codex P2 #1 regression: expired per-key summaries charge the new window's global
+        //    budget so 40 rollover summaries + 200 fresh WARNs cannot exceed 200 total lines.
+        let t2 = t1 + Duration::from_secs(130);
+        let mut deduper2 = InfoDeduper::new(Duration::from_secs(60), 64);
+        let mut w1_emitted = 0usize;
+        for k in 0..40 {
+            for _ in 0..6 {
+                w1_emitted += deduper2
+                    .ingest(mk_line(LogLevel::Warn, "p2", &format!("key-{k}")), t2)
+                    .len();
+            }
+        }
+        assert_eq!(w1_emitted, 200);
+        let t3 = t2 + Duration::from_secs(61);
+        let mut w2_emitted = deduper2.drain_expired(t3).len();
+        for k in 0..200 {
+            w2_emitted += deduper2
+                .ingest(
+                    mk_line(LogLevel::Warn, "p2", &format!("fresh-{k}")),
+                    t3 + Duration::from_secs(1),
+                )
+                .len();
+        }
+        assert_eq!(
+            w2_emitted, 200,
+            "expired summaries + fresh WARNs in the same window must never exceed 200"
         );
     }
 }

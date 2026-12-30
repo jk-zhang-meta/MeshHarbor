@@ -2522,7 +2522,9 @@ mod unix_impl {
         fn remove_live_route(&self, route_id: &str) {
             let avail_gen = {
                 let mut table = self.live_routes.write().unwrap_or_else(|e| e.into_inner());
-                table.remove(route_id);
+                if table.remove(route_id).is_none() {
+                    return;
+                }
                 table.availability_gen
             };
             let _ = self.route_event_tx.send(avail_gen);
@@ -10071,6 +10073,211 @@ mod tests {
             assert_eq!(
                 captured_delete_path.lock().unwrap().as_deref(),
                 Some("/v1/fabric/endpoints/cell-gz-fra")
+            );
+
+            client.shutdown().await;
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn remove_live_route_noop_during_scrub_does_not_wake_route_event_watchers() {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctrl_sock = tmp.path().join("fabricd-noop-remove.sock");
+            let listener = UnixListener::bind(&ctrl_sock).unwrap();
+
+            // Populate 46 persistent/foreign routes mimicking po0-hk's fabricd table.
+            let foreign_routes: Vec<ListedFabricRoute> = (0..46)
+                .map(|i| ListedFabricRoute {
+                    route_id: format!("persistent-vpn-{i}"),
+                    business_id: "xboard-vpn".into(),
+                    protocol: L4Protocol::Tcp,
+                    target_node_id: "hyonix-hk".into(),
+                    target_addr: format!("103.131.130.148:{}", 21000 + i),
+                    local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 31000 + i as u16))),
+                    kernel_fastpath: true,
+                    persistent: true,
+                })
+                .collect();
+            let live_managed: Arc<tokio::sync::Mutex<HashMap<String, RegisterRouteRequest>>> =
+                Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            let srv_managed = Arc::clone(&live_managed);
+            let srv_foreign = foreign_routes.clone();
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut chunk = [0u8; 2048];
+                    let end = loop {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                        let Ok(n) = stream.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    };
+                    let head = std::str::from_utf8(&buf[..end]).unwrap();
+                    let first_line = head.lines().next().unwrap_or("");
+                    let content_len: usize = head
+                        .lines()
+                        .skip(1)
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    let mut body = buf[end + 4..].to_vec();
+                    if body.len() < content_len {
+                        let start = body.len();
+                        body.resize(content_len, 0);
+                        if stream.read_exact(&mut body[start..]).await.is_err() {
+                            return;
+                        }
+                    } else {
+                        body.truncate(content_len);
+                    }
+
+                    let (status, resp_body) = if first_line.starts_with("GET /v1/health ") {
+                        (
+                            "200 OK",
+                            serde_json::to_string(&HealthResponse {
+                                status: "ok".into(),
+                                node_id: "po0-hk".into(),
+                                version: "0.4.0".into(),
+                                protocol: PROTOCOL_VERSION.into(),
+                                kernel_fastpath: true,
+                                dataplane_name: "linux-udp-batch".into(),
+                                capabilities: Default::default(),
+                                active_businesses: 1,
+                                active_routes: srv_foreign.len(),
+                            })
+                            .unwrap(),
+                        )
+                    } else if first_line.starts_with("POST /v1/businesses/register ") {
+                        (
+                            "200 OK",
+                            serde_json::to_string(&RegisterBusinessResponse {
+                                lease_id: "lease-noop-1".into(),
+                                ttl_secs: 60,
+                            })
+                            .unwrap(),
+                        )
+                    } else if first_line.starts_with("GET /v1/routes ") {
+                        let mut routes = srv_foreign.clone();
+                        for (id, req) in srv_managed.lock().await.iter() {
+                            routes.push(ListedFabricRoute {
+                                route_id: id.clone(),
+                                business_id: req.business_id.clone(),
+                                protocol: req.protocol,
+                                target_node_id: req.target_node_id.clone(),
+                                target_addr: req.target_addr.clone(),
+                                local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 44123))),
+                                kernel_fastpath: true,
+                                persistent: false,
+                            });
+                        }
+                        (
+                            "200 OK",
+                            serde_json::to_string(&ListRoutesResponse { routes }).unwrap(),
+                        )
+                    } else if first_line.starts_with("POST /v1/routes/register ") {
+                        let req: RegisterRouteRequest = serde_json::from_slice(&body).unwrap();
+                        srv_managed
+                            .lock()
+                            .await
+                            .insert(req.route_id.clone(), req.clone());
+                        (
+                            "200 OK",
+                            serde_json::to_string(&RegisterRouteResponse {
+                                route_id: req.route_id,
+                                local_listen_addr: SocketAddr::from(([127, 0, 0, 1], 44123)),
+                                next_hop_addr: req.target_addr,
+                                effective_chain: vec!["po0-hk".into(), req.target_node_id],
+                                kernel_fastpath: true,
+                                direction: req.link_direction,
+                                scope: req.network_scope,
+                            })
+                            .unwrap(),
+                        )
+                    } else if first_line.starts_with("DELETE /v1/routes/") {
+                        let id = first_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap()
+                            .trim_start_matches("/v1/routes/")
+                            .to_owned();
+                        srv_managed.lock().await.remove(&id);
+                        (
+                            "200 OK",
+                            serde_json::to_string(&UnregisterRouteResponse {
+                                route_id: id,
+                                removed: true,
+                            })
+                            .unwrap(),
+                        )
+                    } else {
+                        ("200 OK", "{}".into())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let mut cfg = FabricClientConfig::for_socket(&ctrl_sock);
+            cfg.business_id = "meshharbor-relay".into();
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .expect("connect to mock fabricd");
+            client.ensure_registered().await.unwrap();
+
+            let mut rx = client.subscribe_route_events().expect("watch receiver");
+            let _ = *rx.borrow_and_update();
+
+            // Reconciling with 46 protected foreign routes and 0 local changes MUST NOT
+            // trigger spurious route_event_tx notifications (otherwise relay supervisor
+            // spins at ~510 Hz bypassing backoff sleep).
+            let report = client
+                .reconcile_managed_routes(&["mh-bb-", "mh-derp-"], Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(report.failed, 0);
+            assert!(
+                !rx.has_changed().unwrap(),
+                "no-op remove_live_route during scrub_protected_local_state must not wake watchers"
+            );
+
+            // Positive control: registering then genuinely removing a live route MUST notify,
+            // while removing an already-absent route a second time MUST NOT notify.
+            let managed_req = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-testroute01",
+                "hyonix-hk",
+                "103.131.130.148:3478",
+            );
+            client
+                .reconcile_managed_routes(&["mh-bb-", "mh-derp-"], vec![managed_req])
+                .await
+                .unwrap();
+            assert!(rx.has_changed().unwrap(), "registering a live route must notify");
+            let _ = *rx.borrow_and_update();
+
+            client
+                .reconcile_managed_routes(&["mh-bb-", "mh-derp-"], Vec::new())
+                .await
+                .unwrap();
+            assert!(rx.has_changed().unwrap(), "removing an existing live route must notify");
+            let _ = *rx.borrow_and_update();
+
+            client
+                .reconcile_managed_routes(&["mh-bb-", "mh-derp-"], Vec::new())
+                .await
+                .unwrap();
+            assert!(
+                !rx.has_changed().unwrap(),
+                "steady-state reconcile after removal must not notify"
             );
 
             client.shutdown().await;

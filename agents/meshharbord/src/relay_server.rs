@@ -1536,6 +1536,16 @@ async fn build_relay_fabric_desired(
         let Some(derp_addr) = resolve_single_derp_addr(upstream).await else {
             continue;
         };
+        if !manual_operator_override
+            && carrier_policy.is_some_and(|cp| cp.blocks_direct(derp_addr.ip()))
+        {
+            tracing::debug!(
+                target = %derp_addr,
+                upstream = %upstream,
+                "org-relay: skipping mh-derp route blocked by carrier routing policy"
+            );
+            continue;
+        }
         let route_id = relay_derp_route_id(upstream);
         if !seen_derp_ids.insert(route_id.clone()) {
             continue;
@@ -1566,6 +1576,10 @@ async fn build_relay_fabric_desired(
         req.bind_local = None;
         req.source_allowlist = vec!["127.0.0.1/32".to_owned()];
         req.dataplane_mode = RouteDataplaneMode::Splice;
+        if manual_operator_override && carrier_policy.is_some() {
+            req.operator_override = true;
+            req.routing_mode = RoutingMode::ManualOverride;
+        }
         desired.push(req);
     }
 
@@ -4979,6 +4993,8 @@ machine_name = "box"
         routing_table_resp: Arc<tokio::sync::Mutex<Option<(u16, serde_json::Value)>>>,
         registered_routes: Arc<tokio::sync::Mutex<HashMap<String, RegisterRouteRequest>>>,
         deleted_routes: Arc<tokio::sync::Mutex<Vec<String>>>,
+        foreign_routes: Arc<tokio::sync::Mutex<Vec<fabric_client::ListedFabricRoute>>>,
+        list_routes_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[cfg(target_os = "linux")]
@@ -5010,12 +5026,17 @@ machine_name = "box"
                 Arc::new(tokio::sync::Mutex::new(HashMap::new()));
             let deleted_routes: Arc<tokio::sync::Mutex<Vec<String>>> =
                 Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let foreign_routes: Arc<tokio::sync::Mutex<Vec<fabric_client::ListedFabricRoute>>> =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let list_routes_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let next_port = Arc::new(AtomicU16::new(43000));
 
             let srv_node = node_id.to_owned();
             let srv_rt = Arc::clone(&routing_table_resp);
             let srv_reqs = Arc::clone(&registered_routes);
             let srv_del = Arc::clone(&deleted_routes);
+            let srv_foreign = Arc::clone(&foreign_routes);
+            let srv_list_calls = Arc::clone(&list_routes_calls);
             let srv_port = Arc::clone(&next_port);
             let task = tokio::spawn(async move {
                 loop {
@@ -5032,6 +5053,8 @@ machine_name = "box"
                             let srv_rt = Arc::clone(&srv_rt);
                             let srv_reqs = Arc::clone(&srv_reqs);
                             let srv_del = Arc::clone(&srv_del);
+                            let srv_foreign = Arc::clone(&srv_foreign);
+                            let srv_list_calls = Arc::clone(&srv_list_calls);
                             let srv_port = Arc::clone(&srv_port);
                             tokio::spawn(async move {
                                 let mut buf = Vec::with_capacity(1024);
@@ -5096,6 +5119,32 @@ machine_name = "box"
                                                 .unwrap(),
                                             )
                                         }
+                                    }
+                                    ("GET", "/v1/routes") => {
+                                        srv_list_calls.fetch_add(1, Ordering::SeqCst);
+                                        let mut routes = srv_foreign.lock().await.clone();
+                                        for (id, req) in srv_reqs.lock().await.iter() {
+                                            routes.push(fabric_client::ListedFabricRoute {
+                                                route_id: id.clone(),
+                                                business_id: req.business_id.clone(),
+                                                protocol: req.protocol,
+                                                target_node_id: req.target_node_id.clone(),
+                                                target_addr: req.target_addr.clone(),
+                                                local_listen_addr: Some(SocketAddr::from((
+                                                    [127, 0, 0, 1],
+                                                    43999,
+                                                ))),
+                                                kernel_fastpath: true,
+                                                persistent: false,
+                                            });
+                                        }
+                                        (
+                                            200,
+                                            serde_json::to_vec(&serde_json::json!({
+                                                "routes": routes
+                                            }))
+                                            .unwrap(),
+                                        )
                                     }
                                     ("POST", "/v1/businesses/register") => (
                                         200,
@@ -5178,6 +5227,8 @@ machine_name = "box"
                 routing_table_resp,
                 registered_routes,
                 deleted_routes,
+                foreign_routes,
+                list_routes_calls,
             }
         }
 
@@ -5696,6 +5747,135 @@ machine_name = "box"
             running.bridges.lock().unwrap().is_empty(),
             "no_transit isvoro-hk must not dial cross-ocean non-neighbor relays directly"
         );
+
+        stop_controller(ctrl).await;
+        mock.stop().await;
+    }
+
+    /// Regression for 510 Hz relay storm:
+    /// 1. `build_relay_fabric_desired` MUST skip `mh-derp-*` routes whose resolved IP
+    ///    is blocked by `carrier_policy` (`Forbidden` or `NonNeighborCarrier` in `Enforce`),
+    ///    while preserving authorized-neighbor and custom-external DERP upstreams and
+    ///    respecting `manual_operator_override = true`.
+    /// 2. With 46 persistent foreign routes in `GET /v1/routes` (matching `po0-hk`),
+    ///    `run_relay_fabric_supervisor` MUST NOT spin in a tight reconcile loop.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn carrier_enforce_skips_blocked_mh_derp_and_supervisor_does_not_spin() {
+        let mock = MockCarrierFabricd::start(
+            "po0-hk",
+            Some((200, sample_po0_hk_routing_table_json("enforce"))),
+        )
+        .await;
+        {
+            let mut foreign = mock.foreign_routes.lock().await;
+            for i in 0..46 {
+                foreign.push(fabric_client::ListedFabricRoute {
+                    route_id: format!("persistent-vpn-{i}"),
+                    business_id: "xboard-vpn".into(),
+                    protocol: fabric_client::L4Protocol::Tcp,
+                    target_node_id: "hyonix-hk".into(),
+                    target_addr: format!("103.131.130.148:{}", 21000 + i),
+                    local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 32000 + i as u16))),
+                    kernel_fastpath: true,
+                    persistent: true,
+                });
+            }
+        }
+
+        let blocked_non_neighbor_derp = "38.76.210.186:443"; // isvoro-hk (NonNeighborCarrier on po0-hk)
+        let blocked_forbidden_derp = "81.71.126.162:443"; // po0-gz public (Forbidden on po0-hk)
+        let allowed_neighbor_derp = "103.131.130.148:443"; // hyonix-hk (AuthorizedNeighbor)
+        let allowed_external_derp = "198.51.100.200:443"; // CustomExternal
+
+        let endpoints = ["103.131.130.148:3478"];
+        let policy = permissive_backbone_policy_for(&endpoints, "eth0");
+        let policy_c = policy.clone();
+        let eps_vec: Vec<String> = endpoints.iter().map(|s| (*s).to_owned()).collect();
+        let derps_vec = vec![
+            blocked_non_neighbor_derp.to_owned(),
+            blocked_forbidden_derp.to_owned(),
+            allowed_neighbor_derp.to_owned(),
+            allowed_external_derp.to_owned(),
+        ];
+        let desired_provider: RelayDesiredSnapshotFn = Arc::new(move || {
+            (Some(policy_c.clone()), eps_vec.clone(), derps_vec.clone())
+        });
+
+        let mut fcfg = FabricClientConfig::for_socket(&mock.sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let (ready_tx, _ready_rx) = watch::channel(None);
+        let (_rec_tx, rec_rx) = watch::channel(0u64);
+        let (running, ctrl) = start_listener_with_fabric(
+            0,
+            ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+
+        let allowed_ext_id = relay_derp_route_id(allowed_external_derp);
+        let allowed_nbr_id = relay_derp_route_id(allowed_neighbor_derp);
+        let blocked_nn_id = relay_derp_route_id(blocked_non_neighbor_derp);
+        let blocked_forb_id = relay_derp_route_id(blocked_forbidden_derp);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reg = mock.registered_routes.lock().await;
+                if reg.contains_key(&allowed_ext_id) && reg.contains_key(&allowed_nbr_id) {
+                    break;
+                }
+                drop(reg);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("supervisor completes initial reconcile");
+
+        // Let the supervisor sit idle for 350 ms; without the remove_live_route fix this
+        // spins >50 times against GET /v1/routes.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let list_calls = mock
+            .list_routes_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            list_calls <= 4,
+            "supervisor must sleep on backoff/interval instead of spinning (saw {list_calls} GET /v1/routes calls in 350ms)"
+        );
+
+        let reg = mock.registered_routes.lock().await;
+        assert!(
+            !reg.contains_key(&blocked_nn_id),
+            "carrier enforce must skip non-neighbor mh-derp route {blocked_non_neighbor_derp}"
+        );
+        assert!(
+            !reg.contains_key(&blocked_forb_id),
+            "carrier enforce must skip forbidden mh-derp route {blocked_forbidden_derp}"
+        );
+        assert!(reg.contains_key(&allowed_nbr_id));
+        assert!(reg.contains_key(&allowed_ext_id));
+        drop(reg);
+
+        // Manual operator override must still allow registering blocked DERP with explicit override flags.
+        let fabric_handle = running.fabric.read().unwrap().clone().unwrap();
+        let cp = running.carrier_policy.read().unwrap().clone().unwrap();
+        let (_biz, override_routes) = build_relay_fabric_desired(
+            &fabric_handle,
+            None,
+            &[],
+            &[blocked_non_neighbor_derp.to_owned()],
+            Some(&cp),
+            true,
+        )
+        .await;
+        assert_eq!(override_routes.len(), 1);
+        assert_eq!(override_routes[0].route_id, blocked_nn_id);
+        assert!(override_routes[0].operator_override);
+        assert_eq!(override_routes[0].routing_mode, RoutingMode::ManualOverride);
 
         stop_controller(ctrl).await;
         mock.stop().await;
