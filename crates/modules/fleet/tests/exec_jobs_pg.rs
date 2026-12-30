@@ -178,6 +178,8 @@ async fn multi_agent_concurrent_fanout_marks_offline_unreachable_and_records_tag
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: Uuid::new_v4(),
                 request_digest: [7u8; 32],
                 issued_at_unix_ms: now_ms,
@@ -369,6 +371,8 @@ async fn offline_cancel_tombstone_blocks_delayed_online_and_windows_claim_dispat
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: Uuid::new_v4(),
                 request_digest: [9u8; 32],
                 issued_at_unix_ms: now_ms,
@@ -505,6 +509,8 @@ async fn conditional_update_rejects_stale_attempt_from_overwriting_newer_rerun()
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: Uuid::new_v4(),
                 request_digest: [3u8; 32],
                 issued_at_unix_ms: now_ms,
@@ -565,6 +571,9 @@ async fn conditional_update_rejects_stale_attempt_from_overwriting_newer_rerun()
             &PrepareRerunInput {
                 tenant_id: tenant,
                 job_id: detail.job.job_id,
+                caller_user_id: Some(user),
+                origin_agent_id: None,
+                origin_proof_json: None,
                 failed_only: true,
                 include_unknown: false,
                 force: false,
@@ -672,6 +681,8 @@ async fn secret_expired_refused_across_both_online_and_windows_claim_paths_with_
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: Uuid::new_v4(),
                 request_digest: [5u8; 32],
                 issued_at_unix_ms: now_ms,
@@ -866,6 +877,9 @@ async fn secret_expired_refused_across_both_online_and_windows_claim_paths_with_
             &PrepareRerunInput {
                 tenant_id: tenant,
                 job_id: detail.job.job_id,
+                caller_user_id: Some(user),
+                origin_agent_id: None,
+                origin_proof_json: None,
                 failed_only: true,
                 include_unknown: false,
                 force: false,
@@ -891,6 +905,9 @@ async fn secret_expired_refused_across_both_online_and_windows_claim_paths_with_
             &PrepareRerunInput {
                 tenant_id: tenant,
                 job_id: detail.job.job_id,
+                caller_user_id: Some(user),
+                origin_agent_id: None,
+                origin_proof_json: None,
                 failed_only: true,
                 include_unknown: false,
                 force: false,
@@ -1018,6 +1035,8 @@ async fn safe_rerun_enforces_unconfirmed_containment_gate_and_snippet_version_fr
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: req_id,
                 request_digest: digest,
                 issued_at_unix_ms: now_ms,
@@ -1067,6 +1086,8 @@ async fn safe_rerun_enforces_unconfirmed_containment_gate_and_snippet_version_fr
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: req_id,
                 request_digest: digest,
                 issued_at_unix_ms: now_ms,
@@ -1103,6 +1124,8 @@ async fn safe_rerun_enforces_unconfirmed_containment_gate_and_snippet_version_fr
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: req_id,
                 request_digest: [99u8; 32],
                 issued_at_unix_ms: now_ms,
@@ -1148,6 +1171,8 @@ async fn safe_rerun_enforces_unconfirmed_containment_gate_and_snippet_version_fr
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: Uuid::new_v4(),
                 request_digest: digest,
                 issued_at_unix_ms: now_ms,
@@ -1262,6 +1287,9 @@ async fn safe_rerun_enforces_unconfirmed_containment_gate_and_snippet_version_fr
             &PrepareRerunInput {
                 tenant_id: tenant,
                 job_id: detail.job.job_id,
+                caller_user_id: Some(user),
+                origin_agent_id: None,
+                origin_proof_json: None,
                 failed_only: true,
                 include_unknown: false,
                 force: false,
@@ -1286,6 +1314,9 @@ async fn safe_rerun_enforces_unconfirmed_containment_gate_and_snippet_version_fr
             &PrepareRerunInput {
                 tenant_id: tenant,
                 job_id: detail.job.job_id,
+                caller_user_id: Some(user),
+                origin_agent_id: None,
+                origin_proof_json: None,
                 failed_only: true,
                 include_unknown: false,
                 force: false,
@@ -1312,6 +1343,9 @@ async fn safe_rerun_enforces_unconfirmed_containment_gate_and_snippet_version_fr
             &PrepareRerunInput {
                 tenant_id: tenant,
                 job_id: detail.job.job_id,
+                caller_user_id: Some(user),
+                origin_agent_id: None,
+                origin_proof_json: None,
                 failed_only: true,
                 include_unknown: true,
                 force: false,
@@ -1451,6 +1485,8 @@ async fn pg_exec_job_read_enforces_view_exec_audit_permission_and_tenant_scoping
             &CreateJobInput {
                 tenant_id: tid,
                 created_by_user_id: auditor_uid,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: Uuid::new_v4(),
                 request_digest: [7u8; 32],
                 issued_at_unix_ms: now_ms,
@@ -1583,6 +1619,8 @@ async fn pg_outbox_recovery_reconcile_pending_normalization_secret_zeroize_and_s
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: Uuid::new_v4(),
                 request_digest: [19u8; 32],
                 issued_at_unix_ms: now_ms,
@@ -1739,6 +1777,8 @@ async fn pg_outbox_recovery_reconcile_pending_normalization_secret_zeroize_and_s
             &CreateJobInput {
                 tenant_id: tenant,
                 created_by_user_id: user,
+                origin_agent_id: None,
+                origin_proof_json: None,
                 request_id: Uuid::new_v4(),
                 request_digest: [29u8; 32],
                 issued_at_unix_ms: now_ms,

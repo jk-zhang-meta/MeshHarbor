@@ -103,6 +103,59 @@ pub async fn redeem(
     exchange(core, tid, actor, input, Purpose::Browser).await
 }
 
+/// Atomically consume a single-use pending pairing code to prove the
+/// originating management device for an API-initiated operation (such as
+/// Fleet Exec) WITHOUT minting or rotating any browser pairing row.
+pub(super) async fn consume_exec_origin(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    input: &str,
+) -> Result<ObjectId, ApiError> {
+    let code = normalize(input).ok_or_else(denied)?;
+    let pending = digest(&code);
+    let (id, revision): (ObjectId, i64) = sqlx::query_as(
+        "SELECT agent_id,revision FROM management_pairings
+         WHERE digest=$1 AND tenant_id=$2 AND user_id=$3 AND pending AND expires_at>now()",
+    )
+    .bind(&pending)
+    .bind(tid)
+    .bind(actor)
+    .fetch_optional(core.db.pool())
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(denied)?;
+    if !matches!(load(core, tid).await?, Some((rev, p)) if revision == rev && p.can_pair(actor, id))
+        || !live_source(core, tid, actor, id).await
+    {
+        return Err(denied());
+    }
+    let consumed: Option<ObjectId> = sqlx::query_scalar(
+        "DELETE FROM management_pairings p
+         USING agents a, management_grants g, users u, tenant_members m
+         WHERE p.digest=$1 AND p.tenant_id=$2 AND p.user_id=$3 AND p.pending
+           AND u.id=p.user_id AND u.deleted_at IS NULL AND u.security_rev IS NOT DISTINCT FROM p.user_rev
+           AND m.id=p.member_id AND m.user_id=u.id AND m.tenant_id=p.tenant_id AND NOT m.is_pending
+           AND m.security_rev IS NOT DISTINCT FROM p.member_rev
+           AND p.expires_at>now() AND a.id=p.agent_id AND a.tenant_id=p.tenant_id
+           AND a.owner_user_id=p.user_id AND a.token_gen=p.token_gen AND a.machine_id=p.machine_id
+           AND a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained AND NOT a.is_guest
+           AND a.deleted_at IS NULL AND a.status IN ('online','offline')
+           AND g.tenant_id=p.tenant_id AND g.revision=p.revision
+           AND p.agent_id=$4 AND p.revision=$5
+         RETURNING p.agent_id",
+    )
+    .bind(pending)
+    .bind(tid)
+    .bind(actor)
+    .bind(id)
+    .bind(revision)
+    .fetch_optional(core.db.pool())
+    .await
+    .map_err(unavailable)?;
+    consumed.ok_or_else(denied)
+}
+
 /// Scopes cannot be reinterpreted as browser pairings. Only browser
 /// replacement rotates an existing browser. Only platform confirmation
 /// requires an existing pairing from the same device.

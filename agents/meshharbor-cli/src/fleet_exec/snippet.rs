@@ -265,23 +265,19 @@ async fn cmd_add(
         Some(raw) => serde_json::from_str(&raw).context("parsing --param-schema JSON")?,
         None => serde_json::json!([]),
     };
-    let script_body = if script.is_empty() {
-        None
-    } else {
-        Some(script.join(" "))
-    };
+    let script_body = script.join(" ");
     let cp = ControlPlaneClient::discover().await?;
     let path = cp.tenant_path("exec/snippets");
     let payload = serde_json::json!({
         "name": name,
         "description": description,
         "execution_mode": execution_mode,
-        "program": program,
+        "program": program.unwrap_or_default(),
         "args": args,
         "shell": shell,
         "script": script_body,
         "os_filter": os_filter,
-        "param_schema": schema_val,
+        "params_schema": schema_val,
     });
     let created: SnippetSummary = cp.post_json(&path, &payload).await?;
     if json {

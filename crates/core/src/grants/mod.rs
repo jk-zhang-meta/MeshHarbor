@@ -293,6 +293,179 @@ pub async fn access(
     check(core, tid, actor, origin, Some(target), None).await
 }
 
+/// Non-secret verified HTTP origin proof persisted on `exec_job_attempts` so
+/// background outbox dispatch revalidates the EXACT original trust boundary
+/// (daemon origin vs. paired browser vs. trusted workspace) live against DB.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HttpOriginProof {
+    /// Unmanaged tenant with no `management_grants` policy.
+    None,
+    /// Single-use daemon pairing code consumed atomically via `consume_exec_origin`.
+    DaemonOrigin { agent_id: ObjectId },
+    /// Paired browser cookie (and optional active platform confirmation digest).
+    /// Contains ONLY SHA-256 lookup digests — never raw cookie values.
+    BrowserPairing {
+        home_tenant_id: ObjectId,
+        agent_id: ObjectId,
+        pairing_digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform_expires_at: Option<i64>,
+    },
+    /// Trusted operator proxy workspace (revalidated live against config & DB).
+    TrustedWorkspace { home_tenant_id: ObjectId },
+}
+
+impl HttpOriginProof {
+    pub fn audit_origin_agent_id(&self) -> Option<ObjectId> {
+        match self {
+            Self::DaemonOrigin { agent_id } | Self::BrowserPairing { agent_id, .. } => {
+                Some(*agent_id)
+            }
+            Self::None | Self::TrustedWorkspace { .. } => None,
+        }
+    }
+}
+
+/// Resolve and authenticate the originating management proof for an HTTP
+/// Fleet Exec submission (`create_job` / `rerun_job`) so background outbox
+/// dispatch can revalidate the exact proof live per target without promoting
+/// browser proofs into daemon-origin authority.
+pub async fn resolve_http_origin(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    pairing_code: Option<&str>,
+) -> Result<HttpOriginProof, ApiError> {
+    if platform::is_trusted_workspace_for(core, actor) {
+        let Ok(Some(home)) = domain::administrator(core, actor) else {
+            return Err(denied());
+        };
+        if !platform::revalidate_trusted_superadmin(core, actor).await {
+            return Err(denied());
+        }
+        return Ok(HttpOriginProof::TrustedWorkspace {
+            home_tenant_id: home,
+        });
+    }
+
+    let link = domain::link(core, tid, actor, None).map_err(|_| denied())?;
+    let home = link.as_ref().map_or(tid, |l| l.home);
+    let (revision, policy) = match load(core, home).await? {
+        Some(value) => value,
+        None if link.is_none() && matches!(domain::managed(core, tid), Ok(false)) => {
+            return Ok(HttpOriginProof::None);
+        }
+        None => return Err(denied()),
+    };
+
+    if let Some(code) = pairing_code.map(str::trim).filter(|s| !s.is_empty()) {
+        let source = pairing::consume_exec_origin(core, home, actor, code).await?;
+        if let Some(ref l) = link
+            && (!policy.can_pair(actor, source)
+                || !l.valid_checked(core, tid, actor, source).await?)
+        {
+            return Err(denied());
+        }
+        return Ok(HttpOriginProof::DaemonOrigin { agent_id: source });
+    }
+
+    if let Some((source, _)) = pairing::resolve_checked(core, home, actor, revision).await? {
+        if !live_source_checked(core, home, actor, source).await? {
+            return Err(denied());
+        }
+        if let Some(ref l) = link
+            && (!platform::still_active_checked(core, actor).await?
+                || !policy.can_pair(actor, source)
+                || !l.valid_checked(core, tid, actor, source).await?)
+        {
+            return Err(denied());
+        }
+        let proof = current_browser().ok_or_else(denied)?;
+        let pairing_digest = proof.0.get(&home).cloned().ok_or_else(denied)?;
+        let (platform_digest, platform_expires_at) =
+            if platform::active_for(actor) && platform::still_active_checked(core, actor).await? {
+                (proof.1.clone(), proof.2.map(|(_, exp)| exp))
+            } else {
+                (None, None)
+            };
+        return Ok(HttpOriginProof::BrowserPairing {
+            home_tenant_id: home,
+            agent_id: source,
+            pairing_digest,
+            platform_digest,
+            platform_expires_at,
+        });
+    }
+
+    Err(denied())
+}
+
+/// Reconstruct the task-local `BrowserProof` (if any) and daemon `origin_agent_id`
+/// for background outbox dispatch of a persisted [`HttpOriginProof`].
+///
+/// - `DaemonOrigin`: passes `origin = Some(agent_id)` with NO `BrowserProof`.
+/// - `BrowserPairing`: passes `origin = None` with a reconstructed non-trusted
+///   `BrowserProof` so `grants::check_checked` revalidates live browser pairing
+///   revocation AND guest/cross-home `platform::still_active_checked` in DB.
+/// - `TrustedWorkspace`: revalidates `platform::revalidate_trusted_superadmin`
+///   live before constructing a trusted-workspace `BrowserProof`; fails closed
+///   to `(None, None)` if no longer valid.
+/// - `None` / absent: passes `(None, fallback_origin_agent_id)`.
+pub async fn reconstruct_http_origin_for_dispatch(
+    core: &Core,
+    actor: ObjectId,
+    fallback_origin_agent_id: Option<ObjectId>,
+    proof_json: Option<&serde_json::Value>,
+) -> (Option<BrowserProof>, Option<ObjectId>) {
+    let Some(raw) = proof_json else {
+        return (None, fallback_origin_agent_id);
+    };
+    let Ok(proof) = serde_json::from_value::<HttpOriginProof>(raw.clone()) else {
+        // Malformed persisted proof fails closed rather than elevating.
+        return (None, None);
+    };
+    match proof {
+        HttpOriginProof::None => (None, None),
+        HttpOriginProof::DaemonOrigin { agent_id } => (None, Some(agent_id)),
+        HttpOriginProof::BrowserPairing {
+            home_tenant_id,
+            pairing_digest,
+            platform_digest,
+            platform_expires_at,
+            ..
+        } => {
+            let platform_claim = match (platform_digest.as_ref(), platform_expires_at) {
+                (Some(_), Some(exp)) => Some((actor, exp)),
+                _ => None,
+            };
+            let browser = BrowserProof(
+                Arc::new([(home_tenant_id, pairing_digest)].into()),
+                platform_digest,
+                platform_claim,
+                false,
+            );
+            (Some(browser), None)
+        }
+        HttpOriginProof::TrustedWorkspace { .. } => {
+            if platform::revalidate_trusted_superadmin(core, actor).await {
+                let expiry = chrono::Utc::now().timestamp() + platform::TRUSTED_WORKSPACE_SECONDS;
+                let browser = BrowserProof(
+                    Arc::new(BTreeMap::new()),
+                    None,
+                    Some((actor, expiry)),
+                    true,
+                );
+                (Some(browser), None)
+            } else {
+                (None, None)
+            }
+        }
+    }
+}
+
 /// Verify that `origin_agent_id` (in `origin_tenant_id`, owned by `actor`)
 /// is a live, non-contained, policy-permitted source device for initiating a
 /// cross-account shared SSH session on `access`.

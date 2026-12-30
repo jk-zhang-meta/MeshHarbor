@@ -181,6 +181,11 @@ impl PendingTerminalSettlementStore {
         if !secrets_to_scrub.is_empty() {
             entry.outcome.stdout = scrub_secrets(&entry.outcome.stdout, secrets_to_scrub);
             entry.outcome.stderr = scrub_secrets(&entry.outcome.stderr, secrets_to_scrub);
+            entry.outcome.error = entry
+                .outcome
+                .error
+                .as_deref()
+                .map(|e| scrub_secrets(e, secrets_to_scrub));
         }
         let incoming_auth = is_authoritative_terminal_outcome(
             entry
@@ -219,6 +224,11 @@ impl PendingTerminalSettlementStore {
         if !secrets_to_scrub.is_empty() {
             entry.outcome.stdout = scrub_secrets(&entry.outcome.stdout, secrets_to_scrub);
             entry.outcome.stderr = scrub_secrets(&entry.outcome.stderr, secrets_to_scrub);
+            entry.outcome.error = entry
+                .outcome
+                .error
+                .as_deref()
+                .map(|e| scrub_secrets(e, secrets_to_scrub));
         }
         let incoming_auth = is_authoritative_terminal_outcome(
             entry
@@ -915,8 +925,16 @@ pub async fn settle_attempt_outcome(
     let detail = dao.get_job_detail(tenant_id, attempt.job_id).await?;
 
     // Scrub any transient secret values defensively before storing chunks or audit.
+    // If stderr is empty and the control plane produced an explicit `outcome.error`
+    // (for example policy refusal or timeout), persist that scrubbed error text as
+    // stderr so CLI and Web UI surfaces never display a silent blank failure.
     let clean_stdout = scrub_secrets(&outcome.stdout, secret_values_to_scrub);
-    let clean_stderr = scrub_secrets(&outcome.stderr, secret_values_to_scrub);
+    let raw_stderr = if outcome.stderr.is_empty() {
+        outcome.error.as_deref().unwrap_or("")
+    } else {
+        outcome.stderr.as_str()
+    };
+    let clean_stderr = scrub_secrets(raw_stderr, secret_values_to_scrub);
 
     let mut dropped_out = outcome.truncated_stdout_bytes as i64;
     let mut dropped_err = outcome.truncated_stderr_bytes as i64;
@@ -1001,8 +1019,11 @@ pub async fn settle_attempt_outcome(
             id: None,
             tenant_id,
             agent_id: attempt.agent_id,
-            user_id: caller_user_id.unwrap_or(detail.job.created_by_user_id),
-            origin_agent_id: None,
+            user_id: attempt
+                .caller_user_id
+                .or(caller_user_id)
+                .unwrap_or(detail.job.created_by_user_id),
+            origin_agent_id: attempt.origin_agent_id,
             request_id: attempt_id.to_string(),
             attempt_id: Some(attempt_id.to_string()),
             source: "fleet_exec_job".to_string(),
@@ -1620,18 +1641,53 @@ impl ExecAttemptTransport for FleetHubTransport {
             .agents_by_id
             .get(&attempt.agent_id)
             .ok_or_else(|| "target agent not found in frozen set".to_string())?;
+        let effective_caller_uid = attempt.caller_user_id.unwrap_or(self.caller_user_id);
+        let effective_caller_display = if effective_caller_uid == self.caller_user_id {
+            self.caller_display.clone()
+        } else {
+            self.state
+                .users
+                .find_by_id(effective_caller_uid)
+                .await
+                .map(|u| u.display_name)
+                .unwrap_or_else(|_| effective_caller_uid.to_hex())
+        };
+        let (browser_proof, dispatch_origin_agent_id) =
+            meshharbor_core::grants::reconstruct_http_origin_for_dispatch(
+                &self.state.core,
+                effective_caller_uid,
+                attempt.origin_agent_id,
+                attempt.origin_proof_json.as_ref(),
+            )
+            .await;
         let caller = agent_exec::Caller {
-            user_id: self.caller_user_id,
-            display: self.caller_display.clone(),
-            origin_agent_id: None,
+            user_id: effective_caller_uid,
+            display: effective_caller_display.clone(),
+            origin_agent_id: dispatch_origin_agent_id,
             source: "fleet_exec_job",
         };
         let shell = ExecPolicy::resolve_shell(&payload.shell, agent.os);
 
-        // Enforce ALL existing 4 authorization gates + containment + grants + rate limits!
-        if let Err(reason) =
-            agent_exec::authorize(&self.state, agent.tenant_id, agent, &caller, &shell).await
-        {
+        // Enforce ALL existing 4 authorization gates + containment + grants + rate limits
+        // under the exact persisted trust boundary (browser proof vs. daemon origin)!
+        let (auth_res, is_padmin) = meshharbor_core::grants::with_browser(browser_proof, async {
+            let auth_res =
+                agent_exec::authorize(&self.state, agent.tenant_id, agent, &caller, &shell).await;
+            let is_padmin = if auth_res.is_ok() {
+                crate::management_consent::operator(
+                    &self.state,
+                    attempt.agent_id,
+                    effective_caller_uid,
+                    dispatch_origin_agent_id,
+                )
+                .await
+            } else {
+                false
+            };
+            (auth_res, is_padmin)
+        })
+        .await;
+        if let Err(reason) = auth_res {
             return Ok(ExecOutcome {
                 error: Some(format!("authorization refused: {reason:?}")),
                 process_outcome: Some(ExecProcessOutcome::Unknown),
@@ -1644,13 +1700,6 @@ impl ExecAttemptTransport for FleetHubTransport {
         let timeout_ms = exec_limits::clamp_timeout_ms((job.timeout_secs.max(1) as u64) * 1_000);
         let max_output_bytes = exec_limits::MAX_OUTPUT_BYTES;
         let via_service = crate::exec_service::routes_via_service(&self.state, agent);
-        let is_padmin = crate::management_consent::operator(
-            &self.state,
-            attempt.agent_id,
-            self.caller_user_id,
-            None,
-        )
-        .await;
         let consent_mode = if is_padmin {
             ConsentMode::Auto
         } else {
@@ -1693,7 +1742,7 @@ impl ExecAttemptTransport for FleetHubTransport {
                 timeout_ms,
                 max_output_bytes,
                 cwd: payload.cwd.clone(),
-                caller: self.caller_display.clone(),
+                caller: effective_caller_display.clone(),
                 run_as: run_as.wire().to_string(),
                 state: ExecPending::PENDING.to_string(),
                 created_at: now,
@@ -1728,7 +1777,7 @@ impl ExecAttemptTransport for FleetHubTransport {
                 timeout_ms,
                 max_output_bytes,
                 cwd: payload.cwd.clone(),
-                caller: self.caller_display.clone(),
+                caller: effective_caller_display.clone(),
                 consent_mode: Some(consent_mode),
                 via_service: true,
                 run_as: None,
@@ -1764,7 +1813,7 @@ impl ExecAttemptTransport for FleetHubTransport {
                 timeout_ms,
                 max_output_bytes,
                 cwd: payload.cwd.clone(),
-                caller: self.caller_display.clone(),
+                caller: effective_caller_display,
                 consent_mode: Some(consent_mode),
                 via_service: false,
                 run_as: as_person.then(|| run_as.wire().to_string()),
@@ -2401,6 +2450,8 @@ mod tests {
                 &CreateJobInput {
                     tenant_id: tenant,
                     created_by_user_id: user,
+                    origin_agent_id: None,
+                    origin_proof_json: None,
                     request_id: Uuid::new_v4(),
                     request_digest: [81u8; 32],
                     issued_at_unix_ms: now_ms,
@@ -2505,6 +2556,8 @@ mod tests {
                 &CreateJobInput {
                     tenant_id: tenant,
                     created_by_user_id: user,
+                    origin_agent_id: None,
+                    origin_proof_json: None,
                     request_id: Uuid::new_v4(),
                     request_digest: [82u8; 32],
                     issued_at_unix_ms: now_ms,
@@ -2755,6 +2808,8 @@ mod tests {
                 &CreateJobInput {
                     tenant_id: tenant,
                     created_by_user_id: user,
+                    origin_agent_id: None,
+                    origin_proof_json: None,
                     request_id: Uuid::new_v4(),
                     request_digest: [84u8; 32],
                     issued_at_unix_ms: now_ms,
@@ -2871,5 +2926,63 @@ mod tests {
         assert_eq!(final_detail.counts.failed, 1);
         assert_eq!(final_detail.counts.unknown, 0);
         assert!(final_detail.job.finished_at.is_some());
+    }
+
+    #[test]
+    fn pending_settlement_enqueue_scrubs_secrets_in_error_text() {
+        let store = PendingTerminalSettlementStore::with_capacity(4);
+        let secret = "SUPER_SECRET_SENTINEL_930".to_string();
+        let mk_entry = |attempt_id: Uuid| PendingTerminalSettlement {
+            tenant_id: ObjectId::new(),
+            job_id: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            attempt_id,
+            caller_user_id: Some(ObjectId::new()),
+            outcome: ExecOutcome {
+                stdout: format!("out={secret}"),
+                stderr: format!("err={secret}"),
+                error: Some(format!("rpc failed with token={secret}")),
+                process_outcome: Some(ExecProcessOutcome::Unknown),
+                ..Default::default()
+            },
+            captured_at: Utc::now(),
+            retry_count: 1,
+        };
+
+        // 1. `enqueue` variant scrubs stdout, stderr, and error.
+        let aid1 = Uuid::new_v4();
+        assert!(store.enqueue(mk_entry(aid1), std::slice::from_ref(&secret)));
+        {
+            let stored = store.entries.get(&aid1).expect("enqueue entry stored");
+            let err_txt = stored.entry.outcome.error.as_deref().unwrap_or("");
+            assert!(!err_txt.contains(&secret), "secret leaked into queued error: {err_txt}");
+            assert!(err_txt.contains("[redacted]"), "expected redaction marker: {err_txt}");
+            assert!(!stored.entry.outcome.stdout.contains(&secret));
+            assert!(!stored.entry.outcome.stderr.contains(&secret));
+        }
+
+        // 2. `enqueue_with_permit` variant scrubs stdout, stderr, and error.
+        let aid2 = Uuid::new_v4();
+        let permit = store
+            .try_acquire_permit()
+            .expect("permit available for enqueue_with_permit test");
+        store.enqueue_with_permit(mk_entry(aid2), std::slice::from_ref(&secret), permit);
+        {
+            let stored = store
+                .entries
+                .get(&aid2)
+                .expect("enqueue_with_permit entry stored");
+            let err_txt = stored.entry.outcome.error.as_deref().unwrap_or("");
+            assert!(
+                !err_txt.contains(&secret),
+                "secret leaked into permit-queued error: {err_txt}"
+            );
+            assert!(
+                err_txt.contains("[redacted]"),
+                "expected redaction marker: {err_txt}"
+            );
+            assert!(!stored.entry.outcome.stdout.contains(&secret));
+            assert!(!stored.entry.outcome.stderr.contains(&secret));
+        }
     }
 }

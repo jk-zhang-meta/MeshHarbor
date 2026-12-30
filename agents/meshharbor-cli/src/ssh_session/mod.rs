@@ -79,6 +79,226 @@ pub fn current_cols() -> u16 {
     }
 }
 
+fn normalize_hex_session_id(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn looks_like_object_id(s: &str) -> bool {
+    let t = s.trim();
+    t.len() == 24 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn index_peer_names_for_tenant(
+    status: Option<&tunnel_core::localapi::NodeStatus>,
+    peers: &[tunnel_core::localapi::PeerInfo],
+    target_tenant_id: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let want_tid = target_tenant_id.trim();
+    let mut matched_org_labels: Vec<String> = Vec::new();
+    let mut allow_unscoped_peers = true;
+
+    if let Some(st) = status {
+        if !st.orgs.is_empty() {
+            allow_unscoped_peers = false;
+            for org in &st.orgs {
+                if org
+                    .tenant_id
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(want_tid))
+                {
+                    if !org.label.is_empty() {
+                        matched_org_labels.push(org.label.clone());
+                    }
+                    if let Some(aid) = org
+                        .agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && !st.name.is_empty()
+                    {
+                        map.insert(aid.to_ascii_lowercase(), st.name.clone());
+                    }
+                }
+            }
+        } else if st
+            .tenant_id
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(want_tid))
+            && !st.node_id.is_empty()
+            && !st.name.is_empty()
+        {
+            map.insert(st.node_id.to_ascii_lowercase(), st.name.clone());
+        }
+    }
+
+    for p in peers {
+        if p.name.is_empty() {
+            continue;
+        }
+        if !allow_unscoped_peers {
+            let org_matches = if p.org.is_empty() {
+                matched_org_labels
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case("primary"))
+            } else {
+                matched_org_labels
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(&p.org))
+            };
+            if !org_matches {
+                continue;
+            }
+        }
+        // Prefer backing server `agent_id` over overlay `node_id` so Control Plane
+        // directory sessions keyed by `agent_id` enrich accurately (Board C P2 #5).
+        if let Some(aid) = p
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert(aid.to_ascii_lowercase(), p.name.clone());
+        } else if looks_like_object_id(&p.node_id) {
+            map.entry(p.node_id.to_ascii_lowercase())
+                .or_insert_with(|| p.name.clone());
+        }
+    }
+    map
+}
+
+async fn load_local_peer_name_map(target_tenant_id: &str) -> std::collections::HashMap<String, String> {
+    let Ok(mut client) = tunnel_core::localapi::connect().await else {
+        return std::collections::HashMap::new();
+    };
+    let status = client.status().await.ok();
+    let peers = client.peers().await.unwrap_or_default();
+    index_peer_names_for_tenant(status.as_ref(), &peers, target_tenant_id)
+}
+
+fn authoritative_agent_id(sv: &SessionSummaryView) -> Option<String> {
+    let id = sv.agent_id.trim();
+    looks_like_object_id(id).then(|| id.to_ascii_lowercase())
+}
+
+fn same_session_host(local: &SessionSummaryView, incoming: &SessionSummaryView) -> bool {
+    matches!(
+        (authoritative_agent_id(local), authoritative_agent_id(incoming)),
+        (Some(a), Some(b)) if a == b
+    )
+}
+
+fn merge_directory_session_entry(
+    by_id: &mut std::collections::BTreeMap<String, SessionSummaryView>,
+    mut sv: SessionSummaryView,
+    peer_names: &std::collections::HashMap<String, String>,
+) {
+    // Enrich raw 24-hex ObjectId device labels with friendly device names when known.
+    if (sv.device.is_empty() || looks_like_object_id(&sv.device))
+        && let Some(friendly) = peer_names.get(&sv.agent_id.to_ascii_lowercase())
+    {
+        sv.device = friendly.clone();
+    }
+
+    // Deduplicate local P2P catalog 16-hex short IDs (e.g. `f769b82a3d16e268`) against
+    // authoritative Control Plane hyphenated UUIDs (`f769b82a-3d16-e268-824e-96126aa6ca33`)
+    // ONLY when host identity matches and the alias match is unique (never merging across
+    // different hosts or ambiguous prefix collisions).
+    let norm_new = normalize_hex_session_id(&sv.session_id);
+    let existing_key = if by_id.contains_key(&sv.session_id) {
+        Some(sv.session_id.clone())
+    } else if norm_new.len() == 32 {
+        let mut candidates: Vec<String> = by_id
+            .iter()
+            .filter_map(|(k, existing)| {
+                let norm_k = normalize_hex_session_id(k);
+                let is_short_alias = norm_k.len() == 16 && norm_new.starts_with(&norm_k);
+                let exact_hex = norm_k == norm_new;
+                ((exact_hex || is_short_alias) && same_session_host(existing, &sv))
+                    .then(|| k.clone())
+            })
+            .collect();
+        if candidates.len() == 1 {
+            candidates.pop()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(old_key) = existing_key
+        && let Some(local) = by_id.remove(&old_key)
+    {
+        if (sv.device.is_empty() || looks_like_object_id(&sv.device))
+            && !local.device.is_empty()
+            && !looks_like_object_id(&local.device)
+        {
+            sv.device = local.device;
+        }
+        let sv_auto = sv
+            .carrier
+            .as_deref()
+            .is_none_or(|c| c.trim().is_empty() || c.eq_ignore_ascii_case("auto"));
+        let local_concrete = local
+            .carrier
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty() && !c.eq_ignore_ascii_case("auto"));
+        if sv_auto && local_concrete {
+            sv.carrier = local.carrier;
+        }
+        if sv.cwd.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            sv.cwd = local.cwd;
+        }
+        if sv.fg_process.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            sv.fg_process = local.fg_process;
+        }
+    }
+
+    by_id.insert(sv.session_id.clone(), sv);
+}
+
+fn merge_directory_session_entries(
+    by_id: &mut std::collections::BTreeMap<String, SessionSummaryView>,
+    mut dir_entries: Vec<SessionSummaryView>,
+    peer_names: &std::collections::HashMap<String, String>,
+) {
+    // Count how many directory UUIDs share each verified `(authoritative_agent_id, 16-hex prefix)`
+    // so order-dependent alias merging is strictly skipped on any collision.
+    let mut prefix_counts: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for sv in &dir_entries {
+        let norm = normalize_hex_session_id(&sv.session_id);
+        if norm.len() == 32
+            && let Some(aid) = authoritative_agent_id(sv)
+        {
+            *prefix_counts
+                .entry((aid, norm[..16].to_string()))
+                .or_insert(0) += 1;
+        }
+    }
+    for sv in dir_entries.drain(..) {
+        let norm = normalize_hex_session_id(&sv.session_id);
+        let collides = norm.len() == 32
+            && authoritative_agent_id(&sv).is_some_and(|aid| {
+                prefix_counts
+                    .get(&(aid, norm[..16].to_string()))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+            });
+        if collides {
+            by_id.insert(sv.session_id.clone(), sv);
+        } else {
+            merge_directory_session_entry(by_id, sv, peer_names);
+        }
+    }
+}
+
 /// Gather sessions from Control Plane directory (when configured/online) merged
 /// with Client A's local persistent catalog and stored credentials.
 pub async fn load_sessions_merged(
@@ -168,17 +388,25 @@ pub async fn load_sessions_merged(
         if let Ok(val) = cp.get_json::<serde_json::Value>(&path).await
             && let Some(arr) = val.get("sessions").and_then(|v| v.as_array())
         {
-            for item in arr {
-                if let Some(sv) = parse_directory_session_json(item) {
-                    if let Some(dev) = device_filter
-                        && !sv.device.eq_ignore_ascii_case(dev)
-                        && !sv.agent_id.eq_ignore_ascii_case(dev)
+            let peer_names = load_local_peer_name_map(cp.tenant_id()).await;
+            let dir_entries: Vec<SessionSummaryView> = arr
+                .iter()
+                .filter_map(parse_directory_session_json)
+                .map(|mut sv| {
+                    if (sv.device.is_empty() || looks_like_object_id(&sv.device))
+                        && let Some(friendly) = peer_names.get(&sv.agent_id.to_ascii_lowercase())
                     {
-                        continue;
+                        sv.device = friendly.clone();
                     }
-                    by_id.insert(sv.session_id.clone(), sv);
-                }
-            }
+                    sv
+                })
+                .filter(|sv| {
+                    device_filter.is_none_or(|dev| {
+                        sv.device.eq_ignore_ascii_case(dev) || sv.agent_id.eq_ignore_ascii_case(dev)
+                    })
+                })
+                .collect();
+            merge_directory_session_entries(&mut by_id, dir_entries, &peer_names);
         }
     }
 
@@ -903,26 +1131,46 @@ pub async fn cmd_pin(reference: &str, unpin: bool, json: bool) -> Result<i32> {
     Ok(0)
 }
 
+fn resolve_uuid_from_sessions(reference: &str, sessions: &[SessionSummaryView]) -> Result<Uuid> {
+    let trimmed = reference.trim();
+    if let Ok(u) = Uuid::parse_str(trimmed) {
+        return Ok(u);
+    }
+    let norm_ref = normalize_hex_session_id(trimmed);
+    let mut matched_uuids: Vec<Uuid> = Vec::new();
+    let mut non_uuid_matches = 0usize;
+    for s in sessions {
+        let id_match = s.session_id.starts_with(trimmed)
+            || (!norm_ref.is_empty() && normalize_hex_session_id(&s.session_id).starts_with(&norm_ref));
+        let name_match = s
+            .name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(trimmed));
+        if id_match || name_match {
+            if let Ok(u) = Uuid::parse_str(s.session_id.trim()) {
+                if !matched_uuids.contains(&u) {
+                    matched_uuids.push(u);
+                }
+            } else {
+                non_uuid_matches += 1;
+            }
+        }
+    }
+    let total_matches = matched_uuids.len() + non_uuid_matches;
+    match (matched_uuids.len(), non_uuid_matches) {
+        (1, 0) => Ok(matched_uuids[0]),
+        (0, 0) => bail!("no session matches `{reference}`"),
+        (0, 1) => bail!("session `{reference}` does not have a Control Plane UUID identifier"),
+        _ => bail!("ambiguous session reference `{reference}` matches {total_matches} sessions"),
+    }
+}
+
 async fn resolve_uuid_reference(reference: &str) -> Result<Uuid> {
     if let Ok(u) = Uuid::parse_str(reference.trim()) {
         return Ok(u);
     }
     let sessions = load_sessions_merged(None, None, None, true, false).await;
-    let matches: Vec<_> = sessions
-        .into_iter()
-        .filter(|s| {
-            s.session_id.starts_with(reference.trim())
-                || s.name
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(reference.trim()))
-        })
-        .collect();
-    match matches.len() {
-        0 => bail!("no session matches `{reference}`"),
-        1 => Uuid::parse_str(&matches[0].session_id)
-            .with_context(|| format!("session `{}` does not have a UUID identifier", matches[0].session_id)),
-        n => bail!("ambiguous session reference `{reference}` matches {n} sessions"),
-    }
+    resolve_uuid_from_sessions(reference, &sessions)
 }
 
 /// Resolve a device selector (24-hex ObjectId or device name) to its ObjectId
@@ -1372,9 +1620,20 @@ pub async fn cmd_replay(
             ReplayRecording::load_from_path(&mhrec_candidate)?
         } else if cast_candidate.is_file() {
             ReplayRecording::load_from_path(&cast_candidate)?
-        } else if let Ok(cp) = ControlPlaneClient::discover().await
-            && let Ok(sid) = resolve_uuid_reference(reference).await
-        {
+        } else if let Ok(cp) = ControlPlaneClient::discover().await {
+            let sid = match resolve_uuid_reference(reference).await {
+                Ok(u) => u,
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if msg.contains("ambiguous session reference") {
+                        return Err(err);
+                    }
+                    bail!(
+                        "recording for `{reference}` not found locally at {} — pass a `.mhrec`/`.cast` path or ensure recording is enabled on the target node ({msg})",
+                        mhrec_candidate.display()
+                    );
+                }
+            };
             if let Some(ref dest) = export_path {
                 let ext = dest
                     .extension()
@@ -2079,5 +2338,287 @@ mod board_c_tests {
             assert!(rendered.contains("offline=1"));
             assert!(rendered.contains("reduced coverage"));
         }
+    }
+
+    #[test]
+    fn merge_directory_session_deduplicates_local_short_hex_against_uuid_and_enriches_name() {
+        let mut by_id = std::collections::BTreeMap::new();
+        by_id.insert(
+            "f769b82a3d16e268".to_string(),
+            SessionSummaryView {
+                session_id: "f769b82a3d16e268".to_string(),
+                short_id: "f769b82a".to_string(),
+                device: "wsl-ubuntu".to_string(),
+                agent_id: "6af76efb52bb8c8c18ba454a".to_string(),
+                name: Some("qa-930-live".to_string()),
+                tags: vec!["qa930".to_string()],
+                cwd: Some("/root".to_string()),
+                fg_process: Some("bash".to_string()),
+                last_command: None,
+                exit_code: None,
+                oom_killed: None,
+                process_state: ProcessState::Running,
+                connectivity_state: ConnectivityState::Online,
+                attachment_state: AttachmentState::Detached,
+                recording_state: RecordingState::Unavailable,
+                carrier: Some("ssh".to_string()),
+                rtt_ms: None,
+                watchers: 0,
+                pinned: false,
+                created_at_unix_ms: 100,
+                last_activity_at_unix_ms: 200,
+            },
+        );
+
+        let dir_sv = SessionSummaryView {
+            session_id: "f769b82a-3d16-e268-824e-96126aa6ca33".to_string(),
+            short_id: "f769b82a".to_string(),
+            device: "6af76efb52bb8c8c18ba454a".to_string(),
+            agent_id: "6af76efb52bb8c8c18ba454a".to_string(),
+            name: Some("qa-930-live".to_string()),
+            tags: vec!["qa930".to_string()],
+            cwd: None,
+            fg_process: None,
+            last_command: None,
+            exit_code: None,
+            oom_killed: None,
+            process_state: ProcessState::Running,
+            connectivity_state: ConnectivityState::Online,
+            attachment_state: AttachmentState::Detached,
+            recording_state: RecordingState::Active,
+            carrier: Some("auto".to_string()),
+            rtt_ms: None,
+            watchers: 0,
+            pinned: false,
+            created_at_unix_ms: 100,
+            last_activity_at_unix_ms: 250,
+        };
+
+        let mut peer_names = std::collections::HashMap::new();
+        peer_names.insert(
+            "6af76efb52bb8c8c18ba454a".to_string(),
+            "wsl-ubuntu".to_string(),
+        );
+        merge_directory_session_entry(&mut by_id, dir_sv, &peer_names);
+
+        assert_eq!(by_id.len(), 1, "short local ID and full UUID must collapse to 1 session");
+        let merged = by_id
+            .get("f769b82a-3d16-e268-824e-96126aa6ca33")
+            .expect("canonical UUID key must win");
+        assert_eq!(merged.device, "wsl-ubuntu");
+        assert_eq!(merged.carrier.as_deref(), Some("ssh"));
+        assert_eq!(merged.cwd.as_deref(), Some("/root"));
+        assert_eq!(merged.fg_process.as_deref(), Some("bash"));
+
+        let sessions: Vec<_> = by_id.into_values().collect();
+        let resolved = resolve_uuid_from_sessions("f769b82a", &sessions)
+            .expect("8-hex prefix must resolve unambiguously");
+        assert_eq!(
+            resolved.to_string(),
+            "f769b82a-3d16-e268-824e-96126aa6ca33"
+        );
+        let resolved_no_dash = resolve_uuid_from_sessions("f769b82a3d16e268", &sessions)
+            .expect("16-hex hyphenless prefix must resolve unambiguously");
+        assert_eq!(resolved_no_dash, resolved);
+    }
+
+    #[test]
+    fn prefix_dedup_never_merges_across_distinct_hosts_and_rejects_mixed_name_ambiguity() {
+        let mut by_id = std::collections::BTreeMap::new();
+        by_id.insert(
+            "f769b82a3d16e268".to_string(),
+            SessionSummaryView {
+                session_id: "f769b82a3d16e268".to_string(),
+                short_id: "f769b82a".to_string(),
+                device: "host-a".to_string(),
+                agent_id: "aaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                name: Some("build".to_string()),
+                tags: vec![],
+                cwd: Some("/srv/a".to_string()),
+                fg_process: Some("make".to_string()),
+                last_command: None,
+                exit_code: None,
+                oom_killed: None,
+                process_state: ProcessState::Running,
+                connectivity_state: ConnectivityState::Online,
+                attachment_state: AttachmentState::Detached,
+                recording_state: RecordingState::Unavailable,
+                carrier: Some("ssh".to_string()),
+                rtt_ms: None,
+                watchers: 0,
+                pinned: false,
+                created_at_unix_ms: 100,
+                last_activity_at_unix_ms: 200,
+            },
+        );
+        let other_host_uuid = SessionSummaryView {
+            session_id: "f769b82a-3d16-e268-824e-96126aa6ca33".to_string(),
+            short_id: "f769b82a".to_string(),
+            device: "bbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            agent_id: "bbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            name: Some("build".to_string()),
+            tags: vec![],
+            cwd: None,
+            fg_process: None,
+            last_command: None,
+            exit_code: None,
+            oom_killed: None,
+            process_state: ProcessState::Running,
+            connectivity_state: ConnectivityState::Online,
+            attachment_state: AttachmentState::Detached,
+            recording_state: RecordingState::Active,
+            carrier: Some("auto".to_string()),
+            rtt_ms: None,
+            watchers: 0,
+            pinned: false,
+            created_at_unix_ms: 100,
+            last_activity_at_unix_ms: 250,
+        };
+        let peer_names = std::collections::HashMap::new();
+        merge_directory_session_entry(&mut by_id, other_host_uuid, &peer_names);
+        assert_eq!(
+            by_id.len(),
+            2,
+            "different hosts sharing a 16-hex prefix MUST NOT be merged"
+        );
+        assert_eq!(
+            by_id["f769b82a-3d16-e268-824e-96126aa6ca33"].device,
+            "bbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+
+        let sessions: Vec<_> = by_id.into_values().collect();
+        let err = resolve_uuid_from_sessions("build", &sessions)
+            .expect_err("mixed UUID + unrelated non-UUID session with same name must be ambiguous");
+        assert!(
+            err.to_string().contains("ambiguous session reference"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn peer_name_index_uses_backing_agent_id_not_overlay_node_id() {
+        let peer: tunnel_core::localapi::PeerInfo = serde_json::from_str(
+            r#"{
+                "node_id": "111111111111111111111111",
+                "agent_id": "222222222222222222222222",
+                "name": "wsl-ubuntu",
+                "online": true,
+                "connection": "direct"
+            }"#,
+        )
+        .unwrap();
+        let map = index_peer_names_for_tenant(None, &[peer], "6af73601241993a1ecbaa1f9");
+        assert_eq!(
+            map.get("222222222222222222222222").map(String::as_str),
+            Some("wsl-ubuntu")
+        );
+        assert!(
+            !map.contains_key("111111111111111111111111"),
+            "overlay node_id must not shadow backing agent_id when agent_id is present"
+        );
+    }
+
+    #[test]
+    fn prefix_dedup_requires_authoritative_host_id_and_skips_same_host_collisions() {
+        let mk_summary = |sid: &str, device: &str, agent_id: &str, cwd: Option<&str>| {
+            SessionSummaryView {
+                session_id: sid.to_string(),
+                short_id: sid.chars().take(8).collect(),
+                device: device.to_string(),
+                agent_id: agent_id.to_string(),
+                name: None,
+                tags: vec![],
+                cwd: cwd.map(str::to_string),
+                fg_process: None,
+                last_command: None,
+                exit_code: None,
+                oom_killed: None,
+                process_state: ProcessState::Running,
+                connectivity_state: ConnectivityState::Online,
+                attachment_state: AttachmentState::Detached,
+                recording_state: RecordingState::Unavailable,
+                carrier: Some("ssh".to_string()),
+                rtt_ms: None,
+                watchers: 0,
+                pinned: false,
+                created_at_unix_ms: 100,
+                last_activity_at_unix_ms: 200,
+            }
+        };
+
+        // 1. Local entry with empty or non-ObjectId host_agent_id MUST NOT merge into
+        //    same-display-name directory hosts sharing the 16-hex prefix.
+        let mut by_id = std::collections::BTreeMap::new();
+        by_id.insert(
+            "f769b82a3d16e268".to_string(),
+            mk_summary("f769b82a3d16e268", "buildbox", "", Some("/local/unverified")),
+        );
+        let dir_entries = vec![
+            mk_summary(
+                "f769b82a-3d16-e268-824e-96126aa6ca33",
+                "buildbox",
+                "aaaaaaaaaaaaaaaaaaaaaaaa",
+                None,
+            ),
+            mk_summary(
+                "f769b82a-3d16-e268-9999-111111111111",
+                "buildbox",
+                "bbbbbbbbbbbbbbbbbbbbbbbb",
+                None,
+            ),
+        ];
+        merge_directory_session_entries(&mut by_id, dir_entries, &std::collections::HashMap::new());
+        assert_eq!(
+            by_id.len(),
+            3,
+            "unverified local entry must be preserved instead of merging by display name"
+        );
+        assert_eq!(
+            by_id["f769b82a3d16e268"].cwd.as_deref(),
+            Some("/local/unverified")
+        );
+        assert!(by_id["f769b82a-3d16-e268-824e-96126aa6ca33"].cwd.is_none());
+        assert!(by_id["f769b82a-3d16-e268-9999-111111111111"].cwd.is_none());
+
+        // 2. Two directory UUIDs on the SAME authoritative host sharing a 16-hex prefix
+        //    must trigger collision protection and leave the local short entry untouched.
+        let mut by_id_same = std::collections::BTreeMap::new();
+        by_id_same.insert(
+            "f769b82a3d16e268".to_string(),
+            mk_summary(
+                "f769b82a3d16e268",
+                "buildbox",
+                "aaaaaaaaaaaaaaaaaaaaaaaa",
+                Some("/srv/local"),
+            ),
+        );
+        let colliding_dir = vec![
+            mk_summary(
+                "f769b82a-3d16-e268-824e-96126aa6ca33",
+                "buildbox",
+                "aaaaaaaaaaaaaaaaaaaaaaaa",
+                None,
+            ),
+            mk_summary(
+                "f769b82a-3d16-e268-9999-111111111111",
+                "buildbox",
+                "aaaaaaaaaaaaaaaaaaaaaaaa",
+                None,
+            ),
+        ];
+        merge_directory_session_entries(
+            &mut by_id_same,
+            colliding_dir,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(
+            by_id_same.len(),
+            3,
+            "same-host 16-hex prefix collision must not order-dependently merge local metadata"
+        );
+        assert_eq!(
+            by_id_same["f769b82a3d16e268"].cwd.as_deref(),
+            Some("/srv/local")
+        );
     }
 }

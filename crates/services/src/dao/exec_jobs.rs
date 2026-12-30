@@ -425,30 +425,58 @@ pub struct ExecSnippetRow {
     pub updated_at: DateTime<Utc>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_os_filter<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(default_os_filter())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
 /// Input payload for creating or updating an `exec_snippets` row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertSnippetInput {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub category: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub description: String,
     pub execution_mode: ExecExecutionMode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub program: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub shell: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub script: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "param_schema",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub params_schema: Vec<SnippetParamSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub default_targets: serde_json::Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<String>,
-    #[serde(default = "default_os_filter")]
+    #[serde(
+        default = "default_os_filter",
+        deserialize_with = "deserialize_os_filter"
+    )]
     pub os_filter: String,
 }
 
@@ -567,6 +595,12 @@ pub struct ExecJobAttemptRow {
     pub lease_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_user_id: Option<ObjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_agent_id: Option<ObjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_proof_json: Option<serde_json::Value>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -605,6 +639,8 @@ pub struct CreateJobRunSeed {
 pub struct CreateJobInput {
     pub tenant_id: ObjectId,
     pub created_by_user_id: ObjectId,
+    pub origin_agent_id: Option<ObjectId>,
+    pub origin_proof_json: Option<serde_json::Value>,
     pub request_id: Uuid,
     pub request_digest: [u8; 32],
     pub issued_at_unix_ms: u64,
@@ -719,6 +755,9 @@ pub struct CancelledAttemptInfo {
 pub struct PrepareRerunInput {
     pub tenant_id: ObjectId,
     pub job_id: Uuid,
+    pub caller_user_id: Option<ObjectId>,
+    pub origin_agent_id: Option<ObjectId>,
+    pub origin_proof_json: Option<serde_json::Value>,
     pub failed_only: bool,
     pub include_unknown: bool,
     pub force: bool,
@@ -1222,10 +1261,10 @@ impl ExecJobsDao {
                     dispatch_channel, requires_secrets, redelivery_expires_at, \
                     process_outcome, containment_status, output_drain_status, \
                     truncated_stdout_bytes, truncated_stderr_bytes, cancel_tombstone, \
-                    created_at \
+                    caller_user_id, origin_agent_id, origin_proof_json, created_at \
                  ) VALUES ( \
                     $1, $2, $3, $4, $5, 1, $6, $7, $8, \
-                    'pending', 'pending', 'pending', 0, 0, FALSE, $9 \
+                    'pending', 'pending', 'pending', 0, 0, FALSE, $9, $10, $11, $12 \
                  )",
             )
             .bind(attempt_id)
@@ -1236,6 +1275,9 @@ impl ExecJobsDao {
             .bind(seed.dispatch_channel.as_str())
             .bind(requires_secrets)
             .bind(attempt_redelivery_expires_at)
+            .bind(input.created_by_user_id)
+            .bind(input.origin_agent_id)
+            .bind(&input.origin_proof_json)
             .bind(input.now)
             .execute(&mut *tx)
             .await
@@ -2531,6 +2573,20 @@ impl ExecJobsDao {
             if explicit_subset && !input.agent_ids.contains(&agent_id) {
                 continue;
             }
+            // Never overlap a replacement attempt on top of a still-active non-terminal
+            // attempt (`queued` / `dispatching` / `running` / `cancel_requested`), which
+            // would orphan the in-flight execution and bypass job-wide `parallelism`.
+            if !status.is_terminal() {
+                if !input.failed_only || explicit_subset {
+                    return Err(ExecJobsError::InvalidInput(format!(
+                        "cannot rerun target {} while attempt {} is still active ({}); cancel it first",
+                        agent_id.to_hex(),
+                        prev_attempt_id,
+                        status.as_str()
+                    )));
+                }
+                continue;
+            }
             if input.failed_only
                 && !matches!(
                     status,
@@ -2673,10 +2729,10 @@ impl ExecJobsDao {
                     dispatch_channel, requires_secrets, redelivery_expires_at, \
                     process_outcome, containment_status, output_drain_status, \
                     truncated_stdout_bytes, truncated_stderr_bytes, cancel_tombstone, \
-                    created_at \
+                    caller_user_id, origin_agent_id, origin_proof_json, created_at \
                  ) VALUES ( \
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, \
-                    'pending', 'pending', 'pending', 0, 0, FALSE, $10 \
+                    'pending', 'pending', 'pending', 0, 0, FALSE, $10, $11, $12, $13 \
                  ) RETURNING *",
             )
             .bind(new_attempt_id)
@@ -2688,6 +2744,9 @@ impl ExecJobsDao {
             .bind(channel.as_str())
             .bind(req_secrets)
             .bind(redelivery_expires_at)
+            .bind(input.caller_user_id)
+            .bind(input.origin_agent_id)
+            .bind(&input.origin_proof_json)
             .bind(input.now)
             .fetch_one(&mut *tx)
             .await
@@ -3835,6 +3894,18 @@ fn row_to_attempt(row: &PgRow) -> Result<ExecJobAttemptRow, ExecJobsError> {
         audit_id: row.try_get("audit_id").map_err(map_pg_err)?,
         lease_owner: row.try_get("lease_owner").unwrap_or(None),
         lease_expires_at: row.try_get("lease_expires_at").unwrap_or(None),
+        caller_user_id: row
+            .try_get::<Option<ObjectId>, _>("caller_user_id")
+            .ok()
+            .flatten(),
+        origin_agent_id: row
+            .try_get::<Option<ObjectId>, _>("origin_agent_id")
+            .ok()
+            .flatten(),
+        origin_proof_json: row
+            .try_get::<Option<serde_json::Value>, _>("origin_proof_json")
+            .ok()
+            .flatten(),
         started_at: row.try_get("started_at").map_err(map_pg_err)?,
         finished_at: row.try_get("finished_at").map_err(map_pg_err)?,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
@@ -3857,6 +3928,39 @@ fn row_to_chunk(row: &PgRow) -> Result<ExecAttemptOutputChunkRow, ExecJobsError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upsert_snippet_input_accepts_null_optional_fields_and_param_schema_alias() {
+        let shell_payload = serde_json::json!({
+            "name": "qa930-shell",
+            "description": "smoke",
+            "execution_mode": "shell_typed",
+            "program": null,
+            "args": null,
+            "shell": null,
+            "script": "hostname",
+            "os_filter": null,
+            "param_schema": [{"name": "env", "param_type": "string", "required": true}]
+        });
+        let parsed: UpsertSnippetInput = serde_json::from_value(shell_payload).unwrap();
+        assert_eq!(parsed.program, "");
+        assert_eq!(parsed.script, "hostname");
+        assert_eq!(parsed.os_filter, "any");
+        assert_eq!(parsed.params_schema.len(), 1);
+        assert_eq!(parsed.params_schema[0].name, "env");
+
+        let argv_payload = serde_json::json!({
+            "name": "qa930-argv",
+            "execution_mode": "argv",
+            "program": "hostname",
+            "script": null,
+            "params_schema": null
+        });
+        let parsed_argv: UpsertSnippetInput = serde_json::from_value(argv_payload).unwrap();
+        assert_eq!(parsed_argv.program, "hostname");
+        assert_eq!(parsed_argv.script, "");
+        assert!(parsed_argv.params_schema.is_empty());
+    }
 
     #[test]
     fn aes_256_gcm_secret_envelope_roundtrip_and_aad_binding() {
@@ -4032,6 +4136,8 @@ mod tests {
                 &CreateJobInput {
                     tenant_id: tenant,
                     created_by_user_id: user,
+                    origin_agent_id: None,
+                    origin_proof_json: None,
                     request_id: Uuid::new_v4(),
                     request_digest: [55u8; 32],
                     issued_at_unix_ms: now_ms,
@@ -4192,6 +4298,8 @@ mod tests {
                     &CreateJobInput {
                         tenant_id: tenant,
                         created_by_user_id: user,
+                        origin_agent_id: None,
+                        origin_proof_json: None,
                         request_id: Uuid::new_v4(),
                         request_digest: [66u8 + j as u8; 32],
                         issued_at_unix_ms: now_ms,
@@ -4318,6 +4426,8 @@ mod tests {
                 &CreateJobInput {
                     tenant_id: tenant,
                     created_by_user_id: user,
+                    origin_agent_id: None,
+                    origin_proof_json: None,
                     request_id: Uuid::new_v4(),
                     request_digest: [73u8; 32],
                     issued_at_unix_ms: now_ms,
@@ -4509,6 +4619,8 @@ mod tests {
                 &CreateJobInput {
                     tenant_id: tenant,
                     created_by_user_id: user,
+                    origin_agent_id: None,
+                    origin_proof_json: None,
                     request_id: Uuid::new_v4(),
                     request_digest: [74u8; 32],
                     issued_at_unix_ms: now_ms,
@@ -4665,6 +4777,8 @@ mod tests {
                 &CreateJobInput {
                     tenant_id: tenant,
                     created_by_user_id: user,
+                    origin_agent_id: None,
+                    origin_proof_json: None,
                     request_id: Uuid::new_v4(),
                     request_digest: [75u8; 32],
                     issued_at_unix_ms: now_ms,

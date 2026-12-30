@@ -66,6 +66,33 @@ pub async fn grants_pair(tenant: Option<String>, json: bool) -> Result<()> {
     }
 }
 
+/// Request a single-use management-grant pairing code from the local enrolled
+/// daemon for `tenant_id` (mirroring `meshharbor-desktop`'s `GrantsPairForTenant`
+/// flow). Falls back to `GrantsPair` only when the local daemon is enrolled in a
+/// different home tenant (cross-tenant platform admin), letting the server enforce
+/// all cross-home `management_grants` and `domain::link` checks fail-closed.
+pub async fn grants_pair_code_for_tenant(tenant_id: &str) -> Option<String> {
+    let mut client = localapi::connect().await.ok()?;
+    let trimmed = tenant_id.trim();
+    if !trimmed.is_empty() {
+        let req = localapi::Request::GrantsPairForTenant {
+            tenant_id: trimmed.to_string(),
+        };
+        if let Ok(localapi::Response::GrantsPair(pair)) = client.request(&req).await
+            && pair.is_valid()
+        {
+            return Some(pair.code.expose().to_string());
+        }
+    }
+    if let Ok(localapi::Response::GrantsPair(pair)) =
+        client.request(&localapi::Request::GrantsPair).await
+        && pair.is_valid()
+    {
+        return Some(pair.code.expose().to_string());
+    }
+    None
+}
+
 /// `mh status` — the local node's own state (id, version, mode, overlay
 /// IP, server connection). Renders [`NodeStatus`] ONLY: `status --json` is
 /// exactly that struct, never a peers fan-out.

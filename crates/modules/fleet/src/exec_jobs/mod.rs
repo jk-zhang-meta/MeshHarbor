@@ -125,6 +125,11 @@ pub struct CreateExecJobRequest {
     pub parallelism: i32,
     #[serde(default)]
     pub fail_fast: bool,
+    /// Optional single-use pairing code minted by the local approved management
+    /// device daemon (`mh grants pair` / `GrantsPairForTenant`) to prove
+    /// `origin_agent_id` for CLI-initiated Fleet Exec on managed orgs.
+    #[serde(default)]
+    pub pairing_code: Option<String>,
 }
 
 fn default_execution_mode() -> ExecExecutionMode {
@@ -171,6 +176,8 @@ pub struct RerunExecJobRequest {
     pub agent_ids: Vec<String>,
     #[serde(default)]
     pub secret_params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pairing_code: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -203,6 +210,18 @@ pub async fn create_job(
         "EXEC_DEVICE",
     )
     .await?;
+    let origin_proof = meshharbor_core::grants::resolve_http_origin(
+        &state.core,
+        tid,
+        auth.user_id,
+        body.pairing_code.as_deref(),
+    )
+    .await?;
+    let origin_agent_id = origin_proof.audit_origin_agent_id();
+    let origin_proof_json = Some(
+        serde_json::to_value(&origin_proof)
+            .map_err(|e| ApiError::Internal(format!("serialize origin_proof: {e}")))?,
+    );
 
     // Resolve optional saved snippet and freeze its current `snippet_version`.
     let snippet = if let Some(sid) = body.snippet_id {
@@ -305,6 +324,8 @@ pub async fn create_job(
     let input = CreateJobInput {
         tenant_id: tid,
         created_by_user_id: auth.user_id,
+        origin_agent_id,
+        origin_proof_json,
         request_id,
         request_digest,
         issued_at_unix_ms,
@@ -756,6 +777,18 @@ pub async fn rerun_job(
         "EXEC_DEVICE",
     )
     .await?;
+    let origin_proof = meshharbor_core::grants::resolve_http_origin(
+        &state.core,
+        tid,
+        auth.user_id,
+        body.pairing_code.as_deref(),
+    )
+    .await?;
+    let origin_agent_id = origin_proof.audit_origin_agent_id();
+    let origin_proof_json = Some(
+        serde_json::to_value(&origin_proof)
+            .map_err(|e| ApiError::Internal(format!("serialize origin_proof: {e}")))?,
+    );
     let jid = parse_uuid(&job_id, "job_id")?;
 
     let agent_ids: Vec<ObjectId> = body
@@ -790,6 +823,9 @@ pub async fn rerun_job(
             &PrepareRerunInput {
                 tenant_id: tid,
                 job_id: jid,
+                caller_user_id: Some(auth.user_id),
+                origin_agent_id,
+                origin_proof_json,
                 failed_only: body.failed_only,
                 include_unknown: body.include_unknown,
                 force: body.force,
@@ -1174,6 +1210,8 @@ mod tests {
         let make_job = |target_aid: ObjectId, label: &str| CreateJobInput {
             tenant_id: tid,
             created_by_user_id: creator_uid,
+            origin_agent_id: None,
+            origin_proof_json: None,
             request_id: Uuid::new_v4(),
             request_digest: [42u8; 32],
             issued_at_unix_ms: now_ms,

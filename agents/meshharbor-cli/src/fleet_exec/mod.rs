@@ -166,6 +166,42 @@ impl AttemptOutputAccumulator {
     }
 }
 
+fn is_management_grant_refusal(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("http 403")
+        && (msg.contains("management grant") || msg.contains("approved device"))
+}
+
+/// POST a Fleet Exec job or rerun request to the Control Plane, automatically
+/// proving this machine's management-grant origin with a single-use pairing code
+/// from the local enrolled `meshharbord` daemon when the org requires a grant.
+async fn post_json_with_grant_pairing(
+    cp: &ControlPlaneClient,
+    path: &str,
+    mut body: serde_json::Value,
+) -> Result<serde_json::Value> {
+    match cp.post_json::<_, serde_json::Value>(path, &body).await {
+        Ok(resp) => Ok(resp),
+        Err(first_err) if is_management_grant_refusal(&first_err) => {
+            let Some(code) = crate::localclient::grants_pair_code_for_tenant(cp.tenant_id()).await
+            else {
+                return Err(first_err);
+            };
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("pairing_code".to_string(), serde_json::Value::String(code));
+            }
+            cp.post_json::<_, serde_json::Value>(path, &body)
+                .await
+                .map_err(|retry_err| {
+                    anyhow::anyhow!(
+                        "{retry_err:#} (after management-grant pairing retry for: {first_err:#})"
+                    )
+                })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Submit a Fleet Exec job to the Control Plane orchestrator, stream real
 /// `OutputChunk.data_b64` bytes over SSE, render live `DEC 2026` Buildx progress
 /// on TTY (or clean raw byte output on piped single-host), or return immediately
@@ -189,7 +225,7 @@ pub async fn execute_fleet_job(req: FleetRunRequest) -> Result<i32> {
         "timeout_secs": req.timeout_secs.clamp(1, 3600),
         "fail_fast": req.fail_fast,
     });
-    let created: serde_json::Value = cp.post_json(&path, &body).await?;
+    let created: serde_json::Value = post_json_with_grant_pairing(&cp, &path, body).await?;
     let job_id = created
         .get("job")
         .and_then(|j| j.get("job_id"))
@@ -355,7 +391,7 @@ pub async fn cmd_rerun(
         "force": force,
         "secret_params": parsed_secrets,
     });
-    let resp: serde_json::Value = cp.post_json(&path, &body).await?;
+    let resp: serde_json::Value = post_json_with_grant_pairing(&cp, &path, body).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
         return Ok(0);
@@ -1320,5 +1356,18 @@ mod tests {
             10
         );
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn management_grant_refusal_classifier_only_matches_http_403_grant_denial() {
+        assert!(is_management_grant_refusal(&anyhow::anyhow!(
+            "POST /api/tenant/t/exec/jobs failed (HTTP 403): This action needs a management grant from an approved device or paired browser"
+        )));
+        assert!(!is_management_grant_refusal(&anyhow::anyhow!(
+            "POST /api/tenant/t/exec/jobs failed (HTTP 403): Missing EXEC_DEVICE permission"
+        )));
+        assert!(!is_management_grant_refusal(&anyhow::anyhow!(
+            "POST /api/tenant/t/exec/jobs failed (HTTP 401): token expired"
+        )));
     }
 }
