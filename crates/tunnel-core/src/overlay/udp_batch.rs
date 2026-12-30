@@ -6,12 +6,11 @@
 //! removed the receive drops. On Linux this module provides:
 //!
 //! - **`BatchRecv::new_gro`** (`32 × 64 KiB = 2 MiB`): `recvmmsg` + `UDP_GRO`
-//!   for shared high-volume sockets (`CarrierPlane`, `orgrelay/server`,
-//!   `orgrelay/backbone`).
+//!   for shared high-volume sockets (`CarrierPlane`, `orgrelay/server`).
 //! - **`BatchRecv::new_compact`** (`16 × 2048 B = 32 KiB` normal, `8 × 2048 B = 16 KiB`
-//!   constrained): `recvmmsg` WITHOUT `UDP_GRO` 64 KiB buffers, for per-peer
-//!   `orgrelay/client` sockets so bursts drain in one syscall without wasting
-//!   2 MiB per peer.
+//!   constrained): `recvmmsg` WITHOUT `UDP_GRO` 64 KiB buffers, for per-peer /
+//!   per-bridge sockets (`orgrelay/client`, `orgrelay/backbone`) so bursts drain
+//!   in one syscall without wasting 2 MiB THP per leg.
 //! - **`send_batch_mmsg` / `send_batch_mmsg_best_effort`**: Linux `sendmmsg`
 //!   for mixed destinations and lengths, advancing `&msgs[k..]` on partial
 //!   sends without ever duplicating `0..k`.

@@ -748,13 +748,20 @@ async fn bind_leg(sock: &UdpSocket, leg: &BridgeLeg, wire_addr: SocketAddr) -> i
     }
 }
 
+/// Per-bridge receive ring uses the compact profile (`16 × 2048 B = 32 KiB`
+/// normal, `8 × 2048 B = 16 KiB` constrained) rather than `new_gro` (`2 MiB`),
+/// matching `orgrelay/client`. Each relay can hold up to `MAX_SESSIONS_PER_RELAY`
+/// (256) concurrent two-leg bridges (512 sockets); `HEADER_LEN + MAX_CIPHERTEXT`
+/// is `1408 B <= 2048 B`, and under jemalloc + THP a `2 MiB` GRO arena faults a
+/// full `2 MiB` `AnonHugePage` per leg (`4 MiB`/bridge, >650 MiB on busy hubs),
+/// triggering cgroup `MemoryHigh` throttling and OOM kills.
 fn new_backbone_batch_recv(input: &UdpSocket, constrained: bool) -> io::Result<BatchRecv> {
-    if constrained {
-        BatchRecv::new_compact(input, COMPACT_SLOTS_CONSTRAINED)
+    let slots = if constrained {
+        COMPACT_SLOTS_CONSTRAINED
     } else {
-        BatchRecv::new_gro(input)
-            .or_else(|_| BatchRecv::new_compact(input, COMPACT_SLOTS_DEFAULT))
-    }
+        COMPACT_SLOTS_DEFAULT
+    };
+    BatchRecv::new_compact(input, slots)
 }
 
 async fn forward(
@@ -1715,5 +1722,34 @@ mod tests {
         assert!(!filter.blocks("::ffff:100.65.72.10".parse().unwrap()));
         assert!(filter.blocks("203.0.113.55".parse().unwrap()));
         assert!(filter.blocks("::ffff:203.0.113.55".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn backbone_batch_recv_uses_compact_buffers_to_bound_per_bridge_rss() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let normal = new_backbone_batch_recv(&sock, false).unwrap();
+        let constrained = new_backbone_batch_recv(&sock, true).unwrap();
+
+        assert!(
+            !normal.is_gro(),
+            "per-bridge backbone sockets must not allocate 2 MiB GRO/THP arenas"
+        );
+        assert!(!constrained.is_gro());
+        assert!(
+            normal.slot_buf_len() >= HEADER_LEN + MAX_CIPHERTEXT,
+            "compact slot must hold full backbone frame ({} >= {})",
+            normal.slot_buf_len(),
+            HEADER_LEN + MAX_CIPHERTEXT
+        );
+        let normal_bytes = normal.slot_count() * normal.slot_buf_len();
+        let constrained_bytes = constrained.slot_count() * constrained.slot_buf_len();
+        assert!(
+            normal_bytes <= 32 * 1024,
+            "per-leg normal backbone ring must stay <= 32 KiB, got {normal_bytes}"
+        );
+        assert!(
+            constrained_bytes <= 16 * 1024,
+            "per-leg constrained backbone ring must stay <= 16 KiB, got {constrained_bytes}"
+        );
     }
 }

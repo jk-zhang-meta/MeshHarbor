@@ -745,6 +745,16 @@ pub fn spawn_thread_watchdog(wd: Arc<Watchdog>) {
                 );
                 if let ThreadWatchdogVerdict::ForceExit { awake_stuck_for } = verdict {
                     let _ = awake_stuck_for;
+                    // Arm a kernel-level SIGALRM deadline FIRST — before any
+                    // stderr write, allocation, thread_dump, or route purge —
+                    // so a full stderr pipe, allocator lock, or Linux cgroup v2
+                    // `memory.high` throttling (`mem_cgroup_handle_over_high`)
+                    // can never freeze the watchdog exit indefinitely.
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+                        libc::alarm(10);
+                    }
                     // FR-97 P6e (#1538) — never `eprintln!` here: on a failing
                     // stderr it panics, this thread dies, and the exit below,
                     // the last line of defense, never happens.
@@ -772,6 +782,11 @@ pub fn spawn_thread_watchdog(wd: Arc<Watchdog>) {
                     // split-default first so a stalled host doesn't stay
                     // blackholed until the supervisor's restart reconciles it.
                     crate::purge_exit_routes();
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::_exit(STALL_EXIT_CODE);
+                    }
+                    #[cfg(not(unix))]
                     std::process::exit(STALL_EXIT_CODE);
                 }
             }
@@ -783,6 +798,15 @@ pub fn spawn_thread_watchdog(wd: Arc<Watchdog>) {
 /// extremely-unlikely-but-technically-possible case where exit
 /// doesn't terminate the process.
 pub fn force_exit_on_stall(stalled: &[(&'static str, Duration)]) -> bool {
+    // Arm the kernel deadline FIRST — before summary allocation, stderr,
+    // tracing, thread_dump, crash_recorder, or atexit — so cgroup memory.high
+    // throttling or a held lock cannot block process restart.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::alarm(10);
+    }
+
     // #2551 — with the stage each pump froze in. This takes the pump lock
     // `scan_at` has just released; were it ever held for good, `scan_at` would
     // have blocked first, and the thread watchdog exits without it.
