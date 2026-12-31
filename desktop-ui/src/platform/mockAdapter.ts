@@ -27,6 +27,8 @@ import {
   type DesktopAutostartState,
   type DesktopConfigEntry,
   type DesktopDeviceItem,
+  type DesktopDevicesPage,
+  type DesktopDevicesScope,
   type DesktopDeviceView,
   type DesktopFilesDirView,
   type DesktopMeshView,
@@ -1881,10 +1883,35 @@ export function createMockDesktopApi(): DesktopApi {
       async getDeviceView() {
         return buildMockDeviceView(getState())
       },
-      async getDevices(page = 1, perPage = 100) {
-        const list = getState().devices
+      async getDevicesPage(
+        page = 1,
+        perPage = 100,
+        scope?: DesktopDevicesScope,
+      ): Promise<DesktopDevicesPage> {
+        const all = getState().devices
+        const filtered =
+          scope === 'own' || scope === 'tenant'
+            ? all.filter((d) => !d.is_cross_tenant)
+            : all
         const start = Math.max(0, (page - 1) * perPage)
-        return list.slice(start, start + perPage).map((d) => ({ ...d, tags: [...(d.tags ?? [])] }))
+        const items = filtered
+          .slice(start, start + perPage)
+          .map((d) => ({ ...d, tags: [...(d.tags ?? [])] }))
+        return {
+          org: 'primary',
+          items,
+          total: filtered.length,
+          page,
+          per_page: perPage,
+          total_pages: Math.max(1, Math.ceil(filtered.length / Math.max(1, perPage))),
+          overlay: 'ok',
+          acl_mode: 'off',
+          superadmin_device: all.some((d) => Boolean(d.is_cross_tenant)),
+        }
+      },
+      async getDevices(page = 1, perPage = 100, scope?: DesktopDevicesScope) {
+        const res = await this.getDevicesPage(page, perPage, scope)
+        return res.items
       },
       async getMesh() {
         return buildMockMesh(getState())
@@ -1912,7 +1939,7 @@ export function createMockDesktopApi(): DesktopApi {
           rtt_ms: Number((baseRtt + (Math.random() * 2.4 - 1.2)).toFixed(1)),
         }
       },
-      async openRemote() {
+      async openRemote(_agentId: string, _org?: string, _tenantId?: string) {
         return { surface: 'browser' }
       },
       async openSharedRemote() {

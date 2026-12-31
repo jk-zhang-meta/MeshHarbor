@@ -187,7 +187,7 @@ export function PageHeader({
         )}
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="truncate text-[20px] font-semibold leading-tight tracking-[-0.02em] [color:var(--mh-ink)]">
+            <h1 className="truncate text-[20px] font-semibold leading-snug tracking-[-0.02em] [color:var(--mh-ink)]">
               {title}
             </h1>
             {badge}

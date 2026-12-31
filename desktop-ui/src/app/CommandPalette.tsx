@@ -19,6 +19,7 @@ import {
   Search,
   Sun,
   TerminalSquare,
+  User,
 } from 'lucide-react'
 import {
   desktopApi,
@@ -29,7 +30,11 @@ import {
 import { useI18n } from '@/lib/i18n'
 import { useTheme } from '@/lib/theme'
 import { cn } from '@/lib/cn'
-import { OsIcon, useToast } from '@/design-system'
+import { Badge, OsIcon, useToast } from '@/design-system'
+import {
+  formatCrossTenantOwnerLabel,
+  formatCrossTenantOwnerTooltip,
+} from '@/features/devices/DeviceInspectorDrawer'
 import { getVisibleDesktopRoutes } from './routes'
 import { useDesktopRouter } from './RouterContext'
 
@@ -42,6 +47,8 @@ interface PaletteItem {
   id: string
   group: 'pages' | 'devices' | 'actions'
   label: string
+  ownerBadge?: string
+  ownerTooltip?: string
   subtitle?: string
   keywords: string
   iconNode: React.ReactNode
@@ -99,17 +106,42 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     }
 
     const devices: DesktopDeviceItem[] = devicesQuery.data ?? []
-    for (const dev of devices.slice(0, 16)) {
+    for (const dev of devices) {
       const displayName = dev.display_name || dev.name || dev.id
       const isOnline = dev.is_online !== false && dev.status !== 'offline'
+      const isCrossTenant = Boolean(dev.is_cross_tenant)
+      const ownerLabel = isCrossTenant
+        ? (formatCrossTenantOwnerLabel(dev) ?? tr('其他账号', 'Other account'))
+        : undefined
+      const ownerTooltip = isCrossTenant ? formatCrossTenantOwnerTooltip(dev, tr) : undefined
+      const ownerKeywords = [
+        dev.owner_username ?? '',
+        dev.owner_display_name ?? '',
+        dev.tenant_name ?? '',
+      ].join(' ')
+      const tenantSubtitle =
+        isCrossTenant &&
+        dev.tenant_name &&
+        dev.tenant_name !== ownerLabel &&
+        dev.tenant_name !== dev.owner_username
+          ? dev.tenant_name
+          : null
+
       out.push({
         id: `device:${dev.id}`,
         group: 'devices',
         label: displayName,
-        subtitle: [dev.overlay_ip, dev.city || dev.country_code, isOnline ? tr('在线', 'Online') : tr('离线', 'Offline')]
+        ownerBadge: ownerLabel,
+        ownerTooltip,
+        subtitle: [
+          !isCrossTenant ? dev.overlay_ip : null,
+          tenantSubtitle,
+          dev.city || dev.country_code,
+          isOnline ? tr('在线', 'Online') : tr('离线', 'Offline'),
+        ]
           .filter(Boolean)
           .join(' · '),
-        keywords: `${displayName} ${dev.name} ${dev.overlay_ip ?? ''} ${dev.os ?? ''} ${(dev.tags ?? []).join(' ')}`.toLowerCase(),
+        keywords: `${displayName} ${dev.name} ${dev.overlay_ip ?? ''} ${dev.os ?? ''} ${ownerKeywords} ${(dev.tags ?? []).join(' ')}`.toLowerCase(),
         iconNode: <OsIcon os={dev.os} size={16} className="shrink-0 text-[var(--mh-ink-secondary)]" />,
         onSelect: () => {
           navigate('devices', { select: dev.id })
@@ -121,13 +153,19 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           id: `remote:${dev.id}`,
           group: 'devices',
           label: tr(`远程控制 · ${displayName}`, `Remote Control · ${displayName}`),
-          subtitle: dev.overlay_ip ?? dev.id,
-          keywords: `remote control 远程 远控 ${displayName} ${dev.overlay_ip ?? ''}`.toLowerCase(),
+          ownerBadge: ownerLabel,
+          ownerTooltip,
+          subtitle: isCrossTenant
+            ? [tenantSubtitle, dev.city || dev.country_code, tr('跨账号远控', 'Cross-account remote')]
+                .filter(Boolean)
+                .join(' · ')
+            : (dev.overlay_ip ?? dev.id),
+          keywords: `remote control 远程 远控 ${displayName} ${dev.name} ${dev.overlay_ip ?? ''} ${ownerKeywords}`.toLowerCase(),
           iconNode: <Monitor className="h-4 w-4 shrink-0 text-[var(--mh-primary-ink)]" strokeWidth={1.75} />,
           onSelect: () => {
             onOpenChange(false)
             void desktopApi.daemon
-              .openRemote(dev.id)
+              .openRemote(dev.id, undefined, dev.tenant_id ?? undefined)
               .then(() =>
                 toast.success(tr(`正在连接 ${displayName}…`, `Connecting to ${displayName}…`)),
               )
@@ -240,8 +278,19 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
       return items.filter((item) => item.group === 'pages' || item.group === 'actions')
     }
     const tokens = q.split(/\s+/).filter(Boolean)
-    return items.filter((item) => tokens.every((tok) => item.keywords.includes(tok)))
+    const matched = items.filter((item) => tokens.every((tok) => item.keywords.includes(tok)))
+    let deviceCount = 0
+    return matched.filter((item) => {
+      if (item.group !== 'devices') return true
+      deviceCount += 1
+      return deviceCount <= 32
+    })
   }, [deferredQuery, items])
+
+  useEffect(() => {
+    setQuery('')
+    setActiveIndex(0)
+  }, [epoch])
 
   useEffect(() => {
     if (open) {
@@ -348,6 +397,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                         <button
                           key={item.id}
                           type="button"
+                          data-testid={`palette-item-${item.id}`}
                           onMouseEnter={() => setActiveIndex(idx)}
                           onClick={item.onSelect}
                           data-active={isActive ? 'true' : 'false'}
@@ -360,7 +410,21 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                         >
                           {item.iconNode}
                           <div className="min-w-0 flex-1">
-                            <div className="truncate font-medium">{item.label}</div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="min-w-0 truncate font-medium">{item.label}</span>
+                              {item.ownerBadge && (
+                                <Badge
+                                  tone="warning"
+                                  size="xs"
+                                  className="max-w-[136px] shrink-0"
+                                  title={item.ownerTooltip}
+                                  data-testid={`palette-owner-badge-${item.id}`}
+                                >
+                                  <User className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                                  <span className="min-w-0 truncate">{item.ownerBadge}</span>
+                                </Badge>
+                              )}
+                            </div>
                             {item.subtitle ? (
                               <div className="truncate text-[11.5px] text-[var(--mh-ink-muted)]">
                                 {item.subtitle}
