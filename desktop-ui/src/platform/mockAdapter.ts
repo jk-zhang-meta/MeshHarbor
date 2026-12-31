@@ -1939,6 +1939,17 @@ export function createMockDesktopApi(): DesktopApi {
           rtt_ms: Number((baseRtt + (Math.random() * 2.4 - 1.2)).toFixed(1)),
         }
       },
+      async launchNativeViewer(input) {
+        const st = getState()
+        const tenantId = input.tenantId?.trim() || TENANT_ID
+        const launchGen = ++st.nextId
+        return {
+          session_key: `${tenantId}:${input.agentId}`,
+          launch_gen: launchGen,
+          viewer_path: 'mock://meshharbor-viewer',
+        }
+      },
+      async stopNativeViewer(_sessionKey: string, _launchGen?: number) {},
       async openRemote(_agentId: string, _org?: string, _tenantId?: string) {
         return { surface: 'browser' }
       },

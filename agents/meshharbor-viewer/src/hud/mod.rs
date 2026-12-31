@@ -325,6 +325,15 @@ impl HudController {
         }
     }
 
+    /// Dynamically update host input capabilities (`sas`, `mouse_rel`) so HUD buttons
+    /// such as `Ctrl+Alt+Del` reflect live host capabilities accurately.
+    pub fn set_host_input_caps(&mut self, host_caps: HostInputCaps) {
+        if self.state.host_caps != host_caps {
+            self.state.host_caps = host_caps;
+            self.recompute_layout();
+        }
+    }
+
     pub fn update_displays(&mut self, active: u8, displays: Vec<DisplayDescriptor>) {
         self.state.active_monitor = active;
         self.state.displays = displays;

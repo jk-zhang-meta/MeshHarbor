@@ -30,6 +30,7 @@ import {
   detectRuntimeOs,
   getAccountEpoch,
   isTauriRuntime,
+  launchRemoteControlSession,
   queryKeys,
   useAccountEpoch,
   useDocumentVisible,
@@ -148,6 +149,7 @@ export function OverviewPage() {
   useEffect(() => {
     setLivePings({})
     setInspectedDeviceId(null)
+    setOpeningRemoteId(null)
   }, [epoch])
 
   const statusQuery = useQuery({
@@ -412,20 +414,34 @@ export function OverviewPage() {
 
   const handleOpenRemote = useCallback(
     async (device: DesktopDeviceItem) => {
+      const startEpoch = getAccountEpoch()
+      const displayName = device.display_name?.trim() || device.name
       setOpeningRemoteId(device.id)
       try {
-        await desktopApi.daemon.openRemote(device.id, undefined, device.tenant_id ?? undefined)
+        const outcome = await launchRemoteControlSession({
+          agentId: device.id,
+          agentName: displayName,
+          tenantId: device.tenant_id ?? undefined,
+          audioEnabled: true,
+        })
+        if (!mountedRef.current || outcome.stale || getAccountEpoch() !== startEpoch) return
         toast.success(
-          tr(
-            `正在打开 ${device.display_name || device.name} 的远程会话…`,
-            `Opening remote session for ${device.display_name || device.name}…`,
-          ),
+          outcome.surface === 'browser'
+            ? tr(
+                `已在浏览器中打开 ${displayName} 的远程会话`,
+                `Opened ${displayName} remote session in browser`,
+              )
+            : tr(
+                `正在打开 ${displayName} 的远程桌面…`,
+                `Opening remote desktop for ${displayName}…`,
+              ),
         )
       } catch (err) {
+        if (!mountedRef.current || getAccountEpoch() !== startEpoch) return
         const msg = err instanceof Error ? err.message : String(err)
         toast.error(tr(`打开远程控制失败：${msg}`, `Failed to open remote session: ${msg}`))
       } finally {
-        if (mountedRef.current) setOpeningRemoteId(null)
+        if (mountedRef.current && getAccountEpoch() === startEpoch) setOpeningRemoteId(null)
       }
     },
     [toast, tr],

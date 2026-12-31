@@ -37,7 +37,7 @@ use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::datachannels::normalize_resolution_dims;
+use crate::datachannels::{HostInputCaps, normalize_resolution_dims};
 use crate::decode::GpuDecodeContext;
 use crate::error::{Result, ViewerError};
 
@@ -232,6 +232,9 @@ pub struct ViewerSessionOptions {
     pub is_cross_account: bool,
     /// Presenter-owned GPU device context enabling zero-copy `DecoderTier::VramHw`.
     pub gpu_context: GpuDecodeContext,
+    /// Initial host input capability hints (`sas`, `mouse_rel`) from the launch grant,
+    /// dynamically refreshed whenever signaling or `rc:video-info` announces live host caps.
+    pub host_input_caps: HostInputCaps,
 }
 
 /// Returns `true` ONLY for TLS-encrypted `wss://` URLs or strict loopback `ws://` URLs
@@ -727,6 +730,8 @@ pub struct SessionCreatedInfo {
     pub features_refused: Vec<String>,
     pub idle_secs: Option<u64>,
     pub resume_secs: Option<u64>,
+    /// Optional host input capabilities advertised on `rc:session.created` (`"input_caps"` / `"host_caps"`).
+    pub host_input_caps: Option<HostInputCaps>,
 }
 
 /// Typed server-to-controller signaling events received over `role=user` WS.
@@ -745,6 +750,8 @@ pub enum ServerSignalingEvent {
         quic_cert_sha256: Option<String>,
         /// Optional redacted HarborFabric QUIC direct auth token minted by server/host.
         quic_auth_token: Option<RedactedToken>,
+        /// Optional host input capabilities advertised on `rc:ready` (`"input_caps"` / `"host_caps"`).
+        host_input_caps: Option<HostInputCaps>,
     },
     SdpAnswer {
         session_id: String,
@@ -832,6 +839,10 @@ pub fn parse_server_signaling_msg(
                 .unwrap_or_default();
             let idle_secs = val.get("idle_secs").and_then(|v| v.as_u64());
             let resume_secs = val.get("resume_secs").and_then(|v| v.as_u64());
+            let host_input_caps = val
+                .get("input_caps")
+                .or_else(|| val.get("host_caps"))
+                .and_then(HostInputCaps::from_json_value);
 
             Some(ServerSignalingEvent::SessionCreated(SessionCreatedInfo {
                 session_id,
@@ -842,6 +853,7 @@ pub fn parse_server_signaling_msg(
                 features_refused,
                 idle_secs,
                 resume_secs,
+                host_input_caps,
             }))
         }
         "rc:consent.pending" => {
@@ -888,6 +900,10 @@ pub fn parse_server_signaling_msg(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(RedactedToken::new);
+            let host_input_caps = val
+                .get("input_caps")
+                .or_else(|| val.get("host_caps"))
+                .and_then(HostInputCaps::from_json_value);
             Some(ServerSignalingEvent::Ready {
                 session_id,
                 ice_servers,
@@ -895,6 +911,7 @@ pub fn parse_server_signaling_msg(
                 quic_endpoint,
                 quic_cert_sha256,
                 quic_auth_token,
+                host_input_caps,
             })
         }
         "rc:sdp.answer" => {

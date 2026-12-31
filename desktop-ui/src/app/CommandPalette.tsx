@@ -23,6 +23,8 @@ import {
 } from 'lucide-react'
 import {
   desktopApi,
+  getAccountEpoch,
+  launchRemoteControlSession,
   queryKeys,
   useAccountEpoch,
   type DesktopDeviceItem,
@@ -164,14 +166,33 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           iconNode: <Monitor className="h-4 w-4 shrink-0 text-[var(--mh-primary-ink)]" strokeWidth={1.75} />,
           onSelect: () => {
             onOpenChange(false)
-            void desktopApi.daemon
-              .openRemote(dev.id, undefined, dev.tenant_id ?? undefined)
-              .then(() =>
-                toast.success(tr(`正在连接 ${displayName}…`, `Connecting to ${displayName}…`)),
-              )
-              .catch((err) =>
-                toast.error(err instanceof Error ? err.message : tr('发起远控失败', 'Remote failed')),
-              )
+            const startEpoch = getAccountEpoch()
+            void launchRemoteControlSession({
+              agentId: dev.id,
+              agentName: displayName,
+              tenantId: dev.tenant_id ?? undefined,
+              audioEnabled: true,
+            })
+              .then((outcome) => {
+                if (outcome.stale || getAccountEpoch() !== startEpoch) return
+                toast.success(
+                  outcome.surface === 'browser'
+                    ? tr(
+                        `已在浏览器中打开 ${displayName} 的远程会话`,
+                        `Opened ${displayName} remote session in browser`,
+                      )
+                    : tr(
+                        `正在打开 ${displayName} 的远程桌面…`,
+                        `Opening remote desktop for ${displayName}…`,
+                      ),
+                )
+              })
+              .catch((err) => {
+                if (getAccountEpoch() !== startEpoch) return
+                toast.error(
+                  err instanceof Error ? err.message : tr('发起远控失败', 'Remote failed'),
+                )
+              })
           },
         })
       }

@@ -1273,7 +1273,7 @@ async fn paired_handoff(
 /// `tenant_id`, falling back to the primary enrollment (`Request::GrantsPair`)
 /// when `tenant_id` is a foreign organization for a superadmin management
 /// device. Returns `(code, used_primary_fallback)`.
-async fn pairing_code(tenant_id: &str) -> Option<(meshharbor_localapi::Secret, bool)> {
+pub(crate) async fn pairing_code(tenant_id: &str) -> Option<(meshharbor_localapi::Secret, bool)> {
     let reply = crate::localapi_pool::with_client(|c| {
         let request = meshharbor_localapi::Request::GrantsPairForTenant {
             tenant_id: tenant_id.to_owned(),

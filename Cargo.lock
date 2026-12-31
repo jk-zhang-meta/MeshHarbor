@@ -5099,6 +5099,7 @@ dependencies = [
  "webview2-com",
  "windows-core 0.61.2",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -5326,12 +5327,16 @@ dependencies = [
  "anyhow",
  "arboard",
  "async-trait",
+ "audiopus",
  "base64 0.22.1",
  "bitflags 2.13.1",
  "bytes",
+ "cpal",
+ "env-libvpx-sys",
  "flate2",
  "futures",
  "hex",
+ "libloading 0.8.9",
  "meshharbor-id",
  "meshharbor-remote-control",
  "openh264",
@@ -5527,13 +5532,19 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "libloading 0.8.9",
  "meshharbor-id",
  "meshharbor-rc-viewer-core",
  "meshharbor-remote-control",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-quartz-core",
  "parking_lot",
  "raw-window-handle",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "softbuffer",
  "tao",
  "thiserror 2.0.18",
@@ -5541,6 +5552,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.59.0",
  "x11rb",
  "zeroize",
 ]
@@ -6296,15 +6308,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-metal"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
+dependencies = [
+ "bitflags 2.13.1",
+ "objc2",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-quartz-core"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f"
 dependencies = [
  "bitflags 2.13.1",
+ "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-video",
  "objc2-foundation",
+ "objc2-metal",
 ]
 
 [[package]]

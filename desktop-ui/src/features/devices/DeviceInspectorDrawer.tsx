@@ -12,6 +12,7 @@ import {
   Clock,
   Copy,
   Cpu,
+  ExternalLink,
   Globe2,
   Lock,
   MapPin,
@@ -30,6 +31,7 @@ import {
 import {
   desktopApi,
   getAccountEpoch,
+  launchRemoteControlSession,
   type DesktopDeviceItem,
   type DesktopDevicePeer,
   type DesktopDeviceView,
@@ -556,6 +558,7 @@ export function DeviceInspectorDrawer({
   const [tagDraft, setTagDraft] = useState('')
   const [savingTags, setSavingTags] = useState(false)
   const [openingRemote, setOpeningRemote] = useState(false)
+  const [openingBrowserRemote, setOpeningBrowserRemote] = useState(false)
   const [sendingWol, setSendingWol] = useState(false)
   const [pendingPowerAction, setPendingPowerAction] = useState<DevicePowerAction | null>(null)
   const [sendingPower, setSendingPower] = useState(false)
@@ -616,20 +619,57 @@ export function DeviceInspectorDrawer({
 
   const handleOpenRemote = useCallback(async () => {
     if (!device) return
+    const startEpoch = getAccountEpoch()
+    const targetName = device.display_name?.trim() || device.name
     setOpeningRemote(true)
     try {
-      await desktopApi.daemon.openRemote(device.id, undefined, device.tenant_id ?? undefined)
+      const outcome = await launchRemoteControlSession({
+        agentId: device.id,
+        agentName: targetName,
+        tenantId: device.tenant_id ?? undefined,
+        audioEnabled: true,
+      })
+      if (!mountedRef.current || outcome.stale || getAccountEpoch() !== startEpoch) return
       toast.success(
-        tr(
-          `正在打开 ${device.display_name || device.name} 的远程会话…`,
-          `Opening remote session for ${device.display_name || device.name}…`,
-        ),
+        outcome.surface === 'browser'
+          ? tr(
+              `已在浏览器中打开 ${targetName} 的远程会话`,
+              `Opened ${targetName} remote session in browser`,
+            )
+          : tr(
+              `正在打开 ${targetName} 的远程桌面…`,
+              `Opening remote desktop for ${targetName}…`,
+            ),
       )
     } catch (err) {
+      if (!mountedRef.current || getAccountEpoch() !== startEpoch) return
       const msg = err instanceof Error ? err.message : String(err)
       toast.error(tr(`打开远程控制失败：${msg}`, `Failed to open remote session: ${msg}`))
     } finally {
-      setOpeningRemote(false)
+      if (mountedRef.current) setOpeningRemote(false)
+    }
+  }, [device, toast, tr])
+
+  const handleOpenRemoteInBrowser = useCallback(async () => {
+    if (!device) return
+    const startEpoch = getAccountEpoch()
+    const targetName = device.display_name?.trim() || device.name
+    setOpeningBrowserRemote(true)
+    try {
+      await desktopApi.daemon.openRemote(device.id, undefined, device.tenant_id ?? undefined)
+      if (!mountedRef.current || getAccountEpoch() !== startEpoch) return
+      toast.success(
+        tr(
+          `正在浏览器中打开 ${targetName} 的远程会话…`,
+          `Opening ${targetName} remote session in browser…`,
+        ),
+      )
+    } catch (err) {
+      if (!mountedRef.current || getAccountEpoch() !== startEpoch) return
+      const msg = err instanceof Error ? err.message : String(err)
+      toast.error(tr(`在浏览器中打开失败：${msg}`, `Failed to open in browser: ${msg}`))
+    } finally {
+      if (mountedRef.current) setOpeningBrowserRemote(false)
     }
   }, [device, toast, tr])
 
@@ -914,8 +954,9 @@ export function DeviceInspectorDrawer({
                   <Button
                     variant="primary"
                     size="sm"
-                    block
-                    disabled={!online}
+                    block={!online}
+                    className={online ? 'min-w-0 flex-1' : undefined}
+                    disabled={!online || openingBrowserRemote}
                     loading={openingRemote}
                     icon={<Monitor className="h-3.5 w-3.5" aria-hidden="true" />}
                     onClick={() => void handleOpenRemote()}
@@ -925,6 +966,20 @@ export function DeviceInspectorDrawer({
                       ? tr('远程控制', 'Remote Control')
                       : tr('设备离线，无法远控', 'Offline · Remote Unavailable')}
                   </Button>
+                  {online && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="shrink-0"
+                      disabled={openingRemote}
+                      loading={openingBrowserRemote}
+                      icon={<ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />}
+                      onClick={() => void handleOpenRemoteInBrowser()}
+                      data-testid="inspector-remote-browser-btn"
+                    >
+                      {tr('在浏览器中打开', 'Open in Browser')}
+                    </Button>
+                  )}
                 </div>
               )}
             </div>

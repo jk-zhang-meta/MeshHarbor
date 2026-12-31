@@ -326,9 +326,13 @@ describe('Superadmin Management Device Desktop UI (Track 1B)', () => {
       overlay_ip: '100.64.0.10',
       rtt_ms: 9.2,
     })
-    const openRemoteSpy = vi
-      .spyOn(mockDesktopApi.daemon, 'openRemote')
-      .mockResolvedValue({ surface: 'browser' })
+    const launchNativeSpy = vi
+      .spyOn(mockDesktopApi.daemon, 'launchNativeViewer')
+      .mockResolvedValue({
+        session_key: `${FOREIGN_TENANT_ID}:${CROSS_MAC_ID}`,
+        launch_gen: 1,
+        viewer_path: 'mock://meshharbor-viewer',
+      })
 
     renderWithAppProviders(<DevicesPage />)
 
@@ -353,10 +357,15 @@ describe('Superadmin Management Device Desktop UI (Track 1B)', () => {
     })
     expect(pingSpy).toHaveBeenCalledWith('100.64.0.10', 4000)
 
-    // Remote Control passes tenant_id cleanly
+    // Remote Control launches native viewer first with tenantId cleanly
     fireEvent.click(screen.getByTestId(`device-remote-${CROSS_MAC_ID}`))
     await waitFor(() => {
-      expect(openRemoteSpy).toHaveBeenCalledWith(CROSS_MAC_ID, undefined, FOREIGN_TENANT_ID)
+      expect(launchNativeSpy).toHaveBeenCalledWith({
+        agentId: CROSS_MAC_ID,
+        agentName: 'Chentao Mac mini',
+        tenantId: FOREIGN_TENANT_ID,
+        audioEnabled: true,
+      })
     })
 
     // Scope toggle switches to own-account devices only and back
@@ -445,7 +454,14 @@ describe('Superadmin Management Device Desktop UI (Track 1B)', () => {
     })
   })
 
-  it('DeviceInspectorDrawer shows owner details, hides overlay Ping, and passes tenantId on Remote Control', async () => {
+  it('DeviceInspectorDrawer shows owner details, hides overlay Ping, launches native viewer on primary RC, and offers Open in Browser escape hatch', async () => {
+    const launchNativeSpy = vi
+      .spyOn(mockDesktopApi.daemon, 'launchNativeViewer')
+      .mockResolvedValue({
+        session_key: `${FOREIGN_TENANT_ID}:${CROSS_MAC_ID}`,
+        launch_gen: 2,
+        viewer_path: 'mock://meshharbor-viewer',
+      })
     const openRemoteSpy = vi
       .spyOn(mockDesktopApi.daemon, 'openRemote')
       .mockResolvedValue({ surface: 'browser' })
@@ -470,15 +486,30 @@ describe('Superadmin Management Device Desktop UI (Track 1B)', () => {
 
     fireEvent.click(screen.getByTestId('inspector-remote-btn'))
     await waitFor(() => {
+      expect(launchNativeSpy).toHaveBeenCalledWith({
+        agentId: CROSS_MAC_ID,
+        agentName: 'Chentao Mac mini',
+        tenantId: FOREIGN_TENANT_ID,
+        audioEnabled: true,
+      })
+    })
+    expect(openRemoteSpy).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByTestId('inspector-remote-browser-btn'))
+    await waitFor(() => {
       expect(openRemoteSpy).toHaveBeenCalledWith(CROSS_MAC_ID, undefined, FOREIGN_TENANT_ID)
     })
   })
 
-  it('OverviewPage shows owner badge, hides overlay Ping on cross-tenant rows, and passes tenantId on Remote Control', async () => {
+  it('OverviewPage shows owner badge, hides overlay Ping on cross-tenant rows, and launches native viewer with tenantId on Remote Control', async () => {
     vi.spyOn(mockDesktopApi.daemon, 'getDevices').mockResolvedValue(SAMPLE_DEVICES)
-    const openRemoteSpy = vi
-      .spyOn(mockDesktopApi.daemon, 'openRemote')
-      .mockResolvedValue({ surface: 'browser' })
+    const launchNativeSpy = vi
+      .spyOn(mockDesktopApi.daemon, 'launchNativeViewer')
+      .mockResolvedValue({
+        session_key: `${FOREIGN_TENANT_ID}:${CROSS_MAC_ID}`,
+        launch_gen: 3,
+        viewer_path: 'mock://meshharbor-viewer',
+      })
 
     renderWithAppProviders(<OverviewPage />)
 
@@ -494,11 +525,16 @@ describe('Superadmin Management Device Desktop UI (Track 1B)', () => {
 
     fireEvent.click(screen.getByTestId(`overview-remote-btn-${CROSS_MAC_ID}`))
     await waitFor(() => {
-      expect(openRemoteSpy).toHaveBeenCalledWith(CROSS_MAC_ID, undefined, FOREIGN_TENANT_ID)
+      expect(launchNativeSpy).toHaveBeenCalledWith({
+        agentId: CROSS_MAC_ID,
+        agentName: 'Chentao Mac mini',
+        tenantId: FOREIGN_TENANT_ID,
+        audioEnabled: true,
+      })
     })
   })
 
-  it('CommandPalette finds cross-tenant devices beyond index 16 by owner handle and passes tenantId on Remote Control', async () => {
+  it('CommandPalette finds cross-tenant devices beyond index 16 by owner handle and launches native viewer with tenantId on Remote Control', async () => {
     const manyOwnDevices: DesktopDeviceItem[] = Array.from({ length: 18 }, (_, i) => ({
       id: `6af73601241993a1ecba00${String(i).padStart(2, '0')}`,
       name: `own-node-${i}`,
@@ -515,9 +551,13 @@ describe('Superadmin Management Device Desktop UI (Track 1B)', () => {
       ...manyOwnDevices,
       SAMPLE_DEVICES[2]!,
     ])
-    const openRemoteSpy = vi
-      .spyOn(mockDesktopApi.daemon, 'openRemote')
-      .mockResolvedValue({ surface: 'browser' })
+    const launchNativeSpy = vi
+      .spyOn(mockDesktopApi.daemon, 'launchNativeViewer')
+      .mockResolvedValue({
+        session_key: `${FOREIGN_TENANT_ID}:${CROSS_MAC_ID}`,
+        launch_gen: 4,
+        viewer_path: 'mock://meshharbor-viewer',
+      })
 
     renderWithAppProviders(<CommandPalette open onOpenChange={() => {}} />)
 
@@ -531,7 +571,12 @@ describe('Superadmin Management Device Desktop UI (Track 1B)', () => {
 
     fireEvent.click(remoteItem)
     await waitFor(() => {
-      expect(openRemoteSpy).toHaveBeenCalledWith(CROSS_MAC_ID, undefined, FOREIGN_TENANT_ID)
+      expect(launchNativeSpy).toHaveBeenCalledWith({
+        agentId: CROSS_MAC_ID,
+        agentName: 'Chentao Mac mini',
+        tenantId: FOREIGN_TENANT_ID,
+        audioEnabled: true,
+      })
     })
   })
 

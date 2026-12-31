@@ -119,6 +119,8 @@ import type {
   LocalVpnSubscriptionItem,
   LocalVpnTemplateItem,
   LocalVpnUpsertSubscriptionInput,
+  NativeViewerLaunchInput,
+  NativeViewerLaunchResponse,
   NormalizedDesktopInvitation,
   PickedGameExecutable,
   PortForwardCreateRequest,
@@ -254,6 +256,127 @@ let tauriAuthListenerBound = false
 let cachedDevicesForFallback: DesktopDeviceItem[] = []
 let cachedSafeBrowserCapabilities: SafeBrowserCapabilities | null = null
 let cachedActiveTenantId: string | null = null
+
+interface NativeViewerSessionRecord {
+  agentName: string | null
+  highestGen: number
+  closedGen: number
+  lastEventKey: string | null
+}
+
+const activeNativeViewerSessions = new Map<string, NativeViewerSessionRecord>()
+
+const NATIVE_VIEWER_FALLBACK_PATTERNS: readonly RegExp[] = [
+  /native viewer binary not found/i,
+  /resolved native viewer path is a directory/i,
+  /cannot (?:locate current executable|determine desktop executable directory|resolve viewer path)/i,
+  /failed to spawn native viewer/i,
+  /command\s+cmd_launch_native_viewer\s+not found/i,
+  /\b(?:enoent|eacces)\b.*meshharbor-viewer/i,
+]
+
+export function isNativeViewerUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '')
+  if (!msg.trim()) return false
+  return NATIVE_VIEWER_FALLBACK_PATTERNS.some((re) => re.test(msg))
+}
+
+function getOrCreateViewerSessionRecord(sessionKey: string): NativeViewerSessionRecord {
+  let rec = activeNativeViewerSessions.get(sessionKey)
+  if (!rec) {
+    rec = { agentName: null, highestGen: 0, closedGen: 0, lastEventKey: null }
+    activeNativeViewerSessions.set(sessionKey, rec)
+    if (activeNativeViewerSessions.size > 64) {
+      const oldest = activeNativeViewerSessions.keys().next().value
+      if (oldest) activeNativeViewerSessions.delete(oldest)
+    }
+  }
+  return rec
+}
+
+export function rememberNativeViewerSession(
+  sessionKey: string,
+  launchGen: number,
+  agentName: string,
+): void {
+  const key = sessionKey.trim()
+  const name = agentName.trim()
+  if (!key) return
+  const rec = getOrCreateViewerSessionRecord(key)
+  if (launchGen > rec.highestGen) {
+    rec.highestGen = launchGen
+    rec.lastEventKey = null
+  }
+  // Never resurrect a session whose launch_gen already received a terminal `closed` event.
+  if (name && launchGen >= rec.highestGen && launchGen > rec.closedGen) {
+    rec.agentName = name
+  }
+}
+
+export function getNativeViewerSessionName(sessionKey: string | undefined): string | null {
+  if (!sessionKey) return null
+  return activeNativeViewerSessions.get(sessionKey.trim())?.agentName ?? null
+}
+
+/**
+ * Unified generation-aware RC-state registry shared by `launchRemoteControlSession` and
+ * `useDesktopBridge` (P2-01): rejects delayed events from superseded or already-closed
+ * generations and deduplicates repeated transitions.
+ */
+export function evaluateNativeViewerRcEvent(
+  sessionKey: string,
+  launchGen: number,
+  eventKey: string,
+  isClosed: boolean,
+): { accept: boolean; agentName: string | null } {
+  const key = sessionKey.trim()
+  if (!key) {
+    return { accept: true, agentName: null }
+  }
+  const rec = getOrCreateViewerSessionRecord(key)
+  if (launchGen > 0) {
+    if (launchGen < rec.highestGen || launchGen <= rec.closedGen) {
+      return { accept: false, agentName: null }
+    }
+    if (launchGen > rec.highestGen) {
+      rec.highestGen = launchGen
+      rec.lastEventKey = null
+    }
+  }
+  const agentName = rec.agentName
+  if (isClosed) {
+    if (launchGen > rec.closedGen) {
+      rec.closedGen = launchGen
+    }
+    if (launchGen === 0 || launchGen >= rec.highestGen) {
+      rec.agentName = null
+    }
+    rec.lastEventKey = null
+    return { accept: true, agentName }
+  }
+  if (rec.lastEventKey === eventKey) {
+    return { accept: false, agentName }
+  }
+  rec.lastEventKey = eventKey
+  return { accept: true, agentName }
+}
+
+export function clearNativeViewerSession(sessionKey: string | undefined, launchGen?: number): void {
+  if (!sessionKey) return
+  const key = sessionKey.trim()
+  const rec = activeNativeViewerSessions.get(key)
+  if (!rec) return
+  if (typeof launchGen === 'number' && launchGen > 0) {
+    if (launchGen > rec.closedGen) rec.closedGen = launchGen
+    if (launchGen >= rec.highestGen) {
+      rec.agentName = null
+      rec.lastEventKey = null
+    }
+    return
+  }
+  rec.agentName = null
+  rec.lastEventKey = null
+}
 
 function recordObservedTenantId(raw: unknown): void {
   if (typeof raw === 'string') {
@@ -412,6 +535,7 @@ export function bumpAccountEpoch(nextAuthEpoch?: number | null): number {
   cachedDevicesForFallback = []
   cachedSafeBrowserCapabilities = null
   cachedActiveTenantId = null
+  activeNativeViewerSessions.clear()
   queryClient.clear()
   notifyEpochListeners()
   return accountEpoch
@@ -540,6 +664,8 @@ export interface DesktopApi {
     ): Promise<DesktopDevicesPage>
     getMesh(): Promise<DesktopMeshView>
     ping(target: string, timeoutMs?: number): Promise<DesktopPingResult>
+    launchNativeViewer(input: NativeViewerLaunchInput): Promise<NativeViewerLaunchResponse>
+    stopNativeViewer(sessionKey: string, launchGen?: number): Promise<void>
     openRemote(agentId: string, org?: string, tenantId?: string): Promise<unknown>
     openSharedRemote(shareId: string): Promise<unknown>
     openWebConsole(): Promise<void>
@@ -1609,6 +1735,36 @@ function createTauriDesktopApi(): DesktopApi {
           target,
           timeoutMs: timeoutMs ?? null,
           preferV6: null,
+        })
+      },
+      async launchNativeViewer(
+        input: NativeViewerLaunchInput,
+      ): Promise<NativeViewerLaunchResponse> {
+        const normalizedTenantId = normalizeOptionalString(input.tenantId)
+        const normalizedOrg = normalizeOptionalString(input.org)
+        const normalizedShareGrantId = normalizeOptionalString(input.shareGrantId)
+        const req: Record<string, unknown> = {
+          agentId: input.agentId,
+          agentName: input.agentName,
+          org: normalizedOrg,
+          tenantId: normalizedTenantId,
+          audioEnabled: input.audioEnabled ?? true,
+        }
+        if (normalizedShareGrantId) {
+          req.shareGrantId = normalizedShareGrantId
+        }
+        if (typeof input.permissions === 'string' && input.permissions.trim()) {
+          req.permissions = input.permissions.trim()
+        }
+        if (typeof input.escapeHotkey === 'string' && input.escapeHotkey.trim()) {
+          req.escapeHotkey = input.escapeHotkey.trim()
+        }
+        return invokeTauri<NativeViewerLaunchResponse>('cmd_launch_native_viewer', { req })
+      },
+      async stopNativeViewer(sessionKey: string, launchGen?: number): Promise<void> {
+        await invokeTauri('cmd_stop_native_viewer', {
+          sessionKey,
+          launchGen: typeof launchGen === 'number' && Number.isFinite(launchGen) ? Math.trunc(launchGen) : null,
         })
       },
       async openRemote(agentId: string, org?: string, tenantId?: string) {
@@ -3140,4 +3296,61 @@ export const desktopApi: DesktopApi = {
   alerts: createDomainProxy('alerts'),
   terminal: createDomainProxy('terminal'),
   lifecycle: createDomainProxy('lifecycle'),
+}
+
+export interface RemoteControlLaunchOutcome {
+  surface: 'native' | 'browser'
+  stale?: boolean
+  sessionKey?: string
+  launchGen?: number
+}
+
+/**
+ * Primary Remote Control launcher: attempts the crash-isolated native viewer
+ * first via `cmd_launch_native_viewer` and ONLY falls back to browser remote
+ * (`cmd_open_remote`) when the native viewer binary is missing or fails to spawn.
+ * Auth, permission, validation, and account-switch errors NEVER silently fall back.
+ */
+export async function launchRemoteControlSession(
+  input: NativeViewerLaunchInput,
+): Promise<RemoteControlLaunchOutcome> {
+  const startEpoch = getAccountEpoch()
+  try {
+    const res = await desktopApi.daemon.launchNativeViewer({
+      ...input,
+      audioEnabled: input.audioEnabled ?? true,
+    })
+    if (getAccountEpoch() !== startEpoch) {
+      if (res?.session_key) {
+        void desktopApi.daemon
+          .stopNativeViewer(res.session_key, res.launch_gen)
+          .catch(() => {})
+      }
+      return { surface: 'native', stale: true }
+    }
+    if (res?.session_key) {
+      rememberNativeViewerSession(res.session_key, res.launch_gen, input.agentName)
+    }
+    return {
+      surface: 'native',
+      sessionKey: res?.session_key,
+      launchGen: res?.launch_gen,
+    }
+  } catch (err) {
+    if (getAccountEpoch() !== startEpoch) {
+      return { surface: 'native', stale: true }
+    }
+    if (!isNativeViewerUnavailableError(err)) {
+      throw err
+    }
+    await desktopApi.daemon.openRemote(
+      input.agentId,
+      input.org ?? undefined,
+      input.tenantId ?? undefined,
+    )
+    return {
+      surface: 'browser',
+      stale: getAccountEpoch() !== startEpoch,
+    }
+  }
 }

@@ -48,10 +48,11 @@ use crate::audio::{AudioPacketSeq, OpusAudioPacket};
 use crate::datachannels::{
     CLIPBOARD_CHUNK_BYTES, ClipboardInMsg, ClipboardWireFrame, ControlInMsg, ControlOutMsg,
     CursorMsg, DC_CLIPBOARD, DC_CONTROL, DC_CURSOR, DC_FILES, DC_INPUT, DC_INPUT_RELIABLE,
-    DC_PRIVACY, DC_VIDEO_BYTES, Fr17ChunkReassembler, HostInputCaps, InputMsg, PrivacyOutMsg,
-    PrivacyStateMsg, VideoBytesFrame, encode_clipboard_write, parse_clipboard_in_msg,
-    parse_control_in_msg, parse_cursor_msg, parse_privacy_state_msg, parse_video_bytes_frame,
-    serialize_input_msg, validate_clipboard_wire_frame,
+    DC_PRIVACY, DC_VIDEO_BYTES, FILES_DC_CHUNK_BYTES, FilesWireFrame, Fr17ChunkReassembler,
+    HostInputCaps, InputMsg, PrivacyOutMsg, PrivacyStateMsg, VideoBytesFrame,
+    encode_clipboard_write, parse_clipboard_in_msg, parse_control_in_msg, parse_cursor_msg,
+    parse_privacy_state_msg, parse_video_bytes_frame, serialize_input_msg,
+    validate_clipboard_wire_frame, validate_files_control_json,
 };
 use crate::decode::VideoCodec;
 use crate::error::{Result, ViewerError};
@@ -213,6 +214,17 @@ pub trait MediaTransport: Send + Sync {
     async fn send_privacy(&self, _msg: &PrivacyOutMsg) -> Result<()> {
         Err(ViewerError::DataChannel(
             "privacy channel not supported by this transport".into(),
+        ))
+    }
+    /// Send a control JSON message or binary payload chunk on the `"files"` channel
+    /// (gated on `Permissions::FILES`), honoring an optional per-transfer cancel token.
+    async fn send_files_frame(
+        &self,
+        _frame: FilesWireFrame,
+        _cancel: &CancellationToken,
+    ) -> Result<()> {
+        Err(ViewerError::DataChannel(
+            "files channel not supported by this transport".into(),
         ))
     }
     /// Notify the transport that the host's video `stream_gen` advanced (monitor/codec switch)
@@ -1022,6 +1034,82 @@ impl MediaTransport for WebRtcMediaTransport {
         dc.send_text(json)
             .await
             .map_err(|e| ViewerError::DataChannel(format!("privacy DC send failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn send_files_frame(
+        &self,
+        frame: FilesWireFrame,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if self.cancel.is_cancelled() || cancel.is_cancelled() {
+            return Err(ViewerError::Cancelled);
+        }
+        let dc = self.channels.lock().files.clone();
+        let Some(dc) = dc else {
+            return Err(ViewerError::DataChannel(
+                "files DC not permitted/initialized".into(),
+            ));
+        };
+        if is_dc_dead(&dc) || dc.ready_state() != RTCDataChannelState::Open {
+            return Err(ViewerError::DataChannel(format!(
+                "files DC not open ({:?})",
+                dc.ready_state()
+            )));
+        }
+        match frame {
+            FilesWireFrame::TextJson(txt) => {
+                validate_files_control_json(&txt)?;
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return Err(ViewerError::Cancelled),
+                    _ = cancel.cancelled() => return Err(ViewerError::Cancelled),
+                    res = dc.send_text(txt) => {
+                        res.map_err(|e| {
+                            ViewerError::DataChannel(format!("files DC text send failed: {e}"))
+                        })?;
+                    }
+                }
+            }
+            FilesWireFrame::Binary(bin) => {
+                for chunk in bin.chunks(FILES_DC_CHUNK_BYTES) {
+                    if self.cancel.is_cancelled() || cancel.is_cancelled() {
+                        return Err(ViewerError::Cancelled);
+                    }
+                    if is_dc_dead(&dc) || dc.ready_state() != RTCDataChannelState::Open {
+                        return Err(ViewerError::DataChannel("files DC closed during upload".into()));
+                    }
+                    // Bounded SCTP send-buffer backpressure so large uploads never overflow webrtc-rs.
+                    while dc.buffered_amount().await > 512 * 1024 {
+                        if self.cancel.is_cancelled() || cancel.is_cancelled() {
+                            return Err(ViewerError::Cancelled);
+                        }
+                        if is_dc_dead(&dc) || dc.ready_state() != RTCDataChannelState::Open {
+                            return Err(ViewerError::DataChannel(
+                                "files DC closed while waiting for buffer drain".into(),
+                            ));
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => return Err(ViewerError::Cancelled),
+                            _ = cancel.cancelled() => return Err(ViewerError::Cancelled),
+                            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                        }
+                    }
+                    let payload = bytes::Bytes::copy_from_slice(chunk);
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => return Err(ViewerError::Cancelled),
+                        _ = cancel.cancelled() => return Err(ViewerError::Cancelled),
+                        res = dc.send(&payload) => {
+                            res.map_err(|e| {
+                                ViewerError::DataChannel(format!("files DC binary send failed: {e}"))
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

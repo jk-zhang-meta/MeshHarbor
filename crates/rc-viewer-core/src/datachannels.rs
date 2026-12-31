@@ -43,6 +43,10 @@ pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 /// Strictly below `webrtc-rs`'s 64 KiB SCTP max message size (uniform across JSON and binary chunks).
 pub const CLIPBOARD_CHUNK_BYTES: usize = 14 * 1024;
 pub const CLIPBOARD_BINARY_CHUNK_BYTES: usize = CLIPBOARD_CHUNK_BYTES;
+/// SCTP-safe binary chunk ceiling for `"files"` DataChannel writes (`16 KiB` < 64 KiB SCTP limit).
+pub const FILES_DC_CHUNK_BYTES: usize = 16 * 1024;
+/// Maximum JSON control payload size on the `"files"` channel (`64 KiB`).
+pub const MAX_FILES_CONTROL_JSON_BYTES: usize = 64 * 1024;
 /// Maximum concurrent incomplete inbound clipboard text reassemblies.
 pub const MAX_INCOMPLETE_CLIPBOARD_REASSEMBLIES: usize = 16;
 /// Expiry TTL for incomplete inbound clipboard text reassemblies (15 s).
@@ -696,6 +700,40 @@ pub struct HostInputCaps {
     pub sas: bool,
 }
 
+impl HostInputCaps {
+    /// Parse host input capability tokens (`"sas"`, `"mouse-rel"` / `"mouse_rel"`).
+    pub fn from_wire_caps<S: AsRef<str>>(caps: &[S]) -> Self {
+        let mut out = Self::default();
+        for raw in caps {
+            match raw.as_ref().trim().to_ascii_lowercase().as_str() {
+                "sas" => out.sas = true,
+                "mouse-rel" | "mouse_rel" => out.mouse_rel = true,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Parse optional host input capabilities from either a JSON array (`["sas","mouse-rel"]`)
+    /// or a JSON object (`{"sas":true,"mouse_rel":true}` / `{"mouse-rel":true}`).
+    pub fn from_json_value(val: &serde_json::Value) -> Option<Self> {
+        if let Some(arr) = val.as_array() {
+            let tokens: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+            return Some(Self::from_wire_caps(&tokens));
+        }
+        if let Some(obj) = val.as_object() {
+            let sas = obj.get("sas").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mouse_rel = obj
+                .get("mouse_rel")
+                .or_else(|| obj.get("mouse-rel"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return Some(Self { mouse_rel, sas });
+        }
+        None
+    }
+}
+
 impl InputMsg {
     /// Heartbeats keep the controlled host's 1500 ms input lease alive without
     /// counting as interactive user motion for video QoS / lossless still tiles.
@@ -1091,6 +1129,8 @@ pub enum ControlInMsg {
         stream_gen: u64,
         /// Active captured monitor index, when reported by host.
         monitor: Option<u8>,
+        /// Optional host input capabilities advertised by the host (`"input_caps"` / `"host_caps"`).
+        host_input_caps: Option<HostInputCaps>,
     },
     MonitorState {
         ok: bool,
@@ -1175,6 +1215,10 @@ pub fn parse_control_in_msg(raw: &str) -> Result<ControlInMsg> {
                 .get("monitor")
                 .and_then(|v| v.as_u64())
                 .and_then(|m| u8::try_from(m).ok()),
+            host_input_caps: val
+                .get("input_caps")
+                .or_else(|| val.get("host_caps"))
+                .and_then(HostInputCaps::from_json_value),
         },
         "rc:monitor.state" => ControlInMsg::MonitorState {
             ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -1897,31 +1941,158 @@ pub fn parse_privacy_state_msg(raw: &str) -> Result<PrivacyStateMsg> {
     })
 }
 
-/// Typed control messages exchanged on the `"files"` DataChannel (`Permissions::FILES`).
+/// Outbound frame on the `"files"` WebRTC DataChannel or `QuicChannelId::Files` stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesWireFrame {
+    TextJson(String),
+    Binary(Vec<u8>),
+}
+
+/// Validate that a JSON payload destined for `"files"` is valid UTF-8 JSON carrying a
+/// `"files:*"` discriminator tag within [`MAX_FILES_CONTROL_JSON_BYTES`].
+pub fn validate_files_control_json(raw: &str) -> Result<()> {
+    if raw.len() > MAX_FILES_CONTROL_JSON_BYTES {
+        return Err(ViewerError::DataChannel(format!(
+            "files control JSON ({} B) exceeds {MAX_FILES_CONTROL_JSON_BYTES} B limit",
+            raw.len()
+        )));
+    }
+    let val: serde_json::Value = serde_json::from_str(raw)?;
+    let Some(tag) = val.get("t").and_then(|v| v.as_str()) else {
+        return Err(ViewerError::DataChannel(
+            "files control JSON missing string 't' discriminator".into(),
+        ));
+    };
+    if !tag.starts_with("files:") {
+        return Err(ViewerError::DataChannel(format!(
+            "unexpected files control tag {tag:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Typed control messages sent on the `"files"` channel (`Permissions::FILES`), matching
+/// `agents/meshharbord/src/files.rs::FilesIncoming` and `agents/meshharbord/src/rc_quic_host.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum FilesControlMsg {
-    #[serde(rename = "files:list")]
-    List { path: String },
-    #[serde(rename = "files:download")]
-    Download {
-        transfer_id: String,
-        remote_path: String,
-    },
-    #[serde(rename = "files:upload")]
-    Upload {
-        transfer_id: String,
-        remote_dir: String,
+    #[serde(rename = "files:begin")]
+    Begin {
+        id: String,
         name: String,
-        size_bytes: u64,
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
+    },
+    #[serde(rename = "files:end")]
+    End {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
     },
     #[serde(rename = "files:cancel")]
-    Cancel { transfer_id: String },
+    Cancel { id: String },
+    #[serde(rename = "files:dir")]
+    Dir { req_id: String, path: String },
+    #[serde(rename = "files:get")]
+    Get { id: String, path: String },
     #[serde(rename = "files:error")]
     Error {
-        transfer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         message: String,
     },
+}
+
+/// Typed host-to-viewer status events arriving on the `"files"` channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesInMsg {
+    Accepted {
+        id: String,
+        path: String,
+    },
+    Progress {
+        id: String,
+        bytes: u64,
+    },
+    Complete {
+        id: String,
+        path: String,
+        bytes: u64,
+        sha256: Option<String>,
+    },
+    Error {
+        id: Option<String>,
+        message: String,
+    },
+    Other(serde_json::Value),
+}
+
+pub fn parse_files_in_msg(raw: &[u8]) -> Result<FilesInMsg> {
+    if raw.len() > MAX_FILES_CONTROL_JSON_BYTES {
+        return Err(ViewerError::DataChannel(format!(
+            "inbound files control frame ({} B) exceeds {MAX_FILES_CONTROL_JSON_BYTES} B limit",
+            raw.len()
+        )));
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| ViewerError::DataChannel(format!("inbound files message invalid UTF-8: {e}")))?;
+    let val: serde_json::Value = serde_json::from_str(text)?;
+    let tag = val.get("t").and_then(|v| v.as_str()).unwrap_or_default();
+    let msg = match tag {
+        "files:accepted" => FilesInMsg::Accepted {
+            id: val
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            path: val
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
+        "files:progress" => FilesInMsg::Progress {
+            id: val
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            bytes: val.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+        },
+        "files:complete" => FilesInMsg::Complete {
+            id: val
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            path: val
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            bytes: val.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+            sha256: val
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        },
+        "files:error" => FilesInMsg::Error {
+            id: val
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            message: val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("remote file transfer failed")
+                .to_string(),
+        },
+        _ => FilesInMsg::Other(val),
+    };
+    Ok(msg)
 }
 
 #[cfg(test)]

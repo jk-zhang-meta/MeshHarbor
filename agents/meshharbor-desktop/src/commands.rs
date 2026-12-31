@@ -8519,7 +8519,7 @@ pub async fn cmd_revoke_device_share(
 /// The `(server origin, tenant id)` of the enrollment `org` names, from
 /// [`enrollment_sources`]. Either way the origin is this device's own
 /// enrollment, never the page's or a peer's.
-async fn enrollment_target(org: Option<String>) -> Result<(String, String), String> {
+pub(crate) async fn enrollment_target(org: Option<String>) -> Result<(String, String), String> {
     let src = enrollment_sources().await;
     remote_target_from(src.cfg.as_ref(), &src.orgs, org.as_deref())
 }
