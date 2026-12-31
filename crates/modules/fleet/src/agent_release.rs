@@ -28,7 +28,7 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, Method},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,18 @@ use serde::{Deserialize, Serialize};
 use meshharbor_core::{ApiError, client_ip::PeerAddr};
 
 use crate::{FleetState, releases};
+
+/// Set ONLY by the server's own local release manifest scan
+/// (`local_releases`): identifies an immutable artifact hosted on PersonalWeb
+/// distributed download edges. Carried behind `#[serde(skip)]` on
+/// [`AgentReleaseAsset`] so no parsed JSON can inject it and it never leaks to
+/// clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EdgeReleaseObject {
+    pub namespace: String,
+    pub object_key: String,
+    pub sha256: String,
+}
 
 /// Subset of GitHub's release JSON the agent actually consults. We
 /// don't need authors, body, html_url, or hundreds of bytes of CI
@@ -63,6 +75,12 @@ pub struct AgentReleaseAsset {
     /// client.
     #[serde(skip)]
     pub(crate) local_path: Option<std::path::PathBuf>,
+    /// Set ONLY by the server's own `release-manifest.json` scan
+    /// (`local_releases`): where the bytes live on distributed download edges.
+    /// `serde(skip)` in both directions preserves the exact same anti-injection
+    /// invariant as `local_path`.
+    #[serde(skip)]
+    pub(crate) edge_object: Option<EdgeReleaseObject>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -194,6 +212,8 @@ fn order_assets_daemon_first(assets: &mut [AgentReleaseAsset]) {
 pub struct InstallerQuery {
     #[serde(default = "default_version_latest")]
     pub version: String,
+    #[serde(default)]
+    pub exclude_edge: Option<String>,
 }
 
 fn default_version_latest() -> String {
@@ -260,13 +280,14 @@ pub async fn installer_health(
     }))
 }
 
-/// `GET /api/agent/installer/{flavour}` — streams the MSI bytes.
+/// `GET /api/agent/installer/{flavour}` — redirects to an edge or streams the MSI bytes.
 pub async fn installer_proxy(
     State(state): State<FleetState>,
     Path(flavour): Path<String>,
     Query(params): Query<InstallerQuery>,
-    PeerAddr(_peer): PeerAddr,
-    _headers: HeaderMap,
+    PeerAddr(peer): PeerAddr,
+    method: Method,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let normalised = normalise_flavour(&flavour)?;
     crate::release_delivery::validate_version(&params.version)?;
@@ -281,7 +302,17 @@ pub async fn installer_proxy(
         ))
     })?;
 
-    crate::release_delivery::stream_asset(release, asset, "application/x-msi").await
+    crate::release_delivery::stream_asset(
+        &state,
+        peer,
+        &headers,
+        method,
+        params.exclude_edge.as_deref(),
+        release,
+        asset,
+        "application/x-msi",
+    )
+    .await
 }
 
 /// Strip CR/LF and quote characters from a header value to avoid
@@ -361,6 +392,7 @@ mod tests {
             size: 1024,
             digest: Some("sha256:deadbeef".to_string()),
             local_path: None,
+            edge_object: None,
         }
     }
 

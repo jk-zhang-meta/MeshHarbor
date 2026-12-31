@@ -3,8 +3,10 @@
 # directory (`releases.local_dir`, docs/self-hosted-releases.md). No CI and no
 # GitHub: the server serves `<dir>/<tag>/<file>` from our own domain.
 #
-#   scripts/release-local.sh publish <release-dir> <tag> <artifact>...
-#   scripts/release-local.sh verify  <release-dir> <tag>
+#   scripts/release-local.sh publish       <release-dir> <tag> <artifact>...
+#   scripts/release-local.sh verify        <release-dir> <tag>
+#   scripts/release-local.sh publish-edges --tag <tag> [opts...] <artifact>...
+#   scripts/release-local.sh prune-edges   --keep <tag> [opts...]
 #
 # Every artifact gets a detached armored `.asc` from the release signing
 # SUBKEY. The agents verify that `.asc` against the key compiled into them
@@ -87,11 +89,29 @@ cmd_publish() {
 cmd_verify() {
     [ $# -eq 2 ] || die "usage: verify <release-dir> <tag>"
     valid_tag "$2" || die "bad tag '$2'"
-    verify_dir "$1/$2"
+    local target="$1/$2"
+    if [ -L "$target/release-manifest.json" ]; then
+        die "symlinked release-manifest.json is forbidden: $target/release-manifest.json"
+    fi
+    if [ -f "$target/release-manifest.json" ]; then
+        python3 "$ROOT/scripts/publish-release-edges.py" --verify-manifest "$target"
+        return 0
+    fi
+    verify_dir "$target"
+}
+
+cmd_publish_edges() {
+    exec python3 "$ROOT/scripts/publish-release-edges.py" "$@"
+}
+
+cmd_prune_edges() {
+    exec python3 "$ROOT/scripts/publish-release-edges.py" --prune-old-releases "$@"
 }
 
 case "${1:-}" in
     publish) shift; cmd_publish "$@" ;;
     verify) shift; cmd_verify "$@" ;;
-    *) die "usage: $0 publish <release-dir> <tag> <artifact>... | verify <release-dir> <tag>" ;;
+    publish-edges) shift; cmd_publish_edges "$@" ;;
+    prune-edges) shift; cmd_prune_edges "$@" ;;
+    *) die "usage: $0 publish <release-dir> <tag> <artifact>... | verify <release-dir> <tag> | publish-edges ... | prune-edges ..." ;;
 esac

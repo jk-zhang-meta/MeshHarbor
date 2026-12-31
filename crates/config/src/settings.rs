@@ -1102,7 +1102,10 @@ impl GrowthSettings {
 /// `refresh_token` gates `POST /api/releases/refresh`, which the release
 /// workflows call right after publishing to bust every pod's copy at once;
 /// `cache_ttl_secs` is the backstop that heals a missed refresh.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// ⚠️ `refresh_token` and `edge_grant_token` are shared secrets: `Debug` is
+/// hand-written so neither ever prints in logs.
+#[derive(Clone, Deserialize)]
 pub struct ReleasesSettings {
     /// Shared secret for `POST /api/releases/refresh` (`Authorization:
     /// Bearer <token>`). **Unset ⇒ the endpoint is disabled (503)** — there
@@ -1125,6 +1128,89 @@ pub struct ReleasesSettings {
     /// `docs/self-hosted-releases.md`. Env: `MESHHARBOR__RELEASES__LOCAL_DIR`.
     #[serde(default)]
     pub local_dir: Option<String>,
+    /// Internal PersonalWeb download-grant endpoint URL for distributed edge
+    /// release delivery (e.g. `http://172.20.0.1:18046/api/internal/downloads/grant`).
+    /// Unset ⇒ edge-backed manifest assets fail closed with 503 while local
+    /// and GitHub assets stay unaffected.
+    /// Env: `MESHHARBOR__RELEASES__EDGE_GRANT_URL`.
+    #[serde(default)]
+    pub edge_grant_url: Option<String>,
+    /// Shared Bearer secret authenticating MeshHarbor to `edge_grant_url`.
+    /// Strictly redacted in `Debug`.
+    /// Env: `MESHHARBOR__RELEASES__EDGE_GRANT_TOKEN`.
+    #[serde(default)]
+    pub edge_grant_token: Option<String>,
+    /// Allowed edge download host suffixes for grant URL validation before
+    /// issuing a 302 redirect or dialing the legacy streaming bridge.
+    /// Default: `["dl.itachi.fans"]`. Accepts either a TOML/JSON list or a
+    /// comma-separated string from `MESHHARBOR__RELEASES__EDGE_ALLOWED_HOST_SUFFIXES`.
+    #[serde(
+        default = "default_edge_allowed_host_suffixes",
+        deserialize_with = "deserialize_edge_allowed_host_suffixes"
+    )]
+    pub edge_allowed_host_suffixes: Vec<String>,
+}
+
+fn default_edge_allowed_host_suffixes() -> Vec<String> {
+    vec!["dl.itachi.fans".to_string()]
+}
+
+/// Accept either a TOML/JSON list or the environment's CSV string for
+/// `releases.edge_allowed_host_suffixes`.
+fn deserialize_edge_allowed_host_suffixes<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Suffixes {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(match Suffixes::deserialize(deserializer)? {
+        Suffixes::List(values) => values
+            .into_iter()
+            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Suffixes::Text(value) if value.trim().is_empty() => vec![],
+        Suffixes::Text(value) => value
+            .split(',')
+            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    })
+}
+
+impl ReleasesSettings {
+    /// Normalized lowercase host suffixes with leading/trailing dots removed.
+    pub fn normalized_edge_allowed_host_suffixes(&self) -> Vec<String> {
+        self.edge_allowed_host_suffixes
+            .iter()
+            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+impl std::fmt::Debug for ReleasesSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |opt: &Option<String>| match opt.as_deref() {
+            Some(s) if !s.trim().is_empty() => "<redacted>",
+            _ => "<unset>",
+        };
+        f.debug_struct("ReleasesSettings")
+            .field("refresh_token", &redact(&self.refresh_token))
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("local_dir", &self.local_dir)
+            .field("edge_grant_url", &self.edge_grant_url)
+            .field("edge_grant_token", &redact(&self.edge_grant_token))
+            .field(
+                "edge_allowed_host_suffixes",
+                &self.edge_allowed_host_suffixes,
+            )
+            .finish()
+    }
 }
 
 impl Default for ReleasesSettings {
@@ -1133,6 +1219,9 @@ impl Default for ReleasesSettings {
             refresh_token: None,
             cache_ttl_secs: 900,
             local_dir: None,
+            edge_grant_url: None,
+            edge_grant_token: None,
+            edge_allowed_host_suffixes: default_edge_allowed_host_suffixes(),
         }
     }
 }
@@ -2114,6 +2203,12 @@ impl Settings {
             .set_default("releases.refresh_token", None::<String>)?
             .set_default("releases.cache_ttl_secs", 900)?
             .set_default("releases.local_dir", None::<String>)?
+            .set_default("releases.edge_grant_url", None::<String>)?
+            .set_default("releases.edge_grant_token", None::<String>)?
+            .set_default(
+                "releases.edge_allowed_host_suffixes",
+                default_edge_allowed_host_suffixes(),
+            )?
             .set_default("stats.enabled", true)?
             .set_default("stats.platform_admins", None::<String>)?
             .set_default("stats.geoip_mmdb", None::<String>)?
@@ -2595,5 +2690,60 @@ mod account_approval_tests {
         .unwrap();
         assert_eq!(with_legacy_name.name, "legacy_db");
         assert_eq!(with_legacy_name.schema.as_deref(), Some("test_s1"));
+    }
+
+    #[test]
+    fn releases_edge_settings_defaults_csv_parsing_and_debug_redaction() {
+        let d = ReleasesSettings::default();
+        assert_eq!(d.edge_grant_url, None);
+        assert_eq!(d.edge_grant_token, None);
+        assert_eq!(d.edge_allowed_host_suffixes, vec!["dl.itachi.fans"]);
+        let dbg_unset = format!("{d:?}");
+        assert!(dbg_unset.contains("edge_grant_token: \"<unset>\""));
+
+        if !std::env::vars().any(|(k, _)| k.starts_with("MESHHARBOR__RELEASES__")) {
+            let loaded = Settings::load().expect("load defaults").releases;
+            assert_eq!(loaded.edge_grant_url, None);
+            assert_eq!(loaded.edge_grant_token, None);
+            assert_eq!(loaded.edge_allowed_host_suffixes, vec!["dl.itachi.fans"]);
+        }
+
+        let from_csv: ReleasesSettings = toml::from_str(
+            r#"
+cache_ttl_secs = 900
+edge_grant_url = "http://172.20.0.1:18046/api/internal/downloads/grant"
+edge_grant_token = "super-secret-grant-token-123456"
+edge_allowed_host_suffixes = "DL.ITACHI.FANS, .mirror.example.net."
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            from_csv.edge_allowed_host_suffixes,
+            vec!["dl.itachi.fans", "mirror.example.net"]
+        );
+        let dbg_set = format!("{from_csv:?}");
+        assert!(dbg_set.contains("edge_grant_token: \"<redacted>\""));
+        assert!(!dbg_set.contains("super-secret-grant-token-123456"));
+
+        let from_list: ReleasesSettings = toml::from_str(
+            r#"
+cache_ttl_secs = 900
+edge_allowed_host_suffixes = ["dl.itachi.fans", "edge.example"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            from_list.edge_allowed_host_suffixes,
+            vec!["dl.itachi.fans", "edge.example"]
+        );
+
+        let cleared: ReleasesSettings = toml::from_str(
+            r#"
+cache_ttl_secs = 900
+edge_allowed_host_suffixes = ""
+"#,
+        )
+        .unwrap();
+        assert!(cleared.edge_allowed_host_suffixes.is_empty());
     }
 }

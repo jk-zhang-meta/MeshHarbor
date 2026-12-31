@@ -19,11 +19,12 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
+    http::{HeaderMap, Method},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
 
-use meshharbor_core::ApiError;
+use meshharbor_core::{ApiError, client_ip::PeerAddr};
 
 use crate::{
     FleetState,
@@ -112,6 +113,9 @@ pub async fn installer_proxy(
     State(state): State<FleetState>,
     Path(platform): Path<String>,
     Query(params): Query<InstallerQuery>,
+    PeerAddr(peer): PeerAddr,
+    method: Method,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let normalised = normalise_platform(&platform)?;
     crate::release_delivery::validate_version(&params.version)?;
@@ -126,7 +130,17 @@ pub async fn installer_proxy(
         ))
     })?;
 
-    crate::release_delivery::stream_asset(release, asset, content_type_for(&asset.name)).await
+    crate::release_delivery::stream_asset(
+        &state,
+        peer,
+        &headers,
+        method,
+        None,
+        release,
+        asset,
+        content_type_for(&asset.name),
+    )
+    .await
 }
 
 fn content_type_for(filename: &str) -> &'static str {
@@ -230,6 +244,7 @@ mod tests {
             size: 1024,
             digest: None,
             local_path: None,
+            edge_object: None,
         }
     }
 

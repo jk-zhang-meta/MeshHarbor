@@ -2217,6 +2217,621 @@ pub(crate) async fn download_asset(asset: &GithubAsset, claimed_release: &str) -
     download_asset_inner(asset, claimed_release, false).await
 }
 
+/// Maximum total download attempts across center redirects, edge failover,
+/// 429 backoff, and 206 Range resume.
+const MAX_EDGE_DOWNLOAD_ATTEMPTS: usize = 5;
+/// Overall wall-clock budget for downloading a single release artifact.
+const TOTAL_DOWNLOAD_BUDGET: Duration = Duration::from_secs(600);
+/// Per-edge TCP/TLS connect timeout so blocked ports (e.g. :2087 behind corp
+/// firewalls) fail over promptly to :443 well within TOTAL_DOWNLOAD_BUDGET.
+const EDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-chunk read timeout on edge/center asset streams so stalled flows trigger
+/// HTTP 206 Range resumption.
+const ASSET_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum client wait honored from a 429/503 Retry-After header.
+const MAX_RETRY_AFTER_SECS: u64 = 15;
+/// Hard upper bound on downloaded artifact size (matches server delivery cap).
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const EDGE_REDIRECT_HEADER: &str = "X-MeshHarbor-Edge-Redirect";
+const EDGE_ID_HEADER: &str = "X-MeshHarbor-Edge-Id";
+
+fn valid_edge_id_header(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if !s.is_empty()
+        && s.len() <= 32
+        && s != "origin"
+        && s.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn extract_strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let val = headers.get(reqwest::header::ETAG)?.to_str().ok()?.trim();
+    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+        Some(val.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap, max_secs: u64) -> Option<u64> {
+    let val = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = val.parse::<u64>() {
+        return Some(secs.clamp(1, max_secs));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(val) {
+        let delta = dt
+            .with_timezone(&chrono::Utc)
+            .signed_duration_since(chrono::Utc::now())
+            .num_seconds();
+        let secs = delta.clamp(1, max_secs as i64) as u64;
+        return Some(secs);
+    }
+    None
+}
+
+fn parse_content_range(raw: &str) -> Option<(u64, u64, u64)> {
+    let rest = raw.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    let total = total_part.trim().parse::<u64>().ok()?;
+    if total == 0 || start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+fn parse_content_range_unsatisfied(raw: &str) -> Option<u64> {
+    let rest = raw.trim().strip_prefix("bytes ")?.trim();
+    let total_s = rest.strip_prefix("*/")?.trim();
+    let total = total_s.parse::<u64>().ok()?;
+    (total > 0).then_some(total)
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+fn with_exclude_edges(base: &reqwest::Url, dead: &[String], dropped: &[String]) -> reqwest::Url {
+    let mut combined = Vec::with_capacity(dead.len() + dropped.len());
+    for e in dead.iter().chain(dropped.iter()) {
+        if !combined.contains(e) {
+            combined.push(e.clone());
+        }
+    }
+    if combined.is_empty() {
+        return base.clone();
+    }
+    let mut url = base.clone();
+    let existing: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| k != "exclude_edge")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in existing {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("exclude_edge", &combined.join(","));
+    }
+    url
+}
+
+/// Read a bounded JSON error payload within the overall download deadline.
+/// Returns `Err(())` if the overall deadline expires while reading.
+async fn read_small_error_code(
+    resp: &mut reqwest::Response,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Option<String>, ()> {
+    let mut buf = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, resp.chunk()).await {
+            Err(_) => return Err(()),
+            Ok(Ok(Some(chunk))) => {
+                let take = chunk.len().min(4096usize.saturating_sub(buf.len()));
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= 4096 {
+                    break;
+                }
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => break,
+        }
+    }
+    let code = serde_json::from_slice::<serde_json::Value>(&buf)
+        .ok()
+        .and_then(|val| val.get("code").and_then(|v| v.as_str()).map(str::to_string));
+    Ok(code)
+}
+
+enum AttemptFailure {
+    Transport(reqwest::Error),
+    Verdict(String),
+}
+
+#[derive(Clone, Copy)]
+struct DownloadLoopConfig {
+    max_attempts: usize,
+    total_budget: Duration,
+    max_retry_after_secs: u64,
+}
+
+impl Default for DownloadLoopConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: MAX_EDGE_DOWNLOAD_ATTEMPTS,
+            total_budget: TOTAL_DOWNLOAD_BUDGET,
+            max_retry_after_secs: MAX_RETRY_AFTER_SECS,
+        }
+    }
+}
+
+enum RedirectDecision {
+    SameOriginCenter(reqwest::Url),
+    ExternalEdge(reqwest::Url),
+    Rejected,
+}
+
+async fn sleep_within_deadline(wait: Duration, deadline: tokio::time::Instant) -> bool {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    if wait >= remaining {
+        return false;
+    }
+    tokio::time::sleep(wait).await;
+    true
+}
+
+/// Download artifact bytes with explicit 1-hop center `302` handling, separate
+/// clean edge client (no center headers/cookies), cumulative `?exclude_edge=`
+/// failover across edges, `429 Retry-After` + expired-grant recovery, and
+/// HTTP `206 Range` + `If-Range: <etag>` cross-edge resumption.
+#[allow(clippy::too_many_arguments)]
+async fn download_asset_bytes_with_clients(
+    center_client: &reqwest::Client,
+    edge_client: &reqwest::Client,
+    asset_url: &reqwest::Url,
+    expected_total: Option<u64>,
+    track_progress: bool,
+    cfg: DownloadLoopConfig,
+    classify_redirect: impl Fn(&str, usize) -> RedirectDecision,
+) -> Result<Vec<u8>> {
+    let deadline = tokio::time::Instant::now() + cfg.total_budget;
+    let mut bytes = Vec::with_capacity(
+        expected_total
+            .unwrap_or(0)
+            .min(128 * 1024 * 1024) as usize,
+    );
+    let mut resume_etag: Option<String> = None;
+    let mut known_total = expected_total;
+    let mut dead_edges: Vec<String> = Vec::new();
+    let mut dropped_edges: Vec<String> = Vec::new();
+    let mut current_grant: Option<(reqwest::Url, Option<String>)> = None;
+    let mut last_failure: Option<AttemptFailure> = None;
+    let mut last_reported: u64 = 0;
+
+    for attempt in 1..=cfg.max_attempts {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+
+        // Step 1: Resolve center request unless we already hold an active edge grant.
+        let mut center_direct_resp: Option<reqwest::Response> = None;
+        if current_grant.is_none() {
+            let mut hop_url = with_exclude_edges(asset_url, &dead_edges, &dropped_edges);
+            let mut same_origin_hops: usize = 0;
+            let mut retry_attempt = false;
+            let mut center_transport_failed = false;
+
+            loop {
+                let req = center_client
+                    .get(hop_url.clone())
+                    .header(EDGE_REDIRECT_HEADER, "1");
+                let resp = match tokio::time::timeout_at(deadline, req.send()).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            attempt,
+                            error = %e,
+                            "update: center asset request failed"
+                        );
+                        last_failure = Some(AttemptFailure::Transport(e));
+                        center_transport_failed = true;
+                        retry_attempt = true;
+                        break;
+                    }
+                    Err(_) => {
+                        last_failure = Some(AttemptFailure::Verdict(
+                            "asset download exceeded 600s budget".into(),
+                        ));
+                        retry_attempt = false;
+                        break;
+                    }
+                };
+
+                let status = resp.status();
+                if status.is_redirection() {
+                    let loc = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("update redirect missing Location header")
+                        })?;
+                    let target = hop_url
+                        .join(loc)
+                        .map_err(|_| anyhow::anyhow!("update redirect Location is invalid"))?;
+                    let edge_id = resp
+                        .headers()
+                        .get(EDGE_ID_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(valid_edge_id_header);
+                    let next_hops = same_origin_hops + 1;
+                    match classify_redirect(target.as_str(), next_hops) {
+                        RedirectDecision::ExternalEdge(edge_url) => {
+                            current_grant = Some((edge_url, edge_id));
+                            break;
+                        }
+                        RedirectDecision::SameOriginCenter(next_url) => {
+                            same_origin_hops = next_hops;
+                            hop_url = next_url;
+                            continue;
+                        }
+                        RedirectDecision::Rejected => {
+                            bail!(
+                                "update redirect escaped its explicit origin/prefix or redirect budget"
+                            );
+                        }
+                    }
+                }
+
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                {
+                    let wait_secs =
+                        parse_retry_after_secs(resp.headers(), cfg.max_retry_after_secs)
+                            .unwrap_or(2);
+                    // If all remaining edges were excluded only due to prior mid-body drops,
+                    // allow resuming against a previously reachable edge while keeping dead edges excluded.
+                    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        && !dropped_edges.is_empty()
+                    {
+                        dropped_edges.clear();
+                    }
+                    last_failure = Some(AttemptFailure::Verdict(format!(
+                        "asset download returned {status}"
+                    )));
+                    if attempt < cfg.max_attempts
+                        && sleep_within_deadline(Duration::from_secs(wait_secs), deadline).await
+                    {
+                        retry_attempt = true;
+                    }
+                    break;
+                }
+
+                if status.is_success() {
+                    center_direct_resp = Some(resp);
+                    break;
+                }
+
+                // Non-retryable center verdict (400/403/404/409).
+                bail!("asset download returned {}", status);
+            }
+
+            if retry_attempt {
+                if attempt < cfg.max_attempts && center_transport_failed {
+                    let _ = sleep_within_deadline(Duration::from_secs(1), deadline).await;
+                }
+                continue;
+            }
+            if current_grant.is_none() && center_direct_resp.is_none() {
+                break;
+            }
+        }
+
+        // Step 2: Obtain the response (either direct 200 from self-hosted center or clean edge fetch).
+        let (mut resp, using_edge, active_edge_id) = if let Some(resp) = center_direct_resp {
+            (resp, false, None)
+        } else {
+            let (grant_url, edge_id) = current_grant
+                .clone()
+                .expect("current_grant set when center_direct_resp is None");
+            let mut req = edge_client.get(grant_url);
+            if !bytes.is_empty() {
+                if let Some(ref etag) = resume_etag {
+                    req = req
+                        .header(reqwest::header::RANGE, format!("bytes={}-", bytes.len()))
+                        .header(reqwest::header::IF_RANGE, etag);
+                } else {
+                    bytes.clear();
+                }
+            }
+            match tokio::time::timeout_at(deadline, req.send()).await {
+                Ok(Ok(r)) => (r, true, edge_id),
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        attempt,
+                        edge_id = edge_id.as_deref().unwrap_or("unknown"),
+                        error = %e,
+                        "update: edge request failed; failing over to another edge"
+                    );
+                    if let Some(eid) = edge_id {
+                        push_unique(&mut dead_edges, eid);
+                    }
+                    current_grant = None;
+                    last_failure = Some(AttemptFailure::Transport(e));
+                    continue;
+                }
+                Err(_) => {
+                    last_failure = Some(AttemptFailure::Verdict(
+                        "asset download exceeded 600s budget".into(),
+                    ));
+                    break;
+                }
+            }
+        };
+
+        let status = resp.status();
+
+        // Handle edge error / throttling / range-unsatisfiable statuses cleanly.
+        if using_edge {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let wait_secs =
+                    parse_retry_after_secs(resp.headers(), cfg.max_retry_after_secs).unwrap_or(2);
+                let Ok(code) = read_small_error_code(&mut resp, deadline).await else {
+                    last_failure = Some(AttemptFailure::Verdict(
+                        "asset download exceeded 600s budget".into(),
+                    ));
+                    break;
+                };
+                if code.as_deref() == Some("grant_limit_exceeded") {
+                    current_grant = None;
+                }
+                last_failure = Some(AttemptFailure::Verdict(
+                    "edge returned 429 Too Many Requests".into(),
+                ));
+                if attempt < cfg.max_attempts
+                    && sleep_within_deadline(Duration::from_secs(wait_secs), deadline).await
+                {
+                    continue;
+                }
+                break;
+            }
+            if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
+                // Expired or rotated grant: request a fresh grant from center (bounded by max_attempts).
+                tracing::info!(
+                    attempt,
+                    status = %status,
+                    edge_id = active_edge_id.as_deref().unwrap_or("unknown"),
+                    "update: edge grant expired or rejected; requesting fresh grant from center"
+                );
+                current_grant = None;
+                last_failure = Some(AttemptFailure::Verdict(format!("edge returned {status}")));
+                continue;
+            }
+            if status.is_server_error() {
+                let wait_secs =
+                    parse_retry_after_secs(resp.headers(), cfg.max_retry_after_secs.min(5))
+                        .unwrap_or(1);
+                if let Some(eid) = active_edge_id {
+                    push_unique(&mut dead_edges, eid);
+                }
+                current_grant = None;
+                last_failure = Some(AttemptFailure::Verdict(format!("edge returned {status}")));
+                if attempt < cfg.max_attempts
+                    && sleep_within_deadline(Duration::from_secs(wait_secs), deadline).await
+                {
+                    continue;
+                }
+                break;
+            }
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                let unsatisfied_total = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_unsatisfied);
+                if let Some(total) = unsatisfied_total
+                    && total == bytes.len() as u64
+                    && known_total.is_none_or(|kt| kt == total)
+                {
+                    return Ok(bytes);
+                }
+                // Offset does not match remote size: reset buffer and restart cleanly from 0.
+                bytes.clear();
+                resume_etag = None;
+                current_grant = None;
+                last_failure = Some(AttemptFailure::Verdict(
+                    "edge returned 416 Range Not Satisfiable".into(),
+                ));
+                continue;
+            }
+        }
+
+        // Handle 206 Partial Content vs 200 OK body streaming.
+        let expected_segment_end: Option<u64>;
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let expected_etag = resume_etag.as_deref();
+            let resp_etag = extract_strong_etag(resp.headers());
+            let parsed_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+            let valid_206 = !bytes.is_empty()
+                && expected_etag.is_some()
+                && resp_etag.as_deref() == expected_etag
+                && parsed_range.is_some_and(|(start, end, total)| {
+                    start == bytes.len() as u64
+                        && total <= MAX_DOWNLOAD_BYTES
+                        && known_total.is_none_or(|kt| kt == total)
+                        && resp
+                            .content_length()
+                            .is_none_or(|cl| cl == end - start + 1)
+                });
+            if !valid_206 {
+                tracing::warn!(
+                    attempt,
+                    "update: invalid 206 Content-Range or ETag mismatch; resetting buffer"
+                );
+                bytes.clear();
+                resume_etag = None;
+                current_grant = None;
+                last_failure = Some(AttemptFailure::Verdict(
+                    "edge returned invalid 206 Partial Content".into(),
+                ));
+                continue;
+            }
+            let (_start, end, total) = parsed_range.expect("validated above");
+            known_total = Some(total);
+            expected_segment_end = Some(end + 1);
+        } else if status == reqwest::StatusCode::OK {
+            // 200 OK always starts from byte 0 (including If-Range mismatch reset).
+            bytes.clear();
+            resume_etag = extract_strong_etag(resp.headers());
+            let cl = resp.content_length();
+            if cl.is_some_and(|n| n > MAX_DOWNLOAD_BYTES) {
+                bail!("asset exceeds maximum allowed download size");
+            }
+            if let (Some(exp), Some(cl_val)) = (expected_total, cl)
+                && exp != cl_val
+            {
+                bail!("asset content length mismatch: expected {exp}, got {cl_val}");
+            }
+            known_total = cl.or(expected_total);
+            expected_segment_end = known_total;
+        } else {
+            bail!("asset download returned {}", status);
+        }
+
+        let total_for_progress = known_total;
+        let max_len = expected_segment_end
+            .unwrap_or(MAX_DOWNLOAD_BYTES)
+            .min(MAX_DOWNLOAD_BYTES);
+        let mut chunk_err: Option<reqwest::Error> = None;
+        let mut timed_out = false;
+        let before_len = bytes.len();
+
+        loop {
+            match tokio::time::timeout_at(deadline, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    let next_len = (bytes.len() as u64).saturating_add(chunk.len() as u64);
+                    if next_len > max_len {
+                        bail!("asset download exceeded declared content length");
+                    }
+                    bytes.extend_from_slice(&chunk);
+                    if track_progress {
+                        let dl = bytes.len() as u64;
+                        if dl.saturating_sub(last_reported) >= 131_072 {
+                            last_reported = dl;
+                            mutate_update_status(|s| {
+                                s.stage = "downloading".into();
+                                s.downloaded_bytes = Some(dl);
+                                s.total_bytes = total_for_progress;
+                            });
+                        }
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    chunk_err = Some(e);
+                    break;
+                }
+                Err(_) => {
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+
+        if timed_out {
+            last_failure = Some(AttemptFailure::Verdict(
+                "asset download exceeded 600s budget".into(),
+            ));
+            break;
+        }
+
+        if let Some(e) = chunk_err {
+            tracing::warn!(
+                attempt,
+                received_bytes = bytes.len(),
+                edge_id = active_edge_id.as_deref().unwrap_or("center"),
+                error = %e,
+                "update: asset stream interrupted mid-body"
+            );
+            last_failure = Some(AttemptFailure::Transport(e));
+            if bytes.is_empty() || resume_etag.is_none() {
+                bytes.clear();
+                resume_etag = None;
+            }
+            if using_edge {
+                if let Some(eid) = active_edge_id {
+                    if bytes.len() > before_len {
+                        push_unique(&mut dropped_edges, eid);
+                    } else {
+                        push_unique(&mut dead_edges, eid);
+                    }
+                }
+                current_grant = None;
+            }
+            continue;
+        }
+
+        // Clean EOF: verify whether the entire artifact has arrived.
+        if let Some(total) = known_total
+            && (bytes.len() as u64) < total
+        {
+            tracing::warn!(
+                attempt,
+                received_bytes = bytes.len(),
+                expected_bytes = total,
+                "update: asset stream ended early; attempting resume"
+            );
+            if resume_etag.is_none() {
+                bytes.clear();
+            }
+            if using_edge {
+                if let Some(eid) = active_edge_id {
+                    push_unique(&mut dropped_edges, eid);
+                }
+                current_grant = None;
+            }
+            last_failure = Some(AttemptFailure::Verdict(format!(
+                "asset stream truncated at {} of {} bytes",
+                bytes.len(),
+                total
+            )));
+            continue;
+        }
+
+        return Ok(bytes);
+    }
+
+    match last_failure {
+        Some(AttemptFailure::Transport(err)) => {
+            Err(anyhow::Error::new(err).context("downloading release asset"))
+        }
+        Some(AttemptFailure::Verdict(msg)) => bail!("{msg}"),
+        None => bail!("asset download failed after retry budget"),
+    }
+}
+
 async fn download_asset_inner(
     asset: &GithubAsset,
     claimed_release: &str,
@@ -2229,15 +2844,51 @@ async fn download_asset_inner(
     let asset_url = origin
         .asset_url(&asset.browser_download_url)
         .map_err(anyhow::Error::msg)?;
-    let client = meshharbor_node_core::management_path::route_http(
+
+    // Center client routes through management_path and NEVER auto-follows
+    // cross-origin redirects so center headers never cross to edge hosts.
+    let center_client = meshharbor_node_core::management_path::route_http(
         meshharbor_node_core::http_client::builder(),
     )
     .user_agent(concat!("meshharbord/", env!("CARGO_PKG_VERSION")))
     .connect_timeout(UPDATE_CONNECT_TIMEOUT)
-    .timeout(Duration::from_secs(600))
-    .redirect(update_redirect_policy(origin.clone(), true))
+    .read_timeout(ASSET_READ_TIMEOUT)
+    .redirect(reqwest::redirect::Policy::none())
     .build()
-    .context("building download client")?;
+    .context("building center download client")?;
+
+    // Separate clean edge client: direct system DNS, no management_path override,
+    // no redirects, no center headers or cookies.
+    let edge_client = meshharbor_node_core::http_client::builder()
+        .user_agent(concat!("meshharbord/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(EDGE_CONNECT_TIMEOUT)
+        .read_timeout(ASSET_READ_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building edge download client")?;
+
+    // Dedicated small client for fetching the local detached .asc signature
+    // strictly within the enrolled center's asset_base.
+    let asc_origin = origin.clone();
+    let asc_client = meshharbor_node_core::management_path::route_http(
+        meshharbor_node_core::http_client::builder(),
+    )
+    .user_agent(concat!("meshharbord/", env!("CARGO_PKG_VERSION")))
+    .connect_timeout(UPDATE_CONNECT_TIMEOUT)
+    .timeout(Duration::from_secs(30))
+    .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        if asc_origin.permits_same_origin_asset_redirect(
+            attempt.url().as_str(),
+            attempt.previous().len(),
+        ) {
+            attempt.follow()
+        } else {
+            attempt.error("signature redirect escaped same-origin asset boundary")
+        }
+    }))
+    .build()
+    .context("building signature download client")?;
+
     let expected_total = (asset.size > 0).then_some(asset.size);
     if track_progress {
         mutate_update_status(|s| {
@@ -2251,33 +2902,36 @@ async fn download_asset_inner(
             s.message = None;
         });
     }
-    let mut resp = client.get(asset_url).send().await.context("GET asset")?;
-    if !resp.status().is_success() {
-        bail!("asset download returned {}", resp.status());
-    }
-    let total_bytes = resp.content_length().or(expected_total);
-    let mut bytes = Vec::with_capacity(total_bytes.unwrap_or(0).min(128 * 1024 * 1024) as usize);
-    let mut last_reported: u64 = 0;
-    while let Some(chunk) = resp.chunk().await.context("reading asset body")? {
-        bytes.extend_from_slice(&chunk);
-        if track_progress {
-            let dl = bytes.len() as u64;
-            if dl.saturating_sub(last_reported) >= 131_072 {
-                last_reported = dl;
-                mutate_update_status(|s| {
-                    s.stage = "downloading".into();
-                    s.downloaded_bytes = Some(dl);
-                    s.total_bytes = total_bytes;
-                });
+
+    let bytes = download_asset_bytes_with_clients(
+        &center_client,
+        &edge_client,
+        &asset_url,
+        expected_total,
+        track_progress,
+        DownloadLoopConfig::default(),
+        |raw, hops| {
+            if !origin.permits_redirect(raw, true, hops) {
+                return RedirectDecision::Rejected;
             }
-        }
-    }
+            let Ok(parsed) = reqwest::Url::parse(raw) else {
+                return RedirectDecision::Rejected;
+            };
+            if origin.is_same_asset_origin(&parsed) {
+                RedirectDecision::SameOriginCenter(parsed)
+            } else {
+                RedirectDecision::ExternalEdge(parsed)
+            }
+        },
+    )
+    .await?;
+
     if track_progress {
         let dl = bytes.len() as u64;
         mutate_update_status(|s| {
             s.stage = "verifying".into();
             s.downloaded_bytes = Some(dl);
-            s.total_bytes = total_bytes.or(Some(dl));
+            s.total_bytes = expected_total.or(Some(dl));
         });
     }
     if bytes.len() < MIN_INSTALLER_BYTES {
@@ -2360,7 +3014,7 @@ async fn download_asset_inner(
             .asset_url(asc_url.as_str())
             .map_err(anyhow::Error::msg)?;
         let asc = async {
-            let resp = client
+            let resp = asc_client
                 .get(asc_url.clone())
                 .send()
                 .await
@@ -9172,5 +9826,640 @@ mod session_safe_updater_tests {
         let staged = stage_openwrt_xz_safely(&src, &dst_dir, &digest, 10 * 1024 * 1024).unwrap();
         assert_eq!(staged, dst_dir.join("meshharbord.xz"));
         assert_eq!(std::fs::read(&staged).unwrap(), payload);
+    }
+}
+
+#[cfg(test)]
+mod edge_download_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<(String, String)>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16384 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines = text.split("\r\n");
+        let req_line = lines.next().unwrap_or("").to_string();
+        let mut headers = Vec::new();
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
+        }
+        (req_line, headers)
+    }
+
+    fn hdr<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn loopback_classifier(raw: &str, hops: usize) -> RedirectDecision {
+        if hops >= 3 {
+            return RedirectDecision::Rejected;
+        }
+        match reqwest::Url::parse(raw) {
+            Ok(u) if u.host_str() == Some("127.0.0.1") && u.path().starts_with("/d/") => {
+                RedirectDecision::ExternalEdge(u)
+            }
+            _ => RedirectDecision::Rejected,
+        }
+    }
+
+    #[test]
+    fn content_range_and_retry_after_parsers_enforce_bounds() {
+        assert_eq!(parse_content_range("bytes 100-199/200"), Some((100, 199, 200)));
+        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, 0, 1)));
+        assert_eq!(parse_content_range("bytes 200-199/200"), None);
+        assert_eq!(parse_content_range("bytes 0-200/200"), None);
+        assert_eq!(parse_content_range("bytes */200"), None);
+        assert_eq!(parse_content_range_unsatisfied("bytes */200"), Some(200));
+        assert_eq!(parse_content_range_unsatisfied("bytes */0"), None);
+
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(reqwest::header::RETRY_AFTER, "99".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&h, 15), Some(15));
+        h.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&h, 15), Some(1));
+        let future = chrono::Utc::now() + chrono::Duration::seconds(10);
+        let http_date = future.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        h.insert(reqwest::header::RETRY_AFTER, http_date.parse().unwrap());
+        let date_secs = parse_retry_after_secs(&h, 15).expect("GMT HTTP-date must parse");
+        assert!((1..=15).contains(&date_secs), "unexpected delta: {date_secs}");
+        h.insert(reqwest::header::ETAG, "\"abc\"".parse().unwrap());
+        assert_eq!(extract_strong_etag(&h).as_deref(), Some("\"abc\""));
+        h.insert(reqwest::header::ETAG, "W/\"abc\"".parse().unwrap());
+        assert_eq!(extract_strong_etag(&h), None);
+    }
+
+    /// Regression test: an early transport failure on attempt 1 MUST NOT
+    /// linger and misclassify a subsequent terminal HTTP verdict (403/410)
+    /// as `is_transport_failure` when the retry budget exhausts.
+    #[tokio::test]
+    async fn stale_transport_error_is_replaced_by_subsequent_http_verdict() {
+        let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let edge_403 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_403_port = edge_403.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = edge_403.accept().await else {
+                    break;
+                };
+                let _ = read_http_request(&mut s).await;
+                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let center = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let center_port = center.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for call in 0..3 {
+                let Ok((mut s, _)) = center.accept().await else {
+                    break;
+                };
+                let _ = read_http_request(&mut s).await;
+                let (port, eid) = if call == 0 {
+                    (dead_port, "po0-gz")
+                } else {
+                    (edge_403_port, "vps-tokyo-gen2")
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/d/v1.t.s/a.deb\r\nX-MeshHarbor-Edge-Id: {eid}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let center_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let edge_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://127.0.0.1:{center_port}/meshharbor/api/agent/artifacts/agent-v9.6.0/a.deb"
+        ))
+        .unwrap();
+
+        let err = download_asset_bytes_with_clients(
+            &center_client,
+            &edge_client,
+            &url,
+            None,
+            false,
+            DownloadLoopConfig {
+                max_attempts: 3,
+                total_budget: Duration::from_secs(15),
+                max_retry_after_secs: 1,
+            },
+            loopback_classifier,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !is_transport_failure(&err),
+            "subsequent HTTP 403 verdict must override earlier transport failure: {err:#}"
+        );
+        assert!(err.to_string().contains("403"), "unexpected err: {err:#}");
+    }
+
+    /// Simulates CN :2087 blocked (dead port 1 -> dead port 2) -> cumulative
+    /// `?exclude_edge=po0-gz,tencent-sh` -> lands on healthy :443 edge; verifies
+    /// `X-MeshHarbor-Edge-Redirect: 1` is sent ONLY to center, NEVER to edge.
+    #[tokio::test]
+    async fn edge_failover_sends_cumulative_exclude_edge_and_isolates_headers() {
+        // Two closed loopback ports standing in for blocked :2087 edges.
+        let dead1 = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dead2 = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let payload = vec![0x5Au8; 64 * 1024];
+        let payload_edge = payload.clone();
+        let edge_saw_redirect_hdr = Arc::new(AtomicUsize::new(0));
+        let edge_hdr_flag = Arc::clone(&edge_saw_redirect_hdr);
+
+        let healthy_edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_port = healthy_edge.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = healthy_edge.accept().await {
+                let (_line, hdrs) = read_http_request(&mut s).await;
+                if hdr(&hdrs, EDGE_REDIRECT_HEADER).is_some() {
+                    edge_hdr_flag.fetch_add(1, Ordering::SeqCst);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{}\"\r\nConnection: close\r\n\r\n",
+                    payload_edge.len(),
+                    "a".repeat(64)
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(&payload_edge).await;
+            }
+        });
+
+        let seen_paths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_paths);
+        let center_saw_redirect_hdr = Arc::new(AtomicUsize::new(0));
+        let center_hdr_flag = Arc::clone(&center_saw_redirect_hdr);
+
+        let center = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let center_port = center.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = center.accept().await else {
+                    break;
+                };
+                let (line, hdrs) = read_http_request(&mut s).await;
+                if hdr(&hdrs, EDGE_REDIRECT_HEADER) == Some("1") {
+                    center_hdr_flag.fetch_add(1, Ordering::SeqCst);
+                }
+                let target_path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                seen_clone.lock().await.push(target_path.clone());
+                let (loc, eid) = if !target_path.contains("po0-gz") {
+                    (format!("http://127.0.0.1:{dead1}/d/v1.t.s/a.deb"), "po0-gz")
+                } else if !target_path.contains("tencent-sh") {
+                    (
+                        format!("http://127.0.0.1:{dead2}/d/v1.t.s/a.deb"),
+                        "tencent-sh",
+                    )
+                } else {
+                    (
+                        format!("http://127.0.0.1:{healthy_port}/d/v1.t.s/a.deb"),
+                        "vps-tokyo-gen2",
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nX-MeshHarbor-Edge-Id: {eid}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let center_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let edge_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://127.0.0.1:{center_port}/meshharbor/api/agent/artifacts/agent-v9.6.0/a.deb"
+        ))
+        .unwrap();
+
+        let got = download_asset_bytes_with_clients(
+            &center_client,
+            &edge_client,
+            &url,
+            Some(payload.len() as u64),
+            false,
+            DownloadLoopConfig::default(),
+            loopback_classifier,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(got, payload);
+        assert_eq!(center_saw_redirect_hdr.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            edge_saw_redirect_hdr.load(Ordering::SeqCst),
+            0,
+            "X-MeshHarbor-Edge-Redirect must NEVER be sent to edge hosts"
+        );
+        let paths = seen_paths.lock().await;
+        assert_eq!(paths.len(), 3);
+        assert!(!paths[0].contains("exclude_edge"));
+        assert!(paths[1].contains("exclude_edge=po0-gz"), "{paths:?}");
+        assert!(
+            paths[2].contains("exclude_edge=po0-gz%2Ctencent-sh")
+                || paths[2].contains("exclude_edge=po0-gz,tencent-sh"),
+            "{paths:?}"
+        );
+    }
+
+    /// Simulates mid-stream drop on Edge 1 -> cross-edge HTTP 206 Range + If-Range
+    /// resume on Edge 2 (with matching ETag), plus ETag-mismatch 200 reset,
+    /// 416 complete/reset, 429 Retry-After, and 403 expired-grant re-grant!
+    #[tokio::test]
+    async fn cross_edge_206_range_resume_and_429_403_416_recovery() {
+        use sha2::{Digest, Sha256};
+
+        let payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
+        let sha = hex::encode(Sha256::digest(&payload));
+        let etag = format!("\"{sha}\"");
+        let split = 32 * 1024usize;
+
+        // Edge 1: drops TCP mid-body after sending `split` bytes.
+        let e1_payload = payload.clone();
+        let e1_etag = etag.clone();
+        let edge1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let e1_port = edge1.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = edge1.accept().await {
+                let _ = read_http_request(&mut s).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {}\r\nConnection: close\r\n\r\n",
+                    e1_payload.len(),
+                    e1_etag
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(&e1_payload[..split]).await;
+                // Abrupt drop before full Content-Length!
+            }
+        });
+
+        // Edge 2: first request returns 429 Retry-After: 1 (concurrency),
+        // second returns 403 (expired grant), third (fresh grant) honors Range + If-Range with 206!
+        let e2_payload = payload.clone();
+        let e2_etag = etag.clone();
+        let e2_calls = Arc::new(AtomicUsize::new(0));
+        let e2_calls_clone = Arc::clone(&e2_calls);
+        let edge2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let e2_port = edge2.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = edge2.accept().await else {
+                    break;
+                };
+                let (line, hdrs) = read_http_request(&mut s).await;
+                let call = e2_calls_clone.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(hdr(&hdrs, "range"), Some(format!("bytes={split}-").as_str()));
+                assert_eq!(hdr(&hdrs, "if-range"), Some(e2_etag.as_str()));
+                if call == 0 {
+                    let body = r#"{"code":"ip_concurrency_limit","error":"busy"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if call == 1 {
+                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    assert!(line.contains("/d/v1.fresh.sig/"), "expected fresh grant: {line}");
+                    let rest = &e2_payload[split..];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {}\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        e2_etag,
+                        split,
+                        e2_payload.len() - 1,
+                        e2_payload.len(),
+                        rest.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(rest).await;
+                }
+            }
+        });
+
+        let center_calls = Arc::new(AtomicUsize::new(0));
+        let center_calls_clone = Arc::clone(&center_calls);
+        let center = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let center_port = center.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = center.accept().await else {
+                    break;
+                };
+                let (line, _hdrs) = read_http_request(&mut s).await;
+                let n = center_calls_clone.fetch_add(1, Ordering::SeqCst);
+                let (loc, eid) = match n {
+                    0 => (format!("http://127.0.0.1:{e1_port}/d/v1.first.sig/a.deb"), "hyonix-hk"),
+                    1 => {
+                        assert!(line.contains("exclude_edge=hyonix-hk"), "{line}");
+                        (format!("http://127.0.0.1:{e2_port}/d/v1.second.sig/a.deb"), "po0-hk")
+                    }
+                    _ => (format!("http://127.0.0.1:{e2_port}/d/v1.fresh.sig/a.deb"), "po0-hk"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nX-MeshHarbor-Edge-Id: {eid}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let center_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let edge_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://127.0.0.1:{center_port}/meshharbor/api/agent/artifacts/agent-v9.6.0/a.deb"
+        ))
+        .unwrap();
+
+        let got = download_asset_bytes_with_clients(
+            &center_client,
+            &edge_client,
+            &url,
+            Some(payload.len() as u64),
+            false,
+            DownloadLoopConfig {
+                max_attempts: 5,
+                total_budget: Duration::from_secs(30),
+                max_retry_after_secs: 1,
+            },
+            loopback_classifier,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(got, payload);
+        verify_sha256(&got, &format!("sha256:{sha}")).unwrap();
+        assert_eq!(e2_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(center_calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// Verifies that a 206 with mismatched ETag/Content-Range is NEVER appended
+    /// (buffer resets cleanly to 0), and a 200 OK on If-Range mismatch resets cleanly.
+    #[tokio::test]
+    async fn bad_206_etag_and_200_if_range_fallback_reset_buffer_without_corruption() {
+        let payload: Vec<u8> = (0..(48 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+        let etag_v1 = format!("\"{}\"", "1".repeat(64));
+        let etag_v2 = format!("\"{}\"", "2".repeat(64));
+        let split = 16 * 1024usize;
+
+        let edge_payload = payload.clone();
+        let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_port = edge.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            // Call 0: 200 OK with etag_v1, drops mid-stream after `split` bytes
+            // Call 1: 206 Partial Content with WRONG etag_v2 (must be rejected & reset!)
+            // Call 2: 200 OK full payload with etag_v2 (clean restart!)
+            for call in 0..3 {
+                let Ok((mut s, _)) = edge.accept().await else {
+                    break;
+                };
+                let (_line, hdrs) = read_http_request(&mut s).await;
+                match call {
+                    0 => {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {}\r\nConnection: close\r\n\r\n",
+                            edge_payload.len(),
+                            etag_v1
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(&edge_payload[..split]).await;
+                    }
+                    1 => {
+                        assert!(hdr(&hdrs, "range").is_some());
+                        let bogus = vec![0xFFu8; edge_payload.len() - split];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: {}\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            etag_v2,
+                            split,
+                            edge_payload.len() - 1,
+                            edge_payload.len(),
+                            bogus.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(&bogus).await;
+                    }
+                    _ => {
+                        assert!(hdr(&hdrs, "range").is_none(), "buffer must have reset to 0");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {}\r\nConnection: close\r\n\r\n",
+                            edge_payload.len(),
+                            etag_v2
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(&edge_payload).await;
+                    }
+                }
+            }
+        });
+
+        let center = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let center_port = center.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = center.accept().await else {
+                    break;
+                };
+                let _ = read_http_request(&mut s).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{edge_port}/d/v1.t.s/a.deb\r\nX-MeshHarbor-Edge-Id: hyonix-hk\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let center_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let edge_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://127.0.0.1:{center_port}/meshharbor/api/agent/artifacts/agent-v9.6.0/a.deb"
+        ))
+        .unwrap();
+
+        let got = download_asset_bytes_with_clients(
+            &center_client,
+            &edge_client,
+            &url,
+            Some(payload.len() as u64),
+            false,
+            DownloadLoopConfig::default(),
+            loopback_classifier,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, payload);
+    }
+
+    /// Verifies `416 Range Not Satisfiable` (already complete vs mismatched offset
+    /// reset), `200 OK` fallback on `If-Range` mismatch, and `429 grant_limit_exceeded`
+    /// forcing a fresh grant from the center.
+    #[tokio::test]
+    async fn edge_416_complete_and_reset_plus_429_grant_budget_regrant() {
+        let payload: Vec<u8> = (0..(32 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+        let etag = format!("\"{}\"", "9".repeat(64));
+        let split = 16 * 1024usize;
+
+        // Case A: Edge drops after `split`, next call gets 429 grant_limit_exceeded ->
+        // center issues fresh grant -> edge returns 416 with mismatched total (forces reset) ->
+        // next call gets 200 OK full payload.
+        let edge_payload = payload.clone();
+        let edge_etag = etag.clone();
+        let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_port = edge.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for call in 0..4 {
+                let Ok((mut s, _)) = edge.accept().await else {
+                    break;
+                };
+                let (line, hdrs) = read_http_request(&mut s).await;
+                match call {
+                    0 => {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {}\r\nConnection: close\r\n\r\n",
+                            edge_payload.len(),
+                            edge_etag
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(&edge_payload[..split]).await;
+                    }
+                    1 => {
+                        let body = r#"{"code":"grant_limit_exceeded","error":"budget"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                    2 => {
+                        assert!(
+                            line.contains("/d/v1.regranted.sig/"),
+                            "grant_limit_exceeded must request a fresh grant: {line}"
+                        );
+                        // 416 with wrong total (smaller than buffered) -> must reset buffer to 0
+                        let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */1024\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                    _ => {
+                        assert!(hdr(&hdrs, "range").is_none(), "416 mismatch must reset buffer");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {}\r\nConnection: close\r\n\r\n",
+                            edge_payload.len(),
+                            edge_etag
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(&edge_payload).await;
+                    }
+                }
+            }
+        });
+
+        let center_n = Arc::new(AtomicUsize::new(0));
+        let center_n_srv = Arc::clone(&center_n);
+        let center = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let center_port = center.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = center.accept().await else {
+                    break;
+                };
+                let _ = read_http_request(&mut s).await;
+                let n = center_n_srv.fetch_add(1, Ordering::SeqCst);
+                let tok = if n == 2 { "v1.regranted.sig" } else { "v1.t.sig" };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{edge_port}/d/{tok}/a.deb\r\nX-MeshHarbor-Edge-Id: hyonix-hk\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let center_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let edge_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://127.0.0.1:{center_port}/meshharbor/api/agent/artifacts/agent-v9.6.0/a.deb"
+        ))
+        .unwrap();
+
+        let got = download_asset_bytes_with_clients(
+            &center_client,
+            &edge_client,
+            &url,
+            Some(payload.len() as u64),
+            false,
+            DownloadLoopConfig {
+                max_attempts: 5,
+                total_budget: Duration::from_secs(30),
+                max_retry_after_secs: 1,
+            },
+            loopback_classifier,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, payload);
+        assert!(center_n.load(Ordering::SeqCst) >= 3);
     }
 }

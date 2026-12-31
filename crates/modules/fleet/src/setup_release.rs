@@ -21,7 +21,7 @@ use axum::{
     Json,
     body::Body,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
@@ -116,8 +116,9 @@ pub async fn setup_installer_proxy(
     State(state): State<FleetState>,
     Path(platform): Path<String>,
     Query(params): Query<InstallerQuery>,
-    PeerAddr(_peer): PeerAddr,
-    _headers: HeaderMap,
+    PeerAddr(peer): PeerAddr,
+    method: Method,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let normalised = normalise_platform(&platform)?;
     crate::release_delivery::validate_version(&params.version)?;
@@ -135,7 +136,7 @@ pub async fn setup_installer_proxy(
         ))
     })?;
 
-    stream_asset(release, asset).await
+    stream_asset(&state, peer, &headers, method, release, asset).await
 }
 
 /// Pick the unified-wizard asset for a platform. Asset naming follows
@@ -357,10 +358,24 @@ pub async fn install_script_ps1(
 /// Stream a release asset's bytes through the proxy with download
 /// headers.
 async fn stream_asset(
+    state: &FleetState,
+    peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
+    method: Method,
     release: &AgentRelease,
     asset: &AgentReleaseAsset,
 ) -> Result<Response, ApiError> {
-    crate::release_delivery::stream_asset(release, asset, content_type_for(&asset.name)).await
+    crate::release_delivery::stream_asset(
+        state,
+        peer,
+        headers,
+        method,
+        None,
+        release,
+        asset,
+        content_type_for(&asset.name),
+    )
+    .await
 }
 
 fn content_type_for(filename: &str) -> &'static str {
@@ -429,6 +444,7 @@ mod tests {
             size: 1024,
             digest: None,
             local_path: None,
+            edge_object: None,
         }
     }
 
