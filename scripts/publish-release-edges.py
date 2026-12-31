@@ -57,13 +57,15 @@ DEFAULT_CONVERGENCE_TIMEOUT = 90
 DEFAULT_PRUNE_MIN_AGE_MINUTES = 15
 CONVERGENCE_POLL_INTERVAL = 3.0
 DEFAULT_CHUNK_SIZE = 16 * 1024 * 1024
+MIN_CLIENT_CHUNK_SIZE = 64 * 1024
+DEFAULT_CLIENT_CHUNK_SIZE = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ASC_BYTES = 1024 * 1024
 MAX_RELEASE_METADATA_BYTES = 64 * 1024  # Total manifest + all .asc deployed to center
 MAX_BINARY_ASSET_BYTES = 512 * 1024 * 1024
 MAX_MANIFEST_ASSETS = 32  # Mirrors Rust local_releases MAX_ASSETS_PER_RELEASE / 2
 DEFAULT_AGENT_INVENTORY_COUNT = 10  # Standard full agent release inventory
-MAX_UPLOAD_STALL_RETRIES = 12
+MAX_UPLOAD_STALL_RETRIES = 24
 MAX_CHUNK_ATTEMPTS = 6
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,240}$")
@@ -765,9 +767,21 @@ def check_drain_window(
 class PersonalWebAdminClient:
     """Stdlib HTTP client for PersonalWeb admin session + Direct-to-Shield uploads."""
 
-    def __init__(self, base_url: str, timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 60.0,
+        max_chunk_size: Optional[int] = DEFAULT_CLIENT_CHUNK_SIZE,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        if max_chunk_size is not None and (
+            isinstance(max_chunk_size, bool) or int(max_chunk_size) < MIN_CLIENT_CHUNK_SIZE
+        ):
+            raise PublishError(
+                f"invalid max_chunk_size {max_chunk_size!r}: must be >= {MIN_CLIENT_CHUNK_SIZE}"
+            )
+        self.max_chunk_size: Optional[int] = int(max_chunk_size) if max_chunk_size is not None else None
         self.cookie_jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self.cookie_jar)
@@ -921,6 +935,37 @@ class PersonalWebAdminClient:
         except Exception:
             pass
 
+    def _probe_upload_offset(self, upload_url: str, upload_id: str) -> Tuple[str, Optional[int]]:
+        """Query Shield `GET upload_url` to re-sync actual committed offset (renewing URL on 403)."""
+        cur_url = upload_url
+        for probe_try in range(2):
+            try:
+                with urllib.request.urlopen(
+                    urllib.request.Request(cur_url, method="GET"),
+                    timeout=20,
+                ) as st_resp:
+                    raw = st_resp.read()
+                    st_data = json.loads(raw.decode("utf-8")) if raw else {}
+                    if isinstance(st_data, dict) and "offset" in st_data:
+                        return cur_url, int(st_data["offset"])
+                    hdr = st_resp.headers.get("Upload-Offset")
+                    if hdr is not None and hdr.strip() != "":
+                        return cur_url, int(hdr.strip())
+                    return cur_url, None
+            except urllib.error.HTTPError as st_err:
+                _ = st_err.read()
+                if st_err.code == 403 and probe_try == 0:
+                    renewed = self.renew_upload(upload_id)
+                    new_url = str(renewed.get("upload_url") or "").strip()
+                    if not new_url:
+                        raise PublishError("uploads/renew returned empty upload_url during offset probe") from st_err
+                    cur_url = new_url
+                    continue
+                return cur_url, None
+            except Exception:
+                return cur_url, None
+        return cur_url, None
+
     def direct_upload_file(
         self,
         *,
@@ -929,7 +974,7 @@ class PersonalWebAdminClient:
         size_bytes: int,
         init_payload: Mapping[str, Any],
     ) -> Dict[str, Any]:
-        """Execute a Direct-to-Shield resumable 16 MiB PATCH upload + complete."""
+        """Execute a Direct-to-Shield resumable PATCH upload + complete."""
         session = self.init_upload(init_payload)
         upload_id = str(session.get("upload_id") or "").strip()
         if not upload_id:
@@ -945,9 +990,16 @@ class PersonalWebAdminClient:
             raw_chunk = session.get("chunk_size", DEFAULT_CHUNK_SIZE)
             if isinstance(raw_chunk, bool):
                 raise PublishError("uploads/init returned boolean chunk_size")
-            chunk_size = int(raw_chunk or DEFAULT_CHUNK_SIZE)
+            server_chunk_size = int(raw_chunk or DEFAULT_CHUNK_SIZE)
+            if server_chunk_size <= 0:
+                raise PublishError(f"uploads/init returned invalid chunk_size: {server_chunk_size}")
+            chunk_size = (
+                min(server_chunk_size, self.max_chunk_size)
+                if self.max_chunk_size is not None
+                else server_chunk_size
+            )
             if chunk_size <= 0:
-                raise PublishError(f"uploads/init returned invalid chunk_size: {chunk_size}")
+                raise PublishError(f"resolved invalid effective chunk_size: {chunk_size}")
 
             offset = 0
             stall_retries = 0
@@ -1023,6 +1075,16 @@ class PersonalWebAdminClient:
                                 upload_url = str(renewed.get("upload_url") or "").strip()
                                 if not upload_url:
                                     raise PublishError("uploads/renew returned empty upload_url") from err
+                                upload_url, srv_off = self._probe_upload_offset(upload_url, upload_id)
+                                if srv_off is not None:
+                                    if srv_off > max_next_offset or srv_off < 0:
+                                        raise PublishError(
+                                            f"Shield probe offset {srv_off} out of range for {local_path.name}"
+                                        ) from err
+                                    if srv_off != offset:
+                                        offset = srv_off
+                                        advanced = True
+                                        break
                                 continue
                             if err.code in (429, 500, 502, 503, 504) and attempt < MAX_CHUNK_ATTEMPTS:
                                 stall_retries += 1
@@ -1031,20 +1093,16 @@ class PersonalWebAdminClient:
                                         f"Direct-to-Shield upload exceeded stall retry cap (HTTP {err.code}) for {local_path.name}"
                                     ) from err
                                 time.sleep(min(10.0, 1.5 * attempt))
-                                try:
-                                    with urllib.request.urlopen(
-                                        urllib.request.Request(upload_url, method="GET"),
-                                        timeout=20,
-                                    ) as st_resp:
-                                        st_data = json.loads(st_resp.read().decode("utf-8"))
-                                        if isinstance(st_data, dict) and "offset" in st_data:
-                                            srv_off = int(st_data["offset"])
-                                            if 0 <= srv_off <= max_next_offset and srv_off > offset:
-                                                offset = srv_off
-                                                advanced = True
-                                                break
-                                except Exception:
-                                    pass
+                                upload_url, srv_off = self._probe_upload_offset(upload_url, upload_id)
+                                if srv_off is not None:
+                                    if srv_off > max_next_offset or srv_off < 0:
+                                        raise PublishError(
+                                            f"Shield probe offset {srv_off} out of range for {local_path.name}"
+                                        ) from err
+                                    if srv_off != offset:
+                                        offset = srv_off
+                                        advanced = True
+                                        break
                                 continue
                             raise PublishError(
                                 f"Direct-to-Shield PATCH failed for {local_path.name} "
@@ -1054,12 +1112,32 @@ class PersonalWebAdminClient:
                             stall_retries += 1
                             if attempt < MAX_CHUNK_ATTEMPTS and stall_retries <= MAX_UPLOAD_STALL_RETRIES:
                                 time.sleep(min(10.0, 1.5 * attempt))
+                                # Re-sync Shield's actual offset BEFORE retrying so we never push a stale
+                                # chunk body into an immediate 409/403 response (TCP write deadlock).
+                                upload_url, srv_off = self._probe_upload_offset(upload_url, upload_id)
+                                if srv_off is not None:
+                                    if srv_off > max_next_offset or srv_off < 0:
+                                        raise PublishError(
+                                            f"Shield probe offset {srv_off} out of range for {local_path.name}"
+                                        ) from err
+                                    if srv_off != offset:
+                                        offset = srv_off
+                                        advanced = True
+                                        break
                                 continue
                             raise PublishError(
                                 f"Direct-to-Shield transport failure for {local_path.name} at offset {offset}: {err}"
                             ) from err
                     if not advanced:
                         raise PublishError(f"Direct-to-Shield upload stalled for {local_path.name} at offset {offset}")
+                    if size_bytes > chunk_size and (
+                        offset == size_bytes or (offset // chunk_size) % 4 == 0
+                    ):
+                        pct = (offset * 100.0) / size_bytes
+                        print(
+                            f"    [{local_path.name}] {offset:,}/{size_bytes:,} bytes ({pct:.1f}%)",
+                            flush=True,
+                        )
 
             # Commit upload on Shield (idempotent retry on transient 5xx).
             complete_url = f"{upload_url.rstrip('/')}/complete"
@@ -1455,7 +1533,10 @@ def cmd_publish(args: argparse.Namespace) -> int:
     admin_password = resolve_admin_password(args)
 
     asc_stage = Path(tempfile.mkdtemp(prefix=f"mh-asc-{tag}-"))
-    client = PersonalWebAdminClient(args.personalweb_url)
+    client = PersonalWebAdminClient(
+        args.personalweb_url,
+        max_chunk_size=getattr(args, "chunk_size", DEFAULT_CLIENT_CHUNK_SIZE),
+    )
     try:
         print(f"[1/5] Signing and verifying {len(artifacts)} artifact(s) locally with {subkey_fpr}...")
         signed = sign_and_verify_artifacts(
@@ -1912,6 +1993,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-partial-inventory",
         action="store_true",
         help="Allow publishing an agent-v* release with fewer than --expected-artifacts (dev/staging only).",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=DEFAULT_CLIENT_CHUNK_SIZE,
+        help=(
+            f"Max Direct-to-Shield PATCH chunk size in bytes, capped to server chunk_size "
+            f"(default: {DEFAULT_CLIENT_CHUNK_SIZE}, min: {MIN_CLIENT_CHUNK_SIZE})."
+        ),
     )
     parser.add_argument(
         "--convergence-timeout",
