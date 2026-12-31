@@ -10654,6 +10654,39 @@ pub(crate) async fn zone_filtered_ice(
     })
 }
 
+/// Target-only zone ICE filtering for platform superadmin cross-tenant SSH/SFTP
+/// bridges (mirroring Remote Control `viewer_zone_ice`): enforces the target
+/// device's own tenant zone residency strictly (fail-closed on DB read failure)
+/// without letting the superadmin management device's home-tenant strict zone
+/// strip out the STUN/TURN servers required to reach an overseas cross-tenant
+/// target.
+pub(crate) async fn zone_filtered_ice_for_target(
+    state: &NetworkState,
+    target_tenant_id: ObjectId,
+    target_agent_id: ObjectId,
+    servers: Vec<IceServer>,
+) -> Vec<IceServer> {
+    let snap = crate::network_zones::TenantZoneSnapshot::load(state, target_tenant_id).await;
+    if snap.read_failed {
+        return Vec::new();
+    }
+    if !snap.has_zones() {
+        return servers;
+    }
+    let node_ref = meshharbor_remote_control::models::NodeRef::Agent {
+        agent_id: target_agent_id,
+    };
+    let policy = snap.ice_policy_for(snap.resolve_ref(state, target_tenant_id, &node_ref).await);
+    let configured = configured_stun_urls(state);
+    apply_zone_ice_policies(
+        false,
+        &[None, Some((policy.strict, policy.allowed_countries, policy.zone))],
+        &configured,
+        servers,
+        |u, allowed| crate::network_zones::url_matches_countries(state, u, allowed),
+    )
+}
+
 fn apply_zone_ice_policies<F>(
     same_tenant: bool,
     party_policies: &[Option<(bool, std::collections::HashSet<String>, Option<String>)>; 2],
@@ -12491,6 +12524,26 @@ mod tests {
         assert_eq!(
             same_tenant_cn_out[0].urls,
             vec!["stun:106.12.251.193:3478", "stun:175.6.157.101:3478"]
+        );
+
+        // Superadmin cross-tenant target-only policy: an unrestricted overseas
+        // target (`None`) keeps default ICE servers instead of inheriting the
+        // superadmin's home-tenant strict CN filter (`ice_servers=0`).
+        let superadmin_unrestricted_target = apply_zone_ice_policies(
+            false,
+            &[None, None],
+            &cfg,
+            vec![IceServer {
+                urls: vec!["turns:hk-turn.example:5349?transport=tcp".into()],
+                username: Some("u".into()),
+                credential: Some("p".into()),
+            }],
+            |_, _| false,
+        );
+        assert_eq!(superadmin_unrestricted_target.len(), 1);
+        assert_eq!(
+            superadmin_unrestricted_target[0].urls,
+            vec!["turns:hk-turn.example:5349?transport=tcp"]
         );
     }
 

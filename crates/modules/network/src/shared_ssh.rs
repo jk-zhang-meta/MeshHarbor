@@ -1721,27 +1721,41 @@ async fn deliver(
                             &meshharbor_remote_control::turn_creds::charged(&sid.to_hex(), &tenant_id.to_hex()),
                             state.turn_map.cfg_for(None),
                         );
-                        // FR-124 — apply strict zone filtering for both shared-session endpoints
-                        // before handing the identical filtered list to TunnelOpened and TunnelSdpOffer.
-                        let ice = crate::overlay::zone_filtered_ice(
-                            &state,
-                            [
-                                (
-                                    origin_tenant_id,
-                                    &meshharbor_remote_control::models::NodeRef::Agent {
-                                        agent_id: origin_agent_id,
-                                    },
-                                ),
-                                (
-                                    s.tenant_id,
-                                    &meshharbor_remote_control::models::NodeRef::Agent {
-                                        agent_id: s.device,
-                                    },
-                                ),
-                            ],
-                            ice,
-                        )
-                        .await;
+                        // FR-124 — apply strict zone filtering before handing the identical
+                        // filtered list to TunnelOpened and TunnelSdpOffer. For platform
+                        // superadmin cross-tenant bridges, mirror Remote Control's
+                        // `viewer_zone_ice` (enforce the target tenant's zone strictly without
+                        // letting the superadmin's home-tenant strict zone strip ICE servers
+                        // needed to reach an overseas target).
+                        let ice = if superadmin_override {
+                            crate::overlay::zone_filtered_ice_for_target(
+                                &state,
+                                s.tenant_id,
+                                s.device,
+                                ice,
+                            )
+                            .await
+                        } else {
+                            crate::overlay::zone_filtered_ice(
+                                &state,
+                                [
+                                    (
+                                        origin_tenant_id,
+                                        &meshharbor_remote_control::models::NodeRef::Agent {
+                                            agent_id: origin_agent_id,
+                                        },
+                                    ),
+                                    (
+                                        s.tenant_id,
+                                        &meshharbor_remote_control::models::NodeRef::Agent {
+                                            agent_id: s.device,
+                                        },
+                                    ),
+                                ],
+                                ice,
+                            )
+                            .await
+                        };
                         session_ice = ice.clone();
                         let m = ServerMsg::TunnelOpened {
                             session_id: sid,
