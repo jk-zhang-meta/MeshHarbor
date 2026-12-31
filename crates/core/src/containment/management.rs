@@ -118,7 +118,9 @@ impl<'a> Recovery<'a> {
     }
 
     fn permitted(&self, id: ObjectId) -> bool {
-        self.pins.as_ref().is_none_or(|ids| ids.contains(&id))
+        self.pins
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&id) || self.policy.management_devices().contains(&id))
             && self.policy.can_pair(self.owner, id)
             && self
                 .policy

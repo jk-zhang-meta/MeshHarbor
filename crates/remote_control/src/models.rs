@@ -3538,6 +3538,12 @@ pub struct VisibleDeviceRow {
     pub gpu_server: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_outdated: bool,
+    /// True when this device is a configured Management Device (DB or static pin).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_management_device: bool,
+    /// 3-tier permission level (`"management"` | `"standard"` | `"invited"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_tier: Option<String>,
     /// True when this row belongs to another organization visible only to a
     /// verified superadmin management device. Overlay fields are always blanked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3648,6 +3654,8 @@ mod visible_device_tests {
             is_relay: false,
             gpu_server: false,
             is_outdated: false,
+            is_management_device: false,
+            device_tier: None,
             is_cross_tenant: false,
             tenant_id: None,
             tenant_name: None,

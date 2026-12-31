@@ -66,9 +66,14 @@ pub struct DeviceListQuery {
     /// Optional owner account filter (ObjectId hex).
     #[serde(default)]
     pub owner_user_id: Option<String>,
-    /// `"all"` | `"tenant"`. Platform admins default to `"all"` across all
-    /// active (non-deleted, non-archived) tenants unless `"tenant"` is
-    /// requested. Non-admins are ALWAYS strictly scoped to `tenant_id`.
+    /// Optional owner substring/exact filter matching `owner_username`,
+    /// `owner_email`, `owner_display_name`, `owner_user_id`, `tenant_id`, or `tenant_name`.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// `"own"` (default, alias `"tenant"`) | `"all"` | `"others"` | `"guests"`.
+    /// Defaults to `"own"` (caller's own tenant non-guest devices only).
+    /// Authenticated platform superadmins may query `"all"`, `"others"`, or `"guests"`.
+    /// Non-admins are ALWAYS strictly scoped to `"own"`.
     #[serde(default)]
     pub scope: Option<String>,
     /// `online` | `stale` | `offline` | `unhealthy` (`stale` or `offline`).
@@ -249,40 +254,90 @@ pub struct DeviceRow {
     pub share_ssh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_account: Option<String>,
-    /// True for devices pinned as management devices in `management_domain`; omitted otherwise.
+    /// True for devices configured as management devices (DB `management_grants`
+    /// or static `management_domain` pin); omitted otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_management_device: bool,
+    /// 3-tier permission level: `"management"` | `"standard"` | `"invited"`.
+    pub device_tier: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_inventory: Option<meshharbor_remote_control::gpu::GpuInventory>,
 }
 
-/// GET /api/tenant/{tenant_id}/device — membership-gated like every other
-/// fleet list (mutations stay behind MANAGE_AGENTS on their own routes).
+/// Classify a device row's 3-tier permission level (`management` > `standard` > `invited`).
+pub(crate) fn compute_device_tier(
+    is_management_device: bool,
+    is_guest: bool,
+    is_invited: bool,
+    is_shared: bool,
+    ephemeral: bool,
+) -> &'static str {
+    if is_guest || is_invited || is_shared || ephemeral {
+        "invited"
+    } else if is_management_device {
+        "management"
+    } else {
+        "standard"
+    }
+}
+
+/// Normalized visibility scope for `GET /api/tenant/{tid}/device`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceListScope {
+    Own,
+    All,
+    Others,
+    Guests,
+}
+
+/// Resolve the effective visibility scope for `GET /api/tenant/{tid}/device`.
 ///
-/// FR-69 — the HOST's composition view, deliberately: it joins the `fleet`
-/// module's agents (required — a pod without fleet has no devices to list
-/// and says so with 503) with the `network` module's tunnel clients and
-/// overlay nodes (optional — a `remote` profile, fleet + remote and no
-/// network, lists its agents with no tunnel rows and no overlay columns).
-/// P7b put this in the network crate on the strength of the `network →
-/// fleet` graph edge, which left every `remote` profile with a devices page
-/// whose listing 404'd; a view over two modules, one of them optional, is
-/// exactly what the host is for.
-/// Resolve whether `GET /api/tenant/{tid}/device` should aggregate across all
-/// active (non-deleted, non-archived) tenants.
-///
-/// Platform admins default to cross-account (`None` or `Some("all")`) unless
-/// they explicitly request `scope=tenant`. Non-platform-admins NEVER receive
-/// cross-tenant devices, even if they request `scope=all`.
+/// - Default (`None`) is ALWAYS `Own` (caller's own tenant non-guest devices only).
+/// - Authenticated platform superadmins (`is_platform_admin == true`) may query
+///   `all` (all accounts + live guests), `others` (foreign non-guest devices),
+///   or `guests` (all live unlogged-in guest devices).
+/// - Non-platform-admins are ALWAYS forced to `Own` (zero cross-tenant or guest oracle).
+pub(crate) fn resolve_device_list_scope_mode(
+    is_platform_admin: bool,
+    scope: Option<&str>,
+) -> Result<DeviceListScope, ApiError> {
+    match scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("own" | "tenant") => Ok(DeviceListScope::Own),
+        Some("all") => Ok(if is_platform_admin {
+            DeviceListScope::All
+        } else {
+            DeviceListScope::Own
+        }),
+        Some("others") => Ok(if is_platform_admin {
+            DeviceListScope::Others
+        } else {
+            DeviceListScope::Own
+        }),
+        Some("guests") => Ok(if is_platform_admin {
+            DeviceListScope::Guests
+        } else {
+            DeviceListScope::Own
+        }),
+        Some(other) => Err(ApiError::BadRequest(format!("Unknown scope: {other}"))),
+    }
+}
+
+/// Legacy boolean view of [`resolve_device_list_scope_mode`]: `true` when the
+/// query aggregates across multiple active tenants.
+#[cfg(test)]
 pub(crate) fn resolve_device_list_scope(
     is_platform_admin: bool,
     scope: Option<&str>,
 ) -> Result<bool, ApiError> {
-    match scope.map(str::trim).filter(|s| !s.is_empty()) {
-        None | Some("all") => Ok(is_platform_admin),
-        Some("tenant") => Ok(false),
-        Some(other) => Err(ApiError::BadRequest(format!("Unknown scope: {other}"))),
-    }
+    Ok(!matches!(
+        resolve_device_list_scope_mode(is_platform_admin, scope)?,
+        DeviceListScope::Own
+    ))
 }
 
 /// Group active (unrevoked, unexpired, tenant-and-owner-matched) device share
@@ -451,6 +506,43 @@ pub(crate) fn filter_rows_by_owner(
     rows
 }
 
+/// Filter assembled device rows by `owner` query string (case-insensitive
+/// substring or exact match against `owner_username`, `owner_email`,
+/// `owner_display_name`, `owner_user_id`, `tenant_id`, or `tenant_name`,
+/// ignoring an optional leading `@`). Excludes Guest rows when active.
+pub(crate) fn filter_rows_by_owner_query(
+    mut rows: Vec<DeviceRow>,
+    owner_query: Option<&str>,
+) -> Vec<DeviceRow> {
+    let Some(raw) = owner_query.map(str::trim).filter(|s| !s.is_empty()) else {
+        return rows;
+    };
+    let needle = raw.strip_prefix('@').unwrap_or(raw).trim().to_lowercase();
+    if needle.is_empty() {
+        return rows;
+    }
+    rows.retain(|r| {
+        if r.is_guest {
+            return false;
+        }
+        r.owner_username
+            .as_deref()
+            .is_some_and(|u| u.to_lowercase().contains(&needle))
+            || r.owner_email
+                .as_deref()
+                .is_some_and(|e| e.to_lowercase().contains(&needle))
+            || r.owner_display_name
+                .as_deref()
+                .is_some_and(|d| d.to_lowercase().contains(&needle))
+            || r.tenant_name
+                .as_deref()
+                .is_some_and(|t| t.to_lowercase().contains(&needle))
+            || r.owner_user_id.eq_ignore_ascii_case(&needle)
+            || r.tenant_id.eq_ignore_ascii_case(&needle)
+    });
+    rows
+}
+
 fn enrich_row_metadata(
     row: &mut DeviceRow,
     tenants_by_id: &HashMap<ObjectId, Tenant>,
@@ -482,8 +574,13 @@ pub async fn list_devices(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    let is_padmin =
-        meshharbor_core::grants::platform::operator(&state.core, auth.user_id, None).await;
+    let is_padmin = meshharbor_core::grants::platform::web_superadmin_home(
+        &state.core,
+        auth.user_id,
+    )
+    .await
+    .is_some()
+        || meshharbor_core::grants::platform::operator(&state.core, auth.user_id, None).await;
     meshharbor_core::guards::require_member_or_active_admin(
         &state.core,
         tid,
@@ -499,7 +596,17 @@ pub async fn list_devices(
 
     let query = parse_query(&params)?;
     let kind_filter = query.kind.clone();
-    let cross_tenant = resolve_device_list_scope(is_padmin, params.scope.as_deref())?;
+    let scope_mode = match resolve_device_list_scope_mode(is_padmin, params.scope.as_deref())? {
+        DeviceListScope::Own
+            if is_padmin
+                && params.scope.as_deref().is_none_or(|s| s.trim().is_empty())
+                && query.access == Some(AccessFilter::Guest) =>
+        {
+            DeviceListScope::Guests
+        }
+        other => other,
+    };
+    let cross_tenant = !matches!(scope_mode, DeviceListScope::Own);
     let owner_filter: Option<String> = params
         .owner_user_id
         .as_deref()
@@ -511,13 +618,18 @@ pub async fn list_devices(
                 .map_err(|_| ApiError::BadRequest("Invalid owner_user_id".to_string()))
         })
         .transpose()?;
+    let owner_text_filter = params
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     // ── Fetch + join ────────────────────────────────────────────
     let mut tenants_by_id: HashMap<ObjectId, Tenant> = HashMap::new();
     let mut zones_by_tenant: HashMap<ObjectId, Vec<NetworkZone>> = HashMap::new();
     let mut dns_domain_by_tenant: HashMap<ObjectId, String> = HashMap::new();
 
-    let (mut agents, clients, nodes, mut invites): (
+    let (mut agents, mut clients, nodes, mut invites): (
         Vec<Agent>,
         Vec<TunnelClient>,
         Vec<OverlayNode>,
@@ -671,14 +783,44 @@ pub async fn list_devices(
         (agents, clients, nodes, invites)
     };
 
-    // Hide Guest agents from non-platform-admins (super-admin platform view only).
-    agents.retain(|a| !a.is_guest || is_padmin);
-
-    // Resolve pinned management devices across all visible active tenants.
-    let mut management_device_ids: HashSet<ObjectId> = HashSet::new();
-    for tenant in tenants_by_id.values() {
-        management_device_ids.extend(management_device_ids_for_tenant(&state.core, tenant));
+    // Enforce exact scope partition:
+    // - Own (default): ONLY caller's own tenant non-guest devices (hides foreign accounts & guests)
+    // - All (superadmin): ALL accounts' devices + ALL live unlogged-in guest devices
+    // - Others (superadmin): foreign accounts' non-guest devices only
+    // - Guests (superadmin): ALL live unlogged-in guest devices across all active tenants
+    match scope_mode {
+        DeviceListScope::Own => {
+            agents.retain(|a| !a.is_guest);
+        }
+        DeviceListScope::All => {
+            agents.retain(|a| {
+                !a.is_guest
+                    || a.status != meshharbor_remote_control::models::AgentStatus::Quarantined
+            });
+        }
+        DeviceListScope::Others => {
+            agents.retain(|a| !a.is_guest && a.tenant_id != tid);
+            clients.retain(|c| c.tenant_id != tid);
+        }
+        DeviceListScope::Guests => {
+            agents.retain(|a| {
+                a.is_guest
+                    && a.status != meshharbor_remote_control::models::AgentStatus::Quarantined
+            });
+            clients.clear();
+        }
     }
+
+    // Resolve unified management devices (DB `management_grants` + static
+    // `management_domain` pins) in ONE batched query across all active tenants.
+    let active_tenant_owners: HashMap<ObjectId, ObjectId> = tenants_by_id
+        .iter()
+        .filter(|(_, t)| t.deleted_at.is_none() && !t.is_archived)
+        .map(|(&id, t)| (id, t.owner_id))
+        .collect();
+    let management_devices_by_tenant =
+        meshharbor_core::grants::management_devices_for_tenants(&state.core, &active_tenant_owners)
+            .await?;
 
     // Platform-admin cross-tenant view only: load active (unrevoked, unexpired)
     // device share grants in ONE batched query so Account Filter includes devices
@@ -755,7 +897,20 @@ pub async fn list_devices(
         let dns_domain = dns_domain_by_tenant.get(&row_tid).map(String::as_str);
         let mut row = agent_row(fleet, zones, a, presence, is_online, node, dns_domain);
         row.invite = aid.and_then(|i| invites.remove(&i));
-        row.is_management_device = aid.is_some_and(|i| management_device_ids.contains(&i));
+        let is_invited_like = row.is_guest || row.ephemeral || row.invite.is_some();
+        row.is_management_device = !is_invited_like
+            && aid.is_some_and(|i| {
+                management_devices_by_tenant
+                    .get(&row_tid)
+                    .is_some_and(|set| set.contains(&i))
+            });
+        row.device_tier = compute_device_tier(
+            row.is_management_device,
+            row.is_guest,
+            row.invite.is_some(),
+            row.is_shared,
+            row.ephemeral,
+        );
         if let Some(recipients) = aid.and_then(|i| share_recipients_by_device.get(&i)) {
             row.shared_with_user_ids = recipients.iter().map(ObjectId::to_hex).collect();
         }
@@ -778,6 +933,7 @@ pub async fn list_devices(
 
     let owners = compute_owner_facets(&rows, &users_by_id, &auth.user_id.to_hex());
     let rows = filter_rows_by_owner(rows, owner_filter.as_deref());
+    let rows = filter_rows_by_owner_query(rows, owner_text_filter);
     let facets = compute_device_facets(&rows);
     let page = apply_query(rows, &query);
 
@@ -857,21 +1013,6 @@ async fn invite_windows_batch(
             HashMap::new()
         }
     }
-}
-
-/// Pinned management device IDs for an active (non-deleted, non-archived)
-/// tenant, shared by both `/api/tenant/{tid}/device` and `/api/agent/self/devices`.
-pub(crate) fn management_device_ids_for_tenant(
-    core: &meshharbor_core::Core,
-    tenant: &meshharbor_db::models::Tenant,
-) -> std::collections::BTreeSet<ObjectId> {
-    if tenant.deleted_at.is_some() || tenant.is_archived {
-        return std::collections::BTreeSet::new();
-    }
-    let Some(tid) = tenant.id else {
-        return std::collections::BTreeSet::new();
-    };
-    meshharbor_core::grants::management_devices_for_active_tenant(core, tid, tenant.owner_id)
 }
 
 /// The tenant's invited devices → their access windows, for the "invited"
@@ -1642,6 +1783,7 @@ pub(crate) fn agent_row(
         share_ssh: false,
         share_account: None,
         is_management_device: false,
+        device_tier: compute_device_tier(false, a.is_guest, false, false, a.ephemeral),
         gpu_inventory: a.gpu_inventory,
     }
 }
@@ -1739,6 +1881,7 @@ pub(crate) fn client_row(
         share_ssh: false,
         share_account: None,
         is_management_device: false,
+        device_tier: "standard",
         gpu_inventory: None,
     }
 }
@@ -1942,20 +2085,101 @@ mod tests {
             share_ssh: false,
             share_account: None,
             is_management_device: false,
+            device_tier: "standard",
             gpu_inventory: None,
         }
     }
 
     #[test]
     fn non_platform_admin_never_gets_cross_tenant_scope_even_with_scope_all() {
+        assert_eq!(
+            resolve_device_list_scope_mode(false, None).unwrap(),
+            DeviceListScope::Own
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(false, Some("all")).unwrap(),
+            DeviceListScope::Own
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(false, Some("others")).unwrap(),
+            DeviceListScope::Own
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(false, Some("guests")).unwrap(),
+            DeviceListScope::Own
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(false, Some("own")).unwrap(),
+            DeviceListScope::Own
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(false, Some("tenant")).unwrap(),
+            DeviceListScope::Own
+        );
         assert!(!resolve_device_list_scope(false, None).unwrap());
         assert!(!resolve_device_list_scope(false, Some("all")).unwrap());
         assert!(!resolve_device_list_scope(false, Some("tenant")).unwrap());
 
-        assert!(resolve_device_list_scope(true, None).unwrap());
+        // Superadmin ALSO defaults to Own (`None`), and may opt into All / Others / Guests.
+        assert_eq!(
+            resolve_device_list_scope_mode(true, None).unwrap(),
+            DeviceListScope::Own
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(true, Some("own")).unwrap(),
+            DeviceListScope::Own
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(true, Some("tenant")).unwrap(),
+            DeviceListScope::Own
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(true, Some("all")).unwrap(),
+            DeviceListScope::All
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(true, Some("others")).unwrap(),
+            DeviceListScope::Others
+        );
+        assert_eq!(
+            resolve_device_list_scope_mode(true, Some("guests")).unwrap(),
+            DeviceListScope::Guests
+        );
+        assert!(!resolve_device_list_scope(true, None).unwrap());
         assert!(resolve_device_list_scope(true, Some("all")).unwrap());
+        assert!(resolve_device_list_scope(true, Some("others")).unwrap());
+        assert!(resolve_device_list_scope(true, Some("guests")).unwrap());
         assert!(!resolve_device_list_scope(true, Some("tenant")).unwrap());
-        assert!(resolve_device_list_scope(true, Some("invalid")).is_err());
+        assert!(resolve_device_list_scope_mode(true, Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn owner_query_filter_matches_username_email_tenant_and_excludes_guests() {
+        let mut guest = sample_row("g1", "t1", Some("Admin Org"), "u1", Some("admin@example.com"), Some("Admin"));
+        guest.is_guest = true;
+        guest.device_tier = "invited";
+        let rows = vec![
+            sample_row("a1", "t1", Some("Admin Org"), "u1", Some("admin@example.com"), Some("Admin")),
+            sample_row("b1", "t2", Some("Alice Org"), "u2", Some("alice@example.com"), Some("Alice")),
+            guest,
+        ];
+        // Match by @username, email substring, and exact tenant_id; guests always excluded.
+        let by_user = filter_rows_by_owner_query(rows.iter().map(clone_row).collect(), Some("@user_u2"));
+        assert_eq!(by_user.len(), 1);
+        assert_eq!(by_user[0].id, "b1");
+
+        let by_email = filter_rows_by_owner_query(rows.iter().map(clone_row).collect(), Some("admin@example"));
+        assert_eq!(by_email.len(), 1);
+        assert_eq!(by_email[0].id, "a1");
+
+        let by_tid = filter_rows_by_owner_query(rows, Some("t2"));
+        assert_eq!(by_tid.len(), 1);
+        assert_eq!(by_tid[0].id, "b1");
+
+        assert_eq!(compute_device_tier(true, false, false, false, false), "management");
+        assert_eq!(compute_device_tier(false, false, false, false, false), "standard");
+        assert_eq!(compute_device_tier(false, true, false, false, false), "invited");
+        assert_eq!(compute_device_tier(true, false, true, false, false), "invited");
     }
 
     #[test]
@@ -2566,6 +2790,7 @@ mod tests {
             share_ssh: r.share_ssh,
             share_account: r.share_account.clone(),
             is_management_device: r.is_management_device,
+            device_tier: r.device_tier,
             gpu_inventory: r.gpu_inventory.clone(),
         }
     }

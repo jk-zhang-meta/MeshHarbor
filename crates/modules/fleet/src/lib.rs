@@ -1070,6 +1070,12 @@ impl Module for FleetState {
                     .delete(grant_routes::unpair)
                     .layer(DefaultBodyLimit::max(1024)),
             )
+            .route(
+                "/tenant/{tenant_id}/management-devices",
+                get(grant_routes::get_management_devices)
+                    .put(grant_routes::set_management_devices)
+                    .layer(DefaultBodyLimit::max(64 * 1024)),
+            )
             .nest("/tenant/{tenant_id}/keep-busy-settings", keep_busy_settings)
             .nest("/tenant/{tenant_id}/keep-busy-history", keep_busy_history)
             .nest(

@@ -39,7 +39,7 @@ async fn require_active_superadmin(
     core: &Core,
     auth: &AuthUser,
 ) -> Result<(ObjectId, ObjectId), ApiError> {
-    let Some(home) = grants::platform::trusted_superadmin_home(core, auth.user_id).await else {
+    let Some(home) = grants::platform::web_superadmin_home(core, auth.user_id).await else {
         return Err(ApiError::NotFound("Not found".to_string()));
     };
     Ok((auth.user_id, home))

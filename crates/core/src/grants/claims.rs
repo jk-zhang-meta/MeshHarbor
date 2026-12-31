@@ -75,7 +75,14 @@ async fn stamp_for(
         ).bind(tid).bind(target).bind(format!("{cap:?}")).bind(key).bind(actor).bind(ttl as f64)
             .execute(core.db.pool()).await.is_ok_and(|res| res.rows_affected()==1);
     };
-    let home = if core.settings.auth.management_domain.is_none()
+    let web_sa_home = if origin.is_none() {
+        platform::web_superadmin_home(core, actor).await
+    } else {
+        None
+    };
+    let home = if let Some(sa_home) = web_sa_home {
+        sa_home
+    } else if core.settings.auth.management_domain.is_none()
         && let Some(source) = origin
     {
         match sqlx::query_scalar::<_, ObjectId>(
@@ -96,8 +103,16 @@ async fn stamp_for(
         };
         home
     };
-    let proof = platform::claim(home).filter(|_| origin.is_none());
-    if origin.is_none() && proof.as_deref() == Some(platform::TRUSTED_WORKSPACE_CLAIM) {
+    let mut proof = platform::claim(home).filter(|_| origin.is_none());
+    if origin.is_none() && proof.is_none() && web_sa_home == Some(home) {
+        proof = Some(platform::WEB_SUPERADMIN_CLAIM.to_string());
+    }
+    if origin.is_none()
+        && matches!(
+            proof.as_deref(),
+            Some(platform::TRUSTED_WORKSPACE_CLAIM | platform::WEB_SUPERADMIN_CLAIM)
+        )
+    {
         return sqlx::query(
             "WITH expired AS (DELETE FROM management_claims WHERE expires_at <= now())
              INSERT INTO management_claims
@@ -283,7 +298,14 @@ pub async fn claim_kind_checked(
     // Re-resolve the operator's home and membership, including the exact
     // origin enrollment, on every service renewal. The claim key is still
     // the destination tenant, target and operation, never the source tenant.
-    let home = if core.settings.auth.management_domain.is_none()
+    let home = if origin.is_none()
+        && digest.as_deref() == Some(platform::WEB_SUPERADMIN_CLAIM)
+    {
+        match platform::web_superadmin_home(core, actor).await {
+            Some(sa_home) => sa_home,
+            None => return Ok(None),
+        }
+    } else if core.settings.auth.management_domain.is_none()
         && let Some(source) = origin
     {
         match sqlx::query_scalar::<_, ObjectId>(

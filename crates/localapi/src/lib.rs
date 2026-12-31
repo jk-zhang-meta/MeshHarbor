@@ -1816,6 +1816,8 @@ pub enum Request {
         tag: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
     },
     /// FR-84 D5b — the org mesh graph restricted to the same set
     /// (`GET /api/agent/self/mesh`). Returns [`Response::Mesh`] (whose
@@ -6899,6 +6901,7 @@ where
                     role,
                     tag,
                     scope,
+                    owner,
                 }) => {
                     let query = DevicesQuery {
                         page,
@@ -6912,6 +6915,7 @@ where
                         role,
                         tag,
                         scope,
+                        owner,
                     };
                     state.devices(&org, &query).await
                 }
@@ -9073,6 +9077,7 @@ impl Client {
             role: query.role.clone(),
             tag: query.tag.clone(),
             scope: query.scope.clone(),
+            owner: query.owner.clone(),
         };
         match self.request(&req).await? {
             Response::Devices(page) => Ok(*page),
@@ -16750,6 +16755,7 @@ mod personal_system_status_tests {
                     role: None,
                     tag: None,
                     scope: None,
+                    owner: None,
                 })
                 .await
                 .unwrap()

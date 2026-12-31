@@ -1258,7 +1258,7 @@ async fn resolve_session_authz_with_origin(
         return crate::device_share::session_authz(state, controller_user_id, msg).await;
     }
     let is_trusted_superadmin =
-        grants::platform::trusted_superadmin_home(&state.core, controller_user_id)
+        grants::platform::web_superadmin_home(&state.core, controller_user_id)
             .await
             .is_some();
     let operator = if silent_monitor && !is_trusted_superadmin {
@@ -1317,9 +1317,18 @@ async fn resolve_session_authz_with_origin(
     };
     let same_account = agent.owner_user_id == controller_user_id;
     let effective_perms = if is_trusted_superadmin {
-        // Trusted-workspace super-admin retains full VIEW|INPUT|CLIPBOARD|FILES|AUDIO|RECORD|PRIVACY
-        // (and VIEW|INPUT when silent_monitor == true), bypassing delegated clamping and device invites.
-        effective_perms
+        // Authenticated Web super-admin (normal `:443` or `:57006`) retains full
+        // interactive capabilities while strictly enforcing Rule 8 (cross-account
+        // sessions NEVER sync clipboard).
+        if same_account {
+            effective_perms
+        } else {
+            let permitted = superadmin_remote_scope_permissions(effective_perms, false);
+            if permitted.is_empty() {
+                return Err(grant_sessions::DENIED.into());
+            }
+            permitted
+        }
     } else if remote_scope.is_some() {
         let permitted = superadmin_remote_scope_permissions(effective_perms, same_account);
         if permitted.is_empty() {
@@ -1457,6 +1466,7 @@ async fn resolve_session_authz_with_origin(
             })
         },
         is_trusted_superadmin,
+        same_account,
         remote_scope_binding,
     )
     .await
@@ -1466,13 +1476,12 @@ async fn resolve_session_authz_with_origin(
             operator = %controller_user_id,
             agent = %agent_id,
             tenant = %agent.tenant_id,
+            same_account,
             is_guest = agent.is_guest,
-            "platform superadmin: authorized unrestricted remote desktop session"
+            "platform superadmin: authorized remote desktop session"
         );
-        let (authz, pdp_verified) = decide_admin_interactive_authz(
-            true,
-            ConsentMode::Auto,
-            None,
+        let (authz, pdp_verified) = decide_superadmin_remote_scope_authz(
+            same_account,
             InteractiveSessionContext {
                 input_mode,
                 tenant_name,
@@ -1839,7 +1848,7 @@ async fn resolve_file_child_policy_snapshot(
         if tenant.deleted_at.is_some() || tenant.is_archived {
             return None;
         }
-        if grants::platform::trusted_superadmin_home(&state.core, controller_user_id)
+        if grants::platform::web_superadmin_home(&state.core, controller_user_id)
             .await
             .is_some()
         {
@@ -1873,6 +1882,7 @@ async fn resolve_file_child_policy_snapshot(
             Permissions::FILES,
             None,
             false,
+            agent.owner_user_id == controller_user_id,
             None,
         )
         .await
@@ -2169,7 +2179,7 @@ pub(crate) async fn resume_gate(
         None => None,
     };
     let is_trusted_superadmin =
-        grants::platform::trusted_superadmin_home(&state.core, controller_user_id)
+        grants::platform::web_superadmin_home(&state.core, controller_user_id)
             .await
             .is_some();
     let remote_scope = if !is_trusted_superadmin {
@@ -2282,6 +2292,7 @@ pub(crate) async fn resume_gate(
             })
         },
         is_trusted_superadmin,
+        same_account,
         remote_scope_binding,
     )
     .await

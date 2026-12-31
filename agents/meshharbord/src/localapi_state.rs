@@ -4175,6 +4175,7 @@ impl LocalApiState for DaemonState {
             role: query.role.clone(),
             tag: query.tag.clone(),
             scope: query.scope.clone(),
+            owner: query.owner.clone(),
         };
         crate::person_socket::or_machine_view(own, req, self.is_receive_only()).await
     }

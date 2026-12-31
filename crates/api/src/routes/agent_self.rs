@@ -318,14 +318,28 @@ async fn resolve_self_caller_scope(
     }
 }
 
-/// Resolve whether `/api/agent/self/devices` should include cross-tenant active
-/// devices. Non-superadmin callers are ALWAYS forced to `false` even when
-/// `?scope=all` is supplied; superadmin management devices default to `all`
-/// and may narrow with `?scope=own` or `?scope=tenant`.
+/// Normalized visibility scope for `/api/agent/self/devices`, `/gpu/fleet`, and `/gpu/users`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelfDeviceScope {
+    Own,
+    All,
+    Others,
+    Guests,
+}
+
+/// Resolve the visibility scope for `/api/agent/self/devices`.
+///
+/// - Default (`None`) is ALWAYS `Own` (returns ONLY caller's own non-guest
+///   devices), while `superadmin_device: bool` stays populated on the response
+///   envelope so Desktop shows the Superadmin console tab!
+/// - Verified `SuperadminGlobal` callers may opt into `all` (own + foreign +
+///   all live unlogged-in guests), `others` (foreign non-guest devices only),
+///   or `guests` (all live unlogged-in guest devices across active tenants).
+/// - Non-superadmin callers are ALWAYS forced to `Own` (zero oracle).
 fn resolve_self_device_scope(
     caller_scope: SelfCallerScope,
     requested_scope: Option<&str>,
-) -> Result<bool, ApiError> {
+) -> Result<SelfDeviceScope, ApiError> {
     let is_superadmin = matches!(caller_scope, SelfCallerScope::SuperadminGlobal(_));
     match requested_scope
         .map(str::trim)
@@ -333,8 +347,22 @@ fn resolve_self_device_scope(
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        None | Some("all") => Ok(is_superadmin),
-        Some("own" | "tenant") => Ok(false),
+        None | Some("own" | "tenant") => Ok(SelfDeviceScope::Own),
+        Some("all") => Ok(if is_superadmin {
+            SelfDeviceScope::All
+        } else {
+            SelfDeviceScope::Own
+        }),
+        Some("others") => Ok(if is_superadmin {
+            SelfDeviceScope::Others
+        } else {
+            SelfDeviceScope::Own
+        }),
+        Some("guests") => Ok(if is_superadmin {
+            SelfDeviceScope::Guests
+        } else {
+            SelfDeviceScope::Own
+        }),
         Some(other) => Err(ApiError::BadRequest(format!("Unknown scope: {other}"))),
     }
 }
@@ -377,7 +405,17 @@ pub async fn devices(
         resolve_temporary_caller(fleet, tid, agent.agent_id, vis.self_temporary).await?;
     let caller_scope = resolve_self_caller_scope(&state, &agent, temporary_caller).await;
     let is_superadmin_device = matches!(caller_scope, SelfCallerScope::SuperadminGlobal(_));
-    let include_cross_tenant = resolve_self_device_scope(caller_scope, params.scope.as_deref())?;
+    let effective_scope = resolve_self_device_scope(caller_scope, params.scope.as_deref())?;
+    let include_cross_tenant = !matches!(effective_scope, SelfDeviceScope::Own);
+    let owner_filter = if is_superadmin_device {
+        params
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     // Permanent account devices see 100% of active non-temporary permanent
     // devices in `/api/agent/self/devices` regardless of `acl_mode` or
     // `business_isolation` (`reachable: bool` continues to reflect actual
@@ -443,28 +481,88 @@ pub async fn devices(
     let management_device_ids = if temporary_caller || agent.agent.is_guest {
         std::collections::BTreeSet::new()
     } else {
-        tenant
-            .as_deref()
-            .map(|t| crate::routes::device::management_device_ids_for_tenant(&state.core, t))
+        let mut active_map = HashMap::new();
+        if let Some(t) = tenant.as_deref()
+            && t.deleted_at.is_none()
+            && !t.is_archived
+        {
+            active_map.insert(tid, t.owner_id);
+        }
+        meshharbor_core::grants::management_devices_for_tenants(&state.core, &active_map)
+            .await
+            .ok()
+            .and_then(|mut m| m.remove(&tid))
             .unwrap_or_default()
     };
 
     let caller_can_see_guests = is_superadmin_device;
     let tid_hex = tid.to_hex();
+    let (
+        include_home_own,
+        include_home_guests,
+        query_foreign_tenants,
+        foreign_guests_only,
+        foreign_exclude_guests,
+    ) = self_scope_visibility_flags(effective_scope, caller_can_see_guests, query.access);
     let agents = list_active_agents_cached(fleet, tid).await?;
     let fresh = agent_presence_batch(fleet, &agents).await;
     let mut invites = invite_windows(fleet, tid).await;
+    type OwnerMeta = (Option<String>, Option<String>, Option<String>);
+    let mut home_owners: HashMap<ObjectId, OwnerMeta> = HashMap::new();
+    if is_superadmin_device && (owner_filter.is_some() || include_cross_tenant) {
+        let own_owner_ids: Vec<ObjectId> = agents
+            .iter()
+            .map(|a| a.owner_user_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !own_owner_ids.is_empty()
+            && let Ok(user_rows) = sqlx::query(
+                "SELECT id, username, display_name, email FROM users WHERE id = ANY($1) AND deleted_at IS NULL",
+            )
+            .bind(&own_owner_ids)
+            .fetch_all(state.core.db.pool())
+            .await
+        {
+            for ur in user_rows {
+                if let Ok(uid) = ur.try_get::<ObjectId, _>("id") {
+                    let username: String = ur.try_get("username").unwrap_or_default();
+                    let display_name: String = ur.try_get("display_name").unwrap_or_default();
+                    let email: String = ur.try_get("email").unwrap_or_default();
+                    home_owners.insert(
+                        uid,
+                        (
+                            (!username.trim().is_empty()).then_some(username),
+                            (!display_name.trim().is_empty()).then_some(display_name),
+                            (!email.trim().is_empty()).then_some(email),
+                        ),
+                    );
+                }
+            }
+        }
+    }
     let mut rows: Vec<DeviceRow> = Vec::with_capacity(agents.len());
     for a in agents.iter() {
         let aid = a.id;
         let is_self_row = aid == Some(agent.agent_id);
-        if a.is_guest && !is_self_row && !caller_can_see_guests {
+        if a.is_guest {
+            if !is_self_row
+                && (!include_home_guests
+                    || a.status == meshharbor_remote_control::models::AgentStatus::Quarantined)
+            {
+                continue;
+            }
+            if is_self_row && !include_home_own && !include_home_guests {
+                continue;
+            }
+        } else if !include_home_own {
             continue;
         }
         let is_temp_peer = aid.is_some_and(|id| temporary_agents.contains(&id));
         let redis_fresh = aid.map(|i| fresh.contains(&i)).unwrap_or(false);
         let (presence, is_online) = derive_agent_presence(fleet, a, redis_fresh);
         let node = aid.and_then(|i| node_by_agent.get(&i).copied());
+        let owner_oid = a.owner_user_id;
         let mut row = agent_row(
             fleet,
             &vis.zones,
@@ -475,7 +573,22 @@ pub async fn devices(
             dns_domain.as_deref(),
         );
         row.invite = aid.and_then(|i| invites.remove(&i));
-        row.is_management_device = aid.is_some_and(|i| management_device_ids.contains(&i));
+        let is_invited_like = row.is_guest || row.ephemeral || row.invite.is_some() || is_temp_peer;
+        row.is_management_device =
+            !is_invited_like && aid.is_some_and(|i| management_device_ids.contains(&i));
+        row.device_tier = crate::routes::device::compute_device_tier(
+            row.is_management_device,
+            row.is_guest,
+            row.invite.is_some() || is_temp_peer,
+            row.is_shared,
+            row.ephemeral,
+        );
+        row.tenant_name = org_name.clone();
+        if let Some((uname, dname, email)) = home_owners.get(&owner_oid) {
+            row.owner_username = uname.clone();
+            row.owner_display_name = dname.clone();
+            row.owner_email = email.clone();
+        }
         let in_netmap = row
             .overlay_node_id
             .as_deref()
@@ -490,12 +603,12 @@ pub async fn devices(
         }
     }
 
-    // Verified superadmin management devices with `scope=all` (default) also
-    // see active agents across all other active, non-archived organizations.
-    // Every cross-tenant row explicitly blanks overlay IP/node/MagicDNS and
-    // sets `reachable = false` to prevent cross-org IPAM collisions.
+    // Verified superadmin management devices with `scope=all|others|guests` (or
+    // legacy `access=guest`) also load active agents across all other active,
+    // non-archived organizations. Every cross-tenant row explicitly blanks
+    // overlay IP/node/MagicDNS and sets `reachable = false`.
     let mut cross_tenant_agent_ids: HashSet<ObjectId> = HashSet::new();
-    if include_cross_tenant {
+    if query_foreign_tenants {
         let active_foreign_tids: Vec<ObjectId> = sqlx::query_scalar(
             "SELECT id FROM tenants WHERE deleted_at IS NULL AND NOT is_archived AND id <> $1",
         )
@@ -516,9 +629,20 @@ pub async fn devices(
             .collect();
             let foreign_tenants = state.tenants.find_by_ids(&active_foreign_tids).await?;
             let tenants_by_id: HashMap<ObjectId, String> = foreign_tenants
-                .into_iter()
-                .filter_map(|t| Some((t.id?, t.name)))
+                .iter()
+                .filter_map(|t| Some((t.id?, t.name.clone())))
                 .collect();
+            let foreign_tenant_owners: HashMap<ObjectId, ObjectId> = foreign_tenants
+                .iter()
+                .filter(|t| t.deleted_at.is_none() && !t.is_archived)
+                .filter_map(|t| Some((t.id?, t.owner_id)))
+                .collect();
+            let foreign_mgmt_by_tenant = meshharbor_core::grants::management_devices_for_tenants(
+                &state.core,
+                &foreign_tenant_owners,
+            )
+            .await
+            .unwrap_or_default();
             let mut foreign_agents = Vec::new();
             for other_tid in &active_foreign_tids {
                 if !tenants_by_id.contains_key(other_tid) {
@@ -529,11 +653,21 @@ pub async fn devices(
                     let Some(aid) = a.id else { continue };
                     if aid == agent.agent_id
                         || a.deleted_at.is_some()
-                        || a.ephemeral
                         || a.status == meshharbor_remote_control::models::AgentStatus::Quarantined
-                        || live_foreign_invited.contains(&aid)
                     {
                         continue;
+                    }
+                    if a.is_guest {
+                        if foreign_exclude_guests {
+                            continue;
+                        }
+                    } else {
+                        if foreign_guests_only
+                            || a.ephemeral
+                            || live_foreign_invited.contains(&aid)
+                        {
+                            continue;
+                        }
                     }
                     foreign_agents.push(a.clone());
                 }
@@ -546,10 +680,9 @@ pub async fn devices(
                     .collect::<HashSet<_>>()
                     .into_iter()
                     .collect();
-                let mut owners: HashMap<ObjectId, (Option<String>, Option<String>)> =
-                    HashMap::new();
+                let mut owners: HashMap<ObjectId, OwnerMeta> = HashMap::new();
                 if let Ok(user_rows) = sqlx::query(
-                    "SELECT id, username, display_name FROM users WHERE id = ANY($1) AND deleted_at IS NULL",
+                    "SELECT id, username, display_name, email FROM users WHERE id = ANY($1) AND deleted_at IS NULL",
                 )
                 .bind(&owner_ids)
                 .fetch_all(state.core.db.pool())
@@ -560,11 +693,13 @@ pub async fn devices(
                             let username: String = ur.try_get("username").unwrap_or_default();
                             let display_name: String =
                                 ur.try_get("display_name").unwrap_or_default();
+                            let email: String = ur.try_get("email").unwrap_or_default();
                             owners.insert(
                                 uid,
                                 (
                                     (!username.trim().is_empty()).then_some(username),
                                     (!display_name.trim().is_empty()).then_some(display_name),
+                                    (!email.trim().is_empty()).then_some(email),
                                 ),
                             );
                         }
@@ -582,12 +717,24 @@ pub async fn devices(
                     row.magic_dns_name = None;
                     row.magic_dns_fqdn = None;
                     row.invite = None;
-                    row.is_management_device = false;
+                    row.is_management_device = !row.is_guest
+                        && !row.ephemeral
+                        && foreign_mgmt_by_tenant
+                            .get(&target_tid)
+                            .is_some_and(|set| set.contains(&aid));
+                    row.device_tier = crate::routes::device::compute_device_tier(
+                        row.is_management_device,
+                        row.is_guest,
+                        false,
+                        false,
+                        row.ephemeral,
+                    );
                     row.tenant_id = target_tid.to_hex();
                     row.tenant_name = tenants_by_id.get(&target_tid).cloned();
-                    if let Some((uname, dname)) = owners.get(&owner_oid) {
+                    if let Some((uname, dname, email)) = owners.get(&owner_oid) {
                         row.owner_username = uname.clone();
                         row.owner_display_name = dname.clone();
+                        row.owner_email = email.clone();
                     }
                     cross_tenant_agent_ids.insert(aid);
                     rows.push(row);
@@ -602,6 +749,7 @@ pub async fn devices(
     #[cfg(feature = "network")]
     {
         if !temporary_caller
+            && include_home_own
             && should_query_tunnel_clients(
                 temporary_caller,
                 full_account_inventory,
@@ -668,6 +816,7 @@ pub async fn devices(
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
         || query.access == Some(AccessFilter::Shared);
     if include_shared
+        && include_home_own
         && !temporary_caller
         && !agent.agent.is_guest
         && !agent.agent.ephemeral
@@ -881,6 +1030,7 @@ pub async fn devices(
                         share_ssh,
                         share_account: ssh_account,
                         is_management_device: false,
+                        device_tier: "invited",
                         gpu_inventory: None,
                     });
                 }
@@ -888,13 +1038,21 @@ pub async fn devices(
         }
     }
 
+    // Apply optional superadmin `owner` filter BEFORE blanking owner_email /
+    // owner_user_id (non-superadmin callers always have `owner_filter == None`).
+    let mut rows = crate::routes::device::filter_rows_by_owner_query(rows, owner_filter);
+
     // Blank what the device must not see BEFORE the search runs.
     // Blank public_ip, geo, and zone fields ONLY when the calling agent is a temporary guest device.
     for r in &mut rows {
         r.machine_id.clear();
         r.owner_user_id.clear();
+        r.owner_email = None;
         r.overlay_public_key = None;
         r.overlay_key_epoch = None;
+        if temporary_caller || agent.agent.is_guest {
+            r.is_management_device = false;
+        }
         if temporary_caller {
             r.magic_dns_name = None;
             r.magic_dns_fqdn = None;
@@ -925,16 +1083,24 @@ pub async fn devices(
     if include_shared {
         facets.shared = Some(facets.shared.unwrap_or(0));
     }
-    // Scheme A: Default `/api/agent/self/devices` (Desktop Companion & `mh devices`)
-    // excludes Guest devices except self — even on pinned management devices.
-    // Explicit `?access=guest` returns Guest devices ONLY for pinned management
-    // callers (`caller_can_see_guests`); non-management and Guest callers get 0.
-    if query.access == Some(AccessFilter::Guest) {
-        if !caller_can_see_guests {
+    // Scope-consistent Guest retention:
+    // - `scope=all` / `scope=guests` (verified SuperadminGlobal only): KEEP all live Guests!
+    // - `scope=others`: exclude Guests (foreign accounts' non-guest devices only).
+    // - `scope=own` (default): exclude non-self Guests UNLESS `?access=guest` on a superadmin device.
+    match effective_scope {
+        SelfDeviceScope::All | SelfDeviceScope::Guests => {}
+        SelfDeviceScope::Others => {
             rows.retain(|r| !r.is_guest);
         }
-    } else {
-        rows.retain(|r| !r.is_guest || r.id == self_hex);
+        SelfDeviceScope::Own => {
+            if query.access == Some(AccessFilter::Guest) {
+                if !caller_can_see_guests {
+                    rows.retain(|r| !r.is_guest);
+                }
+            } else {
+                rows.retain(|r| !r.is_guest || r.id == self_hex);
+            }
+        }
     }
     let page = apply_query(rows, &query);
     let visible = reach_by_node.len();
@@ -1034,6 +1200,9 @@ pub async fn devices(
                 is_relay: r.is_relay,
                 gpu_server: r.gpu_server,
                 is_outdated: r.is_outdated,
+                is_management_device: !temporary_caller && !agent.agent.is_guest && r.is_management_device,
+                device_tier: (!temporary_caller && !agent.agent.is_guest)
+                    .then(|| r.device_tier.to_string()),
                 is_cross_tenant,
                 tenant_id,
                 tenant_name,
@@ -1331,24 +1500,32 @@ pub struct SelfGpuFleetQuery {
     pub hosts: Option<String>,
     #[serde(default)]
     pub interval_ms: Option<u32>,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SelfGpuUsersQuery {
     #[serde(default)]
     pub range: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// Resolve the GPU servers visible to `agent`:
 /// - Permanent account devices see all active non-temporary marked GPU servers
 ///   in their org, plus any temporary invited GPU servers present in their
 ///   shaped overlay netmap.
+/// - Defaults to `own` tenant even on superadmin management devices; passing
+///   `scope=all` on a verified `SuperadminGlobal` device expands across all
+///   active organizations.
 /// - Temporary invited guests see NO GPU servers at all (neither inviter GPU
 ///   servers nor GPU user rollups).
 async fn self_visible_gpu_agents(
     state: &AppState,
     fleet: &meshharbor_mod_fleet::FleetState,
     agent: &HostAuthAgent,
+    requested_scope: Option<&str>,
 ) -> Result<Vec<(meshharbor_remote_control::models::Agent, &'static str, bool)>, ApiError> {
     let tid = agent.tenant_id;
     let vis = visibility(state, agent).await?;
@@ -1358,6 +1535,16 @@ async fn self_visible_gpu_agents(
         return Ok(Vec::new());
     }
     let caller_scope = resolve_self_caller_scope(state, agent, temporary_caller).await;
+    let effective_scope = resolve_self_device_scope(caller_scope, requested_scope)?;
+    if matches!(effective_scope, SelfDeviceScope::Guests) {
+        return Err(ApiError::BadRequest(
+            "GPU fleet scope must be one of: own, all, others".into(),
+        ));
+    }
+    let include_cross_tenant = matches!(
+        effective_scope,
+        SelfDeviceScope::All | SelfDeviceScope::Others
+    );
 
     let mut shaped_agent_ids: HashSet<ObjectId> = HashSet::new();
     shaped_agent_ids.insert(agent.agent_id);
@@ -1369,27 +1556,29 @@ async fn self_visible_gpu_agents(
 
     let active_agents = list_active_agents_cached(fleet, tid).await?;
     let mut out = Vec::new();
-    for a in active_agents.iter().filter(|a| a.gpu_server) {
-        let Some(aid) = a.id else { continue };
-        // Match default `/api/agent/self/devices`: hide non-self Guest devices
-        // and quarantined/deleted rows consistently across discovery & GPU views.
-        if (a.is_guest && aid != agent.agent_id)
-            || a.deleted_at.is_some()
-            || a.status == meshharbor_remote_control::models::AgentStatus::Quarantined
-        {
-            continue;
-        }
-        let is_temp = temporary_agents.contains(&aid);
-        let in_netmap = shaped_agent_ids.contains(&aid);
-        if is_temp {
-            if in_netmap {
-                out.push((a.clone(), "invited", false));
+    if !matches!(effective_scope, SelfDeviceScope::Others | SelfDeviceScope::Guests) {
+        for a in active_agents.iter().filter(|a| a.gpu_server) {
+            let Some(aid) = a.id else { continue };
+            // Match default `/api/agent/self/devices`: hide non-self Guest devices
+            // and quarantined/deleted rows consistently across discovery & GPU views.
+            if (a.is_guest && aid != agent.agent_id)
+                || a.deleted_at.is_some()
+                || a.status == meshharbor_remote_control::models::AgentStatus::Quarantined
+            {
+                continue;
             }
-        } else {
-            out.push((a.clone(), "org", false));
+            let is_temp = temporary_agents.contains(&aid);
+            let in_netmap = shaped_agent_ids.contains(&aid);
+            if is_temp {
+                if in_netmap {
+                    out.push((a.clone(), "invited", false));
+                }
+            } else {
+                out.push((a.clone(), "org", false));
+            }
         }
     }
-    if matches!(caller_scope, SelfCallerScope::SuperadminGlobal(_)) {
+    if include_cross_tenant {
         let active_foreign_tids: Vec<ObjectId> = sqlx::query_scalar(
             "SELECT id FROM tenants WHERE deleted_at IS NULL AND NOT is_archived AND id <> $1",
         )
@@ -1464,7 +1653,7 @@ pub async fn gpu_fleet(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let entries: Vec<_> = self_visible_gpu_agents(&state, fleet, &agent)
+    let entries: Vec<_> = self_visible_gpu_agents(&state, fleet, &agent, query.scope.as_deref())
         .await?
         .into_iter()
         .filter(|(a, _, _)| {
@@ -1508,7 +1697,7 @@ pub async fn gpu_users(
         return Err(ApiError::NotFound("GPU monitoring is disabled".to_string()));
     }
     let range = query.range.as_deref().unwrap_or("24h");
-    let entries = self_visible_gpu_agents(&state, fleet, &agent).await?;
+    let entries = self_visible_gpu_agents(&state, fleet, &agent, query.scope.as_deref()).await?;
     let agents_only: Vec<meshharbor_remote_control::models::Agent> =
         entries.iter().map(|(a, _, _)| a.clone()).collect();
     let mut visible_map: HashMap<ObjectId, (ObjectId, String)> = HashMap::new();
@@ -1547,6 +1736,37 @@ pub async fn gpu_users(
         "range": range,
         "users": users,
     })))
+}
+
+/// Pure visibility predicate for home-tenant and foreign-tenant rows in
+/// `GET /api/agent/self/devices`, ensuring:
+/// - `Own` (default): own non-guest devices only (plus self if self is a guest), 0 foreign, 0 other guests.
+/// - `All` (superadmin only): own + foreign + ALL live unlogged-in `is_guest` devices!
+/// - `Others` (superadmin only): foreign non-guest devices only (0 own, 0 guests).
+/// - `Guests` (superadmin only): ALL live `is_guest` devices across home & foreign tenants.
+fn self_scope_visibility_flags(
+    effective_scope: SelfDeviceScope,
+    caller_can_see_guests: bool,
+    access: Option<AccessFilter>,
+) -> (bool, bool, bool, bool, bool) {
+    let include_home_own = matches!(effective_scope, SelfDeviceScope::Own | SelfDeviceScope::All);
+    let include_home_guests = matches!(
+        effective_scope,
+        SelfDeviceScope::All | SelfDeviceScope::Guests
+    ) || (caller_can_see_guests && access == Some(AccessFilter::Guest));
+    let query_foreign = !matches!(effective_scope, SelfDeviceScope::Own)
+        || (caller_can_see_guests && access == Some(AccessFilter::Guest));
+    let foreign_guests_only = matches!(effective_scope, SelfDeviceScope::Guests)
+        || (matches!(effective_scope, SelfDeviceScope::Own)
+            && access == Some(AccessFilter::Guest));
+    let foreign_exclude_guests = matches!(effective_scope, SelfDeviceScope::Others);
+    (
+        include_home_own,
+        include_home_guests,
+        query_foreign,
+        foreign_guests_only,
+        foreign_exclude_guests,
+    )
 }
 
 #[cfg(any(feature = "network", test))]
@@ -1600,26 +1820,99 @@ mod tests {
     }
 
     #[test]
-    fn self_device_scope_enforces_superadmin_default_and_ordinary_isolation() {
+    fn self_device_scope_enforces_own_default_superadmin_modes_and_ordinary_isolation() {
         let superadmin = SelfCallerScope::SuperadminGlobal(
             meshharbor_core::grants::platform::SuperadminDeviceProof {
                 home_tenant_id: ObjectId::new(),
                 policy_revision: 4,
             },
         );
-        // Superadmin management device defaults to all, narrows on own/tenant, rejects unknown.
-        assert!(resolve_self_device_scope(superadmin, None).unwrap());
-        assert!(resolve_self_device_scope(superadmin, Some("all")).unwrap());
-        assert!(resolve_self_device_scope(superadmin, Some(" ALL ")).unwrap());
-        assert!(!resolve_self_device_scope(superadmin, Some("own")).unwrap());
-        assert!(!resolve_self_device_scope(superadmin, Some("tenant")).unwrap());
+        // Superadmin management device defaults to Own, supports All / Others / Guests / Own / Tenant, rejects unknown.
+        assert_eq!(
+            resolve_self_device_scope(superadmin, None).unwrap(),
+            SelfDeviceScope::Own
+        );
+        assert_eq!(
+            resolve_self_device_scope(superadmin, Some("own")).unwrap(),
+            SelfDeviceScope::Own
+        );
+        assert_eq!(
+            resolve_self_device_scope(superadmin, Some("tenant")).unwrap(),
+            SelfDeviceScope::Own
+        );
+        assert_eq!(
+            resolve_self_device_scope(superadmin, Some("all")).unwrap(),
+            SelfDeviceScope::All
+        );
+        assert_eq!(
+            resolve_self_device_scope(superadmin, Some(" ALL ")).unwrap(),
+            SelfDeviceScope::All
+        );
+        assert_eq!(
+            resolve_self_device_scope(superadmin, Some("others")).unwrap(),
+            SelfDeviceScope::Others
+        );
+        assert_eq!(
+            resolve_self_device_scope(superadmin, Some("guests")).unwrap(),
+            SelfDeviceScope::Guests
+        );
         assert!(resolve_self_device_scope(superadmin, Some("bogus")).is_err());
 
-        // Ordinary callers ALWAYS stay own-tenant even if `?scope=all` is passed.
-        assert!(!resolve_self_device_scope(SelfCallerScope::OwnTenant, None).unwrap());
-        assert!(!resolve_self_device_scope(SelfCallerScope::OwnTenant, Some("all")).unwrap());
-        assert!(!resolve_self_device_scope(SelfCallerScope::OwnTenant, Some("own")).unwrap());
-        assert!(!resolve_self_device_scope(SelfCallerScope::OwnTenant, Some("tenant")).unwrap());
+        // Ordinary callers ALWAYS stay own-tenant even if `?scope=all|others|guests` is passed.
+        assert_eq!(
+            resolve_self_device_scope(SelfCallerScope::OwnTenant, None).unwrap(),
+            SelfDeviceScope::Own
+        );
+        assert_eq!(
+            resolve_self_device_scope(SelfCallerScope::OwnTenant, Some("all")).unwrap(),
+            SelfDeviceScope::Own
+        );
+        assert_eq!(
+            resolve_self_device_scope(SelfCallerScope::OwnTenant, Some("others")).unwrap(),
+            SelfDeviceScope::Own
+        );
+        assert_eq!(
+            resolve_self_device_scope(SelfCallerScope::OwnTenant, Some("guests")).unwrap(),
+            SelfDeviceScope::Own
+        );
+        assert_eq!(
+            resolve_self_device_scope(SelfCallerScope::OwnTenant, Some("own")).unwrap(),
+            SelfDeviceScope::Own
+        );
+        assert_eq!(
+            resolve_self_device_scope(SelfCallerScope::OwnTenant, Some("tenant")).unwrap(),
+            SelfDeviceScope::Own
+        );
         assert!(resolve_self_device_scope(SelfCallerScope::OwnTenant, Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn self_scope_visibility_includes_guests_under_all_and_guests_only() {
+        // Default `Own`: home own devices ONLY — 0 guests, 0 foreign tenants.
+        assert_eq!(
+            self_scope_visibility_flags(SelfDeviceScope::Own, true, None),
+            (true, false, false, false, false)
+        );
+        // `All` (superadmin): home own + home guests + foreign non-guests + foreign guests!
+        assert_eq!(
+            self_scope_visibility_flags(SelfDeviceScope::All, true, None),
+            (true, true, true, false, false)
+        );
+        // `Others` (superadmin): foreign non-guests ONLY (0 home, 0 guests).
+        assert_eq!(
+            self_scope_visibility_flags(SelfDeviceScope::Others, true, None),
+            (false, false, true, false, true)
+        );
+        // `Guests` (superadmin): home guests + foreign guests ONLY (0 non-guests).
+        assert_eq!(
+            self_scope_visibility_flags(SelfDeviceScope::Guests, true, None),
+            (false, true, true, true, false)
+        );
+        // Non-superadmin caller (`caller_can_see_guests == false`) even with `access=guest`:
+        // strictly 0 foreign, 0 guests!
+        assert_eq!(
+            self_scope_visibility_flags(SelfDeviceScope::Own, false, Some(AccessFilter::Guest)),
+            (true, false, false, true, false)
+        );
     }
 }

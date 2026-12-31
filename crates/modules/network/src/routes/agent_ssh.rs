@@ -2927,7 +2927,7 @@ async fn decide_after_auth(
             _ => false,
         }
     } else {
-        grants::platform::trusted_superadmin_home(&state.core, caller.user_id)
+        grants::platform::web_superadmin_home(&state.core, caller.user_id)
             .await
             .is_some()
     };
@@ -3538,7 +3538,7 @@ pub async fn set_policy(
     let agent = load_agent(&state, tid, &agent_id, auth.user_id).await?;
     let target_tid = agent.tenant_id;
     let is_superadmin =
-        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        meshharbor_core::grants::platform::web_superadmin_home(&state.core, auth.user_id)
             .await
             .is_some();
 

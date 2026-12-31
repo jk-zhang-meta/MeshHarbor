@@ -784,7 +784,7 @@ pub async fn dispatch_with_request_id(
                     _ => false,
                 }
             } else {
-                grants::platform::trusted_superadmin_home(&state.core, caller.user_id)
+                grants::platform::web_superadmin_home(&state.core, caller.user_id)
                     .await
                     .is_some()
             };
@@ -1246,7 +1246,7 @@ pub async fn exec_bulk(
         return Err(ApiError::BadRequest("command must not be empty".into()));
     }
 
-    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+    let is_superadmin = grants::platform::web_superadmin_home(&state.core, auth.user_id)
         .await
         .is_some();
     let scope_all = body
@@ -1256,7 +1256,7 @@ pub async fn exec_bulk(
         .is_some_and(|s| s.eq_ignore_ascii_case("all"));
     if scope_all && !is_superadmin {
         return Err(ApiError::Forbidden(
-            "scope=all requires trusted-workspace super-admin".into(),
+            "scope=all requires super-admin authority".into(),
         ));
     }
 
@@ -1485,7 +1485,7 @@ pub async fn set_policy(
     .await?;
     let agent = load_agent(&state, tid, &agent_id, auth.user_id).await?;
     let target_tid = agent.tenant_id;
-    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+    let is_superadmin = grants::platform::web_superadmin_home(&state.core, auth.user_id)
         .await
         .is_some();
 
