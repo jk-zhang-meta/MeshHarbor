@@ -21,7 +21,13 @@ export {
   reconcileAuthChangedPayload,
   useAccountEpoch,
   resetSafeBrowserCapabilitiesCache,
+  isNativeViewerUnavailableError,
+  launchRemoteControlSession,
+  evaluateNativeViewerRcEvent,
+  getNativeViewerSessionName,
+  clearNativeViewerSession,
   type DesktopApi,
+  type RemoteControlLaunchOutcome,
   type RuntimeOsKind,
 } from './ipc'
 export * from './terminalAdapters'

@@ -16,14 +16,55 @@ import { useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   desktopApi,
+  evaluateNativeViewerRcEvent,
   getAccountEpoch,
   queryKeys,
   reconcileAuthChangedPayload,
+  type NativeViewerRcStateEvent,
   type WindowIntentDelivery,
 } from '@/platform'
 import { useI18n } from '@/lib/i18n'
 import { useToast } from '@/design-system'
 import { useDesktopRouter } from './RouterContext'
+
+function formatRcErrorMessage(
+  ev: NativeViewerRcStateEvent,
+  targetLabel: string | null,
+  tr: (zh: string, en: string) => string,
+): string {
+  const code = String(ev.code ?? '').trim().toLowerCase()
+  const prefix = targetLabel ? `${targetLabel}：` : ''
+  const enPrefix = targetLabel ? `${targetLabel}: ` : ''
+
+  // Check specific timeout codes BEFORE generic consent/denied substrings (P2-03).
+  if (code === 'consent_timeout' || code.includes('timeout')) {
+    return tr(`${prefix}远程连接超时，请重试`, `${enPrefix}Remote connection timed out`)
+  }
+  if (
+    code === 'consent_denied' ||
+    code === 'consent_rejected' ||
+    code.includes('denied') ||
+    code.includes('rejected')
+  ) {
+    return tr(`${prefix}对方已拒绝远程控制请求`, `${enPrefix}Remote access request was declined`)
+  }
+  if (code.includes('offline') || code.includes('unreachable')) {
+    return tr(`${prefix}目标设备当前离线或不可达`, `${enPrefix}Target device is offline or unreachable`)
+  }
+  if (code.includes('auth') || code.includes('forbidden') || code.includes('unauthorized')) {
+    return tr(`${prefix}远程连接鉴权失败，请重新登录后重试`, `${enPrefix}Remote session authorization failed`)
+  }
+
+  const raw = String(ev.message ?? '').trim()
+  const sanitized = raw
+    .replace(/\b(?:v1|v2)\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  if (sanitized && sanitized.length <= 140) {
+    return tr(`${prefix}远程连接中断（${sanitized}）`, `${enPrefix}Remote session failed (${sanitized})`)
+  }
+  return tr(`${prefix}远程桌面连接异常中断`, `${enPrefix}Remote desktop session interrupted`)
+}
 
 export function useDesktopBridge(): void {
   const queryClient = useQueryClient()
@@ -40,6 +81,87 @@ export function useDesktopBridge(): void {
     let highestIntentRevision = -1
     const bufferedIntents: WindowIntentDelivery[] = []
     const unsubs: Array<() => void> = []
+
+    const handleRcStateEvent = (rawPayload: unknown, ep: number) => {
+      if (!rawPayload || typeof rawPayload !== 'object') {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.daemon.pendingConsents(ep) })
+        return
+      }
+
+      const ev = rawPayload as NativeViewerRcStateEvent
+      const kind = typeof ev.event === 'string' ? ev.event.trim().toLowerCase() : ''
+
+      // Never trigger query refetch churn on 1 Hz native viewer stats telemetry.
+      if (kind === 'stats') {
+        return
+      }
+
+      void queryClient.invalidateQueries({ queryKey: queryKeys.daemon.pendingConsents(ep) })
+
+      if (kind !== 'state' && kind !== 'error') {
+        return
+      }
+
+      const sessionKey = typeof ev.session_key === 'string' ? ev.session_key.trim() : ''
+      const launchGen =
+        typeof ev.launch_gen === 'number' && Number.isFinite(ev.launch_gen)
+          ? Math.trunc(ev.launch_gen)
+          : 0
+
+      if (kind === 'error') {
+        const eventKey = `error:${String(ev.code ?? '')}:${String(ev.message ?? '')}`
+        const verdict = evaluateNativeViewerRcEvent(sessionKey, launchGen, eventKey, false)
+        if (!verdict.accept) return
+        handlersRef.current.toast.error(
+          formatRcErrorMessage(ev, verdict.agentName, handlersRef.current.tr),
+        )
+        return
+      }
+
+      const state = typeof ev.state === 'string' ? ev.state.trim().toLowerCase() : ''
+      if (!state) return
+
+      const verdict = evaluateNativeViewerRcEvent(
+        sessionKey,
+        launchGen,
+        `state:${state}`,
+        state === 'closed',
+      )
+      if (!verdict.accept) return
+
+      const labelZh = verdict.agentName || '目标设备'
+      const labelEn = verdict.agentName || 'remote device'
+
+      switch (state) {
+        case 'consent_pending':
+          handlersRef.current.toast.info(
+            handlersRef.current.tr(
+              `正在等待 ${labelZh} 确认远程连接…`,
+              `Waiting for ${labelEn} to approve remote access…`,
+            ),
+          )
+          break
+        case 'connected':
+          handlersRef.current.toast.success(
+            handlersRef.current.tr(
+              `已连接到 ${labelZh}`,
+              `Connected to ${labelEn}`,
+            ),
+          )
+          break
+        case 'reconnecting':
+          handlersRef.current.toast.info(
+            handlersRef.current.tr(
+              `正在重新连接 ${labelZh}…`,
+              `Reconnecting to ${labelEn}…`,
+            ),
+          )
+          break
+        case 'closed':
+        default:
+          break
+      }
+    }
 
     const handleIntent = (delivery: WindowIntentDelivery | null | undefined) => {
       if (!active || !delivery) return
@@ -108,7 +230,7 @@ export function useDesktopBridge(): void {
           void queryClient.invalidateQueries({ queryKey: queryKeys.vpn.snapshot(ep) })
           break
         case 'rc-state':
-          void queryClient.invalidateQueries({ queryKey: queryKeys.daemon.pendingConsents(ep) })
+          handleRcStateEvent(payload, ep)
           break
         case 'quickdrop-progress':
           void queryClient.invalidateQueries({ queryKey: queryKeys.quickDrop.all(ep) })

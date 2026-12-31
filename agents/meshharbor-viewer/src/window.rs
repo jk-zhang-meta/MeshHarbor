@@ -26,7 +26,8 @@ use meshharbor_rc_viewer_core::clipboard::{
     SystemClipboardBridge, clipboard_sha256,
 };
 use meshharbor_rc_viewer_core::datachannels::{
-    ControlOutMsg, CursorMsg, InputMsg, LosslessTileBatch, MouseButton, ResolutionMode,
+    ControlOutMsg, CursorMsg, HostInputCaps, InputMsg, LosslessTileBatch, MouseButton,
+    ResolutionMode,
 };
 use meshharbor_rc_viewer_core::decode::{DecodedVideoFrame, GpuDecodeContext};
 use meshharbor_rc_viewer_core::input_state::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
@@ -49,7 +50,9 @@ use crate::hotkey_grab::HotkeyGrabController;
     all(target_os = "linux", feature = "native-window-gtk")
 ))]
 use crate::hotkey_grab::HotkeyGrabEvent;
-use crate::hud::actions::{AsyncFilePicker, FileTransferManager, apply_hud_action};
+use crate::hud::actions::{
+    AsyncFilePicker, FileTransferManager, SessionFileTransferSink, apply_hud_action,
+};
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",
@@ -1707,6 +1710,8 @@ fn drain_viewer_events_bounded(
     presenter: &mut ActivePresenter,
     hud: &mut HudController,
     hotkey_grab: &mut HotkeyGrabController,
+    router: &mut InputRouter,
+    host_input_caps: &mut HostInputCaps,
     session_handle: &ViewerSessionHandle,
     dirty: &mut bool,
     present_ms: &mut Option<f64>,
@@ -1776,6 +1781,12 @@ fn drain_viewer_events_bounded(
                 hotkey_grab.set_input_permission(perms.contains(Permissions::INPUT));
                 hud.set_permissions(perms);
                 hud.update_hotkey_grab(hotkey_grab.is_enabled());
+                *dirty = true;
+            }
+            Ok(ViewerEvent::HostInputCapsChanged(caps)) => {
+                *host_input_caps = caps;
+                router.set_host_mouse_rel(caps.mouse_rel);
+                hud.set_host_input_caps(caps);
                 *dirty = true;
             }
             Ok(ViewerEvent::PrivacyState(msg)) => {
@@ -2229,7 +2240,6 @@ mod tao_backend {
         };
         launch.bind_gpu_context(presenter.gpu_decode_context());
 
-        let host_input_caps = launch.host_input_caps;
         let escape_hotkey = launch.escape_hotkey.clone();
         let initial_audio_enabled = launch.config.audio_enabled;
 
@@ -2239,6 +2249,7 @@ mod tao_backend {
         else {
             return Ok(());
         };
+        let mut host_input_caps = session_handle.host_input_caps();
         let clipboard_sync = start_clipboard_sync(&session_handle, &cancel, &rt_handle);
 
         if cancel.is_cancelled() {
@@ -2314,7 +2325,11 @@ mod tao_backend {
         );
         let mut router = InputRouter::new(escape_hotkey.clone(), host_input_caps.mouse_rel);
         let direct_input = DirectInputSender::spawn(session_handle.clone(), cancel.clone(), &rt_handle);
-        let file_transfers = FileTransferManager::default();
+        let file_transfers = FileTransferManager::new(Arc::new(SessionFileTransferSink::new(
+            session_handle.clone(),
+            rt_handle.clone(),
+            cancel.clone(),
+        )));
         let file_picker = AsyncFilePicker::new();
 
         let init_phys = window.inner_size();
@@ -2503,6 +2518,8 @@ mod tao_backend {
                     &mut presenter,
                     &mut hud,
                     &mut hotkey_grab,
+                    &mut router,
+                    &mut host_input_caps,
                     &session_handle,
                     &mut dirty,
                     &mut present_ms,
@@ -4089,7 +4106,6 @@ mod x11_backend {
         });
         launch.bind_gpu_context(presenter.gpu_decode_context());
 
-        let host_input_caps = launch.host_input_caps;
         let escape_hotkey = launch.escape_hotkey.clone();
         let initial_audio_enabled = launch.config.audio_enabled;
 
@@ -4099,6 +4115,7 @@ mod x11_backend {
         else {
             return Ok(());
         };
+        let mut host_input_caps = session_handle.host_input_caps();
         let clipboard_sync = start_clipboard_sync(&session_handle, &cancel, &rt_handle);
 
         if cancel.is_cancelled() {
@@ -4151,7 +4168,11 @@ mod x11_backend {
         let mut router = InputRouter::new(escape_hotkey.clone(), host_input_caps.mouse_rel);
         let direct_input =
             DirectInputSender::spawn(session_handle.clone(), cancel.clone(), &rt_handle);
-        let file_transfers = FileTransferManager::default();
+        let file_transfers = FileTransferManager::new(Arc::new(SessionFileTransferSink::new(
+            session_handle.clone(),
+            rt_handle.clone(),
+            cancel.clone(),
+        )));
         let file_picker = AsyncFilePicker::new();
         let mut hud = HudController::new(
             session_handle.initial_permissions(),
@@ -4291,6 +4312,8 @@ mod x11_backend {
                     &mut presenter,
                     &mut hud,
                     &mut hotkey_grab,
+                    &mut router,
+                    &mut host_input_caps,
                     &session_handle,
                     &mut dirty,
                     &mut present_ms,
@@ -4981,6 +5004,8 @@ mod x11_backend {
                     &mut presenter,
                     &mut hud,
                     &mut hotkey_grab,
+                    &mut router,
+                    &mut host_input_caps,
                     &session_handle,
                     &mut dirty,
                     &mut present_ms,

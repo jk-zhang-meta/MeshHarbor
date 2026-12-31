@@ -2098,3 +2098,38 @@ export interface TerminalNotifyCompletionResult {
   deduplicated: boolean
   skipped_below_threshold: boolean
 }
+
+// ── Native Remote Control Viewer IPC ───────────────────────────────────────
+
+export interface NativeViewerLaunchInput {
+  agentId: string
+  agentName: string
+  org?: string | null
+  tenantId?: string | null
+  audioEnabled?: boolean
+  shareGrantId?: string | null
+  permissions?: string
+  escapeHotkey?: string
+}
+
+export interface NativeViewerLaunchResponse {
+  session_key: string
+  launch_gen: number
+  viewer_path: string
+}
+
+export interface NativeViewerRcStateEvent {
+  event: 'state' | 'stats' | 'error' | string
+  session_key?: string
+  launch_gen?: number
+  state?: 'connecting' | 'consent_pending' | 'connected' | 'reconnecting' | 'closed' | string
+  detail?: string
+  code?: string
+  message?: string
+  codec?: string
+  decoder?: string
+  fps?: number
+  rtt_ms?: number
+  width?: number
+  height?: number
+}

@@ -698,4 +698,43 @@ mod tests {
         assert_eq!(session_cookie(&with_cookie("access_token=")), None);
         assert_eq!(session_cookie(&with_cookie("theme=dark")), None);
     }
+
+    #[test]
+    fn native_viewer_cross_account_cookie_header_parses_into_bound_remote_scope_proof() {
+        let home_tid = ObjectId::parse_str("6af73601241993a1ecbaa1f9").unwrap();
+        let target_tid = ObjectId::parse_str("6b2124830000000000000001").unwrap();
+        let target_aid = ObjectId::parse_str("6b2127850c89c89734166727").unwrap();
+        let other_aid = ObjectId::parse_str("6b2127850c89c89734166728").unwrap();
+        let native_sid = ObjectId::parse_str("6af7703852bb8c8c18ba45af").unwrap();
+        let mgmt_tok = "a".repeat(64);
+        let scope_tok = "b".repeat(64);
+
+        let raw_cookie = format!(
+            "__Secure-mh_management-{home_tid}={mgmt_tok}; __Secure-mh_remote_scope-{target_tid}-{target_aid}={scope_tok}"
+        );
+        let headers = with_cookie(&raw_cookie);
+        // Exact WS upgrade path (`ws_upgrade_user`): query `?token=` JWT + `Cookie:` header.
+        let browser = meshharbor_core::grants::browser_from_headers(&headers)
+            .expect("browser_from_headers must parse native viewer management + remote_scope cookies")
+            .with_native_sid(Some(native_sid));
+        let expected = meshharbor_core::grants::browser_for_token_with_remote_scope(
+            home_tid,
+            &mgmt_tok,
+            Some((target_tid, target_aid, &scope_tok)),
+            Some(native_sid),
+        );
+        assert!(
+            browser.same_remote_scope(&expected, target_tid, target_aid),
+            "parsed WS Cookie header must match exact target-scoped remote proof"
+        );
+        assert!(
+            !browser.same_remote_scope(&expected, target_tid, other_aid),
+            "target-scoped proof must NOT match any other device"
+        );
+        // Ambient platform proof is NOT granted by target-scoped remote cookies!
+        assert!(!browser.same_platform(&expected, home_tid));
+        // Absent `native_sid` fails closed for target-scoped proof matching.
+        let no_sid = meshharbor_core::grants::browser_from_headers(&headers).unwrap();
+        assert!(!no_sid.same_remote_scope(&expected, target_tid, target_aid));
+    }
 }

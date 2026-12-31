@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use meshharbor_remote_control::permissions::Permissions;
 use meshharbor_remote_control::signaling::IceServer;
 use parking_lot::Mutex as SyncMutex;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -27,9 +27,10 @@ use crate::clipboard::{
     InboundSilenceWatchdog, SessionClipboardSender, SharedClipboardRegistry, clipboard_sha256,
 };
 use crate::datachannels::{
-    ClipboardWireFrame, ControlInMsg, ControlOutMsg, CursorMsg, DisplayDescriptor, HostInputCaps,
-    InputMsg, LosslessTileBatch, PrivacyOutMsg, PrivacyStateMsg, QualityPreset,
-    encode_clipboard_write, normalize_clipboard_lf,
+    ClipboardWireFrame, ControlInMsg, ControlOutMsg, CursorMsg, DisplayDescriptor, FilesInMsg,
+    FilesWireFrame, HostInputCaps, InputMsg, LosslessTileBatch, PrivacyOutMsg, PrivacyStateMsg,
+    QualityPreset, encode_clipboard_write, normalize_clipboard_lf, parse_files_in_msg,
+    validate_files_control_json,
 };
 use crate::decode::{
     DecodedVideoFrame, DecoderBackendId, DisplayDecoderPipeline, GpuDecodeContext, PacketDecodeMeta,
@@ -64,6 +65,13 @@ pub const SHUTDOWN_TOTAL_DEADLINE: Duration = Duration::from_millis(350);
 /// stays strictly `<= SHUTDOWN_TOTAL_DEADLINE` (350 ms) even on stalled transports.
 const SHUTDOWN_EFFECTIVE_BUDGET: Duration = Duration::from_millis(300);
 const OUTBOUND_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const FILES_CHUNK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const FILES_EVENTS_BROADCAST_CAPACITY: usize = 256;
+
+#[inline]
+fn is_stale_video_info_gen(stream_gen: u64, active_stream_gen: u64) -> bool {
+    stream_gen > 0 && stream_gen < active_stream_gen
+}
 /// Total bounded deadline across ALL wire chunks of a single clipboard update.
 pub const CLIPBOARD_UPDATE_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
 /// Connected-session bounded exponential retry backoff for transient clipboard write failures.
@@ -150,6 +158,8 @@ pub enum ViewerEvent {
         failed_digest: String,
     },
     PermissionsChanged(Permissions),
+    HostInputCapsChanged(HostInputCaps),
+    Files(FilesInMsg),
     PrivacyState(PrivacyStateMsg),
     MonitorState {
         ok: bool,
@@ -592,13 +602,17 @@ impl WireHeldTracker {
     }
 }
 
+type SharedHostInputCaps = Arc<SyncMutex<HostInputCaps>>;
+
 async fn send_input_bounded(
     t: &Arc<dyn MediaTransport>,
     msg: &InputMsg,
+    host_caps: &SharedHostInputCaps,
     deadline: tokio::time::Instant,
     cancel: Option<&CancellationToken>,
 ) -> Result<()> {
-    let send_fut = tokio::time::timeout_at(deadline, t.send_input(msg, HostInputCaps::default()));
+    let caps = *host_caps.lock();
+    let send_fut = tokio::time::timeout_at(deadline, t.send_input(msg, caps));
     match cancel {
         Some(c) => {
             tokio::select! {
@@ -623,11 +637,12 @@ async fn send_input_bounded(
 async fn flush_pending_releases(
     t: &Arc<dyn MediaTransport>,
     tracker: &mut WireHeldTracker,
+    host_caps: &SharedHostInputCaps,
     cancel: &CancellationToken,
 ) -> Result<()> {
     while let Some(rel) = tracker.pending_releases.front().cloned() {
         let dl = tokio::time::Instant::now() + INPUT_SEND_TIMEOUT;
-        match send_input_bounded(t, &rel, dl, Some(cancel)).await {
+        match send_input_bounded(t, &rel, host_caps, dl, Some(cancel)).await {
             Ok(()) => {
                 tracker.pending_releases.pop_front();
                 tracker.note_sent(&rel);
@@ -663,6 +678,7 @@ async fn deliver_reliable_batch(
     transport_slot: &Arc<SyncMutex<Option<Arc<dyn MediaTransport>>>>,
     sm: &mut InputStateMachine,
     tracker: &mut WireHeldTracker,
+    host_caps: &SharedHostInputCaps,
     msgs: Vec<InputMsg>,
     newly_pressed: bool,
     cancel: &CancellationToken,
@@ -684,7 +700,7 @@ async fn deliver_reliable_batch(
 
     // Strict release barrier (R3-P1-01): NEVER send newer non-release input while
     // earlier failed releases remain queued in `pending_releases`!
-    if let Err(e) = flush_pending_releases(&t, tracker, cancel).await {
+    if let Err(e) = flush_pending_releases(&t, tracker, host_caps, cancel).await {
         for m in msgs {
             if is_release_msg(&m) {
                 push_unique_release(&mut tracker.pending_releases, m);
@@ -705,7 +721,7 @@ async fn deliver_reliable_batch(
             continue;
         }
         let dl = tokio::time::Instant::now() + INPUT_SEND_TIMEOUT;
-        match send_input_bounded(&t, &m, dl, Some(cancel)).await {
+        match send_input_bounded(&t, &m, host_caps, dl, Some(cancel)).await {
             Ok(()) => tracker.note_sent(&m),
             Err(e) => {
                 if is_release_msg(&m) {
@@ -727,10 +743,12 @@ async fn deliver_reliable_batch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deliver_pointer_move(
     transport_slot: &Arc<SyncMutex<Option<Arc<dyn MediaTransport>>>>,
     sm: &mut InputStateMachine,
     tracker: &mut WireHeldTracker,
+    host_caps: &SharedHostInputCaps,
     x: f32,
     y: f32,
     mon: u8,
@@ -740,14 +758,14 @@ async fn deliver_pointer_move(
     if let Some(t) = transport {
         // Do not let pointer motion overtake unsent release transitions.
         if !tracker.pending_releases.is_empty()
-            && flush_pending_releases(&t, tracker, cancel).await.is_err()
+            && flush_pending_releases(&t, tracker, host_caps, cancel).await.is_err()
         {
             return;
         }
         let msgs = sm.on_mouse_move(x, y, mon).outbound;
         for m in msgs {
             let dl = tokio::time::Instant::now() + INPUT_SEND_TIMEOUT;
-            let _ = send_input_bounded(&t, &m, dl, Some(cancel)).await;
+            let _ = send_input_bounded(&t, &m, host_caps, dl, Some(cancel)).await;
         }
     }
 }
@@ -782,11 +800,13 @@ fn pop_next_on_pointer_notify(
 
 /// Execute one [`InputActorCmd`] inside the single-owner input actor.
 /// Returns `true` to keep running, or `false` after handling `ShutdownFlush`.
+#[allow(clippy::too_many_arguments)]
 async fn execute_input_actor_cmd(
     cmd: InputActorCmd,
     transport_slot: &Arc<SyncMutex<Option<Arc<dyn MediaTransport>>>>,
     sm: &mut InputStateMachine,
     tracker: &mut WireHeldTracker,
+    host_caps: &SharedHostInputCaps,
     ptr_slot: &LatestPointerSlot,
     ord_cancel: &CancellationToken,
 ) -> bool {
@@ -799,8 +819,16 @@ async fn execute_input_actor_cmd(
             // (including held keys AND held mouse buttons) on focus loss!
             let base = sm.on_focus_lost().outbound;
             let msgs = tracker.synthesize_remaining_releases(base);
-            let _ = deliver_reliable_batch(transport_slot, sm, tracker, msgs, false, ord_cancel)
-                .await;
+            let _ = deliver_reliable_batch(
+                transport_slot,
+                sm,
+                tracker,
+                host_caps,
+                msgs,
+                false,
+                ord_cancel,
+            )
+            .await;
         }
         InputActorCmd::CaptureAcquired => {
             sm.on_capture_acquired();
@@ -819,6 +847,7 @@ async fn execute_input_actor_cmd(
                 transport_slot,
                 sm,
                 tracker,
+                host_caps,
                 msgs,
                 tr.newly_pressed,
                 ord_cancel,
@@ -840,6 +869,7 @@ async fn execute_input_actor_cmd(
                 transport_slot,
                 sm,
                 tracker,
+                host_caps,
                 msgs,
                 tr.newly_pressed,
                 ord_cancel,
@@ -858,6 +888,7 @@ async fn execute_input_actor_cmd(
                 transport_slot,
                 sm,
                 tracker,
+                host_caps,
                 tr.outbound,
                 tr.newly_pressed,
                 ord_cancel,
@@ -865,7 +896,17 @@ async fn execute_input_actor_cmd(
             .await;
         }
         InputActorCmd::MouseMove { x, y, mon } => {
-            deliver_pointer_move(transport_slot, sm, tracker, x, y, mon, ord_cancel).await;
+            deliver_pointer_move(
+                transport_slot,
+                sm,
+                tracker,
+                host_caps,
+                x,
+                y,
+                mon,
+                ord_cancel,
+            )
+            .await;
         }
         InputActorCmd::SetPermissions(perms) => {
             let tr = sm.set_permissions(perms);
@@ -878,6 +919,7 @@ async fn execute_input_actor_cmd(
                 transport_slot,
                 sm,
                 tracker,
+                host_caps,
                 msgs,
                 tr.newly_pressed,
                 ord_cancel,
@@ -888,7 +930,7 @@ async fn execute_input_actor_cmd(
             sm.on_transport_connected();
             let transport = transport_slot.lock().clone();
             if let Some(t) = transport {
-                let _ = flush_pending_releases(&t, tracker, ord_cancel).await;
+                let _ = flush_pending_releases(&t, tracker, host_caps, ord_cancel).await;
             }
         }
         InputActorCmd::TransportDisconnected => {
@@ -916,7 +958,7 @@ async fn execute_input_actor_cmd(
                         push_unique_release(&mut tracker.pending_releases, m);
                         continue;
                     };
-                    match send_input_bounded(&t, &m, item_dl, Some(ord_cancel)).await {
+                    match send_input_bounded(&t, &m, host_caps, item_dl, Some(ord_cancel)).await {
                         Ok(()) => tracker.note_sent(&m),
                         Err(_) => {
                             push_unique_release(&mut tracker.pending_releases, m);
@@ -962,7 +1004,8 @@ async fn execute_input_actor_cmd(
                             }
                             continue;
                         };
-                        match send_input_bounded(&t, &m, item_dl, Some(ord_cancel)).await {
+                        match send_input_bounded(&t, &m, host_caps, item_dl, Some(ord_cancel)).await
+                        {
                             Ok(()) => tracker.note_sent(&m),
                             Err(e) => {
                                 push_unique_release(&mut tracker.pending_releases, m);
@@ -988,8 +1031,16 @@ async fn execute_input_actor_cmd(
         }
         InputActorCmd::Heartbeat { now_ms } => {
             let msgs = sm.next_heartbeat(now_ms).into_iter().collect();
-            let _ = deliver_reliable_batch(transport_slot, sm, tracker, msgs, false, ord_cancel)
-                .await;
+            let _ = deliver_reliable_batch(
+                transport_slot,
+                sm,
+                tracker,
+                host_caps,
+                msgs,
+                false,
+                ord_cancel,
+            )
+            .await;
         }
         InputActorCmd::DirectMsg { msg, ack } => {
             let res = match sm.on_direct_input(msg) {
@@ -1006,6 +1057,7 @@ async fn execute_input_actor_cmd(
                             transport_slot,
                             sm,
                             tracker,
+                            host_caps,
                             msgs,
                             tr.newly_pressed,
                             ord_cancel,
@@ -1044,7 +1096,7 @@ async fn execute_input_actor_cmd(
                             }
                             continue;
                         };
-                        match send_input_bounded(&t, &m, item_dl, None).await {
+                        match send_input_bounded(&t, &m, host_caps, item_dl, None).await {
                             Ok(()) => tracker.note_sent(&m),
                             Err(e) => {
                                 push_unique_release(&mut tracker.pending_releases, m);
@@ -1078,20 +1130,24 @@ async fn execute_input_actor_cmd(
     true
 }
 
-/// Spawn the single-owner ordered input actor that EXCLUSIVELY owns [`InputStateMachine`].
-///
-/// Because every UI key/button/focus event, coordinator permission change, disconnect,
-/// heartbeat, and final shutdown release-all flush executes sequentially inside ONE task:
-/// - Concurrent key-down vs disconnect can NEVER interleave out of order;
-/// - Reliable transitions arrive over an unbounded channel and can NEVER be silently
-///   discarded by pointer-motion traffic;
-/// - Pointer motion coalesces independently in O(1) space and NEVER overtakes already-
-///   queued reliable commands (R6-P1-05);
-/// - `ShutdownFlush` cancels stalled ordinary writes, transmits releases within its
-///   absolute deadline, reports the true `Result<()>`, and terminates the task cleanly.
+#[cfg(test)]
 fn spawn_ordered_input_actor(
     transport_slot: Arc<SyncMutex<Option<Arc<dyn MediaTransport>>>>,
+    sm: InputStateMachine,
+) -> InputActorHandles {
+    spawn_ordered_input_actor_with_caps(
+        transport_slot,
+        sm,
+        Arc::new(SyncMutex::new(HostInputCaps::default())),
+    )
+}
+
+/// Spawn the single-owner ordered input actor that EXCLUSIVELY owns [`InputStateMachine`]
+/// and validates `Sas` / `MouseRel` against the live shared [`HostInputCaps`].
+fn spawn_ordered_input_actor_with_caps(
+    transport_slot: Arc<SyncMutex<Option<Arc<dyn MediaTransport>>>>,
     mut sm: InputStateMachine,
+    host_caps: SharedHostInputCaps,
 ) -> InputActorHandles {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InputActorCmd>();
     let latest_pointer: Arc<SyncMutex<Option<(f32, f32, u8)>>> = Arc::new(SyncMutex::new(None));
@@ -1117,6 +1173,7 @@ fn spawn_ordered_input_actor(
                         &transport_slot,
                         &mut sm,
                         &mut tracker,
+                        &host_caps,
                         &ptr_slot,
                         &ord_cancel,
                     )
@@ -1138,6 +1195,7 @@ fn spawn_ordered_input_actor(
                                     &transport_slot,
                                     &mut sm,
                                     &mut tracker,
+                                    &host_caps,
                                     &ptr_slot,
                                     &ord_cancel,
                                 )
@@ -1152,6 +1210,7 @@ fn spawn_ordered_input_actor(
                                     &transport_slot,
                                     &mut sm,
                                     &mut tracker,
+                                    &host_caps,
                                     x,
                                     y,
                                     mon,
@@ -1482,11 +1541,14 @@ enum ShutdownOutcome {
 }
 
 /// Handle to submit ordered input, focus transitions, control messages, clipboard
-/// writes, and bounded coordinated shutdown into a running [`ViewerSession`].
+/// writes, file transfers, and bounded coordinated shutdown into a running [`ViewerSession`].
 pub struct ViewerSessionHandle {
     pub session_id: String,
     pub clipboard_sender: SessionClipboardSender,
     initial_permissions: Permissions,
+    effective_permissions: Arc<SyncMutex<Permissions>>,
+    host_input_caps: SharedHostInputCaps,
+    files_in_tx: broadcast::Sender<FilesInMsg>,
     escape_hotkey: EscapeHotkey,
     transport: GenTransportSlot,
     input_tx: mpsc::UnboundedSender<InputActorCmd>,
@@ -1512,6 +1574,156 @@ impl ViewerSessionHandle {
 
     pub fn initial_permissions(&self) -> Permissions {
         self.initial_permissions
+    }
+
+    /// Live effective permissions after server narrowing, host lock, or floor control.
+    pub fn effective_permissions(&self) -> Permissions {
+        *self.effective_permissions.lock()
+    }
+
+    /// Current active host input capabilities (`sas`, `mouse_rel`).
+    pub fn host_input_caps(&self) -> HostInputCaps {
+        *self.host_input_caps.lock()
+    }
+
+    /// Dynamically update host input capabilities (`sas`, `mouse_rel`) used by the
+    /// ordered input actor when validating outbound `InputMsg::Sas` and `InputMsg::MouseRel`.
+    pub fn set_host_input_caps(&self, caps: HostInputCaps) {
+        *self.host_input_caps.lock() = caps;
+    }
+
+    /// Subscribe to host-to-viewer `"files"` status messages (`files:accepted`,
+    /// `files:progress`, `files:complete`, `files:error`).
+    pub fn subscribe_files_events(&self) -> broadcast::Receiver<FilesInMsg> {
+        self.files_in_tx.subscribe()
+    }
+
+    /// Snapshot the current `(transport_slot_gen, inner_transport_gen)` epoch so an active
+    /// file upload pins all its `files:begin` / binary chunks / `files:end` frames to one
+    /// continuous transport instance and fails closed on QUIC->WebRTC fallback or reconnect.
+    pub fn active_transport_epoch(&self) -> Option<(u64, u64)> {
+        self.transport
+            .lock()
+            .as_ref()
+            .map(|(slot_gen, t)| (*slot_gen, t.active_generation()))
+    }
+
+    /// Send one validated JSON control message (`files:begin`, `files:end`, `files:cancel`, ...)
+    /// over the pinned `"files"` WebRTC DataChannel or `QuicChannelId::Files` stream, enforcing
+    /// live `Permissions::FILES`, transport epoch pinning, and per-transfer cancellation fail-closed.
+    pub async fn send_files_control_pinned(
+        &self,
+        expected_epoch: Option<(u64, u64)>,
+        json: &str,
+        transfer_cancel: &CancellationToken,
+    ) -> Result<()> {
+        if self.cancel.is_cancelled() || transfer_cancel.is_cancelled() {
+            return Err(ViewerError::Cancelled);
+        }
+        if !self.effective_permissions().contains(Permissions::FILES) {
+            return Err(ViewerError::DataChannel(
+                "file transfer denied: Permissions::FILES not granted".into(),
+            ));
+        }
+        validate_files_control_json(json)?;
+        let (transport, inner_gen) = {
+            let guard = self.transport.lock();
+            let Some((slot_gen, t)) = guard.as_ref() else {
+                return Err(ViewerError::Transport("session transport not ready".into()));
+            };
+            let current_inner = t.active_generation();
+            if let Some((exp_slot, exp_inner)) = expected_epoch
+                && (*slot_gen != exp_slot || current_inner != exp_inner)
+            {
+                return Err(ViewerError::Transport(
+                    "media transport replaced during active file transfer".into(),
+                ));
+            }
+            (t.clone(), expected_epoch.map(|(_, ig)| ig).unwrap_or(current_inner))
+        };
+        let frame = FilesWireFrame::TextJson(json.to_string());
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(ViewerError::Cancelled),
+            _ = transfer_cancel.cancelled() => Err(ViewerError::Cancelled),
+            res = tokio::time::timeout(
+                OUTBOUND_WRITE_TIMEOUT,
+                transport.send_files_frame_pinned(inner_gen, frame, transfer_cancel),
+            ) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(ViewerError::Timeout("files control write timed out".into())),
+            }
+        }
+    }
+
+    /// Send one validated JSON control message (`files:begin`, `files:end`, `files:cancel`, ...)
+    /// over the active `"files"` WebRTC DataChannel or `QuicChannelId::Files` stream, enforcing
+    /// live `Permissions::FILES` fail-closed.
+    pub async fn send_files_control(&self, json: &str) -> Result<()> {
+        self.send_files_control_pinned(None, json, &self.cancel).await
+    }
+
+    /// Send one binary payload chunk over the pinned `"files"` WebRTC DataChannel or
+    /// `QuicChannelId::Files` stream, enforcing live `Permissions::FILES`, transport epoch
+    /// pinning, and per-transfer cancellation fail-closed.
+    pub async fn send_files_chunk_pinned(
+        &self,
+        expected_epoch: Option<(u64, u64)>,
+        bytes: &[u8],
+        transfer_cancel: &CancellationToken,
+    ) -> Result<()> {
+        if self.cancel.is_cancelled() || transfer_cancel.is_cancelled() {
+            return Err(ViewerError::Cancelled);
+        }
+        if !self.effective_permissions().contains(Permissions::FILES) {
+            return Err(ViewerError::DataChannel(
+                "file transfer denied: Permissions::FILES not granted".into(),
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() > crate::quic_transport::MAX_QUIC_BULK_MSG_BYTES {
+            return Err(ViewerError::DataChannel(format!(
+                "files chunk {} B exceeds {} B limit",
+                bytes.len(),
+                crate::quic_transport::MAX_QUIC_BULK_MSG_BYTES
+            )));
+        }
+        let (transport, inner_gen) = {
+            let guard = self.transport.lock();
+            let Some((slot_gen, t)) = guard.as_ref() else {
+                return Err(ViewerError::Transport("session transport not ready".into()));
+            };
+            let current_inner = t.active_generation();
+            if let Some((exp_slot, exp_inner)) = expected_epoch
+                && (*slot_gen != exp_slot || current_inner != exp_inner)
+            {
+                return Err(ViewerError::Transport(
+                    "media transport replaced during active file transfer".into(),
+                ));
+            }
+            (t.clone(), expected_epoch.map(|(_, ig)| ig).unwrap_or(current_inner))
+        };
+        let frame = FilesWireFrame::Binary(bytes.to_vec());
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(ViewerError::Cancelled),
+            _ = transfer_cancel.cancelled() => Err(ViewerError::Cancelled),
+            res = tokio::time::timeout(
+                FILES_CHUNK_WRITE_TIMEOUT,
+                transport.send_files_frame_pinned(inner_gen, frame, transfer_cancel),
+            ) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(ViewerError::Timeout("files chunk write timed out".into())),
+            }
+        }
+    }
+
+    /// Send one binary payload chunk over the active `"files"` WebRTC DataChannel or
+    /// `QuicChannelId::Files` stream, enforcing live `Permissions::FILES` fail-closed.
+    pub async fn send_files_chunk(&self, bytes: &[u8]) -> Result<()> {
+        self.send_files_chunk_pinned(None, bytes, &self.cancel).await
     }
 
     pub fn escape_hotkey(&self) -> &EscapeHotkey {
@@ -2908,11 +3120,25 @@ pub async fn start_viewer_session_with_options(
     let writer_transport_slot: Arc<SyncMutex<Option<Arc<dyn MediaTransport>>>> =
         Arc::new(SyncMutex::new(None));
 
+    let mut initial_host_caps = opts.host_input_caps;
+    if let Some(created_caps) = sig.created.host_input_caps {
+        initial_host_caps = created_caps;
+    }
+    let shared_effective_perms = Arc::new(SyncMutex::new(initial_permissions));
+    let shared_host_caps: SharedHostInputCaps = Arc::new(SyncMutex::new(initial_host_caps));
+    let (files_in_tx, _) = broadcast::channel::<FilesInMsg>(FILES_EVENTS_BROADCAST_CAPACITY);
+    if initial_host_caps != opts.host_input_caps {
+        ev_tx.send_lifecycle(ViewerEvent::HostInputCapsChanged(initial_host_caps));
+    }
+
     let mut initial_input_sm = InputStateMachine::new(initial_permissions, escape_hotkey.clone());
     // Transport is not connected yet until PeerConnected arrives.
     let _ = initial_input_sm.on_transport_disconnected();
-    let input_handles =
-        spawn_ordered_input_actor(writer_transport_slot.clone(), initial_input_sm);
+    let input_handles = spawn_ordered_input_actor_with_caps(
+        writer_transport_slot.clone(),
+        initial_input_sm,
+        shared_host_caps.clone(),
+    );
 
     let (control_tx, control_writer_task) =
         spawn_control_writer(transport_slot.clone(), cancel.child_token());
@@ -2943,6 +3169,9 @@ pub async fn start_viewer_session_with_options(
         session_id: session_id.clone(),
         clipboard_sender: clip_tx,
         initial_permissions,
+        effective_permissions: shared_effective_perms.clone(),
+        host_input_caps: shared_host_caps.clone(),
+        files_in_tx: files_in_tx.clone(),
         escape_hotkey,
         transport: transport_slot.clone(),
         input_tx: input_handles.cmd_tx.clone(),
@@ -3030,8 +3259,17 @@ pub async fn start_viewer_session_with_options(
         let apply_runtime_perms = |new_eff: Permissions,
                                    input_tx: &mpsc::UnboundedSender<InputActorCmd>,
                                    ev_tx: &ViewerEventSender| {
+            *shared_effective_perms.lock() = new_eff;
             let _ = input_tx.send(InputActorCmd::SetPermissions(new_eff));
             ev_tx.send_lifecycle(ViewerEvent::PermissionsChanged(new_eff));
+        };
+        let apply_host_input_caps = |new_caps: HostInputCaps, ev_tx: &ViewerEventSender| {
+            let mut guard = shared_host_caps.lock();
+            if *guard != new_caps {
+                *guard = new_caps;
+                drop(guard);
+                ev_tx.send_lifecycle(ViewerEvent::HostInputCapsChanged(new_caps));
+            }
         };
 
         // Unified cancel-bounded WebRTC replacement / QUIC-to-WebRTC fallback macro so EVERY
@@ -3492,8 +3730,12 @@ pub async fn start_viewer_session_with_options(
                             quic_endpoint: srv_quic_ep,
                             quic_cert_sha256: srv_quic_cert,
                             quic_auth_token: srv_quic_auth_token,
+                            host_input_caps: srv_host_caps,
                             ..
                         } => {
+                            if let Some(caps) = srv_host_caps {
+                                apply_host_input_caps(caps, &ev_tx);
+                            }
                             record_retired_ufrag(&transport_slot, &mut retired_remote_ufrags);
                             let prior_transport: Option<Arc<dyn MediaTransport>> = transport_slot
                                 .lock()
@@ -3989,16 +4231,21 @@ pub async fn start_viewer_session_with_options(
                                 ControlInMsg::VideoInfo {
                                     codec,
                                     stream_gen,
+                                    host_input_caps: video_host_caps,
                                     ..
                                 } => {
-                                    // Fence against stale pre-switch `rc:video-info` messages!
-                                    if stream_gen > 0 && stream_gen < active_stream_gen {
+                                    // Fence against stale pre-switch `rc:video-info` messages BEFORE
+                                    // applying host input capabilities or resetting decoder state!
+                                    if is_stale_video_info_gen(stream_gen, active_stream_gen) {
                                         debug!(
                                             stream_gen,
                                             active_stream_gen,
                                             "ignoring stale rc:video-info behind active stream_gen"
                                         );
                                         continue;
+                                    }
+                                    if let Some(caps) = video_host_caps {
+                                        apply_host_input_caps(caps, &ev_tx);
                                     }
                                     let stream_gen_bumped = stream_gen > active_stream_gen;
                                     if stream_gen_bumped {
@@ -4149,8 +4396,17 @@ pub async fn start_viewer_session_with_options(
                                 }
                             }
                         }
-                        TransportEvent::ClipboardBinary(_) | TransportEvent::Files(_) => {
+                        TransportEvent::ClipboardBinary(_) => {
                             control_silence_watchdog.mark_inbound();
+                        }
+                        TransportEvent::Files(raw) => {
+                            control_silence_watchdog.mark_inbound();
+                            if perm_tracker.effective().contains(Permissions::FILES)
+                                && let Ok(parsed) = parse_files_in_msg(&raw)
+                            {
+                                let _ = files_in_tx.send(parsed.clone());
+                                ev_tx.send_lifecycle(ViewerEvent::Files(parsed));
+                            }
                         }
                         _ => {}
                     }
@@ -5427,10 +5683,14 @@ mod tests {
         });
 
         let (action_tx_dummy, _action_rx_dummy) = mpsc::unbounded_channel();
+        let (files_in_tx_dummy, _) = broadcast::channel(8);
         let handle = ViewerSessionHandle {
             session_id: "sess-no-abort".into(),
             clipboard_sender: clip_tx,
             initial_permissions: Permissions::VIEW,
+            effective_permissions: Arc::new(SyncMutex::new(Permissions::VIEW)),
+            host_input_caps: Arc::new(SyncMutex::new(HostInputCaps::default())),
+            files_in_tx: files_in_tx_dummy,
             escape_hotkey: EscapeHotkey::default(),
             transport: Arc::new(SyncMutex::new(None)),
             input_tx,
@@ -5873,10 +6133,14 @@ mod tests {
         let (in_tx, _in_rx) = mpsc::unbounded_channel();
         let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
         let (action_tx_prop, _action_rx_prop) = mpsc::unbounded_channel();
+        let (files_in_tx_prop, _) = broadcast::channel(8);
         let handle = ViewerSessionHandle {
             session_id: "sess-prop".into(),
             clipboard_sender: clip_tx,
             initial_permissions: Permissions::VIEW,
+            effective_permissions: Arc::new(SyncMutex::new(Permissions::VIEW)),
+            host_input_caps: Arc::new(SyncMutex::new(HostInputCaps::default())),
+            files_in_tx: files_in_tx_prop,
             escape_hotkey: EscapeHotkey::default(),
             transport: Arc::new(SyncMutex::new(None)),
             input_tx: in_tx,
@@ -7513,5 +7777,352 @@ mod tests {
         let mut chroma_cfg = base_cfg;
         chroma_cfg.chroma_pref = Some("444".into());
         assert!(should_open_video_bytes_dc(&chroma_cfg));
+    }
+
+    #[tokio::test]
+    async fn dynamic_host_input_caps_gates_sas_and_mouse_rel_accurately() {
+        struct CapCheckingTransport {
+            sent: Arc<SyncMutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl MediaTransport for CapCheckingTransport {
+            fn kind(&self) -> TransportKind {
+                TransportKind::WebRtc
+            }
+            async fn send_control(&self, _msg: &ControlOutMsg) -> Result<()> {
+                Ok(())
+            }
+            async fn send_input(&self, msg: &InputMsg, caps: HostInputCaps) -> Result<()> {
+                let wire = crate::datachannels::serialize_input_msg(msg, caps)?;
+                self.sent.lock().push(wire);
+                Ok(())
+            }
+            async fn send_clipboard_text(&self, _text: &str, _id: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_clipboard_frame(&self, _frame: ClipboardWireFrame) -> Result<()> {
+                Ok(())
+            }
+            async fn request_keyframe(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let sent = Arc::new(SyncMutex::new(Vec::new()));
+        let t: Arc<dyn MediaTransport> = Arc::new(CapCheckingTransport { sent: sent.clone() });
+        let transport_slot: Arc<SyncMutex<Option<Arc<dyn MediaTransport>>>> =
+            Arc::new(SyncMutex::new(Some(t)));
+        let host_caps = Arc::new(SyncMutex::new(HostInputCaps::default()));
+        let mut sm = InputStateMachine::new(
+            Permissions::VIEW | Permissions::INPUT,
+            EscapeHotkey::default(),
+        );
+        sm.on_focus_gained();
+        sm.on_transport_connected();
+        let handles =
+            spawn_ordered_input_actor_with_caps(transport_slot, sm, host_caps.clone());
+
+        // Initially default caps (sas=false, mouse_rel=false) MUST reject both Sas and MouseRel!
+        let (ack1_tx, ack1_rx) = oneshot::channel();
+        handles
+            .cmd_tx
+            .send(InputActorCmd::DirectMsg {
+                msg: InputMsg::Sas,
+                ack: ack1_tx,
+            })
+            .unwrap();
+        assert!(ack1_rx.await.unwrap().is_err());
+
+        let (ack2_tx, ack2_rx) = oneshot::channel();
+        handles
+            .cmd_tx
+            .send(InputActorCmd::DirectMsg {
+                msg: InputMsg::MouseRel {
+                    dx: 12,
+                    dy: -4,
+                    seq: None,
+                },
+                ack: ack2_tx,
+            })
+            .unwrap();
+        assert!(ack2_rx.await.unwrap().is_err());
+        assert!(sent.lock().is_empty());
+
+        // Dynamic capability update enables BOTH Sas and MouseRel immediately!
+        *host_caps.lock() = HostInputCaps {
+            sas: true,
+            mouse_rel: true,
+        };
+        let (ack3_tx, ack3_rx) = oneshot::channel();
+        handles
+            .cmd_tx
+            .send(InputActorCmd::DirectMsg {
+                msg: InputMsg::Sas,
+                ack: ack3_tx,
+            })
+            .unwrap();
+        ack3_rx.await.unwrap().expect("Sas must succeed when caps.sas=true");
+
+        let (ack4_tx, ack4_rx) = oneshot::channel();
+        handles
+            .cmd_tx
+            .send(InputActorCmd::DirectMsg {
+                msg: InputMsg::MouseRel {
+                    dx: 12,
+                    dy: -4,
+                    seq: None,
+                },
+                ack: ack4_tx,
+            })
+            .unwrap();
+        ack4_rx
+            .await
+            .unwrap()
+            .expect("MouseRel must succeed when caps.mouse_rel=true");
+
+        let recorded = sent.lock().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].contains("\"t\":\"sas\""));
+        assert!(recorded[1].contains("\"t\":\"mouse_rel\""));
+
+        let (shut_tx, shut_rx) = oneshot::channel();
+        let _ = handles.cmd_tx.send(InputActorCmd::ShutdownFlush {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            ack: shut_tx,
+        });
+        let _ = shut_rx.await;
+    }
+
+    #[tokio::test]
+    async fn session_handle_files_channel_enforces_permissions_and_sends_wire_frames() {
+        struct FilesCaptureTransport {
+            frames: Arc<SyncMutex<Vec<FilesWireFrame>>>,
+            delay: Option<Duration>,
+        }
+        #[async_trait::async_trait]
+        impl MediaTransport for FilesCaptureTransport {
+            fn kind(&self) -> TransportKind {
+                TransportKind::WebRtc
+            }
+            async fn send_control(&self, _msg: &ControlOutMsg) -> Result<()> {
+                Ok(())
+            }
+            async fn send_files_frame(
+                &self,
+                frame: FilesWireFrame,
+                cancel: &CancellationToken,
+            ) -> Result<()> {
+                if let Some(d) = self.delay {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(ViewerError::Cancelled),
+                        _ = tokio::time::sleep(d) => {}
+                    }
+                }
+                self.frames.lock().push(frame);
+                Ok(())
+            }
+            async fn send_input(&self, _msg: &InputMsg, _caps: HostInputCaps) -> Result<()> {
+                Ok(())
+            }
+            async fn send_clipboard_text(&self, _text: &str, _id: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_clipboard_frame(&self, _frame: ClipboardWireFrame) -> Result<()> {
+                Ok(())
+            }
+            async fn request_keyframe(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let frames = Arc::new(SyncMutex::new(Vec::new()));
+        let custom = Arc::new(FilesCaptureTransport {
+            frames: frames.clone(),
+            delay: None,
+        });
+        let auto = Arc::new(AutoMediaTransport::from_custom_for_tests(custom));
+        let transport_slot: GenTransportSlot = Arc::new(SyncMutex::new(Some((1, auto.clone()))));
+        let effective_permissions = Arc::new(SyncMutex::new(Permissions::VIEW | Permissions::FILES));
+        let host_input_caps = Arc::new(SyncMutex::new(HostInputCaps::default()));
+        let (files_in_tx, _) = broadcast::channel::<FilesInMsg>(8);
+        let reg = Arc::new(ClipboardSessionRegistry::new());
+        let (clip_tx, _clip_h) = reg.register("agent-1");
+        let (input_tx, _input_rx) = mpsc::unbounded_channel();
+        let (control_tx, _control_rx) = mpsc::unbounded_channel();
+        let (action_tx, _action_rx) = mpsc::unbounded_channel();
+        let (_done_tx, done_rx) = watch::channel(ShutdownOutcome::Pending);
+
+        let handle = ViewerSessionHandle {
+            session_id: "sess-files".into(),
+            clipboard_sender: clip_tx,
+            initial_permissions: Permissions::VIEW | Permissions::FILES,
+            effective_permissions: effective_permissions.clone(),
+            host_input_caps,
+            files_in_tx,
+            escape_hotkey: EscapeHotkey::default(),
+            transport: transport_slot.clone(),
+            input_tx,
+            latest_pointer: Arc::new(SyncMutex::new(None)),
+            pointer_notify: Arc::new(Notify::new()),
+            accepting_input: Arc::new(AtomicBool::new(true)),
+            control_tx,
+            action_tx,
+            audio_controller: AudioPlaybackController::new(),
+            cancel: CancellationToken::new(),
+            cancel_started_at: Arc::new(SyncMutex::new(None)),
+            shutdown_done: done_rx,
+        };
+
+        let epoch1 = handle.active_transport_epoch().expect("active epoch");
+        let transfer_cancel = CancellationToken::new();
+
+        // Valid files:begin + binary chunk + files:end succeed when Permissions::FILES is granted!
+        handle
+            .send_files_control_pinned(
+                Some(epoch1),
+                r#"{"t":"files:begin","id":"ft-1","name":"a.txt","size":5}"#,
+                &transfer_cancel,
+            )
+            .await
+            .expect("begin succeeds");
+        handle
+            .send_files_chunk_pinned(Some(epoch1), b"hello", &transfer_cancel)
+            .await
+            .expect("chunk succeeds");
+        handle
+            .send_files_control_pinned(
+                Some(epoch1),
+                r#"{"t":"files:end","id":"ft-1"}"#,
+                &transfer_cancel,
+            )
+            .await
+            .expect("end succeeds");
+
+        // P1-03: In-place QUIC->WebRTC fallback inside AutoMediaTransport invalidates epoch1!
+        let fallback_frames = Arc::new(SyncMutex::new(Vec::new()));
+        auto.swap_custom_for_tests(Arc::new(FilesCaptureTransport {
+            frames: fallback_frames.clone(),
+            delay: Some(Duration::from_secs(5)),
+        }));
+        assert!(
+            matches!(
+                handle
+                    .send_files_chunk_pinned(Some(epoch1), b"orphan", &transfer_cancel)
+                    .await,
+                Err(ViewerError::Transport(_))
+            ),
+            "pinned upload must fail closed when active transport is replaced in-place"
+        );
+        assert!(fallback_frames.lock().is_empty());
+
+        // P1-05: Per-transfer cancel token aborts slow writes immediately (well under 5s delay)!
+        let epoch2 = handle.active_transport_epoch().expect("epoch2");
+        assert_ne!(epoch1, epoch2);
+        let fast_cancel = CancellationToken::new();
+        let cancel_trigger = fast_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cancel_trigger.cancel();
+        });
+        let started = Instant::now();
+        let cancelled = handle
+            .send_files_chunk_pinned(Some(epoch2), b"slow", &fast_cancel)
+            .await;
+        assert!(matches!(cancelled, Err(ViewerError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Non-files:* control JSON MUST be rejected fail-closed!
+        assert!(
+            handle
+                .send_files_control(r#"{"t":"rc:admin.takeover"}"#)
+                .await
+                .is_err()
+        );
+
+        // Revoking Permissions::FILES MUST immediately fail-closed on control AND chunks!
+        *effective_permissions.lock() = Permissions::VIEW;
+        assert!(
+            handle
+                .send_files_control(r#"{"t":"files:begin","id":"ft-2","name":"b.txt","size":1}"#)
+                .await
+                .is_err()
+        );
+        assert!(handle.send_files_chunk(b"x").await.is_err());
+
+        let captured = frames.lock().clone();
+        assert_eq!(captured.len(), 3);
+        assert!(matches!(&captured[0], FilesWireFrame::TextJson(s) if s.contains("files:begin")));
+        assert_eq!(captured[1], FilesWireFrame::Binary(b"hello".to_vec()));
+        assert!(matches!(&captured[2], FilesWireFrame::TextJson(s) if s.contains("files:end")));
+    }
+
+    #[test]
+    fn stale_video_info_stream_gen_does_not_overwrite_host_input_caps() {
+        let mut active_stream_gen: u64 = 0;
+        let mut active_caps = HostInputCaps::default();
+
+        // Stream gen 12 arrives announcing sas + mouse-rel
+        let fresh = crate::datachannels::parse_control_in_msg(
+            r#"{"t":"rc:video-info","codec":"h264","stream_gen":12,"input_caps":["sas","mouse-rel"]}"#,
+        )
+        .expect("parse gen 12");
+        if let ControlInMsg::VideoInfo {
+            stream_gen,
+            host_input_caps,
+            ..
+        } = fresh
+            && !is_stale_video_info_gen(stream_gen, active_stream_gen)
+        {
+            if let Some(c) = host_input_caps {
+                active_caps = c;
+            }
+            if stream_gen > active_stream_gen {
+                active_stream_gen = stream_gen;
+            }
+        }
+        assert_eq!(active_stream_gen, 12);
+        assert_eq!(
+            active_caps,
+            HostInputCaps {
+                sas: true,
+                mouse_rel: true
+            }
+        );
+
+        // Delayed stream gen 11 arrives with empty capabilities -> MUST be ignored!
+        let stale = crate::datachannels::parse_control_in_msg(
+            r#"{"t":"rc:video-info","codec":"h264","stream_gen":11,"input_caps":[]}"#,
+        )
+        .expect("parse gen 11");
+        if let ControlInMsg::VideoInfo {
+            stream_gen,
+            host_input_caps,
+            ..
+        } = stale
+            && !is_stale_video_info_gen(stream_gen, active_stream_gen)
+        {
+            if let Some(c) = host_input_caps {
+                active_caps = c;
+            }
+            if stream_gen > active_stream_gen {
+                active_stream_gen = stream_gen;
+            }
+        }
+        assert_eq!(active_stream_gen, 12);
+        assert_eq!(
+            active_caps,
+            HostInputCaps {
+                sas: true,
+                mouse_rel: true
+            },
+            "P1-07: stale stream_gen 11 must never overwrite live stream_gen 12 HostInputCaps"
+        );
     }
 }

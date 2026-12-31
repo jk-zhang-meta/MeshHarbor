@@ -2582,6 +2582,18 @@ async fn handle_quic_monitor_switch_req(
     }
 }
 
+fn advertised_quic_input_caps() -> Vec<&'static str> {
+    let mut caps = Vec::new();
+    if crate::input::advertises_mouse_rel() {
+        caps.push("mouse-rel");
+    }
+    #[cfg(target_os = "windows")]
+    if crate::input::sas::availability().is_ok() {
+        caps.push("sas");
+    }
+    caps
+}
+
 async fn run_quic_video_pump(
     sender: RcQuicSessionSender,
     ctrl: Arc<RcQuicLiveControls>,
@@ -2727,6 +2739,7 @@ async fn run_quic_video_pump(
                 enc.request_keyframe();
                 let enc_name = enc.name();
                 encoder = Some((fw, fh, enc));
+                let input_caps = advertised_quic_input_caps();
                 let info_msg = serde_json::json!({
                     "t": "rc:video-info",
                     "codec": active_codec,
@@ -2738,6 +2751,7 @@ async fn run_quic_video_pump(
                     "monitor": cur_mon,
                     "stream_gen": cur_gen,
                     "transport": "quic",
+                    "input_caps": input_caps,
                 });
                 if let Ok(bytes) = serde_json::to_vec(&info_msg) {
                     let _ = sender
@@ -2749,6 +2763,7 @@ async fn run_quic_video_pump(
                     .as_ref()
                     .map(|(_, _, e)| e.name())
                     .unwrap_or("unknown");
+                let input_caps = advertised_quic_input_caps();
                 let info_msg = serde_json::json!({
                     "t": "rc:video-info",
                     "codec": active_codec,
@@ -2760,6 +2775,7 @@ async fn run_quic_video_pump(
                     "monitor": cur_mon,
                     "stream_gen": cur_gen,
                     "transport": "quic",
+                    "input_caps": input_caps,
                 });
                 if let Ok(bytes) = serde_json::to_vec(&info_msg) {
                     let _ = sender

@@ -72,6 +72,7 @@ base64 = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
+zeroize = { workspace = true }
 
 # FR-27 — `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on the two panel
 # windows, so the "Being viewed by …" banner never appears in the video going
@@ -175,6 +176,7 @@ section = "net"
 priority = "optional"
 assets = [
     ["target/release/meshharbor-desktop", "usr/bin/", "755"],
+    ["target/release/meshharbor-viewer", "usr/bin/", "755"],
     ["packaging/linux/meshharbor-desktop.desktop", "usr/share/applications/", "644"],
     # Autostart, because the companion is the device's consent PROMPT surface:
     # a device set to "Prompt on host" whose companion is not running has no
@@ -220,6 +222,7 @@ url = "https://meshharbor.itachi.fans"
 auto-req = "no"
 assets = [
     { source = "target/release/meshharbor-desktop", dest = "/usr/bin/meshharbor-desktop", mode = "755" },
+    { source = "target/release/meshharbor-viewer", dest = "/usr/bin/meshharbor-viewer", mode = "755" },
     { source = "packaging/linux/meshharbor-desktop.desktop", dest = "/usr/share/applications/meshharbor-desktop.desktop", mode = "644" },
     # The login start, as in the .deb (`--autostart`: stay in the tray).
     { source = "packaging/linux/meshharbor-desktop-autostart.desktop", dest = "/etc/xdg/autostart/meshharbor-desktop.desktop", mode = "644", config = "noreplace" },

@@ -343,14 +343,7 @@ impl ViewerLaunchGrant {
             None => None,
         };
 
-        let mut host_input_caps = HostInputCaps::default();
-        for cap in &self.host_caps {
-            match cap.trim().to_ascii_lowercase().as_str() {
-                "sas" => host_input_caps.sas = true,
-                "mouse-rel" | "mouse_rel" => host_input_caps.mouse_rel = true,
-                _ => {}
-            }
-        }
+        let host_input_caps = HostInputCaps::from_wire_caps(&self.host_caps);
 
         let browser_caps = build_dynamic_browser_caps(gpu_ctx, preferred_codec.as_deref());
 
@@ -376,6 +369,7 @@ impl ViewerLaunchGrant {
             quic_auth_token,
             is_cross_account: self.is_cross_account,
             gpu_context: gpu_ctx.clone(),
+            host_input_caps,
         };
 
         Ok(ValidatedViewerLaunch {

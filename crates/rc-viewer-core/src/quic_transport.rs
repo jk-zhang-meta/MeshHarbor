@@ -19,7 +19,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -41,9 +41,10 @@ use tracing::{debug, info, trace, warn};
 use crate::audio::{AudioPacketSeq, OpusAudioPacket};
 use crate::datachannels::{
     CLIPBOARD_CHUNK_BYTES, ClipboardWireFrame, ControlOutMsg, FLAG_KEYFRAME, FLAG_LOSSLESS_TILES,
-    HostInputCaps, InputMsg, MAX_CLIPBOARD_BYTES, MouseButton, PrivacyOutMsg,
+    FilesWireFrame, HostInputCaps, InputMsg, MAX_CLIPBOARD_BYTES, MouseButton, PrivacyOutMsg,
     encode_clipboard_write, parse_control_in_msg, parse_cursor_msg, parse_privacy_state_msg,
     parse_video_bytes_frame, serialize_input_msg, validate_clipboard_wire_frame,
+    validate_files_control_json,
 };
 use crate::error::{Result, ViewerError};
 use crate::signaling::RedactedToken;
@@ -1279,22 +1280,25 @@ impl QuicMediaTransport {
     }
 
     /// Send a raw binary payload on the reliable `"files"` stream (if `Permissions::FILES`).
-    pub async fn send_files_frame(&self, data: &[u8]) -> Result<()> {
+    pub async fn send_files_binary(&self, data: &[u8]) -> Result<()> {
         let Some(tx) = self.files_tx.as_ref() else {
             return Err(ViewerError::DataChannel("QUIC files stream not permitted".into()));
         };
-        write_guarded_stream_frame(
-            &self.conn,
-            QuicChannelId::Files,
-            tx,
-            &self.event_tx,
-            &self.closed,
-            &self.cancel,
-            STREAM_FRAME_BINARY,
-            data,
-            MAX_QUIC_BULK_MSG_BYTES,
-        )
-        .await
+        for chunk in data.chunks(MAX_QUIC_BULK_MSG_BYTES) {
+            write_guarded_stream_frame(
+                &self.conn,
+                QuicChannelId::Files,
+                tx,
+                &self.event_tx,
+                &self.closed,
+                &self.cancel,
+                STREAM_FRAME_BINARY,
+                chunk,
+                MAX_QUIC_BULK_MSG_BYTES,
+            )
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -1343,6 +1347,48 @@ impl MediaTransport for QuicMediaTransport {
             MAX_QUIC_CONTROL_MSG_BYTES,
         )
         .await
+    }
+
+    async fn send_files_frame(
+        &self,
+        frame: FilesWireFrame,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if self.cancel.is_cancelled() || cancel.is_cancelled() {
+            return Err(ViewerError::Cancelled);
+        }
+        let Some(tx) = self.files_tx.as_ref() else {
+            return Err(ViewerError::DataChannel(
+                "QUIC files stream not permitted".into(),
+            ));
+        };
+        match frame {
+            FilesWireFrame::TextJson(txt) => {
+                validate_files_control_json(&txt)?;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ViewerError::Cancelled),
+                    res = write_guarded_stream_frame(
+                        &self.conn,
+                        QuicChannelId::Files,
+                        tx,
+                        &self.event_tx,
+                        &self.closed,
+                        &self.cancel,
+                        STREAM_FRAME_TEXT,
+                        txt.as_bytes(),
+                        MAX_QUIC_CONTROL_MSG_BYTES,
+                    ) => res,
+                }
+            }
+            FilesWireFrame::Binary(bin) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ViewerError::Cancelled),
+                    res = self.send_files_binary(&bin) => res,
+                }
+            }
+        }
     }
 
     fn on_stream_gen_change(&self, stream_gen: u64) {
@@ -1929,10 +1975,59 @@ enum ActiveMediaTransport {
 pub struct AutoMediaTransport {
     preferred: PreferredMediaTransport,
     active: SyncMutex<ActiveMediaTransport>,
+    active_gen: AtomicU64,
     fallback_reason: SyncMutex<Option<String>>,
 }
 
 impl AutoMediaTransport {
+    /// Current monotonic active transport generation inside this wrapper (incremented on
+    /// every runtime QUIC -> WebRTC fallback so in-flight file uploads fail closed instead
+    /// of sending orphan binary chunks onto a fresh transport without `files:begin`).
+    pub fn active_generation(&self) -> u64 {
+        self.active_gen.load(Ordering::Acquire)
+    }
+
+    /// Send a `"files"` wire frame ONLY if this wrapper's active transport generation still
+    /// matches `expected_inner_gen` (atomically verified under `self.active` lock).
+    pub async fn send_files_frame_pinned(
+        &self,
+        expected_inner_gen: u64,
+        frame: FilesWireFrame,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let active = {
+            let guard = self.active.lock();
+            if self.active_gen.load(Ordering::Acquire) != expected_inner_gen {
+                return Err(ViewerError::Transport(
+                    "media transport replaced during active file transfer".into(),
+                ));
+            }
+            guard.clone()
+        };
+        match active {
+            ActiveMediaTransport::Quic(q) => q.send_files_frame(frame, cancel).await,
+            ActiveMediaTransport::WebRtc(w) => w.send_files_frame(frame, cancel).await,
+            ActiveMediaTransport::Custom(c) => c.send_files_frame(frame, cancel).await,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_custom_for_tests(custom: Arc<dyn MediaTransport>) -> Self {
+        Self {
+            preferred: PreferredMediaTransport::WebRtc,
+            active: SyncMutex::new(ActiveMediaTransport::Custom(custom)),
+            active_gen: AtomicU64::new(1),
+            fallback_reason: SyncMutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn swap_custom_for_tests(&self, custom: Arc<dyn MediaTransport>) {
+        let mut guard = self.active.lock();
+        *guard = ActiveMediaTransport::Custom(custom);
+        self.active_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Race WebRTC offer creation against cancellation and a strict offer timeout.
     async fn create_webrtc_bounded(
         webrtc_cfg: WebRtcTransportConfig,
@@ -2006,6 +2101,7 @@ impl AutoMediaTransport {
                 Ok(Arc::new(Self {
                     preferred,
                     active: SyncMutex::new(ActiveMediaTransport::WebRtc(wrtc)),
+                    active_gen: AtomicU64::new(1),
                     fallback_reason: SyncMutex::new(None),
                 }))
             }
@@ -2020,6 +2116,7 @@ impl AutoMediaTransport {
                 Ok(Arc::new(Self {
                     preferred,
                     active: SyncMutex::new(ActiveMediaTransport::Quic(quic)),
+                    active_gen: AtomicU64::new(1),
                     fallback_reason: SyncMutex::new(None),
                 }))
             }
@@ -2033,6 +2130,7 @@ impl AutoMediaTransport {
                             return Ok(Arc::new(Self {
                                 preferred,
                                 active: SyncMutex::new(ActiveMediaTransport::Quic(quic)),
+                                active_gen: AtomicU64::new(1),
                                 fallback_reason: SyncMutex::new(None),
                             }));
                         }
@@ -2061,6 +2159,7 @@ impl AutoMediaTransport {
                 Ok(Arc::new(Self {
                     preferred,
                     active: SyncMutex::new(ActiveMediaTransport::WebRtc(wrtc)),
+                    active_gen: AtomicU64::new(1),
                     fallback_reason: SyncMutex::new(fallback_reason),
                 }))
             }
@@ -2094,6 +2193,7 @@ impl AutoMediaTransport {
                 Ok(Arc::new(Self {
                     preferred,
                     active: SyncMutex::new(ActiveMediaTransport::Custom(fb)),
+                    active_gen: AtomicU64::new(1),
                     fallback_reason: SyncMutex::new(None),
                 }))
             }
@@ -2108,6 +2208,7 @@ impl AutoMediaTransport {
                 Ok(Arc::new(Self {
                     preferred,
                     active: SyncMutex::new(ActiveMediaTransport::Quic(quic)),
+                    active_gen: AtomicU64::new(1),
                     fallback_reason: SyncMutex::new(None),
                 }))
             }
@@ -2119,6 +2220,7 @@ impl AutoMediaTransport {
                             return Ok(Arc::new(Self {
                                 preferred,
                                 active: SyncMutex::new(ActiveMediaTransport::Quic(quic)),
+                                active_gen: AtomicU64::new(1),
                                 fallback_reason: SyncMutex::new(None),
                             }));
                         }
@@ -2140,6 +2242,7 @@ impl AutoMediaTransport {
                 Ok(Arc::new(Self {
                     preferred,
                     active: SyncMutex::new(ActiveMediaTransport::Custom(fb)),
+                    active_gen: AtomicU64::new(1),
                     fallback_reason: SyncMutex::new(fallback_reason),
                 }))
             }
@@ -2195,7 +2298,11 @@ impl AutoMediaTransport {
             cancel,
         )
         .await?;
-        *self.active.lock() = ActiveMediaTransport::WebRtc(wrtc);
+        {
+            let mut active = self.active.lock();
+            *active = ActiveMediaTransport::WebRtc(wrtc);
+            self.active_gen.fetch_add(1, Ordering::AcqRel);
+        }
         *self.fallback_reason.lock() = Some(reason);
         Ok(())
     }
@@ -2258,7 +2365,11 @@ impl AutoMediaTransport {
             _ = cancel.cancelled() => return Err(ViewerError::Cancelled),
             res = fallback_factory() => res?,
         };
-        *self.active.lock() = ActiveMediaTransport::Custom(fb);
+        {
+            let mut active = self.active.lock();
+            *active = ActiveMediaTransport::Custom(fb);
+            self.active_gen.fetch_add(1, Ordering::AcqRel);
+        }
         *self.fallback_reason.lock() = Some(reason);
         Ok(())
     }
@@ -2350,6 +2461,19 @@ impl MediaTransport for AutoMediaTransport {
             ActiveMediaTransport::Quic(q) => q.send_privacy(msg).await,
             ActiveMediaTransport::WebRtc(w) => w.send_privacy(msg).await,
             ActiveMediaTransport::Custom(c) => c.send_privacy(msg).await,
+        }
+    }
+
+    async fn send_files_frame(
+        &self,
+        frame: FilesWireFrame,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let active = self.active.lock().clone();
+        match active {
+            ActiveMediaTransport::Quic(q) => q.send_files_frame(frame, cancel).await,
+            ActiveMediaTransport::WebRtc(w) => w.send_files_frame(frame, cancel).await,
+            ActiveMediaTransport::Custom(c) => c.send_files_frame(frame, cancel).await,
         }
     }
 
